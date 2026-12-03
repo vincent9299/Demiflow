@@ -15,7 +15,8 @@ _RETAINED_FIELDS = (
     '_chunk_domains', '_chunk_metric_origins', '_restored_chunk_metric_rows',
     '_restored_window_frontiers', '_unavailable_node_metric_bases',
     '_work_restore_refs', '_started_works', '_pending_completions', '_last_released_work',
-    '_lease_by_operation', '_whole_pending', '_terminal_stop_progress', '_contributions', '_node_metrics', '_graph_finished',
+    '_lease_by_operation', '_whole_pending', '_terminal_stop_progress', '_terminal_stop_sources',
+    '_contributions', '_node_metrics', '_graph_finished',
     '_observed_workers', '_current_worker_observations', '_last_checkpoint_outputs',
     '_checkpoint_finite_wait', '_checkpoint_wait_sequence', '_checkpoint_pressure_sequences',
     '_completed_stages', '_source_done', '_idle', '_done',
@@ -113,10 +114,11 @@ class DriverControlResidency:
 
     def discard_event(self, event):
         """Drop only a consumed/refused receive copy, never an effect/exit fact."""
-        hold = self._events.pop(id(event), None)
+        hold = self._events.get(id(event))
         if hold is not None:
-            self._received_values.pop(id(hold), None)
             hold.release()
+            del self._events[id(event)]
+            self._received_values.pop(id(hold), None)
 
     def finish_frame(self, frame):
         key = id(frame)
@@ -124,10 +126,11 @@ class DriverControlResidency:
             self._finished_frames.add(key)
             self._finish_shared_frame(key)
             return
-        hold = self._frames.pop(id(frame), None)
+        hold = self._frames.get(id(frame))
         if hold is not None:
-            self._received_values.pop(id(hold), None)
             hold.release()
+            del self._frames[id(frame)]
+            self._received_values.pop(id(hold), None)
 
     def prepare_frame_events(self, frame, items):
         """Retain final ACK reconstructions inside their original reply owner.
@@ -284,10 +287,10 @@ class DriverControlResidency:
             except BaseException as exc:
                 errors.append(exc)
         if errors:
+            from .dataflow import _retain_cleanup_error
             failure, *additional = errors
             for exc in additional:
-                if exc is not failure:
-                    failure.add_note('Control owner release also failed: ' + str(exc))
+                failure = _retain_cleanup_error(failure, exc, 'Control owner release also failed: ')
             raise failure
         self.execution = None
 
@@ -404,14 +407,28 @@ class _FrameAdmission:
             if hold is not None:
                 hold.shrink_to(min(hold.size, 4096 + 3 * retained))
         else:
+            from .dataflow import _retain_cleanup_error
+            pending, failure = [], None
             for hold in self._host_holds:
-                self.owner._auxiliary.pop(id(hold), None)
-                hold.release()
-            self._host_holds.clear()
-            hold = self.owner._raw.pop(id(self.endpoint), None)
+                try:
+                    hold.release()
+                except BaseException as exc:
+                    pending.append(hold)
+                    failure = _retain_cleanup_error(failure, exc)
+                else:
+                    self.owner._auxiliary.pop(id(hold), None)
+            self._host_holds = pending
+            hold = self.owner._raw.get(id(self.endpoint))
             if hold is not None:
-                self.owner._received_values.pop(id(hold), None)
-                hold.release()
+                try:
+                    hold.release()
+                except BaseException as exc:
+                    failure = _retain_cleanup_error(failure, exc)
+                else:
+                    del self.owner._raw[id(self.endpoint)]
+                    self.owner._received_values.pop(id(hold), None)
+            if failure is not None:
+                raise failure
 
 
 def diagnostic_shapes_proven(execution):

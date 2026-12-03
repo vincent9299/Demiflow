@@ -360,10 +360,13 @@ class DataflowExecution:
                 # Record permission before the send: an ambiguous return can
                 # still be followed by this exact owner's real stopped prefix.
                 # This is neither an EOI receipt nor proof of physical release.
-                self._terminal_stop_sources[allocation_id] = (
+                permission = (
                     lease.boot_id, self._attempt(), self._fence(), self._physical.plan_revision,
                     work.work_id, endpoint._work_binding[1],
                     frozenset(work.source_split_ids))
+                if self._control_residency is not None:
+                    self._control_residency.reserve_retained((allocation_id, permission))
+                self._terminal_stop_sources[allocation_id] = permission
                 endpoint.send_business({"kind": "pause"})
                 # An iterator close only requests a prefix cut. Only a met
                 # declared take limit can authorize satisfying the demand.
@@ -3575,6 +3578,8 @@ class DataflowExecution:
                     source_credit=credit)
 
     def _resume_workers(self, *, publishing=False):
+        if self._stopping or self._cancelled or self._publication_stopping:
+            return
         if not publishing and not self._ensure_checkpoint_capacity():
             self._resume_after_storage = True
             return

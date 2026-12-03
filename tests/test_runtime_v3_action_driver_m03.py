@@ -437,14 +437,16 @@ def test_restored_metric_and_credit_frontiers_stay_on_original_control_hold():
     rows = {'work': {('occurrence', 'partition'): 19}}
     window = {'work': ('original-cut', {'channel': 2})}
     unavailable = {('occurrence', 'partition')}
-    residency.reserve_retained((rows, window, unavailable))
+    stops = {'allocation': ('boot', 2, 'fence', 'revision', 'work', 3, frozenset({'split'}))}
+    residency.reserve_retained((rows, window, unavailable, stops))
     execution._restored_chunk_metric_rows = rows
     execution._restored_window_frontiers = window
     execution._unavailable_node_metric_bases = unavailable
+    execution._terminal_stop_sources = stops
     assert residency.retained_bytes() > before
     assert residency._retained.size >= residency._base + residency.retained_bytes()
     residency.close()
-    assert not rows and not window and not unavailable
+    assert not rows and not window and not unavailable and not stops
     assert budget.usage()['control'] == 0
 
 
@@ -847,7 +849,8 @@ def test_terminal_stop_attempts_all_original_owners_without_inventing_completion
         assert caught.value is first
     assert execution._stopping and execution._state == 'running'
     assert execution._terminal_stop_progress == {'work_id': 'last-work', 'consumed_rows': 3}
-    assert held == [execution._terminal_stop_progress] and not execution._idle
+    assert held[0] == execution._terminal_stop_progress and not execution._idle
+    assert held[1:] == [(key, execution._terminal_stop_sources[key]) for key in workers]
     assert calls[1:3] == [('action', 'execution_stop'), ('action', 'fit_stop')]
     assert [(key, kind) for key, kind in calls[1:] if kind == 'pause'] == [(key, 'pause') for key in workers]
     if take_met:
@@ -868,6 +871,8 @@ def test_stopped_action_cannot_restart_waiting_fit_or_launch_a_new_phase(stoppin
     execution._waiting_for_fit = True
     execution._fit = SimpleNamespace(ready=lambda *a, **k: pytest.fail('Stopped action cannot admit training'))
     execution._launch_phase()
+    execution._resume_workers()
+    execution._resume_workers(publishing=True)
     assert execution._waiting_for_fit  # The waiting dependency was not completed.
 
 
@@ -996,6 +1001,85 @@ def test_close_retries_control_hold_after_physical_exit_without_restarting_clean
     count = len(attempts)
     execution.close()
     assert len(attempts) == count
+
+
+@pytest.mark.parametrize('kind', ['event', 'frame'])
+def test_received_control_retirement_retains_original_owner_until_release_succeeds(monkeypatch, kind):
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+
+    execution = SimpleNamespace(_action=SimpleNamespace(action_id='action'), _polled_events=deque())
+    for field in _RETAINED_FIELDS:
+        setattr(execution, field, {})
+    budget = ControlBudget(capacity_bytes=1 << 20, completion_bytes=1 << 18, ingress_bytes=1 << 18)
+    residency = DriverControlResidency(execution, budget)
+    value, hold = object(), residency.acquire(1024)
+    owners = residency._events if kind == 'event' else residency._frames
+    owners[id(value)] = hold
+    residency._received_values[id(hold)] = value
+    operation = residency.discard_event if kind == 'event' else residency.finish_frame
+    release = budget.release
+    failure = OSError('original control hold release failed')
+    attempts = []
+    def fail_once(candidate):
+        attempts.append(candidate)
+        if candidate is hold and attempts.count(hold) == 1:
+            raise failure
+        release(candidate)
+    monkeypatch.setattr(budget, 'release', fail_once)
+    before = budget.usage()['ingress']
+    with pytest.raises(OSError) as caught:
+        operation(value)
+    assert caught.value is failure and not hold.released
+    assert owners[id(value)] is hold and residency._received_values[id(hold)] is value
+    assert budget.usage()['ingress'] == before
+    operation(value)
+    assert hold.released and id(value) not in owners and id(hold) not in residency._received_values
+    assert budget.usage()['ingress'] == 0
+    residency.close()
+
+
+def test_drained_control_reader_releases_siblings_but_keeps_failed_original_holds(monkeypatch):
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+
+    execution = SimpleNamespace(_action=SimpleNamespace(action_id='action'), _polled_events=deque())
+    for field in _RETAINED_FIELDS:
+        setattr(execution, field, {})
+    budget = ControlBudget(capacity_bytes=1 << 20, completion_bytes=1 << 18, ingress_bytes=1 << 18)
+    residency = DriverControlResidency(execution, budget)
+    endpoint = object()
+    admission = residency.frame_admission(endpoint)
+    admission.decode_host(b'first', lambda raw: None)
+    admission.decode_host(b'last', lambda raw: None)
+    assert admission.before_read(0, 64)
+    first, last = admission._host_holds
+    raw = residency._raw[id(endpoint)]
+    release, attempts = budget.release, []
+    primary = OSError('first owner not released')
+    class Unprintable(OSError):
+        def __str__(self):
+            raise RuntimeError('diagnostic cannot replace primary')
+    def fail_once(hold):
+        attempts.append(hold)
+        if attempts.count(hold) == 1:
+            if hold is first:
+                raise primary
+            if hold is raw:
+                raise Unprintable()
+        release(hold)
+    monkeypatch.setattr(budget, 'release', fail_once)
+    with pytest.raises(OSError) as caught:
+        admission.drained(0)
+    assert caught.value is primary and attempts == [first, last, raw]
+    assert admission._host_holds == [first] and residency._auxiliary == {id(first): first}
+    assert residency._raw[id(endpoint)] is raw and residency._received_values[id(raw)] is endpoint
+    assert not first.released and not raw.released and last.released
+    assert budget.usage()['ingress'] == first.size + raw.size
+    admission.drained(0)
+    assert not admission._host_holds and not residency._auxiliary and not residency._raw
+    assert not residency._received_values and budget.usage()['ingress'] == 0
+    residency.close()
 
 
 def test_business_error_keeps_nested_cleanup_failures():
