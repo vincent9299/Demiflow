@@ -35,7 +35,7 @@ import json
 import re
 
 
-from demiflow.data.datasink import WriteResult
+from .write_result import WriteResult
 from demiflow.resources.contracts import ResourceProfile, ResourceError
 
 from .dataflow import CONTROL_INT_MAX
@@ -653,7 +653,7 @@ def _validate_field(value, spec, label, *, wire_schema=None, _history=False):
         if type(value) is not str or value not in spec[1]:
             raise _err(label + " must be one of " + ",".join(sorted(spec[1])))
     elif kind == "lit":
-        if value != spec[1]:
+        if type(value) is not type(spec[1]) or value != spec[1]:
             raise _err(label + " must equal " + repr(spec[1]))
     elif kind == "decimal":
         if type(value) is not str or _DECIMAL.fullmatch(value) is None:
@@ -2784,8 +2784,12 @@ def recovery_image_roots(image, *, bounds: Bounds) -> tuple[tuple[ArtifactRef, .
             tuple(ArtifactRef(**ref) for ref in payload['evidence_refs']))
 
 
-def decode_wire(raw: bytes, *, type_name: str, bounds: Bounds, resident_bytes=None, retained=0) -> object:
-    _check_type_name(type_name)
+def _decode_control_document(raw, *, bounds, resident_bytes=None, retained=0):
+    """Parse original bounded control bytes once, preserving every closed-key check.
+
+    Callers validate their own envelope and nested registered types afterwards.
+    Measured callers admit both parsing and frozen-value construction peaks.
+    """
     _check_bounds(bounds)
     if type(raw) is not bytes:
         raise _err("decode_wire requires bytes")
@@ -2804,8 +2808,11 @@ def decode_wire(raw: bytes, *, type_name: str, bounds: Bounds, resident_bytes=No
         # and one 64-byte list shell. Tokens inside strings only overcount.
         hooks = 72 * raw.count(b':') + 64 * raw.count(b'{')
         _admit(retained + raw_workspace(raw, typed=False) + hooks, maximum, retained=retained)
-    text = raw.decode("utf-8")
-    frame = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
+    try:
+        text = raw.decode("utf-8")
+        frame = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
+    except (UnicodeError, ValueError, OverflowError) as exc:
+        raise _err('Control document is not valid UTF-8 JSON') from exc
     if measured:
         import sys
         from .control_memory import json_memory
@@ -2816,6 +2823,12 @@ def decode_wire(raw: bytes, *, type_name: str, bounds: Bounds, resident_bytes=No
         tree = json_memory(frame, maximum=maximum)
         _admit(retained + 3 * len(raw) + sys.getsizeof(text) + 4 * tree,
                maximum, retained=retained)
+    return frame
+
+
+def decode_wire(raw: bytes, *, type_name: str, bounds: Bounds, resident_bytes=None, retained=0) -> object:
+    _check_type_name(type_name)
+    frame = _decode_control_document(raw, bounds=bounds, resident_bytes=resident_bytes, retained=retained)
     payload = _frame_payload(frame, type_name)
     if type_name == 'PhysicalDataflow' and frame['schema'] in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4'):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Historical physical plans are read-only projections')

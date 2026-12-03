@@ -1,8 +1,10 @@
 """Closed original-work restore carrier; no execution or ACK authority."""
-import json
 
 from .dataflow import CutContribution, ChunkFrontier, PartitionWork
-from .dataflow_codec import encode_wire, decode_wire, compute_participant_id
+from .dataflow_codec import (
+    encode_wire, decode_wire_document, compute_participant_id,
+    _decode_control_document, _measure_document,
+)
 from .dataflow_errors import DataflowError
 
 SCHEMA = 'demiflow.chunk_work_restore.v1'
@@ -38,6 +40,7 @@ def chunk_restore_format_bound(contribution, source_frontier, *, work, bounds):
         return dict(schema=_frame_schema(kind, payload), type=kind, payload=payload)
     value = dict(schema=SCHEMA, contribution=frame(contribution, 'CutContribution'),
         source_frontier=None if source_frontier is None else frame(source_frontier, 'ChunkFrontier'))
+    _measure_document(value, bounds)
     return _json_shape(value, bounds.max_control_bytes)[0], metadata_structure_bound(value)
 
 
@@ -60,13 +63,13 @@ def decode_chunk_restore(raw, *, work, bounds):
     """Decode a registered reference; callers independently own current-work authorization."""
     if type(raw) is not bytes or len(raw) > bounds.max_control_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Chunk restore exceeds its original control bound')
-    from .record_codec import decode_metadata
-    value = decode_metadata(raw, bounds)
+    value = _decode_control_document(raw, bounds=bounds, resident_bytes=bounds.max_resident_bytes)
+    _measure_document(value, bounds)
     if (type(value) is not dict or set(value) != {'schema', 'contribution', 'source_frontier'}
             or value['schema'] != SCHEMA):
         raise DataflowError('INVALID_CONTRACT', 'Unknown chunk restore carrier')
     def typed(item, name):
-        return decode_wire(json.dumps(item, separators=(',', ':')).encode(), type_name=name, bounds=bounds)
+        return decode_wire_document(item, type_name=name, bounds=bounds)
     contribution = typed(value['contribution'], 'CutContribution')
     frontier = None if value['source_frontier'] is None else typed(value['source_frontier'], 'ChunkFrontier')
     _validate(contribution, frontier, work)

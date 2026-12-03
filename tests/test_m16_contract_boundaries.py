@@ -321,6 +321,147 @@ def test_dictionary_validation_enforces_value_constructor_relations(name, change
         wire.validate_dataflow_record(dict(payload, **changes), type_name=name, bounds=bounds())
 
 
+@pytest.mark.parametrize('ordered', [1, 1.0])
+def test_chunk_policy_literal_bool_is_strict_before_dto_construction(ordered, monkeypatch):
+    original = make('ChunkPolicy')
+    frame = json.loads(wire.encode_wire(original, type_name='ChunkPolicy', bounds=bounds()))
+    assert frame['payload']['ordered'] is True
+    assert wire.decode_wire_document(frame, type_name='ChunkPolicy', bounds=bounds()) == original
+    with pytest.raises(d.DataflowError, match='INVALID_CONTRACT'):
+        replace(original, ordered=ordered)
+
+    frame['payload']['ordered'] = ordered
+    def forbidden(*args, **kwargs):
+        raise AssertionError('invalid literals must fail before DTO construction')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    with pytest.raises(d.DataflowError, match='INVALID_CONTRACT'):
+        wire.validate_dataflow_record(frame['payload'], type_name='ChunkPolicy', bounds=bounds())
+    with pytest.raises(d.DataflowError, match='INVALID_CONTRACT'):
+        wire.decode_wire_document(frame, type_name='ChunkPolicy', bounds=bounds())
+
+
+def test_wire_codec_imports_its_neutral_receipt_without_sink_implementation():
+    import subprocess
+    import sys
+    from pathlib import Path
+    source = '''import importlib.abc, sys
+class BlockDomainOwners(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in {'demiflow.data.datasink', 'demiflow.data.plan'} or fullname.startswith((
+                'demiflow.execution.outputs', 'demiflow.execution.journal',
+                'demiflow.execution.pipeline', 'demiflow.execution.hosts')):
+            raise AssertionError('neutral codec imported domain implementation ' + fullname)
+sys.meta_path.insert(0, BlockDomainOwners())
+from demiflow.execution.contracts import dataflow_codec as codec
+from demiflow.execution.contracts.write_result import WriteResult
+assert codec.WriteResult is WriteResult
+value = codec._construct_field({'written_rows': None, 'failed_rows': 0,
+    'blocks_written': 0, 'target': 'historical', 'metadata': {}},
+    ('opt_writeresult',), 'original receipt')
+assert type(value) is WriteResult and value.written_rows is None
+'''
+    result = subprocess.run([sys.executable, '-B', '-c', source],
+                            cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _strict_chunk_restore_fixture():
+    from test_chunk_cut_contract import image
+    from demiflow.execution.contracts.chunk_restore import encode_chunk_restore
+    saved = image()
+    contribution = saved.contributions[0]
+    work = saved.cut.work_specs[contribution.work_id]
+    chunk = replace(work.chunk,
+        start_cursor=replace(work.chunk.start_cursor, offset={'position': '中' * 700}),
+        end_cursor=replace(work.chunk.end_cursor, offset={'position': '中' * 700}))
+    work = replace(work, chunk=chunk)
+    contribution = replace(contribution, chunk=chunk,
+        sources=tuple(chunk.start_cursor for _ in work.source_split_ids))
+    raw = encode_chunk_restore(contribution, None, work=work, bounds=bounds())
+    return work, contribution, raw
+
+
+def test_chunk_restore_uses_original_utf8_frame_without_reencoding(monkeypatch):
+    from demiflow.execution.contracts.chunk_restore import decode_chunk_restore
+    work, contribution, raw = _strict_chunk_restore_fixture()
+    # Leave the original conservative per-field estimate intact while staying
+    # below the unnecessary ASCII-escaped nested copy made by the old reader.
+    narrow = bounds(max_control_bytes=len(raw) * 3 // 2)
+    assert len(json.dumps(json.loads(raw)['contribution'], separators=(',', ':')).encode()) > narrow.max_control_bytes
+    assert decode_chunk_restore(raw, work=work, bounds=narrow) == (contribution, None)
+    original = json.dumps
+    def no_nested_frame(value, *args, **kwargs):
+        if type(value) is dict and set(value) == {'schema', 'type', 'payload'}:
+            raise AssertionError('strict parsed frames must not be serialized again')
+        return original(value, *args, **kwargs)
+    monkeypatch.setattr(json, 'dumps', no_nested_frame)
+    assert decode_chunk_restore(raw, work=work, bounds=narrow) == (contribution, None)
+
+
+def test_chunk_restore_admits_outer_depth_before_encoding_nested_frames(monkeypatch):
+    from demiflow.execution.contracts import chunk_restore
+    work, contribution, _ = _strict_chunk_restore_fixture()
+    admitted = bounds(max_depth=6)
+    raw = chunk_restore.encode_chunk_restore(contribution, None, work=work, bounds=admitted)
+    assert chunk_restore.decode_chunk_restore(raw, work=work, bounds=admitted) == (contribution, None)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('nested wire was allocated before the outer depth admission')
+    monkeypatch.setattr(chunk_restore, 'encode_wire', forbidden)
+    with pytest.raises(d.DataflowError, match='depth budget'):
+        chunk_restore.encode_chunk_restore(contribution, None, work=work, bounds=bounds(max_depth=5))
+
+
+@pytest.mark.parametrize('target', [b'"contribution":', b'"source_frontier":', b'"assignment_epoch":'])
+def test_chunk_restore_rejects_duplicate_keys_before_lost_fields(target):
+    from demiflow.execution.contracts.chunk_restore import decode_chunk_restore
+    work, _, raw = _strict_chunk_restore_fixture()
+    corrupt = raw.replace(target, target + b'null,' + target, 1)
+    with pytest.raises(d.DataflowError, match='INVALID_CONTRACT'):
+        decode_chunk_restore(corrupt, work=work, bounds=bounds())
+
+
+@pytest.mark.parametrize('raw', [b'\xff', b'{"schema":', b'NaN', b'{"schema":"x","schema":"y"}'])
+def test_control_readers_report_malformed_original_bytes_as_contract_errors(raw):
+    from demiflow.execution.contracts.chunk_restore import decode_chunk_restore
+    work, _, _ = _strict_chunk_restore_fixture()
+    for read in (lambda: wire.decode_wire(raw, type_name='CutContribution', bounds=bounds()),
+                 lambda: decode_chunk_restore(raw, work=work, bounds=bounds())):
+        with pytest.raises(d.DataflowError, match='INVALID_CONTRACT'):
+            read()
+
+
+def test_chunk_restore_admits_full_original_workspace_before_parse_or_construction(monkeypatch):
+    from demiflow.execution.contracts.chunk_restore import decode_chunk_restore
+    work, _, raw = _strict_chunk_restore_fixture()
+    def forbidden(*args, **kwargs):
+        raise AssertionError('restore parsed or constructed before workspace admission')
+    monkeypatch.setattr(wire.json, 'loads', forbidden)
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
+        decode_chunk_restore(raw, work=work, bounds=bounds(max_resident_bytes=len(raw)))
+
+
+def test_source_restore_parses_contribution_and_frontier_from_one_original_frame(monkeypatch):
+    from demiflow.execution.contracts.chunk_restore import encode_chunk_restore, decode_chunk_restore
+    from test_chunk_contract import frontier
+    work, contribution, _ = _strict_chunk_restore_fixture()
+    source = replace(work, chunk=None, input_refs=())
+    contribution = replace(contribution, chunk=None,
+        participant_id=wire.compute_participant_id(source.stage_id, source.partition_id))
+    window = frontier(source_cursors=contribution.sources)
+    raw = encode_chunk_restore(contribution, window, work=source, bounds=bounds())
+    original, parsed = json.loads, []
+    def observe(value, *args, **kwargs):
+        parsed.append(value)
+        return original(value, *args, **kwargs)
+    monkeypatch.setattr(json, 'loads', observe)
+    assert decode_chunk_restore(raw, work=source, bounds=bounds()) == (contribution, window)
+    assert len(parsed) == 1 and parsed[0].encode('utf-8') == raw
+    with pytest.raises(d.DataflowError, match='FENCED'):
+        decode_chunk_restore(raw, work=replace(source, work_id='f' * 64), bounds=bounds())
+
+
 def test_validate_only_admits_full_frame_before_encoding(monkeypatch):
     value = make('WorkerEvent', payload={'text': '\x01' * 1000})
     raw = wire.encode_wire(value, type_name='WorkerEvent', bounds=bounds())
