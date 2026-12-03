@@ -9,6 +9,82 @@ from demiflow.execution.contracts.errors import PublicationMismatch
 from demiflow.execution.contracts.record_codec import _json_shape
 
 
+def confirmed_private_artifact_reference(artifact, *, declaration, commit, bounds):
+    """Project an original ACK's native receipt file, without opening a writer.
+
+    15 selects the original inventory row, declaration and commit; 13 verifies
+    that ACK and uses 14 to read the returned immutable byte reference. This
+    projection alone proves neither physical presence nor permission to resume.
+    Unknown private output formats remain unresolved, including staging files.
+    """
+    from hashlib import sha256
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.contracts.record_codec import admit_workspace
+    from demiflow.execution.contracts.recovery_contract import document, identifier
+    from .manifests import (COMBINED_SCHEMA, PUBLICATION_SCHEMA, PUBLICATION_MEDIA,
+                            validate_combined_manifest)
+
+    def corrupt(message):
+        raise DataflowError('CORRUPT_ARTIFACT', message)
+
+    for value in (artifact, declaration, commit):
+        if not isinstance(value, Mapping):
+            corrupt('Private output proof requires original journal documents')
+        _json_shape(value, bounds.max_control_bytes)
+    if commit.get('status') != 'acked' or artifact.get('commit_id') != commit.get('commit_id'):
+        return None
+    commit_id = identifier(commit['commit_id'])
+    action_id = identifier(commit['action_id'])
+    prepared = commit.get('prepared')
+    receipts = commit.get('receipts')
+    intent = commit.get('intent')
+    if (not isinstance(prepared, Mapping) or not isinstance(prepared.get('sinks'), Mapping)
+            or not isinstance(receipts, Mapping) or not isinstance(intent, Mapping)
+            or type(intent.get('sinks')) not in (list, tuple)
+            or any(type(item) is not str for item in intent['sinks'])
+            or len(intent['sinks']) != len(set(intent['sinks']))
+            or set(intent['sinks']) != set(prepared['sinks'])
+            or set(receipts) != set(prepared['sinks'])):
+        corrupt('Confirmed private output lost its original sink participants')
+    for sink_id, value in prepared['sinks'].items():
+        identifier(sink_id)
+        path = 'materializations/dataflow-sinks/' + sink_id + '/.receipts/' + commit_id + '.json'
+        if artifact.get('path') != path:
+            continue
+        # This closed native producer format, not its path, establishes what
+        # bytes the original sink could have published for this exact ACK.
+        if (not isinstance(value, Mapping)
+                or set(value) != {'ref', 'sink_id', 'rows', 'bytes', 'manifest'}
+                or not isinstance(value['manifest'], dict)
+                or value['manifest'].get('schema') != COMBINED_SCHEMA):
+            return None
+        size, _ = _json_shape(value, bounds.max_control_bytes)
+        admit_workspace(4096 + size * 8, bounds)
+        manifest = value['manifest']
+        validate_combined_manifest(manifest, action_id=action_id, sink_id=sink_id,
+                                   bounds=bounds, kind='cumulative')
+        if (value['sink_id'] != sink_id
+                or type(value['rows']) is not int or type(value['bytes']) is not int
+                or (value['rows'], value['bytes']) != (manifest['total_rows'], manifest['total_bytes'])):
+            corrupt('Confirmed private output changed its original preparation')
+        ref = ArtifactRef(**value['ref'])
+        publication = document(dict(schema=PUBLICATION_SCHEMA, sink_id=sink_id,
+            commit_id=commit_id, manifest=manifest), bounds.max_control_bytes)
+        if (ref.media_type != PUBLICATION_MEDIA or ref.size_bytes != len(publication)
+                or ref.digest != sha256(publication).hexdigest()):
+            corrupt('Confirmed private receipt has another publication identity')
+        expected = dict(commit_id=commit_id, sink_id=sink_id, status='committed',
+                        data=dict(ref=value['ref'], rows=value['rows'], bytes=value['bytes']))
+        if receipts[sink_id] != expected:
+            corrupt('Confirmed private receipt differs from its original ACK')
+        raw = document(expected, bounds.max_control_bytes)
+        if type(artifact.get('bytes')) is not int or artifact['bytes'] != len(raw):
+            corrupt('Confirmed private receipt changed its registered size')
+        return dict(path=path, bytes=len(raw), sha256=sha256(raw).hexdigest())
+    return None
+
+
 def write_history_target(declaration, *, bounds):
     """Project the original native location, or None for an opaque custom target."""
     _json_shape(declaration, bounds.max_state_bytes)
