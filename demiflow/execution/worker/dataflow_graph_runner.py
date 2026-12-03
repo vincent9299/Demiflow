@@ -181,6 +181,102 @@ class _DeliveryContinuation:
         self.closed = True
 
 
+class _GraphFrame:
+    """The original synchronous call's input and result roots until exit."""
+    def __init__(self, occurrence, record, kernel=None):
+        self.occurrence, self.record, self.kernel = occurrence, record, kernel
+        self.inputs = None if kernel is None else kernel._batch
+        self.raw = self.results = self.output = None
+        self.finish_requested = self.inputs_requested = False
+
+    def close(self):
+        failures = []
+        for name in ('results', 'raw'):
+            value = getattr(self, name)
+            if value is not None:
+                try:
+                    close = getattr(value, 'close', None)
+                    if close is not None:
+                        close()
+                except BaseException as error:
+                    failures.append(error)
+                else:
+                    setattr(self, name, None)
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup('Original graph frame still owns results', failures)
+        self.record = self.output = self.inputs = self.kernel = None
+
+
+class _GraphContinuation:
+    """A suspended original DAG call stack, with no additional input queue."""
+    def __init__(self, runner, record):
+        self.runner, self.context = runner, copy_context()
+        self.record = record
+        self.frames = []
+        self.iterator = None
+        self.closed = False
+
+    def retain(self, occurrence, record, kernel=None):
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        self.runner._frame_call(admit_workspace, 4096, self.runner.bounds)
+        frame = _GraphFrame(occurrence, record, kernel)
+        self.frames.append(frame)
+        return frame
+
+    def retained_bytes(self, codec_args=()):
+        if self.closed:
+            return 0
+        records = {}
+        parent = getattr(self.runner, '_active_kernel', None)
+        delivery = getattr(self.runner, '_active_delivery', None)
+        excluded = {id(value) for value in codec_args}
+        for owner in (parent, delivery):
+            if owner is not None and owner.record is not None:
+                excluded.add(id(owner.record))
+        if self.record is not None and id(self.record) not in excluded:
+            records[id(self.record)] = self.record
+        for frame in self.frames:
+            for record in (frame.record, frame.output):
+                if record is not None and id(record) not in excluded:
+                    records[id(record)] = record
+            if (frame.kernel is not None and frame.inputs is not None
+                    and frame.kernel._batch is not frame.inputs
+                    and (parent is None or parent.inputs is not frame.inputs)):
+                for record in frame.inputs:
+                    if id(record) not in excluded:
+                        records[id(record)] = record
+        return 4096 * (1 + len(self.frames)) + self.runner._peer.pending_record_bytes(tuple(records.values()))
+
+    def close(self):
+        if self.closed:
+            return
+        failures = []
+        if self.iterator is not None:
+            try:
+                self.context.run(self.iterator.close)
+            except BaseException as error:
+                failures.append(error)
+            else:
+                self.iterator = None
+        # A generator's failed finally may unwind its Python frame. Keep the
+        # actual result objects in this same call stack until close succeeds.
+        for frame in tuple(reversed(self.frames)):
+            try:
+                self.context.run(frame.close)
+            except BaseException as error:
+                failures.append(error)
+            else:
+                self.frames.remove(frame)
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup('Original graph call stack has not exited', failures)
+        self.context = self.runner = self.record = None
+        self.closed = True
+
+
 class _KernelContinuation:
     """One original poll/finish iterator, context and reservation until exit."""
     def __init__(self, runner, occurrence, kernel, *, port=None, edge_id=None, allow_batch=True, reservation=None):
@@ -216,7 +312,7 @@ class _KernelContinuation:
             for record in self.results:
                 self.record = record
                 self.record_bytes = self.runner._peer.pending_record_bytes((record,))
-                self.runner._output(self.occurrence, record)
+                yield from self.runner._output_steps(self.occurrence, record)
                 yield 1
                 self.record = None
                 self.record_bytes = 0
@@ -457,6 +553,7 @@ class WorkerGraphRunner:
         self._read_batch = None
         self._active_delivery = None
         self._active_kernel = None
+        self._active_graph = None
         self._frame_metadata_bytes = None
         self._terminal_rows = 0
         self._terminal_bytes = 0
@@ -1047,6 +1144,7 @@ class WorkerGraphRunner:
                     or self.e._work_binding != self._work_binding or self._paused or self._storage_pause_id is not None
                     or self._sealed_cut is not None or self._inputs_sealed or self._cut_controls
                     or self.e._cancel_event.is_set() or self._queue or self._replaying_checkpoint
+                    or getattr(self, '_active_graph', None) is not None
                     or getattr(self, '_active_delivery', None) is not None
                     or getattr(self, '_active_kernel', None) is not None
                     or self._direct_context is None
@@ -1524,6 +1622,7 @@ class WorkerGraphRunner:
             return False
         try:
             if (self._active_finishes or getattr(self, '_delivery_blocks', None)
+                    or getattr(self, '_active_graph', None) is not None
                     or getattr(self, '_active_delivery', None) is not None
                     or getattr(self, '_active_kernel', None) is not None
                     or any(kernel.physical_calls_pending for kernel in self.e._kernels.values())):
@@ -1561,6 +1660,7 @@ class WorkerGraphRunner:
                 deadline_ms=deadline_ms, drain_only=True, _deadline=deadline)
         self._flush_delivery_blocks(reason='pause')
         if (not self._active_finishes and self._read_batch is None
+                and getattr(self, '_active_graph', None) is None
                 and getattr(self, '_active_delivery', None) is None
                 and getattr(self, '_active_kernel', None) is None
                 and not any(kernel.physical_calls_pending for kernel in self.e._kernels.values())):
@@ -2173,7 +2273,8 @@ class WorkerGraphRunner:
 
     def _whole_drained(self):
         if (getattr(self, '_delivery_blocks', None) or getattr(self, '_active_delivery', None) is not None
-                or getattr(self, '_active_kernel', None) is not None):
+                or getattr(self, '_active_kernel', None) is not None
+                or getattr(self, '_active_graph', None) is not None):
             return False
         if self._work_binding is not None and self._work_binding[0].chunk is not None:
             return (not self.e._cancel_event.is_set() and self._finite_input.chunk_eof
@@ -2269,7 +2370,43 @@ class WorkerGraphRunner:
             self._dirty_metrics.discard(occ)
         self._metrics_at = time.monotonic()
 
+    def _graph_steps(self, record, iterator_factory):
+        if getattr(self, '_active_graph', None) is not None:
+            raise DataflowError('CAPACITY_PENDING', 'Original graph call stack is still active')
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        self._frame_call(admit_workspace, 4096, self.bounds)
+        owner = self._active_graph = _GraphContinuation(self, record)
+        primary = None
+        try:
+            owner.iterator = iterator_factory(owner)
+            while True:
+                self.services.check_stop()
+                try:
+                    count = owner.context.run(next, owner.iterator)
+                except StopIteration:
+                    break
+                yield count
+        except BaseException as error:
+            primary = error
+            raise
+        finally:
+            try:
+                owner.close()
+            except BaseException as cleanup:
+                if primary is None or isinstance(primary, GeneratorExit):
+                    raise
+                primary.add_note(f'Original graph call cleanup remains pending: {cleanup!r}')
+            else:
+                self._active_graph = None
+
     def _output(self, occurrence, record):
+        for _ in self._output_steps(occurrence, record):
+            pass
+
+    def _output_steps(self, occurrence, record):
+        yield from self._graph_steps(record, lambda owner: self._route_output_steps(occurrence, record, owner))
+
+    def _route_output_steps(self, occurrence, record, owner):
         if (self._direct_collection is not None
                 and occurrence == self._direct_collection[0]
                 and record.sequence >= self._direct_collection[1]):
@@ -2294,7 +2431,7 @@ class WorkerGraphRunner:
                 if edge.edge_id in self._closed_outputs:
                     continue
                 if edge.consumer in self.e._node_specs:
-                    self._push(edge.consumer, edge.input_port, record)
+                    yield from self._push_node_steps(edge.consumer, edge.input_port, record, owner)
                     continue
                 spec = self._exchange[edge.edge_id]
                 if self._work_binding is not None and self._work_binding[0].chunk is not None:
@@ -2499,6 +2636,9 @@ class WorkerGraphRunner:
                 retained += continuation.retained_bytes
                 if continuation.record is not None and any(value is continuation.record for value in args):
                     retained -= continuation.record_bytes
+            graph = getattr(self, '_active_graph', None)
+            if graph is not None:
+                retained += graph.retained_bytes(args)
             retained += getattr(self, '_arrow_output_metadata_bytes', 0)
             arrow_records = getattr(self, '_arrow_output_records', ())
             if arrow_records:
@@ -3328,11 +3468,11 @@ class WorkerGraphRunner:
                 self._frame_call(admit_workspace, 0, self.bounds)
                 if memory or consumed is None:
                     if reservations is None:
-                        self._push(edge.consumer, edge.input_port, record)
+                        yield from self._push_steps(edge.consumer, edge.input_port, record)
                     else:
                         from .checkpoint_window import growth_scope
                         with growth_scope(reservations[count]):
-                            self._push(edge.consumer, edge.input_port, record)
+                            yield from self._push_steps(edge.consumer, edge.input_port, record)
                 count += 1
                 logical_bytes += record.encoded_bytes
                 # The last row also verifies the decoder's actual EOF before
@@ -3577,100 +3717,139 @@ class WorkerGraphRunner:
             raise DataflowError('INVALID_CONTRACT', 'Unknown prepared transfer format')
 
     def _push(self, occ, port, record):
-        if occ in self._finished or occ in getattr(self, '_stopping_nodes', ()):
-            return
-        previous = self._enter_node(occ)
-        try:
-            self._push_node(occ, port, record)
-        finally:
-            self._leave_node(previous)
+        self._push_node(occ, port, record)
+
+    def _push_steps(self, occ, port, record):
+        yield from self._graph_steps(record, lambda owner: self._push_node_steps(occ, port, record, owner))
 
     def _note_input(self, occurrence, count):
         if self._track_input_progress:
             self._metrics[occurrence]['rows_input'] = self._next_metric(occurrence, 'rows_input', count)
 
     def _push_node(self, occ, port, record):
+        for _ in self._push_steps(occ, port, record):
+            pass
+
+    def _push_node_steps(self, occ, port, record, owner):
+        if occ in self._finished or occ in getattr(self, '_stopping_nodes', ()):
+            return
+        kernel = self.e._kernels.get((occ, self.partition))
+        frame = owner.retain(occ, record, kernel)
         self._note_input(occ, 1)
         self._dirty_metrics.add(occ)
         if (self._track_input_progress and self._observation_rows and self.e._node_specs[occ].kind == 'transform'
                 and self._metrics[occ]['rows_input'] % self._observation_rows == 0):
             self._send('progress', self._metrics_payload(occ))
         if self.e._node_specs[occ].kind == 'terminal':
-            if self._terminal_spec.kind == 'take_all':
-                maximum = self._terminal_spec.configuration['arguments']['max_rows']
-                if maximum is not None and self._terminal_rows >= maximum:
-                    # This partition alone proves global overflow. Keep the
-                    # restored prefix; do not decode/encode/spool the probe.
-                    # Cross-partition totals remain the driver's responsibility.
-                    raise ValueError(f'Dataset contains more than the take_all limit of {maximum} rows')
-            from demiflow.execution.contracts.record_codec import is_arrow_record
-            from demiflow.execution.storage.arrow_payload import batch_cache
-            if is_arrow_record(record):
-                # Actual worker delivery uses the transfer codec directly.
-                # Authenticate and bind the shared payload before accepting its
-                # row bytes/schema into terminal state, even for co-location.
-                batch_cache(self.services.store, self.bounds, assignment=getattr(self.services, 'assignment', None)).locate(record)
-            elif record.inline is None and self._terminal_spec.configuration.get('input_carrier') == 'stored_typed_row.v1':
-                # Only the sealed pure-join carrier may defer hydration to the
-                # native driver. Authenticate the complete original payload
-                # before this worker ACKs its compact Record metadata.
-                ref = record.payload_ref
-                if (ref.media_type != 'application/octet-stream'
-                        or ref.size_bytes != record.encoded_bytes
-                        or not 0 <= ref.size_bytes <= self.bounds.max_row_bytes):
-                    raise DataflowError('CORRUPT_ARTIFACT', 'stored terminal row differs from its sealed payload bound')
-                chunks = self.services.store.read(ref, max_bytes=self.bounds.max_row_bytes, chunk_bytes=4096)
-                chunk = None
-                try:
-                    for chunk in chunks:
-                        self.services.check_stop()
-                finally:
-                    chunks.close()
-                del chunk
-            elif record.inline is None:
-                from demiflow.execution.contracts.dataflow import clone_record
-                from demiflow.execution.storage.streams import materialize_row as _materialize_row
-                from demiflow.execution.contracts.record_codec import row_bytes as _row_bytes
-                row = _materialize_row(record, store=self.services.store, bounds=self.services.bounds, assignment=getattr(self.services, 'assignment', None))
-                record = clone_record(record, inline=row, payload_ref=None,
-                    encoded_bytes=_row_bytes(row, max_bytes=self.bounds.max_row_bytes))
-            if self._limit is not None and self._terminal_rows >= self._limit:
-                return
-            next_output = self._next_metric(occ, 'rows_output', 1)
-            if record.inline is not None and not isinstance(record.inline, Mapping):
-                # Unknown columns alone do not prove a value collection: a
-                # historical payload_ref can also defer table metadata.
-                self._terminal_non_mapping_values = True
-                self._terminal_columns = self._terminal_schema_ref = None
-                self._terminal_blocks.retain_columns(None)
-            elif self._terminal_columns is None and not self._terminal_non_mapping_values:
-                if isinstance(record.inline, Mapping):
-                    self._set_terminal_columns(record.inline, row=record.inline, sort=True)
-                elif record.schema_ref is not None:
-                    from demiflow.execution.storage.record_schema import RecordSchemas
-                    self._set_terminal_columns(RecordSchemas(self.services).read(record.schema_ref), schema=True)
-            raw = self._frame_call(encode_document, record, self.bounds)
-            size, chunks = self._frame_call(frame_parts, record, self.bounds, raw=raw)
-            if self._terminal_bytes + size > self.bounds.max_spill_bytes:
-                raise DataflowError('BUDGET_EXCEEDED', 'terminal durable spool exceeds disk bound')
-            self._terminal_blocks.append_parts(record, chunks, size=size)
-            self._terminal_bytes += size
-            self._terminal_rows += 1
-            self._metrics[occ]['rows_output'] = next_output
-            if (self._work_binding[0].chunk is None
-                    and self._terminal_spec.kind in ('take', 'take_all', 'iter_rows', 'iter_batches')):
-                self._publish(record, validated_raw=raw)
-            del raw
-            if self._limit is not None and self._terminal_rows >= self._limit:
+            previous = self._enter_node(occ)
+            try:
+                self._accept_terminal_record(occ, record)
+            finally:
+                self._leave_node(previous)
+            frame.close()
+            owner.frames.remove(frame)
+            if frame.finish_requested:
                 self._finish_node(occ)
+            if frame.inputs_requested:
                 self._close_inputs(occ)
+            yield 1
             return
-        kernel = self.e._kernels[(occ, self.partition)]
-        for out in self._business_results(occ, kernel, kernel.push(port, record)):
-            self._output(occ, out)
-        if kernel._spec.kind == 'LimitOp' and kernel._emitted >= kernel._spec.configuration['limit']:
+        frame.raw = kernel.push(port, record)
+        frame.results = self._business_results(occ, kernel, frame.raw)
+        while True:
+            previous = self._enter_node(occ)
+            try:
+                out = next(frame.results)
+            except StopIteration:
+                break
+            finally:
+                self._leave_node(previous)
+            frame.output = out
+            yield from self._route_output_steps(occ, out, owner)
+            yield 1
+            frame.output = None
+            del out
+            if occ in self._finished or occ in getattr(self, '_stopping_nodes', ()):
+                break
+        frame.close()
+        owner.frames.remove(frame)
+        if (frame.finish_requested
+                or kernel._spec.kind == 'LimitOp' and kernel._emitted >= kernel._spec.configuration['limit']):
+            self._finish_node(occ)
+            frame.inputs_requested = True
+        if frame.inputs_requested:
+            self._close_inputs(occ)
+
+    def _accept_terminal_record(self, occ, record):
+        if self._terminal_spec.kind == 'take_all':
+            maximum = self._terminal_spec.configuration['arguments']['max_rows']
+            if maximum is not None and self._terminal_rows >= maximum:
+                # This partition alone proves global overflow. Keep the
+                # restored prefix; do not decode/encode/spool the probe.
+                # Cross-partition totals remain the driver's responsibility.
+                raise ValueError(f'Dataset contains more than the take_all limit of {maximum} rows')
+        from demiflow.execution.contracts.record_codec import is_arrow_record
+        from demiflow.execution.storage.arrow_payload import batch_cache
+        if is_arrow_record(record):
+            # Actual worker delivery uses the transfer codec directly.
+            # Authenticate and bind the shared payload before accepting its
+            # row bytes/schema into terminal state, even for co-location.
+            batch_cache(self.services.store, self.bounds, assignment=getattr(self.services, 'assignment', None)).locate(record)
+        elif record.inline is None and self._terminal_spec.configuration.get('input_carrier') == 'stored_typed_row.v1':
+            # Only the sealed pure-join carrier may defer hydration to the
+            # native driver. Authenticate the complete original payload
+            # before this worker ACKs its compact Record metadata.
+            ref = record.payload_ref
+            if (ref.media_type != 'application/octet-stream'
+                    or ref.size_bytes != record.encoded_bytes
+                    or not 0 <= ref.size_bytes <= self.bounds.max_row_bytes):
+                raise DataflowError('CORRUPT_ARTIFACT', 'stored terminal row differs from its sealed payload bound')
+            chunks = self.services.store.read(ref, max_bytes=self.bounds.max_row_bytes, chunk_bytes=4096)
+            chunk = None
+            try:
+                for chunk in chunks:
+                    self.services.check_stop()
+            finally:
+                chunks.close()
+            del chunk
+        elif record.inline is None:
+            from demiflow.execution.contracts.dataflow import clone_record
+            from demiflow.execution.storage.streams import materialize_row as _materialize_row
+            from demiflow.execution.contracts.record_codec import row_bytes as _row_bytes
+            row = _materialize_row(record, store=self.services.store, bounds=self.services.bounds, assignment=getattr(self.services, 'assignment', None))
+            record = clone_record(record, inline=row, payload_ref=None,
+                encoded_bytes=_row_bytes(row, max_bytes=self.bounds.max_row_bytes))
+        if self._limit is not None and self._terminal_rows >= self._limit:
+            return
+        next_output = self._next_metric(occ, 'rows_output', 1)
+        if record.inline is not None and not isinstance(record.inline, Mapping):
+            # Unknown columns alone do not prove a value collection: a
+            # historical payload_ref can also defer table metadata.
+            self._terminal_non_mapping_values = True
+            self._terminal_columns = self._terminal_schema_ref = None
+            self._terminal_blocks.retain_columns(None)
+        elif self._terminal_columns is None and not self._terminal_non_mapping_values:
+            if isinstance(record.inline, Mapping):
+                self._set_terminal_columns(record.inline, row=record.inline, sort=True)
+            elif record.schema_ref is not None:
+                from demiflow.execution.storage.record_schema import RecordSchemas
+                self._set_terminal_columns(RecordSchemas(self.services).read(record.schema_ref), schema=True)
+        raw = self._frame_call(encode_document, record, self.bounds)
+        size, chunks = self._frame_call(frame_parts, record, self.bounds, raw=raw)
+        if self._terminal_bytes + size > self.bounds.max_spill_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'terminal durable spool exceeds disk bound')
+        self._terminal_blocks.append_parts(record, chunks, size=size)
+        self._terminal_bytes += size
+        self._terminal_rows += 1
+        self._metrics[occ]['rows_output'] = next_output
+        if (self._work_binding[0].chunk is None
+                and self._terminal_spec.kind in ('take', 'take_all', 'iter_rows', 'iter_batches')):
+            self._publish(record, validated_raw=raw)
+        del raw
+        if self._limit is not None and self._terminal_rows >= self._limit:
             self._finish_node(occ)
             self._close_inputs(occ)
+        return
 
     def _close_inputs(self, occurrence):
         active = getattr(self, '_active_outputs', {}).get(occurrence)
@@ -3678,6 +3857,12 @@ class WorkerGraphRunner:
             active[1] = True
             self._frame_metadata_bytes = None
             return
+        graph = getattr(self, '_active_graph', None)
+        if graph is not None:
+            for frame in reversed(graph.frames):
+                if frame.occurrence == occurrence:
+                    frame.inputs_requested = True
+                    return
         continuation = getattr(self, '_active_kernel', None)
         if continuation is not None and continuation.occurrence == occurrence:
             continuation.inputs_requested = True
@@ -4005,6 +4190,12 @@ class WorkerGraphRunner:
             active[0] = True
             self._frame_metadata_bytes = None
             return
+        graph = getattr(self, '_active_graph', None)
+        if graph is not None:
+            for frame in reversed(graph.frames):
+                if frame.occurrence == occurrence:
+                    frame.finish_requested = True
+                    return
         continuation = getattr(self, '_active_kernel', None)
         if continuation is not None and continuation.occurrence == occurrence:
             continuation.finish_requested = True
@@ -4329,6 +4520,10 @@ class WorkerGraphRunner:
                 return False
             return True
 
+        graph = getattr(self, '_active_graph', None)
+        if graph is not None and close(graph):
+            self._active_graph = None
+
         continuation = getattr(self, '_active_kernel', None)
         if continuation is not None and close(continuation):
             self._active_kernel = None
@@ -4353,7 +4548,8 @@ class WorkerGraphRunner:
         if self._join_probe is not None and close(self._join_probe[3]):
             self._join_probe_values = self._join_probe = None
         if (not self._active_finishes and getattr(self, '_active_delivery', None) is None
-                and getattr(self, '_active_kernel', None) is None):
+                and getattr(self, '_active_kernel', None) is None
+                and getattr(self, '_active_graph', None) is None):
             for name in ('_chunk_output', '_delivery_blocks'):
                 owner = getattr(self, name, None)
                 if owner is not None and close(owner):
@@ -4377,6 +4573,7 @@ class WorkerGraphRunner:
         terminal = getattr(self, '_terminal_blocks', None)
         if (not self._active_finishes and getattr(self, '_active_delivery', None) is None
                 and getattr(self, '_active_kernel', None) is None
+                and getattr(self, '_active_graph', None) is None
                 and not getattr(self, '_terminal_cleanup_closed', False)
                 and terminal is not None and close(terminal)):
             # Finite stream cleanup may still query this original terminal's

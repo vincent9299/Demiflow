@@ -30,7 +30,7 @@ def runner_for(kernel, svc):
     runner._frame_call = lambda function, *args, **kwargs: function(*args, **kwargs)
     runner._peer = NS(pending_record_bytes=lambda records: retained_records_bytes(records, svc.bounds))
     runner.rows = []
-    runner._output = lambda occurrence, record: runner.rows.append(record.inline)
+    runner._output_steps = lambda occurrence, record: (runner.rows.append(record.inline) or iter(()))
     return runner
 
 
@@ -121,7 +121,7 @@ def test_actual_step_keeps_reservation_and_failed_close_until_real_exit(tmp_path
             calls.append(GROWTH_RESERVATION.get())
             raise expected
         monkeypatch.setattr(kernel, 'poll', poll)
-        monkeypatch.setattr(runner, '_output', lambda *args: None)
+        monkeypatch.setattr(runner, '_output_steps', lambda *args: iter(()))
         runner._start_kernel(occurrence, kernel, reservation=reservation)
         owner = runner._active_kernel
         assert item.worker.step(max_records=1, deadline_ms=50).processed == 1
@@ -159,7 +159,8 @@ def test_actual_step_uses_one_deadline_and_fences_original_poll_binding(tmp_path
         def output(occurrence, record):
             rows.append(record.inline['v'])
             now[0] += .02
-        monkeypatch.setattr(runner, '_output', output)
+            return iter(())
+        monkeypatch.setattr(runner, '_output_steps', output)
         assert item.worker.step(max_records=8, deadline_ms=5).processed == 1
         owner = runner._active_kernel
         binding = runner._work_binding
@@ -190,7 +191,7 @@ def test_early_satisfaction_waits_for_original_poll_iterator_exit(tmp_path, monk
             finally:
                 closed.append(True)
         monkeypatch.setattr(kernel, 'poll', poll)
-        monkeypatch.setattr(runner, '_output', lambda occurrence, record: runner._finish_node(occurrence))
+        monkeypatch.setattr(runner, '_output_steps', lambda occurrence, record: (runner._finish_node(occurrence) or iter(())))
         assert item.worker.step(max_records=1, deadline_ms=50).processed == 1
         assert occurrence not in runner._finished and not closed
         assert item.worker.step(max_records=1, deadline_ms=50).processed == 0
@@ -215,7 +216,7 @@ def test_original_output_stop_preempts_a_suspended_unbounded_poll(tmp_path, monk
             finally:
                 closed.append(True)
         monkeypatch.setattr(kernel, 'poll', poll)
-        monkeypatch.setattr(runner, '_output', lambda occurrence, record: None)
+        monkeypatch.setattr(runner, '_output_steps', lambda occurrence, record: iter(()))
         assert item.worker.step(max_records=1, deadline_ms=50).processed == 1
         owner = runner._active_kernel
         output = item.assignment.outputs[0]

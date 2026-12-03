@@ -11,6 +11,9 @@ from test_runtime_v3_k import rec
 def runner():
     value = WorkerGraphRunner.__new__(WorkerGraphRunner)
     value._direct_collection = None
+    value.bounds = NS()
+    value.services = NS(check_stop=lambda: None)
+    value._frame_call = lambda *args, **kwargs: None
     value._metrics = {'producer': {'rows_output': 4}}
     value._dirty_metrics = set()
     value._outgoing = {'producer': tuple(NS(edge_id=name, consumer=name, input_port='main')
@@ -25,12 +28,13 @@ def test_partial_output_keeps_last_complete_progress_without_replaying_success(f
     value = runner()
     accepted = []
     primary = RuntimeError('original downstream error')
-    def push(occurrence, port, record):
+    def push(occurrence, port, record, owner):
         assert value._metrics['producer']['rows_output'] == 4
         if occurrence == fail_at:
             raise primary
         accepted.append((occurrence, record))
-    value._push = push
+        return iter(())
+    value._push_node_steps = push
     record = rec({'body': 'same original row'})
     with pytest.raises(RuntimeError) as error:
         value._output('producer', record)
@@ -42,9 +46,10 @@ def test_partial_output_keeps_last_complete_progress_without_replaying_success(f
 def test_success_marks_one_producer_record_after_all_fanout_acceptances():
     value = runner()
     seen = []
-    def push(occurrence, port, record):
+    def push(occurrence, port, record, owner):
         seen.append((occurrence, value._metrics['producer']['rows_output']))
-    value._push = push
+        return iter(())
+    value._push_node_steps = push
     value._output('producer', rec({'body': 'one record'}))
     assert seen == [('first', 4), ('second', 4)]
     assert value._metrics['producer']['rows_output'] == 5
@@ -54,7 +59,7 @@ def test_success_marks_one_producer_record_after_all_fanout_acceptances():
 def test_counter_overflow_rejects_before_any_downstream_effect():
     value = runner()
     value._metrics['producer']['rows_output'] = 2**63 - 1
-    value._push = lambda *a: pytest.fail('output escaped before counter preflight')
+    value._push_node_steps = lambda *a: pytest.fail('output escaped before counter preflight')
     with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
         value._output('producer', rec({'body': 'blocked'}))
     assert value._metrics['producer']['rows_output'] == 2**63 - 1
@@ -78,7 +83,7 @@ def test_nested_demand_completion_waits_for_original_fanout_boundary(failure):
     value._active_finishes = {}
     primary = RuntimeError('last output edge failed')
 
-    def push(occurrence, port, record):
+    def push(occurrence, port, record, owner):
         assert value._metrics['producer']['rows_output'] == 4
         if occurrence == 'first':
             value._finish_node('producer')
@@ -87,8 +92,9 @@ def test_nested_demand_completion_waits_for_original_fanout_boundary(failure):
         assert not events and not value._finished
         if occurrence == 'second' and failure:
             raise primary
+        return iter(())
 
-    value._push = push
+    value._push_node_steps = push
     if failure:
         with pytest.raises(RuntimeError) as error:
             value._output('producer', rec({'body': 'original'}))

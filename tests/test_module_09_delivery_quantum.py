@@ -40,11 +40,11 @@ def test_original_transfer_advances_one_row_without_early_ack_or_rebinding(tmp_p
     with delivery(tmp_path, monkeypatch) as (producer, consumer, command):
         runner = consumer.worker._runner
         current = ContextVar('original-delivery-context', default='other')
-        accepted, push = [], runner._push
+        accepted, push = [], runner._push_steps
         def record(*args):
             accepted.append((args[-1].record_id, current.get()))
             return push(*args)
-        monkeypatch.setattr(runner, '_push', record)
+        monkeypatch.setattr(runner, '_push_steps', record)
         token = current.set('original')
         try:
             assert consumer.worker.step(max_records=1, deadline_ms=50).processed == 1
@@ -70,11 +70,14 @@ def test_original_transfer_advances_one_row_without_early_ack_or_rebinding(tmp_p
         # out of the queue and its locator has been reduced to completion data.
         _send(consumer.worker, command)
         assert not runner._queue
-        for index in range(1, command['block']['row_count']):
+        for _ in range(3 * command['block']['row_count']):
+            if runner._active_delivery is None:
+                break
+            before = len(accepted)
             events.extend(_events(consumer))
             assert not any(e.kind == 'ack' and e.payload.get('admitted') for e in events)
             assert consumer.worker.step(max_records=1, deadline_ms=50).processed == 1
-            assert len(accepted) == index + 1
+            assert 0 <= len(accepted) - before <= 1
         events.extend(_events(consumer))
         assert len({key for key, _ in accepted}) == command['block']['row_count']
         assert {value for _, value in accepted} == {'original'}
@@ -92,19 +95,25 @@ def test_elapsed_delivery_row_does_not_enter_another_callback(tmp_path, monkeypa
         runner = consumer.worker._runner
         now = [time.monotonic()]
         monkeypatch.setattr(module, 'time', NS(monotonic=lambda: now[0]))
-        accepted, push = [], runner._push
+        accepted, push = [], runner._push_steps
         def record(*args):
-            result = push(*args)
             accepted.append(args[-1].record_id)
-            now[0] += .02
-            return result
-        monkeypatch.setattr(runner, '_push', record)
+            for count in push(*args):
+                now[0] += .02
+                yield count
+        monkeypatch.setattr(runner, '_push_steps', record)
         assert consumer.worker.step(max_records=8, deadline_ms=5).processed == 1
         assert len(accepted) == 1 and runner._active_delivery is not None
         # Resume the real owner; do not create a second decode or callback.
-        for _ in range(command['block']['row_count'] - 1):
-            assert consumer.worker.step(max_records=8, deadline_ms=5).processed == 1
+        for _ in range(3 * command['block']['row_count']):
+            if runner._active_delivery is None:
+                break
+            before = len(accepted)
+            result = consumer.worker.step(max_records=8, deadline_ms=5)
+            assert 1 <= result.processed <= 2
+            assert 0 <= len(accepted) - before <= 1
         assert runner._active_delivery is None
+        assert len(accepted) == command['block']['row_count']
 
 
 def test_failed_decoder_close_keeps_real_owner_and_primary_error_until_retry(tmp_path, monkeypatch):
@@ -121,9 +130,10 @@ def test_failed_decoder_close_keeps_real_owner_and_primary_error_until_retry(tmp
                 original.close()
         owner.records = PendingClose()
         primary = ValueError('later original callback failed')
-        monkeypatch.setattr(runner, '_push', lambda *a: (_ for _ in ()).throw(primary))
+        monkeypatch.setattr(runner, '_push_steps', lambda *a: (_ for _ in ()).throw(primary))
         with pytest.raises(ValueError) as error:
-            consumer.worker.step(max_records=1, deadline_ms=50)
+            for _ in range(3):
+                consumer.worker.step(max_records=1, deadline_ms=50)
         assert error.value is primary and any('pending' in note for note in primary.__notes__)
         assert runner._active_delivery is owner and owner.records is not None
         assert owner.retained_bytes > 0 and not owner.closed
