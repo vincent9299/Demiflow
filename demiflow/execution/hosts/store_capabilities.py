@@ -99,6 +99,81 @@ def collector_host_id(binding, *, deadline):
     return host_id
 
 
+def owned_content_namespace(resource, *, deadline):
+    """Observe one original run object root and its already charged owner marker.
+
+    This is a physical observation only. The journal must separately authenticate
+    the original namespace registration, artifact and current material holders.
+    """
+    from collections.abc import Mapping
+    from .domain_probe import remaining
+    from ..storage.object_resources import object_namespace, owner_bytes
+    from ..contracts.recovery_contract import identifier
+    if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= 0:
+        raise DataflowError('INVALID_CONTRACT', 'Owned content needs its original finite deadline')
+    remaining(deadline)
+    if (not isinstance(resource, Mapping)
+            or set(resource) != {'root_id', 'logical_root', 'physical_root', 'run_id'}
+            or any(type(value) is not str for value in resource.values())):
+        raise DataflowError('INVALID_CONTRACT', 'Owned content requires its original namespace record')
+    identifier(resource['run_id'])
+    identifier(resource['root_id'])
+    path = Path(resource['physical_root'])
+    if (not path.is_absolute() or '..' in path.parts or len(path.parts) > 64
+            or len(str(path).encode()) > 4096 or str(path) != resource['physical_root']
+            or dict(resource) != object_namespace(resource['run_id'], resource['logical_root'])):
+        raise DataflowError('INVALID_CONTRACT', 'Owned content namespace differs from its original layout')
+    expected = owner_bytes(resource)
+    if len(expected) > 1024:
+        raise DataflowError('BUDGET_EXCEEDED', 'Owned content marker exceeds its original bound')
+
+    def open_root():
+        remaining(deadline)
+        parent = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for part in path.parts[1:]:
+                remaining(deadline)
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            return parent
+        except BaseException:
+            os.close(parent)
+            raise
+
+    def version(info):
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    root = open_root()
+    try:
+        held = os.fstat(root)
+        filesystem = os.fstatvfs(root).f_fsid
+        marker = os.open('.owner', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+        try:
+            before = os.fstat(marker)
+            if not stat.S_ISREG(before.st_mode) or before.st_size != len(expected):
+                raise DataflowError('FENCED', 'Owned content marker differs from its original owner')
+            raw = os.read(marker, len(expected) + 1)
+            if raw != expected or version(before) != version(os.fstat(marker)):
+                raise DataflowError('FENCED', 'Owned content marker changed during observation')
+            live = open_root()
+            try:
+                current = os.fstat(live)
+                named = os.stat('.owner', dir_fd=live, follow_symlinks=False)
+                if ((held.st_dev, held.st_ino) != (current.st_dev, current.st_ino)
+                        or os.fstatvfs(live).f_fsid != filesystem
+                        or not stat.S_ISREG(named.st_mode) or version(named) != version(before)):
+                    raise DataflowError('FENCED', 'Owned content namespace changed during observation')
+            finally:
+                os.close(live)
+            remaining(deadline)
+            return identity(['run-owned-sha256-domain-v1', dict(resource), filesystem, held.st_ino])
+        finally:
+            os.close(marker)
+    finally:
+        os.close(root)
+
+
 def store_reclamation_binding(store, *, provider):
     """Bind the actual v2 root to an explicit provider authorization.
 
