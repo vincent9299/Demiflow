@@ -626,9 +626,30 @@ class DriverJournalService:
                 self._drain_reply_waitable_locked()
 
     def _worker_allocation(self, allocation_id):
+        from demiflow.resources.contracts import MAX_DOCUMENT_BYTES
+        from demiflow.execution.contracts.record_codec import admit_workspace, raw_workspace
+        maximum = min(MAX_DOCUMENT_BYTES, self._bounds.max_control_bytes, self._bounds.max_state_bytes)
         with self._journal._connection() as db:
-            return db.execute("SELECT cleanup, scope_id, document FROM resource_allocations WHERE allocation_id=?",
-                              (allocation_id,)).fetchone()
+            db.execute('BEGIN')
+            sizes = db.execute('SELECT typeof(document),length(CAST(document AS BLOB)),'
+                'typeof(cleanup),length(CAST(cleanup AS BLOB)),typeof(scope_id),length(CAST(scope_id AS BLOB)) '
+                'FROM resource_allocations WHERE allocation_id=?', (allocation_id,)).fetchone()
+            if sizes is None:
+                return None
+            if sizes[0] != 'text' or sizes[2] != 'text' or sizes[4] != 'text':
+                raise DataflowError('FENCED', 'Original worker allocation has invalid typed metadata')
+            if not all(type(size) is int and 0 < size <= maximum for size in sizes[1::2]):
+                raise DataflowError('BUDGET_EXCEEDED', 'Original worker allocation exceeds its read bound')
+            raw_size = sum(sizes[1::2])
+            admit_workspace(4096 + 6 * raw_size, self._bounds)
+            valid = db.execute('SELECT CASE WHEN json_valid(document) THEN json_type(document) END '
+                               'FROM resource_allocations WHERE allocation_id=?', (allocation_id,)).fetchone()
+            if valid != ('object',):
+                raise DataflowError('FENCED', 'Original worker allocation is not a closed observation')
+            row = db.execute('SELECT cleanup, scope_id, document FROM resource_allocations WHERE allocation_id=?',
+                             (allocation_id,)).fetchone()
+            admit_workspace(4096 + 6 * raw_size + 3 * raw_workspace(row[2].encode(), typed=False), self._bounds)
+            return row
 
     def _worker_binding(self, allocation_id, *, db=None):
         from contextlib import nullcontext

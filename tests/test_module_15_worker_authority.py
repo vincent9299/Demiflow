@@ -55,3 +55,33 @@ def test_unbound_program_scratch_preserves_original_phase_birth_and_grant(tmp_pa
     finally:
         service._action.context.attempt = 1
         service.close(deadline_ms=1000)
+
+
+@pytest.mark.parametrize('document', [b'{}', '[]', '{', 'oversized'])
+def test_unproven_allocation_is_rejected_before_full_observation_fetch(tmp_path, document):
+    from demiflow.resources.contracts import MAX_DOCUMENT_BYTES
+    service, journal = _service(tmp_path)
+    try:
+        if document == 'oversized':
+            document = '{"unrelated":"' + 'x' * MAX_DOCUMENT_BYTES + '"}'
+        with journal.execution_guard('fence') as db:
+            db.execute('CREATE TABLE resource_allocations (allocation_id TEXT,cleanup TEXT,scope_id TEXT,document TEXT)')
+            db.execute('INSERT INTO resource_allocations VALUES (?,?,?,?)', ('a', 'CONFIRMED', 'scope', document))
+        # The SQL trace distinguishes metadata probes from the full text fetch.
+        statements = []
+        from contextlib import contextmanager
+        connection = journal._connection
+        @contextmanager
+        def observed():
+            with connection() as db:
+                db.set_trace_callback(statements.append)
+                yield db
+        journal._connection = observed
+        try:
+            with pytest.raises(DataflowError):
+                service._worker_allocation('a')
+            assert not any('SELECT cleanup, scope_id, document' in sql for sql in statements)
+        finally:
+            journal._connection = connection
+    finally:
+        service.close(deadline_ms=1000)
