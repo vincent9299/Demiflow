@@ -23,6 +23,24 @@ from demiflow.execution.sources import file_formats
 from demiflow.execution.sources import snapshots as source
 from test_runtime_v3_s import FakeStore, make_bounds, make_services, first_split, drain, source_policy
 
+# M09-M05-SOURCE-OPEN-OWNERSHIP-T1: this file's writer keeps every source
+# opening owner handed to register_opening and cleans it through that owner.
+_SOURCE_OPENINGS = []
+
+
+def register_opening(opening):
+    _SOURCE_OPENINGS.append(opening)
+
+
+@pytest.fixture(autouse=True)
+def _close_source_openings():
+    start = len(_SOURCE_OPENINGS)
+    yield
+    owners = _SOURCE_OPENINGS[start:]
+    del _SOURCE_OPENINGS[start:]
+    for owner in reversed(owners):
+        owner.close()
+
 
 def _hooks(peaks=None, holds=None, stop=None):
     return dict(admit=(peaks.append if peaks is not None else (lambda peak: None)),
@@ -41,7 +59,7 @@ def _reader(tmp_path, fmt, paths, options=None, *, bounds=None, check_stop=None)
     if check_stop is not None:
         from dataclasses import replace
         services = replace(services, check_stop=check_stop)
-    return source.open_source_reader(snapshot, split, cursor=None, services=services)
+    return source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
 
 
 def _rows(reader):

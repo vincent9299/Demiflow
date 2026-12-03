@@ -126,8 +126,15 @@ class SourceChunkReader:
     Worker's transport port; it does not create another source or executor.
     """
     def __init__(self, reader, split, *, split_ordinal, policy, services, put_peer=None,
-                 next_chunk_ordinal=0, consumed_through=-1, building=None, ready_refs=()):
+                 next_chunk_ordinal=0, consumed_through=-1, building=None, ready_refs=(),
+                 opening=None):
         from .source_readers import _BaseReader
+        # Cleanup state exists before any check, so a partially constructed
+        # wrapper adopted by its opening owner can always be closed.
+        self.reader, self._blocks, self._view = reader, None, None
+        self._closed, self._stopped, self._closed_owners = False, False, set()
+        if opening is not None:
+            opening._adopt_chunk(self)
         if (not isinstance(reader, _BaseReader) or type(policy) is not ChunkPolicy
                 or type(split_ordinal) is not int or not 0 <= split_ordinal < len(policy.source_split_ids)
                 or policy.source_split_ids[split_ordinal] != split.split_id
@@ -153,9 +160,9 @@ class SourceChunkReader:
         self.split_ordinal, self.next_chunk_ordinal = split_ordinal, next_chunk_ordinal
         self.consumed_through, self._put_peer = consumed_through, put_peer
         self._ready, self._unsent, self._ready_records = {}, [], {}
-        self._records, self._blocks, self._view = [], None, None
+        self._records = []
         self._rows = self._bytes = 0
-        self._start, self._closed = None, False
+        self._start = None
         self._source_eof = reader._eoi and next_chunk_ordinal > 0
         self._building_started_ms = None
         from demiflow.execution.contracts.record_codec import frame_storage_bound, _json_shape
@@ -265,7 +272,7 @@ class SourceChunkReader:
     def next_chunk(self, *, max_records, deadline_ms, flush=False,
                    before_source_read=None, after_source_accept=None):
         """Advance only admitted rows; yielding never changes durable membership."""
-        if self._closed:
+        if self._stopped:
             raise DataflowError('CANCELLED', 'Chunk source is closed')
         if (type(max_records) is not int or not 0 < max_records <= CONTROL_INT_MAX
                 or type(deadline_ms) is not int or deadline_ms <= 0 or type(flush) is not bool):
@@ -445,7 +452,7 @@ class SourceChunkReader:
 
     def advance_consumed(self, *, domain_id, split_ordinal, through_chunk_ordinal):
         """Mirror the original coordinator's contiguous actual release proof."""
-        if (self._closed or domain_id != self.policy.domain_id or split_ordinal != self.split_ordinal
+        if (self._stopped or domain_id != self.policy.domain_id or split_ordinal != self.split_ordinal
                 or type(through_chunk_ordinal) is not int or not 0 <= through_chunk_ordinal < self.next_chunk_ordinal
                 or any(ordinal <= through_chunk_ordinal for ordinal in self._ready)):
             raise DataflowError('FENCED', 'Source release is not an accepted original chunk prefix')
@@ -498,18 +505,26 @@ class SourceChunkReader:
         if not self.reader._chunk_setup_pending:
             self.reader.suspend_storage()
 
+    @property
+    def cleanup_complete(self) -> bool:
+        """True only after every owner of this wrapper finished its close."""
+        return self._closed
+
     def close(self):
-        """Stop reading; no peer, domain-slot or unresolved staging refund."""
+        """Stop reading; no peer, domain-slot or unresolved staging refund.
+
+        Reading stops at the first call. Each owner closes independently and
+        the first failure is raised after all of them ran; owners that closed
+        are not closed again, a failed one stays reachable with this wrapper's
+        local records, and a later close() retries only the failed owners.
+        """
         if self._closed:
             return
-        self._closed = True
-        # Each owner closes independently; the first failure is raised after
-        # all of them ran and local records are dropped either way.
+        self._stopped = True
         first = None
-        for close in (self.reader.close,
-                      getattr(self._blocks, 'close', None) if self._blocks is not None else None,
-                      getattr(self._view, 'close', None) if self._view is not None else None):
-            if close is None:
+        for name, owner in (('reader', self.reader), ('blocks', self._blocks), ('view', self._view)):
+            close = getattr(owner, 'close', None) if owner is not None else None
+            if close is None or name in self._closed_owners:
                 continue
             try:
                 close()
@@ -518,7 +533,10 @@ class SourceChunkReader:
                     first = error
                 else:
                     first.add_note('Additional source chunk close failed: ' + type(error).__name__)
-        self._records = []
-        self._ready_records.clear()
+                continue
+            self._closed_owners.add(name)
         if first is not None:
             raise first
+        self._records = []
+        self._ready_records = {}
+        self._closed = True

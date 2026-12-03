@@ -14,6 +14,24 @@ from demiflow.execution.sources.snapshots import plan_source_splits, open_source
 from demiflow.execution.sources.source_readers import TaskReader, IteratorReader, SqlReader, _block_rows
 from test_runtime_v3_c import bounds
 
+# M09-M05-SOURCE-OPEN-OWNERSHIP-T1: this file's writer keeps every source
+# opening owner handed to register_opening and cleans it through that owner.
+_SOURCE_OPENINGS = []
+
+
+def register_opening(opening):
+    _SOURCE_OPENINGS.append(opening)
+
+
+@pytest.fixture(autouse=True)
+def _close_source_openings():
+    start = len(_SOURCE_OPENINGS)
+    yield
+    owners = _SOURCE_OPENINGS[start:]
+    del _SOURCE_OPENINGS[start:]
+    for owner in reversed(owners):
+        owner.close()
+
 
 def task_rows(rows, trace):
     with open(trace, 'a') as stream:
@@ -56,13 +74,13 @@ def test_original_parallel_task_and_start_position_resume(tmp_path):
     source, snapshot, splits, services = setup(tmp_path, start=10)
     split = splits[1]
     assert split.locator['planning_parallelism'] == 2 and split.locator['task_count'] == 2
-    reader = open_source_reader(snapshot, split, cursor=None, services=services)
+    reader = open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     first = reader.next_record().record
     assert dict(first.inline) == {'partition': 1, 'row': 0}
     assert first.source_position['index'] == 10
     reader.close()
     cursor = SourceCursor(split.split_id, {'index': 11}, 1, False, None, ())
-    resumed = open_source_reader(snapshot, split, cursor=cursor, services=services)
+    resumed = open_source_reader(snapshot, split, cursor=cursor, services=services, register_opening=register_opening)
     assert dict(resumed.next_record().record.inline) == {'partition': 1, 'row': 1}
     assert resumed.next_record().status == 'eoi'
     resumed.close()
@@ -80,7 +98,7 @@ def test_changed_task_binding_and_short_resume_reject_before_unrelated_task(tmp_
     else:
         cursor = SourceCursor(splits[1].split_id, {'index': 3}, 3, False, None, ())
     with pytest.raises(DataflowError, match='SOURCE_CHANGED'):
-        open_source_reader(snapshot, splits[1], cursor=cursor, services=services)
+        open_source_reader(snapshot, splits[1], cursor=cursor, services=services, register_opening=register_opening)
     if change == 'past_eof':
         assert (tmp_path/'calls').read_text().splitlines() == ['open', 'close']
     else:
@@ -89,7 +107,7 @@ def test_changed_task_binding_and_short_resume_reject_before_unrelated_task(tmp_
 
 def test_task_limit_and_early_close_release_original_generator_once(tmp_path):
     _, snapshot, splits, services = setup(tmp_path, limit=1)
-    reader = open_source_reader(snapshot, splits[0], cursor=None, services=services)
+    reader = open_source_reader(snapshot, splits[0], cursor=None, services=services, register_opening=register_opening)
     assert reader.next_record().status == 'record'
     assert reader.next_record().status == 'eoi'
     reader.close(); reader.close()
@@ -104,13 +122,13 @@ def test_task_limit_and_early_close_release_original_generator_once(tmp_path):
 def test_none_is_invalid_and_counter_ceiling_precedes_user_pull(tmp_path, kind):
     _, snapshot, splits, services = setup(tmp_path, rows=(None, {'later':1}))
     if kind == 'task':
-        reader = open_source_reader(snapshot, splits[0], cursor=None, services=services)
+        reader = open_source_reader(snapshot, splits[0], cursor=None, services=services, register_opening=register_opening)
     else:
         plan = IterableSource(lambda: iter((None, {'later':1})))
         snapshot = SourceSnapshot('a'*64, 'iterable', {}, False, 'attempt_only', None)
         services.programs[snapshot.source_id] = NS(value=plan)
         split = plan_source_splits(snapshot, plan, target_partitions=1, bounds=services.bounds)[0]
-        reader = open_source_reader(snapshot, split, cursor=None, services=services)
+        reader = open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     try:
         with pytest.raises(DataflowError, match='null row'):
             reader.next_record()

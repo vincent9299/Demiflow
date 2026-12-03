@@ -17,6 +17,24 @@ from demiflow.execution.sources import source_readers as sr
 from demiflow.execution.sources.chunk_metadata import source_control_integer
 from test_runtime_v3_s import FakeStore, make_bounds, make_services, first_split, drain
 
+# M09-M05-SOURCE-OPEN-OWNERSHIP-T1: this file's writer keeps every source
+# opening owner handed to register_opening and cleans it through that owner.
+_SOURCE_OPENINGS = []
+
+
+def register_opening(opening):
+    _SOURCE_OPENINGS.append(opening)
+
+
+@pytest.fixture(autouse=True)
+def _close_source_openings():
+    start = len(_SOURCE_OPENINGS)
+    yield
+    owners = _SOURCE_OPENINGS[start:]
+    del _SOURCE_OPENINGS[start:]
+    for owner in reversed(owners):
+        owner.close()
+
 
 def _file(tmp_path, fmt, names_bodies, options=None):
     paths = []
@@ -72,7 +90,7 @@ def test_restored_cursor_with_illegal_counter_is_incompatible_history():
         object.__setattr__(cursor, 'offset', offset)
         object.__setattr__(cursor, 'next_sequence', sequence)
         with pytest.raises(DataflowError) as caught:
-            source.open_source_reader(snapshot, split, cursor=cursor, services=services)
+            source.open_source_reader(snapshot, split, cursor=cursor, services=services, register_opening=register_opening)
         assert caught.value.code == 'INCOMPATIBLE_HISTORY', offset
 
 
@@ -83,7 +101,7 @@ def test_range_bool_count_is_rejected_not_coerced():
 
 def test_range_advance_at_bound_fails_before_row_or_state_moves():
     plan, snapshot, split, services = _range()
-    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     reader._value = reader._end = CONTROL_INT_MAX
     assert reader._advance() is None  # proven end: no increment needed
     reader._value = CONTROL_INT_MAX - 1
@@ -98,7 +116,7 @@ def test_items_advance_proves_increment_before_reading():
     store = FakeStore()
     snapshot = source.snapshot_source(plan, action=NS(action_id='action'), store=store, bounds=make_bounds(), policy=source_policy())
     split = first_split(snapshot, plan)
-    reader = source.open_source_reader(snapshot, split, cursor=None, services=make_services(store, plan, snapshot.source_id))
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=make_services(store, plan, snapshot.source_id), register_opening=register_opening)
     reader._index, reader._end = CONTROL_INT_MAX, CONTROL_INT_MAX + 5
     read = []
     reader._iterator = iter(read)  # would raise StopIteration if consulted
@@ -115,11 +133,11 @@ def test_reader_verifies_only_its_split_file_on_the_descriptor_it_reads(tmp_path
         tmp_path, 'jsonl', [('a.jsonl', b'{"x":1}\n'), ('b.jsonl', b'{"x":2}\n')])
     # Changing the *other* split's file does not affect this worker.
     Path(paths[1]).write_bytes(b'{"x":99}\n')
-    reader = source.open_source_reader(snapshot, splits[0], cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, splits[0], cursor=None, services=services, register_opening=register_opening)
     assert [dict(r.inline) for r in drain(reader)] == [{'x': 1}]
     reader.close()
     with pytest.raises(DataflowError) as caught:
-        source.open_source_reader(snapshot, splits[1], cursor=None, services=services)
+        source.open_source_reader(snapshot, splits[1], cursor=None, services=services, register_opening=register_opening)
     assert caught.value.code == 'SOURCE_CHANGED'
 
 
@@ -127,7 +145,7 @@ def test_reader_verifies_only_its_split_file_on_the_descriptor_it_reads(tmp_path
                                       ('records', b'{"x":1}\n{"x":2}\n')])
 def test_change_while_reading_is_rejected_on_the_same_descriptor(tmp_path, fmt, body):
     plan, snapshot, splits, services, paths = _file(tmp_path, fmt, [('f.dat', body)])
-    reader = source.open_source_reader(snapshot, splits[0], cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, splits[0], cursor=None, services=services, register_opening=register_opening)
     stream = reader._input
     assert stream is not None and not stream.closed  # proven before any row
     # A rewrite after the proof changes the descriptor's version stamp.
@@ -144,7 +162,7 @@ def test_open_rejects_changed_content_before_returning(tmp_path):
     plan, snapshot, splits, services, paths = _file(tmp_path, 'jsonl', [('a.jsonl', b'{"x":1}\n')])
     Path(paths[0]).write_bytes(b'{"x":7}\n')
     with pytest.raises(DataflowError) as caught:
-        source.open_source_reader(snapshot, splits[0], cursor=None, services=services)
+        source.open_source_reader(snapshot, splits[0], cursor=None, services=services, register_opening=register_opening)
     assert caught.value.code == 'SOURCE_CHANGED'
 
 
@@ -174,7 +192,7 @@ def test_verify_source_snapshot_scopes_to_split_and_file_source_contents_is_gone
 
 def test_business_none_row_is_not_end_of_file(tmp_path, monkeypatch):
     plan, snapshot, splits, services, paths = _file(tmp_path, 'jsonl', [('a.jsonl', b'{"x":1}\n')])
-    reader = source.open_source_reader(snapshot, splits[0], cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, splits[0], cursor=None, services=services, register_opening=register_opening)
     reader._iter = iter([None])
     with pytest.raises(DataflowError, match='None row'):
         reader.next_record()
@@ -186,7 +204,7 @@ def test_business_none_row_is_not_end_of_file(tmp_path, monkeypatch):
 def _pending_cursor(tmp_path):
     plan, snapshot, splits, services, paths = _file(
         tmp_path, 'jsonl', [('a.jsonl', b'{"x":1}\n{"x":2}\n')])
-    reader = source.open_source_reader(snapshot, splits[0], cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, splits[0], cursor=None, services=services, register_opening=register_opening)
     reader.next_record()
     cursor = reader.snapshot()
     reader.close()
@@ -195,7 +213,7 @@ def _pending_cursor(tmp_path):
 
 def test_restored_pending_frame_replays_original_record(tmp_path):
     snapshot, split, services, cursor = _pending_cursor(tmp_path)
-    reader = source.open_source_reader(snapshot, split, cursor=cursor, services=services)
+    reader = source.open_source_reader(snapshot, split, cursor=cursor, services=services, register_opening=register_opening)
     first = reader.next_record().record
     assert first.sequence == 0 and dict(first.inline) == {'x': 1}
     assert [dict(r.inline) for r in drain(reader)] == [{'x': 2}]
@@ -206,7 +224,7 @@ def test_restored_pending_frame_with_wrong_sequence_is_incompatible(tmp_path):
     snapshot, split, services, cursor = _pending_cursor(tmp_path)
     shifted = replace(cursor, next_sequence=cursor.next_sequence + 1,
                       offset={'file_index': 0, 'record_index': 2})
-    reader = source.open_source_reader(snapshot, split, cursor=shifted, services=services)
+    reader = source.open_source_reader(snapshot, split, cursor=shifted, services=services, register_opening=register_opening)
     with pytest.raises(DataflowError) as caught:
         reader.next_record()
     assert caught.value.code == 'INCOMPATIBLE_HISTORY'
@@ -217,13 +235,15 @@ def test_more_pending_frames_than_saved_sequence_is_incompatible(tmp_path):
     snapshot, split, services, cursor = _pending_cursor(tmp_path)
     bad = replace(cursor, next_sequence=0, offset={'file_index': 0, 'record_index': 0})
     with pytest.raises(DataflowError) as caught:
-        source.open_source_reader(snapshot, split, cursor=bad, services=services)
+        source.open_source_reader(snapshot, split, cursor=bad, services=services, register_opening=register_opening)
     assert caught.value.code == 'INCOMPATIBLE_HISTORY'
 
 
 # -- R6 cleanup ----------------------------------------------------------------
 
 def test_literal_rows_close_runs_every_owner_and_keeps_first_error():
+    # M09-M05-SOURCE-OPEN-OWNERSHIP-2: every owner is attempted, the first error
+    # is raised, failed handles and their holding stay for a retried close.
     from demiflow.execution.sources.literal_source import LiteralRows, LiteralSourceReference
     rows = LiteralRows(NS(source_id='s'), LiteralSourceReference(1, 'd' * 64), services=NS(),
                        start=0, end=1, frame_call=None)
@@ -233,16 +253,21 @@ def test_literal_rows_close_runs_every_owner_and_keeps_first_error():
             self.name, self.error = name, error
         def close(self):
             closed.append(self.name)
-            if self.error:
-                raise self.error
-    rows._stream = Fails('stream', OSError('first'))
-    rows._segments = Fails('segments', ValueError('second'))
+            error, self.error = self.error, None
+            if error:
+                raise error
+    stream, segments = Fails('stream', OSError('first')), Fails('segments', ValueError('second'))
+    rows._stream, rows._segments = stream, segments
     rows._index_bytes = 7
     with pytest.raises(OSError, match='first') as caught:
         rows.close()
-    assert closed == ['stream', 'segments'] and rows._index_bytes == 0
-    assert any('ValueError' in note for note in caught.value.__notes__)
+    assert closed == ['stream', 'segments'] and rows._stream is stream and rows._segments is segments
+    assert any('ValueError' in note for note in caught.value.__notes__) and rows._index_bytes == 7
+    rows.close()  # retries exactly the two failed handles
+    assert closed == ['stream', 'segments', 'stream', 'segments']
+    assert rows._stream is None and rows._segments is None and rows._index_bytes == 0
     rows.close()  # idempotent
+    assert len(closed) == 4
 
 
 def test_literal_rows_reject_illegal_range():
@@ -257,20 +282,29 @@ def test_chunk_reader_close_continues_after_first_failure():
     from demiflow.execution.sources.chunk_reader import SourceChunkReader
     closed = []
     def closer(name, error=None):
+        state = [error]
         def close():
             closed.append(name)
-            if error:
-                raise error
+            failure, state[0] = state[0], None
+            if failure:
+                raise failure
         return NS(close=close)
     wrapper = SourceChunkReader.__new__(SourceChunkReader)
-    wrapper._closed = False
+    wrapper._closed, wrapper._stopped, wrapper._closed_owners = False, False, set()
     wrapper.reader = closer('reader', RuntimeError('reader'))
     wrapper._blocks = closer('blocks', ValueError('blocks'))
     wrapper._view = closer('view')
-    wrapper._records, wrapper._ready_records = [1], [2]
-    with pytest.raises(RuntimeError, match='reader'):
+    wrapper._records, wrapper._ready_records = [1], {0: 2}
+    with pytest.raises(RuntimeError, match='reader') as caught:
         wrapper.close()
-    assert closed == ['reader', 'blocks', 'view'] and wrapper._records == [] and not wrapper._ready_records
+    assert closed == ['reader', 'blocks', 'view'] and any('ValueError' in n for n in caught.value.__notes__)
+    # Reading stopped, cleanup not finished: failed owners and records stay.
+    assert wrapper._stopped and not wrapper.cleanup_complete and wrapper._records == [1]
+    wrapper.close()
+    assert closed == ['reader', 'blocks', 'view', 'reader', 'blocks']
+    assert wrapper.cleanup_complete and wrapper._records == [] and not wrapper._ready_records
+    wrapper.close()
+    assert len(closed) == 5
 
 
 # -- R7 Lance fixed positions ----------------------------------------------------

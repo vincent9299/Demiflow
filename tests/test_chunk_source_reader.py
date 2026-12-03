@@ -15,6 +15,24 @@ from demiflow.execution.exchange.dataflow_transport import PeerBuffers
 from test_runtime_v3_x import make_bounds
 from test_runtime_v3_artifact_accounting import store_fixture, consumed
 
+# M09-M05-SOURCE-OPEN-OWNERSHIP-T1: this file's writer keeps every source
+# opening owner handed to register_opening and cleans it through that owner.
+_SOURCE_OPENINGS = []
+
+
+def register_opening(opening):
+    _SOURCE_OPENINGS.append(opening)
+
+
+@pytest.fixture(autouse=True)
+def _close_source_openings():
+    start = len(_SOURCE_OPENINGS)
+    yield
+    owners = _SOURCE_OPENINGS[start:]
+    del _SOURCE_OPENINGS[start:]
+    for owner in reversed(owners):
+        owner.close()
+
 
 @contextmanager
 def memory_source(count, *, rows=2, window=2):
@@ -36,7 +54,7 @@ def memory_source(count, *, rows=2, window=2):
     def put(data, **kwargs):
         return peer.put(data, carriers=('local_ref',), deadline_ms=1000, **kwargs)
     reader = open_source_reader(snapshot, split, cursor=None, services=services,
-                                chunk_policy=policy, put_peer=put)
+                                chunk_policy=policy, put_peer=put, register_opening=register_opening)
     try:
         yield reader, peer
     finally:
@@ -168,7 +186,7 @@ def test_durable_source_first_write_uses_original_scope_and_complete_ready(tmp_p
             assignment_epoch=1, clock_ms=lambda: 0, check_stop=lambda: None,
             programs={snapshot.source_id: SimpleNamespace(value=RangeSource(8))},
             host_source_domains=next(host.source_domains for host in ex.services.hosts if host.host_id == 'local'))
-        reader = open_source_reader(snapshot, split, cursor=None, services=services, chunk_policy=cp)
+        reader = open_source_reader(snapshot, split, cursor=None, services=services, chunk_policy=cp, register_opening=register_opening)
         try:
             assert reader.reader._services.store._allocation_scope_id == scope
             if schema_on_open:
@@ -256,7 +274,7 @@ def test_nonempty_memory_capture_saves_actual_frames_and_restores_without_old_pe
             return new_peer.put(data, carriers=('local_ref',), deadline_ms=1000, **kwargs)
         restored = open_source_reader(reader.reader._snapshot, reader.split, cursor=cursor,
             services=services, chunk_policy=reader.policy, put_peer=put, next_chunk_ordinal=1,
-            building=building, ready_refs=(ref,))
+            building=building, ready_refs=(ref,), register_opening=register_opening)
         try:
             status, saved, _ = restored.next_chunk(max_records=20, deadline_ms=10)
             assert status == 'chunk' and saved == ready[0]
@@ -285,7 +303,7 @@ def test_full_window_or_unproved_frame_is_rejected_before_source_open(monkeypatc
             options.update(changes)
             with pytest.raises(DataflowError, match=message):
                 open_source_reader(reader.reader._snapshot, reader.split, cursor=None,
-                                   services=reader.services, **options)
+                                   services=reader.services, **options, register_opening=register_opening)
         assert opened == []
 
 

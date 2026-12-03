@@ -14,6 +14,24 @@ from demiflow.execution.sources import snapshots as source
 from demiflow.execution.sources import source_readers as sr
 from test_runtime_v3_s import FakeStore, make_bounds, make_services, first_split, drain, make_snapshot
 
+# M09-M05-SOURCE-OPEN-OWNERSHIP-T1: this file's writer keeps every source
+# opening owner handed to register_opening and cleans it through that owner.
+_SOURCE_OPENINGS = []
+
+
+def register_opening(opening):
+    _SOURCE_OPENINGS.append(opening)
+
+
+@pytest.fixture(autouse=True)
+def _close_source_openings():
+    start = len(_SOURCE_OPENINGS)
+    yield
+    owners = _SOURCE_OPENINGS[start:]
+    del _SOURCE_OPENINGS[start:]
+    for owner in reversed(owners):
+        owner.close()
+
 
 def _resplit(split, locator):
     return replace(split, locator=locator, split_id=identity([split.source_id, locator]))
@@ -73,9 +91,9 @@ def test_open_source_reader_runs_split_verification_for_file_kind(tmp_path):
     plan, snapshot, splits, services, paths = _file(tmp_path, [b'{"x":1}\n'])
     bad = _resplit(splits[0], {'file_index': 0, 'other': 1})
     with pytest.raises(DataflowError) as caught:
-        source.open_source_reader(snapshot, bad, cursor=None, services=services)
+        source.open_source_reader(snapshot, bad, cursor=None, services=services, register_opening=register_opening)
     assert caught.value.code == 'INCOMPATIBLE_HISTORY'
-    reader = source.open_source_reader(snapshot, splits[0], cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, splits[0], cursor=None, services=services, register_opening=register_opening)
     assert [dict(r.inline) for r in drain(reader)] == [{'x': 1}]
     reader.close()
 
@@ -97,7 +115,7 @@ def test_range_reader_rejects_plan_count_different_from_snapshot():
     split = first_split(snapshot, plan)
     services = make_services(store, RangeSource(9), snapshot.source_id)
     with pytest.raises(DataflowError) as caught:
-        source.open_source_reader(snapshot, split, cursor=None, services=services)
+        source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     assert caught.value.code == 'SOURCE_CHANGED'
 
 
@@ -108,7 +126,7 @@ def test_items_reader_rejects_plan_count_different_from_snapshot():
     split = first_split(snapshot, plan)
     services = make_services(store, ItemsSource([{'a': 1}, {'a': 2}, {'a': 3}]), snapshot.source_id)
     with pytest.raises(DataflowError) as caught:
-        source.open_source_reader(snapshot, split, cursor=None, services=services)
+        source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     assert caught.value.code == 'SOURCE_CHANGED'
 
 
@@ -126,7 +144,7 @@ def test_pending_refs_with_foreign_media_are_rejected_at_open(tmp_path):
     foreign = ArtifactRef('a' * 64, 1, 'test-store', 'a' * 64, 'application/octet-stream')
     cursor = SourceCursor(splits[0].split_id, {'file_index': 0, 'record_index': 1}, 1, False, None, (foreign,))
     with pytest.raises(DataflowError) as caught:
-        source.open_source_reader(snapshot, splits[0], cursor=cursor, services=services)
+        source.open_source_reader(snapshot, splits[0], cursor=cursor, services=services, register_opening=register_opening)
     assert caught.value.code == 'INCOMPATIBLE_HISTORY'
 
 
@@ -160,10 +178,10 @@ def test_binary_file_content_is_proven_before_open_returns(tmp_path):
     services = make_services(store, plan, snapshot.source_id)
     path.write_bytes(b'changed')
     with pytest.raises(DataflowError) as caught:
-        source.open_source_reader(snapshot, split, cursor=None, services=services)
+        source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     assert caught.value.code == 'SOURCE_CHANGED'
     path.write_bytes(b'payload')
-    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     assert reader._input is not None  # proven descriptor handed to read_binary_row
     assert [dict(r.inline)['bytes'] for r in drain(reader)] == [b'payload']
     reader.close()
@@ -217,7 +235,7 @@ def test_failed_setup_closes_reader_and_keeps_original_error(tmp_path):
 
 def test_chunk_wrapped_reader_refuses_whole_batch_scan():
     reader = sr.LanceReader.__new__(sr.LanceReader)
-    reader._closed, reader._opened, reader._chunk_services_base = False, True, None
+    reader._closed, reader._stopped, reader._opened, reader._chunk_services_base = False, False, True, None
     reader._chunk_wrapped, reader._eoi = True, False
     with pytest.raises(DataflowError, match='chunk boundary'):
         reader.next_arrow_batch(1, 1)
@@ -230,7 +248,7 @@ def test_d16_public_reader_ports_expose_contract_facts_without_private_access(tm
     store = FakeStore()
     snapshot = make_snapshot(plan, store)
     split = first_split(snapshot, plan)
-    reader = source.open_source_reader(snapshot, split, cursor=None, services=make_services(store, plan, snapshot.source_id))
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=make_services(store, plan, snapshot.source_id), register_opening=register_opening)
     calls = []
     reader.bind_frame_call(lambda function, *a, **k: calls.append(function))
     with pytest.raises(DataflowError):

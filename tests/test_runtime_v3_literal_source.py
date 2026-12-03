@@ -20,6 +20,24 @@ from demiflow.execution.contracts.recovery_contract import identity, RecoveryCon
 from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
 from test_runtime_v3_artifact_accounting import store_fixture
 
+# M09-M05-SOURCE-OPEN-OWNERSHIP-T1: this file's writer keeps every source
+# opening owner handed to register_opening and cleans it through that owner.
+_SOURCE_OPENINGS = []
+
+
+def register_opening(opening):
+    _SOURCE_OPENINGS.append(opening)
+
+
+@pytest.fixture(autouse=True)
+def _close_source_openings():
+    start = len(_SOURCE_OPENINGS)
+    yield
+    owners = _SOURCE_OPENINGS[start:]
+    del _SOURCE_OPENINGS[start:]
+    for owner in reversed(owners):
+        owner.close()
+
 
 def example(count=270):
     return tuple({'i': i, 'payload': bytes([i % 251]) * 280,
@@ -57,7 +75,7 @@ def test_small_literal_has_original_program_and_zero_data_artifacts(tmp_path):
         assert snapshot.manifest_ref is None and literal_reference(source,store._bounds) is None
         assert set(store._objects.iterdir())==before
         reader=open_source_reader(snapshot,plan_source_splits(snapshot,source,target_partitions=1,bounds=store._bounds)[0],cursor=None,
-            services=services_for(store,store._bounds,snapshot,source))
+            services=services_for(store,store._bounds,snapshot,source), register_opening=register_opening)
         assert read_all(reader)==[{'x':(b'raw',-0.0)}]
         reader.close()
 
@@ -91,14 +109,14 @@ def test_split_seek_and_original_cursor_resume_keep_typed_values_and_signed_zero
         splits=plan_source_splits(snapshot,source,target_partitions=3,bounds=bounds)
         actual=[]
         for split in splits:
-            reader=open_source_reader(snapshot,split,cursor=None,services=services)
+            reader=open_source_reader(snapshot,split,cursor=None,services=services, register_opening=register_opening)
             first=reader.next_record().record
             actual.append(thaw_record_value(first.inline))
             reader.acknowledge_output()
             cursor=reader.snapshot()
             reader.close()
             assert reader.retained_bytes==0
-            resumed=open_source_reader(snapshot,split,cursor=cursor,services=services)
+            resumed=open_source_reader(snapshot,split,cursor=cursor,services=services, register_opening=register_opening)
             actual.extend(read_all(resumed))
             resumed.close()
         assert actual==list(source.items)
@@ -114,7 +132,7 @@ def test_literal_reader_uses_real_worker_credit_and_releases_buffer_on_failure(t
         snapshot=snapshot_source(source,action=NS(action_id='literal-credit'),store=store,bounds=bounds)
         services=services_for(store,bounds,snapshot,literal_reference(source,bounds))
         split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds)[0]
-        reader=open_source_reader(snapshot,split,cursor=None,services=services)
+        reader=open_source_reader(snapshot,split,cursor=None,services=services, register_opening=register_opening)
         runner=WorkerGraphRunner.__new__(WorkerGraphRunner)
         from test_runtime_v3_finite_reader_credit import HeldState
         held=HeldState()
@@ -167,7 +185,7 @@ def test_materialized_literal_uses_original_handle_digest_and_declared_schema(tm
         assert snapshot.immutable_identity['handle_digest']==original==reference.items_digest
         services=services_for(store,bounds,snapshot,reference)
         split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds)[0]
-        reader=open_source_reader(snapshot,split,cursor=None,services=services)
+        reader=open_source_reader(snapshot,split,cursor=None,services=services, register_opening=register_opening)
         rows=[];schemas=[]
         while True:
             poll=reader.next_record()
@@ -275,7 +293,7 @@ def test_other_finished_split_pending_record_shares_original_worker_grant(tmp_pa
         snapshot=snapshot_source(source,action=NS(action_id='literal-peer-pending'),store=store,bounds=bounds)
         services=services_for(store,bounds,snapshot,literal_reference(source,bounds))
         splits=plan_source_splits(snapshot,source,target_partitions=4,bounds=bounds)
-        readers=[open_source_reader(snapshot,s,cursor=None,services=services) for s in splits]
+        readers=[open_source_reader(snapshot,s,cursor=None,services=services, register_opening=register_opening) for s in splits]
         runner=WorkerGraphRunner.__new__(WorkerGraphRunner)
         held=HeldState();runner.e=NS(_readers=dict(enumerate(readers)),_kernels={'held':held})
         runner.services,runner.bounds=services,bounds
@@ -307,12 +325,12 @@ def test_literal_pending_snapshot_replays_exact_original_record(tmp_path):
         snapshot=snapshot_source(source,action=NS(action_id='literal-pending'),store=store,bounds=bounds)
         services=services_for(store,bounds,snapshot,literal_reference(source,bounds))
         split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds)[0]
-        reader=open_source_reader(snapshot,split,cursor=None,services=services)
+        reader=open_source_reader(snapshot,split,cursor=None,services=services, register_opening=register_opening)
         first=reader.next_record().record
         cursor=reader.snapshot()  # No downstream acknowledgement happened.
         assert len(cursor.pending_refs)==1
         reader.close()
-        resumed=open_source_reader(snapshot,split,cursor=cursor,services=services)
+        resumed=open_source_reader(snapshot,split,cursor=cursor,services=services, register_opening=register_opening)
         try:
             replay=resumed.next_record().record
             assert replay.record_id==first.record_id and replay.sequence==first.sequence
@@ -350,7 +368,7 @@ def test_legacy_large_program_and_source_carriers_remain_readable(tmp_path,monke
         loaded=verify_dataflow_program(ref,expected_pin=pin,store=store,bounds=bounds)
         services=services_for(store,bounds,snapshot,loaded.value)
         split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds)[0]
-        reader=open_source_reader(snapshot,split,cursor=None,services=services)
+        reader=open_source_reader(snapshot,split,cursor=None,services=services, register_opening=register_opening)
         try:
             assert reader._literal_rows is None
             assert read_all(reader)==list(example())
@@ -371,7 +389,7 @@ def test_literal_leaf_is_authenticated_before_first_row(tmp_path):
         damaged=bytearray(path.read_bytes());damaged[-3]^=1;path.write_bytes(damaged)
         services=services_for(store,bounds,snapshot,literal_reference(source,bounds))
         split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds)[0]
-        reader=open_source_reader(snapshot,split,cursor=None,services=services)
+        reader=open_source_reader(snapshot,split,cursor=None,services=services, register_opening=register_opening)
         with pytest.raises(DataflowError,match='artifact bytes do not match its reference'):
             reader.next_record()
         assert reader._next_sequence==0 and reader.retained_bytes==0
@@ -388,7 +406,7 @@ def test_literal_root_authentication_failure_releases_manifest_workspace(tmp_pat
         snapshot=snapshot_source(source,action=NS(action_id='literal-root-credit'),store=store,bounds=bounds)
         services=services_for(store,bounds,snapshot,literal_reference(source,bounds))
         split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds)[0]
-        reader=open_source_reader(snapshot,split,cursor=None,services=services)
+        reader=open_source_reader(snapshot,split,cursor=None,services=services, register_opening=register_opening)
         runner=WorkerGraphRunner.__new__(WorkerGraphRunner)
         held=HeldState();runner.e=NS(_readers={'source':reader},_kernels={'held':held})
         runner.services,runner.bounds=services,bounds

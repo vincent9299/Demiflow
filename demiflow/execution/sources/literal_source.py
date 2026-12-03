@@ -308,16 +308,18 @@ class LiteralRows:
         first = None
         for name in ('_stream', '_segments'):
             handle = getattr(self, name)
-            setattr(self, name, None)
             if handle is None:
                 continue
             try:
                 handle.close()
             except BaseException as error:
+                # Keep the failed handle and its holding for a retried close.
                 if first is None:
                     first = error
                 else:
                     first.add_note('Additional literal source close failed: ' + type(error).__name__)
-        self._index_bytes = self._metadata_bytes = 0
+                continue
+            setattr(self, name, None)
         if first is not None:
             raise first
+        self._index_bytes = self._metadata_bytes = 0

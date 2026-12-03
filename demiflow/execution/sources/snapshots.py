@@ -1046,13 +1046,131 @@ def _resolve_reader(reader_symbol: str) -> type:
     return reader
 
 
+class SourceOpenOwnership:
+    """Local lifecycle owner of one ``open_source_reader`` call.
+
+    It is not a persisted DTO and grants no resource. ``open_source_reader``
+    hands it to the caller's ``register_opening`` exactly once, before any
+    source verification I/O, reader construction, first-chunk view or wrapper
+    side effect. It keeps every partially built object (reader, first-chunk
+    view store, partial wrapper) so the caller can always finish cleanup via
+    ``close()``, which retries only the parts still open. ``reader`` and
+    ``chunk_reader`` stay None until the open succeeded and they are installed.
+    """
+    __slots__ = ('_reader', '_chunk', '_views', '_done', '_installed', '_closed')
+
+    def __init__(self) -> None:
+        self._reader = None
+        self._chunk = None
+        self._views = []
+        self._done = set()
+        self._installed = False
+        self._closed = False
+
+    @property
+    def reader(self):
+        """The original reader once successfully opened, else None."""
+        return self._reader if self._installed else None
+
+    @property
+    def chunk_reader(self):
+        """The chunk wrapper once successfully installed, else None."""
+        return self._chunk if self._installed else None
+
+    @property
+    def cleanup_complete(self) -> bool:
+        return self._closed
+
+    def _adopt_reader(self, reader) -> None:
+        self._reader = reader
+
+    def _adopt_view(self, store) -> None:
+        self._views.append(store)
+
+    def _adopt_chunk(self, wrapper) -> None:
+        self._chunk = wrapper
+
+    def _install(self) -> None:
+        self._installed = True
+
+    def close(self) -> None:
+        """Stop and clean every owned object; retry only what is still open.
+
+        The wrapper (installed or partial) closes its reader, blocks and its
+        view; otherwise the reader closes alone. A first-chunk view store is
+        closed separately unless the closed wrapper already owned that same
+        object. The first error is raised after every part was attempted.
+        """
+        if self._closed:
+            return
+        first = None
+        owners = []
+        if self._chunk is not None:
+            owners.append(('chunk', self._chunk))
+        elif self._reader is not None:
+            owners.append(('reader', self._reader))
+        handled = ()
+        if self._chunk is not None:
+            handled = (getattr(self._chunk, '_view', None),)
+        for index, store in enumerate(self._views):
+            if not any(store is other for other in handled):
+                owners.append((('view', index), store))
+        for key, owner in owners:
+            if key in self._done:
+                continue
+            try:
+                owner.close()
+            except BaseException as error:
+                if first is None:
+                    first = error
+                else:
+                    first.add_note('Additional source open cleanup failed: ' + type(error).__name__)
+                continue
+            self._done.add(key)
+        if first is not None:
+            raise first
+        self._closed = True
+
+
 def open_source_reader(
     snapshot: SourceSnapshot, split: SourceSplit, *, cursor: SourceCursor | None,
-    services: RuntimeServices, chunk_policy=None, put_peer=None,
+    services: RuntimeServices, register_opening, chunk_policy=None, put_peer=None,
     next_chunk_ordinal=0, consumed_through=-1, building=None, ready_refs=(),
     restored_window=(), restore_frontier=None,
 ) -> SourceReader:
-    """Assemble the frozen reader from the single source registry, verified by domain."""
+    """Assemble the frozen reader from the single source registry, verified by domain.
+
+    ``register_opening`` receives this call's ``SourceOpenOwnership`` once,
+    before any side effect; if it raises, nothing is opened. On failure the
+    owner is closed once here and stays registered (and retryable) with the
+    caller when that cleanup itself failed.
+    """
+    if not callable(register_opening):
+        raise DataflowError('INVALID_CONTRACT', 'Source open requires its opening registration callback')
+    opening = SourceOpenOwnership()
+    register_opening(opening)
+    try:
+        result = _open_source_reader(snapshot, split, cursor=cursor, services=services,
+            opening=opening, chunk_policy=chunk_policy, put_peer=put_peer,
+            next_chunk_ordinal=next_chunk_ordinal, consumed_through=consumed_through,
+            building=building, ready_refs=ready_refs, restored_window=restored_window,
+            restore_frontier=restore_frontier)
+    except BaseException as error:
+        try:
+            opening.close()
+        except BaseException as cleanup:
+            error.add_note('Source open cleanup failed: ' + type(cleanup).__name__)
+        raise
+    opening._install()
+    return result
+
+
+def _open_source_reader(
+    snapshot, split, *, cursor, services, opening, chunk_policy, put_peer,
+    next_chunk_ordinal, consumed_through, building, ready_refs,
+    restored_window, restore_frontier,
+):
+    """Body of open_source_reader; every built object is adopted by ``opening``."""
     from demiflow.planning.dataflow_registry import source_registry
     from demiflow.execution.compiler_support.capabilities import validate_source_request_policy
     validate_source_request_policy(snapshot.immutable_identity.get('request_policy'))
@@ -1090,46 +1208,36 @@ def open_source_reader(
         raise DataflowError("INVALID_CONTRACT", f"no registered reader for kind: {snapshot.kind}")
     reader_class = _resolve_reader(definition.reader_symbol)
     reader = reader_class(snapshot, services=services)
+    opening._adopt_reader(reader)
     if chunk_policy is not None:
         from .chunk_reader import SourceChunkReader, source_chunk_view
         split_ordinal = chunk_policy.source_split_ids.index(split.split_id)
         full = (restore_frontier is not None and chunk_policy.handoff_mode == 'durable_incremental'
                 and next_chunk_ordinal - consumed_through - 1 >= chunk_policy.max_pending_chunks)
-        view = None
         if chunk_policy.handoff_mode == 'durable_incremental' and not full:
+            # The first chunk's scope is attached after scope authentication
+            # and before reader.open/_setup can write; the store is adopted
+            # at once, so a failing bind or open still leaves it closable.
             start = (building.start_cursor if building is not None else cursor or
                 SourceCursor(split.split_id, split.start_cursor, 0, False, None, ()))
             view = source_chunk_view(services, chunk_policy, split, split_ordinal=split_ordinal,
                                      chunk_ordinal=next_chunk_ordinal, start=start)
+            opening._adopt_view(view.store)
             reader.bind_chunk_services(view)
-        try:
-            if full:
-                reader.restore_chunk_position(split, cursor)
-            else:
-                reader.open(split, cursor)
-            return SourceChunkReader(reader, split, split_ordinal=split_ordinal,
-                policy=chunk_policy, services=services, put_peer=put_peer,
-                next_chunk_ordinal=next_chunk_ordinal, consumed_through=consumed_through,
-                building=building, ready_refs=ready_refs)
-        except BaseException as error:
-            for close in (reader.close, *((view.store.close,) if view is not None else ())):
-                try:
-                    close()
-                except BaseException as cleanup:
-                    error.add_note('Source open cleanup failed: ' + type(cleanup).__name__)
-            raise
-    try:
-        reader.open(split, cursor)
-    except BaseException as error:
-        try:
-            reader.close()
-        except BaseException as cleanup:
-            error.add_note('Source open cleanup failed: ' + type(cleanup).__name__)
-        raise
+        if full:
+            reader.restore_chunk_position(split, cursor)
+        else:
+            reader.open(split, cursor)
+        # The original work services stay the base for every later chunk.
+        return SourceChunkReader(reader, split, split_ordinal=split_ordinal,
+            policy=chunk_policy, services=services, put_peer=put_peer,
+            next_chunk_ordinal=next_chunk_ordinal, consumed_through=consumed_through,
+            building=building, ready_refs=ready_refs, opening=opening)
+    reader.open(split, cursor)
     return reader
 
 
 __all__ = [
-    "snapshot_source", "plan_source_splits", "open_source_reader",
+    "snapshot_source", "plan_source_splits", "open_source_reader", "SourceOpenOwnership",
     "verify_source_snapshot", "spool_record",
 ]
