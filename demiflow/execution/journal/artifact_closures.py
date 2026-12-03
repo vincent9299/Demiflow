@@ -24,6 +24,7 @@ def migrate(db):
             ('closure_schema', 'TEXT'), ('closure_role', 'TEXT'), ('closure_revision', 'INTEGER'),
             ('closure_version', 'TEXT'), ('closure_depth', 'INTEGER'), ('closure_state', 'TEXT'),
             ('expanded_count', 'INTEGER'), ('dependency_count', 'INTEGER'), ('closure_plan', 'TEXT'),
+            ('external_count', 'INTEGER'), ('external_dependencies', 'TEXT'),
             ('retirement', 'TEXT')):
         if name not in existing:
             db.execute('ALTER TABLE runtime_artifact_closures ADD COLUMN ' + name + ' ' + kind)
@@ -54,6 +55,13 @@ def complete(db, operation_id):
         return count == row[4]
     if row[0] != SCHEMA or row[1] != 'live' or count != row[2]:
         return False
+    if 'external_count' in {r[1] for r in db.execute('PRAGMA table_info(runtime_artifact_closures)')}:
+        external = db.execute('SELECT COALESCE(external_count,0), CASE WHEN external_dependencies IS NULL THEN 0 '
+            "WHEN json_valid(external_dependencies) AND json_type(external_dependencies)='array' "
+            'THEN json_array_length(external_dependencies) END FROM runtime_artifact_closures WHERE operation_id=?',
+            (operation_id,)).fetchone()
+        if external[0] != external[1]:
+            return False
     dependencies = db.execute('SELECT count(*),COALESCE(sum(CASE WHEN c.closure_schema=? '
         "AND c.closure_state='live' AND c.closure_revision=d.dependency_revision THEN 0 ELSE 1 END),0) "
         'FROM runtime_artifact_closure_dependencies d LEFT JOIN runtime_artifact_closures c '
@@ -108,6 +116,54 @@ def check_dependency(journal, db, proof):
         raise DataflowError('FENCED', 'Original closure dependency changed before registration')
     ref = proof['root']
     journal._require_artifact_not_reclaiming(db, ref.store_id, ref.digest)
+
+
+def _external_dependencies(trace, bounds, maximum):
+    """Close 14's actual persistent provider observations, never synthesize roots."""
+    from collections.abc import Mapping
+    from demiflow.execution.contracts.dataflow import ExternalContent
+    from demiflow.execution.contracts.dataflow_codec import encode_record_material_reference
+    values, encoded_size = {}, 2
+    byte_limit = min(bounds.max_control_bytes, bounds.max_state_bytes)
+    for fact in getattr(trace, 'external_dependencies', ()):
+        if (not isinstance(fact, Mapping) or set(fact) != {'reference', 'physical_version', 'role'}
+                or fact['role'] != 'material' or type(fact['reference']) is not ExternalContent
+                or fact['reference'].provider != 'local_sha256_v1'
+                or fact['reference'].retention != 'provider_persistent'):
+            raise DataflowError('FENCED', 'External closure lacks its original persistent provider observation')
+        ref, version = fact['reference'], fact['physical_version']
+        if (not isinstance(version, Mapping) or set(version) != {'dev', 'ino', 'size', 'mtime_ns', 'ctime_ns'}
+                or any(type(v) is not int or not 0 <= v < 2**63 for v in version.values())
+                or version['size'] != ref.size_bytes):
+            raise DataflowError('FENCED', 'External dependency lacks its actual bounded physical version')
+        reference = encode_record_material_reference(ref)
+        value = dict(reference=reference, physical_version=dict(version), role='material')
+        key = identity(reference)
+        if key in values and values[key] != value:
+            raise DataflowError('FENCED', 'External dependency changed its original physical version')
+        if key not in values:
+            encoded_size += len(document(value, byte_limit)) + 1
+            if encoded_size > byte_limit:
+                raise DataflowError('BUDGET_EXCEEDED', 'External dependencies exceed their original metadata bound')
+        values[key] = value
+        if len(values) > maximum:
+            raise DataflowError('BUDGET_EXCEEDED', 'External closure exceeds its original member bound')
+    result = [values[key] for key in sorted(values)]
+    document(result, min(bounds.max_control_bytes, bounds.max_state_bytes))
+    return result
+
+
+def _check_external(db, values, bounds):
+    from demiflow.execution.contracts.dataflow_codec import decode_record_material_reference
+    from .artifact_domains import _external_binding, _external_key, _external_maximum, _source
+    for value in values:
+        ref = decode_record_material_reference(value['reference'])
+        fact = _external_binding(db, _external_key(ref.provider, ref.domain), _external_maximum(bounds))
+        sealed = _source(db, fact['action_id'] + '-dataflow-sealed', bounds.max_control_bytes)
+        if (fact['proof'] != asdict(ref.domain) or fact['provider'] != ref.provider
+                or fact['store_identity']['store_id'] != ref.store_id
+                or sealed is None or identity(sealed) != fact['sealed_digest']):
+            raise DataflowError('FENCED', 'External dependency lost its original sealed provider provenance')
 
 
 def associate(journal, db, ref, *, owner, operation_id, allocation_scope_id, pending_commit_id):
@@ -218,17 +274,19 @@ def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bou
             return proof
         trace.walk(roots=(ref,) if role == 'material' else (),
                    evidence_roots=(ref,) if role == 'evidence' else (), reuse_verified=callback)
-        if getattr(trace, 'external_dependencies', ()):
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'External closure requires the original provider hold proof')
+        external = _external_dependencies(trace, bounds, maximum)
+        external_raw = document(external, min(bounds.max_control_bytes, bounds.max_state_bytes)).decode() if external else None
         entries = sorted({(part.store_id, part.digest, part.key, part.size_bytes) for part in trace.refs.values()})
         proofs = tuple(trace.reused_closures)
-        count = len(entries) + sum(p['member_count'] - 1 for p in proofs)
+        count = len(entries) + len(external) + sum(p['member_count'] - 1 for p in proofs)
         if not 1 <= count <= maximum or len(proofs) > maximum:
             raise DataflowError('BUDGET_EXCEEDED', 'Logical closure exceeds the original artifact bound')
         proof_document = [[p['closure_id'], p['revision'], p['members_digest']] for p in proofs]
         digest = identity(['typed-closure-members-v1', entries, sorted(proof_document)])
+        if external:
+            digest = identity(['typed-closure-members-v2', entries, sorted(proof_document), external])
         root_proof = next((p for p in proofs if p['root'] == ref and p['role'] == role), None)
-        if root_proof is not None and len(entries) == 1 and len(proofs) == 1:
+        if root_proof is not None and len(entries) == 1 and len(proofs) == 1 and not external:
             digest, count = root_proof['members_digest'], root_proof['member_count']
         version = trace.object_versions.get((ref.store_id, ref.key, ref.media_type))
         if root_proof is not None:
@@ -237,15 +295,16 @@ def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bou
         if any(value is None for value in trace.object_versions.values()):
             version = None  # A legacy descendant cannot become a reusable proof.
         plan = document([dict(p, root=asdict(p['root'])) for p in proofs], bounds.max_control_bytes).decode()
-        document([entries, proof_document], min(bounds.max_control_bytes, bounds.max_state_bytes))
+        document([entries, proof_document, external], min(bounds.max_control_bytes, bounds.max_state_bytes))
         with journal.execution_guard(fence) as db:
             journal._artifact_worker_origin(db, binding)
             complete_chunk(journal, db, scope_id=allocation_scope_id, context=context, origin=origin,
                            owner=owner, ref=ref, operation_id=operation_id, seal=False)
+            _check_external(db, external, bounds)
             expected = (raw, origin, digest, count, allocation_scope_id, role, version,
-                        trace.max_depth, len(entries), len(proofs))
+                        trace.max_depth, len(entries), len(proofs), len(external), external_raw)
             row = db.execute('SELECT root_document,worker_origin,members_digest,member_count,allocation_scope_id,'
-                'closure_role,closure_version,closure_depth,expanded_count,dependency_count '
+                'closure_role,closure_version,closure_depth,expanded_count,dependency_count,COALESCE(external_count,0),external_dependencies '
                 'FROM runtime_artifact_closures WHERE operation_id=?', (operation_id,)).fetchone()
             if row is not None and row != expected:
                 raise DataflowError('FENCED', 'Incomplete closure changed its immutable membership proof')
@@ -254,10 +313,14 @@ def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bou
                     raise DataflowError('BUDGET_EXCEEDED', 'Closure receipts exceed the original artifact bound')
                 db.execute('INSERT INTO runtime_artifact_closures(operation_id,store_id,digest,key,owner,root_document,'
                     'worker_origin,members_digest,member_count,status,allocation_scope_id,closure_schema,closure_role,'
-                    'closure_revision,closure_version,closure_depth,closure_state,expanded_count,dependency_count,closure_plan) '
-                    "VALUES (?,?,?,?,?,?,?,?,?,'registering',?,?,?,1,?,?,'registering',?,?,?)",
+                    'closure_revision,closure_version,closure_depth,closure_state,expanded_count,dependency_count,closure_plan,'
+                    'external_count,external_dependencies) '
+                    "VALUES (?,?,?,?,?,?,?,?,?,'registering',?,?,?,1,?,?,'registering',?,?,?,?,?)",
                     (operation_id, ref.store_id, ref.digest, ref.key, owner, raw, origin, digest, count,
-                     allocation_scope_id, SCHEMA, role, version, trace.max_depth, len(entries), len(proofs), plan))
+                     allocation_scope_id, SCHEMA, role, version, trace.max_depth, len(entries), len(proofs), plan,
+                     len(external), external_raw))
+            if external:
+                _index_bound(db, maximum)
         # Root guards are finite and outside SQL. A dependency hold established
         # here protects its immutable subtree while the remaining pages finish.
         for proof in proofs:
@@ -304,6 +367,7 @@ def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bou
                 _registering(db, operation_id)
                 for proof in proofs:
                     check_dependency(journal, db, proof)
+                _check_external(db, external, bounds)
                 journal._require_artifact_not_reclaiming(db, ref.store_id, ref.digest)
                 db.execute("UPDATE runtime_artifact_closures SET closure_state='live' WHERE operation_id=?", (operation_id,))
                 if not complete(db, operation_id):
@@ -328,6 +392,8 @@ def _index_bound(db, maximum):
     for table in ('runtime_artifact_closure_members', 'runtime_artifact_closure_dependencies', 'artifact_owner'):
         if db.execute('SELECT count(*) FROM ' + table).fetchone()[0] > maximum:
             raise DataflowError('BUDGET_EXCEEDED', 'Closure index exceeds the original artifact bound')
+    if db.execute('SELECT COALESCE(sum(external_count),0) FROM runtime_artifact_closures').fetchone()[0] > maximum:
+        raise DataflowError('BUDGET_EXCEEDED', 'External dependency relations exceed the original artifact bound')
 
 
 def _drop_member(db, operation_id, member):
@@ -402,7 +468,10 @@ def retirement_page(journal, db, operation_id):
             db.execute("UPDATE runtime_artifact_closures SET closure_state='retiring',"
                 "retirement=COALESCE(retirement,?) WHERE operation_id=? AND status='released'", (retirement, child))
     if not dependencies:
-        db.execute("UPDATE runtime_artifact_closures SET closure_state='retired' WHERE operation_id=?", (operation_id,))
+        # Persistent bytes remain with their original provider. Retiring this
+        # last relation grants no unlink and never refunds the challenge U.
+        db.execute("UPDATE runtime_artifact_closures SET closure_state='retired',external_count=0,"
+                   'external_dependencies=NULL WHERE operation_id=?', (operation_id,))
 
 
 def drain(journal, *, fence=None, deadline=None):
