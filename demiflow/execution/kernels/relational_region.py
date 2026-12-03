@@ -155,9 +155,9 @@ class RelationalRegionRuntime:
 
     def _ordered_groups(self, arena, chains, spec):
         from .relational import reduce_ordered_groups, batch_ordered_groups, admit_reducer
-        from .ordering import build_sort_runs, merge_sort_runs
+        from .ordering import build_sort_runs, merge_sort_runs, _release_runs
         from demiflow.operators.ordering import field_sort_key, reducer_sort_window as sort_window
-        from demiflow.operators.relational import group_key as group_key, group_key_values
+        from demiflow.operators.relational import group_key as group_key, group_key_values, group_key_row
         keys = tuple(spec.configuration['on'])
         if spec.kind == 'reduce':
             admit_reducer(spec,self.services,join_depth=self.plan.join_depth)
@@ -174,7 +174,7 @@ class RelationalRegionRuntime:
                         # SQL null never matches. A null-containing composite
                         # key has no join token; its other fields still sort.
                         row = arena.hydrate(RowReference(offset, header))
-                        keyrow = {key: row[key] for key in keys}
+                        keyrow = group_key_row(row, keys)
                         del row
                     rid = logical_work_record_id(self.services, 'region-sort-v1', self.plan.region_id, offset)
                     yield _output_record(rid, {'join_index': header[4]}, keyrow, offset, self.services)
@@ -185,8 +185,9 @@ class RelationalRegionRuntime:
             sort_run_bytes=window.run_bytes, sort_frame_bytes=window.frame_bytes,
             sort_read_chunk_bytes=window.read_chunk_bytes, sort_fan_in_limit=window.merge_fan_in)
         null_key = group_key(dict.fromkeys(keys), keys) if len(keys) == 1 else None
+        merged = merge_sort_runs(runs, spec=spec, services=self.services, window=window)
         def ordered():
-            for record in merge_sort_runs(runs, spec=spec, services=self.services, window=window):
+            for record in merged:
                 offset = record.sequence
                 header = arena.header(offset)
                 token = arena.key(offset, header)
@@ -206,4 +207,10 @@ class RelationalRegionRuntime:
                 yield from reduce_ordered_groups(rows, spec=spec, services=self.services,
                     memory_join_depth=self.plan.join_depth,retain=self.root.retain_reducer_peers)
         finally:
-            rows.close()
+            try:
+                rows.close()
+            finally:
+                try:
+                    merged.close()
+                finally:
+                    _release_runs(runs, self.services)

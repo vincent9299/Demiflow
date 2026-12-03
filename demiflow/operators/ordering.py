@@ -52,6 +52,7 @@ class SortWindow:
     merge_frame_multiplier: int = 3
     max_runs: int | None = None
     merge_reader_bytes: int | None = None
+    run_metadata_bytes: int | None = None
 
     def validate(self, bounds):
         values = (self.resident_bytes, self.run_bytes, self.frame_bytes,
@@ -66,13 +67,15 @@ class SortWindow:
         if (type(codec) is not int or codec < 1
                 or type(merge_codec) is not int or not 1 <= merge_codec <= codec
                 or type(self.merge_frame_multiplier) is not int or self.merge_frame_multiplier < 3
-                or self.max_runs is not None and (type(self.max_runs) is not int or self.max_runs < 1)):
+                or self.max_runs is not None and (type(self.max_runs) is not int or self.max_runs < 1)
+                or self.run_metadata_bytes is not None and (
+                    type(self.run_metadata_bytes) is not int or self.run_metadata_bytes < 1)):
             raise DataflowError('INVALID_CONTRACT', 'invalid sort codec/metadata subwindow')
         reader = (self.merge_fan_in * (self.merge_frame_multiplier * self.frame_bytes + self.read_chunk_bytes)
                   + 2 * self.frame_bytes if self.merge_reader_bytes is None else self.merge_reader_bytes)
         if type(reader) is not int or reader < self.frame_bytes:
             raise DataflowError('INVALID_CONTRACT', 'invalid measured merge reader subwindow')
-        if (self.resident_bytes > bounds.max_resident_bytes
+        if (self.resident_bytes + (self.run_metadata_bytes or 0) > bounds.max_resident_bytes
                 or self.frame_bytes > self.run_bytes
                 or self.read_chunk_bytes > min(1 << 20, bounds.max_row_bytes)
                 or self.merge_fan_in > min(MAX_SORT_MERGE_FAN_IN, bounds.max_open_files)
@@ -84,9 +87,12 @@ class SortWindow:
 def reducer_sort_window(bounds, *, key_only):
     row = bounds.max_row_bytes
     chunk = min(65536, max(1, row // 64))
-    return SortWindow(resident_bytes=8 * row, run_bytes=2 * row,
+    # Keep the original eight-row grant: one row for run descriptors, one
+    # for sorting, and six for codec work; merge readers share the latter seven.
+    return SortWindow(resident_bytes=7 * row, run_bytes=row,
         frame_bytes=max(1,(7 * row - 2 * chunk)//8), read_chunk_bytes=chunk,
-        merge_fan_in=2, key_only=key_only, merge_resident_bytes=7 * row)
+        merge_fan_in=2, key_only=key_only, merge_resident_bytes=7 * row,
+        run_metadata_bytes=row)
 
 
 def measured_reducer_sort_window(bounds, grant):
@@ -94,7 +100,8 @@ def measured_reducer_sort_window(bounds, grant):
     run, codec = max(1, grant // 8), max(1, 3 * grant // 8)
     return SortWindow(resident_bytes=max(run + codec, 7 * grant // 8), run_bytes=run, frame_bytes=run,
         read_chunk_bytes=min(4096, bounds.max_row_bytes, max(1, run // 16)), merge_fan_in=2,
-        key_only=False, merge_resident_bytes=2 * codec, codec_bytes=codec, merge_reader_bytes=codec)
+        key_only=False, merge_resident_bytes=2 * codec, codec_bytes=codec, merge_reader_bytes=codec,
+        run_metadata_bytes=max(1, grant // 8))
 
 
 SORT_FRAME_OVERHEAD = 256
@@ -308,7 +315,7 @@ class SortFrameReader:
 
 
 def build_sort_runs(records, *, bounds, window=None, input_size, prepare_frame,
-                    check_stop, write_run, release_runs, body_bytes=None):
+                    check_stop, write_run, release_runs, body_bytes=None, metadata_usage=None):
     """Original bounded run-sort over prepared frames and bound storage calls.
 
     The opaque retained input returned by prepare_frame stays alive until the
@@ -317,6 +324,8 @@ def build_sort_runs(records, *, bounds, window=None, input_size, prepare_frame,
     """
     if window is not None:
         window.validate(bounds)
+        if window.run_metadata_bytes is not None and metadata_usage is None:
+            raise _ordering_error('INVALID_CONTRACT', 'sort run metadata requires its original size projection')
     run_budget = bounds.max_resident_bytes if window is None else window.run_bytes
     if run_budget < 1:
         raise _ordering_error("RESOURCE_INFEASIBLE", "max_resident_bytes must be positive")
@@ -324,9 +333,10 @@ def build_sort_runs(records, *, bounds, window=None, input_size, prepare_frame,
     frames: list[tuple] = []
     used = 0
     spill_total = 0
+    unadopted = None
 
     def flush() -> None:
-        nonlocal frames, used, spill_total
+        nonlocal frames, used, spill_total, unadopted
         if not frames:
             return
         if window is not None and window.max_runs is not None and len(refs) >= window.max_runs:
@@ -335,7 +345,16 @@ def build_sort_runs(records, *, bounds, window=None, input_size, prepare_frame,
         total = sum(len(frame[2]) for frame in frames)
         if spill_total + total + (body_bytes() if body_bytes is not None else 0) > bounds.max_spill_bytes:
             raise _ordering_error("BUDGET_EXCEEDED", "sort spill exceeds max_spill_bytes", bytes=spill_total + total)
-        refs.append(write_run(frames))
+        unadopted = write_run(frames)
+        if window is not None and window.run_metadata_bytes is not None:
+            # Reserve a second measured reference set for merge output and
+            # list slots. Actual merge coexistence is checked again below.
+            # A fixed 4 KiB per tiny ArtifactRef was a count limit, not the
+            # resident size of these original immutable descriptors.
+            if 2 * metadata_usage((*refs, unadopted)) > window.run_metadata_bytes:
+                raise _ordering_error('BUDGET_EXCEEDED', 'sort run references exceed the metadata window')
+        refs.append(unadopted)
+        unadopted = None
         spill_total += total
         frames = []
         used = 0
@@ -364,7 +383,7 @@ def build_sort_runs(records, *, bounds, window=None, input_size, prepare_frame,
             del saved_record, record, key, prov, encoded
         flush()
     except BaseException:
-        release_runs(refs)
+        release_runs(refs if unadopted is None else (*refs, unadopted))
         raise
     return tuple(refs)
 
@@ -427,13 +446,13 @@ def sort_windows(bounds, grant):
         read_chunk_bytes=min(4096, bounds.max_row_bytes, max(1, run // 16)),
         merge_fan_in=min(MAX_SORT_MERGE_FAN_IN, bounds.max_open_files),
         codec_bytes=codec, merge_reader_bytes=codec, merge_resident_bytes=2 * codec,
-        max_runs=metadata // _SORT_RUN_METADATA_BYTES)
+        run_metadata_bytes=metadata)
     window.validate(bounds)
     return 7 * grant // 16, metadata, window
 
 def merge_sort_runs(runs, *, bounds, fan_in, final_fan_in, window,
                     body_bytes, check_stop, merge_frames, put_frames,
-                    release_run, owned, read_frames, ref_size):
+                    release_run, owned, read_frames, ref_size, metadata_usage=None):
     """Original finite fan-in passes over bound immutable runs.
 
     Inputs remain caller-owned; only successfully published intermediate runs
@@ -447,11 +466,19 @@ def merge_sort_runs(runs, *, bounds, fan_in, final_fan_in, window,
     if live > max_spill:
         raise _ordering_error("BUDGET_EXCEEDED", "live sort inputs exceed max_spill_bytes")
     current = tuple(runs)
+    def check_metadata(*values):
+        if window is not None and window.run_metadata_bytes is not None:
+            if metadata_usage is None:
+                raise _ordering_error('INVALID_CONTRACT', 'sort merge metadata requires its original size projection')
+            if metadata_usage((runs, current, owned, *values)) > window.run_metadata_bytes:
+                raise _ordering_error('BUDGET_EXCEEDED', 'sort merge references exceed the metadata window')
+    check_metadata()
     while len(current) > final_fan_in:
         merged: list = []
         for start in range(0, len(current), fan_in):
             check_stop()
             group = current[start:start + fan_in]
+            check_metadata(merged, group)
             if len(group) == 1:
                 merged.append(group[0])
                 continue
@@ -462,6 +489,7 @@ def merge_sort_runs(runs, *, bounds, fan_in, final_fan_in, window,
             with closing(merge_frames(group, window)) as output_frames:
                 ref = put_frames(output_frames, remaining)
             owned.append(ref)
+            check_metadata(merged, group, ref)
             merged.append(ref)
             live += ref_size(ref)
             for source in group:

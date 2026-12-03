@@ -261,6 +261,8 @@ def sort_with_body_references(records, *, spec, services, rows, window, retain, 
 def build_sort_runs(records, *, spec, services, window=None, key_for_record=None,
                     key_for_row=None, sort_keys=None, frame_for_record=None, body_bytes=None):
     """Bind partition values/codecs/storage to the original run-sort algorithm."""
+    if window is None:
+        _, _, window = sort_windows(services)
     bounds = services.bounds
     def prepare_frame(record, ordinal, published):
         if sort_keys is not None:
@@ -291,10 +293,12 @@ def build_sort_runs(records, *, spec, services, window=None, key_for_record=None
         return key,prov,encoded,saved_record
 
     from demiflow.operators.ordering import build_sort_runs as sort_runs
+    from demiflow.execution.contracts.record_codec import metadata_bytes
     return sort_runs(records,bounds=bounds,window=window,input_size=_input_row_bytes,
         prepare_frame=prepare_frame,check_stop=services.check_stop,
         write_run=lambda frames:_write_run(frames,services),
-        release_runs=lambda refs:_release_runs(refs,services),body_bytes=body_bytes)
+        release_runs=lambda refs:_release_runs(refs,services),body_bytes=body_bytes,
+        metadata_usage=metadata_bytes)
 
 
 def _merge_into(
@@ -313,6 +317,8 @@ def merge_sort_runs(
     window: SortWindow | None = None, restore_record=None, body_bytes=0,
 ) -> Iterator[Record]:
     """K010: finite fan-in multi-pass merge; releases only owned intermediates."""
+    if window is None:
+        _, _, window = sort_windows(services)
     if window is not None:
         window.validate(services.bounds)
     if not runs:
@@ -337,6 +343,7 @@ def merge_sort_runs(
                     encode_payload=_encode_payload, typed_shape=_typed_shape)
 
     from demiflow.operators.ordering import merge_sort_runs as merge_runs
+    from demiflow.execution.contracts.record_codec import metadata_bytes
     owned: list[ArtifactRef] = []
     frames = merge_runs(runs, bounds=services.bounds, fan_in=fan_in,
         final_fan_in=final_fan_in, window=window, body_bytes=body_bytes,
@@ -345,7 +352,8 @@ def merge_sort_runs(
             max_bytes=remaining, media_type=RECORD_MEDIA_TYPE),
         release_run=lambda ref: services.store.release(ref, owner='kernel-sort'),
         owned=owned, ref_size=lambda ref: ref.size_bytes,
-        read_frames=lambda refs, window: _merge_into(refs, services, window))
+        read_frames=lambda refs, window: _merge_into(refs, services, window),
+        metadata_usage=metadata_bytes)
     try:
         with closing(frames) as source_frames:
             for key, prov, rec_bytes in source_frames:

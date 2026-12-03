@@ -101,7 +101,7 @@ def test_algorithm_or_unknown_source_never_inherits_plain_repartition_proof():
 def test_sort_floor_is_for_execution_window_not_original_total_grant():
     spec, _, bounds, _ = setup()
     floor = sort_workspace_floor(bounds)
-    assert sort_windows(bounds, floor)[2].max_runs == 1
+    assert sort_windows(bounds, floor)[2].run_metadata_bytes == 4096
     with pytest.raises(DataflowError, match='run metadata'):
         sort_windows(bounds, floor - 1)
     windows = finite_spool_windows(spec, bounds=bounds, memory_bytes=2 * floor)

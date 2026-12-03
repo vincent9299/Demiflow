@@ -10,7 +10,22 @@ from demiflow.execution.operator_bindings.work import bind_tasks
 from demiflow.execution.worker.row_scope import RowScope, set_row_scope
 from test_embeddings import server
 from test_module_10_embedding_deadline import actor
-from test_runtime_v3_m import make_services
+from demiflow.execution.contracts.dataflow import RuntimeServices
+from test_runtime_v3_c import make as make_contract
+from test_runtime_v3_m import FakeDriverJournal, FakeStore, make_bounds
+
+
+def make_services():
+    """Current work services with no authority to read host source domains."""
+    store = FakeStore()
+    port = FakeDriverJournal(store)
+    bounds = make_bounds()
+    services = RuntimeServices(store=store, journal=port, bounds=bounds,
+        assignment=make_contract('WorkerAssignment', action_id='action-1',
+                                 fence='fence-1', bounds=bounds),
+        clock_ms=lambda: 0, check_stop=lambda: None, constants={}, programs={},
+        host_source_domains=())
+    return services, store, port
 
 
 @pytest.mark.asyncio

@@ -78,28 +78,33 @@ def exclude_keys(left, right, *, spec, services):
             order = source.scan_order(pos)
             yield _output_record(record.record_id, pos, {'ordinal':order, 'row_id':pos['row_id']},
                                  record.sequence, services, material_refs=record.material_refs)
+    from contextlib import ExitStack, closing
     from demiflow.operators.ordering import field_sort_key
-    runs = build_sort_runs(ids(), spec=spec, services=services,
-                           key_for_row=lambda row: field_sort_key(row, ('ordinal',), False))
-    ordered = merge_sort_runs(runs, spec=spec, services=services)
-    bulk = bool(spec.configuration.get('bulk_key_hydration'))
-    batch_rows = source.hydration_rows(bulk=bulk)
-    pending, sequence, budget = [], 0, _OutputBudget(spec, services, streaming=True)
-    def batches():
-        for record in ordered:
-            pending.append(record)
-            if len(pending) == batch_rows:
+    from .ordering import _release_runs
+    with ExitStack() as cleanup:
+        cleanup.callback(pairs.close)
+        runs = build_sort_runs(ids(), spec=spec, services=services,
+                               key_for_row=lambda row: field_sort_key(row, ('ordinal',), False))
+        cleanup.callback(_release_runs, runs, services)
+        ordered = cleanup.enter_context(closing(merge_sort_runs(runs, spec=spec, services=services)))
+        bulk = bool(spec.configuration.get('bulk_key_hydration'))
+        batch_rows = source.hydration_rows(bulk=bulk)
+        pending, sequence, budget = [], 0, _OutputBudget(spec, services, streaming=True)
+        def batches():
+            for record in ordered:
+                pending.append(record)
+                if len(pending) == batch_rows:
+                    yield pending
+                    pending.clear()
+            if pending:
                 yield pending
-                pending.clear()
-        if pending:
-            yield pending
 
-    for batch in batches():
-        for original, row in zip(batch, source.read_rows(
-                [r.source_position['row_id'] for r in batch], bulk=bulk), strict=True):
-            out = _output_record(_hash_id([spec.configuration['occurrence_id'],original.record_id]),
-                                 original.source_position, row, sequence, services,
-                                 material_refs=original.material_refs)
-            budget.charge(out)
-            sequence += 1
-            yield clone_record(out, schema_ref=schema_ref)
+        for batch in batches():
+            with closing(source.read_rows([r.source_position['row_id'] for r in batch], bulk=bulk)) as rows:
+                for original, row in zip(batch, rows, strict=True):
+                    out = _output_record(_hash_id([spec.configuration['occurrence_id'],original.record_id]),
+                                         original.source_position, row, sequence, services,
+                                         material_refs=original.material_refs)
+                    budget.charge(out)
+                    sequence += 1
+                    yield clone_record(out, schema_ref=schema_ref)
