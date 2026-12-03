@@ -71,7 +71,51 @@ def _decode_v3_assignment(config):
     return decode_wire(raw, type_name="WorkerAssignment", bounds=bounds)
 
 
-def _build_v3_executor(config, *, control, peer_bind_host, retain_executor=None):
+class _WorkerBuildOwner:
+    """Cleanup-only custody until the original physical executor exists."""
+    def __init__(self):
+        self.store = self.diagnostics = self.cache = None
+        self.assembling = True
+
+    @property
+    def pending(self):
+        return any(value is not None for value in (self.store, self.diagnostics, self.cache))
+
+    def transfer_to(self, executor):
+        executor._owned_services_cache = self.cache
+        self.store = self.diagnostics = self.cache = None
+        self.assembling = False
+
+    def close(self):
+        if self.assembling:
+            raise DataflowError('CAPACITY_PENDING', 'Original physical service assembly has not exited')
+        failures = []
+        for name in ('diagnostics', 'store'):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            try:
+                (value.buffer if name == 'diagnostics' else value).close()
+            except BaseException as error:
+                failures.append(error)
+            else:
+                setattr(self, name, None)
+        # A failed close can still use its original staged program files.
+        if not failures and self.cache is not None:
+            import shutil
+            try:
+                shutil.rmtree(self.cache)
+            except FileNotFoundError:
+                self.cache = None
+            else:
+                self.cache = None
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup('Original physical service assembly cleanup failed', failures)
+
+
+def _build_v3_executor(config, *, control, peer_bind_host, retain_executor=None, retain_build=None):
     """Assemble the unified v3 executor from a sealed launch payload (H027/B001/B002)."""
     from .dataflow_execution import DataflowWorkerExecutor
     assignment = _decode_v3_assignment(config)
@@ -93,32 +137,37 @@ def _build_v3_executor(config, *, control, peer_bind_host, retain_executor=None)
     if type(domains) is not list:
         raise DataflowError('INVALID_CONTRACT', 'Worker launch requires explicit source domains')
     domains = _validate_host_source_domains(tuple(domains), bounds=assignment.bounds)
-    cache_value = config.get("cache")
-    owned_cache = None
-    if cache_value is None:
-        owned_cache = tempfile.mkdtemp(prefix="demiflow-worker-cache-")
-        cache_value = owned_cache
-    cache = Path(cache_value)
-    # Every assignment owns its private code cache, including a configured
-    # run-local parent. No worker removes another worker's files.
-    owned_cache = Path(owned_cache) if owned_cache is not None else cache / assignment.lease.allocation_id
+    owner = _WorkerBuildOwner()
+    if retain_build is not None:
+        retain_build(owner)
     try:
+        cache_value = config.get('cache')
+        if cache_value is None:
+            cache = Path(tempfile.mkdtemp(prefix='demiflow-worker-cache-'))
+            owner.cache = cache
+        else:
+            cache = Path(cache_value)
+            owner.cache = cache / assignment.lease.allocation_id
         services = make_runtime_services(assignment, transport=transport, cache=cache,
-                                         peer_bind_host=peer_bind_host, host_source_domains=domains)
-    except BaseException:
-        import shutil
-        shutil.rmtree(owned_cache, ignore_errors=True)
+            peer_bind_host=peer_bind_host, host_source_domains=domains, _build_owner=owner)
+        owner.store, owner.diagnostics = services.store, getattr(services, 'diagnostics', None)
+        mailbox = config.get('mailbox')
+        if mailbox is None:
+            from demiflow.execution.worker.mailbox import ControlMailbox
+            mailbox = ControlMailbox(bounds=services.bounds, check_stop=services.check_stop)
+        executor = DataflowWorkerExecutor(services=services, mailbox=mailbox)
+        if retain_executor is not None:
+            retain_executor(executor)
+        owner.transfer_to(executor)
+        executor.load(assignment)
+        return executor
+    except BaseException as primary:
+        owner.assembling = False
+        try:
+            owner.close()
+        except BaseException as cleanup:
+            primary.add_note(f'Original physical service assembly cleanup remains pending: {cleanup!r}')
         raise
-    mailbox = config.get("mailbox")
-    if mailbox is None:
-        from demiflow.execution.worker.mailbox import ControlMailbox
-        mailbox = ControlMailbox(bounds=services.bounds, check_stop=services.check_stop)
-    executor = DataflowWorkerExecutor(services=services, mailbox=mailbox)
-    executor._owned_services_cache = Path(owned_cache) if owned_cache is not None else None
-    if retain_executor is not None:
-        retain_executor(executor)
-    executor.load(assignment)
-    return executor
 
 
 def validate_worker_launch(launch_spec):
@@ -158,6 +207,7 @@ class WorkerRuntime:
         self._v3_config = launch_spec.get("dataflow_v3")
         self._v3_executor = None
         self._v3_load_failed = False
+        self._v3_build_owner = None
         # v3 workers never open the driver RunJournal database; limits and
         # the code pin come from the sealed launch payload and are mandatory
         # (no silent empty default — finite-resource premise I08 / code-pin).
@@ -250,17 +300,25 @@ class WorkerRuntime:
     def _v3_ensure_executor(self):
         if getattr(self, '_v3_load_failed', False):
             raise DataflowError('FENCED', 'Original executor load failed; physical cleanup is required')
+        if getattr(self, '_v3_build_owner', None) is not None:
+            raise DataflowError('CAPACITY_PENDING', 'Original physical service assembly is still owned')
         if self._v3_executor is None:
+            def retain_build(owner):
+                self._v3_build_owner = owner
             def retain(executor):
                 # Publish the actual owner before any fallible load/cleanup.
                 # Later host close must still reach a partly loaded instance.
                 self._v3_executor = executor
             try:
                 self._v3_executor = _build_v3_executor(self._v3_config or {}, control=self._control,
-                    peer_bind_host=self._peer_bind_host, retain_executor=retain)
+                    peer_bind_host=self._peer_bind_host, retain_executor=retain, retain_build=retain_build)
             except BaseException:
                 self._v3_load_failed = True
                 raise
+            finally:
+                owner = getattr(self, '_v3_build_owner', None)
+                if owner is not None and not owner.assembling and not owner.pending:
+                    self._v3_build_owner = None
         return self._v3_executor
 
     def _verify(self, ref):
@@ -312,9 +370,15 @@ class WorkerRuntime:
 
     def close(self):
         self._admit_open = False
+        owner = getattr(self, '_v3_build_owner', None)
+        if owner is not None and owner.assembling:
+            raise DataflowError('CAPACITY_PENDING', 'Original physical service assembly has not exited')
         if self._v3_executor is not None:
             self._v3_executor.close()
             self._v3_executor = None
+        if owner is not None:
+            owner.close()
+            self._v3_build_owner = None
 
     def activate_assignment(self, assignment: "WorkerAssignment") -> None:
         from demiflow.execution.contracts.worker import make_worker_control_assignment
@@ -414,9 +478,11 @@ class WorkerRuntime:
             self._v3_executor.cancel(reason, deadline_ms=deadline_ms)
 
     def execution_assigned(self):
-        return self._v3_executor is not None
+        return self._v3_executor is not None or getattr(self, '_v3_build_owner', None) is not None
 
     def execution_closed(self, *, default=False):
+        if getattr(self, '_v3_build_owner', None) is not None:
+            return False
         if self._v3_executor is None:
             return default
         return bool(getattr(self._v3_executor, '_closed', False))
@@ -493,7 +559,14 @@ def _validate_host_source_domains(domains, *, bounds):
 
 def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTransport",
                           cache: Path, host_source_domains: tuple[str, ...],
-                          peer_bind_host: str = "127.0.0.1") -> RuntimeServices:
+                          peer_bind_host: str = "127.0.0.1", _build_owner=None) -> RuntimeServices:
+    """Construct services for one authenticated physical assignment.
+
+    Host domains and the shared store come from the original launch. The
+    production builder supplies its cleanup owner before this function acquires
+    a private store, so failed construction remains reachable by host close.
+    The returned services transfer to that same physical executor.
+    """
     if not isinstance(assignment, WorkerAssignment):
         raise DataflowError("INVALID_CONTRACT", "assignment must be a WorkerAssignment")
     bounds = assignment.bounds
@@ -510,6 +583,8 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
         raise DataflowError("INVALID_CONTRACT", "assignment artifacts belong to another store domain")
     store = RunArtifactStore(root=shared_store.root, store_id=store_id, journal=journal, bounds=bounds,
                              reclamation_binding=shared_store.reclamation_binding)
+    if _build_owner is not None:
+        _build_owner.store = store
     diagnostics = None
     try:
         programs = load_worker_programs(assignment, store=store, bounds=bounds, cache=cache)
@@ -533,6 +608,8 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
             from .diagnostics import make_worker_diagnostics
             try:
                 diagnostics = make_worker_diagnostics(assignment, getattr(programs, 'diagnostic_plan', None))
+                if _build_owner is not None:
+                    _build_owner.diagnostics = diagnostics
             except Exception:
                 pass  # Only optional allocation; original grant/program checks ran above.
             if hasattr(programs, 'diagnostic_plan'):
@@ -548,6 +625,10 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
                                request_bindings=assignment.request_bindings,
                                request_control=request_control)
     except BaseException as failure:
+        if _build_owner is not None:
+            # The host registered this owner before acquisition. The outer
+            # assembly boundary closes it and preserves failed resources.
+            raise
         if diagnostics is not None:
             diagnostics.buffer.close()
         try:
