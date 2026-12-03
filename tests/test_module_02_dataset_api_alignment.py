@@ -71,7 +71,7 @@ def _faulting_delivery(monkeypatch, *, kind='iter_rows', construction_failure=Fa
             raise RuntimeError('handle close failure')
 
     handle = SimpleNamespace(close=close, _execution=object())
-    request = SimpleNamespace(kind=kind, arguments={DELIVERY_LIMIT: 1} if kind == 'take' else {})
+    request = SimpleNamespace(kind=kind, arguments={DELIVERY_LIMIT: 1} if kind == 'take' else {}, observe=None)
 
     def execute(actual_request, **kwargs):
         assert actual_request is request
@@ -156,7 +156,7 @@ def test_close_retries_only_failed_cleanup_without_reopening_reads(monkeypatch, 
         def close(self):
             finish('delivery')
 
-    request = object()
+    request = SimpleNamespace(observe=None)
     handle = SimpleNamespace(close=lambda: finish('action'), _execution=object())
 
     def record(actual_request, execution):

@@ -231,7 +231,13 @@ def _run_dataset_action(request: ActionRequest, *, after_prepare=None) -> object
     except BaseException as exc:
         _close_action_delivery(request, handle, iterator=delivery, primary_failure=exc)
         raise
-    _close_action_delivery(request, handle)
+    try:
+        _close_action_delivery(request, handle)
+    except BaseException as failure:
+        if request.kind == 'materialize':
+            from .base import _release_unreturned_materialized
+            _release_unreturned_materialized(delivery, failure)
+        raise
     return delivery
 
 

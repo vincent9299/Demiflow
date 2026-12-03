@@ -197,8 +197,23 @@ def prepare_public_items(request: InputSpec, *, select_executor):
         if type(items) is not list or not 1 <= len(items) <= 128:
             raise ValueError('Managed from_items requires 1..128 explicit summary rows')
         check_size(items, 256 * 1024)
-    with action('from_items', None, None, arguments={'items': items}) as checked:
-        executor = select_executor()
-        handle = executor.prepare_input(InputSpec('items', items, request.override_num_blocks))
-        checked.materialized(handle)
+    handle = None
+    try:
+        with action('from_items', None, None, arguments={'items': items}) as checked:
+            executor = select_executor()
+            handle = executor.prepare_input(InputSpec('items', items, request.override_num_blocks))
+            checked.materialized(handle)
         return handle, executor
+    except BaseException as failure:
+        _release_unreturned_materialized(handle, failure)
+        raise
+
+
+def _release_unreturned_materialized(handle, failure):
+    """Return this SDK handoff's ownership when no caller received the handle."""
+    if handle is not None:
+        try:
+            handle.release()
+        except BaseException as cleanup:
+            if cleanup is not failure:
+                failure.add_note('Unreturned materialized result release also failed: ' + str(cleanup))

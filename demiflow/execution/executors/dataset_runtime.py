@@ -46,17 +46,23 @@ def execute_action(executor: actions.ExecutionPort, request: actions.ActionSpec)
 def _materialize(executor: actions.ExecutionPort, spec: actions.Materialize):
     from demiflow.execution.pipeline.checked import action
     from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
-    with _selected_executor(executor, spec.source), action("materialize", spec.source, spec.plan) as checked, observe_action("materialize", spec.source, spec.plan, executor) as observer:
-        request = make_action_request(executor, checked.source, checked.plan,
-                                      kind="materialize", arguments={})
-        handle = run_dataset_action(request)
-        checked.materialized(handle)
-        known_row_count = getattr(handle, "row_count", None)
-        row_count = None if known_row_count is None else int(known_row_count)
-        block_count = len(getattr(handle, "blocks", ()) or ())
-        observer.rows = row_count
-        observer.batches = block_count
-        observer.complete(materialized=True)
+    handle = None
+    try:
+        with _selected_executor(executor, spec.source), action("materialize", spec.source, spec.plan) as checked, observe_action("materialize", spec.source, spec.plan, executor) as observer:
+            request = make_action_request(executor, checked.source, checked.plan,
+                                          kind="materialize", arguments={})
+            handle = run_dataset_action(request)
+            checked.materialized(handle)
+            known_row_count = getattr(handle, "row_count", None)
+            row_count = None if known_row_count is None else int(known_row_count)
+            block_count = len(getattr(handle, "blocks", ()) or ())
+            observer.rows = row_count
+            observer.batches = block_count
+            observer.complete(materialized=True)
+    except BaseException as failure:
+        from .base import _release_unreturned_materialized
+        _release_unreturned_materialized(handle, failure)
+        raise
     return handle
 
 

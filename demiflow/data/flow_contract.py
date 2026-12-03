@@ -225,6 +225,7 @@ def join_arguments(arguments):
         how not in {"inner", "left", "semi", "anti"}
         or len(left) != len(right)
         or not left
+        or any(type(key) is not str or not key for key in (*left, *right))
     ):
         raise ValueError("Invalid join type or key arity")
     return left, right, how
@@ -236,6 +237,18 @@ def normalize_arguments(kind, execution, arguments):
     if kind in {'map', 'flat_map', 'filter'}:
         from .batch_options import validate_request_policy
         validate_request_policy(result.get('request_policy'))
+        from .plan import MapStreamOptions, _validate_execution_limits
+        if kind == 'map':
+            # Source inspection must not repair a value rejected by the SDK.
+            # Catch entries here are source descriptors, checked by the callable
+            # inspector; all scalar policy fields use the original SDK checker.
+            MapStreamOptions(**{name: result[name] for name in (
+                'concurrency', 'queue_depth', 'execution', 'callable_scope',
+                'hard_timeout', 'label', 'node_concurrency', 'concurrency_group',
+                'request_policy') if result.get(name) is not None})
+        else:
+            _validate_execution_limits(result.get('concurrency', 1),
+                result.get('node_concurrency'), result.get('concurrency_group'))
     if kind == 'write':
         from ..lance.flow_contract import normalize_dataset_write
         return normalize_dataset_write(result)
@@ -243,12 +256,11 @@ def normalize_arguments(kind, execution, arguments):
         from .execution_contract import validate_take
         validate_take(result['n'], result['format'])
     if kind == 'iter_batches':
-        from .execution_contract import normalize_batch_format
+        from .execution_contract import IterBatches, normalize_batch_format
         size = result['batch_size']
-        result['batch_size'] = None if size is None else int(size)
-        if result['batch_size'] is not None and result['batch_size'] <= 0:
-            raise ValueError('Dataset.iter_batches batch_size must be positive or None')
         result['normalized_format'] = normalize_batch_format(result['batch_format'])
+        IterBatches(None, None, result['prefetch_batches'], size,
+                    result['batch_format'], result['normalized_format'], result['drop_last'])
     if kind == 'map_batches':
         from .batch_options import batch_options
         result = batch_options(result, described_catch=True)
@@ -256,6 +268,8 @@ def normalize_arguments(kind, execution, arguments):
         return result
     if kind == 'range' and (type(result['n']) is not int or result['n'] < 0):
         raise ValueError('range requires a non-negative integer row count')
+    if kind == 'limit' and (type(result['limit']) is not int or result['limit'] < 0):
+        raise ValueError('Dataset.limit requires a non-negative limit')
     if kind in {'sort', 'repartition', 'shuffle', 'block_order', 'sample'}:
         from .flow_ordering import normalize_ordering
         return normalize_ordering(kind, result)
@@ -301,7 +315,8 @@ def normalize_arguments(kind, execution, arguments):
         result['fn_kwargs'] = dict(result.get('fn_kwargs') or {})
         keys = result['on']
         result['on'] = [keys] if isinstance(keys, str) else list(keys)
-        if not result['on'] or len(result['on']) != len(set(result['on'])):
+        if (not result['on'] or any(type(key) is not str or not key for key in result['on'])
+                or len(result['on']) != len(set(result['on']))):
             raise ValueError('Reduction requires unique nonempty keys')
         if type(result['chunk_bytes']) is not int or result['chunk_bytes'] < 1:
             raise ValueError('Reduction chunk_bytes must be a positive integer')

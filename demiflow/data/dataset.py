@@ -206,24 +206,15 @@ class Dataset:
         and buffer_bytes bound retained Python-object estimates, not process RSS.
         Without flush_interval the existing complete-group semantics are retained.
         """
+        arguments = _flow_grouping.normalize_grouping(dict(on=on, max_rows=max_rows,
+            output=output, chunk_bytes=chunk_bytes, flush_interval=flush_interval,
+            max_groups=max_groups, buffer_bytes=buffer_bytes))
+        on = arguments['on']
         if flush_interval is not None:
-            import math
             from functools import partial
             from .plan import StreamGroupBatchesOp
             from demiflow.operators.grouping import pack_group
-            keys = (on,) if isinstance(on, str) else tuple(on)
-            if (not keys or len(keys) > 32 or len(set(keys)) != len(keys)
-                    or any(not isinstance(k, str) or not k for k in keys)
-                    or not isinstance(output, str) or not output or output in keys):
-                raise ValueError('Streaming grouping requires distinct key and output fields')
-            if type(flush_interval) not in (int, float) or not math.isfinite(flush_interval) or not 0 < flush_interval <= 3600:
-                raise ValueError('Streaming grouping requires a positive finite flush_interval')
-            for name, value, ceiling in [('max_rows', max_rows, 10000), ('max_groups', max_groups, 1024),
-                    ('chunk_bytes', chunk_bytes, 1024**3), ('buffer_bytes', buffer_bytes, 1024**3)]:
-                if type(value) is not int or not 1 <= value <= ceiling:
-                    raise ValueError('Invalid streaming grouping bound: ' + name)
-            if buffer_bytes < chunk_bytes:
-                raise ValueError('buffer_bytes must cover one chunk_bytes batch')
+            keys = tuple(on)
             declared = self.map_batches(partial(pack_group, on=keys, output=output),
                 batch_size=max_rows, batch_format='rows',
                 flush_interval=flush_interval, concurrency=1, queue_depth=1, label='group_batches')
@@ -499,8 +490,13 @@ class Dataset:
         from ..collect.operators import SearchWeb
         from .plan import SearchWebOp
         self._validate_web_node(requests, output, when, query_concurrency, max_candidates)
-        if not callable(getattr(session, 'search', None)) or not callable(getattr(session, 'aclose', None)):
-            raise TypeError('map_search_web session must provide search and aclose')
+        import inspect
+        for name in ('search', 'aclose'):
+            method = inspect.getattr_static(session, name, None)
+            if type(method) in (staticmethod, classmethod):
+                method = method.__func__
+            if not callable(method):
+                raise TypeError('map_search_web session must provide passive search and aclose methods')
         if request_policy is not None and (type(request_policy) is not str or not request_policy):
             raise ValueError('map_search_web request_policy must be a nonempty reference')
         actor = SearchWeb(requests, output, session, when, max_candidates, query_concurrency,
@@ -1072,7 +1068,9 @@ class Dataset:
         bound = replace(declared._plan.operations[-1], native_options=operation.native_options)
         return Dataset(self._source, self._plan.append(bound), self._executor, declared._stages)
 
-    def map_agent(self, prompt: str, *, config, node_concurrency=None, concurrency_group=None, **kwargs) -> "Dataset":
+    def map_agent(self, prompt: str, *, config, concurrency: int = 1,
+                  node_concurrency: int | None = None, concurrency_group: str | None = None,
+                  request_policy: str | None = None, **kwargs) -> "Dataset":
         """One row -> model/operator interactions -> one final business result.
 
         config is one demiflow_agent_v2 YAML path or resolved AgentConfig.
@@ -1090,6 +1088,7 @@ class Dataset:
         own transport and does not accept these HTTP options.
         """
         from ..agent import AgentConfig, load_agent_config
+        kwargs.update(concurrency=concurrency, request_policy=request_policy)
         if 'environment' in kwargs:
             raise TypeError('map_agent accepts one agent config; move environment into config')
         if isinstance(config, (str, Path)):
@@ -1567,7 +1566,9 @@ class Dataset:
         from demiflow.execution.outputs.sinks import check_write_declaration
         check_write_declaration(target, mode=operation.mode, on=operation.on,
                                 when_not_matched=operation.when_not_matched)
-        if output_ref is not None and output_ref in getattr(getattr(target, 'schema', None), 'names', ()):
+        from demiflow.lance.model import LanceWriteSpec
+        if (output_ref is not None and type(target) is LanceWriteSpec
+                and output_ref in getattr(target.schema, 'names', ())):
             raise ValueError('Dataset.write output_ref must be outside the target schema')
         return Dataset(self._source, self._plan.append(operation), self._executor, self._stages)
 
