@@ -94,10 +94,6 @@ class DataflowRayConnector(_RayControlConnector):
             options['runtime_env'] = {'env_vars': dict(environment)}
         return options
 
-    def request_cut(self, allocation_id: str, request: "CutRequest", *, deadline) -> None:
-        _startup_remaining(deadline)
-        ray.get(self._actor(allocation_id).request_cut.remote(request),
-                timeout=_startup_remaining(deadline) / 1000)
 
     def deliver_control_reply(self, allocation_id: str, reply: "ControlReply", *, deadline) -> None:
         _startup_remaining(deadline)
