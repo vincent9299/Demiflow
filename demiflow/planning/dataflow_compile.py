@@ -218,7 +218,7 @@ def compile_write(operation, *, program_ref, bounds):
     config = graph_write_configuration(operation)
     from demiflow.execution.compiler_support.dataflow_native import graph_write_state
     state = graph_write_state(operation)
-    batch = operation.commit_scope == 'batch'
+    batch = config['commit_scope'] == 'batch'
     config['completion_barrier'] = 'ordered_fixed_write' if batch else 'authenticated_finite_input'
     if batch:
         config['batch_size'] = config.get('fixed_input_batch_rows', 256)
@@ -957,6 +957,13 @@ class _Capture:
         return index
 
 
+def _whole_write(operation):
+    if type(operation) is not ops.WriteOp:
+        return False
+    from demiflow.execution.outputs.sinks import describe_target
+    return describe_target(operation.target, mode=operation.mode)['commit_scope'] == 'whole'
+
+
 def has_required_completion(source, plan):
     """Find SDK effects even when hidden behind a source-side branch."""
     from demiflow.data.sources import KeyedSource, UnionSource
@@ -969,7 +976,7 @@ def has_required_completion(source, plan):
         if key in seen:
             continue
         seen.add(key)
-        if any(type(op) is ops.WriteOp and op.commit_scope == 'whole' for op in plan.operations):
+        if any(_whole_write(op) for op in plan.operations):
             return True
         if type(source) is UnionSource:
             pending.extend((part.source, part.plan) for part in source.inputs)
@@ -983,9 +990,9 @@ def has_required_completion(source, plan):
 def _lower_request(request: ActionRequest) -> ActionRequest:
     """Zero-row take terminals become an explicit literal_empty zero-read plan."""
     if request.kind == "take" and request.arguments.get("limit") == 0:
-        if any(type(op) is ops.WriteOp and op.commit_scope == 'whole' for op in request.plan.operations):
-            last = max(index for index, op in enumerate(request.plan.operations)
-                       if type(op) is ops.WriteOp and op.commit_scope == 'whole')
+        writes = [index for index, op in enumerate(request.plan.operations) if _whole_write(op)]
+        if writes:
+            last = writes[-1]
             return replace(request, plan=LogicalPlan(request.plan.operations[:last + 1]))
         if not has_required_completion(request.source, request.plan):
             return replace(request, source=ItemsSource(()), plan=LogicalPlan())

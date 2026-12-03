@@ -166,7 +166,6 @@ PREDICTION_KEYS = {key.name: key for key in (
     _key('predict_parameters', 'lowering', _mapping, 'effective predictor parameters'),
     _key('predict_input_schema', 'lowering', _mapping, 'required holdout columns and types'),
     _key('predict_output_schema', 'lowering', _mapping, 'the columns and types emitted by the predictor'),
-    _key('predict_output_cardinality', 'lowering', lambda v: v in ('one_to_one', 'arbitrary'), 'sealed model row correspondence capability'),
     _key('predict_model_format', 'lowering', _text, 'model format accepted by the predictor'),
 )}
 
@@ -388,7 +387,7 @@ def _admitted(node) -> frozenset | None:
     if kind == 'WriteOp':
         # The same bounded Arrow codec carries the producer's passive input
         # structure here. It is not the write's output_ref-enriched schema.
-        keys |= {SCHEMA_KEY, 'completion_barrier', 'target_kind', 'publication_workspace', 'publication_min_bytes', 'batch_size', 'write_selection', 'fixed_input_batch_rows', 'reference_kind', 'input_carrier', 'output_carrier'}
+        keys |= {SCHEMA_KEY, 'completion_barrier', 'target_kind', 'publication_workspace', 'publication_min_bytes', 'batch_size', 'write_selection', 'fixed_input_batch_rows', 'reference_kind', 'input_carrier', 'output_carrier', 'commit_scope', 'native_options'}
     if kind == 'RandomShuffleOp':
         keys |= {'shuffle_order_version'}
     if kind in TASK_KINDS:
