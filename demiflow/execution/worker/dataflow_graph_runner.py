@@ -3177,10 +3177,12 @@ class WorkerGraphRunner:
         # output-budget/collision validation, before this original EOI appears.
         self._finish_node(occurrence)
 
-    def _advance_regions(self, *, max_records, deadline_ms, drain_only=False):
+    def _advance_regions(self, *, max_records, deadline_ms, drain_only=False, _deadline=None):
         processed = 0
-        deadline = time.monotonic() + deadline_ms / 1000
+        deadline = time.monotonic() + deadline_ms / 1000 if _deadline is None else _deadline
         for region in self._relational_regions.values():
+            if processed >= max_records or time.monotonic() >= deadline:
+                return processed
             occurrence = region.plan.exit_occurrence
             if occurrence in self._finished:
                 continue
@@ -3209,6 +3211,8 @@ class WorkerGraphRunner:
                 iterator = self._finite_finish_iterator(occurrence, kernel, port)
                 self._active_finishes[key] = iterator
             while True:
+                if processed >= max_records or time.monotonic() >= deadline:
+                    return processed
                 previous = self._enter_node(occurrence)
                 try:
                     record = next(iterator)
@@ -3237,23 +3241,29 @@ class WorkerGraphRunner:
         return processed
 
     def _advance_input_completions(self, *, max_records, deadline_ms, drain_only=False):
+        # One deadline covers input reading, regions and port completion. An
+        # admitted callback may return after it; that does not grant another
+        # full quantum to the next independent phase.
+        deadline = time.monotonic() + deadline_ms / 1000
         self._park_finish_pending = False
         processed = 0 if drain_only else self._finite_input.step(max_records=max_records, deadline_ms=deadline_ms)
         if self._work_binding is not None and self._work_binding[0].chunk is not None and self._finite_input.chunk_eof:
             self._chunk_closed_ports.add(self._finite_input._chunk.edge.edge_id)
-        if processed >= max_records:
+        if processed >= max_records or time.monotonic() >= deadline:
             return processed
-        processed += self._advance_regions(max_records=max_records - processed, deadline_ms=deadline_ms, drain_only=drain_only)
-        if processed >= max_records:
+        processed += self._advance_regions(max_records=max_records - processed,
+            deadline_ms=deadline_ms, drain_only=drain_only, _deadline=deadline)
+        if processed >= max_records or time.monotonic() >= deadline:
             return processed
         outputs = processed
-        deadline = time.monotonic() + deadline_ms / 1000
         # Graph membership bounds this state. A completed node may close its
         # local outgoing edges, so visit until no further synchronous EOI can
         # advance; pending callbacks return to the ordinary bounded poll loop.
         while True:
             advanced = False
             for occurrence, edges in self._incoming.items():
+                if processed >= max_records or time.monotonic() >= deadline:
+                    return processed
                 if (occurrence not in self.e._node_specs or occurrence in self._finished
                         or occurrence in self._region_members):
                     continue
@@ -3262,6 +3272,8 @@ class WorkerGraphRunner:
                 if kernel is not None and kernel.pending_calls:
                     continue
                 for edge in edges:
+                    if processed >= max_records or time.monotonic() >= deadline:
+                        return processed
                     if drain_only and edge.edge_id not in self._active_finishes:
                         continue
                     if edge.edge_id in self._finished_ports:
@@ -3347,6 +3359,8 @@ class WorkerGraphRunner:
                     # Its output and cleanup must drain before downstream EOI.
                     if kernel is not None and kernel.pending_calls:
                         break
+                if processed >= max_records or time.monotonic() >= deadline:
+                    return processed
                 if (all(edge.edge_id in self._finished_ports for edge in edges)
                         and (kernel is None or not kernel.pending_calls)):
                     self._finish_node(occurrence)
