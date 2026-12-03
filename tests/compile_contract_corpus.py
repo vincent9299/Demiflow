@@ -289,18 +289,19 @@ def _aggregates():
                  for index, value in enumerate(values))
 
 
-def _whole_file_write(context, *, scope='whole'):
+def _whole_file_write(context):
     from demiflow.data import FileWriteTarget
     target = FileWriteTarget('json', context.path('graph-write.jsonl'))
-    return context.rows().write(target, mode='overwrite', commit_scope=scope)
+    return context.rows().write(target, mode='overwrite')
 
 
 def _batch_lance_write(context):
     import pyarrow as pa
     from demiflow.lance.model import LanceWriteSpec
 
-    target = LanceWriteSpec(context.path('batch-written.lance'), mode='create', schema=pa.schema([('x', pa.int64())]))
-    return context.rows().write(target, mode='create', commit_scope='batch')
+    target = LanceWriteSpec(context.path('batch-written.lance'), mode='create',
+                           schema=pa.schema([('x', pa.int64())]), commit_scope='batch')
+    return context.rows().write(target, mode='create')
 
 
 def _lance_write(context, dataset, *, name='written.lance'):
@@ -466,12 +467,12 @@ CASES = {
     'document_write': lambda c: case(c.rows([{'request': 'r'}]).write(
         DocumentLibraryTarget(c.library(), 'request', batch_rows=1, max_bytes=4096,
             max_document_bytes=4096, max_receipt_bytes=2048, index_cache_mb=1),
-        mode='write', commit_scope='batch', output_ref='receipt_ref').map(
+        mode='append', output_ref='receipt_ref').map(
             ReadDocumentReceipt(column='receipt_ref', output='o', max_receipt_bytes=2048))),
     'document_write_batch': lambda c: case(c.rows([{'request': 'r'}]).write(
         DocumentLibraryTarget(c.library(), 'request', batch_rows=4, max_bytes=4096,
             max_document_bytes=4096, max_receipt_bytes=2048, index_cache_mb=1),
-        mode='write', commit_scope='batch', output_ref='receipt_ref').map(
+        mode='append', output_ref='receipt_ref').map(
             ReadDocumentReceipt(column='receipt_ref', output='o', max_receipt_bytes=2048))),
     'read_documents': lambda c: case(c.rows([{'request': 'r'}]).map(ReadDocuments(
         request='request', output='o', context=c.reading()))),
@@ -491,7 +492,9 @@ CASES = {
     # -- terminals ----------------------------------------------------------
     'whole_file_write': lambda c: case(_whole_file_write(c)),
     'whole_file_write_take_zero': lambda c: case(_whole_file_write(c).map(identity), 'take', {'limit': 0}),
-    'whole_file_write_unsupported_batch': lambda c: case(_whole_file_write(c, scope='batch')),
+    'retired_write_commit_scope': lambda c: case(c.rows().write(
+        _data().FileWriteTarget('json', c.path('retired-scope.jsonl')),
+        mode='overwrite', commit_scope='batch')),
     'batch_lance_write': lambda c: case(_batch_lance_write(c)),
     'terminal_take_all': lambda c: case(c.rows().map(identity), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
     'terminal_take_zero': lambda c: case(c.rows().map(identity), 'take', {'limit': 0}),
@@ -511,7 +514,7 @@ CASES = {
     'terminal_take_all_zero': lambda c: case(c.rows().map(identity), 'take_all', {'max_rows': 0, 'max_bytes': 65536}),
     'terminal_take_all_missing_bytes': lambda c: case(c.rows().map(identity), 'take_all', {'max_rows': 2}),
     'terminal_run': lambda c: case(c.rows().map(identity_async, concurrency=1), 'run'),
-    'terminal_write_datasink': lambda c: case(c.rows().map(identity).write(FixedSink(), mode='write'), 'run'),
+    'terminal_write_datasink': lambda c: case(c.rows().map(identity).write(FixedSink(), mode='append'), 'run'),
     'terminal_write_datasink_missing': lambda c: case(c.rows().map(identity), 'write_datasink'),
     'terminal_write_lance': lambda c: _lance_write_case(c, c.rows().map(identity)),
     'terminal_write_lance_sorted': lambda c: _lance_write_case(c, c.rows().sort('x')),
@@ -613,7 +616,7 @@ _BUDGET_PLANS = {
     'write_lance_prompt': lambda c: _lance_write_case(c, c.rows().map_prompt(
         'enrich', config=c.pack, inputs={'payload': 'item'}, output='answer')),
     'write_file': lambda c: case(c.rows().map(identity).write(_data().FileWriteTarget('parquet', c.path('out.parquet')), mode='create'), 'run'),
-    'write_datasink': lambda c: case(c.rows().map(identity).write(FixedSink(), mode='write'), 'run'),
+    'write_datasink': lambda c: case(c.rows().map(identity).write(FixedSink(), mode='append'), 'run'),
     'graph': lambda c: _graph(c, 'broadcast'),
     'graph_literal_prefix': lambda c: _graph(c, 'broadcast', base=_data().range(5)),
 }
@@ -645,7 +648,7 @@ CAPTURED = {
     'iter_batches': lambda c: list(c.rows().map(identity).iter_batches()),
     'take_all_zero': lambda c: c.rows().map(identity).take_all(max_rows=0, max_bytes=65536),
     'run': lambda c: c.rows().map(identity_async, concurrency=1).run(),
-    'write_datasink': lambda c: c.rows().map(identity).write(FixedSink(), mode='write').run(),
+    'write_datasink': lambda c: c.rows().map(identity).write(FixedSink(), mode='append').run(),
     'write_lance': lambda c: _lance_write(c, c.rows().map(identity), name='captured.lance').run(),
     'write_parquet': lambda c: c.rows().map(identity).write(_data().FileWriteTarget('parquet', c.path('captured.parquet')), mode='create').run(),
     'write_json': lambda c: c.rows().map(identity).write(_data().FileWriteTarget('json', c.path('captured.json')), mode='create').run(),
