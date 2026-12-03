@@ -1,9 +1,9 @@
 """Channel-set and routing state for the v3 exchange (module C, lane X).
 
 ChannelSetState is the single worker-local ledger for every channel the worker
-owns: per-connection credit, the frozen K4 sequence issuer, bounded buffers,
-reader frontiers, EOI/seal/tombstone facts and the live segment index used by
-GC. RoutingCounters holds the recoverable per-channel routing ordinal. Both
+owns: per-connection credit, the saved legacy sequence value, bounded buffers,
+reader frontiers and EOI/seal/tombstone facts. RoutingCounters holds the
+recoverable per-channel routing ordinal. Both
 live in the worker's serial routing context; a lock keeps ordinal/sequence
 issuance unique even if a caller overlaps sends. Mutable state is only touched
 under that lock; snapshots are plain Json documents, never live objects.
@@ -15,7 +15,6 @@ from types import MappingProxyType
 
 from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds, CreditLease, EncodedRecord, ExchangeSpec, ProducerCompletion, thaw_json
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.exchange import ChannelSequence
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, identifier
 
 _MODES = frozenset({"memory_incremental", "durable_incremental", "finite_sealed"})
@@ -175,7 +174,9 @@ class ChannelSetState:
             buffer_cap = spec.storage_bytes if spec.mode == "finite_sealed" else spec.credit_bytes
             channels[spec.channel_id] = {
                 "spec": spec,
-                "sequence": ChannelSequence(),
+                # Preserve the legacy recovery field without reviving its
+                # retired issuer or depending on a codec's private state.
+                "sequence_next": 0,
                 "buffer": deque(),
                 "buffer_bytes": 0,
                 "buffer_cap": buffer_cap,
@@ -335,7 +336,7 @@ class ChannelSetState:
     # -- sequence / buffer ------------------------------------------------
     def next_sequence(self, channel_id):
         with self._lock:
-            return self._channel(channel_id)["sequence"]._next
+            return self._channel(channel_id)["sequence_next"]
 
     def enqueue(self, channel_id, sequence, encoded):
         _nonneg_int(sequence, "buffer sequence")
@@ -498,9 +499,8 @@ class ChannelSetState:
             channel = self._channel(channel_id)
             if (not isinstance(completion, ProducerCompletion)
                     or completion.partition_id not in channel["spec"].producer_partitions
-                    or any(item.generation != completion.generation
-                           for item in channel["completions"].values())):
-                raise DataflowError("INVALID_CONTRACT", "completion from a non-producer partition")
+                    or completion.generation != channel["spec"].route_epoch):
+                raise DataflowError("INVALID_CONTRACT", "completion differs from the sealed producer generation")
             previous = channel["completions"].get(completion.partition_id)
             if previous is not None and previous != completion:
                 raise DataflowError("INVALID_CONTRACT", "conflicting original producer completion")
@@ -556,7 +556,7 @@ class ChannelSetState:
             if self._resident_bytes + self._credit_metadata_bytes(leases=projected) > self.bounds.max_resident_bytes:
                 raise DataflowError("BUDGET_EXCEEDED", "restored credit descriptions exceed the original resident window")
             # All validation and prospective allocation precede the first write.
-            channel["sequence"]._next = doc["sequence_next"]
+            channel["sequence_next"] = doc["sequence_next"]
             spec = channel["spec"]
             for reader_id in spec.consumer_partitions:
                 saved = doc["readers"][reader_id]
@@ -595,7 +595,7 @@ class ChannelSetState:
                 "mode": spec.mode,
                 "routing": spec.routing,
                 "route_epoch": spec.route_epoch,
-                "sequence_next": channel["sequence"]._next,
+                "sequence_next": channel["sequence_next"],
                 "routing_ordinal": ordinal,
                 "readers": readers,
                 "eoi": sorted(channel["eoi"]),
