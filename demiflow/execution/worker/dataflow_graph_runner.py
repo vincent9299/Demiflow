@@ -1043,8 +1043,7 @@ class WorkerGraphRunner:
     def _resume_business(self, command):
         """Apply original resume facts under the same lock as a business step."""
         with self._condition:
-            self._restore_output_holds(command)
-            self._source_checkpoint_paused = False
+            quantum = self._source_quantum
             if 'durable_peers_live' in command:
                 live = command['durable_peers_live']
                 if type(live) is not bool or live and self._park_mode:
@@ -1055,19 +1054,29 @@ class WorkerGraphRunner:
                 # no worst-case parked byte window needs a forced cut.
                 # Original credit checks and unconfirmed source bounds are
                 # unchanged. Absent/parked peers keep the conservative cap.
-                self._source_quantum = (self._source_live_quantum
+                quantum = (self._source_live_quantum
                     if live else self._source_park_quantum)
             observation_rows = command.get('observation_rows', 0)
-            if type(observation_rows) is not int or observation_rows < 0:
+            if type(observation_rows) is not int or not 0 <= observation_rows < 2**63:
                 raise DataflowError('INVALID_CONTRACT', 'invalid progress observation interval')
-            self._observation_rows = observation_rows
+            publishing = command.get('publishing', False)
+            if type(publishing) is not bool:
+                raise DataflowError('INVALID_CONTRACT', 'invalid publication overlap flag')
             from demiflow.execution.contracts.execution_shares import decode_source_window_grant
             payload = command.get('source_credit')
             grant = None if payload is None else decode_source_window_grant(payload, bounds=self.bounds)
             if grant is not None and not self._source_splits:
                 raise DataflowError('FENCED', 'A source-free work cannot receive a source grant')
-            self._source_window.install(grant)
-            self._publication_overlap = command.get('publishing', False)
+            candidate = self._source_window._prepare_install(grant)
+            # The output window validates its complete candidate before its
+            # own mutation. No source permission or runner state changes until
+            # every resume field, original grant and output projection passed.
+            self._restore_output_holds(command)
+            self._source_window._install_prepared(candidate)
+            self._source_checkpoint_paused = False
+            self._source_quantum = quantum
+            self._observation_rows = observation_rows
+            self._publication_overlap = publishing
             self._park_requested = False
             self._source_rows_since_cut = 0
             self._consumed_deliveries.clear()

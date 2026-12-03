@@ -40,6 +40,10 @@ class SourceWindowUse:
 
     def install(self, grant):
         """Adopt a validated original grant without reopening any old use."""
+        self._install_prepared(self._prepare_install(grant))
+
+    def _prepare_install(self, grant):
+        """Validate and admit the candidate without changing source permission."""
         from demiflow.execution.contracts.execution_shares import (
             SourceWindowGrant, SourceWindowUsage, encode_source_window_grant,
         )
@@ -63,8 +67,13 @@ class SourceWindowUse:
             raise DataflowError('BUDGET_EXCEEDED', 'Source grant facts exceed their original metadata bound')
         uses = dict(self._uses, **{grant.grant_id: SourceWindowUsage(grant, 0, 0)})
         self._admit(self._memory(uses, self._cuts, current=grant.grant_id, last=int(grant.grant_id)))
-        self._uses = uses
-        self._current, self._last = grant.grant_id, int(grant.grant_id)
+        return uses, grant.grant_id, int(grant.grant_id)
+
+    def _install_prepared(self, candidate):
+        # The original runner step lock excludes another install/accept/freeze
+        # between prepare and adopt. This final transfer cannot call a provider.
+        if candidate is not None:
+            self._uses, self._current, self._last = candidate
 
     def available(self):
         """Return remaining original row/byte amounts; absence grants nothing."""
