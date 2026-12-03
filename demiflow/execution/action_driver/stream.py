@@ -31,7 +31,7 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
         capture.intercept(request, policy=policy, bounds=bounds)
     callbacks = AsyncInstance(lambda value: value,
         SimpleNamespace(bounds=bounds, check_stop=request.action.context.check_stop))
-    stats, handle, failure = StreamStats(), None, None
+    stats, handle, failure, labels = StreamStats(), None, None, None
     body_failed = False
     tick = time.monotonic()
     previous, reported = 0, 0
@@ -40,7 +40,7 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
         if handle is None:
             return 0
         from demiflow.execution.journal.run_telemetry import observe_stream_progress
-        return observe_stream_progress(handle.execution, stats)
+        return observe_stream_progress(handle.execution, stats, labels=labels)
 
     def report_progress():
         nonlocal reported
@@ -71,6 +71,7 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
                                 track_input_progress=bool(on_progress is not None or on_drain is not None
                                                           or stall_timeout is not None))
         execution = handle.execution
+        labels = execution._load_observation_labels()
         execution._observe_progress = report_progress
         while True:
             if stop_file is not None and Path(stop_file).exists():
@@ -129,6 +130,7 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
             cleanup(observe)
             cleanup(handle.close)
             cleanup(observe)
+            labels = None
             cleanup(record_metadata)
         if on_drain is not None:
             cleanup(lambda: callbacks.resolve(on_drain(stats), closing=True))

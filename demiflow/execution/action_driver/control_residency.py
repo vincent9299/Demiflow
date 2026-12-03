@@ -16,7 +16,7 @@ _RETAINED_FIELDS = (
     '_restored_window_frontiers', '_unavailable_node_metric_bases',
     '_work_restore_refs', '_started_works', '_pending_completions', '_last_released_work',
     '_lease_by_operation', '_whole_pending', '_terminal_stop_progress', '_terminal_stop_sources',
-    '_contributions', '_node_metrics', '_graph_finished',
+    '_contributions', '_node_metrics', '_observation_labels', '_graph_finished',
     '_observed_workers', '_current_worker_observations', '_last_checkpoint_outputs',
     '_checkpoint_finite_wait', '_checkpoint_wait_sequence', '_checkpoint_pressure_sequences',
     '_completed_stages', '_source_done', '_idle', '_done',
@@ -283,7 +283,8 @@ class DriverControlResidency:
             return
         self.execution._polled_events.clear()
         for field in _RETAINED_FIELDS:
-            if field in ('_publication_frontiers', '_capture_progress_frontiers', '_chunk_gc_cursor'):
+            if field in ('_publication_frontiers', '_capture_progress_frontiers', '_chunk_gc_cursor',
+                         '_observation_labels'):
                 setattr(self.execution, field, None)
             else:
                 getattr(self.execution, field).clear()

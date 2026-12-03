@@ -473,6 +473,87 @@ def test_compile_inputs_explicit_none_does_not_consult_ambient_binding(monkeypat
     assert compile_inputs(request, report_bindings=None).report is None
 
 
+def _metric_driver(store, bounds):
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    from demiflow.execution.contracts.recovery_contract import identity
+    ex = object.__new__(driver.DataflowExecution)
+    for field in _RETAINED_FIELDS:
+        setattr(ex, field, None if field in ('_chunk_gc_cursor', '_observation_labels') else {})
+    ex._action = SimpleNamespace(action_id='action', context=SimpleNamespace())
+    ex._polled_events = deque()
+    ex._graph = SimpleNamespace(nodes=(SimpleNamespace(occurrence_id='map'),))
+    ex._physical = SimpleNamespace(stages=(SimpleNamespace(stage_id=identity('stage'),
+        partitions=('p0',), occurrences=('map',)),))
+    ex._store, ex._bounds, ex._track_input_progress = store, bounds, False
+    ex._unavailable_node_metric_bases = set()
+    budget = ControlBudget(capacity_bytes=1 << 20, completion_bytes=1 << 18)
+    ex._control_residency = DriverControlResidency(ex, budget)
+    return ex, budget
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_driver_installs_actual_journal_metric_projection_on_original_hold(tmp_path, missing):
+    from test_module_15_typed_closures import stored, put
+    from demiflow.execution.contracts.recovery_contract import identity, document
+    from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+    with stored(tmp_path) as (_, store, bounds):
+        ex, budget = _metric_driver(store, bounds)
+        metrics = {} if missing else {'map': {'rows_input': 8, 'rows_output': 7}}
+        ref = put(store, document({'schema': 'demiflow.worker-frontier.v3', 'metrics': metrics}))
+        stage = ex._physical.stages[0]
+        image = SimpleNamespace(action_id='action', schema='demiflow.dataflow_recovery_image.v5',
+            contributions=(SimpleNamespace(participant_id=compute_participant_id(stage.stage_id, 'p0'),
+                operator_states={identity(['worker-frontier', 'p0']): ref}),))
+        original = ex._control_residency
+        ex._restore_node_metrics(image)
+        assert ex._control_residency is original and budget.usage()['control'] > 0
+        assert ex._unavailable_node_metric_bases == ({('map', 'p0')} if missing else set())
+        assert ex._node_metrics == ({} if missing else {('map', 'p0'): {'rows_input': None, 'rows_output': 7}})
+        assert ex._restored_metric_output_baseline == (0 if missing else 7)
+        original.close()
+        assert budget.usage()['control'] == 0
+
+
+@pytest.mark.parametrize('foreign', ['action_id', 'control_owner'])
+def test_restore_projection_cannot_replace_state_or_release_another_owner(monkeypatch, foreign):
+    from demiflow.execution.journal import dataflow_operator_observations as observations
+    from test_runtime_v3_c import bounds
+    ex, budget = _metric_driver(object(), bounds())
+    original, previous = ex._control_residency, ex._node_metrics
+    def restore(image, **kwargs):
+        assert kwargs['control'] is original and kwargs['action_id'] == 'action'
+        original.reserve_retained({'projection': 1})
+        return {'action_id': 'foreign' if foreign == 'action_id' else 'action',
+                'control_owner': object() if foreign == 'control_owner' else original}
+    monkeypatch.setattr(observations, 'restore_node_metrics', restore)
+    with pytest.raises(DataflowError, match='original action/control owner'):
+        ex._restore_node_metrics(object())
+    assert ex._node_metrics is previous and budget.usage()['control'] > 0
+    original.close()
+    assert budget.usage()['control'] == 0
+
+
+@pytest.mark.parametrize('present', [False, True])
+def test_stream_labels_use_actual_seal_validator_and_original_retained_port(present):
+    from test_runtime_v3_c import bounds
+    ex, budget = _metric_driver(object(), bounds())
+    def source_binding(key, *, memory_admission):
+        assert key == 'action-dataflow-sealed'
+        memory_admission.admit_value({'observation_labels': {'map': 'Map'}})
+        return {'observation_labels': {'map': 'Map'}} if present else None
+    ex._action.context.journal = SimpleNamespace(source_binding=source_binding)
+    labels = ex._load_observation_labels()
+    assert labels is ex._observation_labels
+    assert labels == ({'map': 'Map'} if present else None)
+    if present:
+        with pytest.raises(TypeError):
+            labels['map'] = 'altered'
+    labels = None
+    ex._control_residency.close()
+    assert ex._observation_labels is None and budget.usage()['control'] == 0
+
+
 def test_constructor_failure_closes_both_real_service_owners(tmp_path, monkeypatch):
     acquired, closed = [], []
     make = driver.make_driver_services
@@ -646,7 +727,8 @@ def test_driver_metadata_uses_original_sdk_observer_once_after_close(monkeypatch
         invoke = lambda: driver.run_graph_action(request, control_timeout_s=1)
     else:
         monkeypatch.setattr(stream, 'execute_action', lambda *args, **kwargs: handle)
-        monkeypatch.setattr(run_telemetry, 'observe_stream_progress', lambda *args: 0)
+        execution._load_observation_labels = lambda: None
+        monkeypatch.setattr(run_telemetry, 'observe_stream_progress', lambda *args, **kwargs: 0)
         invoke = lambda: stream.run_stream_action(request)
     with pytest.raises(ValueError if business_fails else OSError) as caught:
         invoke()

@@ -217,6 +217,7 @@ class DataflowExecution:
         self._physical: PhysicalDataflow | None = None
         self._graph = None
         self._control_residency = None
+        self._observation_labels = None
         self._driver_diagnostics = None
         self._control_observations_delivered = False
         self._control_physically_closed = False
@@ -350,6 +351,33 @@ class DataflowExecution:
         """Wake only the already admitted diagnostic exporter, without new work."""
         if self._driver_diagnostics is not None:
             self._driver_diagnostics.request_flush()
+
+    def _load_observation_labels(self):
+        """Retain 15's sealed labels on this execution's original control hold."""
+        from ..journal.dataflow_operator_observations import observation_labels
+        self._observation_labels = observation_labels(self._action.context.journal,
+            action_id=self._action.action_id, graph=self._graph, bounds=self._bounds,
+            memory_admission=self._control_residency.retained_port())
+        return self._observation_labels
+
+    def _restore_node_metrics(self, image):
+        """Install 15's projection only under the same action and retained owner."""
+        from ..journal.dataflow_operator_observations import restore_node_metrics
+        projection = restore_node_metrics(image, action_id=self._action.action_id,
+            graph=self._graph, physical=self._physical, store=self._store, bounds=self._bounds,
+            control=self._control_residency, track_input_progress=self._track_input_progress)
+        if (projection['action_id'] != self._action.action_id
+                or projection['control_owner'] is not self._control_residency):
+            raise DataflowError('FENCED', 'Restored metrics differ from their original action/control owner')
+        # The provider has already reserved these mutable copies on the SAME
+        # retained hold. Construct them before installing any state; failure
+        # leaves the original hold and previous state with this close owner.
+        metrics = {key: dict(value) for key, value in projection['node_metrics'].items()}
+        chunks = {key: dict(value) for key, value in projection['restored_chunk_metric_rows'].items()}
+        unavailable = set(projection['unavailable_node_metric_bases'])
+        baseline = projection['restored_metric_output_baseline']
+        self._node_metrics, self._restored_chunk_metric_rows = metrics, chunks
+        self._unavailable_node_metric_bases, self._restored_metric_output_baseline = unavailable, baseline
 
     @contextmanager
     def observation_snapshot(self, *, labels=None):
@@ -1410,7 +1438,6 @@ class DataflowExecution:
                 initial_replay=self._verify_initial_replay)
             if self._action.replaying else None)
         if self._restore_image is not None:
-            from demiflow.execution.journal.dataflow_operator_observations import restore_node_metrics
             pub = (self._publication(self._restore_image)
                    if self._terminal_sink_id in self._restore_image.confirmed_sinks else None)
             if pub is not None:
@@ -1430,7 +1457,7 @@ class DataflowExecution:
                     'demiflow.dataflow_recovery_image.v6', 'demiflow.dataflow_recovery_image.v7'):
                 raise DataflowError('INCOMPATIBLE_HISTORY',
                     'Continuing this action needs original logical work recovery evidence. Start a new run.')
-            restore_node_metrics(self, self._restore_image)
+            self._restore_node_metrics(self._restore_image)
             self._last_checkpoint_rows, self._last_checkpoint_outputs = self._checkpoint_frontiers()
             # Validate all actor images before ANY participant executes again.
             # A completed final result is safe to read without recreating actors.
