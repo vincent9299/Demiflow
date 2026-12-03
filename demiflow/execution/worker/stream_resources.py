@@ -28,15 +28,7 @@ class StreamResources:
             for actor in self.actors:
                 begin = getattr(actor, 'astart', None)
                 if begin is not None:
-                    from demiflow.execution.pipeline.checked import current
-                    checked = current()
-                    completed = False
-                    try:
-                        await begin()
-                        completed = True
-                    finally:
-                        if checked is not None:
-                            checked.actor_lifecycle(actor, 'started', completed)
+                    await begin()
 
     async def close(self):
         errors = []
@@ -44,18 +36,11 @@ class StreamResources:
         for resource in reversed(owned):
             close = getattr(resource, 'aclose', None)
             if close is not None:
-                from demiflow.execution.pipeline.checked import current
-                checked = current()
-                completed = False
                 try:
                     with self.clients.active():
                         result = close()
                         if inspect.isawaitable(result): await result
-                    completed = True
                 except BaseException as exc: errors.append(exc)
-                finally:
-                    if checked is not None:
-                        checked.actor_lifecycle(resource, 'closed', completed)
         try:
             await self.clients.close()
         except BaseException as exc:
