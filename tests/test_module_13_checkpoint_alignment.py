@@ -44,7 +44,7 @@ def test_failed_initialization_does_not_claim_action(tmp_path, monkeypatch):
 @pytest.mark.parametrize('reserved', [None, 65536])
 def test_every_begin_path_preserves_one_owned_candidate(tmp_path, reserved):
     with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
-        coordinator = _coordinator(store, service, work)
+        coordinator = _coordinator(store, service, work, checkpoint_storage_bytes=reserved)
         try:
             membership = _known_work(work, lease)
             original = coordinator.begin(final=False, checkpoint_storage_bytes=reserved, **membership)
@@ -77,10 +77,10 @@ def test_empty_final_candidate_uses_original_completed_scope_without_new_capture
     from demiflow.execution.contracts.recovery_contract import identity
     from test_work_completion_contract import completion
     with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
-        coordinator = _coordinator(store, service, work)
+        coordinator = _coordinator(store, service, work, checkpoint_storage_bytes=65536)
         run = service._action.context
         try:
-            cut = coordinator.begin(final=False, **_known_work(work, lease))
+            cut = coordinator.begin(final=False, checkpoint_storage_bytes=65536, **_known_work(work, lease))
             done = completion(run_id=run.ref.run_id, action_id=service._action.action_id,
                 attempt=run.attempt, fence=run.fence, plan_id=coordinator._physical.plan_id,
                 stage_id=work.stage_id, partition_id=work.partition_id, work_id=work.work_id,
@@ -96,6 +96,8 @@ def test_empty_final_candidate_uses_original_completed_scope_without_new_capture
             # Supply the previously authenticated image at 13's internal trust
             # boundary. This tests new P registration, not native ACK production.
             coordinator._last_image, coordinator._last_acked_sequence = previous, cut.sequence
+            assert run.journal.ensure_checkpoint_plan_capacity(run.fence, service._action.action_id,
+                physical_digest=coordinator._physical.plan_id)
             final = coordinator.begin(final=True, participants=(), work_specs={}, work_assignments={},
                 completed_work={}, chunk_frontiers={}, handoff_completions={}, checkpoint_storage_bytes=65536)
             pending = coordinator._pending[final.cut_id]
@@ -155,7 +157,7 @@ def test_completion_reference_counts_towards_candidate_metadata_limit(tmp_path, 
 
 def test_contribution_control_budget_is_checked_before_digest_or_retention(tmp_path, monkeypatch):
     with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
-        coordinator = _coordinator(store, service, work)
+        coordinator = _coordinator(store, service, work, checkpoint_storage_bytes=65536)
         physical = coordinator._physical
         try:
             cut = coordinator.begin(final=False, checkpoint_storage_bytes=65536,
@@ -375,7 +377,7 @@ def test_chunk_model_membership_uses_original_work_stage(tmp_path):
 @pytest.mark.parametrize('failure', ['completion', 'register_reply'])
 def test_failed_begin_closes_original_storage_and_stops_same_attempt_retry(tmp_path, monkeypatch, failure):
     with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
-        coordinator = _coordinator(store, service, work)
+        coordinator = _coordinator(store, service, work, checkpoint_storage_bytes=65536)
         original = service._journal.register_checkpoint_storage
         registered = []
         def register(*args, **kwargs):
@@ -493,7 +495,7 @@ def test_local_capture_uses_completed_evidence_owner_without_current_assignment(
     from demiflow.execution.contracts.dataflow_codec import compute_participant_id, compute_whole_work_id
     from test_work_completion_contract import completion
     with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
-        coordinator = _coordinator(store, service, work)
+        coordinator = _coordinator(store, service, work, checkpoint_storage_bytes=65536)
         context = service._action.context
         try:
             done = completion(run_id=context.ref.run_id, action_id=service._action.action_id,
@@ -539,7 +541,7 @@ def test_repeated_registration_finishes_interrupted_completion_adoption(tmp_path
     from demiflow.execution.contracts.dataflow_codec import encode_wire, compute_participant_id
     from test_work_completion_contract import completion
     with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
-        coordinator = _coordinator(store, service, work)
+        coordinator = _coordinator(store, service, work, checkpoint_storage_bytes=65536)
         run = service._action.context
         try:
             done = completion(run_id=run.ref.run_id, action_id=service._action.action_id,
@@ -1112,7 +1114,7 @@ def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(tmp_path, s
     from test_runtime_v3_d import make_adapter, SINK_ID
     from output_v4_fixtures import write_rows
     with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
-        c = _coordinator(store, service, work)
+        c = _coordinator(store, service, work, checkpoint_storage_bytes=storage_bytes)
         try:
             physical, graph, run = c._physical, c._boundary_graph(), service._action.context
             bounds = physical.bounds
@@ -1159,6 +1161,9 @@ def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(tmp_path, s
                 assert service._journal.source_binding(registered.capture_id) is None
             assert ref in image.material_roots and value.local_boundary_ref in image.material_roots
             assert c.recover(sinks={SINK_ID: sink}) == image
+            if storage_bytes is not None:
+                assert run.journal.ensure_checkpoint_plan_capacity(run.fence, service._action.action_id,
+                    physical_digest=physical.plan_id)
             final = c.begin(final=True, participants=(), work_specs={}, work_assignments={},
                 completed_work={}, chunk_frontiers={}, handoff_completions={}, checkpoint_storage_bytes=storage_bytes)
             final_image = c.commit(final.cut_id, sinks={SINK_ID: sink})
@@ -1169,6 +1174,7 @@ def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(tmp_path, s
 
 
 def test_ordinary_no_p_capture_keeps_original_saver_authority_through_ack_and_recovery(tmp_path):
+    from demiflow.execution.contracts.dataflow import thaw_json
     from test_checkpoint_capture_registration import _amounts
     with saved_boundary(tmp_path, rows=({'value': 4},), storage_bytes=None) as (
             c, registration, captured, saved, value, store, service):
@@ -1179,7 +1185,7 @@ def test_ordinary_no_p_capture_keeps_original_saver_authority_through_ack_and_re
         assert cut_key not in _amounts(service._journal)[1]
         assert service._journal.source_binding(registration.capture_id)['cut_key'] == cut_key
         with pytest.raises(DataflowError, match='registered original owner'):
-            c.observe_captured(replace(captured, attempt=captured.attempt + 1))
+            c.observe_captured(replace(captured, attempt=captured.attempt + 1, payload=thaw_json(captured.payload)))
         c.observe_captured(captured)
         c.contribute_saved(registration.capture_id, value, event=saved)
         driver = receipt_driver(c, registration, value)
