@@ -1625,6 +1625,37 @@ class RunJournal:
         with self._connection() as db:
             return scope_action(db, allocation_scope_id)
 
+    def prepare_external_challenge(self, fence, *, action_id, occurrence_id, declaration, bounds):
+        """Admit and record one sealed persistent-provider challenge before IO."""
+        from .artifact_domains import prepare_external_challenge
+        return prepare_external_challenge(self, fence, action_id=action_id,
+            occurrence_id=occurrence_id, declaration=declaration, bounds=bounds)
+
+    def settle_external_challenge(self, fence, *, operation_id, bounds):
+        """Settle only 14's actually closed original challenge publication."""
+        from .artifact_domains import settle_external_challenge
+        return settle_external_challenge(self, fence, operation_id=operation_id, bounds=bounds)
+
+    @contextmanager
+    def external_challenge_publication(self, fence, *, operation_id, bounds):
+        """Hold the original publication fence until actual physical settlement."""
+        from .artifact_domains import external_challenge_publication
+        with external_challenge_publication(self, fence, operation_id=operation_id, bounds=bounds) as prior:
+            yield prior
+
+    def register_external_content_binding(self, fence, *, action_id, occurrence_id,
+                                          declaration, proof, challenge_ref, bounds):
+        """Bind a sealed occurrence to its actually verified persistent domain."""
+        from .artifact_domains import register_external_content_binding
+        return register_external_content_binding(self, fence, action_id=action_id,
+            occurrence_id=occurrence_id, declaration=declaration, proof=proof,
+            challenge_ref=challenge_ref, bounds=bounds)
+
+    def external_content_binding(self, reference, *, bounds):
+        """Read the original provider provenance for a typed material dependency."""
+        from .artifact_domains import external_content_binding
+        return external_content_binding(self, reference, bounds=bounds)
+
     def record_request_sender(self, fence, binding, *, provider_uid=None):
         """Record one authenticated physical sender before its first share grant.
 

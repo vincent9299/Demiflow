@@ -18,7 +18,7 @@ from test_runtime_v3_d import make_record, make_adapter, SINK_ID
 @contextmanager
 def saved_boundary(tmp_path, *, rows=(), legacy_manifest=False, storage_bytes=1 << 20):
     with _bound_worker(tmp_path) as (store, service, lease, work, _, worker_store):
-        coordinator = _coordinator(store, service, work)
+        coordinator = _coordinator(store, service, work, checkpoint_storage_bytes=storage_bytes)
         bounds = coordinator._physical.bounds
         graph = coordinator._boundary_graph()
         cut = coordinator.begin(final=False, checkpoint_storage_bytes=storage_bytes, **_membership(work, lease))

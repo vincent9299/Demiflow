@@ -175,6 +175,12 @@ def test_memory_chunk_partial_prefix_and_actual_view_lifetime(format):
         assert not receiver._borrows and not runner.records
         key = (work.work_id, 3, route['edge_id'], producer.endpoint.identity)
         runner.e._transport_inputs[key] = (route, producer.endpoint, True)
+        # Full physical validation, including EOF, consumes the same original
+        # quantum. No logical progress or callback precedes that validation.
+        for _ in range(block.row_count + 1):
+            assert drain.step(max_records=1, deadline_ms=100) == 1
+            assert not runner.records and not runner.e.events
+            assert drain.chunk_snapshot() == dict(member=0, position=0)
         drain.step(max_records=1, deadline_ms=100)
         assert len(runner.records) == 1
         first = runner.e.events[-1].payload
@@ -258,6 +264,9 @@ def test_memory_count_mismatch_is_rejected_before_callbacks_or_admission():
         key = (runner.services.work.work_id, 3, route['edge_id'], producer.endpoint.identity)
         runner.e._transport_inputs[key] = (route, producer.endpoint, True)
         runner._finite_input.adopt_chunk(runner.services.work)
+        for _ in range(bad.row_count):
+            assert runner._finite_input.step(max_records=1, deadline_ms=100) == 1
+            assert not runner.records and not runner.e.events
         with pytest.raises(DataflowError, match='declared output'):
             runner._finite_input.step(max_records=1, deadline_ms=100)
         assert not runner.records and not runner.e.events
@@ -284,6 +293,9 @@ def test_partial_reader_close_preserves_cursor_and_never_admits_unread_tail():
         runner.e._transport_inputs[key] = (route, producer.endpoint, True)
         drain = runner._finite_input
         drain.adopt_chunk(runner.services.work)
+        for _ in range(block.row_count + 1):
+            assert drain.step(max_records=1, deadline_ms=100) == 1
+            assert not runner.records
         drain.step(max_records=1, deadline_ms=100)
         held = runner.records[0].inline['array'][1:]
         drain.close()

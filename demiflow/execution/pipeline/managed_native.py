@@ -157,8 +157,6 @@ class _NativeCheckedAction(_Consumption):
         # consumer. Product telemetry does not copy its entire row collection.
         rows = len(value) if isinstance(value, list) else None
         self.owner.record(self.identity, 'consumed', {'rows': rows})
-        self.owner.progress((self.identity, self.identity, 0), calls=1,
-                            **({} if rows is None else {'rows_output': rows}))
         self.completed = True
         if self.owner.sequence is not None:
             self.owner.values[self.owner.permission['declaration_ref']] = value
@@ -178,7 +176,7 @@ class _NativeCheckedAction(_Consumption):
 
 
 class NativeExecution(_ExecutionObservations):
-    """Attach native admission to the existing checked observation/receipt sink."""
+    """Bind sealed native admission and required action receipts to one scope."""
     def __init__(self, *, contract, **kwargs):
         validate_native_submission(contract, limits=kwargs['limits'])
         self.contract = contract
@@ -214,12 +212,8 @@ class NativeExecution(_ExecutionObservations):
             self.permission = permission
         action_id = self.actions[self.position]
         from demiflow.execution.pipeline.run_context import current_run
-        self.active = self.matching_action = action_id
+        self.active = action_id
         self.operation_id = identity([current_run().ref.run_id, action_id, 1])
-        self.observations.clear()
-        self.occurrences.clear()
-        for node in (self.nodes if self.sequence is None else (action_id,)):
-            self._match(node)
         self.record(action_id, 'intent', dict(kind=kind, operation_id=self.operation_id))
         value = _NativeCheckedAction(self, action_id, source, plan)
         try:
@@ -227,10 +221,8 @@ class NativeExecution(_ExecutionObservations):
             if not value.completed:
                 raise DataflowError('INVALID_CONTRACT', 'Native action returned without a receipt')
             self.position += 1
-            self.flush_observations(final=True, succeeded=True)
         except BaseException as exc:
             self.record(action_id, 'failed', dict(type=type(exc).__name__, message=str(exc)[:2048]))
-            self.flush_observations(final=True)
             raise
         finally:
             self.active = self.operation_id = None
@@ -281,11 +273,6 @@ class NativeExecution(_ExecutionObservations):
                 (permission_refs or {}).get(node.occurrence_id, node.occurrence_id),
             report_occurrence=0, logical_node_id=node.semantic_id, mode='execute')
             for node in (*compiled.graph.nodes, *compiled.graph.jobs))
-        if self.sequence is not None:
-            for binding in bindings:
-                key = (request.action.action_id, binding['report_node_id'], 0)
-                if key not in self.observations:
-                    self._match(binding['report_node_id'])
         return replace(compiled, report_bindings=bindings)
 
 

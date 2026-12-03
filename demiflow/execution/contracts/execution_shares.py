@@ -131,6 +131,105 @@ class SourceWindowUsage:
             raise _invalid('source usage exceeds its original grant')
 
 
+def freeze_source_window_usage(values):
+    """Freeze original stopped grants without interpreting missing history."""
+    if type(values) not in (tuple, list) or len(values) > _MAX_MEMBERS:
+        raise _invalid('source usage requires an explicit bounded sequence')
+    seen = set()
+    for value in values:
+        if type(value) is not SourceWindowUsage or value.grant.grant_id in seen:
+            raise _invalid('source usage repeats a grant or has an unknown value')
+        seen.add(value.grant.grant_id)
+    return tuple(values)
+
+
+def _validate_source_window_usage(values, *, frozen=False):
+    """Pure closed durable grammar, shared by the frontier and wire codec."""
+    from demiflow.resources.contracts import _plain_mapping
+    if type(values) not in ((list, tuple) if frozen else (list,)) or len(values) > _MAX_MEMBERS:
+        raise _invalid('source usage requires an explicit bounded array')
+    seen = set()
+    for value in values:
+        value = _plain_mapping(value) if frozen else value
+        if type(value) is not dict or set(value) != {'grant', 'consumed_rows', 'consumed_bytes'}:
+            raise _invalid('source usage fields are not closed')
+        grant = _plain_mapping(value['grant']) if frozen else value['grant']
+        if type(grant) is not dict or set(grant) != {'grant_id', 'rows', 'bytes'}:
+            raise _invalid('source usage requires the original grant fields')
+        _sequence(grant['grant_id'])
+        if grant['grant_id'] in seen:
+            raise _invalid('source usage repeats a grant')
+        seen.add(grant['grant_id'])
+        for field in ('rows', 'bytes'):
+            _integer(grant[field])
+            used = _integer(value['consumed_' + field], minimum=0)
+            if used > grant[field]:
+                raise _invalid('source usage exceeds its original grant')
+
+
+def encode_source_window_usage(values, *, bounds):
+    """Encode stopped usage inside an explicitly versioned durable carrier."""
+    if type(values) not in (tuple, list) or len(values) > bounds.max_pending_events:
+        raise DataflowError('BUDGET_EXCEEDED', 'Source usage exceeds original pending-event bound')
+    values = freeze_source_window_usage(values)
+    from .dataflow_codec import _project_field
+    payload = _project_field(values, ('source_usage',), bounds=bounds)
+    _validate_source_window_usage(payload)
+    return payload
+
+
+def decode_source_window_usage(payload, *, bounds):
+    """Read original frozen facts; this creates no grant or refund authority."""
+    if type(payload) is not list or len(payload) > bounds.max_pending_events:
+        raise DataflowError('BUDGET_EXCEEDED', 'Source usage exceeds original pending-event bound')
+    _validate_source_window_usage(payload)
+    _bounded(payload, bounds)
+    return _construct_source_window_usage(payload)
+
+
+def _construct_source_window_usage(payload):
+    return tuple(SourceWindowUsage(SourceWindowGrant(**item['grant']),
+                 item['consumed_rows'], item['consumed_bytes']) for item in payload)
+
+
+def source_window_usage_bounds(grant_count, *, bounds):
+    """Bound the closed usage array from an original owner's maximum count.
+
+    This is neither a lease count nor a default overlap policy. The caller
+    proves how many stopped grants its original capture may retain and adds
+    its enclosing frontier/event/completion fields and simultaneous copies.
+    No array proportional to that count is built while testing the candidate.
+    """
+    from .dataflow_codec import _check_bounds, _WIRE_MAX_NODES
+    from .record_codec import _json_shape
+    from .control_memory import json_memory
+    _check_bounds(bounds)
+    _integer(grant_count, minimum=0)
+    if grant_count > min(_MAX_MEMBERS, bounds.max_pending_events):
+        return None
+    maximum = _MAX_INT
+    item = dict(grant=dict(grant_id=str(maximum), rows=maximum, bytes=maximum),
+                consumed_rows=maximum, consumed_bytes=maximum)
+    nodes = [0]
+    try:
+        item_bytes = _json_shape(item, bounds.max_control_bytes, count=nodes)[0] if grant_count else 0
+    except DataflowError as exc:
+        if exc.code == 'BUDGET_EXCEEDED':
+            return None
+        raise
+    if 1 + grant_count * nodes[0] > _WIRE_MAX_NODES or grant_count and bounds.max_depth < 3:
+        return None
+    encoded_bytes = 2 + grant_count * item_bytes + max(0, grant_count - 1)
+    if encoded_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes):
+        return None
+    # The original control bound includes parsed map keys, covering both the
+    # JSON tree and typed DTO fields. Charge all leaves without alias discounts
+    # and use its actual sequence shell/slot costs, not encoded byte expansion.
+    resident_bytes = json_memory([], maximum=_MAX_INT) + grant_count * (
+        json_memory([item], maximum=_MAX_INT) - json_memory([], maximum=_MAX_INT))
+    return MappingProxyType(dict(encoded_bytes=encoded_bytes, resident_bytes=resident_bytes))
+
+
 @dataclass(frozen=True)
 class WorkerBinding:
     """Original authority's current-work identity projection, not a credential.

@@ -11,8 +11,8 @@ import hashlib
 from types import MappingProxyType
 
 from ..contracts import local_boundary as contract
-from ..contracts.dataflow import ArtifactRef, CutRequest, DataflowGraph, PhysicalDataflow, RecoveryImage, WorkerEvent, WorkCompletion, thaw_json
-from ..contracts.dataflow_codec import artifact_reference_from_fields, compute_whole_work_id
+from ..contracts.dataflow import ArtifactRef, CutContribution, CutRequest, DataflowGraph, PhysicalDataflow, RecoveryImage, WorkerEvent, WorkCompletion, thaw_json
+from ..contracts.dataflow_codec import artifact_reference_from_fields, compute_participant_id, compute_whole_work_id
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.record_codec import RECORD_FRAMES_MEDIA_TYPE, iter_record_frames
 
@@ -118,7 +118,8 @@ class _Materials:
 
 
 def prove_local_boundaries(boundaries, *, cut, physical, graph, store, bounds,
-                           delivery_evidence, terminal_evidence, completed_evidence=None, prior_proof=None):
+                           delivery_evidence, terminal_evidence, completed_evidence=None, prior_proof=None,
+                           active_contributions=None):
     """Prove the complete candidate, then return a process-local result.
 
     ``delivery_evidence[work_id]`` is the original authenticated WorkerEvent,
@@ -126,6 +127,9 @@ def prove_local_boundaries(boundaries, *, cut, physical, graph, store, bounds,
     by 13 after 12 verifies its original sink/work publication input; its keys
     are ``(work_id, output_id)`` and values ``(ArtifactRef, start, end)``.
     No caller-visible frontier is advanced on a partial or failed proof.
+    ``active_contributions`` exposes 13's original authenticated saved channel
+    and worker-frontier references when an active producer has already sealed
+    a finite output. It does not turn that work into a natural completion.
 
     Explicit blocks prove new work; v2 prefixes must equal ``prior_proof``
     from 13's original ACK validation. ``next_prefixes`` may be installed only
@@ -134,7 +138,8 @@ def prove_local_boundaries(boundaries, *, cut, physical, graph, store, bounds,
     """
     return _prove_boundary_set(boundaries, cut=cut, physical=physical, graph=graph, store=store,
         bounds=bounds, delivery_evidence=delivery_evidence, terminal_evidence=terminal_evidence,
-        completed_evidence=completed_evidence, prior_proof=prior_proof)
+        completed_evidence=completed_evidence, prior_proof=prior_proof,
+        active_contributions=active_contributions)
 
 
 def prove_confirmed_local_boundaries(boundaries, *, image, physical, graph, store, bounds,
@@ -224,11 +229,13 @@ def prove_confirmed_local_boundaries(boundaries, *, image, physical, graph, stor
     current = {key: value for key, value in boundaries.items() if key in image.cut.work_specs}
     return _prove_boundary_set(current, cut=image.cut, physical=physical, graph=graph, store=store,
         bounds=bounds, boundary_digests={key: digests[key] for key in current},
-        terminal_evidence=terminal_evidence, completed_evidence=completed, confirmed=True)
+        terminal_evidence=terminal_evidence, completed_evidence=completed, confirmed=True,
+        active_contributions={key: value for key, value in contributions.items() if key in active})
 
 
 def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, terminal_evidence,
-                        delivery_evidence=None, boundary_digests=None, completed_evidence=None, prior_proof=None, confirmed=False):
+                        delivery_evidence=None, boundary_digests=None, completed_evidence=None, prior_proof=None,
+                        confirmed=False, active_contributions=None):
     from ..contracts.checkpoint_control import decode_checkpoint_captured
     if type(cut) is not CutRequest or type(physical) is not PhysicalDataflow or type(graph) is not DataflowGraph:
         _fail('proof requires the original sealed plan, graph and cut', 'INVALID_CONTRACT')
@@ -236,10 +243,14 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
             or graph.dag_id != physical.dag_id):
         _fail('candidate differs from its original plan and work membership', 'FENCED')
     completed_evidence = {} if completed_evidence is None else completed_evidence
+    active_contributions = {} if active_contributions is None else active_contributions
+    if not isinstance(active_contributions, Mapping) or len(active_contributions) > bounds.max_pending_events:
+        _fail('active evidence must retain its original bounded contribution membership', 'FENCED')
     if not isinstance(completed_evidence, Mapping):
         _fail('completed evidence must retain its original work membership', 'FENCED')
     modern_completed = {key for key, value in completed_evidence.items()
-                        if type(value) is WorkCompletion and value.schema == 'demiflow.work_completion.v2'}
+                        if type(value) is WorkCompletion and value.chunk is None
+                        and value.schema in ('demiflow.work_completion.v2', 'demiflow.work_completion.v3')}
     if (not isinstance(boundaries, Mapping)
             or not (set(boundaries) & set(completed_evidence)) <= modern_completed
             or not set(cut.work_specs) <= set(boundaries) | set(completed_evidence)
@@ -358,6 +369,20 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
     routed_edges = set().union(*stage_edges.values())
     finite = FiniteBoundaryVerifier(specs=tuple(spec for spec in physical.exchanges
         if spec.edge_id in routed_edges), store=store, bounds=bounds)
+    from .dataflow_channels import read_cut_finite_producers
+    for work_id, contribution in active_contributions.items():
+        work = cut.work_specs.get(work_id)
+        if (work is None or work_id not in parsed or work_id in modern_completed
+                or type(contribution) is not CutContribution or contribution.work_id != work_id
+                or contribution.completion_ref is not None or contribution.local_boundary_ref is None
+                or contribution.cut_id != cut.cut_id or contribution.final != cut.final
+                or contribution.participant_id != compute_participant_id(work.stage_id, work.partition_id)
+                or (contribution.allocation_id, contribution.boot_id, contribution.assignment_epoch)
+                   != cut.work_assignments[work_id]):
+            _fail('finite evidence differs from its original active saved owner', 'FENCED')
+        for spec, member in read_cut_finite_producers(contribution, work=work,
+                physical=physical, store=store, bounds=bounds):
+            finite.producer(spec, member)
     for work_id, completed in completed_evidence.items():
         if (type(completed) is not WorkCompletion or completed.work_id != work_id
                 or completed.action_id != graph.action_id
@@ -511,9 +536,9 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
             for edge in outgoing:
                 spec = specs[edge.edge_id]
                 if spec.mode == 'finite_sealed':
-                    if work_id not in modern_completed:
-                        _fail('unsealed finite producer cannot be captured as a completed manifest', 'CAPACITY_PENDING')
                     key = spec.edge_id, work.partition_id
+                    if key not in finite.producers:
+                        _fail('finite output lacks its original saved seal and sent EOI', 'CAPACITY_PENDING')
                     finite_logical[key] = max(finite_logical.get(key, 0), output['end_output'])
                     continue
                 counts = [totals.get((edge.edge_id, target), 0) for target in spec.consumer_partitions]
@@ -551,7 +576,7 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
         counts = tuple(result.target_rows.values())
         logical_rows = (counts[0] if counts else 0) if spec.routing == 'broadcast' else sum(counts)
         if end_output != logical_rows:
-            _fail('natural logical output differs from actual finite manifest rows')
+            _fail('logical output differs from actual finite manifest rows')
     prove_stream_ranges(produced, consumed, producer_prefixes, consumer_prefixes)
     next_prefixes = {work_id: next_boundary_prefix(value, bounds=bounds) for work_id, value in parsed.items()}
     next_inputs = {contract.checkpoint_stream_id(item['stream']): item for value in next_prefixes.values()

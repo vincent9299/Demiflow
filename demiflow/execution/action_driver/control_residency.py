@@ -19,7 +19,7 @@ _RETAINED_FIELDS = (
     '_observed_workers', '_current_worker_observations', '_last_checkpoint_outputs',
     '_checkpoint_finite_wait', '_checkpoint_wait_sequence', '_checkpoint_pressure_sequences',
     '_completed_stages', '_source_done', '_idle', '_done',
-    '_publication_ack_summaries',
+    '_publication_ack_summaries', '_publication_frontiers', '_capture_progress_frontiers', '_source_windows',
 )
 
 
@@ -261,7 +261,10 @@ class DriverControlResidency:
             return
         self.execution._polled_events.clear()
         for field in _RETAINED_FIELDS:
-            getattr(self.execution, field).clear()
+            if field in ('_publication_frontiers', '_capture_progress_frontiers'):
+                setattr(self.execution, field, None)
+            else:
+                getattr(self.execution, field).clear()
         self._received_values.clear()
         self._frame_consumers.clear()
         self._event_frames.clear()

@@ -56,7 +56,9 @@ def select(coordinator, works, frontiers):
     wanted += [work for frontier in frontiers.values() for work in frontier.ready_work]
     selected, remaining, value = {}, coordinator._physical.bounds.max_control_bytes, None
     for key, ref in previous.cut.handoff_completions.items():
-        if key in works:
+        if key in works or key in previous.completed_work:
+            # Whole source EOF is inherited by chunk_sources together with its
+            # exact saved W, never as a compute output handoff.
             continue
         value = read(coordinator, key, ref, maximum=remaining, retained=(works, frontiers, selected, value))
         remaining -= ref.size_bytes

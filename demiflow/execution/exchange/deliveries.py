@@ -717,6 +717,7 @@ class DeliveryExchange:
             active = self._inflight.get(key)
             if (entry is None or published != entry or entry['payload'] != payload
                     or entry['producer_cut'] is None or key in self._credited or key in self._custody_transfers
+                    or self._park_proofs.get(key, {}).get('cold_custody') is not None
                     or active is not None and active.receiver is not None
                     or payload['producer_partition'] != completion.partition_id):
                 continue
@@ -737,7 +738,7 @@ class DeliveryExchange:
             raise DataflowError('FENCED', 'cannot restore over live parked delivery responsibilities')
         self._parked = restored
 
-    def _validated_parked(self, entries):
+    def _validated_parked(self, entries, *, confirmed_consumed=False):
         from ..contracts.dataflow import ArtifactRef, _sha256
         from .dataflow_channels import _LEGACY_DELIVERY_KEYS
         if type(entries) is not dict or len(entries) > self._peer_history_limit:
@@ -777,7 +778,11 @@ class DeliveryExchange:
                 if key != identity(['producer-delivery-v3', payload['producer_partition'], routed]):
                     raise DataflowError('CORRUPT_ARTIFACT', 'legacy parked identity changed its route')
                 ref = ArtifactRef(**payload['ref'])
-            if ref.store_id != self._store.store_id or not self._store.inspect(ref):
+            # An authenticated cold ACK may already have consumed this body
+            # and retired its last hold before a lost reply. Its original
+            # unpin remains idempotent; missing unconsumed material never does.
+            if (ref.store_id != self._store.store_id
+                    or not (confirmed_consumed and entry['consumed']) and not self._store.inspect(ref)):
                 raise DataflowError('CORRUPT_ARTIFACT', 'parked material is absent from its original store')
         return copy.deepcopy(entries)
 
@@ -815,7 +820,8 @@ class DeliveryExchange:
         returned = False
         for key, entry in self._parked.items():
             if entry['consumed'] and entry['payload']['producer_partition'] in partitions and key not in self._credited:
-                if self._park_proofs.get(key, {}).get('producer_exited', False):
+                proof = self._park_proofs.get(key, {})
+                if proof.get('producer_exited', False) or proof.get('cold_custody') is not None:
                     continue
                 active = self._inflight.get(key)
                 saved = self._released_peers.get(key)
@@ -902,12 +908,20 @@ class DeliveryExchange:
             payload = entry['payload']
             update = {}
             if payload['producer_partition'] == partition:
-                if published.get(key) != payload and (not entry['consumed'] or key in published):
-                    raise DataflowError('CORRUPT_ARTIFACT', 'park lacks original producer delivery snapshot')
-                if published.get(key) == payload and self._park_proofs.get(key, {}).get('producer') is None:
-                    # An abandoned candidate never freezes the only admissible
-                    # cut forever. Only a real ACK fixes the original receipt.
-                    update['producer_cut'] = cut_id
+                proof = self._park_proofs.get(key, {})
+                if proof.get('cold_custody') is not None:
+                    # Original cold custody is already authenticated by 13.
+                    # The resumed producer can have retired this saved debt;
+                    # its new frontier cannot replace the original park cut.
+                    if key in published and published[key] != payload:
+                        raise DataflowError('FENCED', 'Recovered park changed its original delivery material')
+                else:
+                    if published.get(key) != payload and (not entry['consumed'] or key in published):
+                        raise DataflowError('CORRUPT_ARTIFACT', 'park lacks original producer delivery snapshot')
+                    if published.get(key) == payload and proof.get('producer') is None:
+                        # An abandoned candidate never freezes the only admissible
+                        # cut forever. Only a real ACK fixes the original receipt.
+                        update['producer_cut'] = cut_id
             if payload['target_partition'] != partition:
                 updates.append((key, update))
                 continue
@@ -959,6 +973,20 @@ class DeliveryExchange:
             ref = transfer_from_document(payload['block']).artifact if 'block' in payload else ArtifactRef(**payload['ref'])
             prior = self._park_proofs.get(key, dict(producer_owner=None, consumer_owner=None, producer=None))
             proof = dict(prior)
+            cold = proof.get('cold_custody')
+            if cold is not None:
+                if (cold['producer_cut'] != entry['producer_cut'] or cold['ref'] != asdict(ref)):
+                    raise DataflowError('FENCED', 'Recovered park changed its original confirmed custody')
+                if not entry['consumed']:
+                    continue
+                if cold['consumer_cut'] is not None and cold['consumer_cut'] == entry['consumer_cut']:
+                    # This consumption was proved by the original cold ACK.
+                    # A previous release failure kept its exact park index.
+                    retired.append((key, ref))
+                elif consumed is not None:
+                    self._confirmed_park_owner(committed, consumed, consumer, proof['consumer_owner'])
+                    retired.append((key, ref))
+                continue
             if proof['producer'] is None and produced is not None:
                 owner = self._confirmed_park_owner(committed, produced, producer, prior['producer_owner'])
                 proof.update(producer_owner=owner, producer=dict(commit_id=committed.commit_id,
@@ -984,11 +1012,14 @@ class DeliveryExchange:
         # successful release retires only our owner; the confirmed image keeps
         # its independently retained recovery root.
         for key, ref in retired:
-            self._store.release(ref, owner=self._park_owner(key))
-            del self._parked[key]
-            self._park_proofs.pop(key, None)
-            self._custody_transfers.discard(key)
-            self._credited.discard(key)
+            self._release_parked_material(key, ref)
+
+    def _release_parked_material(self, key, ref):
+        self._store.release(ref, owner=self._park_owner(key))
+        del self._parked[key]
+        self._park_proofs.pop(key, None)
+        self._custody_transfers.discard(key)
+        self._credited.discard(key)
 
     def _confirmed_park_owner(self, image, contribution, partition, original):
         """Match the frozen owner, never a later worker with the same partition."""
@@ -1025,10 +1056,21 @@ class DeliveryExchange:
         self._check_control_growth(growth)
         self.finite_seals = prepared
 
-    def restore_parked_channels(self, prior):
+    def restore_parked_channels(self, prior, *, image=None, assert_recovered_custody=None):
         if type(prior) is not dict or not {'deliveries', 'edge_eoi', 'satisfied_inputs'} <= set(prior):
             raise DataflowError('CORRUPT_ARTIFACT', 'parked channel recovery lacks original domain facts')
-        restored = self._validated_parked(prior['deliveries'])
+        cold = image is not None or assert_recovered_custody is not None
+        if cold:
+            from ..contracts.dataflow import RecoveryImage
+            if (type(image) is not RecoveryImage or not callable(assert_recovered_custody)
+                    or image.cut.plan_revision != self._physical.plan_revision):
+                raise DataflowError('FENCED', 'Cold park custody requires its original image and recovery assertion')
+            # 13 authenticates exact image/residency, strict prior attempt and
+            # then 01/08's independent entry-wide physical cleanup gate.
+            # This creates no old producer receipt or restored credit.
+            if assert_recovered_custody(image, prior) is not None:
+                raise DataflowError('FENCED', 'Cold park custody requires the original completed assertion')
+        restored = self._validated_parked(prior['deliveries'], confirmed_consumed=cold)
         sets = []
         for name, field in (('edge_eoi', 'producer_partitions'), ('satisfied_inputs', 'consumer_partitions')):
             values = prior[name]
@@ -1043,7 +1085,7 @@ class DeliveryExchange:
                     raise DataflowError('CORRUPT_ARTIFACT', 'parked channel fact differs from its sealed members')
                 prepared.add(tuple(item))
             sets.append(prepared)
-        if (self._inflight or self._parked or self._credited or self.edge_eoi
+        if (self._inflight or self._parked or self._park_proofs or self._credited or self.edge_eoi
                 or self.satisfied_inputs or self._satisfied_consumers):
             raise DataflowError('FENCED', 'cannot restore over live channel responsibilities')
         satisfied = {}
@@ -1052,10 +1094,25 @@ class DeliveryExchange:
         amount = sum(len(document([key, value])) for key, value in restored.items())
         amount += len(document([sorted(values) for values in sets]))
         amount += len(document([(edge, sorted(parts)) for edge, parts in satisfied.items()]))
+        def cold_proof(entry):
+            payload = entry['payload']
+            ref = payload['block']['artifact'] if 'block' in payload else payload['ref']
+            return dict(producer_owner=None, consumer_owner=None, producer=None,
+                cold_custody=dict(commit_id=image.commit_id, cut_id=image.cut.cut_id,
+                    producer_cut=entry['producer_cut'], consumer_cut=entry['consumer_cut'], ref=dict(ref)))
+        if cold:
+            amount += sum(len(document([key, cold_proof(entry)])) for key, entry in restored.items())
         self._check_control_growth(amount)
+        proofs = {key: cold_proof(entry) for key, entry in restored.items()} if cold else {}
         self._parked = restored
+        self._park_proofs = proofs
         self.edge_eoi, self.satisfied_inputs = sets
         self._satisfied_consumers = satisfied
+        if cold:
+            from ..contracts.dataflow import ArtifactRef
+            for key, entry in tuple(restored.items()):
+                if entry['consumed']:
+                    self._release_parked_material(key, ArtifactRef(**proofs[key]['cold_custody']['ref']))
 
     def record_input_satisfied(self, edge_id, consumer):
         if consumer not in self._input_partitions.get(edge_id, ()):

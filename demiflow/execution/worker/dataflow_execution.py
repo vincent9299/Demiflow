@@ -223,7 +223,8 @@ class DataflowWorkerExecutor:
                        and kind in {'work_finished', 'work_released'})
         inline_completion = kind == 'checkpoint_completed' and payload is not None and 'completion_digest' in payload
         return df.WorkerEvent(
-            schema=("demiflow.dataflow_event.v6" if inline_completion else
+            schema=("demiflow.dataflow_event.v7" if kind == 'checkpoint_captured' else
+                    "demiflow.dataflow_event.v6" if inline_completion else
                     "demiflow.dataflow_event.v5" if chunk_event else
                     "demiflow.dataflow_event.v4" if work is not None else _EVENT_SCHEMA), kind=kind,
             operation_id=operation_id or self._next_operation_id(kind),
@@ -1160,7 +1161,10 @@ class DataflowWorkerExecutor:
             if self._checkpoint_saver is None:
                 self._checkpoint_saver = CheckpointSaver(self._wake_checkpoint)
             self._checkpoint_waiting = self._checkpoint_saved = False
-            runner._cut_credit[command.cut.cut_id] = (runner._unconfirmed_rows, runner._unconfirmed_bytes)
+            # Pending capture identity only; exact source facts stay with
+            # their single SourceWindowUse owner and immutable handle.
+            runner._cut_credit[command.cut.cut_id] = None
+            runner._frame_metadata_bytes = None
             window = getattr(runner, '_checkpoint_window', None)
             if window is not None:
                 window.capture(command.cut.cut_id, safe_pending=True)
@@ -1176,9 +1180,12 @@ class DataflowWorkerExecutor:
         return True
 
     def _emit_checkpoint_captured(self, handle):
+        from demiflow.execution.contracts.execution_shares import encode_source_window_usage
         self._mailbox.send(self._event('checkpoint_captured', work_binding=handle.work_binding,
             payload=dict(cut_id=handle.command.cut.cut_id, capture_id=handle.command.capture_id,
-                boundary_digest=handle.boundary_digest, output_frontier=handle.output_frontier())))
+                boundary_digest=handle.boundary_digest, output_frontier=handle.output_frontier(),
+                source_window_usage=encode_source_window_usage(handle.source_window_usage,
+                    bounds=handle.services.bounds))))
 
     def _receive_checkpoint_frontier(self, value):
         from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_frontier_command

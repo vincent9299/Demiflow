@@ -182,17 +182,65 @@ class FiniteInputDrain:
         return {edge: {'seal_ref': dict(state['seal_ref']), 'positions': dict(state['positions'])}
                 for edge, state in self._states.items()}
 
+    def _completed_borrowed_entries(self, spec):
+        """Authenticate the original kernel-owned finite input after real finish.
+
+        A reference handoff ends the transport input but does not process its
+        rows. Only the original semantic owner completing its business work,
+        with no early input satisfaction, permits a complete finite boundary.
+        """
+        runner = self.runner
+        edge, actual = self._edge(spec.edge_id)
+        kernel = runner.e._kernels.get((edge.consumer, runner.partition))
+        if (actual != spec or kernel is None or not kernel.accepts_finite_reference(edge.input_port)
+                or edge.consumer not in runner._finished or edge.edge_id not in runner._finished_ports
+                or edge.edge_id in runner._closed_inputs):
+            raise DataflowError('CAPACITY_PENDING', 'Borrowed finite input awaits its original business finish')
+        port = kernel._ports[edge.input_port]
+        if not port.eoi or kernel._finish_cursor is not None:
+            raise DataflowError('CAPACITY_PENDING', 'Borrowed finite input still has an original live owner')
+        seal = runner.e._channels.seal_ref(spec.channel_id)
+        if seal is None:
+            raise DataflowError('CAPACITY_PENDING', 'Borrowed finite input lacks its original adopted seal')
+        entries = validate_finite_members(self._services, seal, spec, target=runner.partition,
+                                         frame_call=self._frame_call)
+        held = tuple(item['input'] for item in port._borrowed if item['input']['edge_id'] == spec.edge_id)
+        by_producer = {entry['producer']: entry for entry in entries}
+        if (len(held) != len(entries) or len({entry['producer'] for entry in held}) != len(held)
+                or any(by_producer.get(entry['producer']) != entry for entry in held)):
+            raise DataflowError('FENCED', 'Finished finite boundary differs from the original borrowed port')
+        return entries
+
+    def checkpoint_positions(self, spec):
+        """One original reader/finished borrower projection for all boundaries."""
+        state = self._states.get(spec.edge_id)
+        if state is not None:
+            return dict(state['positions'])
+        return {entry['producer']: entry['total_rows']
+                for entry in self._completed_borrowed_entries(spec)}
+
     def checkpoint_inputs(self):
         """Read only this drain's adopted manifests and actual consumed cursors."""
         from demiflow.execution.exchange.finite_boundary import project_finite_input_boundary
         values = []
-        for edge_id, entries in self._entries.items():
+        # Ordinary drains retain consumed cursors. Reference-borrowing kernels
+        # retain the same authenticated seal in their own spool; they never
+        # install or advance a second drain merely to construct a snapshot.
+        states = [(edge_id, entries, self._states[edge_id]['positions'])
+                  for edge_id, entries in self._entries.items()]
+        if self._chunk is None:
+            for spec in self.runner.e._input_specs:
+                if spec.mode == 'finite_sealed' and spec.edge_id not in self._states:
+                    entries = self._completed_borrowed_entries(spec)
+                    states.append((spec.edge_id, entries,
+                                   {entry['producer']: entry['total_rows'] for entry in entries}))
+        for edge_id, entries, positions in states:
             edge, spec = self._edge(edge_id)
             for entry in entries:
                 stream, coverage, gap = project_finite_input_boundary(spec=spec,
                     producer_partition=entry['producer'], target_partition=self.runner.partition,
                     manifest_ref=entry['manifest_ref'], total_frames=entry['total_rows'],
-                    position=self._states[edge_id]['positions'][entry['producer']], bounds=self.runner.bounds)
+                    position=positions[entry['producer']], bounds=self.runner.bounds)
                 values.append((dict(occurrence_id=edge.consumer, input_port=edge.input_port),
                                stream, coverage, gap))
         return tuple(values)

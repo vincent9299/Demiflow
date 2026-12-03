@@ -13,6 +13,145 @@ from demiflow.execution.pipeline.local_kernel import local_execution
 from demiflow.execution.pipeline.run_context import RunContext
 
 
+def test_source_custody_cleanup_attempts_independent_roots_and_retains_unknown_owners(monkeypatch):
+    from demiflow.execution.action_driver import chunk_domains
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+
+    entries = [dict(source_ref=ArtifactRef(char * 64, 1, 'store', char, 'application/json'),
+                    source_hold='owner-' + char, chunk=char) for char in 'abc']
+    first, second = OSError('first source owner unknown'), OSError('second source owner unknown')
+    failures, calls = {'owner-a': first, 'owner-b': second}, []
+    def release(ref, *, owner):
+        calls.append((ref, owner))
+        if owner in failures:
+            raise failures[owner]
+        return SimpleNamespace(present=None, charged_bytes=0)
+    store = SimpleNamespace(release_closure=release)
+    monkeypatch.setattr(chunk_domains, '_scope_store', lambda ex, chunk: store)
+    def state(entry):
+        return dict(ready={0: entry}, active={}, completed={}, retained={}, last_ready=entry)
+    ex = SimpleNamespace(_chunk_domains={char: state(entry) for char, entry in zip('abc', entries)})
+    with pytest.raises(OSError) as caught:
+        chunk_domains.release_source_custody(ex)
+    assert caught.value is first
+    assert any('second source owner unknown' in note for note in first.__notes__)
+    assert [owner for ref, owner in calls] == ['owner-a', 'owner-b', 'owner-c']
+    assert not entries[0].get('source_hold_released', False)
+    assert not entries[1].get('source_hold_released', False)
+    assert entries[2]['source_hold_released']
+    failures.clear()
+    chunk_domains.release_source_custody(ex)
+    assert [owner for ref, owner in calls] == ['owner-a', 'owner-b', 'owner-c', 'owner-a', 'owner-b']
+    assert all(entry['source_hold_released'] for entry in entries)
+
+
+def test_external_prepare_proves_original_domain_before_worker_start(tmp_path, monkeypatch):
+    from dataclasses import asdict
+    from demiflow.objects import LocalObjectStore
+    from demiflow.execution.storage import owned_content
+    from demiflow.execution.contracts.dataflow import ExternalContent
+    from demiflow.execution.journal.run_journal import RunJournal
+    from test_checkpoint_work_window import prepared
+    from test_module_15_external_challenge import external_reader
+
+    root = tmp_path / 'external'
+    body = b'original provider content'
+    reference = LocalObjectStore(root, store_id='external').put(body)
+    registrations, calls = [], []
+    register = RunJournal.register_external_content_binding
+    prepare = owned_content.prepare_external_bindings
+    def observe_register(journal, fence, **kwargs):
+        register(journal, fence, **kwargs)
+        registrations.append(kwargs)
+    def observe_prepare(action, **kwargs):
+        assert action.context.journal.source_binding(action.action_id + '-dataflow-sealed') is not None
+        prepare(action, **kwargs)
+        calls.append((action, kwargs))
+    monkeypatch.setattr(RunJournal, 'register_external_content_binding', observe_register)
+    monkeypatch.setattr(owned_content, 'prepare_external_bindings', observe_prepare)
+    dataset = data.from_items([{'ref': asdict(reference)}]).map(external_reader(root))
+    with prepared(tmp_path, dataset, options={'max_active_workers': 1, 'worker_mode': 'thread'}) as ex:
+        assert not ex._endpoints
+        action, arguments = calls.pop()
+        assert not calls and registrations
+        assert action is ex._action
+        assert arguments['graph'] is ex._graph and arguments['hosts'] is ex.services.hosts
+        assert arguments['store'] is ex._store and arguments['bounds'] is ex._bounds
+        assert arguments['provider'] is ex.services.resources.provider
+        assert arguments['deadline'] == ex._preparation_deadline
+        for entry in registrations:
+            proof = entry['proof']
+            assert proof.host_id in {host.host_id for host in ex.services.hosts}
+            material = ExternalContent(kind='external_content', provider='local_sha256_v1', store_id='external',
+                object_ref=asdict(reference), size_bytes=len(body),
+                domain=proof, retention='provider_persistent')
+            binding = ex._action.context.journal.external_content_binding(material, bounds=ex._bounds)
+            assert binding['action_id'] == ex._action.action_id
+            assert binding['occurrence_id'] == entry['occurrence_id']
+
+
+def test_external_prepare_failure_prevents_start_and_closes_original_services(tmp_path, monkeypatch):
+    from demiflow.execution.storage import owned_content
+
+    acquired = []
+    make = driver.make_driver_services
+    def observe_services(*args, **kwargs):
+        result = make(*args, **kwargs)
+        acquired.append(result)
+        return result
+    def rejected(action, **kwargs):
+        assert action.context.journal.source_binding(action.action_id + '-dataflow-sealed') is not None
+        raise DataflowError('FENCED', 'original external proof rejected')
+    def unexpected_start(ex):
+        pytest.fail('External preparation failure must precede worker startup')
+    monkeypatch.setattr(driver, 'make_driver_services', observe_services)
+    monkeypatch.setattr(owned_content, 'prepare_external_bindings', rejected)
+    monkeypatch.setattr(driver.DataflowExecution, 'start', unexpected_start)
+    with pytest.raises(DataflowError, match='original external proof rejected'):
+        with RunContext.start(tmp_path / 'run'), local_execution():
+            data.range(1).take_all(max_rows=1, max_bytes=4096)
+    services, = acquired
+    assert services.journal_service.physically_stopped()
+    assert services.store._writer_closed
+
+
+def test_close_settles_original_driver_io_before_retiring_worker_binding(tmp_path, monkeypatch):
+    from demiflow.execution.storage import staging
+    from test_checkpoint_work_window import prepared
+
+    calls = []
+    with prepared(tmp_path, data.range(1), options={'max_active_workers': 1}) as ex:
+        control = ex.services.journal_service
+        original_close = control.close
+        original_stopped = control.physically_stopped
+        original_recover = staging.recover_staging
+        lease = object()
+        def close(**kwargs):
+            original_close(**kwargs)
+            assert original_stopped()
+            calls.append('io-exited')
+        def discard_replies(actual):
+            assert actual is lease and original_stopped()
+            assert calls == ['io-exited']
+            calls.append('replies-retired')
+        def discard_prepared():
+            assert calls == ['io-exited', 'replies-retired']
+            calls.append('binding-retired')
+        def recover(action, **kwargs):
+            assert action is ex._action and original_stopped()
+            assert calls == ['io-exited', 'replies-retired', 'binding-retired']
+            original_recover(action, **kwargs)
+            calls.append('staging-reconciled')
+        monkeypatch.setattr(control, 'close', close)
+        monkeypatch.setattr(control, 'discard_exited_worker_replies', discard_replies)
+        monkeypatch.setattr(staging, 'recover_staging', recover)
+        ex._endpoints['original'] = SimpleNamespace(_assignment=SimpleNamespace(lease=lease),
+            discard_prepared=discard_prepared, _events=deque())
+        ex._close_owned_handles(physical_closed=True, deadline_ms=1000)
+        assert ex._control_physically_closed and not ex._endpoints
+        assert calls == ['io-exited', 'replies-retired', 'binding-retired', 'staging-reconciled']
+
+
 def test_constructor_failure_closes_both_real_service_owners(tmp_path, monkeypatch):
     acquired, closed = [], []
     make = driver.make_driver_services
@@ -235,13 +374,11 @@ def test_progress_uses_sealed_counter_shape_and_aggregates_original_chunks(track
     execution._node_metrics = {}
     execution._chunk_metric_origins = {}
     execution._graph_finished = {}
-    reports = []
-    execution._report_keys = {'source': 'source', 'map': 'map'}
-    execution._checked = SimpleNamespace(progress=lambda key, **values: reports.append((key, values)),
-        flush_observations=lambda: None)
+    observations = []
+    execution._checked = object()  # The retired checked observer has no API here.
     execution._unavailable_node_metric_bases = ({(occ, part)
         for occ in stage.occurrences for part in ('p0', 'p1')} if unavailable else set())
-    execution._driver_diagnostics = None
+    execution._driver_diagnostics = SimpleNamespace(submit=lambda event, **kwargs: observations.append(event))
     execution._bounds = SimpleNamespace(max_control_bytes=1 << 20)
     execution._graph = SimpleNamespace(sources=('source',), nodes=tuple(
         SimpleNamespace(occurrence_id=occ, kernel=SimpleNamespace(configuration={'graph_observe': True}))
@@ -269,8 +406,8 @@ def test_progress_uses_sealed_counter_shape_and_aggregates_original_chunks(track
                     observe(partition + str(ordinal), ordinal + 1, partition, occurrence, count)
     assert execution._checkpoint_frontiers() == (34, {'map': 34})
     assert len(execution._graph_finished) == 4
-    assert all(('rows_output' in values) is not unavailable for _, values in reports)
-    assert all(('rows_input' in values) is tracking for _, values in reports)
+    assert len(observations) == 16
+    assert all(('rows_input' in event.payload['metrics']) is tracking for event in observations)
     assert bool(execution._unavailable_node_metric_bases) is unavailable
     assert execution._node_metrics[('map', 'p0')] == {
         'rows_input': 14 if tracking else None, 'rows_output': 10}
@@ -433,6 +570,18 @@ def test_whole_completion_can_share_original_pending_map_with_inline_chunk():
     assert execution._pending_completions[work.work_id]['completion'] == value
     assert len(holds) == 1 and holds[0][0] == ref
     assert accepted == [work.work_id, work.work_id]
+
+
+def test_late_completion_after_actual_release_does_not_reenter_source_grants_or_worker():
+    execution = object.__new__(driver.DataflowExecution)
+    execution._capture_round = None
+    execution._pending_completions = {'original-work': {'released': True}}
+    execution._seal_completed_source_window = lambda completion: pytest.fail(
+        'An already released completion must not seal its retired source grant again')
+    # No current endpoint belongs to this released work; it may now serve a
+    # different assignment. The adopted release already proves receipt.
+    execution._endpoints = {}
+    execution._send_completion_accepted('original-work')
 
 
 def test_unknown_exit_retains_original_endpoints_and_control_service():
@@ -645,6 +794,8 @@ def _whole_driver(stages, exchanges=()):
     execution = object.__new__(driver.DataflowExecution)
     execution._action = SimpleNamespace(action_id='action')
     execution._graph = SimpleNamespace(sources=())
+    execution._node_metrics = {}
+    execution._control_residency = SimpleNamespace(reserve_retained=lambda value: None)
     execution._physical = SimpleNamespace(stages=tuple(stages), splits=(),
         exchanges=tuple(exchanges), plan_revision=1, chunk_policies={})
     execution._restore_image = None
@@ -670,6 +821,132 @@ def _whole_stage(name, count, replicas):
         resident_bytes=1024, profile=SimpleNamespace(requests={'memory_bytes': 1024}))
 
 
+
+def _source_window_driver(authority, action):
+    from test_module_07_source_window import assigned
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    scheduler, _, lease, work, binding = assigned(authority, action)
+    execution = object.__new__(driver.DataflowExecution)
+    for field in _RETAINED_FIELDS:
+        setattr(execution, field, {})
+    execution._polled_events = []
+    execution._action = SimpleNamespace(action_id=action,
+        context=SimpleNamespace(ref=SimpleNamespace(run_id='run'), attempt=1, fence='fence'))
+    execution._physical, execution._bounds = scheduler._physical, authority._bounds
+    execution._policy = SimpleNamespace(checkpoint_rows=2)
+    execution._services = SimpleNamespace(execution_shares=authority)
+    execution._control_residency = DriverControlResidency(execution,
+        ControlBudget(capacity_bytes=65536, completion_bytes=8192))
+    sent = []
+    endpoint = SimpleNamespace(_allocation_id=lease.allocation_id, _boot_id=lease.boot_id,
+        _work_binding=(work.work_id, binding[-1]), send_business=sent.append)
+    execution._endpoints = {lease.allocation_id: endpoint}
+    execution._current_work_endpoints = lambda: execution._endpoints
+    execution._completed_allocations = lambda workers: set()
+    execution._has_source_work = lambda current: current is endpoint
+    execution._source_done, execution._idle = set(), {lease.allocation_id}
+    execution._stopping = execution._cancelled = execution._publication_stopping = False
+    execution._storage_pause_round = execution._publication_future = execution._capture_round = None
+    execution._cut, execution._restore_image = None, None
+    execution._checkpoint_requested = execution._publication_resumed = False
+    execution._state = 'running'
+    return execution, endpoint, binding, sent
+
+
+def test_source_windows_share_original_run_and_seal_without_refunding():
+    from dataclasses import replace
+    from test_module_07_source_window import state
+    from demiflow.execution.contracts.execution_shares import SourceWindowUsage
+    authority = state(rows=6, size=60, max_row_bytes=10)
+    a, ae, ab, _ = _source_window_driver(authority, 'a')
+    b, be, bb, _ = _source_window_driver(authority, 'b')
+    try:
+        first = a._source_window_credit(ae, source_count=1)
+        b._source_window_credit(be, source_count=1)
+        ag = a._source_windows[ab]['grant']
+        bg = b._source_windows[bb]['grant']
+        assert first == a._source_window_credit(ae, source_count=1)
+        assert a._source_windows[ab]['grant'] is ag
+        assert (ag.rows, ag.bytes, bg.rows, bg.bytes) == (2, 20, 2, 20)
+        au = SourceWindowUsage(ag, 1, 7)
+        bu = SourceWindowUsage(bg, 2, 14)
+        a._seal_source_windows(((('run', 1, 'fence', *ab), au),))
+        b._seal_source_windows(((('run', 1, 'fence', *bb), bu),))
+        a._source_window_credit(ae, source_count=1)
+        assert b._source_window_credit(be, source_count=1) is None
+        assert sum(g.bytes for w in authority._source_works.values() for g in w.grants.values()) == 60
+        with pytest.raises(DataflowError, match='changed its original grant'):
+            a._seal_source_windows(((('run', 1, 'fence', *ab),
+                replace(au, grant=replace(ag, bytes=21))),), commit_id='actual-cut-ack')
+        # Only an actual ACK projection returns the old original grant.
+        a._seal_source_windows(((('run', 1, 'fence', *ab), au),), commit_id='actual-cut-ack')
+        assert b._source_window_credit(be, source_count=1)['grant_id'] == '2'
+        assert a._source_windows[ab]['grant'].grant_id == '2'
+        assert not a._source_windows[ab]['sealed']
+        assert set(a._source_windows[ab]['grants']) == {'2'}
+    finally:
+        a._control_residency.close()
+        b._control_residency.close()
+
+
+def test_source_window_waiter_retries_after_another_action_ack_but_respects_legacy_pause():
+    from test_module_07_source_window import state
+    from demiflow.execution.contracts.execution_shares import SourceWindowUsage
+    authority = state(rows=2, size=20, max_row_bytes=10)
+    a, ae, ab, _ = _source_window_driver(authority, 'a')
+    b, be, bb, sent = _source_window_driver(authority, 'b')
+    try:
+        a._source_window_credit(ae, source_count=1)
+        assert b._source_window_credit(be, source_count=1) is None
+        grant = a._source_windows[ab]['grant']
+        usage = SourceWindowUsage(grant, 1, 8)
+        a._seal_source_windows(((('run', 1, 'fence', *ab), usage),), commit_id='actual-cut-ack')
+        b._cut = SimpleNamespace(cut_id='legacy-cut')
+        b._checkpoint_requested = b._publication_resumed = True
+        b._retry_source_windows()
+        assert not sent and b._source_windows[bb]['grant'] is None
+        b._cut, b._checkpoint_requested = None, False
+        b._retry_source_windows()
+        assert len(sent) == 1 and be._allocation_id not in b._idle
+        assert sent[0]['source_credit']['schema'] == 'demiflow.source_window_grant.v1'
+        assert sent[0]['source_credit']['grant_id'] == '1'
+        b._retry_source_windows()
+        assert len(sent) == 1
+    finally:
+        a._control_residency.close()
+        b._control_residency.close()
+
+
+def test_unknown_source_send_and_historical_usage_never_create_a_new_grant():
+    from dataclasses import replace
+    from test_module_07_source_window import state
+    from demiflow.execution.contracts.execution_shares import SourceWindowUsage
+    authority = state(rows=2, size=20, max_row_bytes=10)
+    execution, endpoint, binding, sent = _source_window_driver(authority, 'action')
+    try:
+        credit = execution._source_window_credit(endpoint, source_count=1)
+        grant = execution._source_windows[binding]['grant']
+        def unknown(command):
+            sent.append(command)
+            raise OSError('unknown-send')
+        endpoint.send_business = unknown
+        with pytest.raises(OSError, match='unknown-send'):
+            execution._resume_endpoint(endpoint, publishing=False, source_credit=credit)
+        assert execution._source_window_credit(endpoint, source_count=1) == credit
+        assert execution._source_windows[binding]['grant'] is grant
+        usage = SourceWindowUsage(grant, 1, 8)
+        with pytest.raises(DataflowError, match='Historical source use'):
+            execution._seal_source_windows(((('run', 2, 'fence', *binding), usage),), commit_id='unrelated')
+        with pytest.raises(DataflowError, match='changed its original grant'):
+            execution._seal_source_windows(((('run', 1, 'fence', *binding),
+                replace(usage, grant=replace(grant, rows=3))),))
+        assert not execution._source_windows[binding]['sealed']
+        assert authority._source_works[binding].grants[1].usage is None
+    finally:
+        execution._control_residency.close()
+
+
 @pytest.mark.parametrize('commit_fails', [False, True])
 def test_publication_keeps_frozen_ack_identities_until_original_commit_finishes(commit_fails):
     from threading import Event
@@ -692,7 +969,7 @@ def test_publication_keeps_frozen_ack_identities_until_original_commit_finishes(
         assert hold.grow(copies * owned_control_memory(value, maximum=65536))
 
     started, finish = Event(), Event()
-    image = SimpleNamespace(drained_outputs=(), completed_work={})
+    image = SimpleNamespace(drained_outputs=(), completed_work={}, commit_id='original-ack')
 
     def commit(cut_id, **options):
         assert cut_id == 'original-cut'
@@ -704,13 +981,17 @@ def test_publication_keeps_frozen_ack_identities_until_original_commit_finishes(
 
     execution = object.__new__(driver.DataflowExecution)
     execution._exchange = exchange
-    execution._checkpoint = SimpleNamespace(commit=commit)
+    execution._checkpoint = SimpleNamespace(commit=commit,
+        sealed_source_window_usage=lambda cut_id: (), confirmed_source_window_usage=lambda image: ())
     execution._cut = SimpleNamespace(cut_id='original-cut', final=True)
-    execution._publication_future = execution._completed_save = execution._capture_round = None
+    execution._publication_future = execution._completed_save = None
+    execution._capture_round = SimpleNamespace(all_released=True)
+    execution._capture_progress_frontiers = (2, {'downstream': 2})
+    execution._stopping = False
     execution._publication_ack_summaries = {}
     execution._publication_stopping = False
     execution._control_residency = SimpleNamespace(reserve_retained=reserve)
-    execution._checkpoint_frontiers = lambda: (0, {})
+    execution._checkpoint_frontiers = lambda: (4, {'downstream': 4})
     execution._publication_receipts = lambda: ()
     execution._fit = execution._durable_residency = None
     execution._chunk_domains, execution._pending_completions, execution._sinks = {}, {}, {}
@@ -719,6 +1000,7 @@ def test_publication_keeps_frozen_ack_identities_until_original_commit_finishes(
     execution._finish_publication_release = lambda actual: continued.append(actual)
     try:
         execution._start_publication()
+        assert execution._publication_frontiers[:2] == (2, {'downstream': 2})
         assert started.wait(5)
         frozen = execution._publication_ack_summaries['original-cut']
         assert frozen == ((first, identity(summary)),)
@@ -739,6 +1021,8 @@ def test_publication_keeps_frozen_ack_identities_until_original_commit_finishes(
             assert not execution._publication_ack_summaries
             assert set(exchange._released_peers) == {late}
             assert continued == [image] and execution._restore_image is image
+            assert (execution._last_checkpoint_rows, execution._last_checkpoint_outputs) == (2, {'downstream': 2})
+            assert execution._capture_progress_frontiers is None
     finally:
         finish.set()
         if execution._publication_thread is not None:
@@ -1225,7 +1509,9 @@ def test_local_capture_uses_actual_domain_at_admission_without_replacing_prior_c
     # Actual delivery progresses before this source unit can fix its boundary.
     execution._chunk_domains[first]['head_output_rows'] = 2
     ref = ArtifactRef('c' * 64, 1, 'store', 'completion', 'application/json')
-    execution._pending_completions[work.work_id] = {'ref': ref}
+    completion = SimpleNamespace(work_id=work.work_id)
+    execution._pending_completions[work.work_id] = {'ref': ref, 'completion': completion}
+    execution._start_completed_save = lambda *args, **kwargs: False
     capture.advance()
     local = calls[0]
     assert set(local['chunk_frontiers']) == {first}
@@ -1472,20 +1758,23 @@ def test_cancel_reconciles_only_exited_driver_cut_and_stops_remaining_owners(wri
 
 
 @pytest.mark.parametrize('notice_first', [False, True])
-def test_natural_inline_capture_waits_for_both_original_facts_before_driver_save(monkeypatch, notice_first):
+@pytest.mark.parametrize('source_ref', [False, True])
+def test_natural_completion_waits_for_both_original_facts_before_driver_save(monkeypatch, notice_first, source_ref):
     from demiflow.execution.action_driver import checkpoint_capture
+    from demiflow.execution.contracts.dataflow import ArtifactRef
     capture = object.__new__(checkpoint_capture.CaptureRound)
     work_id, digest = 'a' * 64, 'b' * 64
+    ref = ArtifactRef(digest, 1, 'store', 'completion', 'application/json') if source_ref else digest
     original = SimpleNamespace(cut_id='cut', handoff_completions={})
     completion = SimpleNamespace(work_id=work_id)
-    derived = SimpleNamespace(cut_id='cut', handoff_completions={work_id: completion})
+    derived = SimpleNamespace(cut_id='cut', handoff_completions={work_id: ref if source_ref else completion})
     registration = SimpleNamespace(capture_id='capture', request=original)
     event = SimpleNamespace(kind='checkpoint_completed', work_id=work_id, allocation_id='allocation',
-        payload={'cut_id': 'cut', 'capture_id': 'capture', 'completion_digest': digest})
+        payload={'cut_id': 'cut', 'capture_id': 'capture'})
     # The new v6 closed codec belongs to16. This focused driver test consumes
     # its agreed decoded identity; the actualwire test lives with that owner.
     monkeypatch.setattr(checkpoint_capture, 'decode_checkpoint_completed',
-                        lambda event, **kwargs: event.payload['completion_digest'])
+                        lambda event, **kwargs: ref)
     calls = []
 
     def bind(notice, *, completion):
@@ -1503,12 +1792,13 @@ def test_natural_inline_capture_waits_for_both_original_facts_before_driver_save
         return True
 
     def acknowledge(notice, *, completion_ref):
-        assert notice is event and completion_ref == digest and work_id in capture.saved
+        assert notice is event and completion_ref == ref and work_id in capture.saved
         assert execution._completed_save is None
         calls.append('ack')
 
     execution = SimpleNamespace(_cancelled=False, _publication_stopping=False, _bounds=None,
         _pending_completions={}, _contributions={}, _completed_save=None,
+        _works={work_id: SimpleNamespace(chunk=None if source_ref else object())},
         _checkpoint=SimpleNamespace(bind_completed_capture=bind), _start_completed_save=save,
         _endpoints={'allocation': SimpleNamespace(acknowledge_completed_capture=acknowledge)},
         _send_completion_accepted=lambda key: calls.append('accepted'))
@@ -1522,10 +1812,10 @@ def test_natural_inline_capture_waits_for_both_original_facts_before_driver_save
     if notice_first:
         capture.observe(event)
     else:
-        execution._pending_completions[work_id] = {'ref': digest, 'completion': completion}
+        execution._pending_completions[work_id] = {'ref': ref, 'completion': completion}
         capture.advance()
     assert calls == [] and not capture.saved
-    execution._pending_completions[work_id] = {'ref': digest, 'completion': completion}
+    execution._pending_completions[work_id] = {'ref': ref, 'completion': completion}
     capture.observe(event)
     capture.advance()
     assert calls == ['bind', 'save'] and not capture.released
@@ -1535,3 +1825,150 @@ def test_natural_inline_capture_waits_for_both_original_facts_before_driver_save
     assert calls == ['bind', 'save', 'ack', 'accepted'] and capture.all_released
     capture.observe(event)
     assert calls == ['bind', 'save', 'ack', 'accepted']
+
+
+@pytest.mark.parametrize('consumption_head', [(0, 0), (0, 1)])
+def test_source_save_demand_keeps_ready_chunks_at_or_after_consumption_head(tmp_path, consumption_head):
+    from dataclasses import replace
+    from demiflow.execution.action_driver.chunk_domains import capture_frontiers
+    from demiflow.execution.exchange.local_capture import completed_source_chunks
+    from test_module_11_source_completion import original_source_bodies
+    with original_source_bodies(tmp_path) as (done, args, chunks, producer, parent, service):
+        original, = args['cut'].chunk_frontiers.values()
+        state = dict(next_delivery=consumption_head, source_cursors={done.sources[0].split_id: done.sources[0]},
+            ready={(w.chunk.split_ordinal, w.chunk.chunk_ordinal): dict(work=w)
+                   for w in original.ready_work}, completed={}, retained={}, finished=False,
+            head_output_rows=0, released_position=(0, 0))
+        frontiers = capture_frontiers(SimpleNamespace(_chunk_domains={original.domain_id: state}))
+        request = replace(args['cut'], chunk_frontiers=frontiers)
+        selected = completed_source_chunks(done, **dict({key: args[key] for key in
+            ('work', 'physical', 'store', 'bounds', 'frame_call', 'deadline_ms')}, cut=request))
+        assert selected == tuple(chunks)
+        assert not args['transport']._borrows
+        assert all(chunk.input_ref.peer['key'] in producer._buffers for chunk in selected)
+
+
+@pytest.mark.parametrize('bind_fails', [False, True])
+def test_original_driver_source_saver_binds_live_w_and_keeps_same_store(tmp_path, bind_fails):
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    from demiflow.execution.contracts.local_boundary import decode_local_boundary
+    from demiflow.execution.contracts.dataflow import ArtifactRef, thaw_json
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+    from test_module_11_source_completion import original_source_bodies, original_source
+    from test_checkpoint_capture_registration import _amounts
+    with original_source_bodies(tmp_path) as (done, args, chunks, producer, parent, service):
+        execution = object.__new__(driver.DataflowExecution)
+        execution._completed_save = execution._publication_future = None
+        execution._cancelled = execution._publication_stopping = False
+        execution._physical, execution._bounds = args['physical'], args['bounds']
+        execution._graph = original_source()[-1]['graph']
+        execution._cut = args['cut']
+        execution._checkpoint_deadline = time.monotonic() + 5
+        execution._pending_completions = {done.work_id: dict(completion=done, hold_released=False)}
+        execution._controller_transport = args['transport']
+        residency = object.__new__(DriverControlResidency)
+        residency.budget = ControlBudget(capacity_bytes=args['bounds'].max_control_bytes, completion_bytes=1024)
+        residency._serial, residency.action_id, residency._auxiliary = 0, done.action_id, {}
+        execution._control_residency = residency
+        calls, adopted = [], []
+        def original_store(capture_id, *, completion):
+            assert capture_id == 'source-capture' and completion is done
+            return args['store']
+        def bind(publisher, receiver, *, deadline_ms):
+            assert publisher == producer.endpoint and receiver == args['transport'].endpoint
+            assert 0 < deadline_ms <= 5000 and execution._completed_save is None
+            calls.append(publisher)
+            if bind_fails:
+                raise OSError('original source publisher unavailable')
+        def adopt(capture_id, completion, *, boundary_ref):
+            assert capture_id == 'source-capture' and completion is done
+            assert execution._completed_save is None and residency._auxiliary
+            adopted.append(boundary_ref)
+            return boundary_ref
+        execution._bind_transport = bind
+        execution._checkpoint = SimpleNamespace(completed_capture_store=original_store,
+            contribute_completed_boundary=adopt)
+        execution._capture_round = SimpleNamespace(completed_saved=lambda key, value:
+            calls.append((key, value)))
+        registration = SimpleNamespace(capture_id='source-capture', request=args['cut'])
+        charge = _amounts(service._journal)[0]
+        if bind_fails:
+            with pytest.raises(OSError, match='original source publisher unavailable'):
+                execution._start_completed_save(registration, done)
+            assert execution._completed_save is None and not residency._auxiliary and not adopted
+        else:
+            assert execution._start_completed_save(registration, done)
+            slot = execution._completed_save
+            slot['thread'].join(5)
+            assert not slot['thread'].is_alive() and not slot['hold'].released
+            execution._poll_completed_save()
+            assert slot['hold'].released and not residency._auxiliary
+            local = decode_local_boundary(b''.join(args['store'].read(adopted[0],
+                max_bytes=args['bounds'].max_state_bytes)), bounds=args['bounds'])
+            retained = [decode_wire_document(thaw_json(item), type_name='WorkChunk', bounds=args['bounds'])
+                        for item in local['chunk_state']['retained_chunks']]
+            assert len(retained) == len(chunks) == 2
+            assert all(type(chunk.input_ref) is ArtifactRef and parent.inspect(chunk.input_ref) for chunk in retained)
+            assert [(c.start_cursor, c.end_cursor, c.row_count) for c in retained] == [
+                (c.start_cursor, c.end_cursor, c.row_count) for c in chunks]
+            assert local['chunk_state']['completed_digest'] is None
+            assert calls[-1] == (done.work_id, adopted[0])
+        assert _amounts(service._journal)[0] == charge
+        args['transport'].drain_releases()
+        assert not args['transport']._borrows
+        assert all(chunk.input_ref.peer['key'] in producer._buffers for chunk in chunks)
+
+
+def test_builtin_source_registers_original_run_authority_without_object_controls(tmp_path):
+    from test_checkpoint_work_window import prepared
+    with prepared(tmp_path, data.range(3), options={'max_active_workers': 1, 'worker_mode': 'thread'}) as ex:
+        assert ex._graph.sources and not any('control_declaration_id' in node.kernel.configuration
+                                             for node in ex._graph.nodes)
+        authority = ex._action.context.get_execution_shares(bounds=ex._bounds)
+        assert ex.services.execution_shares is authority
+        assert authority._actions[ex._action.action_id][:2] == (ex._graph, ex._physical)
+        assert not authority._source_works and not ex._endpoints
+
+
+def test_public_actions_reuse_one_run_source_window_across_real_captures(tmp_path, monkeypatch):
+    from demiflow.execution.scheduler.execution_shares import ExecutionShareState
+    from demiflow.execution.contracts.execution_shares import SourceWindowGrant
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+
+    issued, confirmed, authorities = [], [], []
+    lease = ExecutionShareState.lease_source_window
+    acknowledge = ExecutionShareState.acknowledge_source_window
+    def observe_lease(authority, binding, **kwargs):
+        grant = lease(authority, binding, **kwargs)
+        if type(grant) is SourceWindowGrant:
+            with authority._lock:
+                held = tuple(item for work in authority._source_works.values() for item in work.grants.values())
+                assert sum(item.rows for item in held) <= 4
+                assert sum(item.bytes for item in held) <= 16384
+            issued.append((binding, grant.grant_id))
+            if not any(original is authority for original in authorities):
+                authorities.append(authority)
+        return grant
+    def observe_ack(authority, binding, **kwargs):
+        acknowledge(authority, binding, **kwargs)
+        confirmed.append((binding, kwargs['grant_id'], kwargs['commit_id']))
+    monkeypatch.setattr(ExecutionShareState, 'lease_source_window', observe_lease)
+    monkeypatch.setattr(ExecutionShareState, 'acknowledge_source_window', observe_ack)
+    with RunContext.start(tmp_path / 'run',
+            execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread'),
+            limits={'timeout_s': 20, 'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000,
+                    'checkpoint_unconfirmed_rows': 4, 'checkpoint_unconfirmed_bytes': 16384,
+                    'max_row_bytes': 4096, 'max_batch_bytes': 4096,
+                    'max_state_bytes': 1024**2, 'max_control_bytes': 4 * 1024**2,
+                    'max_scratch_bytes': 64 * 1024**2}):
+        for count in (7, 5):
+            assert data.range(count).take_all(max_rows=count, max_bytes=65536) == [
+                {'id': index} for index in range(count)]
+            assert len(authorities) == 1
+            assert not any(work.grants for work in authorities[0]._source_works.values())
+    actions = {binding[0] for binding, grant_id in issued}
+    assert len(actions) == 2 and confirmed
+    for action in actions:
+        assert any(binding[0] == action and int(grant_id) > 1 for binding, grant_id in issued)
+        assert any(binding[0] == action for binding, grant_id, commit in confirmed)

@@ -7,6 +7,8 @@ purpose again for every write.
 from dataclasses import dataclass
 from collections.abc import Mapping
 
+from demiflow.resources.contracts import _plain_mapping
+
 from .dataflow import CutRequest, Bounds
 from .dataflow_codec import decode_wire, encode_wire
 from .dataflow_errors import DataflowError
@@ -18,6 +20,7 @@ from .local_boundary import (
 from .checkpoint_kinds import CHECKPOINT_EVENTS
 
 MEMORY_COMPLETED_EVENT_SCHEMA = 'demiflow.dataflow_event.v6'
+SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA = 'demiflow.dataflow_event.v7'
 
 
 def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch, event_schema=None):
@@ -27,10 +30,12 @@ def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch,
     """
     if event_schema == MEMORY_COMPLETED_EVENT_SCHEMA and kind != 'checkpoint_completed':
         raise DataflowError('INVALID_CONTRACT', 'Memory completion schema only carries its completion outcome')
+    if event_schema == SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA and kind != 'checkpoint_captured':
+        raise DataflowError('INVALID_CONTRACT', 'Source capture schema only carries its original stopped usage')
     if kind == 'checkpoint_pressure':
         _digest(work_id)
         _uint(assignment_epoch, positive=True)
-        if not isinstance(payload, Mapping) or set(payload) != {'partition_id', 'sequence'}:
+        if _plain_mapping(payload) is None or set(payload) != {'partition_id', 'sequence'}:
             raise DataflowError('INVALID_CONTRACT', 'Checkpoint pressure requires its original partition and sequence')
         _id(payload['partition_id'])
         _uint(payload['sequence'], positive=True)
@@ -41,38 +46,43 @@ def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch,
     _uint(assignment_epoch, positive=True)
     if kind == 'checkpoint_completed':
         if event_schema == MEMORY_COMPLETED_EVENT_SCHEMA:
-            if not isinstance(payload, Mapping) or set(payload) != {'cut_id', 'capture_id', 'completion_digest'}:
+            if _plain_mapping(payload) is None or set(payload) != {'cut_id', 'capture_id', 'completion_digest'}:
                 raise DataflowError('INVALID_CONTRACT', 'Memory completed capture requires its original completion digest')
             for name in ('cut_id', 'capture_id', 'completion_digest'):
                 _digest(payload[name])
             return
-        if not isinstance(payload, Mapping) or set(payload) != {'cut_id', 'capture_id', 'completion_ref'}:
+        if _plain_mapping(payload) is None or set(payload) != {'cut_id', 'capture_id', 'completion_ref'}:
             raise DataflowError('INVALID_CONTRACT', 'Completed capture requires its original completion reference')
         _digest(payload['cut_id'])
         _digest(payload['capture_id'])
-        if not isinstance(payload['completion_ref'], Mapping):
+        if _plain_mapping(payload['completion_ref']) is None:
             raise DataflowError('INVALID_CONTRACT', 'Completed capture requires a typed original material reference')
-        from .dataflow_codec import artifact_reference_from_fields
+        from .dataflow_codec import _validate_payload
         from .dataflow import WORK_COMPLETION_MEDIA
-        ref = artifact_reference_from_fields(dict(payload['completion_ref']))
-        if ref.media_type != WORK_COMPLETION_MEDIA:
+        ref = dict(payload['completion_ref'])
+        _validate_payload(ref, 'ArtifactRef')
+        if ref['media_type'] != WORK_COMPLETION_MEDIA:
             raise DataflowError('INVALID_CONTRACT', 'Completed capture must name original WorkCompletion material')
         return
     if kind == 'checkpoint_released':
-        if not isinstance(payload, Mapping) or set(payload) != {'cut_id', 'capture_id'}:
+        if _plain_mapping(payload) is None or set(payload) != {'cut_id', 'capture_id'}:
             raise DataflowError('INVALID_CONTRACT', 'Capture release requires its original cut and capture')
         _digest(payload['cut_id'])
         _digest(payload['capture_id'])
         return
     detail = {'checkpoint_captured': 'output_frontier', 'checkpoint_saved': 'contribution_wire',
               'checkpoint_gap_saved': 'gap'}[kind]
-    if not isinstance(payload, Mapping) or set(payload) != {'cut_id', 'capture_id', 'boundary_digest', detail}:
+    extra = {'source_window_usage'} if event_schema == SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA else set()
+    if _plain_mapping(payload) is None or set(payload) != {'cut_id', 'capture_id', 'boundary_digest', detail} | extra:
         raise DataflowError('INVALID_CONTRACT', 'Checkpoint event has unexpected or missing fields')
+    if extra:
+        from .execution_shares import _validate_source_window_usage
+        _validate_source_window_usage(payload['source_window_usage'], frozen=True)
     _digest(payload['cut_id'])
     _digest(payload['capture_id'])
     _digest(payload['boundary_digest'])
     if kind == 'checkpoint_captured':
-        if (not isinstance(payload['output_frontier'], Mapping)
+        if (_plain_mapping(payload['output_frontier']) is None
                 or (set(payload['output_frontier']) != {'work_id', 'outputs'}
                     and (set(payload['output_frontier']) != {'schema', 'work_id', 'outputs', 'prefix'}
                          or payload['output_frontier']['schema'] != 'demiflow.logical_output_frontier.v2'))):
@@ -91,13 +101,16 @@ def decode_checkpoint_captured(event, *, bounds):
     """
     from .dataflow import WorkerEvent
     from .local_boundary import decode_logical_output_frontier
-    if (type(event) is not WorkerEvent or event.schema != 'demiflow.dataflow_event.v4'
+    if (type(event) is not WorkerEvent or event.schema not in ('demiflow.dataflow_event.v4', SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA)
             or event.kind != 'checkpoint_captured' or event.payload_ref is not None):
         raise DataflowError('INVALID_CONTRACT', 'Capture proof requires the original inline work event')
     value = _Budget(bounds, durable=False).copy(event.payload)
     validate_checkpoint_event_shape(event.kind, value, work_id=event.work_id,
-                                    assignment_epoch=event.assignment_epoch)
+                                    assignment_epoch=event.assignment_epoch, event_schema=event.schema)
     value['output_frontier'] = decode_logical_output_frontier(value['output_frontier'], bounds=bounds)
+    if event.schema == SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA:
+        from .execution_shares import decode_source_window_usage
+        value['source_window_usage'] = decode_source_window_usage(value['source_window_usage'], bounds=bounds)
     return _freeze(value)
 
 

@@ -41,7 +41,7 @@ from demiflow.resources.contracts import ResourceProfile, ResourceError
 from .dataflow import CONTROL_INT_MAX
 from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
 from .dataflow import JOURNAL_EVENT_KINDS, NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS, PartitionWork, RECOVERY_IMAGE_SCHEMA, WorkCompletion, canonical_recovery_roots
-from .dataflow import WORK_COMPLETION_SCHEMA_V2, CUT_CONTRIBUTION_SCHEMA_V7, RECOVERY_IMAGE_SCHEMA_V7
+from .dataflow import WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3, CUT_CONTRIBUTION_SCHEMA_V7, RECOVERY_IMAGE_SCHEMA_V7
 from .dataflow import RunResult, _validate_result_write_receipts, WorkChunk, ChunkFrontier, ChunkPolicy, DrainedDomainOutput
 from .recovery_contract import RunRef
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
@@ -55,7 +55,7 @@ from .request_shares import (QuotaGrant, ShareWait, RequestIdentity, RequestShar
     RequestResourceDeclaration, RequestPolicyDeclaration, RequestBindings)
 
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
-_WIRE_VERSIONS = {f"demiflow.runtime_wire.v{version}": version for version in range(3, 9)}
+_WIRE_VERSIONS = {f"demiflow.runtime_wire.v{version}": version for version in range(3, 10)}
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _IDENT = re.compile(r"[A-Za-z0-9_.:\-]{1,128}\Z")
@@ -553,6 +553,10 @@ def _check_int(value, label, minimum, maximum=CONTROL_INT_MAX):
 
 def _validate_field(value, spec, label, *, wire_schema=None, _history=False):
     kind = spec[0]
+    if kind == 'source_usage':
+        from .execution_shares import _validate_source_window_usage
+        _validate_source_window_usage(value)
+        return
     if kind == 'union':
         if (type(value) is not dict or set(value) != {'type', 'payload'}
                 or type(value['type']) is not str or value['type'] not in spec[1]):
@@ -893,9 +897,10 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
         return tuple((name, ('lit', 'demiflow.dataflow_event.v5') if name == 'schema'
                       else _e(CHUNK_EVENT_KINDS) if name == 'kind' else spec)
                      for name, spec in original) + (('work_id', _S), ('assignment_epoch', _i(1, maximum=CONTROL_INT_MAX)))
-    if type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v6':
-        return tuple((name, ('lit', 'demiflow.dataflow_event.v6') if name == 'schema'
-                      else ('lit', 'checkpoint_completed') if name == 'kind' else spec)
+    if type_name == 'WorkerEvent' and payload.get('schema') in ('demiflow.dataflow_event.v6', 'demiflow.dataflow_event.v7'):
+        kind = 'checkpoint_captured' if payload['schema'] == 'demiflow.dataflow_event.v7' else 'checkpoint_completed'
+        return tuple((name, ('lit', payload['schema']) if name == 'schema'
+                      else ('lit', kind) if name == 'kind' else spec)
                      for name, spec in original) + (('work_id', _S), ('assignment_epoch', _i(1, maximum=CONTROL_INT_MAX)))
     if type_name == 'HostDescriptor':
         domains = ((('source_domains', _STRS), ('online_reclamation_domains', _STRS))
@@ -908,8 +913,16 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
                 ('root_identity', _OJM), ('capability_digest', _OS))
     if type_name == 'ExchangeSpec' and 'chunk_domain_id' in payload:
         return (*original, ('chunk_domain_id', _S))
-    if type_name == 'WorkCompletion' and payload.get('schema') == WORK_COMPLETION_SCHEMA_V2:
-        return (('schema', ('lit', WORK_COMPLETION_SCHEMA_V2)), *original[1:], ('boundary_ref', _R))
+    if type_name == 'WorkCompletion' and payload.get('schema') in (WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3):
+        current = payload['schema'] == WORK_COMPLETION_SCHEMA_V3
+        chunk = payload.get('chunk') is not None
+        fields = (('schema', ('lit', payload['schema'])), *original[1:])
+        if chunk:
+            overrides = {'chunk': _dto('WorkChunk'), 'channels': ('chunkchannels',),
+                         'completion_reason': _e({'chunk_exhausted', 'terminal_satisfied'})}
+            fields = tuple((name, overrides.get(name, spec)) for name, spec in fields)
+        return (*fields, ('boundary_ref', ('lit', None) if current and chunk else _R),
+                *((('source_window_usage', ('source_usage',)),) if current else ()))
     if type_name in ('PartitionWork', 'WorkCompletion') and payload.get('chunk') is not None:
         overrides = {'chunk': _dto('WorkChunk')}
         if type_name == 'PartitionWork':
@@ -986,7 +999,62 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
     return (("schema", ("lit", schema)), *original[1:], *extra)
 
 
+def _source_window_completions(type_name, payload, _state=None):
+    """Visit only the declared completion roles, never JSON lookalikes.
+
+    This fixed carrier graph has no recursion through user metadata. Map size
+    is bounded before iteration, including during frame-version selection.
+    """
+    if type(payload) is not dict:
+        return
+    if _state is None:
+        _state = [0]
+    if type_name == 'WorkCompletion':
+        yield payload
+        return
+    def members(value):
+        if type(value) is not dict:
+            return ()
+        _state[0] += len(value)
+        if _state[0] > _WIRE_MAX_NODES:
+            raise _budget_err('Completion members exceed the original node bound')
+        return value.values()
+    if (type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v5'
+            and payload.get('kind') == 'work_finished' and type(payload.get('payload')) is dict):
+        frame = payload['payload'].get('completion_wire')
+        if type(frame) is dict and frame.get('type') == 'WorkCompletion':
+            yield from _source_window_completions('WorkCompletion', frame.get('payload'), _state)
+    if type_name == 'RecoveryImage':
+        yield from _source_window_completions('CutRequest', payload.get('cut'), _state)
+    if type_name in ('RecoveryImage', 'CutRequest'):
+        for frontier in members(payload.get('chunk_frontiers')):
+            yield from _source_window_completions('ChunkFrontier', frontier, _state)
+    roles = (('completed', 'retained_deliveries') if type_name == 'ChunkFrontier'
+             else ('handoff_completions',) if type_name == 'CutRequest' else ())
+    for role in roles:
+        for union in members(payload.get(role)):
+            if type(union) is dict and union.get('type') == 'WorkCompletion':
+                yield from _source_window_completions('WorkCompletion', union.get('payload'), _state)
+
+
+def _check_runtime_value_budget(payload, type_name, bounds):
+    if type_name == 'RequestBindings':
+        _check_request_declaration_budget(payload, bounds)
+    if type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v7':
+        if len(payload['payload']['source_window_usage']) > bounds.max_pending_events:
+            raise _budget_err('Source usage exceeds original pending-event bound')
+    for completion in _source_window_completions(type_name, payload):
+        if completion.get('schema') == WORK_COMPLETION_SCHEMA_V3:
+            if len(completion['source_window_usage']) > bounds.max_pending_events:
+                raise _budget_err('Source usage exceeds original pending-event bound')
+
+
 def _frame_schema(type_name, payload):
+    if type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v7':
+        return 'demiflow.runtime_wire.v9'
+    if any(value.get('schema') == WORK_COMPLETION_SCHEMA_V3
+           for value in _source_window_completions(type_name, payload)):
+        return 'demiflow.runtime_wire.v9'
     if (type_name, payload.get('schema')) in {
             ('WorkCompletion', WORK_COMPLETION_SCHEMA_V2),
             ('CutContribution', CUT_CONTRIBUTION_SCHEMA_V7), ('RecoveryImage', RECOVERY_IMAGE_SCHEMA_V7)}:
@@ -1525,7 +1593,13 @@ def _payload_participant(work):
 
 def _cross_workcompletion(p):
     chunk = p.get('chunk')
-    if p['schema'] == WORK_COMPLETION_SCHEMA_V2:
+    from .local_boundary import COMPLETED_SOURCE_BOUNDARY_MEDIA
+    source_boundary = (p['schema'] == WORK_COMPLETION_SCHEMA_V3
+                       and p.get('boundary_ref') is not None
+                       and p['boundary_ref']['media_type'] == COMPLETED_SOURCE_BOUNDARY_MEDIA)
+    whole_boundary = (p['schema'] == WORK_COMPLETION_SCHEMA_V2
+                      or p['schema'] == WORK_COMPLETION_SCHEMA_V3 and chunk is None and not source_boundary)
+    if whole_boundary:
         from .local_boundary import COMPLETED_BOUNDARY_MEDIA
         if chunk is not None or p['boundary_ref']['media_type'] != COMPLETED_BOUNDARY_MEDIA:
             raise _err('Whole completion v2 requires its original completed boundary')
@@ -1539,8 +1613,12 @@ def _cross_workcompletion(p):
         raise _err('Work completion repeats a source cursor')
     if p['completion_reason'] == 'source_exhausted' and any(not cursor['end_of_input'] for cursor in sources):
         raise _err('Whole source exhaustion requires actual source EOF cursors')
-    if p['operator_states'] and p['schema'] != WORK_COMPLETION_SCHEMA_V2:
+    if p['operator_states'] and not whole_boundary:
         raise _err('Finished work cannot carry resumable operator state')
+    if source_boundary and (chunk is not None or p['completion_reason'] != 'source_exhausted'
+            or len(sources) != 1 or not sources[0]['end_of_input'] or p['operator_states']
+            or p['channels'] or p['buffers'] or p['effects'] or p['sinks']):
+        raise _err('Completed source boundary requires one actual EOF source and no ordinary work output/state')
     for value in p['channels'].values():
         if chunk is None:
             if set(value) != {'kind', 'state_ref'} or value['kind'] != 'whole_frontier':
@@ -1610,12 +1688,21 @@ def _cross_cutcontribution(p):
         return
     if completion is not None and p['operator_states']:
         raise _err('Completion contribution cannot carry resumable operator state')
+    completed_source = chunk_version and p.get('chunk') is None and completion is not None
+    if completed_source:
+        from .dataflow import WORK_COMPLETION_MEDIA
+        from .local_boundary import LOCAL_BOUNDARY_MEDIA_V3
+        if (completion['media_type'] != WORK_COMPLETION_MEDIA or boundary is None
+                or boundary['media_type'] != LOCAL_BOUNDARY_MEDIA_V3
+                or len(p['sources']) != 1 or not p['sources'][0]['end_of_input']
+                or p['channels'] or p['buffers'] or p['effects'] or p['sinks']):
+            raise _err('Completed source contribution requires one EOF cursor and original completion/local v3 evidence')
     if schema == 'demiflow.dataflow_cut_contribution.v5' or chunk_version and boundary is not None:
         from .local_boundary import LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_MEDIA_V3
         allowed = (LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_MEDIA_V3) if chunk_version else (LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2)
         completed_chunk = (chunk_version and p.get('chunk') is not None and boundary is not None
                            and boundary['media_type'] == LOCAL_BOUNDARY_MEDIA_V3)
-        if boundary is None or boundary['media_type'] not in allowed or completion is not None and not completed_chunk:
+        if boundary is None or boundary['media_type'] not in allowed or completion is not None and not (completed_chunk or completed_source):
             raise _err('Local contribution requires original boundary material and no completion substitute')
     elif boundary is not None:
         raise _err('Legacy contribution cannot acquire inferred local boundary')
@@ -2104,6 +2191,9 @@ _CROSS_VALIDATORS = {
 
 def _construct_field(value, spec, label, *, wire_schema=None):
     kind = spec[0]
+    if kind == 'source_usage':
+        from .execution_shares import _construct_source_window_usage
+        return _construct_source_window_usage(value)
     if kind in ('opt_secret', 'request_proxy'):
         if type(value) is dict:
             from demiflow.secrets import Secret
@@ -2292,6 +2382,22 @@ class _Projection:
 
     def field(self, value, spec, depth, *, wire_schema=None):
         kind = spec[0]
+        if kind == 'source_usage':
+            from .execution_shares import SourceWindowGrant, SourceWindowUsage
+            if type(value) not in (tuple, list) or len(value) > self.bounds.max_pending_events:
+                raise _budget_err('Source usage exceeds original pending-event bound')
+            def usage(item, d):
+                if type(item) is not SourceWindowUsage or type(item.grant) is not SourceWindowGrant:
+                    raise _err('Source usage requires exact passive values')
+                # Use the same preflight projector; do not allocate JSON copies
+                # of a whole usage array before admitting its wire workspace.
+                return self.mapping(3, (
+                    ('grant', item.grant), ('consumed_rows', item.consumed_rows),
+                    ('consumed_bytes', item.consumed_bytes)),
+                    lambda field, level: self.fixed(tuple((name, (getattr(field, name), _J))
+                        for name in ('grant_id', 'rows', 'bytes')), level)
+                        if type(field) is SourceWindowGrant else self.json(field, level), d)
+            return self.sequence(value, usage, depth)
         dto = lambda item, d: self.payload(item, spec[1], d, wire_schema=wire_schema)
         artifact = lambda item, d: self.payload(item, 'ArtifactRef', d, wire_schema=wire_schema)
         union = lambda item, d: self.field(item, ('union', spec[1]), d, wire_schema=wire_schema)
@@ -2493,8 +2599,7 @@ def validate_dataflow_record(value, *, type_name: str, bounds: Bounds) -> None:
     frame = {"schema": _frame_schema(type_name, payload), "type": type_name, "payload": payload}
     _measure_document(frame, bounds)
     _validate_payload(payload, type_name, wire_schema=frame['schema'])
-    if type_name == 'RequestBindings':
-        _check_request_declaration_budget(payload, bounds)
+    _check_runtime_value_budget(payload, type_name, bounds)
 
 
 def encode_wire(value: object, *, type_name: str, bounds: Bounds) -> bytes:
@@ -2507,8 +2612,7 @@ def encode_wire(value: object, *, type_name: str, bounds: Bounds) -> bytes:
     frame = {"schema": _frame_schema(type_name, payload), "type": type_name, "payload": payload}
     size = _measure_document(frame, bounds)
     _validate_payload(payload, type_name, wire_schema=frame['schema'])
-    if type_name == 'RequestBindings':
-        _check_request_declaration_budget(payload, bounds)
+    _check_runtime_value_budget(payload, type_name, bounds)
     raw = json.dumps(
         frame, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     ).encode("utf-8")
@@ -2650,8 +2754,7 @@ def decode_wire_document(frame: dict, *, type_name: str, bounds: Bounds) -> obje
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Historical physical plans are read-only projections')
     _measure_document(frame, bounds)
     _validate_payload(payload, type_name, wire_schema=frame['schema'])
-    if type_name == 'RequestBindings':
-        _check_request_declaration_budget(payload, bounds)
+    _check_runtime_value_budget(payload, type_name, bounds)
     return _construct_payload(payload, type_name, wire_schema=frame['schema'])
 
 
@@ -2674,6 +2777,7 @@ def recovery_image_roots(image, *, bounds: Bounds) -> tuple[tuple[ArtifactRef, .
     frame = dict(schema=_frame_schema('RecoveryImage', payload), type='RecoveryImage', payload=payload)
     _measure_document(frame, bounds)
     _validate_payload(payload, 'RecoveryImage', wire_schema=frame['schema'])
+    _check_runtime_value_budget(payload, 'RecoveryImage', bounds)
     if type(image) is RecoveryImage:
         return image.material_roots, image.evidence_refs
     return (tuple(ArtifactRef(**ref) for ref in payload['material_roots']),
@@ -2717,8 +2821,7 @@ def decode_wire(raw: bytes, *, type_name: str, bounds: Bounds, resident_bytes=No
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Historical physical plans are read-only projections')
     _measure_document(frame, bounds)
     _validate_payload(payload, type_name, wire_schema=frame['schema'])
-    if type_name == 'RequestBindings':
-        _check_request_declaration_budget(payload, bounds)
+    _check_runtime_value_budget(payload, type_name, bounds)
     # Every field/cross-field rule has already run on the closed payload;
     # constructors retain all DTO invariants and freeze nested values. Projecting
     # this new DTO merely rebuilds the same validated document a second time.

@@ -71,6 +71,7 @@ class SnapshotHandle:
     finite_blocks: tuple
     effects: tuple
     retained_bytes: int
+    source_window_usage: tuple | None = field(default=None, kw_only=True)
     gaps: tuple = ()
     finite_gaps: tuple = field(default=(), kw_only=True)
     terminal_occurrences: tuple = ()
@@ -193,6 +194,8 @@ class CompletionCapture:
     prefix: object
     effects: tuple
     retained_bytes: int
+    source_window_usage: tuple = field(kw_only=True)
+    source_domain_id: str | None = field(default=None, kw_only=True)
     saved: dict = field(default_factory=dict, compare=False)
 
     @property
@@ -201,7 +204,7 @@ class CompletionCapture:
         return self.retained_bytes + metadata_bytes(self.saved)
 
 
-def capture_completion_state(runner, *, reason, channels, frontier):
+def capture_completion_state(runner, *, reason, channels, frontier, source_chunk=False):
     """Freeze actual whole facts once, before any completion storage write."""
     from demiflow.execution.kernels.operator import kernel_image_bound
     from demiflow.execution.sources.source_readers import capture_source_state
@@ -247,23 +250,45 @@ def capture_completion_state(runner, *, reason, channels, frontier):
         raise DataflowError('CAPACITY_PENDING', 'Natural whole source has an unprocessed pending record')
     if reason == 'source_exhausted' and any(not source.cursor.end_of_input for source in sources):
         raise DataflowError('CAPACITY_PENDING', 'Whole work has an unproven source EOF')
-    inputs, outputs, finite_gaps, prefix = capture_boundary_facts(runner, sources=sources,
-        state_ids=images, chunk_mode=False, prefix=runner._checkpoint_prefix)
-    if finite_gaps:
-        raise DataflowError('CAPACITY_PENDING', 'Natural whole completion still has original unread finite ranges')
-    exact = runner.checkpoint_exchange_coverage()
+    source_domain = None
+    if source_chunk:
+        from demiflow.execution.sources.source_readers import SourceChunkReader
+        readers = tuple(e._readers.values())
+        if (reason != 'source_exhausted' or work.chunk is not None or len(readers) != 1
+                or type(readers[0]) is not SourceChunkReader or len(sources) != 1
+                or readers[0]._ready or readers[0]._rows or not readers[0]._source_eof
+                or work.source_split_ids != (readers[0].split.split_id,) or e._kernels or e._input_specs
+                or any(spec.chunk_domain_id != readers[0].policy.domain_id for spec in e._output_specs)
+                or set(e._node_specs) != {readers[0].split.source_id} or e._effect_refs):
+            raise DataflowError('FENCED', 'Source completion changed its original independent chunk stage')
+        source_domain = readers[0].policy.domain_id
+        # This source progress belongs to its domain's original chunk custody,
+        # not to ordinary whole input/output conservation. Its explicit source
+        # boundary below retains the real cursor; no zero output is invented.
+        inputs, outputs, prefix, exact = (), (), None, None
+    else:
+        inputs, outputs, finite_gaps, prefix = capture_boundary_facts(runner, sources=sources,
+            state_ids=images, chunk_mode=False, prefix=runner._checkpoint_prefix)
+        if finite_gaps:
+            raise DataflowError('CAPACITY_PENDING', 'Natural whole completion still has original unread finite ranges')
+        exact = runner.checkpoint_exchange_coverage()
     retained = (sum(len(raw) for raw in images.values()) + sum(source.retained_bytes for source in sources)
         + channels.resident_bytes + metadata_bytes(dict(inputs=inputs, outputs=outputs,
-            prefix=prefix, frontier=frontier, exact=exact, effects=e._effect_refs)))
+            prefix=prefix, frontier=frontier, exact=exact, source_domain=source_domain, effects=e._effect_refs)))
+    runner._frame_call(admit_workspace, retained, bounds)
+    usage = runner._source_window.freeze()
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    retained += owned_control_memory(usage, maximum=bounds.max_resident_bytes, unique=True, retained_only=True)
     runner._frame_call(admit_workspace, retained, bounds)
     return CompletionCapture(runner._work_binding, reason, MappingProxyType(images), sources, channels,
         _freeze(frontier), _freeze(exact), tuple(_freeze(value) for value in sorted(inputs, key=lambda v:v['input_id'])),
-        tuple(_freeze(value) for value in outputs), _freeze(prefix), tuple(e._effect_refs), retained)
+        tuple(_freeze(value) for value in outputs), _freeze(prefix), tuple(e._effect_refs), retained,
+        source_window_usage=usage, source_domain_id=source_domain)
 
 
 def persist_work_completion(runner, capture):
     """Save only its frozen state; retries cannot reenter a user snapshot hook."""
-    from demiflow.execution.contracts.dataflow import WorkCompletion, WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_MEDIA
+    from demiflow.execution.contracts.dataflow import WorkCompletion, WORK_COMPLETION_SCHEMA_V3, WORK_COMPLETION_MEDIA
     from demiflow.execution.contracts.dataflow_codec import encode_wire
     from demiflow.execution.contracts.checkpoint import cursor_json
     from demiflow.execution.contracts.record_codec import metadata_bytes
@@ -279,17 +304,34 @@ def persist_work_completion(runner, capture):
     lease, saved = assignment.lease, capture.saved
     if 'states' not in saved:
         saved['states'] = snapshot_kernel_images(capture.images, store=store, bounds=bounds, partition_id=work.partition_id)
+    source_chunk = capture.source_domain_id is not None
     if 'sources' not in saved:
-        saved['sources'] = tuple(persist_source_state(source, store=store, bounds=bounds)[0]
-                                 for source in capture.source_captures)
+        # Source EOF has no building/ready/pending Record bodies: capture
+        # checked those original owners. Its immutable cursor already names
+        # all reliable references. Retained W belongs to the registered driver
+        # saver, so natural completion must not allocate a second material P.
+        saved['sources'] = (tuple(source.cursor for source in capture.source_captures) if source_chunk else
+            tuple(persist_source_state(source, store=store, bounds=bounds)[0]
+                  for source in capture.source_captures))
     if 'channels' not in saved:
-        saved['channels'] = snapshot_channels(capture.channels, cut=None, store=store,
-            work_id=work.work_id, frontier=thaw_json(capture.frontier), exact_coverage=thaw_json(capture.exact))
+        saved['channels'] = ({} if source_chunk else snapshot_channels(capture.channels, cut=None, store=store,
+            work_id=work.work_id, frontier=thaw_json(capture.frontier), exact_coverage=thaw_json(capture.exact)))
     refs = saved['channels']
-    buffers = tuple(completion.manifest_ref for spec in runner.e._output_specs
-                    for completion in capture.channels.completions(spec.channel_id).values())
+    buffers = (() if source_chunk else tuple(completion.manifest_ref for spec in runner.e._output_specs
+                    for completion in capture.channels.completions(spec.channel_id).values()))
     if 'sinks' not in saved:
-        saved['sinks'] = runner._terminal_manifests(final=True, retained=(refs, buffers, saved['sources']))
+        saved['sinks'] = ({} if source_chunk else runner._terminal_manifests(
+            final=True, retained=(refs, buffers, saved['sources'])))
+    if source_chunk and 'boundary_ref' not in saved:
+        from demiflow.execution.exchange.local_capture import persist_completed_source_boundary
+        cursor, = saved['sources']
+        value = dict(schema='demiflow.completed_source_boundary.v1', work_id=work.work_id,
+                     domain_id=capture.source_domain_id, source_cursor=cursor_json(cursor))
+        runner._frame_call(admit_workspace, 4 * metadata_bytes(value), bounds)
+        raw = document(value, bounds.max_control_bytes)
+        runner._frame_call(admit_workspace, 4 * metadata_bytes(value) + 2 * len(raw), bounds)
+        saved['boundary_ref'] = persist_completed_source_boundary(work=work,
+            domain_id=capture.source_domain_id, source_cursor=cursor, store=store, bounds=bounds)
     if 'boundary_ref' not in saved:
         inputs = [thaw_json(value) for value in capture.inputs]
         by_split = {cursor.split_id: cursor for cursor in saved['sources']}
@@ -310,7 +352,7 @@ def persist_work_completion(runner, capture):
         saved['boundary_ref'] = persist_completion_boundary(work=work, inputs=inputs, outputs=outputs,
             pending_inputs=[], gaps=[], prefix=thaw_json(capture.prefix), state_ids=sorted(capture.images),
             store=store, bounds=bounds)
-    completion = WorkCompletion(schema=WORK_COMPLETION_SCHEMA_V2, run_id=assignment.run_id,
+    completion = WorkCompletion(schema=WORK_COMPLETION_SCHEMA_V3, run_id=assignment.run_id,
         action_id=assignment.action_id, attempt=assignment.attempt, fence=assignment.fence, plan_id=assignment.plan_id,
         plan_revision=assignment.plan_revision, stage_id=work.stage_id, partition_id=work.partition_id,
         work_id=work.work_id, participant_id=compute_participant_id(work.stage_id, work.partition_id),
@@ -318,8 +360,12 @@ def persist_work_completion(runner, capture):
         sources=saved['sources'], operator_states=saved['states'],
         channels={channel: {'kind':'whole_frontier', 'state_ref':artifact_reference_fields(ref)}
                   for channel, ref in refs.items()}, buffers=buffers, effects=capture.effects,
-        sinks=saved['sinks'], completion_reason=capture.reason, boundary_ref=saved['boundary_ref'])
-    runner._frame_call(admit_workspace, 4 * metadata_bytes(vars(completion)), bounds)
+        sinks=saved['sinks'], completion_reason=capture.reason, boundary_ref=saved['boundary_ref'],
+        source_window_usage=capture.source_window_usage)
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    completion_memory = owned_control_memory(completion, maximum=bounds.max_resident_bytes,
+                                             unique=True, retained_only=True)
+    runner._frame_call(admit_workspace, 4 * completion_memory, bounds)
     raw = encode_wire(completion, type_name='WorkCompletion', bounds=bounds)
     if len(raw) > bounds.max_state_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Whole work completion exceeds the original state budget')
@@ -355,7 +401,6 @@ def capture_boundary_facts(runner, *, sources, state_ids, chunk_mode, prefix):
         inputs.append(dict(input_id=boundary_contract.checkpoint_input_id(work.work_id, port, stream),
             port=port, stream=stream, coverage=dict(kind='source', through=source.cursor.next_sequence, complete=[]),
             cursor=cursor_json(source.cursor), state_ids=states))
-    adopted_finite = {} if work.chunk is not None else runner._finite_input.snapshot()
     for port, stream, coverage, gap in runner._finite_input.checkpoint_inputs():
         inputs.append(dict(input_id=boundary_contract.checkpoint_input_id(work.work_id, port, stream),
             port=port, stream=stream, coverage=coverage, cursor=None, state_ids=states))
@@ -365,9 +410,7 @@ def capture_boundary_facts(runner, *, sources, state_ids, chunk_mode, prefix):
         if chunk_mode and spec.chunk_domain_id is not None:
             continue
         if spec.mode == 'finite_sealed':
-            if spec.edge_id not in adopted_finite:
-                raise DataflowError('CAPACITY_PENDING', 'Finite capture awaits its original adopted seal')
-            continue
+            continue  # The original drain or finished borrower supplied exact facts above.
         edge = next(edge for edge in e._graph.edges if edge.edge_id == spec.edge_id)
         for producer in exchange_stream_producers(spec, work.partition_id):
             stream = dict(kind='edge', edge_id=edge.edge_id, producer_partition=producer,
@@ -570,9 +613,12 @@ def _capture_snapshot(runner, command, *, deadline, captures):
             source_captures=sources, retained_capture=chunk_retained, bounds=bounds)
     if any(source.pending_records for source in sources):
         raise DataflowError('CAPACITY_PENDING', 'Source has not reached its original processed boundary')
+    from demiflow.execution.contracts.execution_shares import encode_source_window_usage
+    source_usage = runner._source_window.snapshot()
     with runner._condition:
         channels, _ = runner._capture_channel_frontier()
-        frontier_value = dict(schema='demiflow.worker-frontier.v6',
+        frontier_value = dict(schema='demiflow.worker-frontier.v7',
+            source_window_usage=encode_source_window_usage(source_usage, bounds=bounds),
             **({'fixed_key_batches': True} if runner._fixed_key_exclusion is not None else {}),
             nodes=sorted(runner._finished), splits=sorted(runner._finished_splits),
             inputs=[list(value) for value in sorted(runner._finished_inputs)],
@@ -623,7 +669,10 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     from demiflow.execution.contracts.record_codec import metadata_bytes
     from demiflow.execution.contracts.dataflow_codec import _project_payload
     context_bytes = metadata_bytes(_project_payload(command.cut, "CutRequest", bounds=bounds)) if chunk_mode else 0
-    retained = (context_bytes + sum(len(raw) for raw in images.values()) + len(frontier) + terminal.retained_bytes
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    usage_retained = owned_control_memory(source_usage, maximum=bounds.max_resident_bytes,
+                                         unique=True, retained_only=True)
+    retained = (context_bytes + usage_retained + sum(len(raw) for raw in images.values()) + len(frontier) + terminal.retained_bytes
                 + sum(value.retained_bytes for _, value in finite)
                 + sum(value.retained_bytes for value in sources) + sum(gap.retained_bytes for gap in gaps)
                 + sum(value.retained_bytes for value in (chunk_input, chunk_output, chunk_retained) if value is not None)
@@ -648,10 +697,15 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         tuple(occurrence for occurrence, node in e._node_specs.items() if node.kind == 'terminal'),
         e._frame_workspace, prefix=prefix, pending_inputs=tuple(_freeze(item) for item in pending_inputs), physical=e._physical,
         finite_gaps=tuple(_freeze(value) for value in finite_gaps), graph=e._graph,
-        chunk_input=chunk_input, chunk_output=chunk_output, chunk_retained=chunk_retained, chunk_progress=_freeze(chunk_progress))
+        chunk_input=chunk_input, chunk_output=chunk_output, chunk_retained=chunk_retained, chunk_progress=_freeze(chunk_progress),
+        source_window_usage=source_usage)
     from functools import partial
     _bind_gap_admission(handle)
     object.__setattr__(captured_services, 'check_stop', partial(_check_deadline, deadline))
+    # The original step lock still excludes all source reads. Only after the
+    # complete capture has been admitted do we stop the grant whose exact use
+    # is already fixed in both the frontier and the handle's early event.
+    runner._source_window.freeze(cut_id=command.cut.cut_id, expected=source_usage)
     return handle
 
 

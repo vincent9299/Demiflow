@@ -34,7 +34,7 @@ class ControlDecode:
         # Its UTF-8 copy coexists with raw text and the original row tuple.
         self._grow(4096 + 6 * encoded_bytes)
 
-    def decode(self, raw):
+    def decode(self, raw, *, object_pairs_hook=None):
         """Admit the actual lexical structure before constructing a JSON tree."""
         if type(raw) not in (str, bytes):
             raise DataflowError('INVALID_CONTRACT', 'Control decoder requires an original JSON value')
@@ -42,7 +42,7 @@ class ControlDecode:
         # Parsing, immutable reply reconstruction and JSON encoding coexist.
         # The raw/read conversion was separately reserved before its read.
         self._grow(3 * raw_workspace(encoded, typed=False))
-        return json.loads(raw)
+        return json.loads(raw, object_pairs_hook=object_pairs_hook)
 
     def decode_wire(self, raw, *, type_name, bounds):
         """Keep an original closed DTO's parse/reconstruction on this same hold."""

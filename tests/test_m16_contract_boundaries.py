@@ -995,6 +995,179 @@ def test_natural_whole_completion_versions_keep_original_history_and_material_ro
         wire.validate_dataflow_record(payload, type_name=name, bounds=bounds())
 
 
+@pytest.mark.parametrize('chunk_mode', [False, True])
+def test_source_window_completion_requires_explicit_usage_and_preserves_original_history(chunk_mode, monkeypatch):
+    from test_work_completion_contract import completion
+    from test_chunk_contract import done, frontier
+    from test_chunk_cut_contract import cut
+    from test_chunk_control import event
+    from demiflow.execution.contracts.execution_shares import SourceWindowGrant, SourceWindowUsage
+    from demiflow.execution.contracts.local_boundary import COMPLETED_BOUNDARY_MEDIA
+    old = done() if chunk_mode else completion()
+    old_raw = wire.encode_wire(old, type_name='WorkCompletion', bounds=bounds())
+    usage = (SourceWindowUsage(SourceWindowGrant('1', 4, 1024), 2, 512),
+             SourceWindowUsage(SourceWindowGrant('2', 4, 1024), 0, 0))
+    value = replace(old, schema=d.WORK_COMPLETION_SCHEMA_V3, source_window_usage=usage,
+                    boundary_ref=None if chunk_mode else make('ArtifactRef', media_type=COMPLETED_BOUNDARY_MEDIA))
+    values = [value]
+    if chunk_mode:
+        values.extend((cut(handoff_completions={value.work_id: value}),
+                       frontier(completed={value.work_id: value}), event('work_finished', value=value)))
+    frames = []
+    for item in values:
+        name = type(item).__name__
+        raw = wire.encode_wire(item, type_name=name, bounds=bounds())
+        frame = json.loads(raw)
+        assert frame['schema'] == 'demiflow.runtime_wire.v9'
+        assert wire.decode_wire(raw, type_name=name, bounds=bounds()) == item
+        for version in (6, 8):
+            with pytest.raises(d.DataflowError):
+                wire.decode_wire_document(dict(frame, schema=f'demiflow.runtime_wire.v{version}'),
+                                          type_name=name, bounds=bounds())
+        with pytest.raises(d.DataflowError, match='pending-event'):
+            wire.decode_wire(raw, type_name=name, bounds=bounds(max_pending_events=1))
+        frames.append((name, frame['payload']))
+    missing = dict(frames[0][1])
+    del missing['source_window_usage']
+    with pytest.raises(d.DataflowError):
+        wire.validate_dataflow_record(missing, type_name='WorkCompletion', bounds=bounds())
+    for changes in ({'source_window_usage': None}, {'source_window_usage': usage + usage},
+                    {'schema': old.schema}):
+        with pytest.raises(d.DataflowError):
+            replace(value, **changes)
+    restored_old = wire.decode_wire(old_raw, type_name='WorkCompletion', bounds=bounds())
+    assert restored_old.source_window_usage is None
+    assert wire.encode_wire(restored_old, type_name='WorkCompletion', bounds=bounds()) == old_raw
+    def forbidden(*args, **kwargs):
+        raise AssertionError('source usage validation must not construct DTOs')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    monkeypatch.setattr(d.WorkCompletion, '__init__', forbidden)
+    monkeypatch.setattr(SourceWindowGrant, '__init__', forbidden)
+    for name, payload in frames:
+        wire.validate_dataflow_record(payload, type_name=name, bounds=bounds())
+
+
+def test_captured_source_stop_use_notice_is_versioned_before_durable_ack(monkeypatch):
+    from demiflow.execution.contracts.checkpoint_control import (
+        SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA, decode_checkpoint_captured)
+    from demiflow.execution.contracts.execution_shares import (
+        SourceWindowGrant, SourceWindowUsage, encode_source_window_usage)
+    usage = (SourceWindowUsage(SourceWindowGrant('1', 4, 1024), 2, 512),
+             SourceWindowUsage(SourceWindowGrant('2', 4, 1024), 0, 0))
+    payload = dict(cut_id='a' * 64, capture_id='b' * 64, boundary_digest='c' * 64,
+        output_frontier={'work_id': 'd' * 64, 'outputs': []},
+        source_window_usage=encode_source_window_usage(usage, bounds=bounds()))
+    event = make('WorkerEvent', schema=SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA,
+        kind='checkpoint_captured', work_id='d' * 64, assignment_epoch=3, payload=payload)
+    raw = wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds())
+    frame = json.loads(raw)
+    assert frame['schema'] == 'demiflow.runtime_wire.v9'
+    decoded = wire.decode_wire(raw, type_name='WorkerEvent', bounds=bounds())
+    facts = decode_checkpoint_captured(decoded, bounds=bounds())
+    assert facts['source_window_usage'] == usage
+    assert facts['output_frontier']['work_id'] == event.work_id
+    assert not {'commit_id', 'ack', 'refund'} & set(facts)
+    with pytest.raises(d.DataflowError, match='pending-event'):
+        wire.decode_wire(raw, type_name='WorkerEvent', bounds=bounds(max_pending_events=1))
+    for changes in ({'kind': 'checkpoint_saved'}, {'schema': 'demiflow.dataflow_event.v4'},
+                    {'work_id': None}, {'payload': {k: v for k, v in payload.items() if k != 'source_window_usage'}}):
+        with pytest.raises(d.DataflowError):
+            replace(event, **changes)
+    for old_version in (6, 8):
+        with pytest.raises(d.DataflowError):
+            wire.decode_wire_document(dict(frame, schema=f'demiflow.runtime_wire.v{old_version}'),
+                                      type_name='WorkerEvent', bounds=bounds())
+    old = replace(event, schema='demiflow.dataflow_event.v4',
+                  payload={k: v for k, v in payload.items() if k != 'source_window_usage'})
+    assert 'source_window_usage' not in decode_checkpoint_captured(old, bounds=bounds())
+    def forbidden(*args, **kwargs):
+        raise AssertionError('capture shape validation must not construct source grants')
+    monkeypatch.setattr(SourceWindowGrant, '__init__', forbidden)
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    wire.validate_dataflow_record(frame['payload'], type_name='WorkerEvent', bounds=bounds())
+
+
+def test_worker_frontier_v7_usage_is_explicit_and_old_absence_remains_unknown():
+    from test_worker_frontier_materials import frontier
+    from demiflow.execution.contracts.worker_frontier import (
+        worker_frontier_roots, worker_frontier_source_window_usage, WORKER_FRONTIER_V7)
+    from demiflow.execution.contracts.execution_shares import (
+        SourceWindowGrant, SourceWindowUsage, encode_source_window_usage)
+    old = frontier()
+    assert worker_frontier_roots(old, bounds=bounds()) == ()
+    with pytest.raises(d.DataflowError, match='INCOMPATIBLE_HISTORY'):
+        worker_frontier_source_window_usage(old, bounds=bounds())
+    usage = (SourceWindowUsage(SourceWindowGrant('3', 2, 128), 1, 64),)
+    current = dict(old, schema=WORKER_FRONTIER_V7, metrics={'node': {'rows_output': 1}},
+                   source_window_usage=encode_source_window_usage(usage, bounds=bounds()))
+    assert worker_frontier_roots(current, bounds=bounds()) == ()
+    assert worker_frontier_source_window_usage(current, bounds=bounds()) == usage
+    assert worker_frontier_source_window_usage(dict(current, source_window_usage=[]), bounds=bounds()) == ()
+    for malformed in (dict(current, schema=old['schema']), dict(current, metrics=old['metrics']),
+                      {key: value for key, value in current.items() if key != 'source_window_usage'},
+                      dict(current, source_window_usage=current['source_window_usage'] * 2)):
+        with pytest.raises(d.DataflowError):
+            worker_frontier_roots(malformed, bounds=bounds())
+
+
+def test_current_chunk_metadata_bound_accounts_for_stopped_usage_in_original_w_roles():
+    from test_chunk_contract import done, frontier, policy
+    from demiflow.execution.contracts.chunk_bounds import chunk_metadata_bounds
+    from demiflow.execution.contracts.execution_shares import SourceWindowGrant, SourceWindowUsage
+    from demiflow.execution.contracts.record_codec import metadata_structure_bound
+    b = bounds()
+    arguments = dict(source_cursor_bytes=4096, transfer_bytes=8192, input_refs=1,
+                     channels=1, buffers=1, effects=0, sinks=1, bounds=b)
+    zero = chunk_metadata_bounds(policy(max_pending_chunks=2), **arguments)
+    one = chunk_metadata_bounds(policy(max_pending_chunks=2), source_window_grants=1, **arguments)
+    assert one['work_completion'] > zero['work_completion']
+    assert one['chunk_frontier_memory'] > zero['chunk_frontier_memory']
+    for count, proof in ((0, zero), (1, one)):
+        maximum = d.CONTROL_INT_MAX
+        usage = () if not count else (SourceWindowUsage(
+            SourceWindowGrant(str(maximum), maximum, maximum), maximum, maximum),)
+        completion = replace(done(), schema=d.WORK_COMPLETION_SCHEMA_V3, source_window_usage=usage)
+        for value, role in ((completion, 'work_completion'),
+                            (frontier(completed={completion.work_id: completion}), 'chunk_frontier')):
+            raw = wire.encode_wire(value, type_name=type(value).__name__, bounds=b)
+            assert len(raw) <= proof[role]
+            assert metadata_structure_bound(json.loads(raw)) <= proof[role + '_memory']
+    assert chunk_metadata_bounds(policy(), source_window_grants=b.max_pending_events + 1, **arguments) is None
+
+
+def test_durable_chunk_event_validation_does_not_construct_material_values(monkeypatch):
+    from test_chunk_control import event
+    from demiflow.execution.contracts.chunk_control import validate_chunk_event_shape, decode_source_chunk_command
+    completion_ref = make('ArtifactRef', media_type=d.WORK_COMPLETION_MEDIA)
+    chunk_ref = replace(completion_ref, media_type=d.WORK_CHUNK_MEDIA)
+    finished = event('work_finished', ref=completion_ref)
+    released = replace(finished, kind='work_released', payload_ref=None,
+        payload={'completion_ref': wire.artifact_reference_fields(completion_ref), 'completion_digest': None})
+    captured_completion = replace(finished, schema='demiflow.dataflow_event.v4',
+        kind='checkpoint_completed', payload_ref=None, payload=dict(cut_id='a'*64, capture_id='b'*64,
+            completion_ref=wire.artifact_reference_fields(completion_ref)))
+    frames = [json.loads(wire.encode_wire(value, type_name='WorkerEvent', bounds=bounds()))
+              for value in (captured_completion, event('chunk_ready', ref=chunk_ref), finished, released)]
+    def forbidden(*args, **kwargs):
+        raise AssertionError('shape validation constructed a material reference')
+    monkeypatch.setattr(d.ArtifactRef, '__init__', forbidden)
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    for frame in frames:
+        wire.validate_dataflow_record(frame['payload'], type_name='WorkerEvent', bounds=bounds())
+    payload = dict(frames[-1]['payload'])
+    for change in ({'size_bytes': True}, {'digest': 'unknown'}, {'permission': True}):
+        changed = dict(payload['payload'], completion_ref={**payload['payload']['completion_ref'], **change})
+        with pytest.raises(d.DataflowError):
+            wire.validate_dataflow_record(dict(payload, payload=changed), type_name='WorkerEvent', bounds=bounds())
+    with pytest.raises(d.DataflowError):
+        validate_chunk_event_shape('demiflow.dataflow_event.v5', 'work_released',
+                                   MappingProxyType(HookMapping()), None)
+    with pytest.raises(d.DataflowError):
+        decode_source_chunk_command(MappingProxyType(HookMapping()), bounds=bounds())
+    with pytest.raises(d.DataflowError):
+        replace(captured_completion, payload=MappingProxyType(HookMapping()))
+
+
 def test_completed_local_boundary_digest_binds_original_completion_without_changing_v2():
     from demiflow.execution.contracts import local_boundary as local
     value = dict(schema=local.LOCAL_BOUNDARY_SCHEMA_V4, cut_id='a' * 64, work_id='b' * 64,

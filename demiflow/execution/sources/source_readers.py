@@ -2008,14 +2008,25 @@ class PinnedKeyScan:
         if width > bounds.max_row_bytes:
             return None
         rows = min(q.batch_size or 1024, bounds.max_batch_bytes // width)
+        from .lance_key_source import LanceKeySource
+        binding = reader._services.constants.get('constants', {}).get(reader._snapshot.source_id, {})
+        columns = (q.columns if isinstance(reader._plan, LanceKeySource) else
+                   binding.get('read_columns') or q.columns or ds.schema.names)
+        if not columns or field not in columns or any(name not in ds.schema.names for name in columns):
+            return None
+        rows = min(rows, _hydration_rows([ds.schema.field(name) for name in columns],
+                                        reader._services, rows))
         rows = limit_value(reader._services, 'batch_rows', rows)
         if rows < 1:
             return None
-        return cls(reader, ds, [fragments[f] for f in reader._fragment_ids], field, positions, rows)
+        return cls(reader, ds, [fragments[f] for f in reader._fragment_ids], field, positions, rows,
+                   tuple(columns))
 
-    def __init__(self, reader, dataset, fragments, field, positions, rows):
+    def __init__(self, reader, dataset, fragments, field, positions, rows, columns):
         self.reader, self.dataset, self.fragments = reader, dataset, fragments
         self.field, self.positions, self.batch_rows = field, positions, rows
+        self.columns = columns
+        self._previous_native_hold = reader._native_source_hold
         self.dtype = dataset.schema.field(field).type
         source_control_integer(rows, 'Pinned key batch rows')
         if rows < 1:
@@ -2034,7 +2045,7 @@ class PinnedKeyScan:
     def _batches(self):
         for fragment in self.fragments:
             offset = 0
-            scan = self.dataset.scanner(columns=[self.field], fragments=[fragment], scan_in_order=True,
+            scan = self.dataset.scanner(columns=list(self.columns), fragments=[fragment], scan_in_order=True,
                 with_row_id=self.positions, batch_size=self.batch_rows, strict_batch_size=True,
                 io_buffer_size=self.reader._services.bounds.max_batch_bytes, batch_readahead=1, fragment_readahead=1)
             batches = scan.to_batches()
@@ -2042,8 +2053,10 @@ class PinnedKeyScan:
                 for batch in batches:
                     if not batch.num_rows:
                         continue
-                    if batch.nbytes > self.reader._services.bounds.max_batch_bytes:
+                    backing = batch.get_total_buffer_size()
+                    if backing > self.reader._services.bounds.max_batch_bytes:
                         raise DataflowError('BUDGET_EXCEEDED', 'decoded key projection exceeds its batch window')
+                    self.reader._native_source_hold = self._previous_native_hold + backing
                     following = source_control_integer(offset, 'Lance row_offset', advance=batch.num_rows)
                     yield int(fragment.fragment_id), offset, batch
                     offset = following
@@ -2058,9 +2071,43 @@ class PinnedKeyScan:
             self._scan.close()
         finally:
             self._pending = self._admitted = None
+            self.reader._native_source_hold = self._previous_native_hold
+
+    def _projection(self, batch):
+        return batch.select([self.field, '_rowid'] if self.positions else [self.field])
+
+    def _admit_workspace(self, size):
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        shared = getattr(self.reader, '_shared_frame_call', None)
+        if shared is not None:
+            shared(admit_workspace, size, self.reader._services.bounds)
+        else:
+            admit_workspace(size, self.reader._services.bounds,
+                resident_bytes=stage_resident_bytes(getattr(self.reader._services, 'assignment', None)),
+                retained=self.reader.retained_bytes)
+
+    def _row_bytes(self, batch, index):
+        """Measure the original source payload, including a negative probe row.
+
+        The scan reads the same sealed column binding as ordinary LanceReader.
+        Physical row IDs remain source positions. This uses the original row
+        codec and admits materialization before allocating its one Python row.
+        """
+        from demiflow.execution.outputs.row_memory import arrow_row_bound
+        part = batch.select(self.columns).slice(index, 1)
+        workspace = arrow_row_bound(part, 0) + 256
+        self._admit_workspace(workspace)
+        row = part.to_pylist()[0]
+        return self.reader.measured_row_size(row)
 
     def advance(self, max_rows, max_bytes):
-        """Return a new native buffer once; only admitted rows advance the durable cursor."""
+        """Return (new keys, accepted rows, exact original payload bytes).
+
+        Replay consumes no fresh input credit. Every newly accepted row,
+        including one later excluded by the algorithm, is measured through
+        the original source codec before the cursor moves. The last value is
+        never native buffer size or a match-rate estimate.
+        """
         if (type(max_rows) is not int or type(max_bytes) is not int
                 or max_rows <= 0 or max_bytes <= 0):
             raise DataflowError('INVALID_CONTRACT', 'pinned key scan needs positive integer row and byte credit')
@@ -2068,6 +2115,10 @@ class PinnedKeyScan:
         source_control_integer(self.reader._next_sequence, 'Source next_sequence', advance=1)
         new = None
         if self._pending is None:
+            if self._replay or self.reader._next_sequence < self.count:
+                # Current batch and one native prefetch; the prior batch is
+                # still in reader.retained_bytes until the iterator advances.
+                self._admit_workspace(2 * self.reader._services.bounds.max_batch_bytes)
             item = next(self._scan, None)
             if item is None:
                 if self._replay or self.reader._next_sequence != self.count:
@@ -2076,7 +2127,7 @@ class PinnedKeyScan:
                 return None
             frag, start, batch = item
             self._pending = (frag, start, batch, 0)
-            new = item
+            new = frag, start, self._projection(batch)
         frag, start, batch, consumed = self._pending
         if self._replay:
             n = min(self._replay, batch.num_rows - consumed)
@@ -2086,12 +2137,17 @@ class PinnedKeyScan:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'fixed key replay differs from the sealed cursor')
             charged = size = 0
         else:
-            n = min(batch.num_rows - consumed, max_rows)
-            while n and batch.slice(consumed, n).nbytes > max_bytes:
-                n //= 2
+            limit = min(batch.num_rows - consumed, max_rows)
+            n = size = 0
+            while n < limit:
+                encoded = self._row_bytes(batch, consumed + n)
+                if size + encoded > max_bytes:
+                    break
+                size += encoded
+                n += 1
             if not n:
                 raise DataflowError('BUDGET_EXCEEDED', 'a projected key row exceeds its credit')
-            charged, size = n, batch.slice(consumed, n).nbytes
+            charged = n
             following_sequence = source_control_integer(self.reader._next_sequence, 'Source next_sequence', advance=n)
             following = source_control_integer(start + consumed, 'Lance row_offset', advance=n)
             self.reader._next_sequence = following_sequence
@@ -2100,14 +2156,15 @@ class PinnedKeyScan:
                                    'row_offset': self.reader._row_offset}
         consumed += n
         self._pending = (frag, start, batch, consumed) if consumed < batch.num_rows else None
-        self._admitted = ((frag, start + consumed - n, batch.slice(consumed - n, n)) if charged else None)
+        self._admitted = ((frag, start + consumed - n,
+                           self._projection(batch).slice(consumed - n, n)) if charged else None)
         return new, charged, size
 
     def probe_payload_is_bounded(self):
         """Skipping negative rows must not hide a source row validation failure."""
         import json
         import pyarrow as pa
-        fields = self.reader._plan.query.columns or self.dataset.schema.names
+        fields = self.columns
         encoded = 64
         for name in fields:
             dtype = self.dataset.schema.field(name).type
@@ -2144,7 +2201,7 @@ class PinnedKeyScan:
         import pyarrow.compute as pc
         reader = self.reader
         query = reader._plan.query
-        columns = list(query.columns or self.dataset.schema.names)
+        columns = list(self.columns)
         schema = self.dataset.schema
         requested = query.batch_size or 1024
         maximum = _hydration_rows([schema.field(c) for c in columns], reader._services, requested)
