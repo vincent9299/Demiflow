@@ -984,46 +984,13 @@ class WorkerGraphRunner:
                 self._paused = True
                 self._checkpoint_wait_requested = True
                 self._idle_sent = False
-            elif kind == 'resume':
-                self._restore_output_holds(command)
-                self._source_checkpoint_paused = False
-                if 'durable_peers_live' in command:
-                    live = command['durable_peers_live']
-                    if type(live) is not bool or live and self._park_mode:
-                        raise DataflowError('INVALID_CONTRACT', 'invalid durable peer residency')
-                    # The sole driver sends this only after activating every
-                    # stage in the one admitted cohort. Live peers replenish
-                    # the original channel/aggregate credits through real ACKs;
-                    # no worst-case parked byte window needs a forced cut.
-                    # Original credit checks and unconfirmed source bounds are
-                    # unchanged. Absent/parked peers keep the conservative cap.
-                    self._source_quantum = (self._source_live_quantum
-                        if live else self._source_park_quantum)
-                observation_rows = command.get('observation_rows', 0)
-                if type(observation_rows) is not int or observation_rows < 0:
-                    raise DataflowError('INVALID_CONTRACT', 'invalid progress observation interval')
-                self._observation_rows = observation_rows
-                credit = command.get('source_credit')
-                if credit is not None:
-                    if (type(credit) is not dict or set(credit) != {'rows', 'bytes'}
-                            or any(type(v) is not int or v < 0 for v in credit.values())):
-                        raise DataflowError('INVALID_CONTRACT', 'invalid unconfirmed source credit')
-                    self._source_credit = credit
-                self._publication_overlap = command.get('publishing', False)
-                self._park_requested = False
-                self._source_rows_since_cut = 0
-                self._consumed_deliveries.clear()
-                self._paused = False
-                self._checkpoint_wait_requested = False
-                self._checkpoint_wait_signature = None
-                self._idle_sent = False
-                self._cut = None
-                self._frame_metadata_bytes = None
-                self._sealed_cut = None
-            elif kind == 'receipt' or kind == 'cut' and (
+            elif kind in ('resume', 'receipt') or kind == 'cut' and (
                     self._sealed_cut is not None or getattr(self, '_inputs_sealed', False)):
                 if len(self._cut_controls) >= 2:
                     raise DataflowError('BUDGET_EXCEEDED', 'worker cut control queue exceeds its bound')
+                # Resume is a business safe-point command. It must not mutate
+                # source permission while an original callback/capture runs,
+                # or overtake a previously received cut receipt.
                 # An active cut stays in the original FIFO so earlier data
                 # drains first. Only a recut of an already sealed frontier
                 # bypasses next-generation input. Receipts are control only.
@@ -1048,6 +1015,45 @@ class WorkerGraphRunner:
         # pause. Conversely, mailbox backpressure must not hold this lock.
         if notice is not None:
             self._send('checkpoint_wait', notice)
+
+    def _resume_business(self, command):
+        """Apply original resume facts under the same lock as a business step."""
+        with self._condition:
+            self._restore_output_holds(command)
+            self._source_checkpoint_paused = False
+            if 'durable_peers_live' in command:
+                live = command['durable_peers_live']
+                if type(live) is not bool or live and self._park_mode:
+                    raise DataflowError('INVALID_CONTRACT', 'invalid durable peer residency')
+                # The sole driver sends this only after activating every
+                # stage in the one admitted cohort. Live peers replenish
+                # the original channel/aggregate credits through real ACKs;
+                # no worst-case parked byte window needs a forced cut.
+                # Original credit checks and unconfirmed source bounds are
+                # unchanged. Absent/parked peers keep the conservative cap.
+                self._source_quantum = (self._source_live_quantum
+                    if live else self._source_park_quantum)
+            observation_rows = command.get('observation_rows', 0)
+            if type(observation_rows) is not int or observation_rows < 0:
+                raise DataflowError('INVALID_CONTRACT', 'invalid progress observation interval')
+            self._observation_rows = observation_rows
+            credit = command.get('source_credit')
+            if credit is not None:
+                if (type(credit) is not dict or set(credit) != {'rows', 'bytes'}
+                        or any(type(v) is not int or v < 0 for v in credit.values())):
+                    raise DataflowError('INVALID_CONTRACT', 'invalid unconfirmed source credit')
+                self._source_credit = credit
+            self._publication_overlap = command.get('publishing', False)
+            self._park_requested = False
+            self._source_rows_since_cut = 0
+            self._consumed_deliveries.clear()
+            self._paused = False
+            self._checkpoint_wait_requested = False
+            self._checkpoint_wait_signature = None
+            self._idle_sent = False
+            self._cut = None
+            self._frame_metadata_bytes = None
+            self._sealed_cut = None
 
     def _receive_queued_input(self, command):
         from .receiver_admission import QueuedInput
@@ -1579,7 +1585,9 @@ class WorkerGraphRunner:
                 self._checkpoint_window.undo_empty(value)
             reservation = None
         if command:
-            if command['kind'] in {'source_chunk_accepted', 'source_chunk_consumed'}:
+            if command['kind'] == 'resume':
+                self._resume_business(command)
+            elif command['kind'] in {'source_chunk_accepted', 'source_chunk_consumed'}:
                 from .source_chunks import receive_source_chunk
                 receive_source_chunk(self, command)
             elif command['kind'] == 'data':
