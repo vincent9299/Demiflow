@@ -717,8 +717,6 @@ class DataflowCheckpointCoordinator:
             cut_id = _whole_cut_id(self._action.context.ref.run_id,
                 self._action.action_id, self._action.context.attempt, self._fence,
                 self._physical.plan_revision, self._route_epoch, sequence)
-            if logical_units is not None and checkpoint_storage_bytes is None:
-                raise DataflowError('INVALID_CONTRACT', 'Logical cut scope requires an explicit planned P')
             if not set(completed_work) <= set(work_specs):
                 raise DataflowError('INVALID_CONTRACT', 'Completed work is outside the candidate membership')
             work_fields = dict(schema=CUT_SCHEMA if chunk_cut else 'demiflow.dataflow_cut_request.v4',
@@ -745,8 +743,7 @@ class DataflowCheckpointCoordinator:
             self._pending[cut_id] = pending
             self._sequence = sequence
             try:
-                if checkpoint_storage_bytes is not None:
-                    self._register_storage(pending, logical_units, checkpoint_storage_bytes)
+                self._register_storage(pending, logical_units, checkpoint_storage_bytes)
                 for work_id, ref in (completed_work or {}).items():
                     value = self._read_completion(request, ref)
                     if value.work_id != work_id:
@@ -765,12 +762,13 @@ class DataflowCheckpointCoordinator:
             return request
 
     def _register_storage(self, pending, logical_units, reserved_bytes):
-        from demiflow.execution.contracts.dataflow_codec import compute_participant_id, compute_physical_digest
+        from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
         from demiflow.execution.contracts.local_boundary import checkpoint_logical_unit_id, checkpoint_storage_key
         coordinates = {(stage.stage_id, partition) for stage in self._physical.stages for partition in stage.partitions}
         inherited_units = self._final_inherited_units(pending)
+        current_units = {(work.stage_id, work.partition_id) for work in pending.request.work_specs.values()}
         selected = (tuple((stage, partition) for stage, partition in sorted(coordinates)
-                    if compute_participant_id(stage, partition) in pending.request.participants
+                    if (stage, partition) in current_units
                     or (stage, partition) in inherited_units)
                     if logical_units is None else tuple(logical_units))
         if (not selected or any(type(unit) is not tuple or len(unit) != 2 or unit not in coordinates for unit in selected)
@@ -780,7 +778,10 @@ class DataflowCheckpointCoordinator:
                     stage_id=stage, partition_id=partition), stage_id=stage, partition_id=partition)
                  for stage, partition in selected]
         context = self._action.context
-        root = dict(schema='demiflow.checkpoint_storage.v1', run_id=context.ref.run_id,
+        # Every capture needs its original candidate/work authorization. None
+        # keeps ordinary writes on the existing run budget; it is not zero P.
+        root = dict(schema=('demiflow.checkpoint_storage.v2' if reserved_bytes is None
+                            else 'demiflow.checkpoint_storage.v1'), run_id=context.ref.run_id,
             action_id=self._action.action_id, attempt=context.attempt, fence=self._fence,
             cut_id=pending.request.cut_id, plan_id=self._physical.plan_id,
             plan_revision=self._physical.plan_revision, physical_digest=compute_physical_digest(self._physical),
@@ -1207,7 +1208,7 @@ class DataflowCheckpointCoordinator:
             return request
 
     def completed_capture_store(self, capture_id, *, completion):
-        """Borrow this exact registered completion's existing driver P view.
+        """Borrow this exact registered completion's original driver cut view.
 
         03 keeps its original completion and single saver alive through actual
         I/O exit. The coordinator owns the borrowed view's close/retirement.
@@ -1834,7 +1835,7 @@ class DataflowCheckpointCoordinator:
                     and value.work_id in pending.boundary_digests
                     and work is not None and work.chunk is None):
                 # Synchronous natural whole completion has already saved its
-                # full boundary through the original candidate P. It owns no
+                # full boundary through the original candidate. It owns no
                 # live Worker capture and needs no invented registration.
                 completed.add((work.stage_id, work.partition_id))
         required = {(unit['stage_id'], unit['partition_id']) for unit in pending.logical_units.values()}
@@ -2531,8 +2532,6 @@ class DataflowCheckpointCoordinator:
 
     def _cleanup_exited_storage(self, *, closed_cut_ids=()):
         """Reconcile real staging before asking 15 for cleanup-only retirement."""
-        if self._physical.checkpoint_storage_bytes is None:
-            return {'retired': (), 'blocked': ()}
         import time
         from demiflow.execution.storage.staging import recover_staging
         recover_staging(self._action, bounds=self._physical.bounds,

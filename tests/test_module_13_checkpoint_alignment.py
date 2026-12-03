@@ -1238,6 +1238,65 @@ def _resume_parked_custody_after_original_entry(run_ref, physical, store_id, old
             raise PreparationOnly()
 
 
+def test_ordinary_no_p_capture_keeps_original_saver_authority_through_ack_and_recovery(tmp_path):
+    from test_checkpoint_capture_registration import _amounts
+    with saved_boundary(tmp_path, rows=({'value': 4},), storage_bytes=None) as (
+            c, registration, captured, saved, value, store, service):
+        pending = c._pending[value.cut_id]
+        cut_key = pending.storage_key
+        root = service._journal.source_binding(cut_key)
+        assert root['schema'] == 'demiflow.checkpoint_storage.v2' and root['reserved_bytes'] is None
+        assert cut_key not in _amounts(service._journal)[1]
+        assert service._journal.source_binding(registration.capture_id)['cut_key'] == cut_key
+        with pytest.raises(DataflowError, match='registered original owner'):
+            c.observe_captured(replace(captured, attempt=captured.attempt + 1))
+        c.observe_captured(captured)
+        c.contribute_saved(registration.capture_id, value, event=saved)
+        driver = receipt_driver(c, registration, value)
+        sink = make_adapter(service._action, c._physical, store)
+        image = c.commit(value.cut_id, sinks={SINK_ID: sink},
+                         preflight_receipts=driver._preflight_publication_receipts)
+        assert service._journal.execution_commit(image.commit_id)['status'] == 'acked'
+        assert service._journal.source_binding(cut_key) is None
+        assert service._journal.source_binding(registration.capture_id) is None
+        assert cut_key not in _amounts(service._journal)[1]
+        assert store.inspect(value.local_boundary_ref)
+        assert value.local_boundary_ref in image.material_roots
+        assert c.recover(sinks={SINK_ID: sink}) == image
+
+
+@pytest.mark.parametrize('carrier', ['completion', 'wire', 'frontier'])
+def test_source_window_durable_carriers_keep_their_original_typed_material_roots(tmp_path, carrier):
+    from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    from demiflow.execution.contracts.recovery_contract import document
+    from demiflow.execution.contracts.worker_frontier import worker_frontier_source_window_usage
+    from demiflow.execution.exchange.local_capture import persist_completion_boundary
+    from demiflow.execution.storage.gc import _Trace
+    from test_work_completion_contract import completion, cut_for
+    from test_worker_frontier_materials import frontier
+    with store_fixture(tmp_path) as (run, store, _):
+        if carrier == 'frontier':
+            value = dict(frontier(), schema='demiflow.worker-frontier.v7', source_window_usage=[],
+                         metrics={'node': {'rows_output': 1}})
+            assert worker_frontier_source_window_usage(value, bounds=store._bounds) == ()
+            raw, media, children = document(value, store._bounds.max_state_bytes), 'application/json', ()
+        else:
+            original = completion()
+            work = cut_for(original).work_specs[original.work_id]
+            boundary = persist_completion_boundary(work=work, store=store, bounds=store._bounds,
+                inputs=[], outputs=[], pending_inputs=[], gaps=[], state_ids=[],
+                prefix=dict(inputs=[], outputs=[], output_positions=[]))
+            value = replace(original, schema='demiflow.work_completion.v3',
+                            boundary_ref=boundary, source_window_usage=())
+            raw = encode_wire(value, type_name='WorkCompletion', bounds=store._bounds)
+            media = WORK_COMPLETION_MEDIA if carrier == 'completion' else 'application/json'
+            children = (boundary,)
+        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=media)
+        actual = _Trace(run.journal, store._bounds, typed_roots=True).walk(roots=(ref,))
+        assert actual == {(item.store_id, item.digest) for item in (ref, *children)}
+
+
 def test_finite_phase_keeps_all_eight_logical_partitions_across_two_instance_waves():
     from types import SimpleNamespace as NS
     from demiflow.execution.checkpoint.residency import finite_metadata, participants_for, validate_recovered_residency
