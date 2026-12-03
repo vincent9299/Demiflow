@@ -161,6 +161,13 @@ def _physical_proof(journal, db, context, *, store_id, reservation_id, inode):
     from .artifact_domains import reclamation_binding, require_collector
     binding = reclamation_binding(db, store_id=store_id)
     proof = context.proof
+    _staging_proof(binding, proof, store_id=store_id, reservation_id=reservation_id, inode=inode[1])
+    require_collector(journal, db, binding=binding, store_id=store_id,
+                      host_id=proof['creator_host'], action_id=context.action_id)
+    return binding
+
+
+def _staging_proof(binding, proof, *, store_id, reservation_id, inode):
     if set(proof) != {'schema', 'capability_digest', 'lock_domain', 'owner_inode', 'owner_version', 'creator_host'}:
         raise DataflowError('INVALID_CONTRACT', 'Staging physical proof fields differ')
     lock_domain = identity(['artifact-lock-domain-v1', binding['reclamation_protocol'],
@@ -169,14 +176,41 @@ def _physical_proof(journal, db, context, *, store_id, reservation_id, inode):
             or proof['capability_digest'] != binding['capability_digest']
             or proof['lock_domain'] != lock_domain
             or type(proof['owner_inode']) is not int or not 0 <= proof['owner_inode'] < 2**63
-            or proof['owner_inode'] != inode[1]
+            or proof['owner_inode'] != inode
             or proof['creator_host'] not in binding['root_identity']['host_ids']
             or proof['owner_version'] != identity(['staging-owner-v1', lock_domain, store_id,
                                                    reservation_id, proof['owner_inode']])):
         raise DataflowError('FENCED', 'Staging physical proof differs from its original capability')
+
+
+def recovered_staging(journal, db, reservation_id):
+    """Recheck actual owner EX and its original domain before any recovery refund."""
+    from .artifact_domains import reclamation_binding, require_collector, _pairs
+    from demiflow.execution.storage.staging import staging_claim_here
+    row = db.execute('SELECT CASE WHEN length(CAST(store_id AS BLOB))<=128 THEN store_id END,'
+        'CASE WHEN length(CAST(allocation_scope_id AS BLOB))<=128 THEN allocation_scope_id END,inode,'
+        'CASE WHEN length(CAST(physical_proof AS BLOB))<=65536 THEN physical_proof END '
+        'FROM runtime_dataflow_staging WHERE reservation_id=? AND allocation_scope_id IS NOT NULL',
+        (reservation_id,)).fetchone()
+    if row is None:
+        return  # Original unscoped recovery retains its existing local inode rules.
+    store_id, scope, inode, raw = row
+    if any(value is None for value in row):
+        raise DataflowError('FENCED', 'Scoped staging recovery lost its bounded original physical proof')
+    binding = reclamation_binding(db, store_id=store_id)
+    original = json.loads(raw, object_pairs_hook=_pairs)
+    if type(original) is not dict:
+        raise DataflowError('FENCED', 'Scoped staging recovery has no original physical proof')
+    observed = thaw_json(staging_claim_here(journal.directory / '.dataflow-store',
+                                          store_id=store_id, reservation_id=reservation_id))
+    _staging_proof(binding, original, store_id=store_id, reservation_id=reservation_id, inode=inode)
+    _staging_proof(binding, observed, store_id=store_id, reservation_id=reservation_id, inode=inode)
+    if any(original[name] != observed[name] for name in original if name != 'creator_host'):
+        raise DataflowError('FENCED', 'Staging recovery changed its original global owner identity')
+    # The current actual collector can differ from the first writer. Its own
+    # original host/domain fact must still exist in this exact refund transaction.
     require_collector(journal, db, binding=binding, store_id=store_id,
-                      host_id=proof['creator_host'], action_id=context.action_id)
-    return binding
+                      host_id=observed['creator_host'], allocation_scope_id=scope)
 
 
 def begin(journal, db, context, *, allocation_scope_id, reservation_id, store_id, inode,

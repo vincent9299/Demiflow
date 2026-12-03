@@ -2518,6 +2518,9 @@ class RunJournal:
                 if old[:3] != (store_id, digest, size):
                     raise RecoveryContractError('Artifact settlement changed')
                 return old[3]
+            if binding is None:
+                from .chunk_scopes import recovered_staging
+                recovered_staging(self, db, reservation_id)
             owner = db.execute('SELECT publication FROM runtime_dataflow_staging WHERE reservation_id=?', (reservation_id,)).fetchone()
             if owner is not None and ref is not None:
                 self._require_artifact_not_reclaiming(db, ref.store_id, ref.digest)
