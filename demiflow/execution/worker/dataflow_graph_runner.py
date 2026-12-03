@@ -321,10 +321,31 @@ class WorkerGraphRunner:
         contribution = self._restore_contribution
         if self._terminal_spec is None or contribution is None:
             return
+        from demiflow.execution.contracts.dataflow import CutContribution, PartitionWork
+        from demiflow.execution.contracts.chunk_checkpoint import participant
+        from demiflow.execution.outputs.manifests import MANIFEST_MEDIA, validate_work_manifest
+        work = getattr(self.services, 'work', None)
+        epoch = getattr(self.services, 'assignment_epoch', None)
+        if (type(work) is not PartitionWork or type(contribution) is not CutContribution
+                or type(epoch) is not int or not 0 < epoch < 2**63
+                or self._work_binding != (work, epoch)
+                or self.e._work_binding != self._work_binding
+                or self.e._restore_contribution is not contribution
+                or type(self.e._work_restore_ref) is not ArtifactRef
+                or self.partition != work.partition_id
+                or contribution.work_id != work.work_id
+                or contribution.participant_id != participant(work)
+                or contribution.chunk != work.chunk
+                or contribution.completion_ref is not None):
+            raise DataflowError('INCOMPATIBLE_HISTORY',
+                                'Terminal ref lacks its current authenticated work contribution')
         from demiflow.execution.contracts.dataflow_codec import decode_sink_reference as _artifact_from_json
-        ref = contribution.sinks.get(self._terminal_spec.configuration.get('sink_id', self._terminal_spec.kind))
+        sink_id = self._terminal_spec.configuration.get('sink_id', self._terminal_spec.kind)
+        ref = contribution.sinks.get(sink_id)
         if ref is None:
             return
+        if type(ref) is not ArtifactRef or ref.media_type != MANIFEST_MEDIA:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Terminal restore needs its original work manifest')
         blocks = self._terminal_blocks
         if blocks._workspace_limit is not None:
             from demiflow.execution.contracts.record_codec import decode_metadata
@@ -335,19 +356,33 @@ class WorkerGraphRunner:
         else:
             manifest = json.loads(b"".join(self.services.store.read(ref, max_bytes=self.bounds.max_control_bytes)))
         with blocks.hold_metadata(manifest):
+            from demiflow.execution.contracts.record_codec import admit_workspace, json_copy_workspace
+            # 12's closed validator also encodes its bounded document. Admit
+            # that temporary alongside the retained decoded manifest before
+            # validating or adopting any data root.
+            self._frame_call(admit_workspace, json_copy_workspace(manifest), self.bounds)
+            try:
+                validate_work_manifest(manifest, action_id=self.services.assignment.action_id,
+                    sink_id=sink_id, expected_work=work, bounds=self.bounds)
+            except DataflowError as exc:
+                if exc.code not in ('FENCED', 'INVALID_CONTRACT'):
+                    raise
+                raise DataflowError('INCOMPATIBLE_HISTORY' if exc.code == 'FENCED' else 'CORRUPT_ARTIFACT',
+                                    'Terminal manifest differs from its original work or closed format') from exc
             non_mapping_values = _manifest_non_mapping_values(manifest)
+            from demiflow.execution.storage.record_schema import RecordSchemas
+            schema_ref = (_artifact_from_json(manifest['schema_ref'])
+                          if manifest['schema_ref'] is not None else None)
+            RecordSchemas(self.services).read(schema_ref)
             blocks.restore(manifest)
+            blocks.retain_columns(manifest['columns'])
             self._terminal_rows, self._terminal_bytes = manifest["rows"], manifest["bytes"]
             # A parked/recovered logical work resumes the original continuous
             # output range. Assignment epochs do not restart its row ordinal.
             self._terminal_delivery_sequence = self._terminal_rows
-            blocks.retain_columns(manifest['columns'])
-            self._terminal_columns = manifest["columns"]
+            self._terminal_columns = blocks.columns
             self._terminal_non_mapping_values = non_mapping_values
-            from demiflow.execution.storage.record_schema import RecordSchemas
-            self._terminal_schema_ref = (_artifact_from_json(manifest['schema_ref'])
-                                        if manifest.get('schema_ref') is not None else None)
-            RecordSchemas(self.services).read(self._terminal_schema_ref)
+            self._terminal_schema_ref = schema_ref
         self._restored_terminal = True
 
     def _set_terminal_columns(self, values, *, row=None, sort=False, schema=False):
@@ -367,7 +402,9 @@ class WorkerGraphRunner:
             values = values.names
         columns = sorted(values) if sort else list(values)
         blocks.retain_columns(columns)
-        self._terminal_columns = columns
+        # The storage owner may freeze this sequence. Retain that exact
+        # accounted value rather than a second uncharged mutable container.
+        self._terminal_columns = blocks.columns
 
     def _source_durable_windows(self):
         """Bound source admission by reachable original durable grants.
@@ -3680,13 +3717,16 @@ class WorkerGraphRunner:
         with blocks.hold_metadata((retained, sinks)):
             partitions = blocks.manifest_partitions()
             with blocks.hold_metadata(partitions):
-                blocks._check_workspace(2048)
+                blocks._check_workspace(2048 + (0 if self._terminal_columns is None
+                                               else 64 + 16 * len(self._terminal_columns)))
                 sink_id = self._terminal_spec.configuration.get('sink_id', self._terminal_spec.kind)
                 from demiflow.execution.outputs.manifests import build_work_manifest, MANIFEST_MEDIA
-                manifest = build_work_manifest(action_id=self.services.assignment.action_id,
-                    sink_id=sink_id, work=self.services.work, partitions=partitions,
-                    columns=self._terminal_columns, schema_ref=self._terminal_schema_ref,
-                    non_mapping_values=self._terminal_non_mapping_values, bounds=self.bounds)
+                columns = None if self._terminal_columns is None else list(self._terminal_columns)
+                with blocks.hold_metadata(columns):
+                    manifest = build_work_manifest(action_id=self.services.assignment.action_id,
+                        sink_id=sink_id, work=self.services.work, partitions=partitions,
+                        columns=columns, schema_ref=self._terminal_schema_ref,
+                        non_mapping_values=self._terminal_non_mapping_values, bounds=self.bounds)
                 if (manifest['rows'], manifest['bytes']) != (self._terminal_rows, self._terminal_bytes):
                     raise DataflowError('CORRUPT_ARTIFACT', 'Original terminal totals differ from its output leaves')
                 # Construction temporarily holds both partition descriptions;
