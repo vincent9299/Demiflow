@@ -179,6 +179,50 @@ def test_close_settles_original_driver_io_before_retiring_worker_binding(tmp_pat
         assert calls == ['io-exited', 'replies-retired', 'binding-retired', 'staging-reconciled']
 
 
+def test_pending_terminal_borrower_keeps_original_parents_for_close_retry(tmp_path, monkeypatch):
+    from demiflow.execution.seal import thread_programs
+
+    calls = []
+    original_error = OSError('original replay reader still owns its mapping')
+    with prepared(tmp_path, data.range(1), options={'max_active_workers': 1}) as ex:
+        terminal = ex._terminal
+        attempts = []
+
+        def close_reader():
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise original_error
+
+        terminal._replay = SimpleNamespace(close=close_reader)
+        for obj, name in ((ex.services.journal_service, 'journal'), (ex._store, 'store')):
+            original = obj.close
+            def close(*args, original=original, name=name, **kwargs):
+                assert not terminal.close_pending
+                calls.append(name)
+                return original(*args, **kwargs)
+            monkeypatch.setattr(obj, 'close', close)
+        release = thread_programs.release
+        def release_owner(owner):
+            assert not terminal.close_pending
+            calls.append('program-owner')
+            return release(owner)
+        monkeypatch.setattr(thread_programs, 'release', release_owner)
+        stop = ex._stop_endpoints
+        def stop_workers(*args, **kwargs):
+            calls.append('stop-workers')
+            return stop(*args, **kwargs)
+        monkeypatch.setattr(ex, '_stop_endpoints', stop_workers)
+        with pytest.raises(OSError) as caught:
+            ex.close()
+        assert caught.value is original_error
+        assert terminal.close_pending and not ex._control_physically_closed
+        assert calls == ['stop-workers']
+        ex.close()
+        assert len(attempts) == 2 and not terminal.close_pending
+        assert ex._control_physically_closed
+        assert calls == ['stop-workers', 'stop-workers', 'journal', 'store', 'program-owner']
+
+
 def test_constructor_failure_closes_both_real_service_owners(tmp_path, monkeypatch):
     acquired, closed = [], []
     make = driver.make_driver_services
@@ -618,6 +662,7 @@ def test_unknown_exit_retains_original_endpoints_and_control_service():
     endpoint = object()
     execution._endpoints = {'original-allocation': endpoint}
     execution._channels = None
+    execution._terminal = None
     execution._action = SimpleNamespace(context=SimpleNamespace())
     # Closing a live owner must not even require accessing journal/store close.
     execution._services = SimpleNamespace()

@@ -2338,7 +2338,7 @@ class DataflowExecution:
         # WorkerEvent carries finite Json, whose immutable arrays are tuples.
         # Business-record thawing intentionally preserves tuples and is wrong
         # here (e.g. bounded dead-batch diagnostics are Json arrays).
-        from ..contracts.dataflow_codec import _thaw_json
+        from ..contracts.dataflow import thaw_json
         endpoint = self._endpoints[event.allocation_id]
         lease = self._scheduler.leases[event.allocation_id]
         from ..contracts.checkpoint_kinds import CHECKPOINT_EVENTS
@@ -2368,7 +2368,7 @@ class DataflowExecution:
         if event.kind == 'work_released':
             self._accept_work_released(event)
             return
-        payload = _thaw_json(event.payload) if event.payload is not None else {}
+        payload = thaw_json(event.payload) if event.payload is not None else {}
         if event.kind in ('ready', 'work_started'):
             if set(payload) != {'worker_process_id', 'runner_thread_id'} or any(
                     type(value) is not int or not 0 < value < 2**63 for value in payload.values()):
@@ -4371,6 +4371,13 @@ class DataflowExecution:
                 cleanup_error = _retain_cleanup_error(cleanup_error, exc)
                 return False, None
 
+        if self._terminal is not None and self._terminal.close_pending:
+            # Worker exit cannot prove that this local borrower released its
+            # mappings, replay reader or transport receipts. The same close
+            # must retry with its original channel, journal and store alive.
+            self._action.context._published_gc_guard_failed = True
+            pending = DataflowError('UNKNOWN_EFFECT', 'Original terminal borrower has not physically closed')
+            raise _retain_cleanup_error(cleanup_error, pending)
         if self._channels is not None:
             closed, _ = cleanup(lambda: close_channels(self._channels,
                 reason="execution_close", deadline_ms=deadline_ms))
