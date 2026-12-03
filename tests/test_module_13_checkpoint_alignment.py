@@ -1012,3 +1012,29 @@ def test_whole_completion_consumer_keeps_verified_boundary_and_same_p_across_ret
     assert c.contribute_completion(request.cut_id, ref) is saved
     assert len(calls) == 1 and held == {ref, saved.local_boundary_ref, state}
     assert not pending.captured_events and not pending.driver_completed
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_absent_terminal_inherits_only_unchanged_original_ack_delivery(changed):
+    from test_chunk_cut_contract import image
+    c, pending, _, _, source, before, admit, bindings, _, _ = _dynamic_chunk_capture_case()
+    # _last_image is 13's authenticated ACK trust boundary. This component
+    # checks that admission cannot change that delivery fact or invent an owner.
+    c._last_image = image()
+    pending.logical_units = {key: value for key, value in pending.logical_units.items()
+                             if value['stage_id'] == source.stage_id}
+    observed = replace(before, next_chunk_ordinal=1) if changed else before
+    if changed:
+        with pytest.raises(DataflowError, match='terminal delivery boundary'):
+            admit(source, observed)
+        assert not pending.captures and not bindings
+    else:
+        registration = admit(source, observed)
+        assert registration.work_ids == {source.work_id}
+        assert set(registration.request.work_specs) == {source.work_id}
+        delivery = registration.request.chunk_frontiers[before.domain_id]
+        original = c._last_image.chunk_frontiers[before.domain_id]
+        assert (delivery.next_chunk_ordinal, delivery.head_output_rows, delivery.released_position) == (
+            original.next_chunk_ordinal, original.head_output_rows, original.released_position)
+        c._require_capture_scope(pending)
+        assert len(bindings) == 1  # No invented terminal capture or WorkerEvent.

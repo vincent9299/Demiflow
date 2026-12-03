@@ -678,6 +678,40 @@ class DataflowCheckpointCoordinator:
                          for partition in stage.partitions
                          if compute_participant_id(stage.stage_id, partition) in participants)
 
+    def _unchanged_ack_delivery(self, pending, domain, observed):
+        """An absent terminal can keep only its exact previous ACK boundary.
+
+        This does not infer an empty terminal, advance consumption or manufacture
+        a current completion. Changed delivery must still be captured by its
+        actual terminal owner before any upstream unit is admitted.
+        """
+        from dataclasses import replace
+        from .chunk_inheritance import read
+        previous = self._last_image
+        original = (previous.chunk_frontiers.get(domain) if previous is not None
+                    and previous.schema == 'demiflow.dataflow_recovery_image.v6' else None)
+        fields = ('next_split_ordinal', 'next_chunk_ordinal', 'head_output_rows',
+                  'released_position', 'finished')
+        if (original is None or any(getattr(observed, name) != getattr(original, name) for name in fields)
+                or any(set(getattr(observed, name)) != set(getattr(original, name))
+                       for name in ('completed', 'retained_deliveries'))):
+            raise DataflowError('CAPACITY_PENDING', 'Chunk capture awaits its original terminal delivery boundary')
+        remaining, evidence, value = self._physical.bounds.max_control_bytes, {}, None
+        for name in ('completed', 'retained_deliveries'):
+            for key, ref in getattr(original, name).items():
+                if previous.cut.handoff_completions.get(key) != ref:
+                    raise DataflowError('FENCED', 'Inherited delivery lost its original ACK handoff')
+                actual = getattr(observed, name)[key]
+                if actual != ref:
+                    value = read(self, key, ref, maximum=remaining,
+                                 retained=(pending.request, observed, evidence, value))
+                    remaining -= ref.size_bytes
+                    if actual != value:
+                        raise DataflowError('FENCED', 'Inherited delivery differs from its original ACK completion')
+                evidence[key] = ref
+        return replace(observed, completed=original.completed,
+                       retained_deliveries=original.retained_deliveries), evidence
+
     def _chunk_capture_request(self, pending, *, logical_unit, works, owners,
                                completed, frontiers, handoffs):
         """Freeze this unit, carrying only previously fixed downstream context.
@@ -720,15 +754,15 @@ class DataflowCheckpointCoordinator:
         assignments.update(owners)
         selected = dict(pending.request.chunk_frontiers) if registrations else {}
         evidence = dict(pending.request.handoff_completions) if registrations else {}
-        stages = {value.stage_id: value for value in self._physical.stages}
         own_splits = {key for work in works.values() for key in work.source_split_ids}
         for key, policy in domains.items():
             observed = frontiers[key]
-            fixed = any(policy.occurrences[-1] in stages[capture.logical_unit[0]].occurrences
-                        for capture in registrations)
+            provided = dict(handoffs)
+            fixed = key in selected
             if not fixed:
                 if policy.occurrences[-1] not in stage.occurrences:
-                    raise DataflowError('CAPACITY_PENDING', 'Chunk capture awaits its original terminal delivery boundary')
+                    observed, confirmed = self._unchanged_ack_delivery(pending, key, observed)
+                    provided.update(confirmed)
                 # Reading a terminal's observation does not capture its source.
                 inherited_splits = {split for work_id in inherited
                                     for split in specs[work_id].source_split_ids}
@@ -754,7 +788,7 @@ class DataflowCheckpointCoordinator:
             previous = self._last_image
             if previous is not None:
                 needed.update(previous.cut.handoff_completions)
-            for work_id, value in handoffs.items():
+            for work_id, value in provided.items():
                 if work_id not in needed:
                     continue
                 if work_id in evidence and evidence[work_id] != value:
