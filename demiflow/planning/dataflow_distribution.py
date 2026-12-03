@@ -120,6 +120,10 @@ def infer_layouts(graph, stages, exchanges, *, optimize=False):
             if edge.edge_id not in channels or edge.producer not in outputs or edge.input_port in inputs:
                 raise DataflowError('INVALID_CONTRACT', 'Distribution graph lacks one original routed input')
             original = channels[edge.edge_id]
+            if (original.producer_partitions != owners[edge.producer].partitions
+                    or original.consumer_partitions != owners[occ].partitions):
+                raise DataflowError('INVALID_CONTRACT',
+                    'Selected route does not cover the original producer and consumer partitions in order')
             producer = outputs[edge.producer]
             requirement = requirements.get(edge.input_port, {})
             if requirement.get('kind') == 'range':
