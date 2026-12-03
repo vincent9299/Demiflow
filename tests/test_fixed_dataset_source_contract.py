@@ -15,8 +15,8 @@ from demiflow import data
 from demiflow.data.plan import LogicalPlan
 from demiflow.data.sources import ItemsSource, LanceSource
 from demiflow.execution import ExecutionConfig, RunContext
-from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs, compile_inputs
-from demiflow.execution.contracts.dataflow import ActionRequest, thaw_json
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs, compile_inputs
+from demiflow.execution.contracts.dataflow import ActionExecutionInputs, thaw_json
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.pipeline.training_deployment import TrainingDeployment
 from demiflow.execution.sources.snapshots import (
@@ -24,7 +24,7 @@ from demiflow.execution.sources.snapshots import (
 )
 from demiflow.execution.sources.training_inputs import direct_training_input
 from demiflow.lance.model import LanceScanSpec, LanceVectorSearchSpec
-from demiflow.planning.dataflow_compile import capture_graph, revalidate_action, validate_graph
+from demiflow.planning.dataflow_compile import capture_graph, lower_action, revalidate_action, validate_graph
 from demiflow.planning.dataflow_configuration import configuration_findings
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 from demiflow.planning.dataflow_training import validate_fixed_dataset_sources
@@ -37,7 +37,7 @@ BOUNDS = resolve_runtime_policy({}, {}, provider='local')[1]
 
 
 def request(source, plan=LogicalPlan()):
-    return ActionRequest('run', source, plan, {}, None, (), 'local', SimpleNamespace(action_id='fixed-source'))
+    return CompileAction(kind='run', source=source, plan=plan, arguments={}, action_id='fixed-source')
 
 
 def forbidden(*args, **kwargs):
@@ -94,10 +94,15 @@ def test_all_capture_entries_share_default_factory_semantic_identity_and_no_io(m
                         (snapshots, 'open_source_reader'), (lance.LanceDataset, 'count_rows')):
         monkeypatch.setattr(owner, name, forbidden)
     action = request(source)
-    assert CompileInputs().source_fixed_dataset is compile_inputs(action).source_fixed_dataset is observe
-    captured = capture_graph(action, bounds=BOUNDS).graph
-    restored = revalidate_action(action, bounds=BOUNDS).graph
-    assert captured == restored
+    inputs = CompileInputs()
+    assert inputs.source_fixed_dataset is compile_inputs(
+        SimpleNamespace(execution=ActionExecutionInputs())).source_fixed_dataset is observe
+    captured = capture_graph(action, bounds=BOUNDS, inputs=inputs).graph
+    lowered = lower_action(action, bounds=BOUNDS, inputs=inputs).graph
+    assert captured == lowered
+    # A passive declaration is not authority to reconstruct a historical run.
+    with pytest.raises(DataflowError, match='original control replay'):
+        revalidate_action(action, bounds=BOUNDS, inputs=CompileInputs(control_replay=()))
     assert data.read_lance('/not-opened').schema() is None
     assert len(seen) == 3
     node = next(node for node in captured.nodes if node.kind == 'source')
@@ -127,7 +132,8 @@ def test_invalid_descriptor_refused_before_placement(descriptor):
 
 @pytest.mark.parametrize('descriptor', [None, {**DESCRIPTOR, 'future': True}])
 def test_sealed_graph_rejects_invalid_source_configuration(descriptor):
-    graph = capture_graph(request(LanceSource(LanceScanSpec('/not-opened'))), bounds=BOUNDS).graph
+    graph = capture_graph(request(LanceSource(LanceScanSpec('/not-opened'))), bounds=BOUNDS,
+                          inputs=CompileInputs()).graph
     node = next(node for node in graph.nodes if node.kind == 'source')
     kernel = replace(node.kernel, configuration={**thaw_json(node.kernel.configuration), 'fixed_dataset_source': descriptor})
     with pytest.raises(DataflowError, match='fixed dataset source configuration'):
@@ -156,7 +162,7 @@ def real_snapshot(tmp_path):
     lance.write_dataset(pa.table({'x': [1, 2]}), uri)
     lance.write_dataset(pa.table({'x': [3]}), uri, mode='append')
     source = LanceSource(LanceScanSpec(uri))
-    graph = capture_graph(request(source), bounds=BOUNDS).graph
+    graph = capture_graph(request(source), bounds=BOUNDS, inputs=CompileInputs()).graph
     snapshot = snapshot_source(source, action=SimpleNamespace(action_id='fixed-source', declaration={}),
         source_id=graph.sources[0], store=None, bounds=BOUNDS, policy=source_policy())
     return graph, snapshot
