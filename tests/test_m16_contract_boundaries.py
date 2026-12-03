@@ -1110,6 +1110,31 @@ def test_worker_frontier_v7_usage_is_explicit_and_old_absence_remains_unknown():
             worker_frontier_roots(malformed, bounds=bounds())
 
 
+def test_current_chunk_metadata_bound_accounts_for_stopped_usage_in_original_w_roles():
+    from test_chunk_contract import done, frontier, policy
+    from demiflow.execution.contracts.chunk_bounds import chunk_metadata_bounds
+    from demiflow.execution.contracts.execution_shares import SourceWindowGrant, SourceWindowUsage
+    from demiflow.execution.contracts.record_codec import metadata_structure_bound
+    b = bounds()
+    arguments = dict(source_cursor_bytes=4096, transfer_bytes=8192, input_refs=1,
+                     channels=1, buffers=1, effects=0, sinks=1, bounds=b)
+    zero = chunk_metadata_bounds(policy(max_pending_chunks=2), **arguments)
+    one = chunk_metadata_bounds(policy(max_pending_chunks=2), source_window_grants=1, **arguments)
+    assert one['work_completion'] > zero['work_completion']
+    assert one['chunk_frontier_memory'] > zero['chunk_frontier_memory']
+    for count, proof in ((0, zero), (1, one)):
+        maximum = d.CONTROL_INT_MAX
+        usage = () if not count else (SourceWindowUsage(
+            SourceWindowGrant(str(maximum), maximum, maximum), maximum, maximum),)
+        completion = replace(done(), schema=d.WORK_COMPLETION_SCHEMA_V3, source_window_usage=usage)
+        for value, role in ((completion, 'work_completion'),
+                            (frontier(completed={completion.work_id: completion}), 'chunk_frontier')):
+            raw = wire.encode_wire(value, type_name=type(value).__name__, bounds=b)
+            assert len(raw) <= proof[role]
+            assert metadata_structure_bound(json.loads(raw)) <= proof[role + '_memory']
+    assert chunk_metadata_bounds(policy(), source_window_grants=b.max_pending_events + 1, **arguments) is None
+
+
 def test_completed_local_boundary_digest_binds_original_completion_without_changing_v2():
     from demiflow.execution.contracts import local_boundary as local
     value = dict(schema=local.LOCAL_BOUNDARY_SCHEMA_V4, cut_id='a' * 64, work_id='b' * 64,

@@ -15,6 +15,7 @@ from demiflow.execution.contracts.execution_shares import (
     decode_worker_execution_share_notice, encode_worker_execution_share_notice,
     SourceWindowGrant, SourceWindowUsage, decode_source_window_grant, encode_source_window_grant,
     decode_source_window_usage, encode_source_window_usage,
+    source_window_usage_bounds,
 )
 from demiflow.execution.contracts.request_shares import ShareWait, RequestShareReturn, request_control_value
 from test_runtime_v3_c import bounds, make, sha
@@ -69,6 +70,36 @@ def test_stopped_source_usage_carries_exact_original_cap_without_cut_or_refund()
                     {'consumed_bytes': -1}, {'grant': {'grant_id': '4', 'rows': 3, 'bytes': 12}}):
         with pytest.raises(DataflowError):
             replace(SourceWindowUsage(grant, 1, 4), **changes)
+
+
+@pytest.mark.parametrize('count', [0, 1, 32])
+def test_source_usage_metadata_proof_covers_actual_json_and_typed_residency(count):
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    from demiflow.execution.contracts.record_codec import metadata_structure_bound
+    maximum = 2**63 - 1
+    values = tuple(SourceWindowUsage(SourceWindowGrant(str(maximum - index), maximum, maximum),
+                                    maximum, maximum) for index in range(count))
+    b = bounds(max_pending_events=64)
+    proof = source_window_usage_bounds(count, bounds=b)
+    payload = encode_source_window_usage(values, bounds=b)
+    encoded = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()
+    assert len(encoded) <= proof['encoded_bytes']
+    assert metadata_structure_bound(json.loads(encoded)) <= proof['resident_bytes']
+    decoded = decode_source_window_usage(json.loads(encoded), bounds=b)
+    assert owned_control_memory(decoded, maximum=b.max_resident_bytes) <= proof['resident_bytes']
+    assert source_window_usage_bounds(count, bounds=replace(b, max_control_bytes=len(encoded)-1)) is None
+    assert source_window_usage_bounds(count, bounds=replace(b, max_state_bytes=len(encoded)-1)) is None
+
+
+def test_source_usage_proof_needs_original_bounded_count_without_guessing_overlap():
+    for count in (None, True, -1, 1.0, 2**63):
+        with pytest.raises(DataflowError):
+            source_window_usage_bounds(count, bounds=bounds())
+    assert source_window_usage_bounds(3, bounds=bounds(max_pending_events=2)) is None
+    assert source_window_usage_bounds(2**63 - 1, bounds=bounds()) is None
+    assert source_window_usage_bounds(10000, bounds=bounds(max_pending_events=10000)) is None
+    assert source_window_usage_bounds(1, bounds=bounds(max_depth=2)) is None
+    assert source_window_usage_bounds(0, bounds=bounds(max_control_bytes=2))['encoded_bytes'] == 2
 
 
 def test_source_usage_original_grant_is_included_in_bounded_control_residency():
