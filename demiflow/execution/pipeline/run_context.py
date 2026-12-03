@@ -332,6 +332,7 @@ class RunContext:
         self._control_declarations = {}
         self._execution_shares = None
         self._run_control_bounds = None
+        self._source_window_limits = None
         self._execution_control_ready = False
         self._execution_control_admitted = False
         self._execution_control_retired = False
@@ -758,7 +759,8 @@ class RunContext:
             if self._execution_shares is None:
                 groups = {} if self.execution is None else self.execution.node_groups
                 state = ExecutionShareState(run_id=self.ref.run_id, fence=self.fence,
-                    quota_epoch=self.attempt, node_groups=groups, bounds=self._run_control_bounds)
+                    quota_epoch=self.attempt, node_groups=groups, bounds=self._run_control_bounds,
+                    source_window=self._source_window_limits)
                 self._execution_shares = state
             return self._execution_shares
 
@@ -813,6 +815,17 @@ class RunContext:
             self.limits = configuration["limits"]
             self.explicit_limits = frozenset(configuration.get("limits_explicit", ()))
             self.unconfirmed_window = configuration.get('unconfirmed_window', 'hard')
+            from types import MappingProxyType
+            self._source_window_limits = MappingProxyType({
+                'rows': configuration['limits']['checkpoint_unconfirmed_rows'],
+                'bytes': configuration['limits']['checkpoint_unconfirmed_bytes'],
+                'byte_mode': ('target' if self.unconfirmed_window == 'target'
+                              and 'checkpoint_unconfirmed_bytes' not in self.explicit_limits else 'hard'),
+                # No additional run-wide source allowance has been proven by
+                # the original physical admission. Per-worker row sizes and
+                # RSS grants cannot enlarge this shared unconfirmed window.
+                'headroom_bytes': 0,
+            })
             bounds = self._bind_execution_configuration(configuration, existing=old is not None)
             if bounds is None:
                 from demiflow.planning.dataflow_policy import resolve_runtime_policy
