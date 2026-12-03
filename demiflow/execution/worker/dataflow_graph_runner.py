@@ -493,6 +493,7 @@ class WorkerGraphRunner:
     def start(self):
         if self._thread is not None:
             return
+        frontier = self._read_restore_frontier()
         self._restore_terminal()
         if self._terminal_spec is not None and not self._restored_terminal:
             from demiflow.execution.compiler_support.dataflow_schema import terminal_schema
@@ -504,12 +505,7 @@ class WorkerGraphRunner:
                 self._terminal_schema_ref = RecordSchemas(self.services).put(schema)
                 self._set_terminal_columns(schema, sort=True, schema=True)
         from demiflow.execution.contracts.recovery_contract import identity
-        frontier_ref = self.e._restored_states.get(identity(['worker-frontier', self.partition]))
         if self._restore_contribution is not None:
-            if frontier_ref is None:
-                raise DataflowError('INCOMPATIBLE_HISTORY', 'partial recovery lacks worker completion frontier')
-            frontier = json.loads(b''.join(self.services.store.read(frontier_ref,
-                max_bytes=self.bounds.max_state_bytes)))
             frontier_schema = frontier.get('schema')
             if frontier_schema not in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'unknown worker completion frontier')
@@ -646,9 +642,55 @@ class WorkerGraphRunner:
         context = copy_context()
         self._direct_context = context.copy()
         self._thread = threading.Thread(target=context.run, args=(self._run,), name='dataflow-business', daemon=True)
-        self._thread.start()
+        try:
+            self._thread.start()
+        except BaseException:
+            if self._thread.ident is None:
+                self._thread = None
+                self._direct_context = None
+            raise
         from demiflow.resources.capacity import track_owned_thread
         track_owned_thread(self._thread)
+
+    def _read_restore_frontier(self):
+        """Validate original control counters before any restored owner changes."""
+        if self._restore_contribution is None:
+            return None
+        from demiflow.execution.contracts.recovery_contract import identity
+        ref = self.e._restored_states.get(identity(['worker-frontier', self.partition]))
+        if ref is None:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'partial recovery lacks worker completion frontier')
+        value = json.loads(b''.join(self.services.store.read(ref, max_bytes=self.bounds.max_state_bytes)))
+        if type(value) is not dict or value.get('schema') not in (
+                'demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5',
+                'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'unknown worker completion frontier')
+        if value['schema'] != 'demiflow.worker-frontier.v3':
+            from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
+            worker_frontier_roots(value, bounds=self.bounds)
+        # v3 has no current closed-codec adapter. Its accepted historical
+        # counters still need the same strict scalar checks before adoption.
+        def counter(entry):
+            if type(entry) is not int or not 0 <= entry < 2**63:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'restored control counter is not a nonnegative int63')
+        counter(value.get('event_sequence', 0))
+        metrics = value.get('metrics', {})
+        if type(metrics) is not dict or (metrics and set(metrics) != set(self._metrics)):
+            raise DataflowError('FENCED', 'restored metric ownership differs')
+        for row in metrics.values():
+            if type(row) is not dict or 'rows_output' not in row or set(row) - {'rows_input', 'rows_output'}:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'invalid restored control metrics')
+            for entry in row.values():
+                counter(entry)
+        for name in ('memory_frontiers', 'transport_tails'):
+            mapping = value.get(name, {})
+            if type(mapping) is not dict or any(type(row) is not dict for row in mapping.values()):
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'invalid restored transport counters')
+            for row in mapping.values():
+                for entry in row.values():
+                    counter(entry)
+        self._restore_consumed_deliveries(value.get('consumed_deliveries', {}))
+        return value
 
     def wake(self):
         with self._condition:
