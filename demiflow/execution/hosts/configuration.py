@@ -442,7 +442,36 @@ def verify_host_domain(host, *, store, challenge, bounds, deadline=None, deadlin
     return proof
 
 
-from .store_capabilities import store_reclamation_binding
+from .store_capabilities import store_reclamation_binding, external_content_namespace
+
+
+def verify_external_content_domain(host, *, declaration, challenge_ref, store, bounds, deadline, provider=None):
+    """Observe the sealed persistent provider using its original immutable nonce."""
+    from dataclasses import asdict
+    from demiflow.objects import ObjectRef, validate_external_content_declaration
+    from .domain_probe import invoke_probe, request, remaining
+    if type(challenge_ref) is not ObjectRef:
+        raise DataflowError('INVALID_CONTRACT', 'External proof requires its original ObjectRef challenge')
+    try:
+        original = validate_external_content_declaration(declaration)
+    except (TypeError, ValueError) as error:
+        raise DataflowError('INVALID_CONTRACT', 'External proof requires its sealed provider declaration') from error
+    remaining(deadline)
+    with store.file_slots(3):
+        namespace = external_content_namespace(original['store_identity'], deadline=deadline)
+    payload = dict(provider=original['provider'], store_identity=dict(original['store_identity']),
+                   challenge_ref=asdict(challenge_ref))
+    observed = invoke_probe(host, request('external_read', payload, bounds), store=store,
+                            bounds=bounds, deadline=deadline, provider=provider)
+    if (observed.get('complete') is not True or observed.get('result') != {
+            'namespace_digest': namespace, 'challenge_digest': challenge_ref.sha256}):
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Host could not prove the original external content domain')
+    with store.file_slots(3):
+        if external_content_namespace(original['store_identity'], deadline=deadline) != namespace:
+            raise DataflowError('FENCED', 'Driver external root changed during its host proof')
+    remaining(deadline)
+    return DomainProof(host_id=host.host_id, store_id=original['store_identity']['store_id'],
+        challenge_digest=challenge_ref.sha256, namespace_digest=namespace, durable=True)
 
 
 def resolve_data_location(ref: "ArtifactRef", *, host: "HostDescriptor", store: "ArtifactStore") -> DataLocation:

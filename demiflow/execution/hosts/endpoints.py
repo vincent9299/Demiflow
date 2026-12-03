@@ -536,8 +536,8 @@ class _EndpointBase:
                 stages=assignment.stages, splits=assignment.source_splits, policies=assignment.chunk_policies)
         else:
             from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
-            if work.work_id != compute_whole_work_id(assignment.action_id, assignment.plan_revision,
-                                                     work.stage_id, work.partition_id):
+            if (work.input_refs or work.work_id != compute_whole_work_id(assignment.action_id,
+                    assignment.plan_revision, work.stage_id, work.partition_id)):
                 raise DataflowError('FENCED', 'Whole work differs from the original sealed action')
         wire = encode_wire(work, type_name='PartitionWork', bounds=assignment.bounds).decode()
         self._work_binding = binding

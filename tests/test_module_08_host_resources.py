@@ -113,6 +113,26 @@ def test_thread_slice_cannot_manufacture_process_allocation(tmp_path, monkeypatc
             inherited_process_allocation()
 
 
+def test_whole_dispatch_refuses_unlicensed_inputs_before_binding_or_send():
+    from demiflow.execution.contracts.dataflow import ArtifactRef, PartitionWork
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+    lease = SimpleNamespace(stage_id='stage', partition_ids=('partition',), expires_at_ms=10)
+    endpoint = object.__new__(_EndpointBase)
+    endpoint._lease = lease
+    endpoint._assignment = SimpleNamespace(action_id='action', plan_revision=1,
+        lease=lease, source_splits=())
+    endpoint._activated = True
+    endpoint._cleanup_completed = endpoint._closed_flag = endpoint._stopping = False
+    endpoint._work_binding = endpoint._last_released_work = None
+    endpoint._services = SimpleNamespace(clock_ms=lambda: 1)
+    work = PartitionWork('demiflow.partition_work.v1',
+        compute_whole_work_id('action', 1, 'stage', 'partition'), 'stage', 'partition', (),
+        (ArtifactRef('0' * 64, 1, 'store', '0' * 64, 'application/octet-stream'),))
+    with pytest.raises(DataflowError, match='original sealed action'):
+        endpoint.assign_work(work, assignment_epoch=1)
+    assert endpoint._work_binding is None
+
+
 @pytest.mark.parametrize('error_type', [ValueError, TimeoutError])
 def test_thread_close_runs_once_and_keeps_original_until_owned_exit(tmp_path, monkeypatch, error_type):
     from demiflow.execution.hosts import dataflow_worker_host
