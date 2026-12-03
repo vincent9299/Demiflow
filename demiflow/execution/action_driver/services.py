@@ -195,7 +195,8 @@ def resolve_action_runtime(request):
     else:
         limits = dict(execution.limits)
         explicit = set(execution.explicit_limits)
-    mode = select_worker_mode(request, limits)
+    mode = select_worker_mode(request.source, request.plan, execution,
+                              provider=host.provider, limits=limits)
     if mode is not None:
         options['worker_mode'] = mode
     from demiflow.execution.contracts.dataflow import EXECUTION_LIMITS, execution_ceilings
@@ -207,18 +208,17 @@ def resolve_action_runtime(request):
         provider=host.provider)
 
 
-def select_worker_mode(request, limits):
-    """Explicit streaming thread scopes select a local host unless overridden."""
-    if admitted_worker_host(request).provider != 'local':
+def select_worker_mode(source, plan, execution, *, provider, limits):
+    """Select a mode from passive declarations; grant no host execution rights."""
+    if provider != 'local':
         return None
-    execution = request.execution
     if execution.worker_mode_explicit:
         return execution.worker_mode
     from demiflow.planning.dataflow_compile import expand_relational_inputs
     from demiflow.data.plan import MapOp, BoundMapOp
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     _, bounds = resolve_runtime_policy({}, limits, provider='local')
-    pending = [(request.source, request.plan, ())]
+    pending = [(source, plan, ())]
     count = 0
     while pending:
         source, plan, path = pending.pop()

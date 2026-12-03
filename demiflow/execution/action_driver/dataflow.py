@@ -508,8 +508,9 @@ class DataflowExecution:
             if host is None or not required <= set(host.source_domains):
                 raise DataflowError('FENCED', 'Source assignment lacks its actual host access proof')
         from ..contracts.request_shares import sealed_request_policy_refs
+        by_occurrence = sealed_request_policy_refs(self._graph, stage.occurrences)
         request_bindings = self._services.journal_service.request_bindings(
-            sealed_request_policy_refs(self._graph, stage.occurrences))
+            tuple(sorted({ref for refs in by_occurrence.values() for ref in refs})))
         return WorkerAssignment(
             schema="demiflow.dataflow_assignment.v10", capture_cohort=self._phase_capture_cohort,
             chunk_policies=self._physical.chunk_policies, request_bindings=request_bindings,
