@@ -15,6 +15,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
 import ipaddress
+import inspect
 import math
 import re
 from collections.abc import Mapping as _RuntimeMapping
@@ -88,7 +89,7 @@ _DURABILITIES = frozenset({"ephemeral", "durable"})
 _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown", "release_unsent"})
 _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknown", "unsent"})
 JOURNAL_EVENT_KINDS = frozenset({
-    "effect", "artifact", "reserve", "read_action", "read_configuration", "check_grant",
+    "effect", "artifact", "reserve", "read_action", "check_grant",
     "restrict_recovery", "native_request",
 }) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS
 _EVENT_KINDS = JOURNAL_EVENT_KINDS | frozenset({
@@ -1437,12 +1438,15 @@ class PartitionWork:
 
 WORK_CHUNK_MEDIA = "application/x-demiflow-work-chunk-v1"
 WORK_COMPLETION_MEDIA = "application/x-demiflow-work-completion-v1"
+WORK_COMPLETION_SCHEMA_V2 = 'demiflow.work_completion.v2'
+CUT_CONTRIBUTION_SCHEMA_V7 = 'demiflow.dataflow_cut_contribution.v7'
+RECOVERY_IMAGE_SCHEMA_V7 = 'demiflow.dataflow_recovery_image.v7'
 
 
 @dataclass(frozen=True)
 class WorkCompletion:
     """A finished logical work and its held evidence, never a commit receipt."""
-    schema: Literal["demiflow.work_completion.v1"]
+    schema: Literal["demiflow.work_completion.v1", "demiflow.work_completion.v2"]
     run_id: str
     action_id: str
     attempt: int
@@ -1464,10 +1468,18 @@ class WorkCompletion:
     sinks: Mapping[str, ArtifactRef]
     completion_reason: Literal["source_exhausted", "terminal_satisfied", "chunk_exhausted"]
     chunk: WorkChunk | None = None
+    boundary_ref: ArtifactRef | None = None
 
     def __post_init__(self):
-        if self.schema != "demiflow.work_completion.v1" or (self.chunk is not None and type(self.chunk) is not WorkChunk):
+        if self.schema not in ("demiflow.work_completion.v1", WORK_COMPLETION_SCHEMA_V2) or (self.chunk is not None and type(self.chunk) is not WorkChunk):
             raise _err("WorkCompletion requires a supported schema and typed chunk")
+        if self.schema == WORK_COMPLETION_SCHEMA_V2:
+            from .local_boundary import COMPLETED_BOUNDARY_MEDIA
+            if (self.chunk is not None or type(self.boundary_ref) is not ArtifactRef
+                    or self.boundary_ref.media_type != COMPLETED_BOUNDARY_MEDIA):
+                raise _err('Whole completion v2 requires its original completed boundary')
+        elif self.boundary_ref is not None:
+            raise _err('Historical completion cannot infer a completed boundary')
         for name in ('run_id', 'action_id', 'fence', 'stage_id', 'partition_id',
                      'allocation_id', 'boot_id', 'participant_id'):
             _ident(getattr(self, name), 'WorkCompletion.' + name)
@@ -1494,7 +1506,7 @@ class WorkCompletion:
         if self.completion_reason == 'source_exhausted' and any(not c.end_of_input for c in self.sources):
             raise _err('Whole source exhaustion requires actual source EOF cursors')
         states = _ref_map(self.operator_states, 'WorkCompletion.operator_states')
-        if states:
+        if states and self.schema != WORK_COMPLETION_SCHEMA_V2:
             raise _err('A finished work cannot carry resumable operator state')
         object.__setattr__(self, 'operator_states', states)
         if not isinstance(self.channels, _RuntimeMapping):
@@ -1921,13 +1933,20 @@ class CutContribution:
             return
         from .chunk_checkpoint import CONTRIBUTION_SCHEMA
         chunk_version = self.schema == CONTRIBUTION_SCHEMA
-        if (self.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5', CONTRIBUTION_SCHEMA)
+        if (self.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5', CONTRIBUTION_SCHEMA, CUT_CONTRIBUTION_SCHEMA_V7)
                 or (self.chunk is not None and (not chunk_version or type(self.chunk) is not WorkChunk))):
             raise _err('Unsupported work contribution schema')
         _sha256(self.work_id, 'CutContribution.work_id')
         _ident(self.allocation_id, 'CutContribution.allocation_id')
         _int(self.assignment_epoch, 'CutContribution.assignment_epoch', minimum=1, maximum=2**63-1)
         _opt_ref(self.completion_ref, 'CutContribution.completion_ref')
+        if self.schema == CUT_CONTRIBUTION_SCHEMA_V7:
+            from .local_boundary import LOCAL_BOUNDARY_MEDIA_V4
+            if (type(self.completion_ref) is not ArtifactRef or self.completion_ref.media_type != WORK_COMPLETION_MEDIA
+                    or type(self.local_boundary_ref) is not ArtifactRef
+                    or self.local_boundary_ref.media_type != LOCAL_BOUNDARY_MEDIA_V4):
+                raise _err('Completed whole contribution requires original completion and local v4 boundary')
+            return
         if self.completion_ref is not None and self.operator_states:
             raise _err('Completion contribution cannot carry resumable operator state')
         if self.schema == 'demiflow.dataflow_cut_contribution.v5' or chunk_version and self.local_boundary_ref is not None:
@@ -1992,8 +2011,10 @@ class RecoveryImage:
             if completed or self.resume_work_ids or self.material_roots or self.evidence_refs:
                 raise _err('Historical RecoveryImage cannot carry inferred work or artifact roles')
             return
-        if self.schema != RECOVERY_IMAGE_SCHEMA or self.cut.work_specs is None:
+        if self.schema not in (RECOVERY_IMAGE_SCHEMA, RECOVERY_IMAGE_SCHEMA_V7) or self.cut.work_specs is None:
             raise _err('Current RecoveryImage requires a logical-work cut')
+        if self.schema == RECOVERY_IMAGE_SCHEMA_V7 and self.cut.schema != 'demiflow.dataflow_cut_request.v4':
+            raise _err('Whole recovery v7 requires its original whole-work cut')
         ids = _str_tuple(self.resume_work_ids, 'RecoveryImage.resume_work_ids')
         object.__setattr__(self, 'resume_work_ids', ids)
         material, evidence = canonical_recovery_roots(self.material_roots, self.evidence_refs)
@@ -2005,8 +2026,11 @@ class RecoveryImage:
         participants = set()
         work_ids = set()
         from .dataflow_codec import compute_participant_id
+        contribution_versions = (('demiflow.dataflow_cut_contribution.v5', CUT_CONTRIBUTION_SCHEMA_V7)
+            if self.schema == RECOVERY_IMAGE_SCHEMA_V7 else
+            ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5'))
         for contribution in self.contributions:
-            if contribution.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5'):
+            if contribution.schema not in contribution_versions:
                 raise _err('Current RecoveryImage cannot inherit participant-only contributions')
             if contribution.participant_id in participants or contribution.work_id in work_ids:
                 raise _err('RecoveryImage repeats a participant or logical work')
@@ -2127,10 +2151,29 @@ class EffectReply:
         _opt_ref(self.receipt_ref, "EffectReply.receipt_ref")
 
 
+def _validate_worker_event_binding(schema, kind, payload):
+    """Check passive event/work shape; original journal/host authority is separate."""
+    physical_only = {'ready', 'closed'}
+    if schema == 'demiflow.dataflow_event.v3':
+        # Storage observations describe the actual physical lease even while
+        # idle. A real startup failure likewise has no invented business work.
+        if kind in physical_only | {'idle', 'failure', 'check_grant'} | STORAGE_CHECKPOINT_EVENTS:
+            return
+        if (kind == 'artifact' and isinstance(payload, _RuntimeMapping)
+                and payload.get('kind') in {'begin_staging', 'grow_staging', 'inspect', 'release_staging'}):
+            return
+        raise _err('Business WorkerEvent requires its original work and assignment epoch')
+    if schema == 'demiflow.dataflow_event.v4' and kind in physical_only:
+        raise _err('Physical WorkerEvent cannot acquire a business work identity')
+    # Runner idle describes the quiet frontier of its frozen original work.
+    # It keeps that work/epoch even after the physical executor is rebound.
+    # 03 authenticates the current owner and activity generation separately.
+
+
 @dataclass(frozen=True)
 class WorkerEvent:
-    schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5"]
-    kind: Literal["ready", "work_started", "work_finished", "work_released", "chunk_ready", "progress", "cut", "effect", "artifact", "reserve", "read_action", "read_configuration", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
+    schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5", "demiflow.dataflow_event.v6"]
+    kind: Literal["ready", "work_started", "work_finished", "work_released", "chunk_ready", "progress", "cut", "effect", "artifact", "reserve", "read_action", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
     operation_id: str
     run_id: str
     attempt: int
@@ -2146,7 +2189,7 @@ class WorkerEvent:
     assignment_epoch: int | None = None
 
     def __post_init__(self):
-        if self.schema in ("demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5"):
+        if self.schema in ("demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5", "demiflow.dataflow_event.v6"):
             _sha256(self.work_id, "WorkerEvent.work_id")
             _int(self.assignment_epoch, "WorkerEvent.assignment_epoch", minimum=1, maximum=CONTROL_INT_MAX)
         elif (self.schema != "demiflow.dataflow_event.v3" or self.work_id is not None
@@ -2154,7 +2197,8 @@ class WorkerEvent:
             raise _err("WorkerEvent work identity differs from its schema")
         from .chunk_control import CHUNK_EVENT_SCHEMA, CHUNK_EVENT_KINDS, validate_chunk_event_shape
         _enum(self.kind, "WorkerEvent.kind",
-              CHUNK_EVENT_KINDS if self.schema == CHUNK_EVENT_SCHEMA else _EVENT_KINDS)
+              {'checkpoint_completed'} if self.schema == 'demiflow.dataflow_event.v6'
+              else CHUNK_EVENT_KINDS if self.schema == CHUNK_EVENT_SCHEMA else _EVENT_KINDS)
         _sha256(self.operation_id, "WorkerEvent.operation_id")
         _ident(self.run_id, "WorkerEvent.run_id")
         _int(self.attempt, "WorkerEvent.attempt", maximum=CONTROL_INT_MAX)
@@ -2168,7 +2212,7 @@ class WorkerEvent:
         _exactly_one(self.payload_ref, self.payload, "WorkerEvent payload")
         from .checkpoint_control import validate_checkpoint_event_shape
         validate_checkpoint_event_shape(self.kind, self.payload, work_id=self.work_id,
-                                        assignment_epoch=self.assignment_epoch)
+                                        assignment_epoch=self.assignment_epoch, event_schema=self.schema)
         from .checkpoint_storage_control import validate_checkpoint_storage_event_shape
         validate_checkpoint_storage_event_shape(self.kind, self.payload)
         if self.payload is not None:
@@ -2176,6 +2220,7 @@ class WorkerEvent:
             from .transport import validate_event_transport
             validate_event_transport(self.kind, self.payload, work_id=self.work_id,
                                      assignment_epoch=self.assignment_epoch)
+        _validate_worker_event_binding(self.schema, self.kind, self.payload)
         validate_chunk_event_shape(self.schema, self.kind, self.payload, self.payload_ref, identity=vars(self))
         if self.schema == CHUNK_EVENT_SCHEMA:
             return
@@ -2209,20 +2254,34 @@ class TerminalResult:
     write_receipts: Mapping[str, Mapping[str, Json]]
 
     def __post_init__(self):
-        _ident(self.kind, "TerminalResult.kind")
-        if self.rows is not None:
-            _int(self.rows, "TerminalResult.rows", maximum=CONTROL_INT_MAX)
-        object.__setattr__(self, "scalar", _json_scalar(self.scalar, "TerminalResult.scalar"))
-        _opt_ref(self.result_ref, "TerminalResult.result_ref")
-        _write_result(self.write_result, "TerminalResult.write_result")
-        _bool(self.complete, "TerminalResult.complete")
-        _enum(self.completion, "TerminalResult.completion", _COMPLETIONS)
-        if self.complete != (self.completion in {"source_exhausted", "terminal_satisfied"}):
-            raise _err("TerminalResult completion and complete disagree")
-        if self.kind in {"take", "take_all", "iter_rows", "iter_batches", "materialize", "run"}:
-            if self.scalar is not None or self.write_result is not None:
-                raise _err("Consumer actions do not return legacy scalar or write results")
-        object.__setattr__(self, "write_receipts", _result_write_receipts(self.write_receipts))
+        _enum(self.kind, "TerminalResult.kind", _ACTION_KINDS)
+        _terminal_result_facts(self)
+
+
+@dataclass(frozen=True)
+class _HistoricalTerminalResult(TerminalResult):
+    """Original result fields for reading only; absent from the wire whitelist."""
+    write_receipts: Mapping[str, Mapping[str, Json]] = field(default_factory=dict, init=False)
+
+    def __post_init__(self):
+        _terminal_result_facts(self)
+
+
+def _terminal_result_facts(value):
+    """Keep the original read checks without promoting old action kinds."""
+    _ident(value.kind, "TerminalResult.kind")
+    if value.rows is not None:
+        _int(value.rows, "TerminalResult.rows", maximum=CONTROL_INT_MAX)
+    object.__setattr__(value, "scalar", _json_scalar(value.scalar, "TerminalResult.scalar"))
+    _opt_ref(value.result_ref, "TerminalResult.result_ref")
+    _write_result(value.write_result, "TerminalResult.write_result")
+    _bool(value.complete, "TerminalResult.complete")
+    _enum(value.completion, "TerminalResult.completion", _COMPLETIONS)
+    if value.complete != (value.completion in {"source_exhausted", "terminal_satisfied"}):
+        raise _err("TerminalResult completion and complete disagree")
+    if value.kind in _ACTION_KINDS and (value.scalar is not None or value.write_result is not None):
+        raise _err("Consumer actions do not return legacy scalar or write results")
+    object.__setattr__(value, "write_receipts", _result_write_receipts(value.write_receipts))
 
 
 def _validate_result_write_receipts(value):
@@ -2650,6 +2709,12 @@ class RuntimeServices:
             _ident(domain, 'RuntimeServices.host_source_domains member')
         if domains != tuple(sorted(set(domains))):
             raise _err('RuntimeServices.host_source_domains must be unique and sorted')
+        if self.execution_slots is not None:
+            # Shape only: 09 still binds the actual admitted physical owner.
+            # Static lookup never executes a property or a dynamic user hook.
+            for name in ('try_begin', 'finish', 'callbacks_idle'):
+                if not callable(inspect.getattr_static(self.execution_slots, name, None)):
+                    raise _err('RuntimeServices.execution_slots requires its declared callable ports')
         if type(self.peer_bind_host) is not str:
             raise _err("RuntimeServices.peer_bind_host must be an IPv4 address")
         try:
@@ -3406,7 +3471,6 @@ class WorkerJournalPort(Protocol):
     def reserve(self, operation_id: str, amounts: Mapping[str, int]) -> None: ...
     def read_action(self, action_id: str) -> Mapping[str, Json]: ...
     def restrict_recovery(self, occurrence_id: str) -> None: ...
-    def read_configuration(self) -> Mapping[str, Json]: ...
     def check_grant(self) -> None: ...
 
 
@@ -3623,7 +3687,9 @@ class PromptJournalPort(ABC):
     @abstractmethod
     def response(self, request, record): raise NotImplementedError
     @abstractmethod
-    def failed(self, request, error, elapsed): raise NotImplementedError
+    def failed(self, request, error, elapsed: float | None = None):
+        """Retain actual failure; None means duration was not measured."""
+        raise NotImplementedError
     @abstractmethod
     def references(self, request): raise NotImplementedError
     @abstractmethod

@@ -220,7 +220,8 @@ class DataflowScheduler:
         if work.chunk is not None:
             from ..contracts.chunk_work import validate_chunk_work
             validate_chunk_work(work, action_id=self._action_id, plan_revision=self._physical.plan_revision,
-                stages=self._physical.stages, splits=self._physical.splits, policies=self._physical.chunk_policies)
+                stages=self._physical.stages, splits=self._physical.splits,
+                policies=self._physical.chunk_policies, bounds=self._bounds)
             return
         if work.work_id != compute_whole_work_id(
                 self._action_id, self._physical.plan_revision, work.stage_id, work.partition_id):
@@ -724,6 +725,9 @@ class DataflowScheduler:
 
     def _grant(self, allocation_id: str, boot_id: str, stage, partitions,
                run_id: str, attempt: int, fence: str) -> ArtifactRef:
+        from ..contracts.dataflow_codec import artifact_reference_fields
+        if self._sealed is None:
+            raise DataflowError('INVALID_CONTRACT', 'Worker grant requires its original sealed program root')
         expires_at_ms = _now_ms() + lease_ttl_ms(self._policy)
         document_value = {
             "grant_id": uuid.uuid4().hex, "run_id": run_id, "attempt": attempt,
@@ -731,6 +735,8 @@ class DataflowScheduler:
             "boot_id": boot_id, "controller_epoch": attempt, "stage_id": stage.stage_id,
             "partition_ids": list(partitions), "action_id": self._action_id,
             "plan_id": self._physical.plan_id, "plan_revision": self._physical.plan_revision,
+            "physical_ref": artifact_reference_fields(self._sealed.physical_ref),
+            "resource_profile": stage.profile.to_dict(),
             "expires_at_ms": expires_at_ms,
         }
         raw = _grant_bytes(document_value)
@@ -1029,7 +1035,8 @@ class DataflowScheduler:
             raise DataflowError('BUDGET_EXCEEDED', 'Work and restore references exceed the control byte bound')
         if self._execution_shares is not None:
             self._execution_shares._admit_work(self._action_id, lease.allocation_id, lease.boot_id,
-                                              self._execution_cohorts((work.stage_id,)))
+                                              self._execution_cohorts((work.stage_id,)),
+                                              work=work, assignment_epoch=epoch)
         self._assignment_epoch = epoch
         self._work_assignments[lease.allocation_id] = (work, epoch, restore_ref)
         self._allocation_by_work[work.work_id] = lease.allocation_id
@@ -1213,7 +1220,8 @@ class DataflowScheduler:
         work = self._work_assignments[allocation][0]
         from ..contracts.chunk_work import validate_chunk_work, validate_work_completion_identity
         policy = (validate_chunk_work(work, action_id=self._action_id, plan_revision=self._physical.plan_revision,
-            stages=self._physical.stages, splits=self._physical.splits, policies=self._physical.chunk_policies)
+            stages=self._physical.stages, splits=self._physical.splits,
+            policies=self._physical.chunk_policies, bounds=self._bounds)
             if work.chunk is not None else None)
         validate_work_completion_identity(completion_ref, chunk_policy=policy)
         maximum = self._bounds.max_pending_events if self._physical.chunk_policies else self._bounds.max_partitions

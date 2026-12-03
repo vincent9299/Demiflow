@@ -874,7 +874,7 @@ def test_chunk_representation_uses_original_union_and_mode_without_new_byte_auth
     with pytest.raises(d.DataflowError, match='descriptor ceiling'):
         validate_chunk_representation(saved, policy=durable, bounds=original_bounds)
     live_ref = d.TransferBlock('demiflow.transfer_block.v1', 'c' * 64, saved.row_count,
-        saved.encoded_bytes, None, peer(None, format='records'))
+        saved.encoded_bytes, None, peer(None, format='record_frames'))
     live = replace(saved, input_ref=live_ref)
     with pytest.raises(d.DataflowError, match='descriptor ceiling'):
         validate_chunk_representation(live, policy=memory, bounds=original_bounds)
@@ -887,3 +887,385 @@ def test_chunk_representation_uses_original_union_and_mode_without_new_byte_auth
         partitions=(logical_work.partition_id,), occurrences=memory.occurrences)
     assert validate_chunk_work(logical_work, action_id='action-1', plan_revision=0,
         stages=(stage,), splits=(), policies={memory.domain_id: memory}, bounds=original_bounds) is memory
+
+
+def test_memory_completed_capture_has_explicit_version_and_original_digest_only(monkeypatch):
+    from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_completed
+    payload = dict(cut_id='a' * 64, capture_id='b' * 64, completion_digest='c' * 64)
+    event = make('WorkerEvent', schema='demiflow.dataflow_event.v6', kind='checkpoint_completed',
+        work_id='d' * 64, assignment_epoch=2, payload_ref=None, payload=payload)
+    assert decode_checkpoint_completed(event, bounds=bounds()) == payload['completion_digest']
+    raw = wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds())
+    frame = json.loads(raw)
+    assert frame['schema'] == 'demiflow.runtime_wire.v8'
+    assert wire.decode_wire(raw, type_name='WorkerEvent', bounds=bounds()) == event
+    for malformed in (None, False, [], 'payload'):
+        with pytest.raises(d.DataflowError, match='payload must be a closed object'):
+            wire.decode_wire_document(dict(frame, payload=malformed), type_name='WorkerEvent', bounds=bounds())
+    for older in ('demiflow.runtime_wire.v7', 'demiflow.runtime_wire.v6', 'demiflow.runtime_wire.v5'):
+        with pytest.raises(d.DataflowError):
+            wire.decode_wire_document(dict(frame, schema=older), type_name='WorkerEvent', bounds=bounds())
+    for changes in (dict(schema='demiflow.dataflow_event.v4'), dict(kind='checkpoint_saved'),
+                    dict(work_id=None), dict(assignment_epoch=0), dict(payload=dict(payload, completion_ref={})),
+                    dict(payload=dict(payload, completion_digest='not-a-digest'))):
+        with pytest.raises(d.DataflowError):
+            replace(event, **changes)
+    old_ref = make('ArtifactRef', media_type=d.WORK_COMPLETION_MEDIA)
+    old = replace(event, schema='demiflow.dataflow_event.v4',
+        payload=dict(cut_id=payload['cut_id'], capture_id=payload['capture_id'],
+                     completion_ref=wire.artifact_reference_fields(old_ref)))
+    assert decode_checkpoint_completed(old, bounds=bounds()) == old_ref
+    assert json.loads(wire.encode_wire(old, type_name='WorkerEvent', bounds=bounds()))['schema'] == 'demiflow.runtime_wire.v5'
+    def no_construct(*args, **kwargs):
+        raise AssertionError('validation reconstructed a completion or event')
+    monkeypatch.setattr(wire, '_construct_payload', no_construct)
+    wire.validate_dataflow_record(frame['payload'], type_name='WorkerEvent', bounds=bounds())
+
+
+def test_natural_whole_completion_versions_keep_original_history_and_material_roles(monkeypatch):
+    from test_work_completion_contract import completion, cut_for
+    from test_runtime_v3_c import sha
+    from demiflow.execution.contracts import local_boundary as local
+    def ref(name, media='application/json'):
+        return d.ArtifactRef(sha(name), 1, 'store', sha(name), media)
+    old = completion()
+    old_wire = wire.encode_wire(old, type_name='WorkCompletion', bounds=bounds())
+    assert json.loads(old_wire)['schema'] == 'demiflow.runtime_wire.v5'
+    assert 'boundary_ref' not in json.loads(old_wire)['payload']
+    original_boundary = ref('natural', local.COMPLETED_BOUNDARY_MEDIA)
+    state = ref('kernel')
+    value = replace(old, schema=d.WORK_COMPLETION_SCHEMA_V2, boundary_ref=original_boundary,
+                    operator_states={'kernel': state})
+    cut = cut_for(value)
+    completion_ref = ref('completion', d.WORK_COMPLETION_MEDIA)
+    local_ref = ref('local', local.LOCAL_BOUNDARY_MEDIA_V4)
+    contribution = d.CutContribution(cut.cut_id, value.participant_id, value.boot_id,
+        (), {'kernel': state}, {}, (), (), {}, True, schema=d.CUT_CONTRIBUTION_SCHEMA_V7,
+        work_id=value.work_id, allocation_id=value.allocation_id, assignment_epoch=value.assignment_epoch,
+        completion_ref=completion_ref, local_boundary_ref=local_ref)
+    image_value = d.RecoveryImage(sha('commit'), cut, (contribution,), {}, (),
+        schema=d.RECOVERY_IMAGE_SCHEMA_V7, completed_work={value.work_id: completion_ref},
+        material_roots=(local_ref, state), evidence_refs=(completion_ref,))
+    frames = []
+    for obj in (value, contribution, image_value):
+        name = type(obj).__name__
+        raw = wire.encode_wire(obj, type_name=name, bounds=bounds())
+        frame = json.loads(raw)
+        assert frame['schema'] == 'demiflow.runtime_wire.v8'
+        assert wire.decode_wire(raw, type_name=name, bounds=bounds()) == obj
+        with pytest.raises(d.DataflowError):
+            wire.decode_wire_document(dict(frame, schema='demiflow.runtime_wire.v7'), type_name=name, bounds=bounds())
+        frames.append((name, frame['payload']))
+    assert wire.recovery_image_roots(image_value, bounds=bounds()) == (image_value.material_roots, image_value.evidence_refs)
+    # An active neighbour retains its own v5 boundary and remains resumable.
+    active_id = wire.compute_whole_work_id(value.action_id, 0, value.stage_id, 'partition-2')
+    active = replace(cut.work_specs[value.work_id], work_id=active_id, partition_id='partition-2')
+    participant = wire.compute_participant_id(active.stage_id, active.partition_id)
+    mixed_cut = replace(cut, participants=tuple(sorted((*cut.participants, participant))),
+        work_specs={**cut.work_specs, active_id: active},
+        work_assignments={**cut.work_assignments, active_id: ('allocation-2', 'boot-2', 1)})
+    active_ref = ref('active-local', local.LOCAL_BOUNDARY_MEDIA_V2)
+    active_contribution = replace(contribution, schema='demiflow.dataflow_cut_contribution.v5',
+        participant_id=participant, work_id=active_id, allocation_id='allocation-2', boot_id='boot-2',
+        assignment_epoch=1, operator_states={}, completion_ref=None, local_boundary_ref=active_ref)
+    mixed = replace(image_value, cut=mixed_cut, contributions=(contribution, active_contribution),
+        resume_work_ids=(active_id,), material_roots=(local_ref, state, active_ref))
+    mixed_raw = wire.encode_wire(mixed, type_name='RecoveryImage', bounds=bounds())
+    assert wire.decode_wire(mixed_raw, type_name='RecoveryImage', bounds=bounds()) == mixed
+    frames.append(('RecoveryImage', json.loads(mixed_raw)['payload']))
+    with pytest.raises(d.DataflowError, match='coverage'):
+        replace(mixed, resume_work_ids=())
+    for operation in (
+        lambda: replace(value, schema='demiflow.work_completion.v1'),
+        lambda: replace(value, boundary_ref=None),
+        lambda: replace(contribution, schema='demiflow.dataflow_cut_contribution.v5'),
+        lambda: replace(contribution, completion_ref=None),
+        lambda: replace(image_value, schema=d.RECOVERY_IMAGE_SCHEMA),
+        lambda: replace(image_value, material_roots=(local_ref,)),
+    ):
+        with pytest.raises(d.DataflowError):
+            operation()
+    # Original v1 can still be read and retains its exact original frame bytes.
+    assert wire.encode_wire(wire.decode_wire(old_wire, type_name='WorkCompletion', bounds=bounds()),
+                            type_name='WorkCompletion', bounds=bounds()) == old_wire
+    def forbidden(*args, **kwargs):
+        raise AssertionError('pure completion validation constructed DTOs')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    for name, payload in frames:
+        wire.validate_dataflow_record(payload, type_name=name, bounds=bounds())
+
+
+def test_completed_local_boundary_digest_binds_original_completion_without_changing_v2():
+    from demiflow.execution.contracts import local_boundary as local
+    value = dict(schema=local.LOCAL_BOUNDARY_SCHEMA_V4, cut_id='a' * 64, work_id='b' * 64,
+        plan_revision=1, inputs=[], outputs=[], pending_inputs=[], gaps=[], state_ids=[],
+        prefix=dict(inputs=[], outputs=[], output_positions=[]), completed_digest='c' * 64)
+    raw = local.encode_local_boundary(value, bounds=bounds())
+    assert d.thaw_json(local.decode_local_boundary(raw, bounds=bounds())) == value
+    args = {key: value[key] for key in ('cut_id', 'work_id', 'plan_revision', 'inputs', 'outputs', 'pending_inputs', 'prefix')}
+    args.update(state_digests={}, bounds=bounds())
+    legacy = local.local_boundary_digest(**args)
+    current = local.local_boundary_digest(**args, completed_digest=value['completed_digest'])
+    assert current != legacy
+    assert current != local.local_boundary_digest(**args, completed_digest='d' * 64)
+    assert local.local_boundary_digest(**args) == legacy
+    with pytest.raises(d.DataflowError, match='unexpected or missing'):
+        local.encode_local_boundary(dict(value, schema=local.LOCAL_BOUNDARY_SCHEMA_V2), bounds=bounds())
+
+
+@pytest.mark.parametrize('chunk_bytes', [1, 7, 1024])
+def test_dependency_stream_accepts_original_nonfinite_business_numbers_without_decoding(chunk_bytes, monkeypatch):
+    from test_runtime_v3_c import sha
+    from demiflow.execution.contracts import record_codec
+    material = _external_material()
+    row = {'values': [float('nan'), float('inf'), -float('inf'), -1, 1.25e-4],
+           'opaque_business_ref': wire.artifact_reference_fields(make('ArtifactRef'))}
+    value = d.Record(sha('nonfinite-business'), {}, None, row,
+        record_codec.row_bytes(row, max_bytes=bounds().max_row_bytes), 0, material_refs=(material,))
+    frame = record_codec.encode_frame(value, bounds())
+    assert b'NaN' in frame and b'Infinity' in frame and b'-Infinity' in frame
+    ended = []
+    def chunks():
+        yield from (frame[i:i + chunk_bytes] for i in range(0, len(frame), chunk_bytes))
+        ended.append(True)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('dependency scanning reconstructed the business payload')
+    monkeypatch.setattr(record_codec, '_decode_value', forbidden)
+    assert list(record_codec.iter_record_dependencies(chunks(), bounds(), max_bytes=len(frame), max_rows=1)) == [
+        ((), (material,), None, True)]
+    assert ended == [True]
+    # The control/config grammar has its separate finite-number rule.
+    with pytest.raises(d.DataflowError):
+        wire._json_config({'control': float('nan')})
+
+
+@pytest.mark.parametrize('replacement', [b'Na', b'NaN0', b'NaNx', b'-NaN', b'+Infinity', b'Infinityx'])
+def test_dependency_stream_rejects_malformed_nonfinite_tokens_and_incomplete_eof(replacement):
+    from test_runtime_v3_c import sha
+    from demiflow.execution.contracts import record_codec
+    row = [float('nan')]
+    value = d.Record(sha('malformed-number'), {}, None, row,
+        record_codec.row_bytes(row, max_bytes=bounds().max_row_bytes), 0)
+    frame = record_codec.encode_frame(value, bounds())
+    for raw in (frame.replace(b'NaN', replacement), frame[:-1], frame + b'NaN\n'):
+        with pytest.raises(d.DataflowError, match='CORRUPT_ARTIFACT'):
+            list(record_codec.iter_record_dependencies((raw[i:i + 1] for i in range(len(raw))),
+                bounds(), max_bytes=len(raw), max_rows=2))
+
+
+@pytest.mark.parametrize('kind', ['take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'])
+def test_current_terminal_results_only_accept_consumer_facts(kind, monkeypatch):
+    value = make('TerminalResult', kind=kind)
+    raw = wire.encode_wire(value, type_name='TerminalResult', bounds=bounds())
+    assert json.loads(raw)['schema'] == 'demiflow.runtime_wire.v5'
+    assert type(wire.decode_wire(raw, type_name='TerminalResult', bounds=bounds())) is d.TerminalResult
+    payload = json.loads(raw)['payload']
+    for retired in ('count', 'schema', 'columns', 'write', 'unknown'):
+        with pytest.raises(d.DataflowError):
+            replace(value, kind=retired)
+        with pytest.raises(d.DataflowError):
+            wire.validate_dataflow_record(dict(payload, kind=retired), type_name='TerminalResult', bounds=bounds())
+    for field, invalid in (('scalar', 1), ('write_result', d.WriteResult(1, 0, 1, 'target', {}))):
+        with pytest.raises(d.DataflowError):
+            replace(value, **{field: invalid})
+    def forbidden(*args, **kwargs):
+        raise AssertionError('pure result validation constructed a DTO')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    wire.validate_dataflow_record(payload, type_name='TerminalResult', bounds=bounds())
+
+
+@pytest.mark.parametrize('kind,scalar,write_result,complete,completion', [
+    ('count', 7, None, True, 'source_exhausted'),
+    ('schema', {'fields': ['a', 'b']}, None, True, 'source_exhausted'),
+    ('write', None, dict(written_rows=3, failed_rows=0, blocks_written=1, target='old-target', metadata={}),
+     True, 'source_exhausted'),
+    ('count', None, None, False, 'incomplete'),
+    ('take', None, None, False, 'cancelled'),
+])
+def test_historical_terminal_results_stay_readonly_and_cannot_be_reencoded(kind, scalar, write_result, complete, completion):
+    from dataclasses import FrozenInstanceError
+    payload = dict(kind=kind, rows=None, scalar=scalar, result_ref=None,
+                   write_result=write_result, complete=complete, completion=completion)
+    frame = dict(schema='demiflow.runtime_wire.v3', type='TerminalResult', payload=payload)
+    raw = json.dumps(frame, sort_keys=True, separators=(',', ':')).encode()
+    saved = bytes(raw)
+    old = wire.decode_wire(raw, type_name='TerminalResult', bounds=bounds())
+    assert isinstance(old, d.TerminalResult) and type(old) is not d.TerminalResult
+    assert (old.kind, old.rows, old.complete, old.completion) == (kind, None, complete, completion)
+    assert d.thaw_json(old.scalar) == scalar
+    if write_result is not None:
+        assert old.write_result.target == write_result['target']
+        assert old.write_result.written_rows == write_result['written_rows']
+    assert not old.write_receipts
+    with pytest.raises(FrozenInstanceError):
+        old.completion = 'source_exhausted'
+    with pytest.raises(TypeError):
+        old.write_receipts['new'] = {}
+    for operation in (wire.encode_wire, wire.validate_dataflow_record):
+        with pytest.raises(d.DataflowError, match='exact registered frozen DTO'):
+            operation(old, type_name='TerminalResult', bounds=bounds())
+    with pytest.raises(d.DataflowError, match='requires write_receipts'):
+        wire.validate_dataflow_record(payload, type_name='TerminalResult', bounds=bounds())
+    assert wire.decode_wire_document(frame, type_name='TerminalResult', bounds=bounds()) == old
+    assert raw == saved and json.loads(raw) == frame
+
+
+def test_worker_capture_route_waits_only_for_original_active_work_without_rewriting_cut():
+    from demiflow.execution.contracts.checkpoint_control import (
+        checkpoint_capture_command, decode_checkpoint_capture_command, checkpoint_bundle_members)
+    from test_chunk_contract import chunk, work, done
+    from test_chunk_cut_contract import cut
+    active, completed = work(), work(chunk(1))
+    completion = done(completed.chunk, assignment_epoch=4)
+    request = cut(active, completed,
+        work_assignments={active.work_id: ('allocation', 'boot', 3),
+                          completed.work_id: ('allocation', 'boot', 4)},
+        handoff_completions={completed.work_id: completion})
+    original = wire.encode_wire(request, type_name='CutRequest', bounds=bounds())
+    raw = checkpoint_capture_command(request, capture_id='a' * 64, role='business',
+        work_id=active.work_id, assignment_epoch=3, deadline_ms=1000, gap_binding=None, bounds=bounds())
+    command = decode_checkpoint_capture_command(raw, bounds=bounds())
+    assert checkpoint_bundle_members(command, bounds=bounds()) == {active.work_id: 3}
+    assert wire.encode_wire(command.cut, type_name='CutRequest', bounds=bounds()) == original
+    assert command.cut.handoff_completions[completed.work_id] == completion
+    with pytest.raises(d.DataflowError, match='Driver saver'):
+        checkpoint_bundle_members(replace(command, work_id=completed.work_id, assignment_epoch=4), bounds=bounds())
+    with pytest.raises(d.DataflowError, match='original work assignment'):
+        checkpoint_bundle_members(replace(command, assignment_epoch=4), bounds=bounds())
+    with pytest.raises(d.DataflowError, match='original decoded command'):
+        checkpoint_bundle_members(command, bounds=None)
+
+
+@pytest.mark.parametrize('kind', ['effect', 'native_request', 'read_action', 'reserve', 'progress', 'cut', 'terminal'])
+def test_business_event_cannot_drop_its_original_work_binding(kind):
+    payload = {'operation_id': 'request'}
+    if kind == 'terminal':
+        ref = wire.artifact_reference_fields(make('ArtifactRef'))
+        payload = dict(delivery_id='a' * 64, producer_partition='partition',
+                       result_batch=ref, rows=1, sequence=0, schema_ref=ref)
+    value = make('WorkerEvent', schema='demiflow.dataflow_event.v4', kind=kind,
+        work_id='b' * 64, assignment_epoch=1, payload=payload)
+    raw = wire.encode_wire(value, type_name='WorkerEvent', bounds=bounds())
+    assert wire.decode_wire(raw, type_name='WorkerEvent', bounds=bounds()) == value
+    with pytest.raises(d.DataflowError, match='original work'):
+        replace(value, schema='demiflow.dataflow_event.v3', work_id=None,
+                assignment_epoch=None, payload=payload)
+    payload = json.loads(raw)['payload']
+    payload.pop('work_id')
+    payload.pop('assignment_epoch')
+    payload['schema'] = 'demiflow.dataflow_event.v3'
+    with pytest.raises(d.DataflowError, match='original work'):
+        wire.validate_dataflow_record(payload, type_name='WorkerEvent', bounds=bounds())
+
+
+@pytest.mark.parametrize('kind', ['ready', 'closed'])
+def test_physical_event_keeps_no_invented_work(kind):
+    value = make('WorkerEvent', kind=kind)
+    assert wire.decode_wire(wire.encode_wire(value, type_name='WorkerEvent', bounds=bounds()),
+        type_name='WorkerEvent', bounds=bounds()) == value
+    with pytest.raises(d.DataflowError, match='Physical WorkerEvent'):
+        replace(value, schema='demiflow.dataflow_event.v4', work_id='b' * 64, assignment_epoch=1)
+
+
+def test_actual_runner_idle_emitter_keeps_frozen_work_through_wire_after_executor_rebind():
+    import threading
+    from types import SimpleNamespace
+    from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+
+    executor = DataflowWorkerExecutor.__new__(DataflowWorkerExecutor)
+    executor.assignment = make('WorkerAssignment', attempt=1)
+    executor._event_sequence = 0
+    executor._control_lock = threading.RLock()
+    original = make('PartitionWork', work_id='b' * 64)
+    replacement = replace(original, work_id='c' * 64)
+    executor._work_binding = (replacement, 2)
+    received = []
+    def deliver(event):
+        raw = wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds())
+        received.append(wire.decode_wire(raw, type_name='WorkerEvent', bounds=bounds()))
+    executor._mailbox = SimpleNamespace(send=deliver)
+    runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+    runner.e, runner._work_binding = executor, (original, 1)
+    # Exercise the real producer helper, including its explicit frozen binding.
+    payload = {'done': False, 'activity_generation': 3, 'source_done': False}
+    runner._send('idle', payload)
+    assert len(received) == 1
+    event = received[0]
+    assert (event.schema, event.work_id, event.assignment_epoch) == (
+        'demiflow.dataflow_event.v4', original.work_id, 1)
+    assert dict(event.payload) == payload
+    assert executor._work_binding == (replacement, 2)
+    from demiflow.execution.hosts.endpoints import _EndpointBase
+    endpoint = _EndpointBase.__new__(_EndpointBase)
+    endpoint._assignment = executor.assignment
+    endpoint._allocation_id = event.allocation_id
+    endpoint._boot_id, endpoint._scope_id = event.boot_id, event.scope_id
+    endpoint._last_released_work = None
+    endpoint._work_binding = (original.work_id, 1)
+    endpoint._check_event_identity(event)
+    endpoint._work_binding = (replacement.work_id, 2)
+    with pytest.raises(d.DataflowError, match='dispatched work'):
+        endpoint._check_event_identity(event)
+    # A physical idle observation remains representable without inventing work.
+    physical = executor._event('idle', payload=payload, work_binding=(None, None))
+    deliver(physical)
+    assert received[-1].work_id is None and received[-1].assignment_epoch is None
+
+
+def test_physical_artifact_validate_only_keeps_original_fields_without_constructing_dtos(monkeypatch):
+    command = make('ArtifactCommand', kind='inspect')
+    payload = {key: value for key, value in
+        wire._project_payload(command, 'ArtifactCommand', bounds=bounds()).items()
+        if key in {'operation_id', 'kind', 'ref', 'owner', 'size_bytes'}}
+    event = make('WorkerEvent', kind='artifact', payload=payload)
+    frame = json.loads(wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds()))['payload']
+    def forbidden(*args, **kwargs):
+        raise AssertionError('validate-only must not construct artifact DTOs')
+    monkeypatch.setattr(wire, 'decode_artifact_command', forbidden)
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    monkeypatch.setattr(d.ArtifactCommand, '__init__', forbidden)
+    monkeypatch.setattr(d.ArtifactRef, '__init__', forbidden)
+    wire.validate_dataflow_record(frame, type_name='WorkerEvent', bounds=bounds())
+    original = json.loads(json.dumps(frame))
+    del frame['payload']['ref']
+    del frame['payload']['size_bytes']
+    wire.validate_dataflow_record(frame, type_name='WorkerEvent', bounds=bounds())
+    assert set(frame['payload']) == {'operation_id', 'kind', 'owner'}
+    for changes in ({'size_bytes': True}, {'operation_id': 'not-a-digest'},
+                    {'allocation_scope_id': 'a' * 64}):
+        invalid = {**original, 'payload': {**original['payload'], **changes}}
+        with pytest.raises(d.DataflowError):
+            wire.validate_dataflow_record(invalid, type_name='WorkerEvent', bounds=bounds())
+
+
+def test_original_physical_journal_subset_and_startup_failure_remain_readable():
+    assert not hasattr(d.WorkerJournalPort, 'read_configuration')
+    assert 'read_configuration' not in d.JOURNAL_EVENT_KINDS
+    for kind in ('check_grant', 'failure'):
+        value = make('WorkerEvent', kind=kind, payload={})
+        for event in (value, replace(value, schema='demiflow.dataflow_event.v4',
+                                    work_id='b' * 64, assignment_epoch=1,
+                                    payload={'operation_id': 'request'})):
+            assert wire.decode_wire(wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds()),
+                type_name='WorkerEvent', bounds=bounds()) == event
+    with pytest.raises(d.DataflowError, match='inner operation ID'):
+        wire.encode_wire(make('WorkerEvent', kind='check_grant',
+            schema='demiflow.dataflow_event.v4', work_id='b' * 64,
+            assignment_epoch=1, payload={}), type_name='WorkerEvent', bounds=bounds())
+    for kind in ('begin_staging', 'grow_staging', 'inspect', 'release_staging'):
+        command = make('ArtifactCommand', kind=kind)
+        payload = {key: value for key, value in
+            wire._project_payload(command, 'ArtifactCommand', bounds=bounds()).items()
+            if key in {'operation_id', 'kind', 'ref', 'owner', 'size_bytes'}}
+        event = make('WorkerEvent', kind='artifact', payload=payload)
+        assert wire.decode_wire(wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds()),
+            type_name='WorkerEvent', bounds=bounds()) == event
+        with pytest.raises(d.DataflowError, match='fields are not closed'):
+            wire.encode_wire(replace(event, payload={**payload, 'allocation_scope_id': 'scope'}),
+                type_name='WorkerEvent', bounds=bounds())
+    for kind in ('prepare_staging', 'settle_staging', 'pin', 'unpin', 'retain_closure', 'retire_scope'):
+        with pytest.raises(d.DataflowError, match='original work'):
+            make('WorkerEvent', kind='artifact', payload={'kind': kind})
+    with pytest.raises(d.DataflowError):
+        make('WorkerEvent', kind='read_configuration')

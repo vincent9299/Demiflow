@@ -39,6 +39,7 @@ from ..execution.contracts.dataflow import (
 )
 from ..execution.contracts.dataflow_codec import compute_graph_digest
 from ..execution.contracts.dataflow_errors import DataflowError
+from ..execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
 from ..execution.contracts.dataflow_kinds import NATIVE, TYPED, kinds_with, traits_of
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.seal.program_identity import describe
@@ -217,7 +218,7 @@ def compile_write(operation, *, program_ref, bounds):
     config = graph_write_configuration(operation)
     from demiflow.execution.compiler_support.dataflow_native import graph_write_state
     state = graph_write_state(operation)
-    batch = operation.commit_scope == 'batch'
+    batch = config['commit_scope'] == 'batch'
     config['completion_barrier'] = 'ordered_fixed_write' if batch else 'authenticated_finite_input'
     if batch:
         config['batch_size'] = config.get('fixed_input_batch_rows', 256)
@@ -310,11 +311,16 @@ def compile_kernel_spec(
     from demiflow.execution.compiler_support.dataflow_native import declaration_lowering, describe_operator
 
     facts = describe_operator(operation, bounds=bounds)
-    if type(operation) is ops.MapBatchesOp and operation.request_policy is not None:
+    request_options = getattr(operation, 'stream_options', None) or operation
+    request_policy = getattr(request_options, 'request_policy', None)
+    if type(operation) in (ops.MapOp, ops.BoundMapOp, ops.MapBatchesOp, ops.FlatMapOp, ops.FilterOp) and request_policy is not None:
         resources = facts.get('explicit_request_resources')
-        if resources is None or operation.request_policy not in resources['policy_refs']:
+        if (type(request_policy) is not str or not 0 < len(request_policy) <= 256
+                or request_policy != request_policy.strip()):
+            raise _error('INVALID_CONTRACT', 'request_policy must be a nonblank policy name')
+        if resources is None or request_policy not in resources['policy_refs']:
             raise _error('UNSUPPORTED_CAPABILITY',
-                         'Ordinary batch request_policy requires its explicit controlled RequestClient resource')
+                         'Ordinary request_policy requires its explicit controlled RequestClient resource')
     # A recognised model declaration is lowered by the function registered for it,
     # and a kind that registers its own lowering is lowered by that function. Both
     # are resolved from their registered symbols; neither module is named here.
@@ -383,7 +389,9 @@ def compile_kernel_spec(
         output_bound_bytes=bounds.max_row_bytes,
         mergeable=mergeable,
     )
-    return _with_operator_facts(kernel, operation=operation, facts=facts)
+    kernel = _with_operator_facts(kernel, operation=operation, facts=facts)
+    from .dataflow_budget import bind_finite_algorithm_floor
+    return bind_finite_algorithm_floor(kernel, bounds=bounds)
 
 
 def expand_relational_inputs(
@@ -561,13 +569,15 @@ class _LiteralEmptySource(SourcePlan):
 class _Capture:
     """One bounded preorder traversal building node/edge drafts and declarations."""
 
-    def __init__(self, request: ActionRequest | None, bounds: Bounds, inputs) -> None:
+    def __init__(self, request: ActionRequest | CompileAction | None, bounds: Bounds, inputs) -> None:
         self.request = request
-        self.action_id = request.action.action_id if request is not None else "schema"
+        self.action_id = (request.action_id if type(request) is CompileAction else
+                          request.action.action_id if request is not None else "schema")
         self.bounds = bounds
         # Everything else the capture needs was resolved before it started:
         # executor defaults and the report bindings (execution.dataflow_compile_inputs).
         self.defaults = inputs.defaults
+        self.aggregate_batch_rows = inputs.aggregate_batch_rows
         self.report = inputs.report
         self.source_schema = inputs.source_schema
         self.source_fixed_dataset = inputs.source_fixed_dataset
@@ -798,11 +808,22 @@ class _Capture:
             kernel = compile_kernel_spec(operation, program_ref=None, bounds=self.bounds)
             semantic = _operation_semantic_facts(operation)
             if kernel.kind == 'AggregateOp':
-                if self.request is None:
+                if self.aggregate_batch_rows is not None:
+                    batch_rows = self.aggregate_batch_rows
+                elif type(self.request) is CompileAction:
+                    from .dataflow_policy import DEFAULT_LIMITS
+                    batch_rows = min(DEFAULT_LIMITS['batch_rows'],
+                                     self.defaults.block_size or DEFAULT_LIMITS['batch_rows'],
+                                     self.defaults.batch_rows or DEFAULT_LIMITS['batch_rows'])
+                elif self.request is None:
                     batch_rows = self.defaults.task_batch_rows
                 else:
                     execution = self.request.execution
-                    limits = execution.limits if execution.limits is not None else self.request.action.context.limits
+                    from .dataflow_policy import DEFAULT_LIMITS
+                    # Execution inputs freeze the admitted limit at the entry.
+                    # A standalone declaration uses versioned defaults, never
+                    # the mutable RunContext behind its action reference.
+                    limits = execution.limits if execution.limits is not None else DEFAULT_LIMITS
                     batch_rows = limits['batch_rows']
                     batch_rows = min(batch_rows, execution.block_size or batch_rows,
                                      execution.batch_rows or batch_rows)
@@ -910,6 +931,8 @@ class _Capture:
 
     def capture_terminal(self, producer: int) -> int:
         request = self.request
+        if request.sink is not None or any(program.kind == 'sink' for program in request.programs):
+            raise _error('INVALID_CONTRACT', 'Consumption terminals cannot own a sink; declare a WriteOp')
         definition = terminal_registry().get(request.kind)
         if definition is None:
             raise _error("UNSUPPORTED_CAPABILITY", "terminal kind is not registered: " + request.kind)
@@ -932,20 +955,24 @@ class _Capture:
         if budget.codec_window is not None:
             self.codec_windows[index] = budget.codec_window
         if self.report is not None:
-            key = (request.action.action_id, request.action.action_id, 0)
+            key = (self.action_id, self.action_id, 0)
             if self.report.observed(key):
                 self._bind_report(index, key)
         self._add_edge(producer, "main", index, "main")
-        programs = list(request.programs)
-        if request.sink is not None:
-            programs.append(ActionProgram(name="sink", kind="sink", value=request.sink))
-        for program in programs:
+        for program in request.programs:
             self.declarations.append((index, ProgramDeclaration(
                 occurrence_id=self.nodes[index].occurrence_id, callable_spec=None, source_spec=None,
                 action_program=program,
                 code_identity={"program_kind": program.kind, "name": program.name},
             )))
         return index
+
+
+def _whole_write(operation):
+    if type(operation) is not ops.WriteOp:
+        return False
+    from demiflow.execution.outputs.sinks import describe_target
+    return describe_target(operation.target, mode=operation.mode)['commit_scope'] == 'whole'
 
 
 def has_required_completion(source, plan):
@@ -960,7 +987,7 @@ def has_required_completion(source, plan):
         if key in seen:
             continue
         seen.add(key)
-        if any(type(op) is ops.WriteOp and op.commit_scope == 'whole' for op in plan.operations):
+        if any(_whole_write(op) for op in plan.operations):
             return True
         if type(source) is UnionSource:
             pending.extend((part.source, part.plan) for part in source.inputs)
@@ -971,12 +998,12 @@ def has_required_completion(source, plan):
     return False
 
 
-def _lower_request(request: ActionRequest) -> ActionRequest:
+def _lower_request(request: ActionRequest | CompileAction) -> ActionRequest | CompileAction:
     """Zero-row take terminals become an explicit literal_empty zero-read plan."""
     if request.kind == "take" and request.arguments.get("limit") == 0:
-        if any(type(op) is ops.WriteOp and op.commit_scope == 'whole' for op in request.plan.operations):
-            last = max(index for index, op in enumerate(request.plan.operations)
-                       if type(op) is ops.WriteOp and op.commit_scope == 'whole')
+        writes = [index for index, op in enumerate(request.plan.operations) if _whole_write(op)]
+        if writes:
+            last = writes[-1]
             return replace(request, plan=LogicalPlan(request.plan.operations[:last + 1]))
         if not has_required_completion(request.source, request.plan):
             return replace(request, source=ItemsSource(()), plan=LogicalPlan())
@@ -1047,30 +1074,46 @@ def _bind_execution_controls(capture, nodes, *, schema_only):
     return tuple(result), delta
 
 
-def capture_graph(request: ActionRequest | None, *, bounds: Bounds, inputs=None, on_compiled=None,
+def capture_graph(request: ActionRequest | CompileAction | None, *, bounds: Bounds, inputs=None, on_compiled=None,
                   source=None, plan=None,
                   _configuration_purpose=_NEW, _explain=False) -> CompiledDataflow:
     """Capture the real source/plan/PlanInput topology into a v3 graph.
 
-    ``inputs`` is a ``CompileInputs``: the executor defaults and report bindings
-    this plan is compiled with. When it is not given, it is resolved here once,
-    from the request's action and the current report context.
+    ``inputs`` carries explicit executor defaults and report bindings. A passive
+    CompileAction always supplies it; only a runtime ActionRequest may resolve
+    it once at entry from its frozen execution settings and report context.
     """
     _check_purpose(_configuration_purpose)
+    from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
+    from .dataflow_configuration import _HISTORY_REVALIDATION
+    if request is not None and type(request) not in (ActionRequest, CompileAction):
+        raise _error("INVALID_CONTRACT", "Compilation requires an ActionRequest or CompileAction")
+    if type(request) is CompileAction and inputs is None:
+        raise _error("INVALID_CONTRACT", "CompileAction requires explicit CompileInputs")
+    if inputs is not None and type(inputs) is not CompileInputs:
+        raise _error("INVALID_CONTRACT", "Compilation requires CompileInputs")
+    if _configuration_purpose is _HISTORY_REVALIDATION and (
+            type(request) is not ActionRequest or inputs is None or inputs.control_replay is None):
+        raise _error("INVALID_CONTRACT", "History compilation requires original control replay inputs")
     structure_only = request is None
     if structure_only:
         if _configuration_purpose is not _SCHEMA_ONLY or source is None or plan is None or inputs is None:
             raise _error("INVALID_CONTRACT", "Static capture requires explicit source, plan and compile inputs")
         if inputs.report is not None:
             raise _error("INVALID_CONTRACT", "Static capture cannot bind a running report")
+        if on_compiled is not None or _explain:
+            raise _error("INVALID_CONTRACT", "Static capture cannot run a compilation callback or explain action")
+        if not isinstance(source, SourcePlan) or type(plan) is not LogicalPlan:
+            raise _error("INVALID_CONTRACT", "Static capture requires a SourcePlan and LogicalPlan")
     elif source is not None or plan is not None:
         raise _error("INVALID_CONTRACT", "An execution request already owns its source and plan")
+    elif _configuration_purpose is _SCHEMA_ONLY:
+        raise _error("INVALID_CONTRACT", "Static schema must not create an execution action")
     if not _explain and not structure_only:
         if terminal_registry().get(request.kind) is None:
             raise _error("UNSUPPORTED_CAPABILITY", "terminal kind is not registered: " + request.kind)
         request = _lower_request(request)
     if inputs is None:
-        from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
         inputs = compile_inputs(request)
     capture = _Capture(request, bounds, inputs)
     if request is not None:
@@ -1157,7 +1200,7 @@ def capture_graph(request: ActionRequest | None, *, bounds: Bounds, inputs=None,
 
 
 
-def lower_action(request: ActionRequest | None, *, bounds: Bounds, inputs=None, on_compiled=None,
+def lower_action(request: ActionRequest | CompileAction | None, *, bounds: Bounds, inputs=None, on_compiled=None,
                  source=None, plan=None, _configuration_purpose=_NEW) -> CompiledDataflow:
     """Compile terminal collect/statistics/write semantics into the graph.
 
@@ -1171,6 +1214,8 @@ def lower_action(request: ActionRequest | None, *, bounds: Bounds, inputs=None, 
     if request is None:
         return capture_graph(None, source=source, plan=plan, bounds=bounds, inputs=inputs,
             on_compiled=on_compiled, _configuration_purpose=_configuration_purpose)
+    if type(request) not in (ActionRequest, CompileAction):
+        raise _error("INVALID_CONTRACT", "Compilation requires an ActionRequest or CompileAction")
     if source is not None or plan is not None or _configuration_purpose is _SCHEMA_ONLY:
         raise _error("INVALID_CONTRACT", "Static schema must not create an execution action")
     definition = terminal_registry().get(request.kind)
@@ -1180,11 +1225,13 @@ def lower_action(request: ActionRequest | None, *, bounds: Bounds, inputs=None, 
                          _configuration_purpose=_configuration_purpose)
 
 
-def revalidate_action(request: ActionRequest, *, bounds: Bounds, inputs=None) -> CompiledDataflow:
+def revalidate_action(request: ActionRequest, *, bounds: Bounds, inputs: CompileInputs) -> CompiledDataflow:
     """Rebuild declarations for the two existing historical replay checks.
 
     This internal engine entry retains diagnostic configuration semantics;
     execution cannot choose the purpose from a request or persisted field.
+    ``inputs`` must carry the original control replay, including an explicit
+    empty tuple when the action had no controlled declarations.
     """
     from .dataflow_configuration import _HISTORY_REVALIDATION
     return lower_action(request, bounds=bounds, inputs=inputs, _configuration_purpose=_HISTORY_REVALIDATION)
@@ -1205,66 +1252,85 @@ def validate_run_plan(plan, *, source=None):
     declarations. No source reader or callable instance is constructed here.
     """
     from demiflow.data import plan as ops
-    from demiflow.planning.dataflow_compile import compile_kernel_spec, expand_relational_inputs
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
-    from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.data.native_options import validate_stream_native_options
 
     _, bounds = resolve_runtime_policy({}, {}, provider='local')
-    pending, visiting, depths = [(source, plan, (), None)], set(), {}
-    count, edges = 0, 0
+    for operation in iter_declared_operations(source, plan, bounds=bounds):
+        validate_stream_native_options(getattr(operation, 'native_options', None))
+        if isinstance(operation, (ops.MapOp, ops.BoundMapOp)) and operation.stream_options is not None:
+            operation.stream_options.validate_callable(operation.callable)
+        if type(operation) is ops.PredictOp:
+            # Use the same passive lowering as capture, including fit inputs.
+            from .dataflow_training import validate_predict_declaration
+            validate_predict_declaration(operation, bounds=bounds)
+        else:
+            compile_kernel_spec(operation, program_ref=None, bounds=bounds)
+
+
+def iter_declared_operations(source, plan, *, bounds):
+    """Walk row and training declarations once under the graph's hard bounds.
+
+    Identity sharing is local to this traversal. A live ancestor is a cycle;
+    a completed shared input is reused, but its longest depth still contributes
+    to every consumer. Training inputs and parent model selections are passive
+    declarations: traversal never constructs a trainer, predictor or reader.
+    """
+    from demiflow.data.training import ModelSelection
+
+    def plan_entry(source, plan, path):
+        return ('plan', (id(source), id(plan)), (source, plan), path)
+
+    def fit_entry(declaration, path):
+        return ('fit', id(declaration), declaration, path)
+
+    pending = [(plan_entry(source, plan, ()), None)]
+    visiting, depths = set(), {}
+    count = edges = 0
     while pending:
-        current_source, current_plan, path, children = pending.pop()
-        key = (id(current_source), id(current_plan))
+        entry, children = pending.pop()
+        kind, reference, value, path = entry
+        key = (kind, reference)
         if children is not None:
-            depth = 1 + len(current_plan.operations) + max(
-                (depths[(id(item.source), id(item.plan))] for item in children), default=0)
+            weight = 1 + len(value[1].operations) if kind == 'plan' else 1
+            depth = weight + max((depths[(child[0], child[1])] for child in children), default=0)
             if depth > bounds.max_depth:
-                raise DataflowError('BUDGET_EXCEEDED', 'run preflight exceeds depth budget')
+                raise _error('BUDGET_EXCEEDED', 'Declaration traversal exceeds depth budget')
             depths[key] = depth
             visiting.remove(key)
             continue
         if key in depths:
             continue
         if key in visiting:
-            raise DataflowError('INVALID_CONTRACT', 'run declaration contains a cycle')
-        if not isinstance(current_plan, ops.LogicalPlan):
-            raise TypeError('run input requires a LogicalPlan')
-        count += 1 + len(current_plan.operations)
+            raise _error('INVALID_CONTRACT', 'Declaration contains a row or training dependency cycle')
+        if len(visiting) >= bounds.max_depth:
+            raise _error('BUDGET_EXCEEDED', 'Declaration traversal exceeds depth budget')
+        if kind == 'plan':
+            current_source, current_plan = value
+            if type(current_plan) is not LogicalPlan:
+                raise _error('INVALID_CONTRACT', 'Declaration requires a LogicalPlan')
+            operations = current_plan.operations
+            children = [plan_entry(binding.source, binding.plan, binding.path) for binding in
+                        expand_relational_inputs(current_source, path=path, bounds=bounds)]
+            children.extend(fit_entry(op.fit, path + ('fit',)) for op in operations
+                            if type(op) is ops.PredictOp)
+            count += 1 + len(operations)
+            edges += len(operations) + len(children)
+        else:
+            if type(value) is not ops.FitDeclaration:
+                raise _error('INVALID_CONTRACT', 'Prediction requires a FitDeclaration')
+            children = [plan_entry(child_source, child_plan, path + (role,))
+                        for role, child_source, child_plan in value.inputs]
+            if isinstance(value.parent, ModelSelection):
+                children.append(fit_entry(value.parent.declaration, path + ('parent',)))
+            operations = ()
+            count += 1
+            edges += len(children)
         if count > bounds.max_nodes:
-            raise DataflowError('BUDGET_EXCEEDED', 'run preflight exceeds node budget')
-        children = expand_relational_inputs(current_source, path=path, bounds=bounds)
-        edges += len(current_plan.operations) + len(children)
+            raise _error('BUDGET_EXCEEDED', 'Declaration traversal exceeds node budget')
         if edges > bounds.max_edges:
-            raise DataflowError('BUDGET_EXCEEDED', 'run preflight exceeds edge budget')
-        for operation in current_plan.operations:
-            validate_stream_native_options(getattr(operation, 'native_options', None))
-            if isinstance(operation, (ops.MapOp, ops.BoundMapOp)) and operation.stream_options is not None:
-                operation.stream_options.validate_callable(operation.callable)
-            if type(operation) is ops.PredictOp:
-                # Capture lowers prediction to its predictor batch kernel plus a
-                # fit value edge (capture_predict); preflight checks the same kernel.
-                from .dataflow_training import validate_predict_declaration
-                validate_predict_declaration(operation, bounds=bounds)
-                continue
-            compile_kernel_spec(operation, program_ref=None, bounds=bounds)
+            raise _error('BUDGET_EXCEEDED', 'Declaration traversal exceeds edge budget')
         visiting.add(key)
-        pending.append((current_source, current_plan, path, children))
-        pending.extend((item.source, item.plan, item.path, None) for item in children)
-
-
-def iter_declared_operations(source, plan, *, bounds):
-    """Walk structural input declarations without constructing native actors."""
-    pending, seen = [(source, plan)], set()
-    while pending:
-        source, plan = pending.pop()
-        key = (id(source), id(plan))
-        if key in seen:
-            continue
-        seen.add(key)
-        if len(seen) > bounds.max_nodes:
-            raise DataflowError('BUDGET_EXCEEDED', 'Native declaration traversal exceeds graph bound')
-        for operation in plan.operations:
-            yield operation
-        pending.extend((binding.source, binding.plan) for binding in
-            expand_relational_inputs(source, path=(), bounds=bounds))
+        yield from operations
+        pending.append((entry, children))
+        pending.extend((child, None) for child in reversed(children))

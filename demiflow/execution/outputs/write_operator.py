@@ -50,22 +50,33 @@ def write_input_schema(node, *, target, bounds, selection, graph, physical):
     return getattr(target, 'schema', None) if not selection else None
 
 
-def submit_write_batch(spec, records, *, services, ordinal, finish=False, selected=None):
-    from .write_batches import spool_batch
+def submit_write(spec, source, *, services, ordinal, finish=False, selected=None):
+    """Publish exactly the sealed whole input or original fixed batch and ordinal."""
+    if type(ordinal) is not int or not 0 <= ordinal < 2 ** 63 or type(finish) is not bool:
+        raise DataflowError('INVALID_CONTRACT', 'Write requires its original ordinal and finish fact')
+    scope = spec.configuration['commit_scope']
+    if scope == 'batch':
+        from .write_batches import spool_batch
+        if type(source) not in (tuple, list) or (not source) != finish:
+            raise DataflowError('INVALID_CONTRACT', 'Only actual finite input finish may submit an empty batch')
+        if selected is not None and (finish or type(selected) not in (tuple, list)
+                or any(type(i) is not int or not 0 <= i < len(source) for i in selected)
+                or list(selected) != sorted(set(selected))):
+            raise DataflowError('INVALID_CONTRACT', 'Selection must name the original ordered fixed members')
+        manifest = spool_batch(source, services=services, finish=finish, selected=selected)
+    elif scope == 'whole':
+        if type(source) is not ArtifactRef or ordinal != 0 or finish or selected is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Whole write requires its original complete input manifest')
+        manifest = source
+    else:
+        raise DataflowError('INVALID_CONTRACT', 'Write scope differs from the original declaration')
+    return _submit_write(spec, manifest, services=services, ordinal=ordinal, scope=scope)
 
-    if type(ordinal) is not int or ordinal < 0 or spec.configuration['commit_scope'] != 'batch':
-        raise DataflowError('INVALID_CONTRACT', 'Graph write invocation differs from its fixed batch scope')
-    if (not records) != finish:
-        raise DataflowError('INVALID_CONTRACT', 'Only the admitted input finish may submit an empty batch')
-    manifest = spool_batch(records, services=services, finish=finish, selected=selected)
-    return _submit_write(spec, manifest, services=services, ordinal=ordinal, scope='batch')
 
-
-def submit_write(spec, manifest, *, services, ordinal):
-    """Request publication after the kernel has authenticated its whole input."""
-    if ordinal != 0 or spec.configuration['commit_scope'] != 'whole':
-        raise DataflowError('INVALID_CONTRACT', 'Graph write invocation differs from its whole scope')
-    return _submit_write(spec, manifest, services=services, ordinal=ordinal, scope='whole')
+def sealed_write_options(config):
+    """Keep exactly the original sealed options, including historical field shape."""
+    return {key: config[key] for key in ('mode', 'commit_scope', 'request_policy',
+        'on', 'when_not_matched', 'native_options') if key in config}
 
 
 def _submit_write(spec, manifest, *, services, ordinal, scope):
@@ -248,6 +259,20 @@ class GraphWriteService:
     def close_pending(self):
         return bool(self._unclosed_sinks)
 
+    def _close_sink(self, sink):
+        """Keep the exact phase adapter if its physical close must be retried."""
+        import sys
+        original = sys.exception()
+        try:
+            sink.close()
+        except BaseException as error:
+            if not any(held is sink for held in self._unclosed_sinks):
+                self._unclosed_sinks.append(sink)
+            if original is not None:
+                original.add_note('Original write adapter close is still pending: ' + str(error))
+            else:
+                raise
+
     def close_unclosed_sinks(self):
         """Pure close of staging handles a failed preparation left open.
 
@@ -363,8 +388,7 @@ class GraphWriteService:
                 config = thaw_json(node.kernel.configuration)
                 original = stream_scope(self.run.journal, self.action.action_id, command.operation_id)
                 expected = dict(schema=_SCHEMA, node_id=node.occurrence_id, request=body,
-                    target=config['target'], options={key: config[key]
-                        for key in ('mode', 'commit_scope', 'request_policy')})
+                    target=config['target'], options=sealed_write_options(config))
                 fact = self.run.journal.latest_execution_commit(command.operation_id)
                 if (original != expected or fact is None or fact['status'] == 'pending'
                         or fact['prepared'] is None):
@@ -449,6 +473,43 @@ class GraphWriteService:
         for batch in self._batches.values():
             batch.observe_eoi(edge, producer)
 
+    def preflight_recovery(self):
+        """Settle original F scopes before E can retire candidate materials.
+
+        This proves no input frontier and never manufactures a parent cut.
+        Pending intents without preparation remain pending. Only the original
+        coordinator may reconcile an already prepared publication.
+        """
+        if not self.action.replaying:
+            return
+        from contextlib import closing
+        from demiflow.execution.journal.dataflow_stage_facts import stream_scopes
+        from demiflow.execution.pipeline.run_context import payload_scope, run_scope
+
+        with self._lock, run_scope(self.run), payload_scope(self.run, None,
+                owner_limits={'memory_bytes': self.bounds.max_resident_bytes}):
+            for occurrence, (node, stage, _, _) in self._targets.items():
+                self.run.check_stop()
+                if node.kernel.configuration['commit_scope'] == 'batch':
+                    self._batches[occurrence].preflight_recovery()
+                    continue
+                with closing(stream_scopes(self.run.journal, self.run.fence, self.action.action_id,
+                        occurrence, max_commits=self.run.limits['max_commits'],
+                        max_control_bytes=self.bounds.max_control_bytes, schema=WRITE_SCHEMA,
+                        readonly=True)) as entries:
+                    seen = False
+                    for scope_id, declaration in entries:
+                        if seen:
+                            raise DataflowError('CORRUPT_ARTIFACT', 'Whole write has multiple original scopes')
+                        seen = True
+                        self._whole_scope_input(scope_id, declaration, node, stage)
+                        fact = self.run.journal.latest_execution_commit(scope_id)
+                        if fact is None or fact['prepared'] is None:
+                            # Original request() must still authenticate the
+                            # replayed finite input before any first prepare.
+                            continue
+                        self._inspect_whole(scope_id, declaration, fact, node, stage, recover=True)
+
     def verify_recovery(self, image):
         original = False
         for batch in self._batches.values():
@@ -473,7 +534,8 @@ class GraphWriteService:
                    if item.work_id == work and item.completion_ref == ref]
         if (fact is None or fact['status'] != 'acked' or fact['action_id'] != self.action.action_id
                 or image.cut.plan_revision != physical.plan_revision or len(origins) != 1
-                or ref not in image.material_roots or ref.media_type != WORK_COMPLETION_MEDIA):
+                or ref not in (*image.material_roots, *image.evidence_refs)
+                or ref.media_type != WORK_COMPLETION_MEDIA):
             raise DataflowError('CORRUPT_ARTIFACT', 'Writer completion lacks its original acknowledged boundary')
         value = self.execution._checkpoint._read_boundary_completion(origins[0])
         if (value.work_id, value.stage_id, value.partition_id) != (work, stage.stage_id, partition):
@@ -532,34 +594,42 @@ class GraphWriteService:
                 entries.close()
         return found
 
-    def _inspect_whole(self, scope_id, declaration, fact, node, stage):
-        from demiflow.execution.checkpoint.commit import CommitCoordinator
-        from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-        from demiflow.execution.pipeline.run_context import RunAction, run_scope
-        from demiflow.execution.outputs.sinks import resolve_native_target
-        from .write_projection import NoEffectSink
-
+    def _whole_scope_input(self, scope_id, declaration, node, stage):
+        """Authenticate the original scope even before it has a prepared fact."""
         body = declaration['request']
         config = thaw_json(node.kernel.configuration)
         partition, = stage.partitions
         work = whole_work_id(self.execution._physical.plan_id, stage.stage_id, partition)
-        options = {key: config[key] for key in ('mode', 'commit_scope', 'request_policy')}
+        options = sealed_write_options(config)
         expected = dict(schema=_SCHEMA, node_id=node.occurrence_id, request=body,
                         target=config['target'], options=options)
         from demiflow.execution.contracts.record_selection import MEDIA as SELECTION_MEDIA
         from demiflow.execution.contracts.record_codec import SEAL_MEDIA_TYPE
         manifest = ArtifactRef(**body['manifest'])
         manifest_media = SELECTION_MEDIA if config.get('write_selection') else SEAL_MEDIA_TYPE
-        position = fact['intent']['position']
         if (declaration != expected or set(body) != _FIELDS or body['schema'] != _SCHEMA
                 or body['scope'] != 'whole' or body['ordinal'] != 0 or type(body['ordinal']) is not int
                 or body['eoi'] is not True or body['partition'] != partition or body['work_id'] != work
                 or body['invocation'] != _invocation(node.occurrence_id, work, 0)
                 or scope_id != write_scope_id(self.action.action_id, node.occurrence_id, work, 0)
-                or manifest.media_type != manifest_media or manifest.size_bytes > self.bounds.max_control_bytes
-                or fact['action_id'] != scope_id or fact['sequence'] != 1
-                or position != SourcePosition(work, position.get('next_ordinal')).to_dict()):
+                or manifest.media_type != manifest_media or manifest.size_bytes > self.bounds.max_control_bytes):
             raise DataflowError('CORRUPT_ARTIFACT', 'Completed whole write differs from its sealed declaration')
+        return manifest
+
+    def _inspect_whole(self, scope_id, declaration, fact, node, stage, *, recover=False):
+        from demiflow.execution.checkpoint.commit import CommitCoordinator
+        from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+        from demiflow.execution.pipeline.run_context import RunAction, run_scope
+        from demiflow.execution.outputs.sinks import resolve_native_target
+        from .write_projection import NoEffectSink
+
+        manifest = self._whole_scope_input(scope_id, declaration, node, stage)
+        body, config = declaration['request'], thaw_json(node.kernel.configuration)
+        options = sealed_write_options(config)
+        position = fact['intent']['position']
+        if (fact['action_id'] != scope_id or fact['sequence'] != 1
+                or position != SourcePosition(body['work_id'], position.get('next_ordinal')).to_dict()):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Whole write intent differs from its original scope')
         target, sink_id, _, bounds, disk_bytes = self._whole_target(node)
         scope = RunAction(self.run, scope_id, declaration)
         prepared = fact['prepared']['sinks'].get(sink_id)
@@ -576,7 +646,12 @@ class GraphWriteService:
                                           prepared=prepared, status=fact['status'])
         try:
             with run_scope(self.run):
-                CommitCoordinator(scope).inspect_completed(fact, {sink_id: sink})
+                coordinator = CommitCoordinator(scope)
+                if recover and fact['status'] != 'acked':
+                    from demiflow.execution.storage.gc import validate_material_closure
+                    validate_material_closure(self.run, bounds, (manifest,))
+                    fact, = coordinator.recover({sink_id: sink})
+                coordinator.inspect_completed(fact, {sink_id: sink})
         except UnresolvedCommit as exc:
             raise DataflowError('UNKNOWN_EFFECT', 'Cannot establish original confirmed whole write') from exc
         except (OSError, ValueError, RecoveryContractError) as exc:
@@ -630,7 +705,7 @@ class GraphWriteService:
             sink_id = custom_sink_id(target)
         else:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write has no bound target adapter')
-        options = {key: config[key] for key in ('mode', 'commit_scope', 'request_policy')}
+        options = sealed_write_options(config)
         result = target, sink_id, options, bounds, disk_bytes
         if config['target_kind'] == 'datasink':
             self._custom_targets[node.occurrence_id] = result

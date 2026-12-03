@@ -1,4 +1,5 @@
 """Source access constrains every fresh candidate before final placement."""
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -31,7 +32,7 @@ def _host(name='host', *, memory=4096 * 2**20):
 def capture(dataset, *, fusion=True):
     policy, bounds = resolve_runtime_policy({'max_active_workers': 1, 'fusion': fusion},
         {'memory_bytes': 2**20, 'max_row_bytes': 8192, 'max_batch_bytes': 24576}, provider='local')
-    graph = lower_action(request(dataset), bounds=bounds).graph
+    graph = lower_action(request(dataset), bounds=bounds, inputs=CompileInputs()).graph
     snapshots = tuple(SourceSnapshot(occ, 'range', {'independent_completion': True}, True, 'seek', None)
                       for occ in graph.sources)
     return graph, snapshots, policy, bounds

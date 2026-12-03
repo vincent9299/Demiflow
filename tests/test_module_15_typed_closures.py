@@ -1,0 +1,215 @@
+"""Actual typed bytes, original charges and bounded shared descriptor retirement."""
+from contextlib import contextmanager
+from dataclasses import asdict
+import json
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.recovery_contract import identity
+from demiflow.execution.journal.run_journal import RunJournal
+from demiflow.execution.journal import artifact_closures as closures
+from demiflow.execution.storage.objects import RunArtifactStore
+from demiflow.execution.storage.staging import DriverArtifactPort
+from demiflow.planning.dataflow_policy import execution_limits, resolve_runtime_policy
+
+
+@contextmanager
+def stored(tmp_path):
+    journal = RunJournal(tmp_path)
+    journal.initialize({}, attempts=True)
+    limits = execution_limits(dict(max_control_bytes=64 * 1024**2, timeout_s=60))
+    journal.claim_execution(dict(run_id='run', limits=limits), 'fence')
+    journal.bind_execution_action('fence', 'action', {})
+    policy, bounds = resolve_runtime_policy({}, limits, provider='local')
+    context = SimpleNamespace(journal=journal, directory=tmp_path, ref=SimpleNamespace(run_id='run'),
+        fence='fence', limits=limits, deadline=time.time() + 60, started=time.monotonic())
+    port = DriverArtifactPort(SimpleNamespace(context=context, action_id='action'), bounds=bounds)
+    store = RunArtifactStore(root=tmp_path / '.dataflow-store', store_id=policy.store_id, journal=port, bounds=bounds)
+    try:
+        yield journal, store, bounds
+    finally:
+        store.close()
+
+
+def put(store, raw, media='application/octet-stream'):
+    return store.put(iter((raw,)), max_bytes=max(1, len(raw)), media_type=media)
+
+
+def hold(journal, ref, bounds, owner, **kwargs):
+    op = identity(['test-hold', owner, asdict(ref)])
+    assert journal.retain_artifact_closure('fence', ref, owner=owner, operation_id=op,
+        bounds=bounds, **kwargs).present is True
+    return op
+
+
+def release(journal, ref, owner):
+    journal.release_artifact_closure('fence', ref, owner=owner, operation_id=identity(['test-release', owner, asdict(ref)]))
+
+
+def test_reused_root_preserves_leaves_after_original_owner_retires(tmp_path, monkeypatch):
+    with stored(tmp_path) as (journal, store, bounds):
+        leaf = put(store, b'actual input')
+        # This original typed block descriptor has one real child.
+        root = put(store, json.dumps(dict(ref=asdict(leaf), count=1, bytes=leaf.size_bytes)).encode(), 'application/json')
+        original = hold(journal, root, bounds, 'source')
+        from demiflow.execution.storage.gc import _Trace
+        with monkeypatch.context() as patch:
+            patch.setattr(_Trace, '_read', lambda *a, **k: pytest.fail('complete reused bytes must not be reread'))
+            first = hold(journal, root, bounds, 'receiver')
+            second = hold(journal, root, bounds, 'next-receiver')
+        with journal._connection() as db:
+            assert db.execute('SELECT operation_id,count(*) FROM runtime_artifact_closure_members '
+                'GROUP BY operation_id ORDER BY operation_id').fetchall() == sorted([(original, 2), (first, 1), (second, 1)])
+            assert set(db.execute('SELECT operation_id,dependency_id FROM runtime_artifact_closure_dependencies')) == {
+                (first, original), (second, original)}
+        release(journal, root, 'source')
+        with journal._connection() as db:
+            assert closures.complete(db, original)
+            assert closures.contains(db, first, store_id=leaf.store_id, digest=leaf.digest, key=leaf.key)
+            assert not db.execute("SELECT 1 FROM artifact_owner WHERE owner='source'").fetchone()
+        assert journal.artifact_owners(leaf, limit=8)[0]
+        release(journal, root, 'receiver')
+        assert journal.artifact_owners(leaf, limit=8)[0]
+        release(journal, root, 'next-receiver')
+        release(journal, root, 'next-receiver')
+        assert journal.artifact_owners(leaf, limit=8)[0] == ()
+        with journal._connection() as db:
+            assert db.execute('SELECT count(*) FROM runtime_artifact_closure_dependencies').fetchone() == (0,)
+            assert db.execute('SELECT count(*) FROM runtime_artifact_closure_members').fetchone() == (0,)
+            assert db.execute('SELECT count(*) FROM runtime_dataflow_objects').fetchone() == (2,)
+
+
+def test_evidence_does_not_reuse_material_subtree_or_hold_its_leaves(tmp_path):
+    with stored(tmp_path) as (journal, store, bounds):
+        leaf = put(store, b'audited original input')
+        root = put(store, json.dumps(dict(ref=asdict(leaf), count=1, bytes=leaf.size_bytes)).encode(), 'application/json')
+        hold(journal, root, bounds, 'material')
+        evidence = hold(journal, root, bounds, 'evidence', role='evidence')
+        with journal._connection() as db:
+            assert db.execute('SELECT member_count,dependency_count FROM runtime_artifact_closures '
+                'WHERE operation_id=?', (evidence,)).fetchone() == (1, 0)
+        release(journal, root, 'material')
+        assert journal.artifact_owners(leaf, limit=8)[0] == ()
+        assert journal.artifact_owners(root, limit=8)[0] == ('evidence',)
+
+
+def test_interrupted_dependency_registration_replays_its_exact_original_plan(tmp_path, monkeypatch):
+    with stored(tmp_path) as (journal, store, bounds):
+        ref = put(store, b'original root')
+        hold(journal, ref, bounds, 'source')
+        original = closures._index_bound
+        with monkeypatch.context() as patch:
+            def fail(*args):
+                original(*args)
+                raise RuntimeError('interrupted after dependency insert')
+            patch.setattr(closures, '_index_bound', fail)
+            with pytest.raises(RuntimeError, match='interrupted'):
+                hold(journal, ref, bounds, 'receiver')
+        with journal._connection() as db:
+            assert db.execute("SELECT status FROM runtime_artifact_closures WHERE owner='receiver'").fetchone() == ('registering',)
+        op = hold(journal, ref, bounds, 'receiver')
+        with journal._connection() as db:
+            assert closures.complete(db, op)
+
+
+def test_pending_association_preserves_original_scope_and_requires_exact_receipt(tmp_path):
+    with stored(tmp_path) as (journal, store, bounds):
+        ref = put(store, b'cut material')
+        op = hold(journal, ref, bounds, 'cut')
+        # Model the original scope receipt; pending association must preserve it,
+        # not re-read/reinterpret the root as a new chunk material publication.
+        with journal.execution_guard('fence') as db:
+            db.execute("UPDATE runtime_artifact_closures SET allocation_scope_id='original-scope' WHERE operation_id=?", (op,))
+            db.execute("INSERT INTO runtime_commits(commit_id,action_id,sequence,status,intent) VALUES ('commit','action',1,'pending','{}')")
+        assoc = identity(['pending-cut-hold-v1', 'action', 'cut', 'commit', 'original-scope', asdict(ref)])
+        with pytest.raises(DataflowError, match='scope or identity'):
+            journal.retain_artifact_closure('fence', ref, owner='cut', operation_id=assoc,
+                bounds=bounds, pending_commit_id='commit')
+        for _ in range(2):
+            result = journal.retain_artifact_closure('fence', ref, owner='cut', operation_id=assoc,
+                allocation_scope_id='original-scope', bounds=bounds, pending_commit_id='commit')
+            assert (result.operation_id, result.present, result.charged_bytes) == (assoc, True, 0)
+        with journal._connection() as db:
+            assert db.execute('SELECT operation_id,pending_commit_id,pending_operation_id,allocation_scope_id '
+                'FROM runtime_artifact_closures').fetchone() == (op, 'commit', assoc, 'original-scope')
+        with pytest.raises(DataflowError, match='generation CAS'):
+            release(journal, ref, 'cut')
+
+
+def test_physical_version_replacement_cannot_receive_reused_proof(tmp_path):
+    with stored(tmp_path) as (journal, store, bounds):
+        ref = put(store, b'original bytes')
+        hold(journal, ref, bounds, 'source')
+        replacement = store._objects / 'replacement'
+        replacement.write_bytes(b'original bytes')
+        replacement.replace(store._objects / ref.key)
+        with pytest.raises(DataflowError, match='original typed closure'):
+            hold(journal, ref, bounds, 'receiver')
+        with journal._connection() as db:
+            assert not db.execute("SELECT 1 FROM runtime_artifact_closures WHERE owner='receiver'").fetchone()
+
+
+def test_nested_dependencies_retire_only_after_last_parent(tmp_path):
+    with stored(tmp_path) as (journal, store, bounds):
+        leaf = put(store, b'shared leaf')
+        a = hold(journal, leaf, bounds, 'a')
+        root = put(store, json.dumps(dict(ref=asdict(leaf), count=1, bytes=leaf.size_bytes)).encode(), 'application/json')
+        b = hold(journal, root, bounds, 'b')
+        c = hold(journal, root, bounds, 'c')
+        release(journal, leaf, 'a')
+        release(journal, root, 'b')
+        with journal._connection() as db:
+            assert all(closures.complete(db, op) for op in (a, b, c))
+        release(journal, root, 'c')
+        with journal._connection() as db:
+            assert db.execute('SELECT count(*) FROM runtime_artifact_closure_members').fetchone() == (0,)
+            assert db.execute('SELECT count(*) FROM runtime_artifact_closure_dependencies').fetchone() == (0,)
+
+
+def test_retirement_interruption_replays_bounded_pages_without_refund(tmp_path, monkeypatch):
+    with stored(tmp_path) as (journal, store, bounds):
+        root = put(store, b'leaf')
+        for _ in range(64):
+            root = put(store, json.dumps(dict(ref=asdict(root), count=1, bytes=root.size_bytes)).encode(), 'application/json')
+        op = hold(journal, root, bounds, 'source')
+        original, calls = closures.retirement_page, []
+        with monkeypatch.context() as patch:
+            def interrupted(*args):
+                calls.append(1)
+                if len(calls) == 2:
+                    raise RuntimeError('interrupted between original retirement pages')
+                return original(*args)
+            patch.setattr(closures, 'retirement_page', interrupted)
+            with pytest.raises(RuntimeError, match='between original'):
+                release(journal, root, 'source')
+        with journal._connection() as db:
+            assert db.execute('SELECT count(*) FROM runtime_artifact_closure_members WHERE operation_id=?', (op,)).fetchone() == (1,)
+            assert db.execute('SELECT count(*) FROM runtime_dataflow_objects').fetchone() == (65,)
+        release(journal, root, 'source')
+        with journal._connection() as db:
+            assert db.execute('SELECT count(*) FROM runtime_artifact_closure_members').fetchone() == (0,)
+            assert db.execute('SELECT count(*) FROM runtime_dataflow_objects').fetchone() == (65,)
+
+
+def test_prepared_validation_keeps_full_pending_set_beyond_final_evidence(tmp_path):
+    from demiflow.execution.journal.recovery_generations import _associated
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    with stored(tmp_path) as (journal, store, bounds):
+        final, extra = put(store, b'final evidence'), put(store, b'pending full input')
+        for ref in (final, extra):
+            hold(journal, ref, bounds, 'cut')
+        with journal.execution_guard('fence') as db:
+            db.execute("INSERT INTO runtime_commits(commit_id,action_id,sequence,status,intent) VALUES ('commit','action',1,'pending','{}')")
+        image = SimpleNamespace(cut=SimpleNamespace(cut_id='cut'))
+        for index, ref in enumerate((final, extra)):
+            journal.retain_artifact_closure('fence', ref, owner='cut', bounds=bounds, pending_commit_id='commit',
+                operation_id=identity(['pending-cut-hold-v1', 'action', 'cut', 'commit', None, asdict(ref)]))
+            with journal._connection() as db:
+                if index == 0:
+                    with pytest.raises(RecoveryContractError, match='full material set'):
+                        _associated(db, 'action', 'commit', image, (final,))
+                else:
+                    _associated(db, 'action', 'commit', image, (final,))

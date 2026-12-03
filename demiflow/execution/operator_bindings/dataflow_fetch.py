@@ -1,13 +1,14 @@
 """The ordinary bound worker adapter for destination-free downloads."""
 import asyncio
 from functools import partial
+from datetime import datetime, timezone
 import hashlib
 import time
 
 from demiflow.collect.fetch_declaration import FetchDeclaration
-from demiflow.collect.raw_contract import request
+from demiflow.collect.raw_contract import request, validate_result
 from demiflow.execution.contracts.dataflow import (
-    MaterialOutput, NativeJournalCommand, resource_budget_operation_id, resource_budget_scope,
+    ArtifactRef, MaterialOutput, NativeJournalCommand, resource_budget_operation_id, resource_budget_scope,
 )
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import document
@@ -71,20 +72,27 @@ class FetchCall:
             raise DataflowError('INVALID_CONTRACT', 'Invalid passive download declaration')
         self.declaration = declaration
         self.transfer = self.io = self.route = None
+        self._closing = False
+        self._close_task = None
+        self._route_attached = False
 
     def bind(self, services, occurrence, projection, *, request_policy_ref):
-        if (self.io is not None or dict(projection) != self.declaration.budget_projection(services.bounds)
+        if (self._closing or self.io is not None or dict(projection) != self.declaration.budget_projection(services.bounds)
                 or request_policy_ref != self.declaration.request_policy_ref):
             raise DataflowError('FENCED', 'Download adapter differs from its sealed work')
         self.store = services.store
         self.bounds = services.bounds
         self.journal = services.journal
+        self._request_bindings, self._request_control = services.request_bindings, services.request_control
+        self._run_id = services.assignment.run_id
         self.send = services.journal.native_request
         self.check_stop = services.check_stop
         self.action, self.occurrence = services.assignment.action_id, occurrence
         self.projection = dict(projection)
 
     async def astart(self):
+        if self._closing:
+            raise DataflowError('CANCELLED', 'Download owner is closing')
         from demiflow.services.blocking_io import BlockingIOPool
         concurrency = self.declaration.concurrency
         self.io = BlockingIOPool(concurrency, name='demiflow-download')
@@ -109,28 +117,69 @@ class FetchCall:
                     journal.check_request_share_work(occurrence, ref)
 
                 check_active()
-                control = await self.io.run(journal.sender_request_control)
+                from demiflow.execution.contracts.request_quota_keys import RequestQuotaKeys
+                keys = RequestQuotaKeys(self._run_id, self._request_bindings)
+                control = self._request_control
                 access = SenderRequestAccess(check_active, partial(journal.request_quota_shares, occurrence),
                                              journal.return_quota_shares)
-                route = RequestRoute(control, access, ref, self.declaration.policy)
+                route = RequestRoute(control, access, ref, self.declaration.policy, keys=keys)
             transfer = Transfer(self.declaration.policy, self.declaration.concurrency, self.io)
-            transfer.open(request_route=route)
-            if route is not None:
-                route.control.attach()
             self.transfer, self.route = transfer, route
+            try:
+                transfer.open(request_route=route)
+                if route is not None and route.control is not None:
+                    route.control.attach()
+                    self._route_attached = True
+            except BaseException:
+                self._closing = True
+                raise
 
     async def aclose(self):
-        try:
-            if self.transfer is not None:
-                await self.transfer.aclose()
-        finally:
+        self._closing = True
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_owned())
+        task, cancelled = self._close_task, None
+        while not task.done():
             try:
-                if self.route is not None:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = error
+            except BaseException:
+                break
+        try:
+            task.result()
+        except BaseException:
+            if self._close_task is task:
+                self._close_task = None
+            raise
+        if cancelled is not None:
+            raise cancelled
+
+    async def _close_owned(self):
+        # Until transport close is confirmed it still owns the request route
+        # and may need its original I/O pool. Do not detach or discard either.
+        if self.transfer is not None:
+            await self.transfer.aclose()
+            self.transfer = None
+        errors = []
+        if self.route is not None:
+            try:
+                if self._route_attached:
                     await self.route.control.detach()
-            finally:
-                if self.io is not None:
-                    await self.io.aclose()
-                self.transfer = self.io = self.route = None
+            except BaseException as error:
+                errors.append(error)
+            else:
+                self.route = None
+                self._route_attached = False
+        if self.io is not None:
+            try:
+                await self.io.aclose()
+            except BaseException as error:
+                errors.append(error)
+            else:
+                self.io = None
+        if errors:
+            raise BaseExceptionGroup('Download cleanup failed', errors)
 
     async def _open(self, budget, timeout):
         deadline = time.monotonic() + timeout
@@ -147,6 +196,9 @@ class FetchCall:
     async def __call__(self, row):
         from demiflow.collect.raw_transport import Outcome
         from demiflow.execution.worker.row_scope import current_row_scope
+
+        if self._closing:
+            raise DataflowError('CANCELLED', 'Download owner is closing')
 
         declaration = self.declaration
         policy = declaration.policy
@@ -166,7 +218,8 @@ class FetchCall:
         document(incoming, policy.max_request_bytes)
         bound = self.projection['max_object_bytes']
         if incoming.get('expected_size', 0) > bound:
-            return self._result(row, status='error', reason='object_too_large')
+            return self._result(row, status='error', reason='object_too_large',
+                source={'uri': incoming['uri']}, checks=self._checks(incoming, verified=False))
         await self._open_transfer()
         budget = _TransferBudget(self.send, action=self.action, occurrence=self.occurrence,
                                  record=scope.occurrence, digest=self.projection['declaration_digest'])
@@ -198,7 +251,8 @@ class FetchCall:
                 await self.io.run(budget.phase, 'release_storage', attempt=number, stage_id=attempt['stage_id'])
             if promoted is not None:
                 totals = await self.io.run(budget.phase, 'totals')
-                return await self._success(row, promoted, source=source, **totals)
+                return await self._success(row, promoted, source=source,
+                    checks=self._checks(incoming, verified=True), **totals)
             if not error.retryable or number == policy.max_attempts:
                 break
             delay = max(error.retry_after, min(policy.backoff_cap_s, policy.backoff_initial_s * 2**(number-1)))
@@ -206,7 +260,8 @@ class FetchCall:
                 break
             await asyncio.sleep(delay)
         totals = await self.io.run(budget.phase, 'totals')
-        return self._result(row, status='error', reason=error.reason, partial_bytes=error.partial, **totals)
+        return self._result(row, status='error', reason=error.reason, partial_bytes=error.partial,
+            source={'uri': incoming['uri']}, checks=self._checks(incoming, verified=False), **totals)
 
     async def _existing(self, row, value, materials):
         if type(value) is dict:
@@ -216,7 +271,7 @@ class FetchCall:
         document(value.to_dict(), self.declaration.policy.max_request_bytes)
         material = None
         for ref in materials:
-            if ref.digest == value.sha256 and self.store.object_uri(ref) == value.uri:
+            if type(ref) is ArtifactRef and ref.digest == value.sha256 and self.store.object_uri(ref) == value.uri:
                 material = ref
                 break
         if material is None:
@@ -224,10 +279,12 @@ class FetchCall:
                 return await self._local(row, value)
             raise DataflowError('FENCED', 'Content reference is not an authenticated input material')
         if material.size_bytes > self.projection['max_object_bytes']:
-            return self._result(row, status='error', reason='object_too_large')
+            return self._result(row, status='error', reason='object_too_large',
+                source={'uri': value.uri}, checks=self._checks({'expected_sha256': value.sha256}, verified=False))
         if self.declaration.layout == 'reference':
             await self.io.run(self._verify_material, material)
-        return await self._success(row, material, source={'uri': value.uri}, attempts=0, http_requests=0)
+        return await self._success(row, material, source={'uri': value.uri}, attempts=0, http_requests=0,
+            checks=self._checks({'expected_sha256': value.sha256}, verified=True))
 
     async def _local(self, row, value):
         from demiflow.objects import local_object_uri
@@ -238,9 +295,11 @@ class FetchCall:
             material = await self.io.run(self._copy_local, uri, value.sha256)
         except (OSError, ValueError, TypeError, KeyError) as error:
             return self._result(row, status='error', reason='invalid_local_object',
-                                detail=str(error)[:240], attempts=0, http_requests=0)
+                detail=str(error)[:240], attempts=0, http_requests=0, source={'uri': value.uri},
+                checks=self._checks({'expected_sha256': value.sha256}, verified=False))
         return await self._success(row, material,
-            source={'uri': value.uri, 'resolved_uri': uri}, attempts=0, http_requests=0)
+            source={'uri': value.uri, 'resolved_uri': uri}, attempts=0, http_requests=0,
+            checks=self._checks({'expected_sha256': value.sha256}, verified=True))
 
     def _copy_local(self, uri, digest):
         from demiflow.objects import iter_local_object
@@ -270,13 +329,13 @@ class FetchCall:
         if self.declaration.layout == 'reference':
             return self._result(row, status='ok', material=ref,
                                 raw_ref=ObjectRef(self.store.object_uri(ref), ref.digest).to_dict(),
-                                size_bytes=ref.size_bytes, **facts)
-        result = self._result(row, status='ok', size_bytes=ref.size_bytes, **facts)
-        output = result.value[self.declaration.output]
+                                size_bytes=ref.size_bytes,
+                                storage_domain={'kind': 'run_artifact', 'store_id': ref.store_id}, **facts)
+        output = self._receipt(status='ok', size_bytes=ref.size_bytes, **facts)
         output['body'] = b''
-        body = await self.io.run(self._read_body, ref, result.value)
+        body = await self.io.run(self._read_body, ref, {**row, self.declaration.output: output})
         output['body'] = body
-        return result
+        return self._pack_result(row, output, ref=ref)
 
     def _read_body(self, ref, result):
         from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes, row_bytes
@@ -297,8 +356,35 @@ class FetchCall:
         self.check_stop()
         return bytes(body)
 
-    def _result(self, row, *, status, material=None, **facts):
-        result = {'status': status, 'raw_ref': None, **facts}
+    @staticmethod
+    def _checks(incoming, *, verified):
+        size, digest = incoming.get('expected_size'), incoming.get('expected_sha256')
+        return dict(expected_size=size, expected_sha256=digest,
+                    size_verified=verified and size is not None,
+                    sha256_verified=verified and digest is not None)
+
+    def _receipt(self, *, status, **facts):
+        result = dict(status=status, terminal=True, raw_ref=None, size_bytes=None, partial_bytes=0,
+            reason=None, detail=None, checks=self._checks({}, verified=False),
+            attempts=0, http_requests=0, retrieved_at=datetime.now(timezone.utc).isoformat(),
+            storage_domain=None)
+        result.update(facts)
+        # Source is produced by the original transport/verified reader. Private
+        # transport digest scratch never belongs to the public source receipt.
+        if type(result.get('source')) is dict:
+            result['source'] = {key: value for key, value in result['source'].items() if key != '_sha256'}
         document(result, self.declaration.policy.max_receipt_bytes)
+        if self.declaration.layout == 'bytes':
+            result['body'] = None
+        return result
+
+    def _pack_result(self, row, result, *, ref=None, material=None):
+        fact = (None if ref is None else dict(uri=self.store.object_uri(ref), sha256=ref.digest,
+                                             bytes=ref.size_bytes, store_id=ref.store_id))
+        validate_result(result, fact, result['storage_domain'], protocol=self.declaration.result_protocol,
+                        layout=self.declaration.layout, maximum=self.declaration.policy.max_receipt_bytes)
         return MaterialOutput({**row, self.declaration.output: result},
                               () if material is None else (material,))
+
+    def _result(self, row, *, status, material=None, **facts):
+        return self._pack_result(row, self._receipt(status=status, **facts), ref=material, material=material)

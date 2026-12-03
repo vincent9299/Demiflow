@@ -19,70 +19,19 @@ _MATCHER_BYTES = 16 << 10
 _COLUMN_METADATA_BYTES = 512
 _VALUE_CODEC_BYTES = 1024
 _TEXT_CODEC_MULTIPLIER = 128
-_MAX_TYPE_NODES = 128
-_MAX_TYPE_DEPTH = 16
-# A bound Record schema is at most 64 KiB. Allow the decoded field names
-# and Arrow/Python copies while inspecting one nested type or chunk.
-_NESTED_SCHEMA_WORKSPACE = 512 << 10
 
 
 def _string_type(dtype: pa.DataType) -> bool:
     return pa.types.is_string(dtype) or pa.types.is_large_string(dtype)
 
 
-def _list_type(dtype: pa.DataType) -> bool:
-    return (pa.types.is_list(dtype) or pa.types.is_large_list(dtype)
-            or pa.types.is_fixed_size_list(dtype))
+def _binary_type(dtype: pa.DataType) -> bool:
+    return pa.types.is_binary(dtype) or pa.types.is_large_binary(dtype) or pa.types.is_fixed_size_binary(dtype)
 
 
 def supports_typed_join_key(dtype: pa.DataType) -> bool:
     """Report whether the matcher can prove equivalence for this Arrow type."""
-    return _key_type_nodes(dtype) is not None
-
-
-def _key_type_nodes(dtype: pa.DataType) -> int | None:
-    pending = [(dtype, 0)]
-    visited = 0
-    while pending:
-        dtype, depth = pending.pop()
-        visited += 1
-        if (depth > _MAX_TYPE_DEPTH
-                or visited + len(pending) + dtype.num_fields > _MAX_TYPE_NODES):
-            return None
-        if _list_type(dtype):
-            pending.append((dtype.value_type, depth + 1))
-        elif pa.types.is_struct(dtype):
-            names = set()
-            for field in dtype:
-                name = field.name
-                if name in names:
-                    return None
-                names.add(name)
-                pending.append((field.type, depth + 1))
-        elif not (pa.types.is_null(dtype) or pa.types.is_boolean(dtype)
-                  or pa.types.is_integer(dtype) or pa.types.is_floating(dtype)
-                  or _string_type(dtype)):
-            return None
-    return visited
-
-
-def _nested_codec_bytes(chunk: pa.Array) -> int:
-    # Bound one scalar by all the slots in its chunk. A child can be a null
-    # array with no buffers even when as_py() would create a large list.
-    dtype = chunk.type
-    slots = len(chunk) * _VALUE_CODEC_BYTES
-    if _list_type(dtype):
-        return slots + _nested_codec_bytes(chunk.values)
-    if pa.types.is_struct(dtype):
-        return slots + sum(
-            len(chunk) * _TEXT_CODEC_MULTIPLIER * len(field.name)
-            + _nested_codec_bytes(chunk.field(index))
-            for index, field in enumerate(dtype)
-        )
-    if _string_type(dtype):
-        data = chunk.buffers()[2]
-        return slots + _TEXT_CODEC_MULTIPLIER * (data.size if data is not None else 0)
-    return slots
+    return pa.types.is_boolean(dtype) or pa.types.is_integer(dtype) or _string_type(dtype) or _binary_type(dtype)
 
 
 def _column_slots(column: pa.ChunkedArray) -> Iterator[tuple[pa.Array, int, int]]:
@@ -91,12 +40,12 @@ def _column_slots(column: pa.ChunkedArray) -> Iterator[tuple[pa.Array, int, int]
         chunk = column.chunk(chunk_index)
         if not len(chunk):
             continue
-        if _string_type(dtype):
+        if _string_type(dtype) or pa.types.is_binary(dtype) or pa.types.is_large_binary(dtype):
             # Extracting an Arrow string scalar itself copies the value. Read
             # native offsets without copying data, including for sliced chunks.
             _, offsets, data = chunk.buffers()
             data_size = data.size if data is not None else 0
-            offsets = memoryview(offsets).cast("q" if pa.types.is_large_string(dtype) else "i")
+            offsets = memoryview(offsets).cast("q" if pa.types.is_large_string(dtype) or pa.types.is_large_binary(dtype) else "i")
             for index in range(len(chunk)):
                 absolute = chunk.offset + index
                 start, end = offsets[absolute], offsets[absolute + 1]
@@ -104,8 +53,8 @@ def _column_slots(column: pa.ChunkedArray) -> Iterator[tuple[pa.Array, int, int]
                     raise ValueError("invalid string offsets in typed join keys")
                 yield chunk, index, _VALUE_CODEC_BYTES + _TEXT_CODEC_MULTIPLIER * (end - start)
             continue
-        codec_bytes = (_nested_codec_bytes(chunk)
-                       if _list_type(dtype) or pa.types.is_struct(dtype) else _VALUE_CODEC_BYTES)
+        codec_bytes = (_VALUE_CODEC_BYTES + _TEXT_CODEC_MULTIPLIER * dtype.byte_width
+                       if pa.types.is_fixed_size_binary(dtype) else _VALUE_CODEC_BYTES)
         for index in range(len(chunk)):
             yield chunk, index, codec_bytes
 
@@ -116,8 +65,8 @@ def _encode_key(slots: tuple[tuple[pa.Array, int, int], ...], fields: tuple[str,
         return None
     if len(scalars) == 1 and _string_type(scalars[0].type):
         return scalars[0].as_py()
-    # The same codec as finite spool keys preserves NaN, signed zero and
-    # nested values. Homogeneous Arrow types rule out mixed-type comparisons.
+    # The same codec as finite spool keys preserves exact scalar types and
+    # binary bytes. Other Arrow types stay on the canonical spool path.
     return group_key({field: value.as_py() for field, value in zip(fields, scalars)}, fields)
 
 
@@ -129,8 +78,8 @@ def typed_join_positions(
     max_resident_bytes: int,
     retained_bytes: int,
     check_stop: Callable[[], None],
-) -> tuple[list[tuple[int, int | None]], int] | None:
-    """Return complete position pairs and the peak charge, or decline before delivery.
+) -> tuple[Iterator[tuple[int, int | None]], int] | None:
+    """Preflight both sides, then stream pairs, or decline before delivery.
 
     Columns use each finite port's bounded Record schema and original order.
     ``retained_bytes`` is the caller's live input charge, including Arrow backing.
@@ -149,23 +98,18 @@ def typed_join_positions(
         return None
     left_count, right_count = len(left_keys[0]), len(right_keys[0])
     arrow_bytes = 0
-    schema_workspace = 0
     for left, right in zip(left_keys, right_keys):
         check_stop()
         if len(left) != left_count or len(right) != right_count:
             raise ValueError("misaligned typed join key columns")
         if left.type != right.type:
             return None
-        if (_list_type(left.type) or pa.types.is_struct(left.type)) and not schema_workspace:
-            schema_workspace = _NESTED_SCHEMA_WORKSPACE
-            metadata += schema_workspace
         if max(retained_bytes, arrow_bytes) + metadata > max_resident_bytes:
             return None
-        type_nodes = _key_type_nodes(left.type)
-        if type_nodes is None:
+        if not supports_typed_join_key(left.type):
             return None
         # Arrow reads the backing buffer graph to count unique buffers.
-        metadata += (left.num_chunks + right.num_chunks) * type_nodes * _COLUMN_METADATA_BYTES
+        metadata += (left.num_chunks + right.num_chunks) * _COLUMN_METADATA_BYTES
         if max(retained_bytes, arrow_bytes) + metadata > max_resident_bytes:
             return None
         arrow_bytes += left.get_total_buffer_size() + right.get_total_buffer_size()
@@ -173,15 +117,16 @@ def typed_join_positions(
             return None
     baseline = max(retained_bytes, arrow_bytes) + metadata
     peak_bytes = baseline
-    pairs: list[tuple[int, int | None]] = []
     if not left_count or not right_count:
         count = left_count if how in ("left", "anti") else 0
-        if baseline + count * _PAIR_BYTES > max_resident_bytes:
+        peak_bytes = baseline + (_PAIR_BYTES if count else 0)
+        if peak_bytes > max_resident_bytes:
             return None
-        for position in range(count):
-            check_stop()
-            pairs.append((position, None))
-        return pairs, baseline + count * _PAIR_BYTES
+        def unmatched():
+            for position in range(count):
+                check_stop()
+                yield position, None
+        return unmatched(), peak_bytes
 
     fields = tuple(str(index) for index in range(len(left_keys)))
     existence = how in ("semi", "anti")
@@ -212,26 +157,31 @@ def typed_join_positions(
         held += growth
         del key
 
-    for left_position, slots in enumerate(zip(*map(_column_slots, left_keys))):
+    # Prove every left scalar's decode workspace before exposing any output.
+    # Re-reading these immutable key columns never replays an upstream callback.
+    for slots in zip(*map(_column_slots, left_keys)):
         check_stop()
         codec_bytes = sum(slot[2] for slot in slots)
-        if held + codec_bytes > max_resident_bytes:
+        if held + codec_bytes + _PAIR_BYTES > max_resident_bytes:
             return None
-        peak_bytes = max(peak_bytes, held + codec_bytes)
+        peak_bytes = max(peak_bytes, held + codec_bytes + _PAIR_BYTES)
         key = _encode_key(slots, fields)
-        matched = key is not None and key in index
-        matches = index[key] if matched and not existence else ()
         del key
-        if ((how == "semi" and matched) or (how == "anti" and not matched)
-                or (how == "left" and not matched)):
-            matches = (None,)
-        growth = len(matches) * _PAIR_BYTES
-        if held + growth > max_resident_bytes:
-            return None
-        for right_position in matches:
-            check_stop()
-            pairs.append((left_position, right_position))
-        held += growth
-        peak_bytes = max(peak_bytes, held)
     check_stop()
-    return pairs, peak_bytes
+    def pairs():
+        try:
+            for left_position, slots in enumerate(zip(*map(_column_slots, left_keys))):
+                check_stop()
+                key = _encode_key(slots, fields)
+                matched = key is not None and key in index
+                matches = index[key] if matched and not existence else ()
+                del key
+                if ((how == 'semi' and matched) or (how == 'anti' and not matched)
+                        or (how == 'left' and not matched)):
+                    matches = (None,)
+                for right_position in matches:
+                    check_stop()
+                    yield left_position, right_position
+        finally:
+            index.clear()
+    return pairs(), peak_bytes

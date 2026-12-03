@@ -26,8 +26,17 @@ def test_materialized_release_needs_the_complete_original_capability(tmp_path):
     with journal.execution_guard('original-fence') as db:
         db.execute('INSERT INTO runtime_dataflow_objects(digest,store_id,bytes) VALUES (?,?,?)',
                    (ref.digest, ref.store_id, ref.size_bytes))
-    journal.retain_artifact_closure('original-fence', ref, owner='handle', operation_id='retained', members=(ref,))
-    journal.retain_artifact_closure('original-fence', ref, owner='other-handle', operation_id='other-retained', members=(ref,))
+    # Pre-typed historical full-membership receipts remain readable/releasable.
+    from dataclasses import asdict
+    from demiflow.execution.contracts.recovery_contract import document, identity
+    with journal.execution_guard('original-fence') as db:
+        for owner, op in [('handle', 'retained'), ('other-handle', 'other-retained')]:
+            db.execute('INSERT INTO runtime_artifact_closures(operation_id,store_id,digest,key,owner,'
+                'root_document,members_digest,member_count,status) VALUES (?,?,?,?,?,?,?,1,\'complete\')',
+                (op, ref.store_id, ref.digest, ref.key, owner, document(asdict(ref)).decode(), identity([asdict(ref)])))
+            db.execute('INSERT INTO runtime_artifact_closure_members VALUES (?,?,?,?,?)',
+                       (op, ref.store_id, ref.digest, ref.key, owner))
+            journal._closure_owner(db, ref.store_id, ref.digest, ref.key, owner)
     assert journal.closure_scope(ref, owner='handle') is None
     with pytest.raises(DataflowError):
         journal.closure_scope(ref, owner='missing')

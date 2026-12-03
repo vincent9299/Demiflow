@@ -11,6 +11,7 @@ from demiflow.execution.worker.checkpoint_budget import (
     CheckpointEntryBound, CheckpointOutputBound, WorkCheckpointWindow,
 )
 from demiflow.execution.worker.checkpoint_window import CheckpointWindow, GROWTH_RESERVATION, growth_scope
+from test_runtime_v3_inflight_calls import row
 
 
 def window(size=2):
@@ -54,13 +55,13 @@ def test_queued_scalar_result_keeps_original_growth_until_downstream_handoff(con
     reservation = w.reserve(('source', None))
     outputs = []
     def compute(slot):
-        value = invoke_callback(lambda value: value, SimpleNamespace(encoded_bytes=1))
+        value = invoke_callback(lambda value: value, row(0))
         returned.set()
         yield value
         assert release_output.wait(3)
     try:
         with growth_scope(reservation):
-            for value in calls.submit(compute, scope=lambda slot: 'a' * 64):
+            for value in calls.submit(compute, scope=lambda slot: 'a' * 64, input=row(0)):
                 outputs.append(value)
                 assert GROWTH_RESERVATION.get() is reservation
         reservation.release()
@@ -89,10 +90,10 @@ def test_actual_child_outlives_result_end_without_freeing_growth():
     reservation = w.reserve(('source', None))
     def compute(slot):
         child_releases.append(_CALL_COMPLETION.get().hold())
-        yield invoke_callback(lambda value: value, SimpleNamespace(encoded_bytes=1))
+        yield invoke_callback(lambda value: value, row(0))
     try:
         with growth_scope(reservation):
-            list(calls.submit(compute, scope=lambda slot: 'a' * 64))
+            list(calls.submit(compute, scope=lambda slot: 'a' * 64, input=row(0)))
         reservation.release()
         list(calls.finish())
         assert not calls.pending and w.active == 1

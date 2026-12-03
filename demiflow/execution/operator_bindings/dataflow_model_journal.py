@@ -45,6 +45,8 @@ def _rpc_operation_id(action_id, node_id, key, operation, *, reservation_id=None
         if reservation_id is None:
             raise DataflowError('INVALID_CONTRACT', 'Native budget command requires its original reservation identity')
         fields.append(reservation_id)
+    elif reservation_id is not None:
+        raise DataflowError('INVALID_CONTRACT', 'Non-budget journal operation cannot carry a reservation identity')
     return identity(fields)
 
 
@@ -275,7 +277,7 @@ class RemotePromptJournal(PromptJournalPort):
         value_ref = self._stage(record)
         return self._rpc(self._command('response', request, value_ref=value_ref))
 
-    def failed(self, request: Mapping, error: BaseException, elapsed: float | None) -> None:
+    def failed(self, request: Mapping, error: BaseException, elapsed: float | None = None) -> None:
         if self.optional_records is not None:
             raise DataflowError('INVALID_CONTRACT', 'Optional records require the original asynchronous record_failure offer')
         if not self.records_enabled:
@@ -395,7 +397,7 @@ class _BorrowedJournal:
     def response(self, request, record):
         return self.journal.response(request, record)
 
-    def failed(self, request, error, elapsed):
+    def failed(self, request, error, elapsed=None):
         return self.journal.failed(request, error, elapsed)
 
     def references(self, request):
@@ -489,6 +491,12 @@ class _EmbeddingRecoveryMethods:
         if self.actor._journal is not None:
             raise RecoveryContractError('Native embedding recovery cannot coexist with a private SQLite journal')
         bound = self.actor.options['max_response_bytes'] + 64 * 1024
+        self.action.context.check_stop()
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        # These are the current work's already measured business bytes. The
+        # optional record buffer was admitted separately; its smaller limit
+        # cannot veto a response that fits the original business window.
+        admit_workspace(self.actor.concurrency * bound, self._work_bounds)
         self._response_bound = bound
         self.actor._journal = _BorrowedJournal(self.journal)
 
@@ -571,8 +579,8 @@ class RemoteEmbeddingRecovery(_EmbeddingRecoveryMethods):
         journal._bind(node_id, services.store)
         journal.configure_records(actor.options,
             create_task=lambda coroutine: actor._create_service_task(coroutine))
-        bound = actor.options['max_response_bytes'] + 64 * 1024
         self.journal = journal
+        self._work_bounds = services.bounds
         self.semantic_owners = ()
         self.row_local = True
         self.copy_inputs = False
@@ -639,23 +647,50 @@ def bind_prompt_adapter(actor, *, services: RuntimeServices, node_id: str) -> No
     coordinator._native_group_journal = True
 
 
+def _resident_prompt_owners(actor):
+    from demiflow.operator_llm.runtime import PromptActor, AsyncOperatorLLMRuntime
+    from .dataflow_managed_http import validate_idle_worker_service
+    if (type(actor) is not PromptActor or type(actor._runtime) is not AsyncOperatorLLMRuntime
+            or getattr(actor, '_resident_prompt_declared', False) is not True
+            or actor.when is not None or actor.environment is not None):
+        raise DataflowError('FENCED', 'Prompt differs from its proved resident declaration')
+    runtime = actor._runtime
+    owners = tuple(runtime._service_owners.values())
+    if (len(owners) > 1 or runtime._service_owners and set(runtime._service_owners) != {actor._prompt.model}
+            or runtime._service_owner is not None and not any(runtime._service_owner is owner for owner in owners)
+            or owners and runtime._service is None):
+        raise DataflowError('FENCED', 'Resident Prompt has a different service owner')
+    for owner in owners:
+        validate_idle_worker_service(owner)
+    return owners
+
+
 async def detach_prompt_work(actor, *, deadline):
     from time import monotonic
 
     runtime = actor._runtime
-    if monotonic() >= deadline:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
         raise DataflowError('DEADLINE_EXCEEDED', 'No time to detach Prompt work')
     # The client closes its real transport and drains its blocking I/O pools
     # before its recovery closures and borrowed journal may be dropped.
-    if runtime._service_owner is not None or runtime._service_owners:
-        raise DataflowError('FENCED', 'Resident Prompt has an unproved managed service owner')
-    for client in runtime._clients.values():
-        await client.aclose()
-    runtime._clients.clear()
-    # A work's named sender cannot travel with a resident Python instance.
-    # Only actual HTTP client exit permits returning its original shares.
-    if runtime._request_sender is not None:
-        await runtime._request_sender.close()
+    _resident_prompt_owners(actor)
+    recovery = runtime.native_recovery
+    if type(recovery) is not RemotePromptRecovery or not recovery.row_local:
+        raise DataflowError('FENCED', 'Resident Prompt lacks its original row-local recovery binding')
+    from demiflow.operator_llm.response_records import drain_records
+    async with asyncio.timeout(remaining):
+        for model, client in tuple(runtime._clients.items()):
+            await client.aclose()
+            del runtime._clients[model]
+        failure = await drain_records(recovery.journal)
+        if failure is not None:
+            raise failure
+        _resident_prompt_owners(actor)
+        # Only actual HTTP client exit permits returning its original shares.
+        if runtime._request_sender is not None:
+            await runtime._request_sender.close()
+        recovery.journal.close()
     runtime._request_sender = None
     runtime.request_gate = None
     runtime._batch_binding = None
@@ -669,10 +704,15 @@ async def rebind_prompt_work(actor, *, spec, services, node_id):
     from demiflow.operator_llm.runtime import InProcessOperatorLLMCoordinator
 
     runtime = actor._runtime
-    if (runtime.native_recovery is not None or runtime._clients or runtime._service_owners
-            or runtime._service_owner is not None or runtime._request_sender is not None
+    owners = _resident_prompt_owners(actor)
+    if (runtime.native_recovery is not None or runtime._clients or runtime._request_sender is not None
             or runtime._batch_binding is not None or runtime.request_gate is not None):
         raise DataflowError('FENCED', 'Resident Prompt still has a previous work binding')
+    from .dataflow_prompt_service import bind_prompt_service
+    from .dataflow_managed_http import rebind_idle_worker_service
+    bind_prompt_service(actor, spec, services=services, node_id=node_id)
+    for owner in owners:
+        rebind_idle_worker_service(owner, runtime._service)
     # The original action/node
     # budget and all request facts still belong to the same journal authority.
     runtime.coordinator = InProcessOperatorLLMCoordinator(runtime.coordinator.max_requests)
@@ -694,6 +734,72 @@ def bind_embedding_adapter(actor, *, services: RuntimeServices, node_id: str) ->
     # The original astart binds actor._journal via recovery.bind_actor(); the
     # per-batch budget flows through native_request_budget -> journal.reserve in
     # one savepoint. Embedding has no Prompt coordinator.
+
+
+async def detach_embedding_work(actor, *, deadline):
+    """Drain the old work while retaining only healthy instance resources."""
+    from time import monotonic
+    from demiflow.embeddings.runtime import EmbeddingActor
+    from demiflow.embeddings.flow_contract import actor_declaration
+    from demiflow.execution.contracts.recovery_contract import document
+    from demiflow.operator_llm.response_records import drain_records
+    from .dataflow_managed_http import validate_idle_worker_service
+
+    if (type(actor) is not EmbeddingActor or not actor._started
+            or type(actor._native_recovery) is not RemoteEmbeddingRecovery
+            or actor._journal_binding is not None
+            or getattr(actor, '_resident_declaration', None) != document(actor_declaration(actor))):
+        raise DataflowError('FENCED', 'Embedding differs from its proved resident declaration')
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise DataflowError('DEADLINE_EXCEEDED', 'No time to detach Embedding work')
+    recovery = actor._native_recovery
+    # Failure leaves the original journal, authorization and owner reachable;
+    # the instance must not enter the healthy resident pool in that case.
+    async with asyncio.timeout(remaining):
+        await recovery.drain(timeout_s=remaining)
+        for pool in (actor._prepare_pool, actor._response_pool, actor._pool):
+            await pool.drain()
+        failure = await drain_records(actor._journal)
+        if failure is not None:
+            raise failure
+        validate_idle_worker_service(actor._owner)
+        if actor._client is None or actor._client.is_closed:
+            raise DataflowError('FENCED', 'Resident Embedding HTTP owner is not healthy')
+        if actor._request_sender is not None:
+            await actor._request_sender.detach_idle()
+        recovery.journal.close()
+    actor._request_sender = actor._native_recovery = actor._journal = actor._diagnostics = None
+    actor.request_gate = None
+    actor._locks.clear()
+    actor._calls = 0
+    if actor._document_reader is not None:
+        actor._document_reader.clear()
+
+
+async def rebind_embedding_work(actor, *, spec, services, node_id):
+    """Install a new work on the same loop without restarting the native owner."""
+    from demiflow.embeddings.runtime import EmbeddingActor
+    from demiflow.services.request_limits import RequestGate
+    from .dataflow_managed_http import bind_worker_service, rebind_idle_worker_service
+    from .model_request_sender import bind_model_request_sender
+    from .request_diagnostics import bind_model_diagnostics
+
+    if (type(actor) is not EmbeddingActor or not actor._started
+            or any(value is not None for value in (actor._native_recovery, actor._journal,
+                actor._request_sender, actor.request_gate, actor._journal_binding))
+            or actor._client is None or actor._client.is_closed):
+        raise DataflowError('FENCED', 'Resident Embedding still has a previous work binding')
+    bind_worker_service(actor, spec, services=services, node_id=node_id)
+    rebind_idle_worker_service(actor._owner, actor.service)
+    bind_embedding_adapter(actor, services=services, node_id=node_id)
+    actor._native_recovery.bind_actor()
+    bind_model_diagnostics(actor, services=services, node_id=node_id)
+    actor.request_gate = RequestGate(actor.concurrency)
+    bind_model_request_sender(actor, spec, services=services, node_id=node_id)
+    if actor._request_sender is not None:
+        await actor._request_sender.start()
+        actor.request_gate = actor._request_sender.adaptive_gate() or actor.request_gate
 
 
 def bind_agent_adapter(actor, *, services: RuntimeServices, node_id: str) -> None:

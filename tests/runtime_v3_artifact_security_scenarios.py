@@ -179,7 +179,9 @@ def _assignment_attacks(execution, assignment, root):
     cross = replace(assignment, sealed=replace(assignment.sealed,
         code_pin_ref=replace(pin_ref, store_id='unrelated-domain')))
     result['worker_cross_domain'] = _rejection(lambda: make_runtime_services(cross,
-        transport=transport, cache=root/'cross-domain-worker'),
+        transport=transport, cache=root/'cross-domain-worker',
+        host_source_domains=next(host.source_domains for host in execution._services.hosts
+                                 if host.host_id == assignment.lease.host_id)),
         code='INVALID_CONTRACT', text='another store domain')
     assert _load_programs(assignment, store=store, bounds=bounds), 'real worker owns no verified programs'
     event = WorkerEvent(schema='demiflow.dataflow_event.v3', kind='progress',

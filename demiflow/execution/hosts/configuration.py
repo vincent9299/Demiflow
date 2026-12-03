@@ -41,20 +41,33 @@ def resource_scope_binding(resources, policy, *, attempt):
             binding['device_authority'] = identity(devices.authority())
     return binding
 
-def driver_resources(action: "RunAction", policy: RuntimePolicy, *, store=None, bounds=None, deadline):
+def driver_resources(action: "RunAction", policy: RuntimePolicy, *, deployment, store=None, bounds=None, deadline):
     from demiflow.resources.manager import ManagerBounds, ResourceManager
     from demiflow.execution.hosts.run_state import RunResourceState
     run = action.context
     from demiflow.resources.capacity import inherited_envelope, _check_deadline
     _check_deadline(deadline, required=True)
+    host = run.worker_host
+    if (deployment is not host.control or host.provider != policy.provider
+            or host.execution_binding != run.execution_binding):
+        raise DataflowError('FENCED', 'Resource provider differs from the original admitted host')
+    from .pipeline_deployment import PipelineWorkerDeployment
+    from .native_deployment import NativeWorkerDeployment
+    if policy.provider == 'ray_core':
+        from .ray_connection import validate_ray_connection
+        validate_ray_connection(deployment)
+    elif policy.provider == 'local':
+        if type(deployment) is not PipelineWorkerDeployment or deployment.provider != 'local':
+            raise DataflowError('FENCED', 'Local provider lacks its original installed deployment')
     if run.resource_envelope != inherited_envelope():
         raise DataflowError('FENCED', 'Run resource envelope differs from the original inherited allocation')
     root = run.directory.with_name(run.directory.name + "-driver-resources")
     state = RunResourceState(run.journal)
     if policy.provider == "native_remote":
         from demiflow.execution.hosts.native_provider import NativeWorkerProvider
-        deployment = getattr(run, '_native_worker_deployment', None)
-        if deployment is None or store is None or bounds is None:
+        if type(deployment) is PipelineWorkerDeployment:
+            deployment = deployment.native
+        if type(deployment) is not NativeWorkerDeployment or store is None or bounds is None:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Native Worker services require a trusted bound deployment')
         topology = getattr(run, '_native_worker_topology', None)
         if topology is None:
@@ -131,12 +144,19 @@ def original_job_resources(run, scope_id):
                         ManagedProcessUnit(units), device_pool=devices), state)
 
 def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactStore,
-                  bounds: Bounds, *, provider=None, deadline_ms) -> tuple[HostDescriptor, ...]:
+                  bounds: Bounds, *, provider=None, deadline_ms,
+                  read_domain_proof, record_domain_proof) -> tuple[HostDescriptor, ...]:
     if type(deadline_ms) is not int or deadline_ms <= 0:
         raise DataflowError('DEADLINE_EXCEEDED', 'Host preparation has no remaining deadline')
+    if not callable(read_domain_proof) or not callable(record_domain_proof):
+        raise DataflowError('INVALID_CONTRACT', 'Host preparation requires original domain fact callbacks')
     deadline = time.monotonic() + deadline_ms / 1000
     run = action.context
-    revision = run.journal.recovery_identity()["platform_revision"]
+    from demiflow.execution.seal.program_identity import platform_identity
+    from .domain_probe import remaining
+    remaining(deadline)
+    revision = platform_identity()
+    remaining(deadline)
     if policy.provider == "local":
         from demiflow.execution.hosts.capacity import local_capacity
         _, capacity = local_capacity()
@@ -148,7 +168,7 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
             logical_resources={key: float(value) for key, value in capacity.items()},
             isolation_capabilities=("cpu-map", "stream")),)
     elif policy.provider == "ray_core":
-        hosts = _ray_hosts(policy, revision, provider=provider)
+        hosts = _ray_hosts(policy, revision, provider=provider, deadline=deadline, bounds=bounds)
     elif policy.provider == "native_remote":
         if provider is None:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Native hosts require prior deployment authentication')
@@ -156,28 +176,147 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
     else:
         raise DataflowError("INVALID_CONTRACT", "unsupported provider: " + str(policy.provider))
     from dataclasses import replace
-    import secrets
-    challenge_bytes = secrets.token_bytes(32)
-    challenge = store.put(iter([challenge_bytes]), max_bytes=len(challenge_bytes),
-                          media_type="application/octet-stream")
+    if (not hosts or len(hosts) > bounds.max_partitions
+            or any(type(host) is not HostDescriptor for host in hosts)
+            or len({host.host_id for host in hosts}) != len(hosts)):
+        raise DataflowError('INVALID_CONTRACT', 'Prepared hosts exceed original unique membership bounds')
+    collector = None
+    if store.reclamation_binding is not None:
+        from .store_capabilities import collector_host_id
+        from .domain_probe import _OriginalCollectorProbe
+        actual = collector_host_id(store.reclamation_binding, deadline=deadline)
+        if not any(host.host_id == actual for host in hosts):
+            descriptor = HostDescriptor(host_id=actual, provider=policy.provider,
+                runtime_revision=revision, store_domains=(store.store_id,),
+                logical_resources={}, isolation_capabilities=())
+            collector = _OriginalCollectorProbe(descriptor, store.reclamation_binding)
     verified = []
     for host in hosts:
-        proof = verify_host_domain(host, store=store, challenge=challenge, bounds=bounds,
-                                   deadline=deadline, provider=provider)
-        from .shared_capability import observe_host_shared_memory
-        shared = observe_host_shared_memory(host, store=store, bounds=bounds,
-                                           deadline=deadline, provider=provider)
-        verified.append(replace(host, shared_memory=shared,
-            online_reclamation_domains=(store.store_id,) if proof.online_reclamation else ()))
+        if host.provider == 'ray_core':
+            from .domain_probe import invoke_probe, request
+            observed = invoke_probe(host, request('runtime', {}, bounds), store=store,
+                                    bounds=bounds, deadline=deadline, provider=provider)
+            value = observed.get('result')
+            if (observed.get('complete') is not True or type(value) is not dict
+                    or set(value) != {'runtime_revision'} or type(value['runtime_revision']) is not str
+                    or len(value['runtime_revision']) != 64
+                    or any(char not in '0123456789abcdef' for char in value['runtime_revision'])):
+                raise DataflowError('CODE_MISMATCH', 'Ray host has no observed installed runtime revision')
+            host = replace(host, runtime_revision=value['runtime_revision'])
+        verified.append(_prepare_host_domain(host, probe=host, store=store, bounds=bounds,
+            deadline=deadline, provider=provider, read_domain_proof=read_domain_proof,
+            record_domain_proof=record_domain_proof, shared_memory=True))
+    if collector is not None:
+        _prepare_host_domain(collector.descriptor, probe=collector, store=store, bounds=bounds,
+            deadline=deadline, provider=provider, read_domain_proof=read_domain_proof,
+            record_domain_proof=record_domain_proof, shared_memory=False)
     return tuple(verified)
 
-def _ray_hosts(policy: RuntimePolicy, revision: str, *, provider=None) -> tuple[HostDescriptor, ...]:
+
+def _prepare_host_domain(host, *, probe, store, bounds, deadline, provider,
+                         read_domain_proof, record_domain_proof, shared_memory):
+    from dataclasses import replace
+    from .domain_probe import remaining
+    remaining(deadline)
+    original = read_domain_proof(host)
+    remaining(deadline)
+    challenge, prior = _original_domain_challenge(host, original, store=store,
+                                                  bounds=bounds, deadline=deadline)
+    proof = verify_host_domain(probe, store=store, challenge=challenge, bounds=bounds,
+                              deadline=deadline, provider=provider)
+    shared = False
+    if shared_memory:
+        from .shared_capability import observe_host_shared_memory
+        shared = observe_host_shared_memory(probe, store=store, bounds=bounds,
+                                           deadline=deadline, provider=provider)
+    if prior is not None and prior != proof:
+        raise DataflowError('FENCED', 'Observed host domain differs from its immutable original proof')
+    host = replace(host, shared_memory=shared,
+        online_reclamation_domains=(store.store_id,) if proof.online_reclamation else ())
+    remaining(deadline)
+    recorded = record_domain_proof(host, challenge, proof)
+    remaining(deadline)
+    if recorded is not None:
+        raise DataflowError('INVALID_CONTRACT', 'Original domain recorder returned another authority')
+    store._preparing_host_challenges.pop(host.host_id, None)
+    return host
+
+
+def _original_domain_challenge(host, original, *, store, bounds, deadline):
+    """Keep an unrecorded challenge through retries; reuse durable original facts."""
+    import secrets
+    from .domain_probe import remaining
+    from ..storage.lease import protocol_identity
+    from ..contracts.dataflow import ArtifactRef
+    remaining(deadline)
+    pending = getattr(store, '_preparing_host_challenges', None)
+    if pending is None:
+        store._preparing_host_challenges = pending = {}
+    prior = None
+    challenge = pending.get(host.host_id)
+    if original is not None:
+        if (type(original) is not tuple or len(original) != 2
+                or type(original[0]) is not ArtifactRef or type(original[1]) is not DomainProof):
+            raise DataflowError('INVALID_CONTRACT', 'Original host domain fact requires its closed typed pair')
+        saved, prior = original
+        with store.file_slots(1):
+            namespace = identity([store.store_id, list(protocol_identity(store.root) or ())])
+        if (saved.store_id != store.store_id or saved.key != saved.digest or saved.size_bytes != 32
+                or saved.media_type != 'application/octet-stream'
+                or prior.host_id != host.host_id or prior.store_id != store.store_id
+                or prior.challenge_digest != saved.digest or prior.namespace_digest != namespace
+                or not prior.durable or challenge is not None and challenge != saved):
+            raise DataflowError('FENCED', 'Original host domain fact differs from its host, root or challenge')
+        challenge = saved
+    if host.host_id not in pending and len(pending) >= bounds.max_partitions + 1:
+        raise DataflowError('BUDGET_EXCEEDED', 'Original host challenges exceed preparation membership')
+    if challenge is None:
+        remaining(deadline)
+        challenge = store.put(iter([secrets.token_bytes(32)]), max_bytes=32,
+                              media_type='application/octet-stream')
+    pending[host.host_id] = challenge
+    remaining(deadline)
+    return challenge, prior
+
+def _ray_nodes(*, deadline, bounds):
+    """Observe Core's node inventory with one bounded original GCS request."""
     from demiflow.execution.hosts.ray_endpoints import require_ray_core
+    from .domain_probe import remaining
     ray = require_ray_core()
     if not ray.is_initialized():
         raise DataflowError("UNSUPPORTED_CAPABILITY", "Ray Core cluster is not initialized")
+    from ray._private.grpc_utils import init_grpc_channel
+    from ray._private.gcs_utils import _GRPC_OPTIONS
+    from ray.core.generated.gcs_service_pb2 import GetAllNodeInfoRequest
+    from ray.core.generated.gcs_service_pb2_grpc import NodeInfoGcsServiceStub
+    from ray.core.generated.gcs_pb2 import GcsNodeInfo
+    import grpc
+    node = ray._private.worker.global_worker.node
+    options = [(key, value) for key, value in _GRPC_OPTIONS if key != 'grpc.max_receive_message_length']
+    options.append(('grpc.max_receive_message_length', min(bounds.max_control_bytes, bounds.max_resident_bytes)))
+    try:
+        with init_grpc_channel(node.gcs_address, options=options) as channel:
+            response = NodeInfoGcsServiceStub(channel).GetAllNodeInfo(
+                GetAllNodeInfoRequest(limit=bounds.max_partitions + 1, state_filter=GcsNodeInfo.ALIVE),
+                timeout=remaining(deadline) / 1000)
+    except grpc.RpcError as error:
+        code = ('DEADLINE_EXCEEDED' if error.code() == grpc.StatusCode.DEADLINE_EXCEEDED else
+                'BUDGET_EXCEEDED' if error.code() == grpc.StatusCode.RESOURCE_EXHAUSTED else 'UNKNOWN_EFFECT')
+        raise DataflowError(code, 'Original Ray node observation did not complete') from error
+    remaining(deadline)
+    if node is not ray._private.worker.global_worker.node:
+        raise DataflowError('FENCED', 'Ray connection changed during host observation')
+    if response.status.code:
+        raise DataflowError('UNKNOWN_EFFECT', 'Original Ray node inventory is unavailable')
+    if len(response.node_info_list) > bounds.max_partitions:
+        raise DataflowError('BUDGET_EXCEEDED', 'Ray host inventory exceeds the original host bound')
+    return tuple({'Alive': item.state == GcsNodeInfo.ALIVE, 'NodeID': item.node_id.hex(),
+                  'Resources': dict(item.resources_total)} for item in response.node_info_list)
+
+
+def _ray_hosts(policy: RuntimePolicy, revision: str, *, provider=None, deadline, bounds) -> tuple[HostDescriptor, ...]:
     hosts = []
-    for node in ray.nodes():
+    for node in _ray_nodes(deadline=deadline, bounds=bounds):
         if not node.get("Alive"):
             continue
         resources = node.get('Resources', {})
@@ -349,9 +488,9 @@ class NativeBudgetGuard:
 
 
 def verify_host_domain(host, *, store, challenge, bounds, deadline=None, deadline_ms=None, provider=None):
-    """Prove actual object access and optional lock capability on the target host."""
+    """Prove target reads, writes and optional locks in the original store."""
     from dataclasses import replace
-    from .domain_probe import invoke_probe, request
+    from .domain_probe import invoke_probe, request, verify_host_write
     from .reclamation import _probe_reclamation_domain
     from ..contracts.dataflow import thaw_json
     if deadline is None:
@@ -362,6 +501,8 @@ def verify_host_domain(host, *, store, challenge, bounds, deadline=None, deadlin
     identifier(host.host_id)
     if store.store_id not in host.store_domains:
         raise DataflowError('INVALID_CONTRACT', 'Host cannot reach the declared store domain')
+    verify_host_write(host, store=store, challenge=challenge, bounds=bounds,
+                      deadline=deadline, provider=provider)
     result = invoke_probe(host, request('read', _ref_dict(challenge), bounds), store=store, bounds=bounds,
                           deadline=deadline, provider=provider, retain_ref=challenge)
     if result.get('complete') is not True or result['result'] != dict(digest=challenge.digest):
@@ -380,7 +521,36 @@ def verify_host_domain(host, *, store, challenge, bounds, deadline=None, deadlin
     return proof
 
 
-from .store_capabilities import store_reclamation_binding
+from .store_capabilities import store_reclamation_binding, external_content_namespace
+
+
+def verify_external_content_domain(host, *, declaration, challenge_ref, store, bounds, deadline, provider=None):
+    """Observe the sealed persistent provider using its original immutable nonce."""
+    from dataclasses import asdict
+    from demiflow.objects import ObjectRef, validate_external_content_declaration
+    from .domain_probe import invoke_probe, request, remaining
+    if type(challenge_ref) is not ObjectRef:
+        raise DataflowError('INVALID_CONTRACT', 'External proof requires its original ObjectRef challenge')
+    try:
+        original = validate_external_content_declaration(declaration)
+    except (TypeError, ValueError) as error:
+        raise DataflowError('INVALID_CONTRACT', 'External proof requires its sealed provider declaration') from error
+    remaining(deadline)
+    with store.file_slots(3):
+        namespace = external_content_namespace(original['store_identity'], deadline=deadline)
+    payload = dict(provider=original['provider'], store_identity=dict(original['store_identity']),
+                   challenge_ref=asdict(challenge_ref))
+    observed = invoke_probe(host, request('external_read', payload, bounds), store=store,
+                            bounds=bounds, deadline=deadline, provider=provider)
+    if (observed.get('complete') is not True or observed.get('result') != {
+            'namespace_digest': namespace, 'challenge_digest': challenge_ref.sha256}):
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Host could not prove the original external content domain')
+    with store.file_slots(3):
+        if external_content_namespace(original['store_identity'], deadline=deadline) != namespace:
+            raise DataflowError('FENCED', 'Driver external root changed during its host proof')
+    remaining(deadline)
+    return DomainProof(host_id=host.host_id, store_id=original['store_identity']['store_id'],
+        challenge_digest=challenge_ref.sha256, namespace_digest=namespace, durable=True)
 
 
 def resolve_data_location(ref: "ArtifactRef", *, host: "HostDescriptor", store: "ArtifactStore") -> DataLocation:

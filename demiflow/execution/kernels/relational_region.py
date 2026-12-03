@@ -8,7 +8,7 @@ of a wide row. Public Record/transport and original ACK formats are unchanged.
 from .join_spool import bind_spool
 from demiflow.operators.join_spool import JoinChain, PARTITIONS
 from demiflow.operators.relational_region import RegionSpool, RowReference, select_offsets, matching_references
-from demiflow.execution.kernels.dataflow import _check_stop, _err, _output_record, RECORD_DOMAIN, _OutputBudget
+from demiflow.execution.kernels.dataflow import _check_stop, _err, _output_record, RECORD_DOMAIN, _OutputBudget, logical_work_record_id
 from demiflow.execution.contracts.record_codec import record_identity as _hash_id
 from demiflow.execution.storage.streams import materialize_row as materialize_row
 
@@ -71,8 +71,8 @@ class RelationalRegionRuntime:
             configurations = [spec.configuration for spec in specs]
             arena = bind_spool(file, self.services, spool_type=RegionSpool,
                 configurations=configurations, counters=self.counters, hydrate_record=hydrate_record,
-                reference_id=lambda index, sequence: _hash_id([
-                    RECORD_DOMAIN, specs[index].configuration['occurrence_id'], 'join', sequence]))
+                reference_id=lambda index, sequence: logical_work_record_id(
+                    self.services, specs[index].configuration['occurrence_id'], 'join', sequence))
             relations = {}
             leaf_sizes = {}
             entries = {(entry.consumer, entry.port): entry for entry in self.plan.inputs}
@@ -146,7 +146,7 @@ class RelationalRegionRuntime:
                             for offset, header in arena.entries(chain):
                                 ref = RowReference(offset, header)
                                 row, schema, materials = arena.hydrate_with_materials(ref)
-                                rid = _hash_id([RECORD_DOMAIN, occurrence, 'join', header[4]])
+                                rid = logical_work_record_id(self.services, occurrence, 'join', header[4])
                                 yield _output_record(rid, {'join_index': header[4]}, row, header[4], self.services,
                                                      schema_ref=schema, material_refs=materials)
             finally:
@@ -175,7 +175,7 @@ class RelationalRegionRuntime:
                         row = arena.hydrate(RowReference(offset, header))
                         keyrow = {key: row[key] for key in keys}
                         del row
-                    rid = _hash_id(['region-sort-v1', self.plan.region_id, offset])
+                    rid = logical_work_record_id(self.services, 'region-sort-v1', self.plan.region_id, offset)
                     yield _output_record(rid, {'join_index': header[4]}, keyrow, offset, self.services)
         window = sort_window(self.services.bounds,key_only=True)
         runs = build_sort_runs(references(), spec=spec, services=self.services, window=window,

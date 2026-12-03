@@ -17,12 +17,16 @@ from .local_boundary import (
 
 from .checkpoint_kinds import CHECKPOINT_EVENTS
 
+MEMORY_COMPLETED_EVENT_SCHEMA = 'demiflow.dataflow_event.v6'
 
-def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch):
+
+def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch, event_schema=None):
     """Cheap closed-shape validation shared by the DTO and its wire codec.
 
     Full nested validation additionally needs the original runtime bounds.
     """
+    if event_schema == MEMORY_COMPLETED_EVENT_SCHEMA and kind != 'checkpoint_completed':
+        raise DataflowError('INVALID_CONTRACT', 'Memory completion schema only carries its completion outcome')
     if kind == 'checkpoint_pressure':
         _digest(work_id)
         _uint(assignment_epoch, positive=True)
@@ -36,6 +40,12 @@ def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch)
     _digest(work_id)
     _uint(assignment_epoch, positive=True)
     if kind == 'checkpoint_completed':
+        if event_schema == MEMORY_COMPLETED_EVENT_SCHEMA:
+            if not isinstance(payload, Mapping) or set(payload) != {'cut_id', 'capture_id', 'completion_digest'}:
+                raise DataflowError('INVALID_CONTRACT', 'Memory completed capture requires its original completion digest')
+            for name in ('cut_id', 'capture_id', 'completion_digest'):
+                _digest(payload[name])
+            return
         if not isinstance(payload, Mapping) or set(payload) != {'cut_id', 'capture_id', 'completion_ref'}:
             raise DataflowError('INVALID_CONTRACT', 'Completed capture requires its original completion reference')
         _digest(payload['cut_id'])
@@ -93,12 +103,14 @@ def decode_checkpoint_captured(event, *, bounds):
 
 def _saved_payload(event, kind, bounds):
     from .dataflow import WorkerEvent
-    if (type(event) is not WorkerEvent or event.schema != 'demiflow.dataflow_event.v4'
+    allowed = (('demiflow.dataflow_event.v4', MEMORY_COMPLETED_EVENT_SCHEMA)
+               if kind == 'checkpoint_completed' else ('demiflow.dataflow_event.v4',))
+    if (type(event) is not WorkerEvent or event.schema not in allowed
             or event.kind != kind or event.payload_ref is not None):
         raise DataflowError('INVALID_CONTRACT', 'Saved capture requires its original inline work event')
     value = _Budget(bounds, durable=False).copy(event.payload)
     validate_checkpoint_event_shape(event.kind, value, work_id=event.work_id,
-                                    assignment_epoch=event.assignment_epoch)
+                                    assignment_epoch=event.assignment_epoch, event_schema=event.schema)
     return value
 
 
@@ -139,6 +151,8 @@ def decode_checkpoint_completed(event, *, bounds):
     """
     from .dataflow_codec import artifact_reference_from_fields
     value = _saved_payload(event, 'checkpoint_completed', bounds)
+    if event.schema == MEMORY_COMPLETED_EVENT_SCHEMA:
+        return value['completion_digest']
     ref = artifact_reference_from_fields(value['completion_ref'])
     if ref.size_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes):
         raise DataflowError('BUDGET_EXCEEDED', 'Completed capture reference exceeds original material bound')
@@ -336,26 +350,20 @@ def validate_checkpoint_capture_owner(command, *, assignment, work, assignment_e
 
 
 def checkpoint_bundle_members(command, *, bounds):
-    """Closed original members for one physical/unit capture, not global rights."""
-    from .chunk_checkpoint import CUT_SCHEMA
-    from .dataflow import WorkCompletion
-    from .chunk_boundary import completed_identity
-    anchor = command.cut.work_specs[command.work_id]
-    owner = command.cut.work_assignments[command.work_id]
-    members = {command.work_id: command.assignment_epoch}
-    if command.cut.schema != CUT_SCHEMA:
-        return members
-    for key, completion in command.cut.handoff_completions.items():
-        work = command.cut.work_specs.get(key)
-        if (type(completion) is not WorkCompletion or work is None
-                or (work.stage_id, work.partition_id) != (anchor.stage_id, anchor.partition_id)
-                or (completion.allocation_id, completion.boot_id) != owner[:2]):
-            continue
-        completed_identity(work, completion, bounds=bounds)
-        if command.cut.work_assignments.get(key) != (completion.allocation_id,
-                completion.boot_id, completion.assignment_epoch):
-            raise DataflowError('FENCED', 'Capture bundle member differs from its original frozen owner')
-        members[key] = completion.assignment_epoch
-    if len(members) > bounds.max_pending_events:
-        raise DataflowError('BUDGET_EXCEEDED', 'Capture bundle exceeds its original membership bound')
-    return members
+    """One original active Worker route; completed cut members stay with 13.
+
+    This is the host's observation/real-release wait set, not the candidate's
+    durable capture membership or the Driver's completed-work save authority.
+    """
+    if (type(command) is not CheckpointCaptureCommand or type(command.cut) is not CutRequest
+            or type(bounds) is not Bounds):
+        raise DataflowError('INVALID_CONTRACT', 'Capture route requires its original decoded command and Bounds')
+    cut = command.cut
+    if (cut.work_specs is None or command.work_id not in cut.work_specs
+            or cut.work_assignments[command.work_id][2] != command.assignment_epoch):
+        raise DataflowError('FENCED', 'Capture route differs from its original work assignment')
+    if command.work_id in cut.handoff_completions:
+        raise DataflowError('FENCED', 'Completed capture belongs to the original Driver saver')
+    if bounds.max_pending_events < 1:
+        raise DataflowError('BUDGET_EXCEEDED', 'Capture route exceeds its original membership bound')
+    return {command.work_id: command.assignment_epoch}

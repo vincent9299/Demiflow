@@ -44,8 +44,8 @@ def publish_training_input(occurrence, proof, *, action, image, services, check_
                 check_stop()
                 yield block
         coordinator.commit(1, outputs={'lance': (sink, blocks())}, position=position)
-    fact = run.journal.latest_execution_commit(scope)
-    if fact['status'] != 'acked' or fact['intent']['position'] != position.to_dict():
+    fact = run.journal.latest_execution_commit(scope, include_pending=False)
+    if fact is None or fact['status'] != 'acked' or fact['intent']['position'] != position.to_dict():
         raise ValueError("Fixed training input lacks its original commit receipt")
     receipt = fact['receipts']['lance']['data']
     if receipt['uri'] != str(destination):

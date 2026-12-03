@@ -108,6 +108,9 @@ class DataflowWorkerExecutor:
         self._checkpoint_released = None
         self._checkpoint_saver = None
         self._checkpoint_retained_bytes = 0
+        self._checkpoint_pump_lock = threading.Lock()
+        self._checkpoint_cleanup = False
+        self._work_service_operation_lock = threading.Lock()
         self._service_stop = False
         self._peer = None
         self._transport = None
@@ -187,6 +190,8 @@ class DataflowWorkerExecutor:
     # ---- identity / event helpers (business or control thread) ----
     def _identity(self):
         assignment = self.assignment
+        if assignment is None:
+            raise _dataflow_error('FENCED', 'Worker identity requires its verified assignment')
         lease = assignment.lease
         from demiflow.execution.contracts.dataflow_codec import runtime_scope_id
         return {
@@ -202,6 +207,8 @@ class DataflowWorkerExecutor:
 
     def _next_operation_id(self, kind):
         with self._control_lock:
+            if type(self._event_sequence) is not int or not 0 <= self._event_sequence < 2**63 - 1:
+                raise _dataflow_error('BUDGET_EXCEEDED', 'Worker operation sequence exhausted its bounded range')
             self._event_sequence += 1
             sequence = self._event_sequence
         assignment = self.assignment
@@ -214,8 +221,10 @@ class DataflowWorkerExecutor:
         work, epoch = (self._work_binding if work_binding is None else work_binding) or (None, None)
         chunk_event = (kind == 'chunk_ready' or work is not None and work.chunk is not None
                        and kind in {'work_finished', 'work_released'})
+        inline_completion = kind == 'checkpoint_completed' and payload is not None and 'completion_digest' in payload
         return df.WorkerEvent(
-            schema=("demiflow.dataflow_event.v5" if chunk_event else
+            schema=("demiflow.dataflow_event.v6" if inline_completion else
+                    "demiflow.dataflow_event.v5" if chunk_event else
                     "demiflow.dataflow_event.v4" if work is not None else _EVENT_SCHEMA), kind=kind,
             operation_id=operation_id or self._next_operation_id(kind),
             run_id=ident["run_id"], attempt=ident["attempt"], fence=ident["fence"],
@@ -239,7 +248,8 @@ class DataflowWorkerExecutor:
         if self._work_binding is None:
             return ()
         work, _ = self._work_binding
-        return (compute_participant_id(work.stage_id, work.partition_id),)
+        return (compute_participant_id(work.stage_id, work.partition_id,
+                work_id=work.work_id if work.chunk is not None else None),)
 
     @property
     def source_splits(self):
@@ -270,12 +280,16 @@ class DataflowWorkerExecutor:
                 raise _dataflow_error("FENCED", "stale boot cannot load assignment",
                                       context={"boot_id": assignment.lease.boot_id})
             self._validate_assignment(assignment)
+            if bound is not None and bound != assignment:
+                raise _dataflow_error('FENCED', 'Assignment differs from its original physical services binding')
+            if self._services.request_bindings != assignment.request_bindings:
+                raise _dataflow_error('FENCED', 'Assignment request bindings differ from the original physical sender')
             self._cache = Path(tempfile.mkdtemp(prefix="demiflow-worker-cache-"))
             try:
                 graph, physical, pin = load_sealed_dataflow(
                     assignment.sealed, action_id=assignment.action_id,
                     store=self._services.store, bounds=self._services.bounds)
-                if physical.chunk_policies and (assignment.schema != 'demiflow.dataflow_assignment.v9'
+                if physical.chunk_policies and (assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')
                         or dict(assignment.chunk_policies) != dict(physical.chunk_policies)):
                     raise _dataflow_error('FENCED', 'Chunk activation differs from the original sealed domain')
                 sealed = assignment.sealed
@@ -411,9 +425,14 @@ class DataflowWorkerExecutor:
         self._execution_ports = {key: value for key, value in self._execution_ports.items() if key in live}
 
     def _validate_assignment(self, assignment):
-        if assignment.schema not in ("demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4",
-                                      "demiflow.dataflow_assignment.v5", "demiflow.dataflow_assignment.v6", "demiflow.dataflow_assignment.v7", "demiflow.dataflow_assignment.v8", "demiflow.dataflow_assignment.v9"):
-            raise _dataflow_error("INVALID_CONTRACT", "unsupported assignment schema")
+        from demiflow.execution.contracts.dataflow import WorkerAssignment
+        from demiflow.execution.contracts.dataflow_codec import validate_dataflow_record
+        if type(assignment) is not WorkerAssignment:
+            raise _dataflow_error('INVALID_CONTRACT', 'Worker load requires its original typed assignment')
+        # The neutral contract owns published versions and their required
+        # fields, including v10's explicit RequestBindings. A second list here
+        # drifts from the actual producer and cannot validate missing authority.
+        validate_dataflow_record(assignment, type_name='WorkerAssignment', bounds=assignment.bounds)
         if not assignment.stages:
             raise _dataflow_error("INVALID_CONTRACT", "assignment has no stages")
         if not assignment.lease.partition_ids:
@@ -519,7 +538,7 @@ class DataflowWorkerExecutor:
         from demiflow.execution.contracts.chunk_restore import MEDIA, decode_chunk_restore
         if ref.media_type == MEDIA and (ref != self._work_restore_ref
                 or self._work_binding != (work, services.assignment_epoch)
-                or services.work != work or self.assignment.schema != 'demiflow.dataflow_assignment.v9'):
+                or services.work != work or self.assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')):
             raise _dataflow_error('FENCED', 'Chunk restore lacks its current registered work reference')
         raw = b''.join(read_sealed_chunks(services.store, ref, media_type=ref.media_type,
                                           max_bytes=services.bounds.max_control_bytes))
@@ -548,7 +567,8 @@ class DataflowWorkerExecutor:
             self._restored_boundary, _ = read_saved_boundary(contribution, work=work,
                 graph=self._graph, physical=self._physical, store=services.store, bounds=services.bounds)
         channel_refs = {key: ArtifactRef(**dict(value)) for key, value in contribution.channels.items()}
-        self._channels = restore_channels(self._input_specs + self._output_specs, channel_refs, services=services)
+        self._channels = restore_channels(tuple(spec for spec in self._input_specs + self._output_specs
+            if spec.chunk_domain_id is None), channel_refs, services=services)
         self._restored_cursors = {cursor.split_id: cursor for cursor in contribution.sources}
         self._restored_states = dict(contribution.operator_states)
         from demiflow.execution.contracts.recovery_contract import identity
@@ -660,8 +680,8 @@ class DataflowWorkerExecutor:
                         reader = open_source_reader(snapshot, split, cursor=cursor, services=services, **options)
                     self._readers[split.split_id] = reader
             if self._channels is None:
-                self._channels = open_channels(self._input_specs + self._output_specs,
-                                               services=self._services)
+                self._channels = open_channels(tuple(spec for spec in self._input_specs + self._output_specs
+                    if spec.chunk_domain_id is None), services=self._services)
             self._check_finite_stop()
             from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
             runner = WorkerGraphRunner(self)
@@ -768,13 +788,14 @@ class DataflowWorkerExecutor:
         from ..contracts.dataflow import WorkerAssignment
         assignment = getattr(self, 'assignment', None)
         physical = getattr(self, '_physical', None)
-        if (type(assignment) is not WorkerAssignment or assignment.schema != 'demiflow.dataflow_assignment.v9'
+        if (type(assignment) is not WorkerAssignment or assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')
                 or physical is None or dict(assignment.chunk_policies) != dict(physical.chunk_policies)
                 or work.stage_id != assignment.lease.stage_id
                 or work.partition_id not in assignment.lease.partition_ids):
             raise _dataflow_error('FENCED', 'Chunk work lacks its original loaded physical assignment')
         return validate_chunk_work(work, action_id=assignment.action_id, plan_revision=assignment.plan_revision,
-            stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies)
+            stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies,
+            bounds=assignment.bounds)
 
     def start_work(self, work, *, assignment_epoch, restore_ref=None):
         """Occupy the original slot before constructing this work's private execution."""
@@ -1003,7 +1024,7 @@ class DataflowWorkerExecutor:
         from dataclasses import replace
         from demiflow.execution.contracts.chunk_checkpoint import CUT_SCHEMA
         if command.cut.schema == CUT_SCHEMA and command.work_id in command.cut.handoff_completions:
-            return self._request_completed_material_capture(command)
+            raise _dataflow_error('FENCED', 'Completed chunk material belongs to its admitted driver save slot')
         completed = None
         with self._work_condition:
             previous = self._checkpoint_completed
@@ -1059,10 +1080,24 @@ class DataflowWorkerExecutor:
 
     def _emit_checkpoint_completed(self, command, work, ref):
         from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields
+        from demiflow.execution.contracts.dataflow import WorkCompletion
+        payload = dict(cut_id=command.cut.cut_id, capture_id=command.capture_id)
+        if type(ref) is WorkCompletion:
+            from demiflow.execution.contracts.chunk_boundary import completed_identity
+            digest = completed_identity(work, ref, bounds=self._instance_services.bounds)
+            assignment = self.assignment
+            if (tuple(getattr(ref, key) for key in ('run_id', 'action_id', 'attempt', 'fence',
+                    'plan_id', 'plan_revision', 'allocation_id', 'boot_id', 'assignment_epoch')) != (
+                    assignment.run_id, assignment.action_id, assignment.attempt, assignment.fence,
+                    assignment.plan_id, assignment.plan_revision, assignment.lease.allocation_id,
+                    assignment.lease.boot_id, command.assignment_epoch)
+                    or self._physical.chunk_policies[work.chunk.domain_id].handoff_mode != 'memory_incremental'):
+                raise _dataflow_error('FENCED', 'Completed capture notice changed its original physical work')
+            payload['completion_digest'] = digest
+        else:
+            payload['completion_ref'] = artifact_reference_fields(ref)
         self._mailbox.send(self._event('checkpoint_completed',
-            work_binding=(work, command.assignment_epoch),
-            payload=dict(cut_id=command.cut.cut_id, capture_id=command.capture_id,
-                         completion_ref=artifact_reference_fields(ref))))
+            work_binding=(work, command.assignment_epoch), payload=payload))
 
     def _publish_checkpoint_work_completion(self, binding, ref):
         """Reply only after original completion material is actually retained."""
@@ -1073,6 +1108,8 @@ class DataflowWorkerExecutor:
             command, work = waiting
             if (work, command.assignment_epoch) != binding:
                 raise _dataflow_error('FENCED', 'Natural completion changed its waiting capture owner')
+            if self._checkpoint_handle is not None or self._checkpoint_command is not None:
+                raise _dataflow_error('FENCED', 'Active capture already owns the original save outcome')
             completed = command, work, ref
             self._checkpoint_completed = completed
             self._checkpoint_completion_waiter = None
@@ -1109,7 +1146,7 @@ class DataflowWorkerExecutor:
             window = getattr(runner, '_checkpoint_window', None)
             if window is not None:
                 window.capture(command.cut.cut_id, safe_pending=True)
-        self._emit_checkpoint_captured_bundle(handle)
+        self._emit_checkpoint_captured(handle)
         self._checkpoint_submitted_generation = self._checkpoint_generation
         self._checkpoint_submitted_memory = self._checkpoint_memory_generation
         with self._work_condition:
@@ -1120,41 +1157,10 @@ class DataflowWorkerExecutor:
         runner.captured_progress()
         return True
 
-    def _emit_checkpoint_captured_bundle(self, handle):
-        for member in (handle, *handle.completed_handles):
-            self._mailbox.send(self._event('checkpoint_captured', work_binding=member.work_binding,
-                payload=dict(cut_id=member.command.cut.cut_id, capture_id=member.command.capture_id,
-                    boundary_digest=member.boundary_digest, output_frontier=member.output_frontier())))
-
-    def _request_completed_material_capture(self, command):
-        from dataclasses import replace
-        from .chunk_completed_capture import capture_completed, attach_completed
-        from .snapshot import CheckpointSaver
-        with self._work_condition:
-            if self._cancel_event.is_set() or self._closed or self._storage_pause is not None:
-                raise _dataflow_error('FENCED', 'Physical Worker stopped completed-material capture admission')
-            old = self._checkpoint_command
-            if old is not None:
-                if replace(command, deadline_ms=old[0].deadline_ms) != old[0]:
-                    raise _dataflow_error('CAPACITY_PENDING', 'Physical Worker already owns another capture')
-                return
-            deadline = time.monotonic() + command.deadline_ms / 1000
-            handle = capture_completed(self, command, deadline=deadline)
-            try:
-                handle = attach_completed(self, handle)
-                self._frame_workspace.hold_capture(command.capture_id, handle.retained_bytes)
-            except BaseException:
-                handle.close_roots()
-                handle.services.store.close()
-                raise
-            self._checkpoint_command = command, deadline
-            self._checkpoint_handle = handle
-            self._checkpoint_retained_bytes = handle.retained_bytes
-            self._checkpoint_waiting = self._checkpoint_saved = False
-            if self._checkpoint_saver is None:
-                self._checkpoint_saver = CheckpointSaver(self._wake_checkpoint)
-            self._emit_checkpoint_captured_bundle(handle)
-            self._checkpoint_saver.submit(handle)
+    def _emit_checkpoint_captured(self, handle):
+        self._mailbox.send(self._event('checkpoint_captured', work_binding=handle.work_binding,
+            payload=dict(cut_id=handle.command.cut.cut_id, capture_id=handle.command.capture_id,
+                boundary_digest=handle.boundary_digest, output_frontier=handle.output_frontier())))
 
     def _receive_checkpoint_frontier(self, value):
         from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_frontier_command
@@ -1233,8 +1239,7 @@ class DataflowWorkerExecutor:
             raise _dataflow_error('CAPACITY_PENDING', 'Checkpoint handle still owns an actual save call')
         # Keep only the already bounded original identities for notification
         # retries. No released handle or material becomes a second authority.
-        released_members = tuple((member.command, member.work)
-                                 for member in (handle, *handle.completed_handles))
+        released_members = ((handle.command, handle.work),)
         handle.close_roots()
         handle.services.store.close()
         self._frame_workspace.release_capture(handle.command.capture_id)
@@ -1251,6 +1256,11 @@ class DataflowWorkerExecutor:
             self._emit_checkpoint_released(command, work)
 
     def _pump_checkpoint(self):
+        with self._checkpoint_pump_lock:
+            if not self._checkpoint_cleanup:
+                self._pump_checkpoint_locked()
+
+    def _pump_checkpoint_locked(self):
         with self._control_lock:
             accepted = self._checkpoint_command
             if accepted is not None and not self._checkpoint_saved and time.monotonic() >= accepted[1]:
@@ -1269,18 +1279,15 @@ class DataflowWorkerExecutor:
                     raise error
             else:
                 from demiflow.execution.contracts.dataflow_codec import encode_wire
-                members = (handle, *handle.completed_handles)
-                contributions = contribution if type(contribution) is tuple else (contribution,)
-                if len(contributions) != len(members):
-                    raise _dataflow_error('FENCED', 'Original saver changed its fixed unit membership')
-                # All writes have actually returned through their finally blocks.
-                self._snapshot_contributions[handle.command.cut.cut_id] = contributions[0]
+                from demiflow.execution.contracts.dataflow import CutContribution
+                if type(contribution) is not CutContribution:
+                    raise _dataflow_error('FENCED', 'Original saver must return one active-work contribution')
+                raw = encode_wire(contribution, type_name='CutContribution', bounds=handle.services.bounds)
+                self._snapshot_contributions[handle.command.cut.cut_id] = contribution
                 self._checkpoint_saved = True
-                for member, value in zip(members, contributions):
-                    raw = encode_wire(value, type_name='CutContribution', bounds=member.services.bounds)
-                    self._mailbox.send(self._event('checkpoint_saved', work_binding=member.work_binding,
-                        payload=dict(cut_id=member.command.cut.cut_id, capture_id=member.command.capture_id,
-                            boundary_digest=member.boundary_digest, contribution_wire=raw.decode())))
+                self._mailbox.send(self._event('checkpoint_saved', work_binding=handle.work_binding,
+                    payload=dict(cut_id=handle.command.cut.cut_id, capture_id=handle.command.capture_id,
+                        boundary_digest=handle.boundary_digest, contribution_wire=raw.decode())))
                 self._checkpoint_waiting = False
             with self._work_condition:
                 self._work_condition.notify_all()
@@ -1302,7 +1309,7 @@ class DataflowWorkerExecutor:
                 slots = self._execution_slots
                 due = slots.next_wakeup() if slots is not None else None
                 accepted = self._checkpoint_command
-                if accepted is not None and not self._checkpoint_saved:
+                if accepted is not None and not self._checkpoint_saved and not self._checkpoint_cleanup:
                     due = accepted[1] if due is None else min(due, accepted[1])
                 with self._work_condition:
                     self._work_condition.wait_for(
@@ -1327,13 +1334,16 @@ class DataflowWorkerExecutor:
                 if pending is None or self._storage_pause is not None:
                     self._pump_execution_control()
                     continue
-                kind, args = pending[:2]
-                if kind == 'assign_work':
-                    work, epoch, restore_ref = args
-                    self.start_work(work, assignment_epoch=epoch, restore_ref=restore_ref)
-                else:
-                    work_id, epoch, completion_ref = args
-                    self.finish_work(work_id, assignment_epoch=epoch, completion_ref=completion_ref)
+                with self._work_service_operation_lock:
+                    if self._cancel_event.is_set():
+                        continue
+                    kind, args = pending[:2]
+                    if kind == 'assign_work':
+                        work, epoch, restore_ref = args
+                        self.start_work(work, assignment_epoch=epoch, restore_ref=restore_ref)
+                    else:
+                        work_id, epoch, completion_ref = args
+                        self.finish_work(work_id, assignment_epoch=epoch, completion_ref=completion_ref)
         except BaseException as error:
             with self._work_condition:
                 binding = self._work_binding
@@ -1577,10 +1587,6 @@ class DataflowWorkerExecutor:
                     if self._checkpoint_receipt_prefix not in (None, command['next_prefix']):
                         raise _dataflow_error('FENCED', 'Repeated receipt changed its confirmed prefix')
                     self._checkpoint_receipt_prefix = command['next_prefix']
-                    if handle.completed_material is not None:
-                        self._request_checkpoint_release(handle.command.cut.cut_id, command['commit_id'])
-                        self._snapshot_contributions.pop(handle.command.cut.cut_id, None)
-                        return
                 elif released is not None and command['capture_id'] == released[0].capture_id:
                     old, work, commit, prefix, released_members = released
                     if (command.get('cut_id'), command.get('work_id'), command.get('assignment_epoch'),
@@ -1812,14 +1818,20 @@ class DataflowWorkerExecutor:
     def step(self, *, max_records, deadline_ms):
         # Control may cancel while a business call runs; never hold its lock
         # across user code, and never read input before activation/after cancel.
+        if (type(max_records) is not int or not 0 < max_records < 2**63
+                or type(deadline_ms) is not int or not 0 < deadline_ms < 2**63):
+            raise _dataflow_error('INVALID_CONTRACT', 'Worker step requires bounded positive limits')
         with self._control_lock:
-            if self._state not in ('started', 'draining') or not hasattr(self, '_runner'):
-                raise _dataflow_error('FENCED', 'business step requires activation')
             if self._cancel_event.is_set():
+                raise _dataflow_error('CANCELLED', 'business execution cancelled')
+            if self._state not in ('loaded', 'restored', 'started', 'draining'):
+                raise _dataflow_error('FENCED', 'business step requires activation')
+            runner = getattr(self, '_runner', None)
+            if runner is None or self._work_binding is None:
+                if self._work_start_thread is None:
+                    raise _dataflow_error('FENCED', 'business step requires physical assignment')
                 from demiflow.execution.contracts.dataflow import WorkerStep
-                return WorkerStep(processed=0, blocked=False, end_of_input=True, events=())
-            runner = self._runner
-        pass
+                return WorkerStep(processed=0, blocked=True, end_of_input=False, events=())
         with source_run_scope(self._source_run):
             return runner.step(max_records=max_records, deadline_ms=deadline_ms)
 
@@ -1872,7 +1884,7 @@ class DataflowWorkerExecutor:
 
     # ---- B009 cancel ----
     def cancel(self, reason: str, *, deadline_ms: int) -> None:
-        if deadline_ms <= 0:
+        if type(deadline_ms) is not int or not 0 < deadline_ms < 2**63:
             raise _dataflow_error("INVALID_CONTRACT", "cancel deadline must be positive")
         with self._control_lock:
             if self._closed:
@@ -1937,37 +1949,40 @@ class DataflowWorkerExecutor:
     def _close_physical_resources(self, *, deadline, starter, actual_cancel):
         if self._execution_slots is not None:
             self._execution_slots.close_admission()
+        # Startup/release may still be installing or retiring private owners.
+        # Cancellation prevents another operation after this actual handoff;
+        # the same service thread stays alive for transport cleanup below.
+        if not self._work_service_operation_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise _dataflow_error('DEADLINE_EXCEEDED', 'Work startup or release still owns its original resources')
+        self._work_service_operation_lock.release()
         if hasattr(self, '_runner'):
             self._runner.close(deadline=deadline)
         if self._checkpoint_saver is not None:
             self._checkpoint_saver.stop(deadline=deadline)
-        # A cancelled/failed service pump may already have exited before it
-        # consumes the saver's final result. Join both original threads before
-        # cleanup takes that result; waiting for busy=False first would wait on
-        # a consumer that no longer exists. No contribution/ACK is synthesized.
-        with self._work_condition:
-            self._service_stop = True
-            self._work_condition.notify_all()
-        if starter is not None and starter is not threading.current_thread():
-            starter.join(timeout=max(0, deadline - time.monotonic()))
-            if starter.is_alive():
-                phase = 'service' if hasattr(self, '_runner') else 'startup'
-                raise _dataflow_error('DEADLINE_EXCEEDED', f'Work {phase} still owns its original resources')
-        if self._checkpoint_saver is not None:
-            self._checkpoint_saver.discard_stopped_completion()
-        if hasattr(self, "_runner"):
-            self._runner.close(deadline=deadline)
-        handle = self._checkpoint_handle
-        if handle is not None:
-            handle.close_roots()
-            handle.services.store.close()
-            self._frame_workspace.release_capture(handle.command.capture_id)
-            self._checkpoint_handle = None
-            self._checkpoint_retained_bytes = 0
+        errors = []
+        if not self._checkpoint_pump_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise _dataflow_error('DEADLINE_EXCEEDED', 'Checkpoint control still owns its original capture')
+        try:
+            # Actual saver exit was proved above. Serialize with the original
+            # completion consumer before retiring capture roots, while leaving
+            # transport ACK/release processing on the service thread alive.
+            self._checkpoint_cleanup = True
+            handle = self._checkpoint_handle
+            if handle is not None:
+                try:
+                    handle.close_roots()
+                    handle.services.store.close()
+                    self._frame_workspace.release_capture(handle.command.capture_id)
+                except BaseException as exc:
+                    errors.append(exc)
+                else:
+                    self._checkpoint_handle = self._checkpoint_command = None
+                    self._checkpoint_retained_bytes = 0
+        finally:
+            self._checkpoint_pump_lock.release()
         from demiflow.execution.exchange.dataflow_channels import close_channels
         with self._control_lock:
             self._admit_open = False
-        errors = []
         if self._channels is not None:
             try:
                 close_channels(self._channels, reason=self._cancel_reason or "closed",
@@ -1988,13 +2003,16 @@ class DataflowWorkerExecutor:
                 errors.append(exc)
             else:
                 self._kernels.pop(key, None)
-        try:
-            self._instance_pool.close(deadline=deadline)
-        except BaseException as exc:
-            self._pool_close_failure = exc
-            errors.append(exc)
-        else:
-            self._pool_close_failure = None
+        # A failed kernel still owns its adapter detach. Do not bypass that
+        # responsibility by closing its active pooled instance a second way.
+        if not self._kernels:
+            try:
+                self._instance_pool.close(deadline=deadline)
+            except BaseException as exc:
+                self._pool_close_failure = exc
+                errors.append(exc)
+            else:
+                self._pool_close_failure = None
         for split_id, reader in list(self._readers.items()):
             try:
                 view = getattr(self, '_source_run', None) or source_run_view(self._services)
@@ -2017,16 +2035,33 @@ class DataflowWorkerExecutor:
             # A real late view can still release through this mailbox/store.
             # Do not turn a failed first Drain into a successful second Drain.
             raise BaseExceptionGroup("worker cleanup failed", errors)
+        # Only actual peer drain and private-owner exit permit stopping the
+        # original cleanup pump. Failed attempts retain it for late releases.
+        with self._work_condition:
+            self._service_stop = True
+            self._work_condition.notify_all()
+        if starter is not None and starter is not threading.current_thread():
+            starter.join(timeout=max(0, deadline - time.monotonic()))
+            if starter.is_alive():
+                raise _dataflow_error('DEADLINE_EXCEEDED', 'Work service still owns its original resources')
+        if self._checkpoint_saver is not None:
+            self._checkpoint_saver.discard_stopped_completion()
         retained = len(_canonical({'final_transport_acks': self._final_transport_acks}).encode('utf-8'))
         final_acks = self._mailbox.take_transport_acks(
             max_bytes=self._instance_services.bounds.max_control_bytes - retained - 1024)
         self._final_transport_acks += final_acks
+        stores = (self._services.store,) if self._instance_store is self._services.store else (
+            self._services.store, self._instance_store)
+        for store in stores:
+            close_store = getattr(store, 'close', None)
+            if close_store is not None:
+                try:
+                    close_store()
+                except BaseException as exc:
+                    errors.append(exc)
+        if errors:
+            raise BaseExceptionGroup('worker store cleanup failed', errors)
         self._cleanup_cache()
-        close_store = getattr(self._services.store, 'close', None)
-        if close_store is not None:
-            close_store()
-        if self._instance_store is not self._services.store:
-            self._instance_store.close()
         if self._owned_services_cache is not None:
             shutil.rmtree(self._owned_services_cache, ignore_errors=True)
             self._owned_services_cache = None

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import Mapping, NamedTuple
+from types import MappingProxyType
 
 from ..data.plan import LogicalOp
 from ..execution.contracts.dataflow import Bounds
@@ -28,6 +29,185 @@ from ..resources.contracts import ResourceProfile
 
 def _error(code: str, message: str) -> DataflowError:
     return DataflowError(code, message, context={})
+
+
+def complete_input_bounds(graph, occurrence, snapshots, splits, *, bounds, policy):
+    """Prove every finite input from original closed range membership, or None.
+
+    Counts are complete worst-case per consumer, even for hash/rebalance
+    routing. No average, source estimate or unknown callback supplies a bound.
+    This is only an input fact: the actual kernel/spool owner still proves its
+    simultaneous retention, codec and finish work inside the original grant.
+    """
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    node = nodes.get(occurrence)
+    if node is None or not node.kernel.inputs or any(
+            port.requirement != 'finite_complete' for port in node.kernel.inputs):
+        return None
+    sources = {snapshot.source_id: snapshot for snapshot in snapshots}
+    if len(sources) != len(snapshots):
+        raise _error('INVALID_CONTRACT', 'Complete input repeats an original source snapshot')
+    edges = [edge for edge in graph.edges if edge.consumer == occurrence]
+    inputs = {edge.input_port: edge.producer for edge in edges}
+    if len(inputs) != len(edges) or set(inputs) != {port.name for port in node.kernel.inputs}:
+        return None
+    from demiflow.execution.compiler_support.capabilities import closed_range_record_bounds
+    proved = {}
+    for port, producer in inputs.items():
+        source, snapshot = nodes.get(producer), sources.get(producer)
+        if (source is None or source.kind != 'source' or source.kernel.kind != 'range'
+                or snapshot is None or snapshot.kind != 'range' or not snapshot.finite
+                or snapshot.replay != 'seek' or snapshot.manifest_ref is not None):
+            return None
+        count = snapshot.immutable_identity.get('count')
+        if (type(count) is not int or not 0 <= count < 2**63
+                or source.kernel.configuration.get('count') != count):
+            return None
+        parts = [part for part in splits if part.source_id == producer]
+        if not parts or len(parts) > bounds.max_partitions or len({p.split_id for p in parts}) != len(parts):
+            return None
+        if any(set(part.locator) != {'partition', 'start', 'end'}
+               or set(part.start_cursor) != {'next'}
+               or any(type(value) is not int for value in (*part.locator.values(), part.start_cursor['next']))
+               for part in parts):
+            return None
+        ordered = sorted(parts, key=lambda part: part.locator['partition'])
+        cursor = 0
+        for index, part in enumerate(ordered):
+            locator = part.locator
+            if (locator['partition'] != index or locator['start'] != cursor
+                    or part.start_cursor['next'] != cursor or not cursor <= locator['end'] <= count
+                    or locator['end'] == cursor and (count != 0 or len(parts) != 1)):
+                return None
+            cursor = locator['end']
+        if cursor != count:
+            return None
+        sizes = closed_range_record_bounds(snapshot, bounds=bounds, policy=policy)
+        if sizes is None:
+            return None
+        record, material, payload = sizes
+        proved[port] = MappingProxyType(dict(rows=count, record_bytes=record,
+                                             material_bytes=material, payload_bytes=payload))
+    return MappingProxyType(proved)
+
+
+def complete_input_residency(graph, occurrence, stage, snapshots, splits, *, bounds, policy):
+    """Prove the full input and finish work inside this exact sealed grant.
+
+    The original Worker subtracts task-load and resident-instance costs before
+    splitting its finite input windows. This query uses that same working
+    grant; neither source bounds nor a returned proof grant more resources.
+    """
+    if occurrence not in stage.occurrences:
+        raise _error('INVALID_CONTRACT', 'Finite input must use its original stage owner')
+    inputs = complete_input_bounds(graph, occurrence, snapshots, splits, bounds=bounds, policy=policy)
+    if inputs is None:
+        return None
+    kernel = next(node.kernel for node in graph.nodes if node.occurrence_id == occurrence)
+    selected = (stage.kernel_memory_bytes or {}).get(occurrence, kernel.profile.requests['memory_bytes'])
+    return _finite_input_kernel_proof(kernel, inputs, selected, bounds=bounds, policy=policy)
+
+
+def _finite_input_kernel_proof(kernel, inputs, selected, *, bounds, policy):
+    kernel = kernel.with_memory_bytes(selected, sealed_bounds=bounds)
+    costs = tuple(kernel.configuration.get(name, 0) for name in ('task_load_bytes', 'instance_resident_bytes'))
+    if (any(type(cost) is not int or not 0 <= cost < 2**63 for cost in costs)
+            or sum(costs) >= selected):
+        raise _error('INVALID_CONTRACT', 'Finite input has no original positive working grant')
+    working = selected - sum(costs)
+    from demiflow.execution.compiler_support.capabilities import finite_input_residency
+    proof = finite_input_residency(kernel, input_bounds=inputs, bounds=bounds,
+                                   memory_bytes=working, policy=policy)
+    if proof is None:
+        return None
+    if (not isinstance(proof, Mapping) or set(proof) != {'resident_bytes', 'storage_bytes'}
+            or any(type(value) is not int or not 0 <= value < 2**63 for value in proof.values())
+            or not 0 < proof['resident_bytes'] <= working):
+        raise _error('INVALID_CONTRACT', 'Finite input owner returned an invalid residency proof')
+    # No independent kernel-spool storage grant exists on the first candidate.
+    # Original durable producer quotas cannot be spent a second time here.
+    return proof if proof['storage_bytes'] == 0 else None
+
+
+def complete_input_floor_graph(graph, floor_graph, snapshots, splits, *, bounds, policy):
+    """Find a proved finite-input floor within each original preferred grant.
+
+    Each bounded trial asks the real kernel owner. The existing physical
+    solver and slack allocator then place the whole cohort using these floors.
+    A larger complete input never increases an explicit/preferred ceiling.
+    """
+    declared = {node.occurrence_id: node.kernel for node in graph.nodes}
+    nodes, eligible = [], set()
+    for node in floor_graph.nodes:
+        kernel = declared[node.occurrence_id]
+        inputs = complete_input_bounds(graph, node.occurrence_id, snapshots, splits,
+                                       bounds=bounds, policy=policy)
+        if inputs is not None:
+            selected = node.kernel.profile.requests['memory_bytes']
+            maximum = kernel.profile.requests['memory_bytes']
+            while selected <= maximum:
+                try:
+                    proof = _finite_input_kernel_proof(kernel, inputs, selected, bounds=bounds, policy=policy)
+                except DataflowError as error:
+                    if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+                        raise
+                    proof = None
+                if proof is not None:
+                    node = replace(node, kernel=kernel.with_memory_bytes(selected, sealed_bounds=bounds))
+                    eligible.add(node.occurrence_id)
+                    break
+                if selected == maximum:
+                    break
+                selected = min(maximum, 2 * selected)
+        nodes.append(node)
+    return replace(floor_graph, nodes=tuple(nodes)), frozenset(eligible)
+
+
+def bind_finite_algorithm_floor(kernel, *, bounds):
+    """Keep the original sort algorithm minimum inside its real E window.
+
+    This necessary startup floor proves neither complete input residency nor
+    arbitrary row decoding. The original algorithm and spool owners supply
+    both rules; the compiler only finds their compatible total request.
+    """
+    if kernel.kind != 'SortOp' or not kernel.configuration.get('wide_body_refs'):
+        return kernel
+    from demiflow.operators.ordering import sort_workspace_floor
+    from demiflow.execution.kernels.operator import finite_spool_windows
+    floor = sort_workspace_floor(bounds)
+    costs = tuple(kernel.configuration.get(name, 0) for name in ('task_load_bytes', 'instance_resident_bytes'))
+    if any(type(cost) is not int or not 0 <= cost < 2**63 for cost in costs):
+        raise _error('INVALID_CONTRACT', 'Finite algorithm has invalid fixed memory costs')
+    fixed = sum(costs)
+
+    def fits(total):
+        if total <= fixed:
+            return False
+        try:
+            windows = finite_spool_windows(kernel, bounds=bounds, memory_bytes=total - fixed)
+        except DataflowError as error:
+            if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+                raise
+            return False
+        return windows['execution_bytes'] >= floor
+
+    preferred = kernel.profile.requests['memory_bytes']
+    low, high = fixed + 1, bounds.max_resident_bytes
+    if not fits(high):
+        raise _error('RESOURCE_INFEASIBLE', 'Sort finite windows cannot fit the original memory bound')
+    while low < high:
+        middle = (low + high) // 2
+        if fits(middle):
+            high = middle
+        else:
+            low = middle + 1
+    # A necessary default request can exceed the old codec preference. Actual
+    # host/run admission still happens in the same physical residency solver.
+    profile = replace(kernel.profile, requests={**kernel.profile.requests,
+                                               'memory_bytes': max(preferred, low)})
+    from demiflow.execution.contracts.dataflow import thaw_json
+    return replace(kernel, profile=profile, configuration={**thaw_json(kernel.configuration),
+        'codec_min_bytes': max(kernel.configuration.get('codec_min_bytes', 0), low)})
 
 
 class CodecWindow(NamedTuple):
@@ -333,6 +513,7 @@ def codec_window(kernel, operation, bounds, *, explicit_limits=frozenset()):
         call_output = bounds.max_row_bytes if growth is None else min(bounds.max_row_bytes, growth)
         minimum -= calls * (bounds.max_batch_bytes + bounds.max_row_bytes) - (
             call_input + call_output + bounds.max_batch_bytes)
+    minimum = max(minimum, kernel.configuration.get('codec_min_bytes', minimum))
     if not matches:
         return None  # Native models, reducers and other specialized grants retain their authority.
     target = kernel.profile.requests['memory_bytes']
@@ -404,7 +585,8 @@ def minimum_workspace_graph(graph, bounds, *, allow_measured_terminal=False, mea
     return replace(graph, nodes=tuple(nodes))
 
 
-def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bounds, source_domains=None):
+def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bounds, source_domains=None,
+                             source_snapshots=()):
     """Expand optional codec capacity inside each selected co-resident group.
 
     A worker in a phased group need not share its slack with unrelated phases.
@@ -445,7 +627,8 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
                 values[occ] = target - minimum
         extras[stage.stage_id] = values
 
-    from .dataflow_place import _source_hosts, _isolation_tokens
+    from .dataflow_place import _source_hosts, _isolation_tokens, _resident_replicas, _source_widths
+    source_widths = _source_widths(stages, source_snapshots)
     eligible_hosts = {}
     for stage in stages:
         eligible = tuple(host for host in _source_hosts(hosts, stage.occurrences, source_domains)
@@ -463,8 +646,8 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
     for ids in residency.simultaneous_groups:
         group = [by_id[name] for name in ids]
         def replicas(stage):
-            count = min(len(stage.partitions), stage.replica_target)
-            if len(group) > 1 and count != len(stage.partitions):
+            count = _resident_replicas(stage, group, source_widths=source_widths)
+            if count != min(len(stage.partitions), stage.replica_target):
                 raise _error('INVALID_CONTRACT', 'Whole codec slack requires finalized actual replica targets')
             return count
         footprint = sum(max(s.resident_bytes, s.profile.requests['memory_bytes']) * replicas(s) for s in group)

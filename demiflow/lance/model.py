@@ -162,8 +162,11 @@ class LanceWriteSpec:
     on: tuple[str, ...] = ()
     update_columns: tuple[str, ...] | None = None
     when_not_matched: str | None = None
+    commit_scope: Literal["whole", "batch"] = "whole"
 
     def __post_init__(self) -> None:
+        if self.commit_scope not in {"whole", "batch"} or (self.mode == "merge" and self.commit_scope != "whole"):
+            raise InvalidLanceRequest("Lance merge requires whole scope; other writes declare whole or batch")
         if self.mode not in ("create", "append", "overwrite", "merge"):
             raise InvalidLanceRequest("Lance write mode must be create, append, overwrite or merge")
         if self.mode == "create" and self.expected_version is not None:
@@ -198,6 +201,8 @@ class LanceWriteSpec:
             "expected_version": self.expected_version,
             "storage_options": dict(self.storage_options),
         }
+        if self.commit_scope != "whole":
+            result["commit_scope"] = self.commit_scope
         if self.schema is not None:
             from .storage import schema_hash
             result["schema_hash"] = schema_hash(self.schema)
@@ -250,6 +255,9 @@ class LanceWriteReceipt:
     status: WriteStatus
     error: Mapping[str, Any] | None = None
     merge_stats: Mapping[str, int] | None = None
+    input_schema_hash: str | None = None
+    target_rows_after: int | None = None
+    effect: Literal["none", "publish"] | None = None
 
     def __post_init__(self) -> None:
         _normalized_text(self.request_hash, "request_hash")
@@ -266,6 +274,15 @@ class LanceWriteReceipt:
         if self.written_rows is not None:
             _nonnegative_int(self.written_rows, "written_rows")
         _normalized_text(self.schema_hash, "schema_hash")
+        if self.effect is not None:
+            if self.effect not in {"none", "publish"} or self.input_schema_hash is None or self.target_rows_after is None:
+                raise InvalidLanceRequest("Current Lance receipt requires complete target and input facts")
+            _normalized_text(self.input_schema_hash, "input_schema_hash")
+            _nonnegative_int(self.target_rows_after, "target_rows_after")
+            if self.status != "committed" or (self.effect == "none" and self.written_rows != 0):
+                raise InvalidLanceRequest("Lance effect differs from its actual committed result")
+        elif self.input_schema_hash is not None or self.target_rows_after is not None:
+            raise InvalidLanceRequest("Partial current Lance receipt facts are unsupported")
         if self.status not in {"committed", "indeterminate"}:
             raise InvalidLanceRequest(f"unsupported Lance write status: {self.status!r}")
         if self.status == "committed":
@@ -301,6 +318,10 @@ class LanceWriteReceipt:
         }
         if self.merge_stats is not None:
             result['merge_stats'] = dict(self.merge_stats)
+        if self.effect is not None:
+            result.update(schema_version="demiflow_lance_write_receipt_v3",
+                input_schema_hash=self.input_schema_hash, target_rows_after=self.target_rows_after,
+                effect=self.effect, merge_stats=dict(self.merge_stats) if self.merge_stats is not None else None)
         return result
 
     @classmethod
@@ -311,11 +332,13 @@ class LanceWriteReceipt:
             "committed_version", "input_rows", "written_rows", "schema_hash",
             "status", "error",
         }
-        if isinstance(value, Mapping) and value.get('schema_version') == 'demiflow_lance_write_receipt_v2':
+        if isinstance(value, Mapping) and value.get('schema_version') in {'demiflow_lance_write_receipt_v2', 'demiflow_lance_write_receipt_v3'}:
             fields.add('merge_stats')
+        if isinstance(value, Mapping) and value.get('schema_version') == 'demiflow_lance_write_receipt_v3':
+            fields.update({'input_schema_hash', 'target_rows_after', 'effect'})
         if not isinstance(value, Mapping) or set(value) != fields:
             raise InvalidLanceRequest("Lance write receipt fields are unsupported")
-        if value.get("schema_version") not in {"demiflow_lance_write_receipt_v1", "demiflow_lance_write_receipt_v2"}:
+        if value.get("schema_version") not in {"demiflow_lance_write_receipt_v1", "demiflow_lance_write_receipt_v2", "demiflow_lance_write_receipt_v3"}:
             raise InvalidLanceRequest("unsupported Lance write receipt schema")
         return cls(
             request_hash=value["request_hash"], uri=value["uri"],
@@ -325,6 +348,8 @@ class LanceWriteReceipt:
             schema_hash=value["schema_hash"], status=value["status"],
             error=value["error"],
             merge_stats=value.get('merge_stats'),
+            input_schema_hash=value.get('input_schema_hash'), target_rows_after=value.get('target_rows_after'),
+            effect=value.get('effect'),
         )
 
 

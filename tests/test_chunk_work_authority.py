@@ -35,11 +35,11 @@ def actual_memory_plan(tmp_path, monkeypatch):
         cp, = p.chunk_policies.values()
         assert cp.handoff_mode == 'memory_incremental'
         stage = next(s for s in p.stages if not set(s.occurrences).intersection((*ex._graph.sources, *ex._graph.terminals)))
-        from demiflow.execution.contracts.record_codec import encode_frame, RECORD_FRAMES_MEDIA_TYPE
-        from demiflow.execution.storage.segments import SegmentForest, block_totals
+        from demiflow.execution.contracts.record_codec import encode_frame
+        from demiflow.execution.storage.segments import SegmentForest, block_totals, RECORDS_MEDIA
         from test_runtime_v3_record_materials import record
         frame = encode_frame(record({'id': 0}, ex._bounds), ex._bounds)
-        leaf = ex.services.store.put(iter((frame,)), max_bytes=len(frame), media_type=RECORD_FRAMES_MEDIA_TYPE)
+        leaf = ex.services.store.put(iter((frame,)), max_bytes=len(frame), media_type=RECORDS_MEDIA)
         forest = SegmentForest(ex.services.store, ex._bounds)
         forest.append(leaf, rows=1)
         root = forest.seal()
@@ -149,7 +149,7 @@ def test_same_sealed_work_rejects_source_execution_and_changed_identity(tmp_path
     with actual_memory_plan(tmp_path, monkeypatch) as (ex, cp, stage, work):
         p = ex._physical
         args = dict(action_id=ex._action.action_id, plan_revision=p.plan_revision, stages=p.stages,
-                    splits=p.splits, policies=p.chunk_policies)
+                    splits=p.splits, policies=p.chunk_policies, bounds=ex._bounds)
         assert validate_chunk_work(work, **args) is cp
         for changed in (replace(work, input_refs=()), replace(work, source_split_ids=cp.source_split_ids),
                         replace(work, work_id='f'*64)):

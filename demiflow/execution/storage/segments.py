@@ -15,7 +15,7 @@ import json
 
 from demiflow.execution.contracts.dataflow import ArtifactRef
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.record_codec import line_limit
+from demiflow.execution.contracts.record_codec import line_limit, RECORD_FRAMES_MEDIA_TYPE
 from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
 from demiflow.execution.storage.staging import staging_growth_step
 
@@ -23,6 +23,8 @@ RECORDS_MEDIA = 'application/x-demiflow-records-v3'
 MATERIAL_RECORDS_MEDIA = 'application/x-demiflow-material-records.v1'
 ARROW_STREAM_MEDIA = 'application/vnd.apache.arrow.stream'
 FINITE_RECORDS_MEDIA = 'application/x-demiflow-finite-records-v3'
+_RECORD_LEAF_MEDIA = (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, FINITE_RECORDS_MEDIA, RECORD_FRAMES_MEDIA_TYPE)
+_LEAF_MEDIA = (*_RECORD_LEAF_MEDIA, ARROW_STREAM_MEDIA)
 SEGMENTS_MEDIA = 'application/x-demiflow-terminal-segments.v1'
 SCHEMA = 'demiflow.terminal-segments.v1'
 
@@ -79,8 +81,7 @@ def chunk_storage_bound(*, payload_bytes: int, record_count: int, bounds) -> int
     # Every locally produced leaf/index has its content-addressed key. Native
     # external materials are dependencies, not rewritten segment payloads.
     ref = dict(digest='f' * 64, size_bytes=2**63 - 1, store_id='s' * 128,
-               key='f' * 64, media_type=max((RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA,
-                   ARROW_STREAM_MEDIA, FINITE_RECORDS_MEDIA, SEGMENTS_MEDIA), key=len))
+               key='f' * 64, media_type=max((*_LEAF_MEDIA, SEGMENTS_MEDIA), key=len))
     entry = dict(ref=ref, rows=record_count, bytes=payload_bytes, height=bounds.max_depth)
     children = min(record_count, bounds.max_depth + 1)
     template = dict(schema=SCHEMA, height=bounds.max_depth, rows=record_count,
@@ -110,32 +111,52 @@ def _read(store, ref, bounds, *, frame_call=None):
     if ref.media_type != SEGMENTS_MEDIA or ref.size_bytes > bounds.max_control_bytes:
         _fail('terminal segment index is invalid or exceeds its bound')
     if frame_call is None:
-        value = json.loads(b''.join(store.read(ref, max_bytes=bounds.max_control_bytes)))
-    else:
-        from demiflow.execution.storage.streams import read_document
-        from demiflow.execution.contracts.record_codec import decode_metadata
-        raw = frame_call(read_document, ref, store, bounds, _maximum=bounds.max_control_bytes)
-        value = frame_call(decode_metadata, raw, bounds)
-        del raw
+        frame_call = lambda function, *args, **kwargs: function(*args, **kwargs)
+    from demiflow.execution.storage.streams import read_document
+    from demiflow.execution.contracts.record_codec import decode_metadata
+    raw = frame_call(read_document, ref, store, bounds, _maximum=bounds.max_control_bytes)
+    value = frame_call(decode_metadata, raw, bounds)
+    del raw
+    return _validate_index(value, bounds)
+
+
+def _validate_index(value, bounds):
+    """Validate this exact index before either traversal follows its children."""
     if type(value) is not dict or set(value) != {'schema', 'height', 'rows', 'bytes', 'children'} or value['schema'] != SCHEMA:
         _fail('terminal segment index has an unknown shape')
-    if any(type(value[k]) is not int or value[k] < 0 for k in ('height', 'rows', 'bytes')):
+    if any(type(value[k]) is not int or not 0 <= value[k] < 2**63 for k in ('height', 'rows', 'bytes')):
         _fail('terminal segment index counts must be nonnegative integers')
     if value['height'] > bounds.max_depth:
         _fail('terminal segment depth exceeds bound')
     if type(value['children']) is not list or not 1 <= len(value['children']) <= bounds.max_depth + 1:
         _fail('terminal forest fanout exceeds bound')
+    for child in value['children']:
+        ref = _ref(child)
+        if ref.media_type != SEGMENTS_MEDIA:
+            if ref.media_type not in _LEAF_MEDIA:
+                _fail('terminal tree leaf must be a record segment')
+            if child['height'] != 0 or child['bytes'] != ref.size_bytes:
+                _fail('terminal segment size/height disagrees with its parent')
+    if (sum(c['rows'] for c in value['children']) != value['rows']
+            or sum(c['bytes'] for c in value['children']) != value['bytes']):
+        _fail('terminal child totals disagree with their index')
+    if value['height'] <= max(c['height'] for c in value['children']):
+        _fail('terminal child depth is not decreasing')
     return value
 
 
 def _entry(ref, *, rows, size, height):
+    from demiflow.execution.contracts.dataflow_codec import validate_sink_reference
+    validate_sink_reference(ref, what='terminal segment')
+    if any(type(v) is not int or not 0 <= v < 2**63 for v in (rows, size, height)):
+        raise DataflowError('INVALID_CONTRACT', 'terminal tree counters must be nonnegative int63')
     return {'ref': asdict(ref), 'rows': rows, 'bytes': size, 'height': height}
 
 
 def _ref(entry):
     if type(entry) is not dict or set(entry) != {'ref', 'rows', 'bytes', 'height'}:
         _fail('terminal tree entry has an unknown shape')
-    if any(type(entry[k]) is not int or entry[k] < 0 for k in ('rows', 'bytes', 'height')):
+    if any(type(entry[k]) is not int or not 0 <= entry[k] < 2**63 for k in ('rows', 'bytes', 'height')):
         _fail('terminal tree entry counters are invalid')
     return ArtifactRef(**entry['ref'])
 
@@ -161,8 +182,7 @@ def tree_refs(store, root, bounds, *, leaves_only=False, frame_call=None, on_ret
         if visited > ceiling or len(ancestors) > bounds.max_depth or key in ancestors:
             _fail('terminal tree exceeds node/depth budget or contains a cycle')
         if ref.media_type != SEGMENTS_MEDIA:
-            if expected is not None and ref.media_type not in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA,
-                                                                 FINITE_RECORDS_MEDIA, ARROW_STREAM_MEDIA):
+            if expected is not None and ref.media_type not in _LEAF_MEDIA:
                 _fail('terminal tree leaf must be a record segment')
             if expected is not None and (expected['height'] != 0 or expected['bytes'] != ref.size_bytes):
                 _fail('terminal segment size/height disagrees with its parent')
@@ -179,12 +199,17 @@ def tree_refs(store, root, bounds, *, leaves_only=False, frame_call=None, on_ret
         children = node['children']
         if expected is not None and len(children) != 2:
             _fail('terminal internal node must be binary')
-        for child in children:
-            _ref(child)
-        if sum(c['rows'] for c in children) != node['rows'] or sum(c['bytes'] for c in children) != node['bytes']:
-            _fail('terminal child totals disagree with their index')
-        if node['height'] <= max(c['height'] for c in children):
-            _fail('terminal child depth is not decreasing')
+        from demiflow.execution.contracts.record_codec import metadata_bytes, admit_workspace
+        # Reserve the actual live tree plus child entries and copied ancestor
+        # sets before constructing the traversal's next stack slice.
+        current = metadata_bytes((stack, node, ancestors, ref, expected))
+        growth = len(children) * (512 + 128 * (len(ancestors) + 1))
+        if current + growth > min(bounds.max_state_bytes, bounds.max_resident_bytes):
+            raise DataflowError('BUDGET_EXCEEDED', 'terminal traversal metadata exceeds its original window')
+        if frame_call is None:
+            admit_workspace(current + growth, bounds)
+        else:
+            frame_call(admit_workspace, current + growth, bounds)
         if not leaves_only:
             yield ref
         position = offset + node["rows"]
@@ -205,7 +230,7 @@ def segment_refs(store, root, bounds, *, frame_call=None, on_retained=None):
 
 def range_segments(store, root, bounds, *, start, end, frame_call=None, on_retained=None):
     """Seek a literal source by original row counts, skipping disjoint subtrees."""
-    if type(start) is not int or type(end) is not int or not 0 <= start <= end:
+    if type(start) is not int or type(end) is not int or not 0 <= start <= end < 2**63:
         _fail('segment range must be nonnegative and ordered')
     try:
         if start != end:
@@ -250,6 +275,8 @@ def block_totals(store, root, bounds, *, frame_call=None):
     if root.media_type == SEGMENTS_MEDIA:
         value = _read(store, root, bounds, frame_call=frame_call)
         return value['rows'], value['bytes']
+    if type(root.size_bytes) is not int or not 0 <= root.size_bytes < 2**63:
+        _fail('terminal block byte count exceeds int63')
     return None, root.size_bytes
 
 
@@ -263,6 +290,7 @@ class SegmentForest:
         self._sealed = None
 
     def restore(self, ref, *, rows, size):
+        _entry(ref, rows=rows, size=size, height=0)
         if ref.media_type == SEGMENTS_MEDIA:
             node = _read(self.store, ref, self.bounds, frame_call=self._frame_call)
             if node['rows'] != rows or node['bytes'] != size:
@@ -270,12 +298,19 @@ class SegmentForest:
             # Full integrity is checked before exposing historical records.
             self.roots = node['children']
         else:
+            if (ref.media_type not in _LEAF_MEDIA
+                    or ref.size_bytes != size):
+                _fail('restored terminal leaf differs from its manifest')
             self.roots = [_entry(ref, rows=rows, size=size, height=0)]
         self.rows, self.bytes, self._sealed = rows, size, ref
 
     def _put(self, children):
-        # append() may already have popped these children from self.roots.
-        # They remain live throughout construction, encoding and store.put.
+        if type(children) is not list or not 1 <= len(children) <= self.bounds.max_depth + 1:
+            raise DataflowError('INVALID_CONTRACT', 'terminal index children exceed their original bound')
+        for child in children:
+            _ref(child)
+        # Both the committed roots and candidate children stay live throughout
+        # construction, encoding and store.put.
         with self._metadata_context(children) if self._metadata_context is not None else nullcontext():
             if self._metadata_context is not None:
                 from demiflow.execution.contracts.record_codec import admit_workspace
@@ -283,6 +318,8 @@ class SegmentForest:
             value = {'schema': SCHEMA, 'height': 1 + max(c['height'] for c in children),
                      'rows': sum(c['rows'] for c in children),
                      'bytes': sum(c['bytes'] for c in children), 'children': children}
+            if any(not 0 <= value[k] < 2**63 for k in ('height', 'rows', 'bytes')):
+                raise DataflowError('INVALID_CONTRACT', 'terminal index counters exceed int63')
             if value['height'] > self.bounds.max_depth:
                 raise DataflowError('BUDGET_EXCEEDED', 'terminal segment index depth exceeds bound')
             with self._metadata_context(value) if self._metadata_context is not None else nullcontext():
@@ -306,17 +343,30 @@ class SegmentForest:
                 return _entry(ref, rows=value['rows'], size=value['bytes'], height=value['height'])
 
     def append(self, ref, *, rows):
+        if ref.media_type not in _LEAF_MEDIA:
+            raise DataflowError('INVALID_CONTRACT', 'terminal append requires a direct record or Arrow leaf')
+        if (type(rows) is not int or not 0 <= rows < 2**63
+                or type(ref.size_bytes) is not int or not 0 <= ref.size_bytes < 2**63
+                or self.rows + rows >= 2**63 or self.bytes + ref.size_bytes >= 2**63):
+            raise DataflowError('INVALID_CONTRACT', 'terminal segment counters exceed int63')
         entry = _entry(ref, rows=rows, size=ref.size_bytes, height=0)
+        # Keep the original readable prefix until every new index is durable.
+        # Failed writes remain under their original artifact producer owner.
+        roots = list(self.roots)
+        with self._metadata_context(roots) if self._metadata_context is not None else nullcontext():
+            while roots and roots[-1]['height'] == entry['height']:
+                entry = self._put([roots.pop(), entry])
+            roots.append(entry)
+            if len(roots) > self.bounds.max_depth + 1:
+                raise DataflowError('BUDGET_EXCEEDED', 'terminal forest root count exceeds bound')
+        self.roots = roots
         self.rows += rows
         self.bytes += ref.size_bytes
-        while self.roots and self.roots[-1]['height'] == entry['height']:
-            entry = self._put([self.roots.pop(), entry])
-        self.roots.append(entry)
-        if len(self.roots) > self.bounds.max_depth + 1:
-            raise DataflowError('BUDGET_EXCEEDED', 'terminal forest root count exceeds bound')
         self._sealed = None
 
     def seal(self):
+        if any(type(v) is not int or not 0 <= v < 2**63 for v in (self.rows, self.bytes)):
+            raise DataflowError('INVALID_CONTRACT', 'terminal forest counters exceed int63')
         if self._sealed is not None:
             return self._sealed
         if not self.roots:
@@ -330,7 +380,7 @@ class SegmentForest:
 class RecordBlocks:
     """At most one scratch FD is open; block switches seal only new tail bytes."""
     def __init__(self, store, bounds, partition_id, *, assignment=None, check_stop, partitioned=True, budget=None, frame_call=None,
-                 coalesce_allowed=None, metadata_accounted=True, reconcile_tail=False):
+                 coalesce_allowed=None, metadata_accounted=False, reconcile_tail=False):
         self.store, self.bounds = store, bounds
         self.assignment, self.check_stop = assignment, check_stop
         self.partition_id, self.partitioned = partition_id, partitioned
@@ -343,9 +393,13 @@ class RecordBlocks:
         self._metadata_accounted, self._reconcile_tail = metadata_accounted, reconcile_tail
         self._pending_resident = 0
         self._metadata_owners = []
+        self._metadata_revision = 0
+        self._cached_metadata_revision = -1
+        self._cached_metadata_bytes = 0
         self.columns = None
         stages = getattr(assignment, 'stages', ())
-        granted = sum(max(s.resident_bytes, s.profile.requests['memory_bytes']) for s in stages) if stages else self.bounds.max_resident_bytes
+        granted = min(self.bounds.max_resident_bytes,
+                      stage_resident_bytes(assignment) or self.bounds.max_resident_bytes)
         from demiflow.execution.contracts.dataflow import MIN_TERMINAL_INDEX, MIN_TERMINAL_WORKSPACE
         from demiflow.execution.contracts.dataflow import TERMINAL_WORKSPACE
         if isinstance(budget, Mapping) and budget.get('schema') == TERMINAL_WORKSPACE:
@@ -356,9 +410,8 @@ class RecordBlocks:
             self._workspace_limit = budget['resident_bytes']
             self._metadata_limit = min(self.bounds.max_state_bytes, self._workspace_limit)
         elif budget is None:
-            # Historical sealed plans and finite-channel helpers keep their
-            # original window; a new compiler never rewrites their grants.
-            self._metadata_limit = min(self.bounds.max_state_bytes, granted // 2)
+            self._workspace_limit = granted
+            self._metadata_limit = min(self.bounds.max_state_bytes, granted)
         else:
             from demiflow.execution.contracts.dataflow import REF_CARRIER
             self._reference_only = isinstance(budget, Mapping) and budget.get('carrier') == REF_CARRIER
@@ -386,6 +439,9 @@ class RecordBlocks:
         self._tail_key = None
         self._tail_rows = self._tail_bytes = 0
         self._tail_materials = False
+        self._tail_appended = False
+        self._tail_close_failed = False
+        self._append_failed = False
         if not metadata_accounted and self._workspace_limit is None:
             # A source spool is absent from the runner's live terminal table.
             # Its own metadata must be added to the same frame owner, not
@@ -396,7 +452,13 @@ class RecordBlocks:
     def retained_bytes(self):
         if self._workspace_limit is None:
             return 0  # Historical windows keep their original interpretation.
-        return self._retained_metadata()
+        if self._metadata_owners:
+            # Borrowed lists may grow without changing their identity.
+            return self._retained_metadata()
+        if self._cached_metadata_revision != self._metadata_revision:
+            self._cached_metadata_bytes = self._retained_metadata()
+            self._cached_metadata_revision = self._metadata_revision
+        return self._cached_metadata_bytes
 
     def _retained_metadata(self, extra=()):
         from demiflow.execution.contracts.record_codec import metadata_bytes
@@ -417,15 +479,22 @@ class RecordBlocks:
             return
         self._check_workspace(metadata=self._retained_metadata((value,)))
         self._metadata_owners.append(value)
+        self._metadata_revision += 1
         try:
             yield
         finally:
             self._metadata_owners.pop()
+            self._metadata_revision += 1
 
     def retain_columns(self, columns):
+        if columns is not None and (not isinstance(columns, (list, tuple))
+                                    or any(type(name) is not str for name in columns)
+                                    or len(set(columns)) != len(columns)):
+            raise DataflowError('INVALID_CONTRACT', 'Columns must be a sequence of string names')
         if self._workspace_limit is not None:
             self._check_workspace(metadata=self._retained_metadata((columns,)))
-        self.columns = columns
+        self.columns = None if columns is None else tuple(columns)
+        self._metadata_revision += 1
 
 
 
@@ -446,6 +515,15 @@ class RecordBlocks:
             admit_workspace(peak, self.bounds, resident_bytes=stage_resident_bytes(self.assignment))
 
     def _admit_metadata(self, *, blocks=0, roots=0):
+        if (type(blocks) is not int or not 0 <= blocks < 2**63
+                or type(roots) is not int or not -2**63 < roots < 2**63):
+            raise DataflowError('INVALID_CONTRACT', 'Metadata deltas must be bounded integers')
+        total_blocks = len(self.blocks) + blocks
+        total_roots = sum(len(f.roots) for _, f in self.blocks.values()) + roots
+        if (not 0 <= total_blocks <= self.bounds.max_partitions
+                or not 0 <= total_roots <= total_blocks * (self.bounds.max_depth + 1)
+                or any(len(f.roots) > self.bounds.max_depth + 1 for _, f in self.blocks.values())):
+            raise DataflowError('BUDGET_EXCEEDED', 'terminal metadata count exceeds block/depth bounds')
         # Conservative managed-object charge, in addition to payload/scratch.
         used = (len(self.blocks) + blocks) * 1024
         used += (sum(len(f.roots) for _, f in self.blocks.values()) + roots) * 2048
@@ -463,11 +541,16 @@ class RecordBlocks:
                         retained=self.retained_bytes + retained, **kwargs)
 
     def _block(self, tag):
+        if tag is not None and (type(tag) is not BlockPartition
+                or type(tag.count) is not int or not 0 < tag.count <= min(self.bounds.max_partitions, 2**63 - 1)
+                or type(tag.index) is not int or not 0 <= tag.index < tag.count):
+            raise DataflowError('INVALID_CONTRACT', 'Invalid bounded logical block partition')
         key = (tag.occurrence_id, tag.index) if tag is not None else (self.partition_id, -1)
         if key not in self.blocks:
             if len(self.blocks) >= self.bounds.max_partitions:
                 raise DataflowError('BUDGET_EXCEEDED', 'terminal logical blocks exceed max_partitions')
             self._admit_metadata(blocks=1)
+            self._metadata_revision += 1
             self.blocks[key] = (tag, SegmentForest(self.store, self.bounds,
                 frame_call=self._index_call if self._workspace_limit is not None else None,
                 metadata_context=self.hold_metadata if self._workspace_limit is not None else None))
@@ -480,10 +563,17 @@ class RecordBlocks:
         import pyarrow as pa
         from demiflow.execution.storage.segments import ARROW_STREAM_MEDIA
         rows = batch.num_rows
+        if self._append_failed:
+            raise DataflowError('FENCED', 'terminal tail requires recovery after a partial append')
+        # Publish earlier Record frames before appending a native IPC leaf.
+        self.flush()
         size = pa.ipc.get_record_batch_size(batch) + len(batch.schema.serialize()) + 8
+        if any(type(v) is not int or not 0 <= v < 2**63 for v in (rows, size, self.rows + rows, self.bytes + size)):
+            raise DataflowError('INVALID_CONTRACT', 'Arrow block counters exceed int63')
         if (size > self.bounds.max_batch_bytes or self.rows + rows > self.bounds.max_output_rows
                 or self.bytes + size > self.bounds.max_spill_bytes):
             raise DataflowError('BUDGET_EXCEEDED', 'terminal Arrow batch exceeds output allowance')
+        key = self._block(None)
         self._admit_metadata(roots=1)
         self._check_workspace(batch.get_total_buffer_size() + size * 2 + 65536)
         # Exact-size buffer avoids an unbudgeted geometric growth during IPC write.
@@ -495,7 +585,7 @@ class RecordBlocks:
         chunks = (encoded.slice(start, min(65536, size - start)).to_pybytes()
                   for start in range(0, size, 65536))
         ref = self.store.put(chunks, max_bytes=size, media_type=ARROW_STREAM_MEDIA)
-        key = self._block(None)
+        self._metadata_revision += 1
         self.blocks[key][1].append(ref, rows=rows)
         self.rows += rows
         self.bytes += size
@@ -505,6 +595,12 @@ class RecordBlocks:
         self.append_parts(record, iter((raw,)), size=len(raw))
 
     def append_parts(self, record, chunks, *, size):
+        if type(size) is not int or not 0 < size < 2**63:
+            raise DataflowError('INVALID_CONTRACT', 'Record frame size must be a positive int63')
+        if self._append_failed:
+            raise DataflowError('FENCED', 'terminal tail requires recovery after a partial append')
+        if self._tail_appended:
+            self.flush()
         if self._workspace_limit is not None:
             from demiflow.execution.contracts.record_codec import _typed_shape, record_material_resident_bytes
             # frame_parts retains the original encoded document and its
@@ -520,6 +616,9 @@ class RecordBlocks:
                 close()
 
     def _append_parts(self, record, chunks, *, size):
+        if (self.rows + 1 >= 2**63 or self.bytes + size >= 2**63
+                or self._tail_rows + 1 >= 2**63 or self._tail_bytes + size >= 2**63):
+            raise DataflowError('INVALID_CONTRACT', 'Record block counters exceed int63')
         if self._reference_only:
             ref = record.payload_ref
             if (record.inline is not None or ref is None or ref.media_type != 'application/octet-stream'
@@ -556,22 +655,26 @@ class RecordBlocks:
                   if (type(chunks) is _RecordFrameParts
                       and (self._coalesce_allowed is None or self._coalesce_allowed())) else None)
         written = 0
-        if joined is not None:
-            try:
-                self._tail.write(joined)
-                written = len(joined)
-            finally:
-                # Do not add our own full-row reference to an I/O traceback.
-                # The original scratch writer still owns its failure frames.
-                del joined
-        else:
-            for raw in chunks:
-                if written + len(raw) > size:
-                    raise DataflowError('CORRUPT_ARTIFACT', 'record frame exceeds measured size')
-                self._tail.write(raw)
-                written += len(raw)
-        if written != size:
-            raise DataflowError('CORRUPT_ARTIFACT', 'record frame differs from measured size')
+        try:
+            if joined is not None:
+                try:
+                    self._tail.write(joined)
+                    written = len(joined)
+                finally:
+                    del joined
+            else:
+                for raw in chunks:
+                    if written + len(raw) > size:
+                        raise DataflowError('CORRUPT_ARTIFACT', 'record frame exceeds measured size')
+                    self._tail.write(raw)
+                    written += len(raw)
+            if written != size:
+                raise DataflowError('CORRUPT_ARTIFACT', 'record frame differs from measured size')
+        except BaseException:
+            # A syscall may have written bytes before raising. This tail can
+            # only be cleaned up, never published as a complete Record prefix.
+            self._append_failed = True
+            raise
         self._tail_materials |= bool(record.material_refs)
         self._tail_rows += 1
         self._tail_bytes += size
@@ -602,7 +705,14 @@ class RecordBlocks:
         return peak <= resident_limit(self.bounds, stage_resident_bytes(self.assignment))
 
     def flush(self):
+        if self._append_failed:
+            raise DataflowError('FENCED', 'terminal tail requires recovery after a partial append')
         if self._tail is None:
+            return
+        if self._tail_close_failed:
+            raise DataflowError('CAPACITY_PENDING', 'terminal tail settlement requires original staging recovery')
+        if self._tail_appended:
+            self._close_flushed_tail()
             return
         forest = self.blocks[self._tail_key][1]
         height, merged = 0, 0
@@ -655,31 +765,97 @@ class RecordBlocks:
         self._check_workspace(metadata=self.retained_bytes + 2048)
         media = MATERIAL_RECORDS_MEDIA if self._tail_materials else RECORDS_MEDIA
         ref = self.store.put(chunks(), max_bytes=max(1, self._tail_bytes), media_type=media)
+        self._metadata_revision += 1
         self.blocks[self._tail_key][1].append(ref, rows=self._tail_rows)
-        if self._reconcile_tail:
-            stream.close(reconcile=True)
-        else:
-            stream.close()
+        self._tail_appended = True
+        self._close_flushed_tail()
+
+    def _close_flushed_tail(self):
+        stream = self._tail
+        try:
+            if isinstance(stream, ScratchStream):
+                # A capture retains the original charged inode until its last
+                # reader leaves. Its reservation is never reported refunded.
+                stream.close(reconcile=True)
+            else:
+                stream.close()  # Borrowed capture prefix, no writer authority.
+        except BaseException:
+            self._tail_close_failed = True
+            raise
         self._tail = None
         self._tail_rows = self._tail_bytes = 0
         self._tail_materials = False
+        self._tail_appended = False
 
 
 
     def restore(self, manifest):
-        from demiflow.execution.contracts.dataflow import ArtifactRef
-        with self.hold_metadata(manifest):
-            self.blocks.clear()
-            self._layouts.clear()
-            for part in manifest.get('partitions', [manifest]):
-                tag = BlockPartition(**part['block_partition']) if part.get('block_partition') is not None else None
-                key = self._block(tag)
-                self.blocks[key][1].restore(ArtifactRef(**part['data_ref']), rows=part['rows'], size=part['bytes'])
-                self._check_workspace()
-            self._admit_metadata()
+        from demiflow.execution.contracts.dataflow_codec import validate_sink_reference
+        if type(manifest) is not dict:
+            _fail('terminal restore requires an explicit manifest')
+        if 'partitions' in manifest:
+            parts = manifest['partitions']
+            if type(parts) not in (list, tuple):
+                _fail('terminal manifest partitions must be a sequence')
+        elif set(manifest) <= {'data_ref', 'rows', 'bytes', 'block_partition'} and 'data_ref' in manifest:
+            # Existing internal finite/source prefix carrier. Public combined
+            # and publication manifests must be projected by their owner.
+            parts = (manifest,)
+        else:
+            _fail('terminal restore requires work partitions or an explicit prefix')
+        if len(parts) > self.bounds.max_partitions:
+            raise DataflowError('BUDGET_EXCEEDED', 'restored block count exceeds bound')
+        for name, maximum in (('rows', self.bounds.max_output_rows), ('bytes', self.bounds.max_spill_bytes)):
+            value = manifest.get(name)
+            if type(value) is not int or not 0 <= value <= min(maximum, 2**63 - 1):
+                _fail('terminal manifest counters exceed their original bounds')
+        columns = manifest.get('columns', self.columns)
+        if columns is not None and (type(columns) not in (tuple, list)
+                                    or any(type(name) is not str for name in columns)
+                                    or len(set(columns)) != len(columns)):
+            _fail('terminal manifest columns are invalid')
+        blocks, layouts, held = {}, set(), [columns]
+        with self.hold_metadata(manifest), self.hold_metadata(held):
+            for part in parts:
+                if type(part) is not dict or not {'data_ref', 'rows', 'bytes'} <= set(part):
+                    _fail('terminal partition is missing its original counters or reference')
+                raw_tag = part.get('block_partition')
+                try:
+                    tag = BlockPartition(**raw_tag) if raw_tag is not None else None
+                    ref = ArtifactRef(**part['data_ref'])
+                except (TypeError, ValueError) as exc:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Invalid terminal partition identity') from exc
+                validate_sink_reference(ref, what='terminal restore')
+                if tag is not None and (type(tag.count) is not int
+                        or not 0 < tag.count <= min(self.bounds.max_partitions, 2**63 - 1)
+                        or type(tag.index) is not int or not 0 <= tag.index < tag.count):
+                    _fail('restored logical block partition exceeds bounds')
+                key = (tag.occurrence_id, tag.index) if tag is not None else (self.partition_id, -1)
+                if key in blocks:
+                    _fail('terminal manifest repeats a logical block')
+                self._check_workspace((len(blocks) + 1) * 1024 + 2048)
+                forest = SegmentForest(self.store, self.bounds, frame_call=self._index_call,
+                                       metadata_context=self.hold_metadata)
+                forest.restore(ref, rows=part['rows'], size=part['bytes'])
+                blocks[key] = (tag, forest)
+                held.extend((forest.roots, forest._sealed))
+                if tag is not None:
+                    layouts.add((tag.occurrence_id, tag.count))
+                    held.append(tag.occurrence_id)
+                self._check_workspace(len(blocks) * 1024)
+            if (sum(f.rows for _, f in blocks.values()) != manifest['rows']
+                    or sum(f.bytes for _, f in blocks.values()) != manifest['bytes']):
+                _fail('terminal partition totals disagree with manifest')
+            # No live state changes until the entire replacement is validated.
+            self.close()
+            self._metadata_revision += 1
+            self.blocks, self._layouts = blocks, layouts
+            self.columns = None if columns is None else tuple(columns)
             self.rows, self.bytes = manifest['rows'], manifest['bytes']
-            if sum(f.rows for _, f in self.blocks.values()) != self.rows or sum(f.bytes for _, f in self.blocks.values()) != self.bytes:
-                raise DataflowError('CORRUPT_ARTIFACT', 'terminal partition totals disagree with manifest')
+            self._tail_key = None
+            self._tail_rows = self._tail_bytes = 0
+            self._tail_materials = self._tail_appended = self._append_failed = False
+            self._tail_close_failed = False
 
 
 
@@ -706,67 +882,85 @@ class RecordBlocks:
 
         def retain_index(size):
             nonlocal index_bytes
+            if type(size) is not int or not 0 <= size <= self._metadata_limit:
+                raise DataflowError('BUDGET_EXCEEDED', 'Record reader index exceeds its metadata window')
             index_bytes = size
 
-        def index_call(function, *args, **kwargs):
-            return codec_call(function, *args, retained_input=reader_bytes() + stream.buffered_bytes, **kwargs)
+        def index_call(function, *args, retained_input=0, **kwargs):
+            return codec_call(function, *args, retained_input=retained_input + reader_bytes()
+                              + (0 if stream is None else stream.buffered_bytes), **kwargs)
 
-        for part in partitions:
-            chunks = block_chunks(self.store, ArtifactRef(**part['data_ref']), self.bounds,
-                chunk_bytes=read_chunk_bytes(self.bounds, stage_resident_bytes(self.assignment)),
-                frame_call=index_call, on_retained=retain_index)
-            stream = frame_stream(chunks, self.bounds, resident_bytes=stage_resident_bytes(self.assignment),
-                check_workspace=lambda peak: codec_call(admit_workspace, peak, self.bounds, retained_input=reader_bytes()))
+        def record_chunks(root):
+            leaves = segment_refs(self.store, root, self.bounds,
+                                  frame_call=index_call, on_retained=retain_index)
             try:
-                while True:
-                    self.check_stop()
-                    line = stream.readline(line_limit(self.bounds))
-                    if not line:
-                        break
-                    held = reader_bytes() + stream.buffered_bytes
-                    raw, item = codec_call(decode_frame, line, self.bounds, retained_input=held)
-                    del line
-                    # The decoder's admitted reconstruction peak also bounds
-                    # the resulting inline record and its later thawed row.
-                    measured = []
-                    record = codec_call(decode_document, raw, record_id=item['record_id'],
-                        sequence=item['sequence'], bounds=self.bounds, retained_input=held,
-                        check_workspace=measured.append)
-                    del raw, item
-                    charge = measured[0]
-                    size = record.encoded_bytes
-                    if size > min(self.bounds.max_row_bytes, self.bounds.max_batch_bytes):
-                        raise DataflowError('BUDGET_EXCEEDED', 'aggregate row exceeds its sealed payload budget')
-                    if record.inline is not None:
-                        row = _materialize_row(record, store=self.store, bounds=self.bounds, assignment=self.assignment)
-                    elif is_arrow_record(record):
-                        # IPC authentication, cached parent, and row conversion
-                        # share the exact same grant as the aggregate block.
-                        codec_call(admit_workspace, charge + 12 * record.payload_ref.size_bytes + 16384,
-                                   self.bounds, retained_input=held)
-                        row = arrow.row(record)
-                        from demiflow.execution.contracts.record_codec import _typed_shape
-                        charge = _typed_shape(row, self.bounds.max_resident_bytes)[1] + 512
-                    else:
-                        raw = codec_call(read_document, record.payload_ref, self.store, self.bounds,
-                                         retained_input=held + charge, _maximum=self.bounds.max_row_bytes)
-                        charge += raw_workspace(raw)
-                        codec_call(admit_workspace, charge, self.bounds, retained_input=held)
-                        row = _decode_payload(raw, max_bytes=self.bounds.max_row_bytes)
-                        del raw
-                    del record
-                    yield row, size, charge, reader_bytes() + stream.buffered_bytes
-                    del row
+                for leaf in leaves:
+                    if leaf.media_type not in _RECORD_LEAF_MEDIA:
+                        raise DataflowError('INVALID_CONTRACT', 'Aggregate replay requires Record frame leaves')
+                    yield from block_chunks(self.store, leaf, self.bounds,
+                        chunk_bytes=read_chunk_bytes(self.bounds, stage_resident_bytes(self.assignment)),
+                        frame_call=index_call)
             finally:
-                stream.close()
-                arrow.close()
+                leaves.close()
 
+        try:
+            for part in partitions:
+                chunks = record_chunks(ArtifactRef(**part['data_ref']))
+                stream = frame_stream(chunks, self.bounds, resident_bytes=stage_resident_bytes(self.assignment),
+                    check_workspace=lambda peak: codec_call(admit_workspace, peak, self.bounds, retained_input=reader_bytes()))
+                try:
+                    while True:
+                        self.check_stop()
+                        line = stream.readline(line_limit(self.bounds))
+                        if not line:
+                            break
+                        held = reader_bytes() + stream.buffered_bytes
+                        raw, item = codec_call(decode_frame, line, self.bounds, retained_input=held)
+                        del line
+                        # The decoder's admitted reconstruction peak also bounds
+                        # the resulting inline record and its later thawed row.
+                        measured = []
+                        record = codec_call(decode_document, raw, record_id=item['record_id'],
+                            sequence=item['sequence'], bounds=self.bounds, retained_input=held,
+                            check_workspace=measured.append)
+                        del raw, item
+                        charge = measured[0]
+                        size = record.encoded_bytes
+                        if size > min(self.bounds.max_row_bytes, self.bounds.max_batch_bytes):
+                            raise DataflowError('BUDGET_EXCEEDED', 'aggregate row exceeds its sealed payload budget')
+                        if record.inline is not None:
+                            row = _materialize_row(record, store=self.store, bounds=self.bounds, assignment=self.assignment)
+                        elif is_arrow_record(record):
+                            # IPC authentication, cached parent, and row conversion
+                            # share the exact same grant as the aggregate block.
+                            codec_call(admit_workspace, charge + 12 * record.payload_ref.size_bytes + 16384,
+                                       self.bounds, retained_input=held)
+                            row = arrow.row(record)
+                            from demiflow.execution.contracts.record_codec import _typed_shape
+                            charge = _typed_shape(row, self.bounds.max_resident_bytes)[1] + 512
+                        else:
+                            raw = codec_call(read_document, record.payload_ref, self.store, self.bounds,
+                                             retained_input=held + charge, _maximum=self.bounds.max_row_bytes)
+                            charge += raw_workspace(raw)
+                            codec_call(admit_workspace, charge, self.bounds, retained_input=held)
+                            row = _decode_payload(raw, max_bytes=self.bounds.max_row_bytes)
+                            del raw
+                        del record
+                        yield row, size, charge, reader_bytes() + stream.buffered_bytes
+                        del row
+                finally:
+                    stream.close()
+                    stream = None
+        finally:
+            arrow.close()
 
 
     def close(self):
-        if self._tail is not None:
-            self._tail.close(reconcile=self._reconcile_tail)
-            self._tail = None
+        stream, self._tail = self._tail, None
+        if stream is not None:
+            # Cancellation closes local bytes; the original staging owner
+            # keeps responsibility for any unconfirmed settlement.
+            stream.close()
 
     def prepare_blocks(self):
         self.flush()
@@ -777,6 +971,10 @@ class RecordBlocks:
 
     def seal_block(self, key):
         tag, forest = self.blocks[key]
+        if forest._sealed is None:
+            self._metadata_revision += 1
         ref = forest.seal()
+        if any(type(v) is not int or not 0 <= v < 2**63 for v in (forest.rows, forest.bytes)):
+            _fail('sealed terminal counters exceed int63')
         self._check_workspace(2048)
         return tag, ref, forest.rows, forest.bytes

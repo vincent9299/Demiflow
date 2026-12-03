@@ -316,7 +316,8 @@ def project_completed_streams(completion, *, physical, store, bounds, frame_call
         if selected is not None and not any(stream['edge_id'] == spec.edge_id for stream in selected):
             continue
         if spec.mode != 'finite_sealed':
-            if doc['schema'] != 'demiflow.channel_completion.v3':
+            from .dataflow_channels import completion_has_exact_coverage
+            if not completion_has_exact_coverage(doc):
                 _fail('older completion lacks exact stream ranges','UNSUPPORTED_CAPABILITY')
             for direction in (('inputs','outputs') if selected is None else ('outputs',)):
                 result[direction].extend(item for item in doc['exact_coverage'][direction]
@@ -404,7 +405,8 @@ class FiniteBoundaryVerifier:
                 store=self.store, bounds=self.bounds)
             self.finished_consumers[spec.edge_id, completed.partition_id] = {
                 member.partition_id: member for member in members}
-            if 'exact_coverage' in doc:
+            from .dataflow_channels import completion_has_exact_coverage
+            if completion_has_exact_coverage(doc):
                 for item in doc['exact_coverage']['inputs']:
                     member = self.finished_consumers[spec.edge_id, completed.partition_id][item['stream']['producer_partition']]
                     full = [[0, member.last_sequence + 1]] if member.last_sequence >= 0 else []

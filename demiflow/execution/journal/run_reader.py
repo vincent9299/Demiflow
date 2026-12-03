@@ -1722,80 +1722,17 @@ def require_gc_resource_cleanup(journal):
                 raise UnprovenGC('Original resource cleanup is not confirmed for every allocation')
 
 
-def gc_root_documents(journal, *, max_document_bytes):
-    """Read one bounded original root row per connection, before decoding it."""
-    from demiflow.execution.contracts.errors import UnprovenGC
-    columns = {'runtime_actions': ('declaration','snapshot','result'),
-        'runtime_sources': ('document',), 'runtime_commits': ('intent','prepared'),
-        'runtime_receipts': ('document',), 'runtime_effects': ('document',),
-        'runtime_commit_scopes': ('declaration',),
-        'calls': ('request_json','response_json','error_json')}
-    for table, fields in columns.items():
-        after = 0
-        with journal._connection() as db:
-            existing = {row[1] for row in db.execute('PRAGMA table_info(' + table + ')')}
-        if not existing:
-            continue
-        if not set(fields) <= existing:
-            raise UnprovenGC('Unrecognized journal root schema: ' + table)
-        while True:
-            with journal._connection() as db:
-                sizes = db.execute('SELECT rowid,' + ','.join('length(CAST('+f+' AS BLOB))' for f in fields) +
-                    ' FROM ' + table + ' WHERE rowid>? ORDER BY rowid LIMIT 1', (after,)).fetchone()
-                if sizes is None:
-                    break
-                if any(size is not None and size > max_document_bytes for size in sizes[1:]):
-                    raise UnprovenGC('Journal root exceeds collector decode bound')
-                rows = db.execute('SELECT rowid,' + ','.join(fields) + ' FROM ' + table +
-                    ' WHERE rowid=?', (sizes[0],)).fetchall()
-                if table == 'runtime_commits' and 'recovery_generation_revision' in existing:
-                    proof = db.execute('SELECT action_id,commit_id,recovery_generation_revision '
-                        'FROM runtime_commits WHERE rowid=?', (sizes[0],)).fetchone()
-                    if proof[2] is not None:
-                        from demiflow.execution.journal.recovery_generations import state_refs
-                        state_refs(db, proof[0], proof[1])
-                        rows = [(r[0], r[1], json.dumps({k: v for k, v in json.loads(r[2]).items()
-                                                        if k != 'state'})) for r in rows]
-            if not rows:
-                break
-            for row in rows:
-                after = row[0]
-                for raw in row[1:]:
-                    if raw is not None:
-                        yield raw
+def gc_root_documents(journal, *, max_document_bytes, bounds):
+    """Yield only original declared material/state roots with an explicit role."""
+    from .gc_roots import documents
+    yield from documents(journal, max_document_bytes=max_document_bytes, bounds=bounds)
 
 
 def gc_owner_publications(journal, *, maximum):
-    """Read the original typed publication proofs of bounded live owners."""
-    from demiflow.execution.contracts.errors import UnprovenGC
-    with journal._connection() as db:
-        columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_artifact_closures)')}
-        exclusion = ''
-        if 'recovery_role' in columns:
-            # A generation role is traced by its exact typed roots below. Its
-            # transitive members must not become independent typed audit roots.
-            exclusion = (' WHERE o.direct=1 OR NOT EXISTS (SELECT 1 FROM runtime_artifact_closures c '
-                'JOIN runtime_commits k ON k.commit_id=c.recovery_commit_id '
-                'WHERE c.owner=o.owner AND c.status=\'complete\' AND k.recovery_generation_revision IS NOT NULL)')
-        owners = db.execute('SELECT DISTINCT o.store_id,o.digest,o.key FROM artifact_owner o' + exclusion + ' LIMIT ?',
-                            (maximum + 1,)).fetchall()
-    if len(owners) > maximum:
-        raise UnprovenGC('Owner roots exceed trace budget')
-    for store, digest, key in owners:
-        after, found = '', False
-        while True:
-            with journal._connection() as db:
-                rows = db.execute('SELECT s.reservation_id,s.publication FROM runtime_dataflow_staging s '
-                    'JOIN runtime_dataflow_settlements d ON s.reservation_id=d.reservation_id '
-                    'WHERE d.store_id=? AND d.digest=? AND s.publication IS NOT NULL '
-                    'AND s.reservation_id>? ORDER BY s.reservation_id LIMIT 16', (store,digest,after)).fetchall()
-            if not rows:
-                break
-            for after, raw in rows:
-                found = True
-                yield raw
-        if not found or key != digest:
-            raise UnprovenGC('Owner lacks original typed publication proof')
+    """Project original holds without promoting evidence into material authority."""
+    from .gc_roots import owners
+    yield from owners(journal, maximum=maximum)
+
 
 
 def has_unowned_staging_reservation(journal):

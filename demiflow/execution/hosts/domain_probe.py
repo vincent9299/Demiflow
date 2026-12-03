@@ -1,15 +1,49 @@
 """Closed, passive host probes over the existing local/native/Ray carriers."""
 from contextlib import ExitStack, closing
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import time
 import threading
 
-from ..contracts.dataflow import ArtifactRef, Bounds
+from ..contracts.dataflow import ArtifactRef, Bounds, HostDescriptor
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.recovery_contract import document
 from ..storage.lease import ObjectFileLease, ObjectLease, protocol_identity
 from ..storage.objects import RunArtifactStore
+
+
+@dataclass(frozen=True, eq=False)
+class _OriginalCollectorProbe:
+    """Current-process observer only; never an executable host or wire value."""
+    descriptor: HostDescriptor
+    binding: object
+
+    @property
+    def host_id(self):
+        return self.descriptor.host_id
+
+    @property
+    def provider(self):
+        return self.descriptor.provider
+
+    @property
+    def store_domains(self):
+        return self.descriptor.store_domains
+
+
+def _check_collector_probe(host, store, *, deadline):
+    from .store_capabilities import collector_host_id
+    from ..storage.lease import validate_reclamation_binding
+    descriptor = host.descriptor
+    if (type(descriptor) is not HostDescriptor or descriptor.logical_resources
+            or descriptor.isolation_capabilities or descriptor.store_domains != (store.store_id,)):
+        raise DataflowError('FENCED', 'Collector observation cannot carry execution capacity')
+    binding = validate_reclamation_binding(host.binding, store_id=store.store_id)
+    if (binding is None or binding != store.reclamation_binding
+            or binding['root_identity']['provider_id'] != descriptor.provider
+            or collector_host_id(binding, deadline=deadline) != descriptor.host_id):
+        raise DataflowError('FENCED', 'Collector observation differs from the actual original participant')
+    return descriptor.host_id
 
 
 def remaining(deadline):
@@ -43,7 +77,12 @@ def execute_probe(request, *, root, store_id, host_id, deadline, limits=None):
     with closing(RunArtifactStore(root=root, store_id=store_id, journal=None, bounds=bounds, readonly=True)) as store:
         try:
             kind, payload = request['kind'], request['payload']
-            if kind == 'shared_memory':
+            if kind == 'runtime':
+                if type(payload) is not dict or payload:
+                    raise DataflowError('INVALID_CONTRACT', 'Runtime probe accepts no claimed revision')
+                from ..seal.program_identity import platform_identity
+                result = dict(runtime_revision=platform_identity())
+            elif kind == 'shared_memory':
                 if type(payload) is not dict or payload:
                     raise DataflowError('INVALID_CONTRACT', 'Host shared-memory probe accepts no declarations')
                 from .shared_capability import probe_shared_memory
@@ -58,6 +97,33 @@ def execute_probe(request, *, root, store_id, host_id, deadline, limits=None):
                     raise DataflowError('INVALID_CONTRACT', 'Host read challenge exceeds original bound')
                 raw = b''.join(store.read(ref, max_bytes=256))
                 result = dict(digest=hashlib.sha256(raw).hexdigest())
+            elif kind == 'host_write':
+                from ..storage.staging import execute_host_write_probe
+                result = execute_host_write_probe(store, payload, host_id=host_id, deadline=deadline)
+            elif kind == 'external_read':
+                from demiflow.objects import LocalObjectStore, ObjectRef, inspect_local_content
+                from .store_capabilities import external_content_namespace
+                if (type(payload) is not dict or set(payload) != {'provider', 'store_identity', 'challenge_ref'}
+                        or payload['provider'] != 'local_sha256_v1' or type(payload['challenge_ref']) is not dict
+                        or set(payload['challenge_ref']) != {'uri', 'sha256'}):
+                    raise DataflowError('INVALID_CONTRACT', 'External host probe has no closed original challenge')
+                with store.file_slots(6):
+                    namespace = external_content_namespace(payload['store_identity'], deadline=deadline)
+                    original = payload['store_identity']
+                    external = LocalObjectStore(original['directory'], read_domain=original['read_domain'],
+                        domain_id=original['domain_id'], store_id=original['store_id'])
+                    if LocalObjectStore.recovery_identity(external) != original:
+                        raise DataflowError('FENCED', 'External probe cannot relocate its sealed root')
+                    try:
+                        challenge = ObjectRef(**payload['challenge_ref'])
+                        observed = inspect_local_content(external, challenge, expected_size=32,
+                                                         check_stop=lambda: remaining(deadline))
+                    except (TypeError, ValueError) as error:
+                        raise DataflowError('CORRUPT_ARTIFACT', 'External challenge failed actual full inspection') from error
+                    if (observed['size_bytes'] != 32
+                            or external_content_namespace(original, deadline=deadline) != namespace):
+                        raise DataflowError('FENCED', 'External challenge root changed during inspection')
+                result = dict(namespace_digest=namespace, challenge_digest=challenge.sha256)
             elif kind == 'lock':
                 if type(payload) is not dict or set(payload) != {'artifact', 'exclusive', 'root_v2', 'object_version'}:
                     raise DataflowError('INVALID_CONTRACT', 'Host lock probe shape differs')
@@ -143,7 +209,12 @@ def invoke_probe(host, request, *, store, bounds, deadline, provider=None, retai
     duration = remaining(deadline)
     if any(not item.closed for item in getattr(store, '_pending_host_probes', ())):
         raise DataflowError('UNKNOWN_EFFECT', 'Original host probe has not actually returned')
-    if host.provider == 'local':
+    if type(host) is _OriginalCollectorProbe:
+        actual = _check_collector_probe(host, store, deadline=deadline)
+        reply = execute_probe(request, root=store.root, store_id=store.store_id,
+                              host_id=actual, deadline=deadline)
+        _check_collector_probe(host, store, deadline=deadline)
+    elif host.provider == 'local':
         if host.host_id != 'local':
             raise DataflowError('FENCED', 'Local proof cannot authenticate another host identity')
         reply = execute_probe(request, root=store.root, store_id=store.store_id,
@@ -207,3 +278,35 @@ def invoke_probe(host, request, *, store, bounds, deadline, provider=None, retai
 
 def request(kind, payload, bounds):
     return dict(kind=kind, payload=payload, bounds=asdict(bounds))
+
+
+def verify_host_write(host, *, store, challenge, bounds, deadline, provider=None):
+    """Finish an actual target write through the same original staging owner."""
+    from ..storage.staging import prepare_host_write_probe, finish_host_write_probe
+    remaining(deadline)
+    key = (host.host_id, challenge)
+    pending = getattr(store, '_pending_domain_write', None)
+    if pending is not None and pending['key'] != key:
+        raise DataflowError('UNKNOWN_EFFECT', 'Original domain writer has not settled')
+    if pending is None:
+        # Even an unobserved preparation reply may have admitted bytes. Retain
+        # that original attempt; recovery must settle it before another grant.
+        pending = dict(key=key, command=None, owner=None, result=None)
+        store._pending_domain_write = pending
+        command, owner = prepare_host_write_probe(store, host_id=host.host_id,
+            challenge_ref=challenge, bounds=bounds, deadline=deadline)
+        pending.update(command=command, owner=owner)
+    if pending['owner'] is None:
+        raise DataflowError('UNKNOWN_EFFECT', 'Original domain writer preparation needs recovery')
+    if pending['result'] is None:
+        observed = invoke_probe(host, request('host_write', pending['command'], bounds),
+            store=store, bounds=bounds, deadline=deadline, provider=provider, retain_ref=challenge)
+        if observed.get('complete') is not True:
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Host has no completed original write proof')
+        pending['result'] = observed.get('result')
+    remaining(deadline)
+    actual = finish_host_write_probe(pending['owner'], pending['result'], deadline=deadline)
+    if actual != challenge:
+        raise DataflowError('FENCED', 'Host write settled another original challenge')
+    remaining(deadline)
+    store._pending_domain_write = None

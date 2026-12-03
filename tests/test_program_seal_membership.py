@@ -66,7 +66,7 @@ def test_declaration_membership_is_closed_before_any_payload_staging(env, monkey
 def _compile_declaration_case(env, variant):
     from demiflow import data
     from demiflow.data.aggregate import Count
-    from demiflow.execution.contracts.dataflow import ActionRequest, ActionExecutionInputs
+    from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
     from demiflow.planning.dataflow_compile import lower_action
     from test_graph_custom_write import Callback
     from test_training_dataflow_plan import recipe
@@ -80,7 +80,7 @@ def _compile_declaration_case(env, variant):
     elif variant == 'reduce':
         ds = ds.reduce_by_key('x', _reduce_row)
     elif variant == 'datasink':
-        ds = ds.write(Callback(env.run_dir / 'never-written'), mode='write')
+        ds = ds.write(Callback(env.run_dir / 'never-written'), mode='append')
     elif variant in ('native_write', 'selected_write'):
         ds = ds.write(LanceWriteSpec(str(env.run_dir / 'never-created.lance'),
             mode='create', schema=pa.schema([('x', pa.string())])), mode='create',
@@ -94,9 +94,9 @@ def _compile_declaration_case(env, variant):
         actor = Counter(env.run_dir / 'never-started')
         ds = ds.map(actor).map(actor)
     bounds = current_program_bounds(env.action)
-    request = ActionRequest('take', ds._source, ds._plan, {'limit': 1}, None, (), 'local',
-                            env.action, ActionExecutionInputs())
-    return lower_action(request, bounds=bounds), bounds
+    request = CompileAction(kind='take', source=ds._source, plan=ds._plan,
+                            arguments={'limit': 1}, action_id=env.action.action_id)
+    return lower_action(request, bounds=bounds, inputs=CompileInputs()), bounds
 
 
 def _identity_batch(batch):

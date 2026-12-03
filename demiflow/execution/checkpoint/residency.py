@@ -11,9 +11,37 @@ from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.scheduler.residency import partition_phases
 
 FINITE_SCHEMA = 'demiflow.finite_residency.v1'
+FINITE_WAVE_SCHEMA = 'demiflow.finite_residency.v2'
 DURABLE_SCHEMA = 'demiflow.durable_residency.v1'
 PARTITION_SCHEMA = 'demiflow.durable_residency.v2'
 SCHEMAS = (DURABLE_SCHEMA, PARTITION_SCHEMA)
+
+
+def finite_pending_participants(physical, residency, *, error_code):
+    """Validate the original driver's explicit, bounded not-yet-dispatched set."""
+    fields = {'schema', 'active_stages', 'completed_stages', 'phase_complete',
+              'finite_seals', 'satisfied_source_splits', 'pending_partitions'}
+    def reject():
+        raise DataflowError(error_code, 'Invalid explicit finite-wave pending membership')
+    if (type(residency) is not dict or set(residency) != fields
+            or residency['schema'] != FINITE_WAVE_SCHEMA
+            or type(residency['phase_complete']) is not bool):
+        reject()
+    stages = {stage.stage_id for stage in physical.stages}
+    for name in ('active_stages', 'completed_stages'):
+        values = residency[name]
+        if (type(values) is not list or any(type(value) is not str for value in values)
+                or len(values) != len(set(values)) or not set(values) <= stages):
+            reject()
+    pending = residency['pending_partitions']
+    if (type(pending) is not list
+            or len(pending) > sum(len(stage.partitions) for stage in physical.stages)
+            or any(type(part) is not str for part in pending)
+            or pending != sorted(set(pending))
+            or not set(pending) <= member_partitions(physical, residency, 'active')
+            or residency['phase_complete'] and pending):
+        reject()
+    return set(participant_ids(physical, pending))
 
 
 def participants_for(physical, stages):
@@ -30,9 +58,12 @@ def validate_recovered_residency(physical, cut, contributions, residency, *,
     from demiflow.execution.contracts.checkpoint import contribution_json as _contribution_json, artifact_from_json as _artifact_from_json
     def reject(message):
         raise DataflowError('CORRUPT_ARTIFACT', message)
-    if (type(residency) is not dict or set(residency) - {'satisfied_source_splits'} != {
+    wave = type(residency) is dict and residency.get('schema') == FINITE_WAVE_SCHEMA
+    pending_ids = (finite_pending_participants(physical, residency, error_code='CORRUPT_ARTIFACT')
+                   if wave else set())
+    if (not wave and (type(residency) is not dict or set(residency) - {'satisfied_source_splits'} != {
             'schema', 'active_stages', 'completed_stages', 'phase_complete', 'finite_seals'}
-            or residency['schema'] != FINITE_SCHEMA or type(residency['phase_complete']) is not bool):
+            or residency['schema'] != FINITE_SCHEMA or type(residency['phase_complete']) is not bool)):
         reject('invalid residency cut schema')
     satisfied = residency.get('satisfied_source_splits', [])
     if (not isinstance(satisfied, list) or any(type(s) is not str for s in satisfied)
@@ -47,7 +78,18 @@ def validate_recovered_residency(physical, cut, contributions, residency, *,
         reject('invalid active/completed residency stages')
     active_ids = set(participants_for(physical, active))
     carried_ids = set(participants_for(physical, completed))
-    if (not _matches_active_phase(cut, contributions, active_ids, image)
+    if wave:
+        if image is None:
+            reject('finite waves require their original logical-work recovery image')
+        present = {c.participant_id for c in contributions}
+        current = {c.participant_id for c in contributions if c.cut_id == cut.cut_id}
+        inherited = {c.participant_id for c in contributions if c.cut_id != cut.cut_id}
+        completed_ids = {c.participant_id for c in contributions if c.work_id in image.completed_work}
+        if (len(present) != len(contributions) or current != set(cut.participants)
+                or not current <= active_ids or not inherited <= completed_ids
+                or present & pending_ids or present | pending_ids != active_ids | carried_ids):
+            reject('residency participant set differs from actual dispatched and pending work')
+    elif (not _matches_active_phase(cut, contributions, active_ids, image)
             or {c.participant_id for c in contributions} != active_ids | carried_ids
             or len(contributions) != len(active_ids | carried_ids)):
         reject('residency participant set differs from actual stages')
@@ -80,7 +122,8 @@ def validate_recovered_residency(physical, cut, contributions, residency, *,
             if contribution.participant_id in active_ids:
                 if contribution.cut_id != cut.cut_id:
                     reject('active contribution belongs to a different cut')
-            elif origins.get((contribution.cut_id, contribution.participant_id)) != _contribution_json(contribution):
+            elif origins.get((contribution.cut_id, contribution.participant_id)) != _contribution_json(
+                    contribution, bounds=physical.bounds):
                 reject('inherited contribution differs from its original ACKed worker fact')
     finite_ids = {e.channel_id for e in physical.exchanges if e.mode == 'finite_sealed'}
     seals = residency['finite_seals']
@@ -364,10 +407,17 @@ def prove_durable_contributions(physical, cut, contributions, *, store, bounds,
     for partition, stage in owned.items():
         cid = compute_participant_id(stage.stage_id, partition)
         contribution = by_id.get(cid)
-        if contribution is None:
+        if contribution is None or cid not in cut.participants:
             continue
+        work = (cut.work_specs or {}).get(contribution.work_id)
+        owner = (cut.work_assignments or {}).get(contribution.work_id)
+        if (work is None or work.chunk is not None or contribution.cut_id != cut.cut_id
+                or (work.stage_id, work.partition_id) != (stage.stage_id, partition)
+                or owner != (contribution.allocation_id, contribution.boot_id, contribution.assignment_epoch)):
+            raise DataflowError('FENCED', 'Durable frontier differs from its original frozen work owner')
         state = frontier(contribution, partition, store, bounds, physical=physical)
-        prove_frontier(cut.cut_id, partition, state)
+        prove_frontier(cut.cut_id, partition, state, work_id=contribution.work_id,
+                       assignment_epoch=contribution.assignment_epoch)
         # Nonrecoverable state cannot disappear merely because it has a cut.
         from demiflow.execution.contracts import state_codec
         from demiflow.execution.storage.streams import read_kernel_image
@@ -381,9 +431,14 @@ def prove_durable_contributions(physical, cut, contributions, *, store, bounds,
                     raise DataflowError('RESOURCE_INFEASIBLE', 'parked operator state has no recoverable adapter')
 
 
-def finite_metadata(*, active_stages, completed_stages, phase_done, satisfied_splits, finite_seals):
+def finite_metadata(*, active_stages, completed_stages, phase_done, satisfied_splits, finite_seals,
+                    pending_partitions=None):
     from demiflow.execution.contracts.checkpoint import artifact_json
-    return {'schema': FINITE_SCHEMA,
+    if pending_partitions is not None and (type(pending_partitions) is not tuple
+            or any(type(part) is not str for part in pending_partitions)):
+        raise DataflowError('INVALID_CONTRACT', 'Finite wave requires an explicit frozen pending tuple')
+    return {'schema': FINITE_SCHEMA if pending_partitions is None else FINITE_WAVE_SCHEMA,
+        **({'pending_partitions': sorted(pending_partitions)} if pending_partitions is not None else {}),
         'active_stages': list(active_stages),
         'completed_stages': sorted(completed_stages),
         'phase_complete': phase_done,

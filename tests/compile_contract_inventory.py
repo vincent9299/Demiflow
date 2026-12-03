@@ -187,8 +187,8 @@ PREDICATES = (
      lambda t, kind: kind in t['runtime.stream_group_kinds']),
     ('ordering_finish', OPERATOR, 'elif kind in _ORDERING_KINDS:',
      lambda t, kind: kind in t['runtime.ordering_kinds']),
-    ('aggregate_finish', OPERATOR, 'elif kind in _AGGREGATE_KINDS:',
-     lambda t, kind: kind in t['runtime.aggregate_kinds']),
+    ('aggregate_finish', OPERATOR, "elif kind == 'AggregateOp':",
+     lambda t, kind: kind == 'AggregateOp'),
     ('native_batch_membership', OPERATOR, 'if self._spec.kind in KINDS or self._fixed_write_batch:',
      lambda t, kind: kind in t['runtime.batch_membership_kinds']),
     ('layout_preserving', TERMINAL_BLOCKS, "preserving = kinds_with('keeps_layout')",
@@ -201,8 +201,9 @@ PREDICATES = (
      lambda t, kind: kind in t['compiler.finite_complete_kinds']),
     ('input_global_ordering', COMPILER, 'ordering = "global" if kind in _ORDERING_KINDS else "none"',
      lambda t, kind: kind in t['compiler.ordering_kinds']),
-    ('sealable_without_program_as_transform', SEAL, 'return node.kind != "source" and node.kernel.kind in table',
-     lambda t, kind: kind in t['registry.operators']),
+    ('sealable_without_program_as_transform', SEAL, 'return node.kernel.kind in table',
+     lambda t, kind: kind in t['registry.operators'] and kind in t['runtime.kernel_kinds']
+         and kind not in t['runtime.instance_kinds'] and kind not in t['runtime.aggregate_kinds']),
 )
 UNKNOWN_KINDS = ('NoSuchOp', 'no_such_native')
 

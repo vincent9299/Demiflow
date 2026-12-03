@@ -150,11 +150,6 @@ class DatasetExecutor:
                                 inputs=inputs, _configuration_purpose=_SCHEMA_ONLY)
         return node_schemas(compiled.graph, None, bounds=PREFLIGHT_BOUNDS).get(compiled.schema_result_occurrence)
 
-    def columns(
-        self, source: SourcePlan, plan: LogicalPlan, *, fetch_if_missing: bool,
-    ) -> list[str] | None:
-        raise NotImplementedError
-
     def num_blocks(self, source: SourcePlan, plan: LogicalPlan) -> int:
         raise NotImplementedError
 
