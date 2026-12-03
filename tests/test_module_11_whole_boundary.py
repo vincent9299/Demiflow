@@ -154,6 +154,9 @@ def test_actual_completed_binding_enters_candidate_and_final_recovery_without_wo
     checked = prove_confirmed_local_boundaries({work.work_id: boundary}, image=image, physical=physical,
         graph=graph, store=store, bounds=bounds, boundary_digests={work.work_id: digest}, terminal_evidence={})
     assert checked.completed_digests == proof.completed_digests
+    active_only = prove_confirmed_local_boundaries({}, image=image, physical=physical,
+        graph=graph, store=store, bounds=bounds, boundary_digests={}, terminal_evidence={})
+    assert active_only == checked
     inherited = replace(image, commit_id=sha('inherited-confirmed'), cut=replace(cut,
         cut_id=sha('inherited-cut'), sequence=cut.sequence + 1, participants=(), work_specs={}, work_assignments={}))
     checked = prove_confirmed_local_boundaries({work.work_id: boundary}, image=inherited, physical=physical,

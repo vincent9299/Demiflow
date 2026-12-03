@@ -156,9 +156,14 @@ def prove_confirmed_local_boundaries(boundaries, *, image, physical, graph, stor
     digests = contract.decode_checkpoint_boundary_digests(boundary_digests, bounds=bounds)
     contributions = {value.work_id: value for value in image.contributions
                      if value.completion_ref is None or value.schema == 'demiflow.dataflow_cut_contribution.v7'}
-    if (not isinstance(boundaries, Mapping) or set(boundaries) != set(contributions)
-            or set(digests) != set(contributions)):
+    active = {key for key, value in contributions.items() if value.completion_ref is None}
+    if (not isinstance(boundaries, Mapping) or not active <= set(boundaries) <= set(contributions)
+            or set(digests) != set(boundaries)):
         _fail('confirmed boundary and original contribution membership differ', 'FENCED')
+    # The original coordinator supplies active capture facts only. Completed
+    # v7 facts can also be provided, or are read from their exact image roots.
+    # In either case the saved wrapper and member bytes are verified below.
+    boundaries, digests = dict(boundaries), dict(digests)
     completed = {}
     from ..contracts.dataflow_codec import decode_wire
     remaining = min(bounds.max_control_bytes, bounds.max_state_bytes)
@@ -199,7 +204,7 @@ def prove_confirmed_local_boundaries(boundaries, *, image, physical, graph, stor
             contract.LOCAL_BOUNDARY_SCHEMA_V4: contract.LOCAL_BOUNDARY_MEDIA_V4}.get(original['schema'])
         if ref.media_type != expected_media:
             _fail('confirmed boundary media differs from its explicit version')
-        if original != contract.decode_local_boundary(boundaries[work_id], bounds=bounds):
+        if work_id in boundaries and original != contract.decode_local_boundary(boundaries[work_id], bounds=bounds):
             _fail('provided boundary differs from the original ACK contribution', 'FENCED')
         if contribution.schema == 'demiflow.dataflow_cut_contribution.v7':
             from ..contracts.dataflow import PartitionWork
@@ -211,8 +216,9 @@ def prove_confirmed_local_boundaries(boundaries, *, image, physical, graph, stor
                                      tuple(item.split_id for item in done.sources), ())
             _, actual = read_saved_boundary(contribution, work=work, graph=graph,
                 physical=physical, store=store, bounds=bounds, completion=done)
-            if actual != digests[work_id]:
+            if work_id in digests and actual != digests[work_id]:
                 _fail('confirmed completed digest differs from original member bytes', 'FENCED')
+            boundaries[work_id], digests[work_id] = original, actual
     # An inherited completed wrapper still belongs to its original cut. Only
     # its cut-independent natural facts participate in this generation's proof.
     current = {key: value for key, value in boundaries.items() if key in image.cut.work_specs}
