@@ -447,6 +447,9 @@ class WorkerRuntime:
         if message.get('kind') not in ('Drain', 'Quiesce', 'Cancel'):
             return {}
         result = {}
+        progress = getattr(executor, '_final_progress', ())
+        if progress:
+            result['final_progress'] = list(progress)
         acknowledgements = getattr(executor, '_final_transport_acks', ())
         if acknowledgements:
             result['final_transport_acks'] = list(acknowledgements)

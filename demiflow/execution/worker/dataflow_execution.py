@@ -183,6 +183,7 @@ class DataflowWorkerExecutor:
         self._last_work_receipts = {}
         self._last_delivery_acks = {}
         self._final_transport_acks = ()
+        self._final_progress = ()
         bounds = services.bounds
         self._max_pending = max(1, int(bounds.max_pending_events))
         self._max_inflight = max(1, int(bounds.max_pending_events))
@@ -2135,10 +2136,14 @@ class DataflowWorkerExecutor:
                 raise _dataflow_error('DEADLINE_EXCEEDED', 'Work service still owns its original resources')
         if self._checkpoint_saver is not None:
             self._checkpoint_saver.discard_stopped_completion()
-        retained = len(_canonical({'final_transport_acks': self._final_transport_acks}).encode('utf-8'))
-        final_acks = self._mailbox.take_transport_acks(
-            max_bytes=self._instance_services.bounds.max_control_bytes - retained - 1024)
-        self._final_transport_acks += final_acks
+        retained = len(_canonical({'final_transport_acks': self._final_transport_acks,
+                                  'final_progress': self._final_progress}).encode('utf-8'))
+        observations = self._mailbox.take_final_observations(
+            max_bytes=self._instance_services.bounds.max_control_bytes - retained - 1024,
+            max_events=self._instance_services.bounds.max_pending_events
+                - len(self._final_transport_acks) - len(self._final_progress))
+        self._final_transport_acks += observations['final_transport_acks']
+        self._final_progress += observations['final_progress']
         stores = (self._services.store,) if self._instance_store is self._services.store else (
             self._services.store, self._instance_store)
         for store in stores:

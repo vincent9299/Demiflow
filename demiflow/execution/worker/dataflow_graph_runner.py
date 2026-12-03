@@ -1907,7 +1907,7 @@ class WorkerGraphRunner:
         current = self._check_metric(self._metrics[occurrence][name])
         return self._check_metric(current + self._check_metric(count))
 
-    def _flush_metrics(self):
+    def _flush_metrics(self, *, blocking=True):
         for occ in sorted(self._dirty_metrics):
             event = self.e._event('progress', payload=self._metrics_payload(occ),
                                  work_binding=self._work_binding or (None, None))
@@ -1915,7 +1915,11 @@ class WorkerGraphRunner:
             if diagnostics is not None:
                 from .diagnostics import attach_samples
                 event = attach_samples(event, diagnostics=diagnostics, bounds=self.bounds)
-            self.e._mailbox.send(event)
+            if blocking:
+                self.e._mailbox.send(event)
+            elif not self.e._mailbox.try_send(event):
+                raise DataflowError('CAPACITY_PENDING', 'Final control progress awaits its original outbox',
+                                    retryable=True)
             self._dirty_metrics.discard(occ)
         self._metrics_at = time.monotonic()
 
@@ -3806,6 +3810,11 @@ class WorkerGraphRunner:
         try:
             if getattr(self, '_closed_locally', False):
                 return
+            # The original thread/direct callback has actually exited. Flush
+            # its last dirty counters into the same outbox without waiting on
+            # this control thread. A full outbox keeps dirty facts and the
+            # runner reachable for the original IO drain and close retry.
+            self._flush_metrics(blocking=False)
             from .snapshot import close_capture_cleanup_roots
             failures = []
             for close_roots in (lambda: close_capture_cleanup_roots(self), self._close_business_roots):
