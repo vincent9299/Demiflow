@@ -97,3 +97,55 @@ def test_publication_binding_failure_leaves_history_construction_cold(tmp_path):
         assert not Path(declared.library.index_path).exists()
         assert not Path(declared.library.object_directory).exists()
         sink.close()
+
+
+@pytest.mark.parametrize('invalid_tail', [False, True])
+def test_receipt_call_exports_only_selected_material_after_authenticating_tail(tmp_path, monkeypatch, invalid_tail):
+    from dataclasses import asdict
+    from demiflow.collect.document_receipts import ReadDocumentReceipt
+    from demiflow.execution.contracts.write_material import ROW_SCHEMA
+    from demiflow.execution.operator_bindings import material_result
+    from demiflow.execution.storage.record_leaf import ReservedRecordLeaf
+    from demiflow.execution.worker.row_scope import RowScope, current_row_scope, set_row_scope
+    from test_module_14_material_closure import put
+    from test_reserved_record_leaf import bounds_for
+    from test_runtime_v3_artifact_accounting import store_fixture
+
+    with store_fixture(tmp_path) as (run, store, port):
+        bounds = bounds_for(store)
+        selected = put(store, b'original selected dependency')
+        unselected = put(store, b'original unselected dependency')
+        first = dict(status='invalid_document', reason='first', attempts=[])
+        last = dict(status='invalid_document', reason='last', attempts=[])
+        if invalid_tail:
+            last['unknown_field'] = True
+        with ReservedRecordLeaf(store, bounds, rows=2, payload_bytes=8192, origin='receipts') as leaf:
+            leaf.append(first, material_refs=(selected,))
+            leaf.append(last, material_refs=(unselected,))
+            ref = leaf.seal()
+        row = {'publication': dict(schema=ROW_SCHEMA, material_ref=asdict(ref), rows=2,
+            origin='receipts', run_id=run.ref.run_id, action_id=port._action.action_id,
+            sink_id='documents', index=0)}
+        reader = ReadDocumentReceipt(column='publication', output='result', max_receipt_bytes=1024)
+        reader.bind_materials(store=store, bounds=bounds, run_id=run.ref.run_id, check_stop=run.check_stop)
+        emitted = []
+        original = material_result.add_material
+        def observe(material):
+            emitted.append(material)
+            original(material)
+        monkeypatch.setattr(material_result, 'add_material', observe)
+        previous = current_row_scope()
+        set_row_scope(RowScope('actual-receipt-call', material_refs=(ref,)))
+        try:
+            invoke = lambda instance, value: instance(value)
+            if invalid_tail:
+                with pytest.raises(DataflowError, match='receipt fields'):
+                    material_result.invoke_material_result(invoke, reader, row)
+                assert not emitted
+            else:
+                result = material_result.invoke_material_result(invoke, reader, row)
+                assert result.value['result'] == first
+                assert result.material_refs == (selected,) and emitted == [selected]
+        finally:
+            set_row_scope(previous)
+        store.close()

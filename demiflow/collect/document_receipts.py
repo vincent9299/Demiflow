@@ -3,7 +3,9 @@ from dataclasses import asdict, replace
 
 from demiflow.execution.contracts.dataflow import thaw_record_value
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.record_codec import admit_row_copies, admit_workspace, json_encoding_shape
+from demiflow.execution.contracts.record_codec import (
+    admit_row_copies, admit_workspace, json_encoding_shape, metadata_bytes,
+)
 from demiflow.execution.contracts.write_material import material_reference
 from demiflow.execution.storage.record_leaf import read_record_leaf
 from .document_library_target import receipt_shape_bound, validate_document_receipt
@@ -86,19 +88,29 @@ class ReadDocumentReceipt:
         shape = receipt_shape_bound(self.max_receipt_bytes)
         bounds = replace(bounds, max_row_bytes=min(bounds.max_row_bytes, shape['payload_bytes']))
         retained = json_encoding_shape(row)[0] + shape['resident_bytes']
+        selected_materials = ()
         records = read_record_leaf(store, bounds, ref, rows=reference['rows'], origin=reference['origin'],
-                                   check_stop=check_stop, retained=retained)
+                                   check_stop=check_stop, retained=retained,
+                                   retained_extra=lambda: metadata_bytes(selected_materials))
         result = None
         try:
             for index, record in enumerate(records):
-                admit_row_copies(record.inline, bounds, resident_bytes=bounds.max_resident_bytes, retained=retained)
+                admit_row_copies(record.inline, bounds, resident_bytes=bounds.max_resident_bytes,
+                                 retained=retained + metadata_bytes(selected_materials))
                 value = thaw_record_value(record.inline)
                 validate_document_receipt(value, self.max_receipt_bytes)
                 if index == reference['index']:
                     result = value
+                    selected_materials = record.material_refs
                 del value, record
         finally:
             records.close()
         if result is None:
             raise DataflowError('CORRUPT_ARTIFACT', 'Receipt material lost its selected original ordinal')
+        # The selected value and its original typed dependencies become usable
+        # only after the entire leaf, including later members, authenticated.
+        # Business fields and unselected receipts never create dependencies.
+        from demiflow.execution.operator_bindings.material_result import add_material
+        for material in selected_materials:
+            add_material(material)
         return {**row, self.output: result}
