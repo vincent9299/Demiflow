@@ -483,15 +483,16 @@ def test_s004(tmp_path):
     path = write_jsonl(tmp_path / "a.jsonl", ['{"x": 1}'])
     plan = FileSource("jsonl", (path,), {})
     snap = make_snapshot(plan, store)
-    ds.verify_source_snapshot(snap, store=store, bounds=make_bounds())
+    split = first_split(snap, plan)
+    ds.verify_source_snapshot(snap, split, store=store, bounds=make_bounds())
     Path(path).write_text('{"x": 2}\n', encoding="utf-8")  # same path, new content
     with pytest.raises(DataflowError) as exc:
-        ds.verify_source_snapshot(snap, store=store, bounds=make_bounds())
+        ds.verify_source_snapshot(snap, split, store=store, bounds=make_bounds())
     assert exc.value.code == "SOURCE_CHANGED"
     # empty file set is still a legal, complete source
     empty = make_snapshot(FileSource("jsonl", (), {}), store)
-    ds.verify_source_snapshot(empty, store=store, bounds=make_bounds())
     esplit = first_split(empty, FileSource("jsonl", (), {}))
+    ds.verify_source_snapshot(empty, esplit, store=store, bounds=make_bounds())
     reader = open_reader(empty, esplit, make_services(store, FileSource("jsonl", (), {}), empty.source_id))
     assert reader.next_record().status == "eoi"
     reader.close()
@@ -1035,10 +1036,10 @@ def test_s036():
     def bad_factory():
         yield holder
 
-    store2, plan2, snap2, split2, services2 = _iter_setup(bad_factory)
-    bad = sr.IteratorReader(snap2, services=services2)
+    # 05 now derives the factory identity through 06 describe when the source
+    # is fixed, so the same live-handle closure is refused before any reader.
     with pytest.raises(DataflowError) as exc:
-        bad.open(split2, None)
+        _iter_setup(bad_factory)
     assert exc.value.code == "INVALID_CONTRACT"
 
 

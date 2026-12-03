@@ -203,7 +203,7 @@ def test_false_snapshot_capability_is_rejected_before_source_open(tmp_path, monk
             bounds=BOUNDS, check_stop=lambda: None, media=(), media_roots=())
     if damage != 'missing':
         with pytest.raises(DataflowError):
-            verify_source_snapshot(broken, store=None, bounds=BOUNDS)
+            verify_source_snapshot(broken, None, store=None, bounds=BOUNDS)
 
 
 @pytest.mark.parametrize('variant', ['complete', 'filter', 'projection', 'operation'])

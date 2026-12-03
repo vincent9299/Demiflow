@@ -73,7 +73,7 @@ def test_direct_source_snapshot_and_reader_recheck_original_policy(tmp_path):
     snapshot = SimpleNamespace(source_id='0' * 64, kind='datasource', replay='attempt_only',
                                immutable_identity={'request_policy': 'limited'})
     with pytest.raises(DataflowError, match='controlled_attempts'):
-        verify_source_snapshot(snapshot, store=None, bounds=None)
+        verify_source_snapshot(snapshot, None, store=None, bounds=None)
     with pytest.raises(DataflowError, match='controlled_attempts'):
         open_source_reader(snapshot, None, cursor=None, services=None)
     snapshot.immutable_identity = {}

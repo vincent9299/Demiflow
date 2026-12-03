@@ -520,12 +520,14 @@ def json_items(stream, prefix, *, max_bytes, chunk, admit, hold, check_stop):
 # -- located records -------------------------------------------------------
 
 def located_records(path, *, format, item_prefix, max_records, missing,
-                    max_bytes, chunk, admit, hold, check_stop):
+                    max_bytes, chunk, admit, hold, check_stop, open_input=None):
     """Bounded equivalent of ``demiflow.data.records.iter_file_records``.
 
     Rows keep value/path/row/error/raw/snapshot, malformed lines stay rows and
     broken JSON containers raise. A physical line above ``max_bytes`` cannot
     become a row within the encoded row ceiling and is rejected before parse.
+    ``open_input(path) -> (stream, descriptor)`` lets a fixed-source reader
+    supply the content-proven descriptor instead of reopening the path.
     """
     import gzip
     from demiflow.data.records import file_snapshot
@@ -543,8 +545,11 @@ def located_records(path, *, format, item_prefix, max_records, missing,
         if missing == 'error':
             raise FileNotFoundError(path)
         return
-    opener = gzip.open if path.endswith('.gz') else open
-    with opener(path, 'rb') as stream:
+    if open_input is not None:
+        stream, descriptor = open_input(path)
+    else:
+        stream = descriptor = (gzip.open if path.endswith('.gz') else open)(path, 'rb')
+    with descriptor, stream:
         if format == 'json':
             values = json_items(stream, item_prefix or 'item', max_bytes=max_bytes, chunk=chunk,
                                 admit=admit, hold=hold, check_stop=check_stop)
@@ -598,19 +603,20 @@ def located_records(path, *, format, item_prefix, max_records, missing,
 _PARQUET_FIXED = {'BOOLEAN': 1, 'INT32': 4, 'FLOAT': 4, 'INT64': 8, 'DOUBLE': 8, 'INT96': 12}
 
 
-def _parquet_footer(path, bounds):
+def _parquet_footer(stream, bounds):
     """Finite footer read check before pyarrow decodes the file metadata.
 
     Returns the footer byte length; a footer above the control ceiling is
-    rejected before any metadata is read or decoded.
+    rejected before any metadata is read or decoded. Reads 8 bytes of the
+    given descriptor and restores its position.
     """
     import os
-    with open(path, 'rb') as stream:
-        size = os.fstat(stream.fileno()).st_size
-        if size < 12:
-            return 0  # pyarrow reports the original invalid-file error.
-        stream.seek(size - 8)
-        tail = stream.read(8)
+    size = os.fstat(stream.fileno()).st_size
+    if size < 12:
+        return 0  # pyarrow reports the original invalid-file error.
+    stream.seek(size - 8)
+    tail = stream.read(8)
+    stream.seek(0)
     length = int.from_bytes(tail[:4], 'little')
     if tail[4:] in (b'PAR1', b'PARE') and length > bounds.max_control_bytes:
         _budget('Parquet footer exceeds max_control_bytes')
@@ -657,16 +663,22 @@ def parquet_group_bound(metadata, group, columns):
     return pages, row
 
 
-def parquet_rows(path, *, columns, bounds, chunk, admit, hold, check_stop, on_schema):
-    """See _parquet_rows; the published holding is cleared on any real exit."""
+def parquet_rows(path, *, columns, bounds, chunk, admit, hold, check_stop, on_schema, open_input=None):
+    """See _parquet_rows; the published holding is cleared on any real exit.
+
+    ``open_input(path)`` supplies the fixed source's content-proven descriptor;
+    pyarrow then reads footer and pages only from that descriptor.
+    """
+    stream = open_input(path) if open_input is not None else open(path, 'rb')
     try:
-        yield from _parquet_rows(path, columns=columns, bounds=bounds, chunk=chunk, admit=admit,
-                                 hold=hold, check_stop=check_stop, on_schema=on_schema)
+        with stream:
+            yield from _parquet_rows(stream, columns=columns, bounds=bounds, chunk=chunk, admit=admit,
+                                     hold=hold, check_stop=check_stop, on_schema=on_schema)
     finally:
         hold(0)
 
 
-def _parquet_rows(path, *, columns, bounds, chunk, admit, hold, check_stop, on_schema):
+def _parquet_rows(stream, *, columns, bounds, chunk, admit, hold, check_stop, on_schema):
     """One-row Parquet batches, each row group admitted from footer facts first.
 
     The footer length is read and checked before pyarrow decodes metadata.
@@ -678,9 +690,9 @@ def _parquet_rows(path, *, columns, bounds, chunk, admit, hold, check_stop, on_s
     """
     import pyarrow.parquet as pq
     from demiflow.execution.outputs.row_memory import arrow_row_bound
-    footer = _parquet_footer(path, bounds)
+    footer = _parquet_footer(stream, bounds)
     admit(chunk + 2 * footer)
-    with pq.ParquetFile(path, buffer_size=max(4096, chunk), pre_buffer=False) as parquet:
+    with pq.ParquetFile(stream, buffer_size=max(4096, chunk), pre_buffer=False) as parquet:
         metadata = parquet.metadata
         for group in range(metadata.num_row_groups):
             check_stop()

@@ -56,6 +56,8 @@ def literal_reference(source, bounds):
         value, count, kind = source.handle, source.handle.row_count, 'materialized'
     else:
         return None
+    from .chunk_metadata import source_control_integer
+    source_control_integer(count, 'Literal source count')
     digest, size = items_fingerprint(value)
     # A bounded tiny program keeps the legacy zero-data-artifact fast path.
     # Both program and snapshot use this function; resume uses sealed carriers.
@@ -81,6 +83,8 @@ def _forest_workspace(forest, reference, bounds):
 
 
 def stage_literal(source, reference, *, source_id, store, bounds):
+    from .chunk_metadata import source_control_integer
+    source_control_integer(reference.count, 'Literal source count')
     forest = SegmentForest(store, bounds)
     index = 0
     pending = None
@@ -98,6 +102,10 @@ def stage_literal(source, reference, *, source_id, store, bounds):
             size = 0
             while pending is not None or index < reference.count:
                 if pending is None:
+                    # index/rows advance only after the frame is accepted; both
+                    # are proven advanceable before the row is read or framed.
+                    source_control_integer(index, 'Literal staged index', advance=1)
+                    source_control_integer(rows, 'Literal segment rows', advance=1)
                     row, schema = next(source_rows)
                     schema_ref = schemas.put(schema)
                     encoded, native, _ = _typed_shape(row, bounds.max_row_bytes)
@@ -111,6 +119,7 @@ def stage_literal(source, reference, *, source_id, store, bounds):
                 total, parts = pending
                 if rows and (rows >= rows_per_segment or size + total > target):
                     return
+                source_control_integer(size, 'Literal segment bytes', advance=total)
                 pending = None
                 yield from parts
                 size += total
@@ -130,6 +139,12 @@ def stage_literal(source, reference, *, source_id, store, bounds):
 class LiteralRows:
     """One owned source cursor; its buffer shares the original worker grant."""
     def __init__(self, snapshot, reference, *, services, start, end, frame_call):
+        from .chunk_metadata import source_control_integer
+        for value, label in ((reference.count, 'Literal source count'), (start, 'Literal start'),
+                             (end, 'Literal end')):
+            source_control_integer(value, label)
+        if not start <= end <= reference.count:
+            raise DataflowError('INVALID_CONTRACT', 'Literal range lies outside its sealed count')
         self.snapshot, self.reference, self.services = snapshot, reference, services
         self.index, self.end = start, end
         self._frame_call = frame_call
@@ -175,6 +190,8 @@ class LiteralRows:
         self._metadata_bytes = metadata_bytes((root, self.reference.count, self.reference.items_digest))
         self._call(admit_workspace, 0, bounds)
         total, _ = block_totals(store, root, bounds, frame_call=self._call)
+        from .chunk_metadata import source_control_integer
+        source_control_integer(total, 'Literal stored row count', history=True)
         if total != self.reference.count:
             raise DataflowError('CORRUPT_ARTIFACT', 'literal root count differs from its original declaration')
         self._segments = range_segments(store, root, bounds, start=self.index, end=self.end,
@@ -213,7 +230,11 @@ class LiteralRows:
                         ref, start, rows = next(self._segments)
                     except StopIteration as exc:
                         raise DataflowError('SOURCE_CHANGED', 'literal source ended before its sealed row count') from exc
-                    self._segment_index, self._segment_end = start, start + rows
+                    from .chunk_metadata import source_control_integer
+                    source_control_integer(start, 'Literal segment start', history=True)
+                    end = source_control_integer(rows, 'Literal segment rows', history=True)
+                    end = source_control_integer(start, 'Literal segment end', advance=rows)
+                    self._segment_index, self._segment_end = start, end
                     self._stream = frame_stream(self._chunks(ref), bounds, resident_bytes=stage_resident_bytes(getattr(self.services, 'assignment', None)),
                         check_workspace=lambda size: self._call(admit_workspace, size, bounds, growth=True))
                 line = self._stream.readline(line_limit(bounds))
@@ -224,9 +245,9 @@ class LiteralRows:
                     self._stream = None
                     continue
                 current = self._segment_index
-                self._segment_index += 1
-                if self._segment_index > self._segment_end:
+                if current >= self._segment_end:
                     raise DataflowError('CORRUPT_ARTIFACT', 'literal segment exceeds declared row count')
+                self._segment_index = current + 1
                 if current < self.index:
                     del line
                     continue
@@ -245,7 +266,8 @@ class LiteralRows:
                 self.last_encoded_bytes = record.encoded_bytes
                 self.last_schema_ref = record.schema_ref
                 del record
-                self.index += 1
+                from .chunk_metadata import source_control_integer
+                self.index = source_control_integer(self.index, 'Literal index', advance=1)
                 if self.index == self.end:
                     self.close()
                 return row
@@ -254,11 +276,21 @@ class LiteralRows:
             raise
 
     def close(self):
+        """Close stream and segment walk independently; keep the first error."""
         self._closed = True
-        if self._stream is not None:
-            self._stream.close()
-            self._stream = None
-        if self._segments is not None:
-            self._segments.close()
-            self._segments = None
+        first = None
+        for name in ('_stream', '_segments'):
+            handle = getattr(self, name)
+            setattr(self, name, None)
+            if handle is None:
+                continue
+            try:
+                handle.close()
+            except BaseException as error:
+                if first is None:
+                    first = error
+                else:
+                    first.add_note('Additional literal source close failed: ' + type(error).__name__)
         self._index_bytes = self._metadata_bytes = 0
+        if first is not None:
+            raise first

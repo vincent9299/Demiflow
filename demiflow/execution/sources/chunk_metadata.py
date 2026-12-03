@@ -15,26 +15,39 @@ _CONTROL_FIELDS = {
 }
 
 
-def source_control_integer(value, label, *, advance=0):
-    """Check platform counters without restricting opaque business positions."""
-    if type(value) is not int or type(advance) is not int or value < 0 or advance < 0:
-        raise DataflowError('INVALID_CONTRACT', label + ' requires a nonnegative control integer')
-    if value + advance > CONTROL_INT_MAX:
+def source_control_integer(value, label, *, advance=0, history=False):
+    """Check one platform counter 0..C before it is used or advanced.
+
+    ``type(x) is int`` exactly (bool rejected). A malformed or out-of-range
+    value is INCOMPATIBLE_HISTORY when it was restored from saved state
+    (``history=True``) and INVALID_CONTRACT for a new declaration/argument.
+    Advancing a legal value past C is BUDGET_EXCEEDED, checked before the
+    caller moves any underlying reader, store or visible position. Opaque
+    business positions never pass through here.
+    """
+    if type(advance) is not int or advance < 0:
+        raise DataflowError('INVALID_CONTRACT', label + ' advance requires a nonnegative control integer')
+    if type(value) is not int or not 0 <= value <= CONTROL_INT_MAX:
+        raise DataflowError('INCOMPATIBLE_HISTORY' if history else 'INVALID_CONTRACT',
+                            label + ' requires a control integer within 0..2**63-1')
+    if advance > CONTROL_INT_MAX - value:
         raise DataflowError('BUDGET_EXCEEDED', label + ' exceeds the source control integer bound')
     return value + advance
 
 
-def validate_source_control(snapshot, offset, sequence, *, advance=0):
+def validate_source_control(snapshot, offset, sequence, *, advance=0, history=False):
     """Guard original source counters before restore, read and cursor publication.
 
     Version, native fragment IDs and SQL/custom keys are sealed source facts,
     not engine ordinals. They are deliberately not recursively coerced to int63.
+    ``history`` classifies a restored cursor's illegal fields.
     """
-    source_control_integer(sequence, 'Source next_sequence', advance=advance)
+    source_control_integer(sequence, 'Source next_sequence', advance=advance, history=history)
     for name in _CONTROL_FIELDS.get(snapshot.kind, ()):
         if name not in offset:
-            raise DataflowError('INVALID_CONTRACT', 'Source cursor lacks its original ' + name)
-        source_control_integer(offset[name], 'Source cursor ' + name)
+            raise DataflowError('INCOMPATIBLE_HISTORY' if history else 'INVALID_CONTRACT',
+                                'Source cursor lacks its original ' + name)
+        source_control_integer(offset[name], 'Source cursor ' + name, history=history)
 
 
 def _maximum_ref(*, material=False):
