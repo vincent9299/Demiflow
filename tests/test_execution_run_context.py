@@ -41,7 +41,7 @@ def test_source_recovery_orchestration_captures_before_current_action_binding(tm
         first.journal.bind_execution_action(first.fence, 'prior-action', {})
         assert first._source_recovery_snapshot is captured[-1][2]
         raise Interrupted()
-    with RunContext.resume(reference) as resumed:
+    with pytest.raises(RecoveryContractError, match='unconfirmed actions'), RunContext.resume(reference) as resumed:
         assert captured[-1][1] == ('prior-action',)
         resumed.journal.bind_execution_action(resumed.fence, 'current-action', {})
         assert captured[-1][1] == ('prior-action',)
@@ -85,6 +85,7 @@ def test_source_recovery_orchestration_cannot_open_after_closing_starts(tmp_path
         # lifecycle lock. A completed proof cannot reverse that transition.
         with run._lifecycle_lock:
             run._closing = True
+            run._execution_control_ready = False
     monkeypatch.setattr(history, 'assert_run_source_recovery', closing, raising=False)
     with RunContext.start(tmp_path / 'run') as run:
         state = run.get_execution_shares(bounds=_bounds(run))
@@ -94,6 +95,7 @@ def test_source_recovery_orchestration_cannot_open_after_closing_starts(tmp_path
             assert run._source_window_recovery_pending and state._source_window_recovery_pending
         finally:
             run._closing = False  # Let the real owner perform its actual exit.
+            run._execution_control_ready = True
 
 
 def test_source_recovery_orchestration_capture_failure_never_opens_action_entry(tmp_path, monkeypatch):
