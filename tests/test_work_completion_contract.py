@@ -1,5 +1,5 @@
 """Finished work evidence is immutable and cannot impersonate another work/cut."""
-from demiflow.execution.contracts.dataflow import ExecutionConfig
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
 import json
 from dataclasses import replace
 
@@ -266,7 +266,7 @@ def _actual_outputs(env, physical, work, sinks):
     outputs = []
     for sink_id, ref in (sinks or {}).items():
         manifest = validate_work_manifest(read_json_artifact(env.store, ref,
-            max_bytes=physical.bounds.max_control_bytes),
+            max_bytes=physical.bounds.max_control_bytes, bounds=physical.bounds),
             action_id=env.action.action_id, sink_id=sink_id, expected_work=work, bounds=physical.bounds)
         rows = sum(part['rows'] for part in manifest['partitions'])
         output = dict(output_id='0' * 64, occurrence_id=stage.occurrences[-1], partition_id=work.partition_id,
@@ -568,9 +568,7 @@ def test_live_resume_releases_prepared_candidate_holds_only_after_original_exit(
             raise RuntimeError('lost prepared publication response')
 
     with pytest.raises(RuntimeError, match='lost prepared publication response'):
-        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=4,
-                partitions=16, batch_rows=8192, memory_bytes=256 * 1024 * 1024,
-                block_size=256)) as initial:
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig()) as initial:
             ref = initial.ref
             with monkeypatch.context() as fault:
                 fault.setattr(native, 'fault_point', lose_publication_response)

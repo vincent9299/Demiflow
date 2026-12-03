@@ -16,8 +16,9 @@ def compact(coordinator, pending, projection):
     from demiflow.execution.contracts.local_boundary import encode_local_boundary, LOCAL_BOUNDARY_MEDIA_V3
     from demiflow.execution.exchange.local_capture import read_saved_boundary
     domains = set()
+    partial = {output.domain_id for output in pending.drained_outputs if output.completion == 'terminal_satisfied'}
     for output in pending.drained_outputs:
-        if coordinator._physical.chunk_policies[output.domain_id].handoff_mode != 'durable_incremental':
+        if output.domain_id in partial or coordinator._physical.chunk_policies[output.domain_id].handoff_mode != 'durable_incremental':
             continue
         validate(coordinator, output, projection.request, projection.completions,
                  store=pending.publication_store)
@@ -63,8 +64,9 @@ def confirmed_domains(coordinator, image, completions):
     """Recheck the same original drained proof without traversing audit inputs."""
     from .drained import validate
     domains = set()
+    partial = {output.domain_id for output in image.drained_outputs if output.completion == 'terminal_satisfied'}
     for output in image.drained_outputs:
-        if coordinator._physical.chunk_policies[output.domain_id].handoff_mode == 'durable_incremental':
+        if output.domain_id not in partial and coordinator._physical.chunk_policies[output.domain_id].handoff_mode == 'durable_incremental':
             validate(coordinator, output, image.cut, completions, store=coordinator._store, confirmed=True)
             domains.add(output.domain_id)
     for key, value in completions.items():

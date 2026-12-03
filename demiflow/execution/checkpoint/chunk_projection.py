@@ -231,6 +231,7 @@ def project_candidate(coordinator, pending, *, store):
 
     def project_work(work):
         if work.chunk is None:
+            coordinator._validate_whole_input_boundary(work, pending.local_boundaries[work.work_id])
             return work
         local = pending.local_boundaries.get(work.work_id)
         cursor = local['chunk_state']['input_cursor'] if local is not None else None
@@ -549,9 +550,9 @@ def verify_confirmed_image(coordinator, image):
     verify_ranges(image, boundaries=boundaries, completions=completed,
         physical=coordinator._physical, store=coordinator._store, bounds=bounds,
         consumed_domains=consumed)
-    from .drained import validate
-    for output in image.drained_outputs:
-        validate(coordinator, output, image.cut, completed, store=coordinator._store, confirmed=True)
+    from .drained import validate_outputs
+    validate_outputs(coordinator, image.cut, completed, image.drained_outputs,
+                     store=coordinator._store, confirmed=True)
     projection = ChunkProjection(image.cut, image.contributions, completed, boundaries, image.cut, image.contributions)
     return boundary_proof_for(projection, physical=coordinator._physical,
                               action_id=coordinator._action.action_id, digests=digests)

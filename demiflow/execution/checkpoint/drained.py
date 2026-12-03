@@ -75,15 +75,38 @@ def confirmed_work(coordinator, keys, sink):
 def validate(coordinator, output, cut, completions, *, store, confirmed=False):
     if type(output) is not DrainedDomainOutput or output.cut_id != cut.cut_id:
         _fail('Drained output differs from its original frozen cut')
-    facts, starts, ends = members(coordinator, cut, completions, output.domain_id, output.sink_id)
-    frontier = cut.chunk_frontiers[output.domain_id]
-    reason = 'source_exhausted' if frontier.finished else 'prefix'
+    terminal = output.completion == 'terminal_satisfied'
+    original_prefix = None
+    if terminal:
+        from demiflow.execution.contracts.dataflow import ArtifactRef, thaw_json
+        from demiflow.execution.contracts.terminal_prefix import require_terminal_prefix_recovery
+        if confirmed:
+            require_terminal_prefix_recovery(output, bounds=coordinator._physical.bounds)
+        prefix = output.terminal_prefix
+        if output.schema != 'demiflow.drained_domain_output.v2' or prefix is None:
+            _fail('Terminal output requires its original versioned consumption proof')
+        facts, starts, ends = terminal_members(coordinator, cut, completions, prefix, confirmed=confirmed)
+        if not confirmed:
+            from demiflow.execution.contracts.terminal_prefix import CONSUMPTION_SCHEMA
+            raw = thaw_json(prefix)
+            del raw['prior_ack'], raw['confirmed_work']
+            raw['schema'] = CONSUMPTION_SCHEMA
+            expected, _, _, _ = qualify_terminal(coordinator, cut, completions, raw)
+            if expected != prefix:
+                _fail('Terminal output changed its original previous ACK qualification')
+        original_prefix = {key: ArtifactRef(**value) for key, value in prefix['confirmed_work'].items()}
+        reason = 'terminal_satisfied'
+    else:
+        facts, starts, ends = members(coordinator, cut, completions, output.domain_id, output.sink_id)
+        frontier = cut.chunk_frontiers[output.domain_id]
+        reason = 'source_exhausted' if frontier.finished else 'prefix'
     if (dict(output.start_cursors) != starts or dict(output.end_cursors) != ends or output.completion != reason):
         _fail('Drained output changes the original continuous consumed source range')
     from demiflow.execution.outputs.drained_validation import verify
-    return verify(output, facts, confirmed_work=None if confirmed else confirmed_work(
+    return verify(output, facts, confirmed_work=original_prefix if terminal else None if confirmed else confirmed_work(
         coordinator, {work.work_id for work, _ in facts}, output.sink_id), store=store,
-        bounds=coordinator._physical.bounds, action_id=coordinator._action.action_id)
+        bounds=coordinator._physical.bounds, action_id=coordinator._action.action_id,
+        **({'terminal_prefix': output.terminal_prefix} if terminal else {}))
 
 
 def contribute(coordinator, output):
@@ -108,9 +131,155 @@ def contribute(coordinator, output):
     # Record the same idempotent hold before validation, so a rejected candidate
     # is released by the ordinary abort path as well as a successful ACK.
     coordinator._retain_pending_root(pending, output.data_ref, store=pending.publication_store)
+    from demiflow.execution.contracts.terminal_prefix import terminal_prefix_roots
+    for ref in terminal_prefix_roots(output.terminal_prefix):
+        coordinator._retain_pending_root(pending, ref, store=pending.publication_store)
     if pending.chunk_projection is None:
         pending.chunk_projection = project_candidate(coordinator, pending, store=pending.publication_store)
     projection = pending.chunk_projection
     validate(coordinator, output, projection.request, projection.completions, store=pending.publication_store)
     pending.drained_outputs = tuple(sorted((*pending.drained_outputs, output),
                                            key=lambda item: (item.domain_id, item.sink_id)))
+
+
+def terminal_members(coordinator, cut, completions, prefix, *, confirmed=False):
+    """Bind actual accepted output to the sealed take and original completed work."""
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.contracts.terminal_prefix import (
+        validate_terminal_prefix_owner, validate_terminal_completion_stop, PREFIX_SCHEMA)
+    from demiflow.execution.contracts.terminal_prefix import freeze_terminal_prefix
+    graph, bounds = coordinator._boundary_graph(), coordinator._physical.bounds
+    prefix = freeze_terminal_prefix(prefix, bounds=bounds)
+    declaration = coordinator._action.declaration
+    node = next((node for node in graph.nodes if node.occurrence_id == prefix['terminal_id']
+                 and node.kind == 'terminal' and node.occurrence_id in graph.terminals), None)
+    if (declaration.get('kind') != 'take' or node is None
+            or node.kernel.configuration.get('sink_id', node.kernel.kind) != prefix['sink_id']):
+        _fail('Terminal prefix is not the original sealed take output')
+    prefix = validate_terminal_prefix_owner(prefix, action_id=coordinator._action.action_id,
+        plan_id=coordinator._physical.plan_id, plan_revision=cut.plan_revision,
+        terminal_id=node.occurrence_id, limit=declaration.get('arguments', {}).get('limit'), bounds=bounds)
+    policy = coordinator._physical.chunk_policies.get(prefix['domain_id'])
+    frontier = cut.chunk_frontiers.get(prefix['domain_id'])
+    if (prefix['cut_id'] != cut.cut_id or policy is None or frontier is None
+            or node.occurrence_id not in policy.occurrences):
+        _fail('Terminal prefix differs from its original cut and domain')
+    if confirmed:
+        if prefix['schema'] != PREFIX_SCHEMA:
+            _fail('Confirmed terminal output lacks its original qualified prefix')
+        prior = prefix['prior_ack']
+        if prior is not None and prior['sequence'] >= cut.sequence:
+            _fail('Terminal prefix invents a future or current ACK')
+    values, starts, ends, previous = [], {}, {}, None
+    for item in prefix['ranges']:
+        value = completions.get(item['work_id'])
+        if (value is None or value.chunk is None or value.chunk.domain_id != policy.domain_id
+                or (value.chunk.split_ordinal, value.chunk.chunk_ordinal, value.chunk.last_in_split)
+                   != (item['split_ordinal'], item['chunk_ordinal'], item['last_in_split'])
+                or value.sinks.get(prefix['sink_id']) != ArtifactRef(**item['data_ref'])):
+            _fail('Terminal prefix lacks its exact original completed output')
+        work = cut.work_specs.get(value.work_id) or identity_work(value)
+        stage = next((stage for stage in coordinator._physical.stages if stage.stage_id == work.stage_id), None)
+        if stage is None or node.occurrence_id not in stage.occurrences or work.partition_id not in stage.partitions:
+            _fail('Terminal range belongs to another original terminal work')
+        if item['end'] < item['total_rows'] and (value.work_id in frontier.retained_deliveries
+                or frontier.head_output_rows != item['end']):
+            _fail('Partial terminal prefix differs from the original unconsumed head')
+        chunk = value.chunk
+        if previous is None:
+            if (chunk.split_ordinal, chunk.chunk_ordinal) != frontier.released_position:
+                _fail('Terminal prefix skips the original unreleased source head')
+        elif chunk.split_ordinal == previous.split_ordinal and chunk.start_cursor != previous.end_cursor:
+            _fail('Terminal prefix changes its original consecutive source cursors')
+        starts.setdefault(chunk.start_cursor.split_id, chunk.start_cursor)
+        ends[chunk.end_cursor.split_id] = chunk.end_cursor
+        if value.completion_reason == 'terminal_satisfied':
+            validate_terminal_completion_stop(value, prefix, bounds=bounds)
+        values.append((work, value.sinks[prefix['sink_id']]))
+        previous = chunk
+    # Upstream early exits must carry the same actual stop authorization too.
+    for value in completions.values():
+        belongs = (value.chunk is not None and value.chunk.domain_id == policy.domain_id
+                   or value.chunk is None and {cursor.split_id for cursor in value.sources} & set(policy.source_split_ids))
+        if value.completion_reason == 'terminal_satisfied' and belongs:
+            validate_terminal_completion_stop(value, prefix, bounds=bounds)
+    return tuple(values), starts, ends
+
+
+def qualify_terminal(coordinator, cut, completions, consumption):
+    from dataclasses import asdict
+    from demiflow.execution.contracts.terminal_prefix import qualify_terminal_prefix, CONSUMPTION_SCHEMA
+    from demiflow.execution.contracts.terminal_prefix import freeze_terminal_prefix
+    consumption = freeze_terminal_prefix(consumption, bounds=coordinator._physical.bounds)
+    if consumption['schema'] != CONSUMPTION_SCHEMA:
+        _fail('New terminal preparation requires original consumption facts')
+    facts, starts, ends = terminal_members(coordinator, cut, completions, consumption)
+    previous = coordinator._last_image
+    roots = confirmed_work(coordinator, {work.work_id for work, _ in facts}, consumption['sink_id'])
+    if roots and (previous is None or not set(roots.values()) <= set(previous.material_roots)):
+        _fail('Terminal prefix lacks its previous ACK material roots')
+    prior = (None if previous is None else dict(commit_id=previous.commit_id,
+        cut_id=previous.cut.cut_id, sequence=previous.cut.sequence))
+    return qualify_terminal_prefix(consumption, prior_ack=prior,
+        confirmed_work={key: asdict(ref) for key, ref in roots.items()}, bounds=coordinator._physical.bounds), facts, starts, ends
+
+
+def validate_outputs(coordinator, cut, completions, outputs, *, store, confirmed=False):
+    """Verify every range and require actual accepted proof for every early stop."""
+    from demiflow.execution.contracts.terminal_prefix import validate_terminal_completion_stop
+    covered, prefixes = {}, []
+    for output in outputs:
+        members = validate(coordinator, output, cut, completions, store=store, confirmed=confirmed)
+        old = covered.get(output.sink_id, frozenset())
+        if old & members:
+            _fail('Drained domains overlap the same original terminal work')
+        covered[output.sink_id] = old | members
+        if output.completion == 'terminal_satisfied':
+            prefixes.append(output.terminal_prefix)
+    for value in completions.values():
+        if value.completion_reason != 'terminal_satisfied':
+            continue
+        from demiflow.execution.contracts.terminal_prefix import terminal_satisfaction_digest
+        matches = [prefix for prefix in prefixes if value.terminal_stop_digest ==
+            terminal_satisfaction_digest(prefix, bounds=coordinator._physical.bounds)]
+        if len(matches) != 1:
+            _fail('Early completion lacks its exact accepted terminal prefix')
+        validate_terminal_completion_stop(value, matches[0], bounds=coordinator._physical.bounds)
+    return covered
+
+
+def satisfied_domains(coordinator, cut, outputs):
+    """Project final coverage from already byte-verified original prefixes.
+
+    Commit and cold recovery must call validate_outputs first. This projection
+    changes no source EOF or frontier and grants no material release.
+    """
+    from demiflow.execution.contracts.terminal_prefix import validate_terminal_prefix_owner
+    graph, result = coordinator._boundary_graph(), set()
+    terminals = {node.occurrence_id: node.kernel.configuration.get('sink_id', node.kernel.kind)
+                 for node in graph.nodes if node.kind == 'terminal' and node.occurrence_id in graph.terminals}
+    actual = {}
+    for output in outputs:
+        if output.completion != 'terminal_satisfied':
+            continue
+        prefix = output.terminal_prefix
+        if (coordinator._action.declaration.get('kind') != 'take' or prefix is None
+                or prefix['cut_id'] != cut.cut_id or terminals.get(prefix['terminal_id']) != output.sink_id):
+            _fail('Final terminal proof differs from its sealed action and cut')
+        validate_terminal_prefix_owner(prefix, action_id=coordinator._action.action_id,
+            plan_id=coordinator._physical.plan_id, plan_revision=cut.plan_revision,
+            terminal_id=prefix['terminal_id'],
+            limit=coordinator._action.declaration.get('arguments', {}).get('limit'),
+            bounds=coordinator._physical.bounds)
+        actual.setdefault(output.domain_id, set()).add(prefix['terminal_id'])
+    for domain, policy in coordinator._physical.chunk_policies.items():
+        required = set(policy.occurrences) & terminals.keys()
+        if required and actual.get(domain) == required:
+            # No current computation may disappear behind output satisfaction.
+            for key, work in cut.work_specs.items():
+                belongs = (work.chunk is not None and work.chunk.domain_id == domain
+                    or work.chunk is None and set(work.source_split_ids) & set(policy.source_split_ids))
+                if belongs and key not in cut.handoff_completions:
+                    _fail('Final terminal proof cannot replace active computation')
+            result.add(domain)
+    return frozenset(result)

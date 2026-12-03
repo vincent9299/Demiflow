@@ -214,7 +214,7 @@ class _PendingCut:
                  "completion_contributions", "owned_refs", "uncertain_refs", "pending_receipts",
                  "storage_key", "logical_units", "captures", "capture_plans", "initial_request",
                  "saved_captures", "publication_store", "captured_events", "driver_completed", "completed_captures",
-                 "local_boundaries", "boundary_digests", "chunk_projection", "drained_outputs", "preparation_uncertain")
+                 "gap_saved", "gap_adopted", "gap_saver_sets", "local_boundaries", "boundary_digests", "chunk_projection", "drained_outputs", "preparation_uncertain")
 
     def __init__(self, request: CutRequest):
         self.request = request
@@ -238,6 +238,9 @@ class _PendingCut:
         self.captured_events = {}
         self.driver_completed = {}
         self.completed_captures = {}
+        self.gap_saved = {}
+        self.gap_adopted = {}
+        self.gap_saver_sets = {}
         self.local_boundaries = {}
         self.boundary_digests = {}
         self.chunk_projection = None
@@ -426,6 +429,100 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Source usage lacks its original ACK authority')
             return self._source_window_usage_rows(self._last_image_origin, image.cut, image.contributions)
 
+    def project_restore_index(self, image, *, image_ref, restore_refs):
+        """Authenticate the exact read-only physical startup index before writing it.
+
+        03 supplies its original serialized image/work carriers. The returned 16
+        document includes every typed material edge and has a proven encode/load
+        bound; the original driver writer and 14 closure protect the saved index.
+        This neither authorizes business-state reads nor creates a second ACK.
+        """
+        from collections.abc import Mapping
+        from dataclasses import asdict
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        from demiflow.execution.contracts.dataflow_codec import decode_wire, wire_digest
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        from demiflow.execution.contracts.restore_index import freeze_restore_index, restore_index_format_bound
+        from demiflow.execution.storage.reading import read_sealed_chunks
+        with self._lock:
+            self._check_open()
+            if (image is None or image is not self._last_image or not isinstance(restore_refs, Mapping)
+                    or set(restore_refs) != set(image.resume_work_ids)
+                    or len(restore_refs) > self._physical.bounds.max_pending_events):
+                raise DataflowError('FENCED', 'Restore index requires the exact latest verified resume mapping')
+            bounds = self._physical.bounds
+            pending_live = self._pending_control_values()
+            held = owned_control_memory((self._physical, image, pending_live, image_ref, restore_refs),
+                                        maximum=bounds.max_resident_bytes, unique=True)
+            def read(ref, media, retained):
+                if type(ref) is not ArtifactRef or ref.media_type != media or ref.size_bytes > bounds.max_control_bytes:
+                    raise DataflowError('FENCED', 'Restore index requires its original typed carrier')
+                admit_workspace(2 * ref.size_bytes + 256, bounds, retained=retained)
+                try:
+                    raw = b''.join(read_sealed_chunks(self._store, ref, media_type=media, max_bytes=ref.size_bytes))
+                except (FileNotFoundError, KeyError) as exc:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Original restore index carrier is missing') from exc
+                if len(raw) != ref.size_bytes or hashlib.sha256(raw).hexdigest() != ref.digest:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Restore index carrier differs from its exact original bytes')
+                return raw
+            raw = read(image_ref, 'application/x-demiflow-recovery-image-v3', held)
+            original = decode_wire(raw, type_name='RecoveryImage', bounds=bounds,
+                                   resident_bytes=bounds.max_resident_bytes, retained=held)
+            if original != image:
+                raise DataflowError('FENCED', 'Physical restore image differs from its original authenticated ACK')
+            del original, raw
+            contributions = {value.work_id: value for value in image.contributions}
+            members = []
+            for key in sorted(restore_refs):
+                work, value = image.cut.work_specs.get(key), contributions.get(key)
+                if work is None or value is None or value.completion_ref is not None:
+                    raise DataflowError('FENCED', 'Physical index cannot turn completed work into resumable work')
+                retained = owned_control_memory((self._physical, image, pending_live, image_ref, restore_refs, contributions, members),
+                                                maximum=bounds.max_resident_bytes, unique=True)
+                ref = restore_refs[key]
+                if image.schema == 'demiflow.dataflow_recovery_image.v6':
+                    from demiflow.execution.contracts.chunk_restore import MEDIA, decode_chunk_restore
+                    raw = read(ref, MEDIA, retained)
+                    # The public decoder owns its entire nested DTO workspace.
+                    from dataclasses import replace
+                    available = bounds.max_resident_bytes - retained - len(raw)
+                    if available <= 0:
+                        raise DataflowError('BUDGET_EXCEEDED', 'Restore carrier has no remaining workspace')
+                    restored, frontier = decode_chunk_restore(raw, work=work,
+                        bounds=replace(bounds, max_resident_bytes=available))
+                    if work.source_split_ids:
+                        candidates = [item for item in image.chunk_frontiers.values()
+                            if set(work.source_split_ids) <= {cursor.split_id for cursor in item.source_cursors}]
+                        if len(candidates) != 1 or frontier != candidates[0]:
+                            raise DataflowError('FENCED', 'Physical source restore changed its original ACKed frontier')
+                        del candidates
+                    del frontier
+                else:
+                    raw = read(ref, 'application/x-demiflow-cut-contribution-v4', retained)
+                    restored = decode_wire(raw, type_name='CutContribution', bounds=bounds,
+                                           resident_bytes=bounds.max_resident_bytes, retained=retained)
+                if restored != value:
+                    raise DataflowError('FENCED', 'Physical index changed the original work restore carrier')
+                del raw, restored
+                # Public 16 copy admission covers projection, JSON text, bytes
+                # and codec validation without borrowing a whole frame ceiling.
+                workspace = owned_control_memory((work, work, work, work),
+                    maximum=bounds.max_resident_bytes - retained)
+                admit_workspace(workspace, bounds, retained=retained)
+                members.append(dict(participant_id=value.participant_id, work_id=key,
+                    stage_id=work.stage_id, partition_id=work.partition_id,
+                    work_digest=wire_digest(work, 'PartitionWork', bounds), restore_ref=asdict(ref)))
+            context = self._action.context
+            document = dict(schema='demiflow.participant_restore_index.v1', run_id=context.ref.run_id,
+                action_id=self._action.action_id, plan_id=self._physical.plan_id,
+                plan_revision=self._physical.plan_revision, commit_id=image.commit_id,
+                image_ref=asdict(image_ref), members=sorted(members, key=lambda m: (m['participant_id'], m['work_id'])))
+            retained = owned_control_memory((self._physical, image, pending_live, image_ref, restore_refs, document),
+                                            maximum=bounds.max_resident_bytes, unique=True)
+            proof = restore_index_format_bound(document, bounds=bounds)
+            admit_workspace(proof['load_peak_bytes'], bounds, retained=retained)
+            return freeze_restore_index(document, bounds=bounds)
+
     def assert_recovered_parked_custody(self, image: RecoveryImage, prior: dict) -> None:
         """Require an unchanged old ACK and independently recovered row owners.
 
@@ -609,7 +706,7 @@ class DataflowCheckpointCoordinator:
             validate_roles(image.cut, result)
             return result
 
-    def drained_plans(self, cut_id):
+    def drained_plans(self, cut_id, *, terminal_prefix=None):
         """Select only complete actual windows within this registered cut."""
         from .chunk_projection import project_candidate
         from .drained import members, confirmed_work
@@ -625,6 +722,16 @@ class DataflowCheckpointCoordinator:
             if pending.chunk_projection is None:
                 pending.chunk_projection = project_candidate(self, pending, store=pending.publication_store)
             projection, result = pending.chunk_projection, []
+            terminal_key = None
+            if terminal_prefix is not None:
+                from .drained import qualify_terminal
+                prefix, facts, starts, ends = qualify_terminal(self, projection.request,
+                    projection.completions, terminal_prefix)
+                terminal_key = prefix['domain_id'], prefix['sink_id']
+                result.append(dict(domain_id=terminal_key[0], sink_id=terminal_key[1],
+                    start_cursors=starts, end_cursors=ends, completion='terminal_satisfied', cut_id=cut_id,
+                    confirmed_work={key: ArtifactRef(**value) for key, value in prefix['confirmed_work'].items()},
+                    terminal_prefix=prefix))
             for domain, frontier in projection.request.chunk_frontiers.items():
                 if (frontier.ready_work or frontier.completed or frontier.building_chunks
                         or not frontier.retained_deliveries):
@@ -635,6 +742,8 @@ class DataflowCheckpointCoordinator:
                 sinks = {sink for key in frontier.retained_deliveries
                          for sink in projection.completions[key].sinks}
                 for sink in sorted(sinks):
+                    if (domain, sink) == terminal_key:
+                        continue
                     facts, starts, ends = members(self, projection.request, projection.completions, domain, sink)
                     result.append(dict(domain_id=domain, sink_id=sink, start_cursors=starts, end_cursors=ends,
                         completion='source_exhausted' if frontier.finished else 'prefix', cut_id=cut_id,
@@ -708,7 +817,16 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError('FENCED', 'Open blocks lack their original confirmed boundary')
             return proof.open_blocks
 
-    def update_residency(self, cut: CutRequest, residency) -> None:
+    def _durable_metadata(self, cut, inputs):
+        from .residency import durable_metadata, WORK_SCHEMA
+        required = {'schema', 'epoch', 'active_work_assignments', 'completed_work_ids', 'chunk_frontiers',
+                    'phase_done', 'finite_seals', 'satisfied_splits', 'deliveries', 'edge_eoi', 'satisfied_inputs'}
+        if type(inputs) is not dict or set(inputs) != required or inputs['schema'] != WORK_SCHEMA:
+            raise DataflowError('INVALID_CONTRACT', 'Durable residency requires explicit original work facts')
+        return durable_metadata(self._physical, cut=cut, confirmed_image=self._last_image,
+                                bounds=self._physical.bounds, **inputs)
+
+    def update_residency(self, cut: CutRequest, residency=None, *, residency_inputs=None) -> None:
         import copy
         with self._lock:
             self._check_open()
@@ -716,6 +834,15 @@ class DataflowCheckpointCoordinator:
             if (pending is None or cut is not pending.request and cut is not pending.initial_request or pending.aborted
                     or pending.residency is None):
                 raise DataflowError("FENCED", "residency update does not own an active parked cut")
+            if residency_inputs is not None:
+                if residency is not None:
+                    raise DataflowError('INVALID_CONTRACT', 'Residency update has two membership sources')
+                residency = self._durable_metadata(pending.request, residency_inputs)
+            if pending.residency.get('schema') == 'demiflow.durable_residency.v3':
+                from .residency import validate_work_residency
+                if type(residency) is not dict or residency.get('schema') != pending.residency['schema']:
+                    raise DataflowError('FENCED', 'Work residency cannot revert to historical membership')
+                validate_work_residency(self._physical, pending.request, residency, confirmed_image=self._last_image)
             document(residency, self._physical.bounds.max_state_bytes)
             pending.residency = copy.deepcopy(residency)
 
@@ -756,7 +883,7 @@ class DataflowCheckpointCoordinator:
     # -- D002 -------------------------------------------------------------
     def begin(self, *, final: bool, work_specs, work_assignments, completed_work,
               chunk_frontiers, handoff_completions, participants=None, residency=None, logical_units=None,
-              checkpoint_storage_bytes=None, inherited_sources=()) -> CutRequest:
+              checkpoint_storage_bytes=None, inherited_sources=(), residency_inputs=None) -> CutRequest:
         """Freeze a candidate's actual work membership and original owner triples.
 
         Current callers supply every work map, including empty whole-work maps.
@@ -808,6 +935,10 @@ class DataflowCheckpointCoordinator:
                                  route_epoch=self._route_epoch,
                                  participants=selected, final=final, **work_fields)
             self._validate_work_membership(request)
+            if residency_inputs is not None:
+                if residency is not None:
+                    raise DataflowError('INVALID_CONTRACT', 'Residency has two competing membership sources')
+                residency = self._durable_metadata(request, residency_inputs)
             pending = _PendingCut(request)
             if inherited_sources:
                 if not chunk_cut:
@@ -1218,7 +1349,7 @@ class DataflowCheckpointCoordinator:
         stage, partition = logical_unit
         if (gap_binding.get('target_partition') != partition or not any(
                 (edge.edge_id, edge.route_epoch) == (gap_binding.get('edge_id'), gap_binding.get('route_epoch'))
-                and edge.consumer == stage
+                and any(s.stage_id == stage and partition in s.partitions for s in self._physical.stages)
                 and gap_binding.get('producer_partition') in edge.producer_partitions
                 and partition in edge.consumer_partitions for edge in self._physical.exchanges)):
             raise DataflowError('FENCED', 'Material-only capture differs from its original receiver and sealed edge')
@@ -1262,6 +1393,8 @@ class DataflowCheckpointCoordinator:
         old = pending.captures.get(capture_id)
         if old is not None and old != registration:
             raise DataflowError('FENCED', 'Gap capture retry changed its original immutable binding')
+        if old is None:
+            self._check_gap_selection(pending, frozen['gap'])
         owned_control_memory((pending.request, tuple((value.request, value.native_binding)
             for value in pending.captures.values()), frozen),
                              maximum=bounds.max_resident_bytes, unique=True)
@@ -1270,6 +1403,252 @@ class DataflowCheckpointCoordinator:
         # A lost native reply leaves no local permission. Retrying the same
         # registration reauthenticates the original immutable native record.
         return pending.captures.setdefault(capture_id, registration)
+
+    def _gap_business_capture(self, pending, binding):
+        matches = [event for event in pending.captured_events.values()
+            if event.payload['boundary_digest'] == binding['downstream_boundary']
+            and pending.request.work_specs[event.work_id].partition_id == binding['target_partition']]
+        if len(matches) != 1:
+            raise DataflowError('FENCED', 'Gap lacks one original frozen business receiver')
+        event = matches[0]
+        if 'input_boundary' not in event.payload:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Gap requires the original frozen input projection')
+        return event
+
+    def _check_gap_selection(self, pending, binding):
+        from demiflow.execution.contracts.local_boundary import checkpoint_stream_id
+        from demiflow.execution.exchange.gap_capture import select_gap_coverage
+        event = self._gap_business_capture(pending, binding)
+        stream = dict(kind='edge', **{key: binding[key] for key in
+            ('edge_id', 'producer_partition', 'target_partition', 'route_epoch')})
+        key = checkpoint_stream_id(stream)
+        fixed = next((item for item in event.payload['input_boundary']['streams']
+                      if checkpoint_stream_id(item['stream']) == key), None)
+        if fixed is None:
+            raise DataflowError('FENCED', 'Gap stream is absent from the frozen input boundary')
+        if (event.work_id, key) in pending.gap_saver_sets:
+            raise DataflowError('FENCED', 'A closed saver set cannot admit another fragment')
+        # The original producer safe point (or authenticated natural completion)
+        # bounds what this cut needs. A later receiver cannot manufacture it.
+        outputs, witnessed = [], False
+        for work_id, work in pending.request.work_specs.items():
+            if work.partition_id != stream['producer_partition']:
+                continue
+            captured = pending.captured_events.get(work_id)
+            local = pending.local_boundaries.get(work_id)
+            if captured is not None:
+                outputs.extend(captured.payload['output_frontier']['outputs']); witnessed = True
+            elif local is not None:
+                outputs.extend(local['outputs']); witnessed = True
+        if not witnessed:
+            for contribution in (*pending.inherited, *pending.contributions.values()):
+                if contribution.completion_ref is None:
+                    continue
+                completion = self._read_boundary_completion(contribution)
+                if completion.partition_id == stream['producer_partition']:
+                    _, local, _ = self._completed_local_boundary(contribution, completion, self._boundary_graph())
+                    outputs.extend(local['outputs']); witnessed = True
+        if not witnessed:
+            raise DataflowError('CAPACITY_PENDING', 'Gap selection waits for the original producer frontier')
+        required = dict(kind='edge', through_route=0, blocks=[thaw_json(item['block'])
+            for output in outputs for item in output['blocks'] if item['stream'] == fixed['stream']])
+        selected = select_gap_coverage(binding['start_range'], required=required,
+            processed=fixed['processed'], pending=fixed['pending'], bounds=self._physical.bounds)
+        if selected != binding['start_range']:
+            raise DataflowError('FENCED', 'Gap selection exceeds needed rows or repeats frozen inputs')
+        return event
+
+    def contribute_gap_saved(self, event):
+        """Authenticate and hold one actual saved fragment before returning adoption.
+
+        The returned command targets the original business handle. This method
+        never changes its contribution and does not acknowledge adoption.
+        """
+        from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_gap_saved
+        from demiflow.execution.contracts.checkpoint_gap_control import checkpoint_gap_adopt
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        from demiflow.execution.exchange.gap_capture import verify_saved_gap
+        from dataclasses import replace
+        with self._lock:
+            self._check_open()
+            bounds, context = self._physical.bounds, self._action.context
+            facts = decode_checkpoint_gap_saved(event, bounds=bounds)
+            self._validate_gap_scope(event)
+            pending = self._pending.get(facts['cut_id'])
+            capture = pending.captures.get(facts['capture_id']) if pending is not None else None
+            if (pending is None or pending.aborted or capture is None or capture.role != 'material_only'
+                    or (event.run_id, event.attempt, event.fence, event.plan_revision)
+                    != (context.ref.run_id, context.attempt, self._fence, self._physical.plan_revision)):
+                raise DataflowError('FENCED', 'Gap save differs from its original registered capture')
+            binding = capture.native_binding
+            owner, = binding['works']
+            if ((event.work_id, event.allocation_id, event.boot_id, event.assignment_epoch)
+                    != tuple(owner[key] for key in ('work_id', 'allocation_id', 'boot_id', 'assignment_epoch'))
+                    or context.journal.source_binding(capture.capture_id) != thaw_json(binding)
+                    or facts['boundary_digest'] != binding['gap']['downstream_boundary']):
+                raise DataflowError('FENCED', 'Gap saver lacks its immutable native owner binding')
+            previous = pending.gap_saved.get(capture.capture_id)
+            if previous is not None:
+                if previous[0].payload != event.payload:
+                    raise DataflowError('FENCED', 'Gap save retry changed its original bytes or identity')
+                return thaw_json(previous[1])
+            if pending.preparation_uncertain or pending.chunk_projection is not None:
+                raise DataflowError('FENCED', 'Gap arrived after candidate finalization')
+            receiver = self._check_gap_selection(pending, binding['gap'])
+            held = owned_control_memory((self._physical, self._last_image, self._pending_control_values(), event, binding),
+                maximum=bounds.max_resident_bytes, unique=True)
+            if held >= bounds.max_resident_bytes:
+                raise DataflowError('BUDGET_EXCEEDED', 'Gap proof has no remaining workspace')
+            roots = verify_saved_gap(facts['gap'], gap_binding=binding['gap'], physical=self._physical,
+                store=self._store, bounds=replace(bounds, max_resident_bytes=bounds.max_resident_bytes - held))
+            command = checkpoint_gap_adopt(cut_id=pending.request.cut_id,
+                capture_id=receiver.payload['capture_id'], work_id=receiver.work_id,
+                assignment_epoch=receiver.assignment_epoch, boundary_digest=receiver.payload['boundary_digest'],
+                material_capture_id=capture.capture_id, binding_digest=identity(thaw_json(binding)),
+                gap=thaw_json(facts['gap']), bounds=bounds)
+            document([*(thaw_json(value[1]) for value in pending.gap_saved.values()), command],
+                     maximum=bounds.max_control_bytes)
+            owned_control_memory((self._physical, self._last_image, pending.request,
+                pending.captured_events, pending.local_boundaries, pending.gap_saved,
+                pending.gap_adopted, pending.gap_saver_sets, event, binding, roots, command),
+                maximum=bounds.max_resident_bytes, unique=True)
+            for ref in roots:
+                self._retain_pending_root(pending, ref)
+            from demiflow.execution.contracts.checkpoint_gap_control import decode_checkpoint_gap_adopt
+            pending.gap_saved[capture.capture_id] = (event, decode_checkpoint_gap_adopt(command, bounds=bounds))
+            return command
+
+    def observe_gap_adopted(self, event):
+        """Record the real original business handle's fragment adoption ACK."""
+        from demiflow.execution.contracts.checkpoint_gap_control import decode_checkpoint_gap_adopted
+        with self._lock:
+            self._check_open()
+            pending, _ = self._capture_event(event)
+            saved = pending.gap_saved.get(event.payload.get('material_capture_id'))
+            if saved is None:
+                raise DataflowError('FENCED', 'Fragment adoption precedes authenticated saving')
+            value = decode_checkpoint_gap_adopted(event, command=saved[1], bounds=self._physical.bounds)
+            key = value['material_capture_id']
+            previous = pending.gap_adopted.get(key)
+            if previous is not None:
+                if previous.payload != event.payload:
+                    raise DataflowError('FENCED', 'Fragment adoption changed its original event')
+                return value
+            document([*(thaw_json(v.payload) for v in pending.gap_adopted.values()), thaw_json(event.payload)],
+                     maximum=self._physical.bounds.max_control_bytes)
+            pending.gap_adopted[key] = event
+            return value
+
+    def seal_gap_savers(self, cut_id, *, work_id, saver_sets):
+        """Validate exact registered/saved/adopted membership before forwarding closure.
+
+        03 forwards these unchanged sets with the original frontier control.
+        Empty sets are explicit; no omission implies that a stream has closed.
+        """
+        from demiflow.execution.contracts.checkpoint_gap_control import decode_checkpoint_saver_set
+        from demiflow.execution.contracts.local_boundary import checkpoint_stream_id
+        with self._lock:
+            self._check_open()
+            pending = self._pending.get(cut_id)
+            event = pending.captured_events.get(work_id) if pending is not None else None
+            if pending is None or pending.aborted or event is None or 'input_boundary' not in event.payload:
+                raise DataflowError('FENCED', 'Saver closure lacks its original frozen receiver')
+            if type(saver_sets) not in (tuple, list) or len(saver_sets) > self._physical.bounds.max_edges:
+                raise DataflowError('BUDGET_EXCEEDED', 'Saver closure exceeds its original edge bound')
+            document(saver_sets, maximum=self._physical.bounds.max_control_bytes)
+            fixed = {checkpoint_stream_id(item['stream']): item for item in event.payload['input_boundary']['streams']}
+            staged = {}
+            for raw in saver_sets:
+                value = decode_checkpoint_saver_set(raw, bounds=self._physical.bounds)
+                stream = checkpoint_stream_id(value['stream'])
+                if (stream not in fixed or stream in staged
+                        or value['boundary_digest'] != event.payload['boundary_digest']):
+                    raise DataflowError('FENCED', 'Saver closure differs from the original stream and boundary')
+                expected = []
+                for capture in pending.captures.values():
+                    if capture.role != 'material_only':
+                        continue
+                    binding = capture.native_binding['gap']
+                    if binding['downstream_boundary'] != value['boundary_digest']:
+                        continue
+                    original = dict(kind='edge', **{key: binding[key] for key in
+                        ('edge_id', 'producer_partition', 'target_partition', 'route_epoch')})
+                    if checkpoint_stream_id(original) != stream:
+                        continue
+                    saved = pending.gap_saved.get(capture.capture_id)
+                    if saved is None or capture.capture_id not in pending.gap_adopted:
+                        raise DataflowError('CAPACITY_PENDING', 'A registered gap saver has not saved and been adopted')
+                    expected.append(dict(capture_id=capture.capture_id,
+                        binding_digest=saved[1]['binding_digest'], gap_digest=saved[1]['gap_digest']))
+                if thaw_json(value['members']) != sorted(expected, key=lambda x: x['capture_id']):
+                    raise DataflowError('FENCED', 'Saver closure omits or changes an original registered saver')
+                previous = pending.gap_saver_sets.get((work_id, stream))
+                if previous is not None and previous != value:
+                    raise DataflowError('FENCED', 'Original saver set cannot be reopened')
+                staged[stream] = value
+            document([*(thaw_json(v) for v in pending.gap_saver_sets.values()),
+                      *(thaw_json(v) for v in staged.values())], maximum=self._physical.bounds.max_control_bytes)
+            pending.gap_saver_sets.update({(work_id, key): value for key, value in staged.items()})
+            return tuple(staged[key] for key in sorted(staged))
+
+    def _validate_gap_boundary(self, pending, captured, boundary):
+        """Prove the unique saved boundary still contains the frozen safe point."""
+        from demiflow.execution.contracts.local_boundary import (
+            checkpoint_stream_id, decode_checkpoint_coverage, merge_checkpoint_ranges,
+            checkpoint_block_matches, checkpoint_ranges_contain)
+        fixed = captured.payload.get('input_boundary')
+        if fixed is None:
+            return  # Historical captures cannot register a dynamic material saver.
+        bounds = self._physical.bounds
+        def coverage(stream, field):
+            values = [item['coverage'] for item in boundary[field] if item['stream'] == stream]
+            blocks, through = {}, 0
+            for value in values:
+                if value['kind'] != 'edge':
+                    raise DataflowError('FENCED', 'Frozen edge input changed coordinate space')
+                through = max(through, value['through_route'])
+                for block in value['blocks']:
+                    previous = blocks.get(block['delivery_id'])
+                    if previous is not None and not checkpoint_block_matches(previous, block):
+                        raise DataflowError('FENCED', 'Frozen input changed its original block')
+                    blocks[block['delivery_id']] = dict(thaw_json(block), rows=merge_checkpoint_ranges(
+                        [*(previous['rows'] if previous is not None else ()), *block['rows']]))
+            return decode_checkpoint_coverage(dict(kind='edge', through_route=through,
+                blocks=sorted(blocks.values(), key=lambda v: v['first_route_sequence'])), bounds=bounds)
+        seen = {checkpoint_stream_id(item['stream']) for item in fixed['streams']}
+        actual = {checkpoint_stream_id(item['stream']) for name in ('inputs', 'pending_inputs')
+                  for item in boundary[name] if item['coverage']['kind'] == 'edge'}
+        if not actual <= seen:
+            raise DataflowError('FENCED', 'Saved boundary adds an unfrozen input stream')
+        for item in fixed['streams']:
+            stream = checkpoint_stream_id(item['stream'])
+            if ((captured.work_id, stream) not in pending.gap_saver_sets
+                    or coverage(item['stream'], 'inputs') != item['processed']
+                    or coverage(item['stream'], 'pending_inputs') != item['pending']):
+                raise DataflowError('FENCED', 'Saved boundary changed frozen inputs or lacks explicit saver closure')
+        for _, command in pending.gap_saved.values():
+            if command['work_id'] != captured.work_id:
+                continue
+            matches = [gap for gap in boundary['gaps'] if gap['stream'] == command['gap']['stream']
+                       and gap['downstream_boundary'] == command['boundary_digest']]
+            if len(matches) != 1:
+                raise DataflowError('FENCED', 'Saved boundary omits its adopted original fragment')
+            gap, selected = matches[0], command['gap']
+            blocks = {b['delivery_id']: b for b in gap['coverage']['blocks']}
+            for block in selected['coverage']['blocks']:
+                original = blocks.get(block['delivery_id'])
+                if (original is None or not checkpoint_block_matches(original, block)
+                        or not checkpoint_ranges_contain(original['rows'], block['rows'])):
+                    raise DataflowError('FENCED', 'Saved boundary changed its adopted fragment range')
+            for material in selected['recovery']['materials']:
+                start = material['block_row_start']
+                end = start + material['frame_end'] - material['frame_start']
+                ranges = [[m['block_row_start'], m['block_row_start'] + m['frame_end'] - m['frame_start']]
+                    for m in gap['recovery']['materials'] if m['kind'] == 'block'
+                    and (m['delivery_id'], m['block_id'], m['data_ref'], m['frame_start'] - m['block_row_start'])
+                        == (material['delivery_id'], material['block_id'], material['data_ref'], material['frame_start'] - start)]
+                if not checkpoint_ranges_contain(ranges, [[start, end]]):
+                    raise DataflowError('FENCED', 'Saved boundary substituted adopted fragment bytes')
 
     def _registered_memory_completion(self, capture_id, completion):
         from demiflow.execution.contracts.dataflow import WorkCompletion
@@ -1453,12 +1832,23 @@ class DataflowCheckpointCoordinator:
     def _retire_storage(self, pending):
         return (pending.storage_key is None or self._action.context.journal.retire_checkpoint_storage(
             self._fence, cut_key=pending.storage_key, bounds=self._physical.bounds,
-            contributions=pending.saved_captures))
+            contributions=pending.saved_captures,
+            **({'gap_receipts': {key: value[0] for key, value in pending.gap_saved.items()}}
+               if any(c.role == 'material_only' for c in pending.captures.values()) else {})))
+
+    def _validate_gap_scope(self, event):
+        from demiflow.execution.contracts.dataflow_codec import runtime_scope_id
+        context = self._action.context
+        if (event.scope_id, event.controller_epoch) != (
+                runtime_scope_id(self._physical.plan_id, context.attempt), context.attempt):
+            raise DataflowError('FENCED', 'Gap control differs from its original runtime scope')
 
     def _capture_event(self, event):
         from demiflow.execution.contracts.dataflow import WorkerEvent
         if type(event) is not WorkerEvent or event.payload is None:
             raise DataflowError('INVALID_CONTRACT', 'Capture requires an original Worker event')
+        if event.kind == 'checkpoint_gap_adopted' or event.schema == 'demiflow.dataflow_event.v8':
+            self._validate_gap_scope(event)
         pending = self._pending.get(event.payload.get('cut_id'))
         capture = pending.captures.get(event.payload.get('capture_id')) if pending is not None else None
         context = self._action.context
@@ -1491,6 +1881,20 @@ class DataflowCheckpointCoordinator:
                 return facts
             document({**{key: thaw_json(value.payload) for key, value in pending.captured_events.items()},
                       event.work_id: thaw_json(event.payload)}, self._physical.bounds.max_control_bytes)
+            projection = facts.get('input_boundary')
+            if projection is not None:
+                from demiflow.execution.exchange.streams import exchange_stream_targets
+                work = capture.request.work_specs[event.work_id]
+                for item in projection['streams']:
+                    stream = item['stream']
+                    edge = next((value for value in self._physical.exchanges
+                                 if value.edge_id == stream['edge_id']), None)
+                    if (edge is None or edge.mode == 'finite_sealed'
+                            or stream['route_epoch'] != edge.route_epoch
+                            or stream['target_partition'] != work.partition_id
+                            or stream['producer_partition'] not in edge.producer_partitions
+                            or work.partition_id not in exchange_stream_targets(edge, stream['producer_partition'])):
+                        raise DataflowError('FENCED', 'Frozen input projection differs from its original sealed stream')
             pending.captured_events[event.work_id] = event
             return facts
 
@@ -1555,6 +1959,8 @@ class DataflowCheckpointCoordinator:
                     work=capture.request.work_specs[contribution.work_id], graph=self._boundary_graph(),
                     physical=self._physical, store=self._store, bounds=self._physical.bounds,
                     completion=capture.request.handoff_completions.get(contribution.work_id))
+                self._validate_whole_input_boundary(capture.request.work_specs[contribution.work_id], boundary)
+                self._validate_gap_boundary(pending, captured, boundary)
                 if digest != captured.payload['boundary_digest'] or digest != event.payload['boundary_digest']:
                     raise DataflowError('CORRUPT_ARTIFACT', 'Saved state bytes differ from the fixed capture digest')
                 from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_captured
@@ -1680,6 +2086,7 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError('UNSUPPORTED_CAPABILITY', 'Mixed recovery boundaries require their exact original delivery proof')
             boundary, digest = read_saved_boundary(value, work=work, graph=graph,
                 physical=self._physical, store=self._store, bounds=self._physical.bounds)
+            self._validate_whole_input_boundary(work, boundary)
             boundaries[value.work_id], digests[value.work_id] = boundary, digest
             terminals.update(terminal_boundary_evidence(boundary, value, work=work, graph=graph,
                 store=self._store, bounds=self._physical.bounds))
@@ -1701,6 +2108,12 @@ class DataflowCheckpointCoordinator:
         all_participants = set(self._participants)
         if active & confirmed:
             raise DataflowError('INVALID_CONTRACT', 'Previously confirmed work cannot join a new active cut')
+        if type(residency) is dict and residency.get('schema') == 'demiflow.durable_residency.v3':
+            from .residency import validate_work_residency
+            validate_work_residency(self._physical, request, residency, confirmed_image=self._last_image)
+            if not active and (not request.final or confirmed != all_participants):
+                raise DataflowError('FENCED', 'Empty work residency lacks actual confirmed completion')
+            return tuple(c for c in previous if c.participant_id not in active)
         if not active and (not request.final or residency is not None or confirmed != all_participants):
             raise DataflowError('INVALID_CONTRACT', 'Empty final cut requires all work previously confirmed')
         if residency is None:
@@ -1731,6 +2144,7 @@ class DataflowCheckpointCoordinator:
 
     def _validate_works(self, works, *, plan_revision, allow_chunks):
         from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+        works = tuple(works)
         stages = {stage.stage_id: stage for stage in self._physical.stages}
         splits = {}
         for split in self._physical.splits:
@@ -1747,14 +2161,115 @@ class DataflowCheckpointCoordinator:
             stage = stages.get(work.stage_id)
             if (stage is None or work.partition_id not in stage.partitions
                     or work.work_id != compute_whole_work_id(self._action.action_id,
-                        plan_revision, work.stage_id, work.partition_id)
-                    or work.input_refs):
+                        plan_revision, work.stage_id, work.partition_id)):
                 raise DataflowError('FENCED', 'Cut work differs from its sealed whole partition')
             expected = {split.split_id for occurrence in stage.occurrences
                 for index, split in enumerate(splits.get(occurrence, ()))
                 if stage.partitions[index % len(stage.partitions)] == work.partition_id}
             if set(work.source_split_ids) != expected:
                 raise DataflowError('FENCED', 'Cut work sources differ from its sealed split assignment')
+            self._whole_input_facts(work, retained=works)
+
+    def validate_whole_work_inputs(self, work, *, image=None):
+        """Validate fixed whole inputs before 03 asks for a current work epoch.
+
+        This returns the unchanged original work, not dispatch authority. A
+        restored work must come from this coordinator's exact verified image;
+        its original LocalBoundary remains the only remaining-input cursor.
+        """
+        from demiflow.execution.contracts.dataflow import PartitionWork
+        with self._lock:
+            self._check_open()
+            if type(work) is not PartitionWork or work.chunk is not None:
+                raise DataflowError('INVALID_CONTRACT', 'Whole input admission requires the original whole work')
+            if image is not None:
+                if (image is not self._last_image or image.cut.work_specs.get(work.work_id) != work
+                        or work.work_id not in image.resume_work_ids
+                        or not set(work.input_refs) <= set(image.material_roots)):
+                    raise DataflowError('FENCED', 'Whole restore input differs from its authenticated remaining work')
+            elif self._last_image is not None and (work.work_id in self._last_image.cut.work_specs
+                    or work.work_id in self._last_image.completed_work):
+                raise DataflowError('FENCED', 'Previously captured whole work requires its original restore image')
+            self._validate_works((work,), plan_revision=self._physical.plan_revision, allow_chunks=False)
+            return work
+
+    def _pending_control_values(self):
+        # 16 measures only closed DTOs/containers. Project our own small shells
+        # explicitly; never traverse stores, locks or futures.
+        result = []
+        for p in self._pending.values():
+            captures = tuple((c.capture_id, c.role, c.request, c.logical_unit,
+                              c.work_ids, c.native_binding) for c in p.captures.values())
+            holds = tuple((h.ref, h.owner, h.allocation_scope_id, h.receipt) for h in p.owned_refs.values())
+            projection = p.chunk_projection
+            projected = (None if projection is None else (projection.request, projection.contributions,
+                projection.completions, projection.boundaries, projection.original_request,
+                projection.original_contributions, projection.consumed_domains))
+            result.append((p.request, p.initial_request, p.inherited, p.contributions,
+                captures, p.capture_plans, p.saved_captures, p.captured_events,
+                p.local_boundaries, p.boundary_digests, p.driver_completed, p.completed_captures,
+                p.completion_contributions, p.gap_saved, p.gap_adopted, p.gap_saver_sets,
+                p.pending_receipts, p.logical_units, p.digests, p.boots, holds, p.uncertain_refs, p.drained_outputs, p.residency, projected))
+        return tuple(result)
+
+    def _whole_input_facts(self, work, *, retained=()):
+        """Read original input carriers inside the same live control window."""
+        from dataclasses import replace
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        from demiflow.execution.exchange.dataflow_channels import validate_whole_input_refs
+        bounds = self._physical.bounds
+        held = owned_control_memory((self._physical, self._last_image, work, retained,
+            self._pending_control_values()), maximum=bounds.max_resident_bytes, unique=True)
+        if held >= bounds.max_resident_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Whole input proof has no remaining workspace')
+        return validate_whole_input_refs(work, physical=self._physical, store=self._store,
+            bounds=replace(bounds, max_resident_bytes=bounds.max_resident_bytes - held))
+
+    def _validate_whole_input_boundary(self, work, boundary):
+        """Keep the fixed carrier and its original consumed/remaining coordinates.
+
+        The reference is never replaced with an empty input or a newly assembled
+        body. 11's boundary proof authenticates the cursor and gaps; 09 restores
+        that same cursor before it can consume any remaining rows.
+        """
+        from demiflow.execution.contracts.local_boundary import checkpoint_block_matches
+        if work.chunk is not None or not work.input_refs:
+            return
+        if boundary['work_id'] != work.work_id:
+            raise DataflowError('FENCED', 'Whole input cursor belongs to another logical work')
+        facts = self._whole_input_facts(work, retained=boundary)
+        finite, deliveries = {}, {}
+        for spec, _, complete, members in facts:
+            if complete:
+                for member in members:
+                    finite[spec.edge_id, member.partition_id] = member
+            else:
+                for payload in members:
+                    deliveries[payload['delivery_id']] = payload
+        for item in (*boundary['inputs'], *boundary['pending_inputs'], *boundary['gaps']):
+            stream, coverage = item['stream'], item['coverage']
+            if stream['kind'] != 'edge':
+                continue
+            if coverage['kind'] == 'finite':
+                member = finite.get((stream['edge_id'], stream['producer_partition']))
+                if (member is None or stream['target_partition'] != work.partition_id
+                        or stream['route_epoch'] != member.generation
+                        or ArtifactRef(**coverage['manifest_ref']) != member.manifest_ref
+                        or any(end > member.last_sequence + 1 for _, end in coverage['ranges'])):
+                    raise DataflowError('FENCED', 'Whole finite cursor changed its frozen input scope or range')
+            elif coverage['kind'] == 'edge':
+                for block in coverage['blocks']:
+                    original = deliveries.get(block['delivery_id'])
+                    if original is None:
+                        continue  # Live streaming inputs remain in the original boundary proof.
+                    expected = dict(delivery_id=original['delivery_id'],
+                        block_id=original['block']['block_id'], row_count=original['block']['row_count'],
+                        first_route_sequence=original['first_route_sequence'],
+                        last_route_sequence=original['last_route_sequence'], rows=block['rows'])
+                    if (any(stream[name] != original[name] for name in
+                            ('edge_id', 'producer_partition', 'target_partition', 'route_epoch'))
+                            or not checkpoint_block_matches(block, expected)):
+                        raise DataflowError('FENCED', 'Whole parked cursor changed its original delivery')
 
     # -- D003 -------------------------------------------------------------
     def contribute(self, contribution: CutContribution) -> None:
@@ -1849,8 +2364,11 @@ class DataflowCheckpointCoordinator:
                     != (value.allocation_id, value.boot_id, value.assignment_epoch)
                 or {cursor.split_id for cursor in value.sources} != set(work.source_split_ids)):
             raise DataflowError('FENCED', 'Completion differs from its frozen work and original run authority')
-        if request.final and any(not cursor.end_of_input and cursor.split_id not in self._operator_complete
-                                 for cursor in value.sources):
+        deferred_terminal = (request.schema == 'demiflow.dataflow_cut_request.v5'
+            and value.schema == 'demiflow.work_completion.v3'
+            and value.completion_reason == 'terminal_satisfied' and value.terminal_stop_digest is not None)
+        if request.final and not deferred_terminal and any(
+                not cursor.end_of_input and cursor.split_id not in self._operator_complete for cursor in value.sources):
             raise DataflowError('INVALID_CONTRACT', 'Final work completion lacks source or downstream completion proof')
         if (value.schema == 'demiflow.work_completion.v3' and value.source_window_usage
                 and not work.source_split_ids):
@@ -2119,6 +2637,14 @@ class DataflowCheckpointCoordinator:
                     self._validate_whole_candidate(pending, fresh)
                 boundary_proof = (self._prove_local_candidate(pending)
                     if any(c.local_boundary_ref is not None for c in contributions) else None)
+            drained_members, terminal_splits = {}, set()
+            if chunk_cut:
+                from .drained import validate_outputs, satisfied_domains
+                drained_members = validate_outputs(self, request, projection.completions,
+                    pending.drained_outputs, store=pending.publication_store)
+                if request.final:
+                    for domain in satisfied_domains(self, request, pending.drained_outputs):
+                        terminal_splits.update(self._physical.chunk_policies[domain].source_split_ids)
             # State images are external artifacts, but moving them out of the
             # carrier must not multiply the original whole-cut state ceiling.
             # Packed images and shared-owner aliases count their physical bytes
@@ -2132,7 +2658,7 @@ class DataflowCheckpointCoordinator:
                 for contribution in contributions:
                     for cursor in contribution.sources:
                         if (not cursor.end_of_input and cursor.split_id not in self._operator_complete
-                                and cursor.split_id in {s.split_id for s in self._physical.splits}):
+                                and cursor.split_id not in terminal_splits and cursor.split_id in {s.split_id for s in self._physical.splits}):
                             raise DataflowError("INVALID_CONTRACT",
                                                 "final cut committed without full source EOI")
             self._verify_model_bindings(model_bindings, contributions, work_specs=request.work_specs)
@@ -2175,7 +2701,7 @@ class DataflowCheckpointCoordinator:
                 checkpoint = publication_store.checkpoint_context()
                 sinks = {key: sink.with_checkpoint_store(publication_store) for key, sink in sinks.items()}
             use_cumulative = (current_work or self._physical.jobs or pending.residency is not None and
-                pending.residency.get('schema') in ('demiflow.durable_residency.v1', 'demiflow.durable_residency.v2'))
+                pending.residency.get('schema') in ('demiflow.durable_residency.v1', 'demiflow.durable_residency.v2', 'demiflow.durable_residency.v3'))
             # The existing whole-partition combiner operates on cumulative
             # manifests. A retired worker still owns its original part.
             sink_contributions = contributions if use_cumulative else fresh
@@ -2189,15 +2715,6 @@ class DataflowCheckpointCoordinator:
                 work = publication_work[contribution.work_id]
                 if set(contribution.sinks) != stage_sinks[work.stage_id]:
                     raise DataflowError('FENCED', 'Output contribution omits or adds a sealed terminal, including empty output')
-            drained_members = {}
-            if pending.drained_outputs:
-                from .drained import validate
-                for output in pending.drained_outputs:
-                    covered = validate(self, output, request, projection.completions, store=publication_store)
-                    prior = drained_members.get(output.sink_id, frozenset())
-                    if prior & covered:
-                        raise DataflowError('FENCED', 'Drained domains overlap the same original terminal work')
-                    drained_members[output.sink_id] = prior | covered
             for sink_id, sink in sinks.items():
                 covered = drained_members.get(sink_id, frozenset())
                 members = tuple(c for c in sink_contributions
@@ -2506,6 +3023,13 @@ class DataflowCheckpointCoordinator:
         validate_material_closure(self._action.context, bounds, material)
         remaining = bounds.max_control_bytes
         work_by_id = {c.work_id: c for c in image.contributions}
+        for work in image.cut.work_specs.values():
+            if work.chunk is None and work.input_refs:
+                self._whole_input_facts(work, retained=image)
+                contribution = work_by_id.get(work.work_id)
+                if contribution is None or contribution.local_boundary_ref is None:
+                    raise DataflowError('INCOMPATIBLE_HISTORY',
+                        'Whole reliable inputs require their original saved remaining-input boundary')
         stages = {stage.stage_id: stage for stage in self._physical.stages}
         context = self._action.context
         # Even material-mode completion is checked against the origin fixed in
@@ -2535,12 +3059,24 @@ class DataflowCheckpointCoordinator:
     def _validate_whole_residency(self, image, residency, *, recovering):
         from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA
         if image.schema == IMAGE_SCHEMA:
-            if residency is not None or set(image.chunk_frontiers) != set(self._physical.chunk_policies):
+            if (residency is not None and residency.get('schema') != 'demiflow.durable_residency.v3'
+                    or set(image.chunk_frontiers) != set(self._physical.chunk_policies)):
                 raise DataflowError('FENCED', 'Chunk image differs from its sealed domain membership')
-            if image.cut.final and (not all(value.finished for value in image.chunk_frontiers.values())
-                    or any(not cursor.end_of_input and cursor.split_id not in self._operator_complete
-                           for cursor in image.source_vector)):
-                raise DataflowError('FENCED', 'Final chunk image lacks its real domain completion')
+            if image.cut.final:
+                from .drained import satisfied_domains
+                satisfied = satisfied_domains(self, image.cut, image.drained_outputs)
+                splits = {split for domain in satisfied
+                          for split in self._physical.chunk_policies[domain].source_split_ids}
+                if (any(not value.finished and domain not in satisfied
+                        for domain, value in image.chunk_frontiers.items())
+                        or any(not cursor.end_of_input and cursor.split_id not in self._operator_complete
+                               and cursor.split_id not in splits for cursor in image.source_vector)):
+                    raise DataflowError('FENCED', 'Final chunk image lacks its real domain completion')
+            if residency is not None:
+                from .residency import validate_durable_residency
+                validate_durable_residency(self._physical, image.cut, image.contributions, residency,
+                    current_commit=image.commit_id, store=self._store, image=image,
+                    prior=self.residency if not recovering else None, recovering=recovering)
             return
         from demiflow.execution.checkpoint.residency import (
             SCHEMAS, residency_material_roots, validate_durable_residency, validate_recovered_residency,
@@ -2657,7 +3193,7 @@ class DataflowCheckpointCoordinator:
             if residency is None:
                 if set(c.participant_id for c in contributions) != set(self._participants):
                     raise DataflowError("CORRUPT_ARTIFACT", "Recovered cut participant set differs")
-            elif residency.get('schema') in ('demiflow.durable_residency.v1', 'demiflow.durable_residency.v2'):
+            elif residency.get('schema') in ('demiflow.durable_residency.v1', 'demiflow.durable_residency.v2', 'demiflow.durable_residency.v3'):
                 from demiflow.execution.checkpoint.residency import validate_durable_residency as validate_recovered
                 with closing(journal.iter_execution_commits(self._action.action_id,
                         through_sequence=fact['sequence'])) as originals:

@@ -14,7 +14,8 @@ FINITE_SCHEMA = 'demiflow.finite_residency.v1'
 FINITE_WAVE_SCHEMA = 'demiflow.finite_residency.v2'
 DURABLE_SCHEMA = 'demiflow.durable_residency.v1'
 PARTITION_SCHEMA = 'demiflow.durable_residency.v2'
-SCHEMAS = (DURABLE_SCHEMA, PARTITION_SCHEMA)
+WORK_SCHEMA = 'demiflow.durable_residency.v3'
+SCHEMAS = (DURABLE_SCHEMA, PARTITION_SCHEMA, WORK_SCHEMA)
 
 
 def finite_pending_participants(physical, residency, *, error_code):
@@ -137,7 +138,7 @@ def validate_recovered_residency(physical, cut, contributions, residency, *,
         _artifact_from_json(ref)
 
 def member_partitions(physical, value, name):
-    if value.get('schema') == PARTITION_SCHEMA:
+    if value.get('schema') in (PARTITION_SCHEMA, WORK_SCHEMA):
         return set(value[name + '_partitions'])
     return {p for stage in physical.stages if stage.stage_id in value[name + '_stages']
             for p in stage.partitions}
@@ -237,7 +238,11 @@ def validate_durable_residency(physical, cut, contributions, residency, *,
             'phase_complete', 'finite_seals', 'satisfied_source_splits', 'deliveries', 'edge_eoi', 'satisfied_inputs'}
     if type(residency) is not dict or residency.get('schema') not in SCHEMAS:
         reject('invalid durable residency schema')
-    partitioned = residency['schema'] == PARTITION_SCHEMA
+    work_version = residency['schema'] == WORK_SCHEMA
+    partitioned = residency['schema'] in (PARTITION_SCHEMA, WORK_SCHEMA)
+    if work_version:
+        keys |= {'cut_id', 'active_work_assignments', 'completed_work_ids', 'chunk_frontiers'}
+        validate_work_residency(physical, cut, residency, confirmed_image=image, recovering=True)
     if partitioned:
         keys |= {'active_partitions', 'visited_partitions', 'completed_partitions'}
     if set(residency) != keys:
@@ -262,18 +267,19 @@ def validate_durable_residency(physical, cut, contributions, residency, *,
     active = member_partitions(physical, residency, 'active')
     visited = member_partitions(physical, residency, 'visited')
     completed = member_partitions(physical, residency, 'completed')
-    if (not active or completed & active or not completed <= visited
+    if (not active and not work_version or completed & active or not completed <= visited
             or type(residency['phase_complete']) is not bool
             or type(residency['epoch']) is not int or not 0 <= residency['epoch'] < cut.sequence):
         reject('invalid parked generation/completion frontier')
-    if partitioned and active not in [set(parts) for _, parts in partition_phases(physical)]:
+    if partitioned and not work_version and active not in [set(parts) for _, parts in partition_phases(physical)]:
         reject('active partition wave differs from sealed replica concurrency')
-    if not _matches_active_phase(cut, contributions, set(participant_ids(physical, active)), image):
+    if not work_version and not _matches_active_phase(cut, contributions, set(participant_ids(physical, active)), image):
         reject('active parked cut participants differ')
-    expected = set(participant_ids(physical, active | visited))
+    expected = (set(cut.participants) | {c.participant_id for c in contributions if c.cut_id != cut.cut_id}
+                if work_version else set(participant_ids(physical, active | visited)))
     if {c.participant_id for c in contributions} != expected or len(contributions) != len(expected):
         reject('parked recovery invented or omitted a visited worker')
-    if cut.final and (not residency['phase_complete'] or completed | active != partitions):
+    if cut.final and not work_version and (not residency['phase_complete'] or completed | active != partitions):
         reject('final parked cut precedes all partition completion')
     owners = {p: s for s in physical.stages for p in s.partitions}
     exchanges = {e.edge_id: e for e in physical.exchanges}
@@ -283,8 +289,15 @@ def validate_durable_residency(physical, cut, contributions, residency, *,
     origins = {}
     completed_proofs = set()
     if image is not None:
-        _validate_completed_projection(physical, image, cut, current_commit, completed, active,
-                                       residency['phase_complete'])
+        if work_version:
+            if image.cut != cut or image.commit_id != current_commit:
+                reject('work residency changed its original recovery image')
+            if residency['phase_complete'] and not set(cut.work_specs) <= (
+                    set(image.completed_work) | set(cut.handoff_completions)):
+                reject('work residency phase completion lacks original completed work')
+        else:
+            _validate_completed_projection(physical, image, cut, current_commit, completed, active,
+                                           residency['phase_complete'])
         if not set(residency_material_roots(residency)) <= set(image.material_roots):
             reject('parked recovery lacks its actual material roots')
         origins = {(c.cut_id, c.participant_id): c for c in contributions}
@@ -400,10 +413,120 @@ def validate_durable_residency(physical, cut, contributions, residency, *,
         _artifact_from_json(value)
 
 
-def durable_metadata(physical, *, schema, epoch, active_stages, active_partitions,
-                     visited, completed, phase_done, finite_seals, satisfied_splits,
-                     deliveries, edge_eoi, satisfied_inputs, bounds):
+def _work_projection(physical, cut, assignments, completed_ids, chunk_frontiers, *, confirmed_image, recovering=False):
+    """Derive partition facts only from original work and confirmed carriers."""
+    from collections.abc import Mapping
+    from demiflow.execution.contracts.dataflow import CutRequest, RecoveryImage
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    if (type(cut) is not CutRequest or cut.plan_revision != physical.plan_revision
+            or cut.work_specs is None or not isinstance(assignments, Mapping)
+            or type(completed_ids) not in (tuple, list, set, frozenset)
+            or any(type(key) is not str for key in completed_ids)
+            or len(completed_ids) != len(set(completed_ids)) or chunk_frontiers != cut.chunk_frontiers):
+        raise DataflowError('FENCED', 'Work residency requires the exact original cut maps')
+    if not set(chunk_frontiers) <= set(physical.chunk_policies):
+        raise DataflowError('FENCED', 'Residency frontier belongs to another sealed domain')
+    if not set(assignments) <= set(cut.work_specs):
+        raise DataflowError('FENCED', 'Residency adds an active work outside its cut')
+    active, active_parts = {}, set()
+    for key, pair in assignments.items():
+        if (type(pair) not in (tuple, list) or len(pair) != 2 or pair[0] != cut.work_specs[key]
+                or type(pair[1]) not in (tuple, list) or len(pair[1]) != 3
+                or type(pair[1][2]) is not int or tuple(pair[1]) != cut.work_assignments[key]):
+            raise DataflowError('FENCED', 'Residency changed its original work or assignment epoch')
+        active[key] = list(cut.work_assignments[key])
+        active_parts.add(pair[0].partition_id)
+    if not (set(cut.work_specs) - set(assignments)) <= set(cut.handoff_completions):
+        raise DataflowError('FENCED', 'Inactive cut work lacks its original completion handoff')
+    expected, completed_parts, visited = set(), set(), {work.partition_id for work in cut.work_specs.values()}
+    if confirmed_image is not None:
+        if (type(confirmed_image) is not RecoveryImage
+                or confirmed_image.cut.plan_revision != cut.plan_revision
+                or (not recovering and confirmed_image.cut.sequence >= cut.sequence)):
+            raise DataflowError('FENCED', 'Residency completion does not come from the previous ACK')
+        for item in confirmed_image.contributions:
+            if item.work_id in cut.work_specs:
+                work = cut.work_specs[item.work_id]
+                visited.add(work.partition_id)
+            else:
+                # The original participant identity determines a whole partition;
+                # no physical birth/epoch or chunk completion is inferred here.
+                for stage in physical.stages:
+                    for partition in stage.partitions:
+                        if item.participant_id == compute_participant_id(stage.stage_id, partition):
+                            visited.add(partition)
+            if (item.completion_ref is not None
+                    and confirmed_image.completed_work.get(item.work_id) == item.completion_ref
+                    and (not recovering or item.cut_id != cut.cut_id)):
+                expected.add(item.work_id)
+                for stage in physical.stages:
+                    for partition in stage.partitions:
+                        if item.participant_id == compute_participant_id(stage.stage_id, partition):
+                            completed_parts.add(partition)
+    if set(completed_ids) != expected or expected & set(assignments) or active_parts & completed_parts:
+        raise DataflowError('FENCED', 'Residency completion differs from original ACKed whole work')
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    from demiflow.execution.contracts.record_codec import admit_workspace
+    # Admit the encoded/decoded projection while the original cut and all
+    # previously projected frontiers are still live. No nested full window.
+    frontiers = {}
+    for key, value in sorted(chunk_frontiers.items()):
+        held = owned_control_memory((physical, cut, assignments, confirmed_image, chunk_frontiers,
+            active, expected, completed_parts, visited, frontiers),
+            maximum=physical.bounds.max_resident_bytes, unique=True)
+        workspace = owned_control_memory((value, value, value, value),
+            maximum=physical.bounds.max_resident_bytes - held)
+        admit_workspace(workspace, physical.bounds, retained=held)
+        frontiers[key] = json.loads(encode_wire(value, type_name='ChunkFrontier', bounds=physical.bounds))
+    return dict(cut_id=cut.cut_id, active_work_assignments=dict(sorted(active.items())),
+        completed_work_ids=sorted(expected), chunk_frontiers=frontiers,
+        active_partitions=sorted(active_parts), visited_partitions=sorted(visited | completed_parts),
+        completed_partitions=sorted(completed_parts))
+
+
+def validate_work_residency(physical, cut, residency, *, confirmed_image, recovering=False):
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+    try:
+        assignments = {key: (cut.work_specs[key], tuple(owner))
+                       for key, owner in residency['active_work_assignments'].items()}
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        frontiers = {}
+        for key, value in residency['chunk_frontiers'].items():
+            held = owned_control_memory((physical, cut, residency, confirmed_image, assignments, frontiers),
+                                        maximum=physical.bounds.max_resident_bytes, unique=True)
+            workspace = owned_control_memory((value, value), maximum=physical.bounds.max_resident_bytes - held)
+            admit_workspace(workspace, physical.bounds, retained=held)
+            frontiers[key] = decode_wire_document(value, type_name='ChunkFrontier', bounds=physical.bounds)
+        expected = _work_projection(physical, cut, assignments, residency['completed_work_ids'], frontiers,
+                                    confirmed_image=confirmed_image, recovering=recovering)
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise DataflowError('FENCED', 'Residency lost its original work identity') from exc
+    if any(residency.get(key) != value for key, value in expected.items()):
+        raise DataflowError('FENCED', 'Residency projection differs from its exact original work maps')
+    return expected
+
+
+def durable_metadata(physical, *, schema, epoch, phase_done, finite_seals, satisfied_splits,
+                     deliveries, edge_eoi, satisfied_inputs, bounds, active_stages=None, active_partitions=None,
+                     visited=(), completed=(), cut=None, active_work_assignments=None,
+                     completed_work_ids=None, chunk_frontiers=None, confirmed_image=None):
     stages = physical.stages
+    projection = None
+    if schema == WORK_SCHEMA:
+        if bounds != physical.bounds or type(epoch) is not int or epoch < 0 or type(phase_done) is not bool:
+            raise DataflowError('INVALID_CONTRACT', 'Work residency requires original bounds and an explicit phase')
+        if active_stages is not None or active_partitions is not None or visited or completed:
+            raise DataflowError('INVALID_CONTRACT', 'Work residency cannot borrow legacy phase membership')
+        projection = _work_projection(physical, cut, active_work_assignments, completed_work_ids,
+                                      chunk_frontiers, confirmed_image=confirmed_image)
+        active_partitions = projection['active_partitions']
+        visited, completed = set(projection['visited_partitions']), set(projection['completed_partitions'])
+        active_stages = sorted(s.stage_id for s in stages if set(s.partitions) & set(active_partitions))
+        if epoch != (confirmed_image.cut.sequence if confirmed_image is not None else 0):
+            raise DataflowError('FENCED', 'Work residency epoch differs from its original prior ACK')
+    elif any(value is not None for value in (cut, active_work_assignments, completed_work_ids, chunk_frontiers, confirmed_image)):
+        raise DataflowError('INVALID_CONTRACT', 'Historical residency cannot acquire new work identities')
     value = {'schema': schema, 'epoch': epoch,
             'active_stages': list(active_stages),
             'visited_stages': sorted(s.stage_id for s in stages if set(s.partitions) & visited),
@@ -414,9 +537,11 @@ def durable_metadata(physical, *, schema, epoch, active_stages, active_partition
             'deliveries': deliveries,
             'edge_eoi': [list(x) for x in sorted(edge_eoi)],
             'satisfied_inputs': [list(x) for x in sorted(satisfied_inputs)]}
-    if schema == PARTITION_SCHEMA:
+    if schema in (PARTITION_SCHEMA, WORK_SCHEMA):
         value.update(active_partitions=list(active_partitions),
             visited_partitions=sorted(visited), completed_partitions=sorted(completed))
+    if projection is not None:
+        value.update(projection)
     # producer/consumer cut proofs enlarge entries after begin; enforce the
     # same bound again before replacing the pending carrier.
     document(value, bounds.max_state_bytes)
