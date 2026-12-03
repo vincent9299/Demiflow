@@ -15,6 +15,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
 import ipaddress
+import inspect
 import math
 import re
 from collections.abc import Mapping as _RuntimeMapping
@@ -2650,6 +2651,12 @@ class RuntimeServices:
             _ident(domain, 'RuntimeServices.host_source_domains member')
         if domains != tuple(sorted(set(domains))):
             raise _err('RuntimeServices.host_source_domains must be unique and sorted')
+        if self.execution_slots is not None:
+            # Shape only: 09 still binds the actual admitted physical owner.
+            # Static lookup never executes a property or a dynamic user hook.
+            for name in ('try_begin', 'finish', 'callbacks_idle'):
+                if not callable(inspect.getattr_static(self.execution_slots, name, None)):
+                    raise _err('RuntimeServices.execution_slots requires its declared callable ports')
         if type(self.peer_bind_host) is not str:
             raise _err("RuntimeServices.peer_bind_host must be an IPv4 address")
         try:

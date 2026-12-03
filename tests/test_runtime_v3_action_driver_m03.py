@@ -669,3 +669,136 @@ def test_local_capture_uses_actual_domain_at_admission_without_replacing_prior_c
     execution._chunk_domains[first]['head_output_rows'] = 3
     capture.advance()
     assert len(calls) == 1 and local['chunk_frontiers'][first].head_output_rows == 2
+
+
+def test_training_value_inputs_require_whole_work_or_entire_acknowledged_domain():
+    from dataclasses import replace
+    from demiflow.execution.contracts.dataflow import ArtifactRef, ChunkFrontier, SourceCursor, WORK_COMPLETION_MEDIA
+    source, compute, whole = (_whole_stage(name, count, 1)
+                              for name, count in (('source', 1), ('compute', 1), ('whole', 2)))
+    execution = _whole_driver((source, compute, whole))
+    domain, split = 'a' * 64, 'b' * 64
+    execution._physical.chunk_policies = {domain: SimpleNamespace(
+        occurrences=source.occurrences + compute.occurrences, source_split_ids=(split,))}
+    frontier = ChunkFrontier('demiflow.chunk_frontier.v1', domain, 1, 0,
+        (SourceCursor(split, {'row': 10}, 1, True, None, ()),), (), {}, True, (), 0, (0, 0), {})
+    image = SimpleNamespace(chunk_frontiers={domain: frontier}, completed_work={})
+    execution._restore_image = image
+    execution._checkpoint = SimpleNamespace(is_latest_image=lambda candidate: candidate is image)
+    # Neither a historical phase label nor live partition retirement is a
+    # sufficient value-input proof. Both whole partitions must be ACKed.
+    execution._completed_stages = {'whole', 'source'}
+    execution._durable_residency = SimpleNamespace(completed=set(whole.partitions))
+    first = execution._initial_work(whole, whole.partitions[0])
+    second = execution._initial_work(whole, whole.partitions[1])
+    image.completed_work[first.work_id] = object()
+    assert execution._confirmed_stage_ids() == {'compute'}
+    image.completed_work[second.work_id] = object()
+    assert execution._confirmed_stage_ids() == {'compute', 'whole'}
+    image.chunk_frontiers[domain] = replace(frontier, retained_deliveries={
+        'c' * 64: ArtifactRef('d' * 64, 1, 'store', 'completion', WORK_COMPLETION_MEDIA)})
+    assert execution._confirmed_stage_ids() == {'compute', 'whole'}
+    for incomplete in (replace(frontier, finished=False),
+                       replace(frontier, finished=False, head_output_rows=1),
+                       replace(frontier, source_cursors=()),
+                       replace(frontier, source_cursors=(SourceCursor(split, {'row': 10}, 1, False, None, ()),))):
+        image.chunk_frontiers[domain] = incomplete
+        assert execution._confirmed_stage_ids() == {'whole'}
+    execution._restore_image = SimpleNamespace(**vars(image))
+    with pytest.raises(DataflowError) as caught:
+        execution._confirmed_stage_ids()
+    assert caught.value.code == 'FENCED'
+
+
+def test_result_uses_its_original_sealed_sink_and_keeps_historical_identity(monkeypatch):
+    from demiflow.execution.outputs import sinks
+    execution = object.__new__(driver.DataflowExecution)
+    execution._request = SimpleNamespace(kind='collect')
+    execution._sinks, execution._services = {}, object()
+    prepared = []
+
+    def make(spec, *, services):
+        assert services is execution._services
+        prepared.append(spec)
+        return spec
+
+    monkeypatch.setattr(sinks, 'make_sink_adapter', make)
+
+    def node(kind, config):
+        return SimpleNamespace(kind='terminal', kernel=SimpleNamespace(kind=kind, configuration=config))
+
+    final = node('collect', {'sink_id': 'result-occurrence'})
+    intermediate = node('fixed_dataset', {'sink_id': 'training-input'})
+    graph = SimpleNamespace(nodes=(intermediate, final))
+    execution._prepare_sinks(graph)
+    assert set(execution._sinks) == {'result-occurrence', 'training-input'}
+    assert execution._terminal_sink_id == 'result-occurrence'
+    ref = object()
+    observed = []
+    execution._bounds = SimpleNamespace(max_control_bytes=1024)
+    execution._store = SimpleNamespace(read=lambda actual, **kwargs: (
+        observed.append(actual) or [b'{"manifest":{"total_rows":3}}']))
+    assert execution._publication(SimpleNamespace(confirmed_sinks={'result-occurrence': ref})) == {
+        'manifest': {'total_rows': 3}}
+    assert observed == [ref]
+    execution._sinks = {}
+    execution._prepare_sinks(SimpleNamespace(nodes=(node('collect', {}),)))
+    assert execution._terminal_sink_id == 'collect' and set(execution._sinks) == {'collect'}
+    for invalid in ((final, node('fixed_dataset', {'sink_id': 'result-occurrence'})),
+                    (final, node('collect', {'sink_id': 'other-result'}))):
+        prepared.clear()
+        with pytest.raises(DataflowError) as caught:
+            execution._prepare_sinks(SimpleNamespace(nodes=invalid))
+        assert caught.value.code == 'INVALID_CONTRACT' and prepared == []
+
+
+def test_host_proof_callbacks_reuse_original_fenced_fact_and_bound_sql_read(monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from dataclasses import fields, replace
+    from demiflow.execution.action_driver import services
+    from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds, DomainProof
+    from demiflow.execution.contracts.recovery_contract import document
+    from demiflow.execution.journal.run_journal import RunJournal
+    bounds = Bounds(**{field.name: (1 << 20 if field.name == 'max_resident_bytes' else 4096)
+                       for field in fields(Bounds)})
+    now = [10.0]
+    monkeypatch.setattr(services.time, 'monotonic', lambda: now[0])
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.execute('CREATE TABLE runtime_sources(action_id TEXT PRIMARY KEY, document TEXT)')
+        writes = []
+
+        def bind(fence, key, value):
+            writes.append((fence, key, value))
+            db.execute('INSERT OR IGNORE INTO runtime_sources VALUES(?,?)', (key, document(value).decode()))
+
+        journal = SimpleNamespace(bind_source=bind,
+            source_binding=lambda key, **kwargs: RunJournal._control_document(
+                db, 'runtime_sources', action_id=key, **kwargs))
+        action = SimpleNamespace(action_id='action', context=SimpleNamespace(journal=journal, fence='fence'))
+        store, host = SimpleNamespace(store_id='store'), SimpleNamespace(host_id='host')
+        read, record = services._domain_proof_callbacks(action, store, bounds, deadline=11.0)
+        challenge = ArtifactRef('a' * 64, 32, 'store', 'challenge', 'application/octet-stream')
+        proof = DomainProof('host', 'store', challenge.digest, 'b' * 64, True)
+        assert read(host) is None
+        record(host, challenge, proof)
+        assert read(host) == (challenge, proof)
+        record(host, challenge, proof)
+        assert writes[0] == writes[1] and writes[0][0] == 'fence'
+        assert writes[0][2]['proof']['type'] == 'DomainProof'
+        with pytest.raises(DataflowError) as changed:
+            record(host, challenge, replace(proof, namespace_digest='c' * 64))
+        assert changed.value.code == 'INCOMPATIBLE_HISTORY' and len(writes) == 2
+        with pytest.raises(DataflowError) as mismatched:
+            record(host, challenge, replace(proof, host_id='another'))
+        assert mismatched.value.code == 'FENCED' and len(writes) == 2
+        # The original journal probes byte length before returning the SQL
+        # text. An oversized or corrupt fact cannot reach a JSON decoder.
+        db.execute('UPDATE runtime_sources SET document=?', ('x' * (bounds.max_control_bytes + 1),))
+        with pytest.raises(DataflowError) as oversized:
+            read(host)
+        assert oversized.value.code == 'BUDGET_EXCEEDED'
+        now[0] = 11.01
+        with pytest.raises(DataflowError) as late:
+            record(host, challenge, proof)
+        assert late.value.code == 'DEADLINE_EXCEEDED' and len(writes) == 2

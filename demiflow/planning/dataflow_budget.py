@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import Mapping, NamedTuple
+from types import MappingProxyType
 
 from ..data.plan import LogicalOp
 from ..execution.contracts.dataflow import Bounds
@@ -28,6 +29,63 @@ from ..resources.contracts import ResourceProfile
 
 def _error(code: str, message: str) -> DataflowError:
     return DataflowError(code, message, context={})
+
+
+def complete_input_bounds(graph, occurrence, snapshots, splits, *, bounds, policy):
+    """Prove every finite input from original closed range membership, or None.
+
+    Counts are complete worst-case per consumer, even for hash/rebalance
+    routing. No average, source estimate or unknown callback supplies a bound.
+    This is only an input fact: the actual kernel/spool owner still proves its
+    simultaneous retention, codec and finish work inside the original grant.
+    """
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    node = nodes.get(occurrence)
+    if node is None or not node.kernel.inputs or any(
+            port.requirement != 'finite_complete' for port in node.kernel.inputs):
+        return None
+    sources = {snapshot.source_id: snapshot for snapshot in snapshots}
+    if len(sources) != len(snapshots):
+        raise _error('INVALID_CONTRACT', 'Complete input repeats an original source snapshot')
+    edges = [edge for edge in graph.edges if edge.consumer == occurrence]
+    inputs = {edge.input_port: edge.producer for edge in edges}
+    if len(inputs) != len(edges) or set(inputs) != {port.name for port in node.kernel.inputs}:
+        return None
+    counts = {}
+    for port, producer in inputs.items():
+        source, snapshot = nodes.get(producer), sources.get(producer)
+        if (source is None or source.kind != 'source' or source.kernel.kind != 'range'
+                or snapshot is None or snapshot.kind != 'range' or not snapshot.finite
+                or snapshot.replay != 'seek' or snapshot.manifest_ref is not None):
+            return None
+        count = snapshot.immutable_identity.get('count')
+        if (type(count) is not int or not 0 <= count < 2**63
+                or source.kernel.configuration.get('count') != count):
+            return None
+        parts = [part for part in splits if part.source_id == producer]
+        if not parts or len(parts) > bounds.max_partitions or len({p.split_id for p in parts}) != len(parts):
+            return None
+        if any(set(part.locator) != {'partition', 'start', 'end'}
+               or set(part.start_cursor) != {'next'}
+               or any(type(value) is not int for value in (*part.locator.values(), part.start_cursor['next']))
+               for part in parts):
+            return None
+        ordered = sorted(parts, key=lambda part: part.locator['partition'])
+        cursor = 0
+        for index, part in enumerate(ordered):
+            locator = part.locator
+            if (locator['partition'] != index or locator['start'] != cursor
+                    or part.start_cursor['next'] != cursor or not cursor <= locator['end'] <= count
+                    or locator['end'] == cursor and (count != 0 or len(parts) != 1)):
+                return None
+            cursor = locator['end']
+        if cursor != count:
+            return None
+        counts[port] = count
+    from demiflow.execution.compiler_support.capabilities import closed_range_record_bounds
+    record, material = closed_range_record_bounds(bounds=bounds, policy=policy)
+    return MappingProxyType({port: MappingProxyType(dict(rows=count, record_bytes=record, material_bytes=material))
+                             for port, count in counts.items()})
 
 
 class CodecWindow(NamedTuple):

@@ -40,7 +40,7 @@ def admission_timeout_ms(policy):
 
 
 def resolve_action_limits(*, options, limits, explicit, ceilings, declared,
-                          native_inherited, aggregate_sizes, provider):
+                          native_inherited, provider):
     """Intersect declared per-action ceilings; never grant or acquire capacity."""
     if ceilings:
         if 'scratch_bytes' in ceilings:
@@ -63,8 +63,6 @@ def resolve_action_limits(*, options, limits, explicit, ceilings, declared,
               if 'inflight_rows' in ceilings else None)
     if declared is not None:
         native = intersect_native_limits(native, effective_native_limits(declared, limits))
-    if aggregate_sizes is not None:
-        native = intersect_native_limits(native, {'batch_rows': min(aggregate_sizes)})
     if native is not None:
         for name in ('max_rss_bytes', 'max_scratch_bytes', 'max_row_bytes', 'batch_rows'):
             if name in native:
