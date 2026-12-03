@@ -909,13 +909,14 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
         return tuple((name, overrides.get(name, spec)) for name, spec in original)
     if type_name == "TerminalResult" and "write_receipts" in payload:
         return (*original, ("write_receipts", _JMM))
-    if type_name == 'WorkerAssignment' and payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'):
+    if type_name == 'WorkerAssignment' and payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
         fields = (('schema', ('lit', payload['schema'])), *original[1:],
-                ('model_bindings', _OJM), ('exchange_shared_min_bytes', _i(1, maximum=CONTROL_INT_MAX)), ('chunk_policies', ('dtomap', 'ChunkPolicy') if payload['schema'] == 'demiflow.dataflow_assignment.v9' else _OJM))
+                ('model_bindings', _OJM), ('exchange_shared_min_bytes', _i(1, maximum=CONTROL_INT_MAX)), ('chunk_policies', ('dtomap', 'ChunkPolicy') if payload['schema'] in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') else _OJM))
         return fields + ((('diagnostics', _J), ('diagnostic_buffer_bytes', _i(maximum=CONTROL_INT_MAX)))
-                         if payload['schema'] in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9') else ()) + (
-                             (('capture_cohort', _STRS),) if payload['schema'] in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9') else ()) + (
-                             (('track_input_progress', _B),) if payload['schema'] in ('demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9') else ())
+                         if payload['schema'] in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') else ()) + (
+                             (('capture_cohort', _STRS),) if payload['schema'] in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') else ()) + (
+                             (('track_input_progress', _B),) if payload['schema'] in ('demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') else ()) + (
+                             (('request_bindings', _dto('RequestBindings')),) if payload['schema'] == 'demiflow.dataflow_assignment.v10' else ())
     if type_name == 'ResidencyPlan' and (payload.get('execution_progress') or payload.get('execution_group_progress')):
         return (*original, ('execution_progress', _JMM), ('execution_group_progress', _JMM))
     if type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8'):
@@ -974,6 +975,8 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
 
 
 def _frame_schema(type_name, payload):
+    if type_name == 'WorkerAssignment' and payload.get('schema') == 'demiflow.dataflow_assignment.v10':
+        return 'demiflow.runtime_wire.v7'
     if type_name in _SHARE_WIRE_TYPES:
         return "demiflow.runtime_wire.v6"
     if type_name == 'NativeJournalCommand' and payload.get('reservation') is not None:
@@ -1012,7 +1015,7 @@ def _frame_schema(type_name, payload):
     if type_name == "RunResult" or type_name == "TerminalResult" and "write_receipts" in payload:
         return "demiflow.runtime_wire.v5"
     if type_name in {'TransportEndpoint', 'TransferBlock'} or (type_name == 'WorkerAssignment'
-            and payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9')):
+            and payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')):
         return 'demiflow.runtime_wire.v5'
     if (type_name == 'ResidencyPlan' and (payload.get('execution_progress') or payload.get('execution_group_progress'))
             or type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6')):
@@ -1112,23 +1115,25 @@ def _cross_transferblock(payload):
 
 
 def _cross_transport_assignment(payload):
+    if payload.get('schema') == 'demiflow.dataflow_assignment.v10':
+        _check_request_declaration_budget(payload['request_bindings'], payload['bounds']['max_nodes'])
     if payload.get('native_limits') is not None:
         from .dataflow import _validate_native_limits
         _validate_native_limits(payload['native_limits'])
-    if payload.get('schema') != 'demiflow.dataflow_assignment.v9' and any(
+    if payload.get('schema') not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') and any(
             item.get('chunk_domain_id') is not None for item in (*payload['inputs'], *payload['outputs'])):
         raise _err('Chunk exchange assignment requires the complete D14 activation protocol')
-    if payload.get('schema') in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'):
+    if payload.get('schema') in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
         cohort = payload['capture_cohort']
         if cohort != sorted(set(cohort)) or len(cohort) > payload['bounds']['max_partitions']:
             raise _err('capture cohort must be bounded unique canonical partitions')
-    if payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'):
+    if payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
         from .dataflow import _int
         _int(payload['exchange_shared_min_bytes'], 'WorkerAssignment.exchange_shared_min_bytes',
              minimum=1, maximum=2**63 - 1)
-        if payload['chunk_policies'] and payload['schema'] != 'demiflow.dataflow_assignment.v9':
+        if payload['chunk_policies'] and payload['schema'] not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
             raise _err('nonempty assignment chunk policies require explicit assignment v9')
-        if payload['schema'] in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'):
+        if payload['schema'] in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
             from .diagnostics import diagnostic_selection
             try:
                 value = payload['diagnostics']
@@ -1482,7 +1487,8 @@ def _cross_request_bindings(payload):
 def _check_request_declaration_budget(payload, bounds):
     count = len(payload['policies']) + len(payload['resources'])
     count += sum(len(policy['quotas']) for policy in payload['policies'].values())
-    if count > bounds.max_nodes:
+    maximum = bounds if type(bounds) is int else bounds.max_nodes
+    if count > maximum:
         raise _budget_err('Request declarations exceed their control bound')
 
 
@@ -2286,13 +2292,13 @@ def _identity_project(value):
             and not (isinstance(value, WorkerAssignment) and field.name == "native_limits"
                      and value.native_limits is None)
             and not (isinstance(value, WorkerAssignment) and field.name in {'exchange_shared_min_bytes', 'chunk_policies'}
-                     and value.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'))
+                     and value.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'))
             and not (isinstance(value, WorkerAssignment) and field.name in {'diagnostics', 'diagnostic_buffer_bytes'}
-                     and value.schema not in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'))
+                     and value.schema not in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'))
             and not (isinstance(value, WorkerAssignment) and field.name == 'capture_cohort'
-                     and value.schema not in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'))
+                     and value.schema not in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'))
             and not (isinstance(value, WorkerAssignment) and field.name == 'track_input_progress'
-                     and value.schema not in ('demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'))
+                     and value.schema not in ('demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'))
             and not (isinstance(value, (WorkerAssignment, RecoveryImage)) and field.name == "model_bindings"
                      and value.model_bindings is None)
             and not (isinstance(value, (PhysicalDataflow, DataflowGraph)) and field.name in {"jobs", "value_edges"}

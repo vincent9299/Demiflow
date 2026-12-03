@@ -531,3 +531,57 @@ def test_projection_rejects_hidden_mapping_hooks_and_dto_subclasses():
     subclass = Cursor(**vars(make('SourceCursor')))
     with pytest.raises(d.DataflowError, match='exact registered'):
         wire.encode_wire(subclass, type_name='SourceCursor', bounds=bounds())
+
+
+@pytest.mark.parametrize('quota', [False, True])
+def test_assignment_v10_has_required_request_closure_and_distinct_wire_version(quota):
+    bindings = _request_binding_fixture(quota=quota)
+    assignment = make('WorkerAssignment', schema='demiflow.dataflow_assignment.v10',
+                      chunk_policies={}, request_bindings=bindings, bounds=bounds())
+    raw = wire.encode_wire(assignment, type_name='WorkerAssignment', bounds=bounds())
+    frame = json.loads(raw)
+    assert frame['schema'] == 'demiflow.runtime_wire.v7'
+    assert wire.decode_wire(raw, type_name='WorkerAssignment', bounds=bounds()) == assignment
+    without = dict(frame['payload'])
+    del without['request_bindings']
+    with pytest.raises(d.DataflowError):
+        wire.validate_dataflow_record(without, type_name='WorkerAssignment', bounds=bounds())
+    with pytest.raises(d.DataflowError):
+        wire.decode_wire_document(dict(frame, schema='demiflow.runtime_wire.v6'),
+                                  type_name='WorkerAssignment', bounds=bounds())
+    with pytest.raises(d.DataflowError, match='Historical'):
+        replace(assignment, schema='demiflow.dataflow_assignment.v9')
+    old = replace(assignment, schema='demiflow.dataflow_assignment.v9', request_bindings=None)
+    old_raw = wire.encode_wire(old, type_name='WorkerAssignment', bounds=bounds())
+    assert json.loads(old_raw)['schema'] == 'demiflow.runtime_wire.v6'
+    assert 'request_bindings' not in json.loads(old_raw)['payload']
+    assert wire.decode_wire(old_raw, type_name='WorkerAssignment', bounds=bounds()).request_bindings is None
+    with pytest.raises(d.DataflowError, match='explicit original request bindings'):
+        replace(old, schema='demiflow.dataflow_assignment.v10')
+
+
+@pytest.mark.parametrize('quota', [False, True])
+def test_runtime_request_binding_views_keep_original_physical_sender(quota):
+    bindings = _request_binding_fixture(quota=quota)
+    lease = make('WorkerLease')
+    stage = make('StageSpec', stage_id=lease.stage_id, partitions=lease.partition_ids)
+    assignment = make('WorkerAssignment', schema='demiflow.dataflow_assignment.v10',
+        chunk_policies={}, request_bindings=bindings, bounds=bounds(), lease=lease, stages=(stage,))
+    sender = object() if quota else None
+    services = make('RuntimeServices', assignment=assignment, bounds=assignment.bounds,
+                    request_bindings=bindings, request_control=sender)
+    work = make('PartitionWork', stage_id=lease.stage_id, partition_id=lease.partition_ids[0],
+        work_id=wire.compute_whole_work_id(assignment.action_id, assignment.plan_revision,
+                                          lease.stage_id, lease.partition_ids[0]))
+    view = services.with_work(work, assignment_epoch=1, journal=object(), store=object())
+    for clone in (view, services.with_source_snapshots({}), view.with_journal(object())):
+        assert clone.request_bindings is bindings
+        assert clone.request_control is sender
+    with pytest.raises(d.DataflowError, match='retain the assignment'):
+        replace(services, request_bindings=wire.RequestBindings({}, {}, {}))
+    if not quota:
+        with pytest.raises(d.DataflowError, match='without quotas'):
+            replace(services, request_control=object())
+    with pytest.raises(d.DataflowError, match='Historical runtime'):
+        replace(services, assignment=replace(assignment,
+            schema='demiflow.dataflow_assignment.v9', request_bindings=None))

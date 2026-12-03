@@ -35,6 +35,7 @@ from typing import (
 
 from .write_result import WriteResult
 from .worker_process import WorkerProcessControl
+from .request_shares import RequestBindings, RequestControl
 from demiflow.resources.contracts import ResourceProfile
 
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
@@ -1711,7 +1712,7 @@ class WorkerLease:
 
 @dataclass(frozen=True)
 class WorkerAssignment:
-    schema: Literal["demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4", "demiflow.dataflow_assignment.v5", "demiflow.dataflow_assignment.v6", "demiflow.dataflow_assignment.v7", "demiflow.dataflow_assignment.v8", "demiflow.dataflow_assignment.v9"]
+    schema: Literal["demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4", "demiflow.dataflow_assignment.v5", "demiflow.dataflow_assignment.v6", "demiflow.dataflow_assignment.v7", "demiflow.dataflow_assignment.v8", "demiflow.dataflow_assignment.v9", "demiflow.dataflow_assignment.v10"]
     run_id: str
     action_id: str
     attempt: int
@@ -1735,31 +1736,41 @@ class WorkerAssignment:
     diagnostic_buffer_bytes: int = 0
     capture_cohort: tuple[str, ...] = ()
     track_input_progress: bool = False
+    request_bindings: RequestBindings | None = None
 
     def __post_init__(self):
+        if not isinstance(self.bounds, Bounds):
+            raise _err('WorkerAssignment.bounds must be a Bounds')
+        if self.schema == 'demiflow.dataflow_assignment.v10':
+            if type(self.request_bindings) is not RequestBindings:
+                raise _err('Assignment v10 requires explicit original request bindings')
+            from .request_shares import check_request_bindings_bounds
+            check_request_bindings_bounds(self.request_bindings, self.bounds)
+        elif self.request_bindings is not None:
+            raise _err('Historical assignments cannot acquire inferred request bindings')
         cohort = _str_tuple(self.capture_cohort, "WorkerAssignment.capture_cohort")
         if cohort != tuple(sorted(set(cohort))) or len(cohort) > self.bounds.max_partitions:
             raise _err("capture cohort must be bounded unique canonical partitions")
         if type(self.track_input_progress) is not bool or (self.track_input_progress
-                and self.schema not in ('demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9')):
+                and self.schema not in ('demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')):
             raise _err('input progress requires a bool in assignment v8')
-        if cohort and self.schema not in ("demiflow.dataflow_assignment.v7", "demiflow.dataflow_assignment.v8", "demiflow.dataflow_assignment.v9"):
+        if cohort and self.schema not in ("demiflow.dataflow_assignment.v7", "demiflow.dataflow_assignment.v8", "demiflow.dataflow_assignment.v9", "demiflow.dataflow_assignment.v10"):
             raise _err("capture cohort requires assignment v7")
         object.__setattr__(self, "capture_cohort", cohort)
         from .diagnostics import diagnostic_selection
         object.__setattr__(self, 'diagnostics', diagnostic_selection(self.diagnostics, self.diagnostic_buffer_bytes))
-        if self.schema not in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9') and self.diagnostics:
+        if self.schema not in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') and self.diagnostics:
             raise _err('diagnostic deployment configuration requires assignment v6')
         if self.model_bindings is not None:
             object.__setattr__(self, "model_bindings", _json_map(self.model_bindings, "WorkerAssignment.model_bindings"))
         version = "v4" if self.model_bindings is not None else "v3"
-        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9') and self.schema != "demiflow.dataflow_assignment." + version:
+        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') and self.schema != "demiflow.dataflow_assignment." + version:
             raise _err("assignment model bindings differ from its schema")
         _int(self.exchange_shared_min_bytes, 'WorkerAssignment.exchange_shared_min_bytes', minimum=1, maximum=2**63 - 1)
-        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'):
+        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
             if self.exchange_shared_min_bytes != 1 << 20 or self.chunk_policies is not None:
                 raise _err('transport configuration requires explicit assignment v5')
-        if self.schema == 'demiflow.dataflow_assignment.v9':
+        if self.schema in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
             if not isinstance(self.chunk_policies, _RuntimeMapping):
                 raise _err('assignment v9 requires its typed chunk policy map')
             if len(self.chunk_policies) > self.bounds.max_pending_events:
@@ -1785,7 +1796,7 @@ class WorkerAssignment:
         object.__setattr__(self, "stages", _tuple(self.stages, "WorkerAssignment.stages", _is_stage))
         object.__setattr__(self, "inputs", _tuple(self.inputs, "WorkerAssignment.inputs", _is_exchange))
         object.__setattr__(self, "outputs", _tuple(self.outputs, "WorkerAssignment.outputs", _is_exchange))
-        if self.schema != 'demiflow.dataflow_assignment.v9' and any(
+        if self.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') and any(
                 item.chunk_domain_id is not None for item in (*self.inputs, *self.outputs)):
             raise _err('Chunk exchange assignment requires the complete D14 activation protocol')
         object.__setattr__(self, "source_splits", _tuple(self.source_splits, "WorkerAssignment.source_splits", _is_split))
@@ -1795,7 +1806,7 @@ class WorkerAssignment:
         if self.native_limits is not None:
             object.__setattr__(self, 'native_limits', _native_limits(self.native_limits))
 
-        if self.schema == 'demiflow.dataflow_assignment.v9':
+        if self.schema in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
             from .chunk_assignment import validate_chunk_assignment
             validate_chunk_assignment(self)
 
@@ -2622,6 +2633,10 @@ class RuntimeServices:
     # Original work-scoped producer buffer port; never a wire grant.
     output_buffer: Callable[..., object] | None = None
 
+    # Passive original stage closure and one physical sender, never wire authority.
+    request_bindings: RequestBindings | None = None
+    request_control: RequestControl | None = None
+
     def __post_init__(self):
         if not isinstance(self.bounds, Bounds):
             raise _err("RuntimeServices.bounds must be a Bounds")
@@ -2635,6 +2650,16 @@ class RuntimeServices:
             raise _err("RuntimeServices.peer_bind_host requires an advertised unicast address")
         if not isinstance(self.assignment, WorkerAssignment):
             raise _err("RuntimeServices.assignment must be a WorkerAssignment")
+        if self.assignment.schema == 'demiflow.dataflow_assignment.v10':
+            if (type(self.request_bindings) is not RequestBindings
+                    or self.request_bindings != self.assignment.request_bindings):
+                raise _err('Runtime services must retain the assignment request bindings')
+            has_quota = (any(policy.quotas for policy in self.request_bindings.policies.values())
+                         or any(resource.limit is not None for resource in self.request_bindings.resources.values()))
+            if not has_quota and self.request_control is not None:
+                raise _err('A request declaration without quotas has no sender control')
+        elif self.request_bindings is not None or self.request_control is not None:
+            raise _err('Historical runtime services cannot infer new request authority')
         self._validate_work_view()
         object.__setattr__(self, "constants", _json_map(self.constants, "RuntimeServices.constants"))
         if not isinstance(self.programs, _RuntimeMapping):
@@ -2675,7 +2700,7 @@ class RuntimeServices:
                 raise _err('RuntimeServices.work is outside the physical service range')
             if self.work.chunk is not None:
                 from .chunk_work import validate_chunk_work
-                if self.assignment.schema != 'demiflow.dataflow_assignment.v9':
+                if self.assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
                     raise _err('RuntimeServices chunk work requires its explicit deployed domain')
                 validate_chunk_work(self.work, action_id=self.assignment.action_id,
                     plan_revision=self.assignment.plan_revision, stages=self.assignment.stages,
