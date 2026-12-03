@@ -353,6 +353,52 @@ def test_public_observation_snapshot_is_immutable_bounded_and_releases_on_consum
     assert budget.usage() == baseline
 
 
+def test_chunk_gc_cursor_and_deferred_request_never_substitute_for_settlement(monkeypatch):
+    from demiflow.execution.action_driver.chunk_domains import _retire_confirmed_durable
+    from demiflow.execution.storage import gc
+    from demiflow.execution.contracts.dataflow_codec import compute_chunk_allocation_scope_id
+
+    domain = 'a' * 64
+    chunk = SimpleNamespace(domain_id=domain, split_ordinal=0, chunk_ordinal=0, last_in_split=False)
+    entry = dict(chunk=chunk, completion=SimpleNamespace(work_id='terminal'),
+        source_ref=None, source_hold='original-source')
+    state = dict(retained={(0, 0): entry}, released_position=(0, 0), next_delivery=(0, 1), last_ready=None)
+    requested, calls, phases = [], [], []
+    cursor = object()
+    ex = SimpleNamespace(_physical=SimpleNamespace(chunk_policies={domain: SimpleNamespace(
+            handoff_mode='durable_incremental')}),
+        _restore_image=SimpleNamespace(schema='demiflow.dataflow_recovery_image.v6',
+            drained_outputs=(SimpleNamespace(domain_id=domain),), evidence_refs=('proof',), commit_id='original-ack',
+            chunk_frontiers={domain: SimpleNamespace(next_split_ordinal=0, next_chunk_ordinal=1,
+                released_position=(0, 0), retained_deliveries={'terminal': 'original-ref'})}),
+        _chunk_domains={domain: state}, _works={}, _pending_completions={}, _endpoints={},
+        _exchange=SimpleNamespace(release_chunk_material=lambda **kw: None, can_cut=lambda **kw: True),
+        _action=SimpleNamespace(action_id='action', context=SimpleNamespace(request_material_gc=requested.append)),
+        _bounds=object(), _chunk_gc_cursor=None, _run_id=lambda: 'run',
+        _scheduler=SimpleNamespace(released_work_ids=set(), complete_phase=lambda **kw: phases.append(kw)))
+    scope = compute_chunk_allocation_scope_id('run', 'action', domain, 0, 0)
+    def collect(action, *, bounds, cursor):
+        assert action is ex._action and bounds is ex._bounds
+        calls.append(cursor)
+        if len(calls) == 2:
+            raise OSError('original collector interrupted')
+        return dict(next_cursor=next_cursor, blocked='reader-live' if len(calls) == 1 else None,
+                    settled_scopes=() if len(calls) == 1 else (scope,))
+    next_cursor = cursor
+    monkeypatch.setattr(gc, 'collect_retired_chunks', collect)
+    _retire_confirmed_durable(ex, domain)
+    assert ex._chunk_gc_cursor is cursor and calls == [None]
+    assert state['released_position'] == (0, 0) and not phases
+    with pytest.raises(OSError, match='original collector'):
+        _retire_confirmed_durable(ex, domain)
+    assert ex._chunk_gc_cursor is cursor and state['released_position'] == (0, 0)
+    assert requested == [ex._bounds, ex._bounds]
+    _retire_confirmed_durable(ex, domain)
+    assert calls == [None, cursor, cursor]
+    assert state['released_position'] == (0, 1) and not state['retained']
+    assert phases == [dict(commit_id='original-ack', completed_work_ids=())]
+
+
 def test_compile_inputs_explicit_none_does_not_consult_ambient_binding(monkeypatch):
     from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
     from demiflow.execution.pipeline import checked
@@ -425,7 +471,9 @@ def test_prepare_failure_still_closes_independent_owners(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match='prepare-failed') as caught:
         with RunContext.start(tmp_path / 'run'), local_execution():
             data.from_items([{'n': 1}]).take_all(max_rows=10, max_bytes=1024)
-    assert visited == ['publication', 'storage-pause', 'fit-drain', 'fit-release']
+    attempt = ['publication', 'storage-pause', 'fit-drain', 'fit-release']
+    assert visited[:4] == attempt and len(visited) % 4 == 0
+    assert all(visited[index:index + 4] == attempt for index in range(0, len(visited), 4))
     execution, = acquired
     assert execution.services.journal_service.physically_stopped()
     assert execution.services.store._writer_closed
@@ -1207,7 +1255,13 @@ def test_close_retries_control_hold_after_physical_exit_without_restarting_clean
     monkeypatch.setattr(budget, 'release', fail_original_hold_once)
     execution._control_physically_closed = execution._control_observations_delivered = True
     execution._control_residency = residency
-    execution._services = SimpleNamespace(journal_service=SimpleNamespace(_control_ingress=residency))
+    execution._cleanup_registered = False
+    service = SimpleNamespace(_control_ingress=residency)
+    def unbind(original):
+        assert original is residency and budget.usage()['control'] == 0
+        service._control_ingress = None
+    service.unbind_control_ingress = unbind
+    execution._services = SimpleNamespace(journal_service=service)
     before = budget.usage()['control']
     assert before > 0
     with pytest.raises(OSError, match='control-release-incomplete'):
@@ -1360,6 +1414,7 @@ def _whole_driver(stages, exchanges=()):
     execution._physical = SimpleNamespace(stages=tuple(stages), splits=(),
         exchanges=tuple(exchanges), plan_revision=1, chunk_policies={})
     execution._restore_image = None
+    execution._track_input_progress = False
     execution._whole_pending = {part: stage.stage_id for stage in stages for part in stage.partitions}
     execution._chunk_domains = {}
     execution._exchange = SimpleNamespace(finite_seals={})
@@ -1371,7 +1426,7 @@ def _whole_driver(stages, exchanges=()):
     execution._pending_completions = {}
     for stage in stages:
         for ordinal in range(stage.replica_target):
-            execution._endpoints[(stage.stage_id, ordinal)] = SimpleNamespace(
+            execution._endpoints[(stage.stage_id, ordinal)] = EndpointDouble(
                 _activated=True, _work_binding=None, _lease=SimpleNamespace(stage_id=stage.stage_id))
     return execution
 

@@ -159,7 +159,7 @@ def run_graph_action(request, *, control_timeout_s):
     primary_failure = None
     try:
         result = handle.result()
-        return handle._execution.graph_result(result)
+        return handle.execution.graph_result(result)
     except BaseException as exc:
         primary_failure = exc
         raise
@@ -170,7 +170,7 @@ def run_graph_action(request, *, control_timeout_s):
         for label, cleanup in (
                 ('Graph cleanup also failed: ', handle.close),
                 ('Execution metadata also failed: ', lambda: observe_execution_metadata(
-                    request.observe, record_execution_metadata(request, handle._execution)))):
+                    request.observe, record_execution_metadata(request, handle.execution)))):
             try:
                 cleanup()
             except BaseException as exc:

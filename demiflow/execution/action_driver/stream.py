@@ -40,7 +40,7 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
         if handle is None:
             return 0
         from demiflow.execution.journal.run_telemetry import observe_stream_progress
-        return observe_stream_progress(handle._execution, stats)
+        return observe_stream_progress(handle.execution, stats)
 
     def report_progress():
         nonlocal reported
@@ -70,14 +70,14 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
                                 observation_rows=log_every if on_progress is not None else 0,
                                 track_input_progress=bool(on_progress is not None or on_drain is not None
                                                           or stall_timeout is not None))
-        execution = handle._execution
+        execution = handle.execution
         execution._observe_progress = report_progress
         while True:
             if stop_file is not None and Path(stop_file).exists():
                 raise ServiceStopped('operator_stop_file')
             if cancellation is not None and cancellation.requested:
                 execution.satisfy_terminal(completion='cancelled' if request.kind == 'run' else 'terminal_satisfied')
-            status = handle._pump(50)
+            status = handle.advance(50)
             total = observe()
             if total != previous:
                 tick, previous = time.monotonic(), total
@@ -102,13 +102,13 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
         if isinstance(exc, ServiceStopped) and str(exc) == 'operator_stop_file' and handle is not None:
             from demiflow.execution.contracts.control_errors import COOPERATIVE_STOP_REASON
             try:
-                handle._execution.cancel(COOPERATIVE_STOP_REASON)
+                handle.execution.cancel(COOPERATIVE_STOP_REASON)
             except BaseException as cleanup:
                 note_cleanup_error('cooperative stop: ', cleanup)
         raise
     finally:
         if handle is not None:
-            handle._execution._observe_progress = None
+            handle.execution._observe_progress = None
         def cleanup(operation, *args):
             nonlocal failure
             try:
@@ -124,7 +124,7 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
                 from demiflow.data.stats import observe_execution_metadata
                 from demiflow.execution.journal.run_telemetry import record_execution_metadata
                 observe_execution_metadata(request.observe,
-                    record_execution_metadata(request, handle._execution, force=True))
+                    record_execution_metadata(request, handle.execution, force=True))
 
             cleanup(observe)
             cleanup(handle.close)
