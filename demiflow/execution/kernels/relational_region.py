@@ -61,35 +61,35 @@ class RelationalRegionRuntime:
         files = store.file_window(maximum=bounds.max_open_files)
         files.require(files.scratch_files + 2 * files.read_files)
         self.active = True
-        self.counters = {key: 0 for key in self.counters}
-        specs = [self.kernels[o].spec for o in self.plan.occurrences]
-        with store.scratch(max_bytes=bounds.max_spill_bytes,
-                           max_io_bytes=max(1, bounds.max_row_bytes * 2)) as file:
-            def hydrate_record(record):
-                return materialize_row(record, store=store, bounds=bounds,
-                    assignment=getattr(self.services, 'assignment', None)), record.schema_ref
-            configurations = [spec.configuration for spec in specs]
-            arena = bind_spool(file, self.services, spool_type=RegionSpool,
-                configurations=configurations, counters=self.counters, hydrate_record=hydrate_record,
-                reference_id=lambda index, sequence: logical_work_record_id(
-                    self.services, specs[index].configuration['occurrence_id'], 'join', sequence))
-            relations = {}
-            leaf_sizes = {}
-            entries = {(entry.consumer, entry.port): entry for entry in self.plan.inputs}
-            def read_leaf(entry, **filters):
-                member = (entry.consumer, entry.port)
-                records = self.kernels[entry.consumer].finite_join_records(entry.port, entry.fields)
-                self.counters['partition_builds'] += 1
-                try:
-                    relations[member], leaf_sizes[member] = arena.partition_input(records, entry.fields, **filters)
-                finally:
-                    records.close()
-            def input_size(occurrence, port):
-                member = (occurrence, port)
-                if member in leaf_sizes:
-                    return leaf_sizes[member]
-                return sum(chain.count for chain in relations[member])
-            try:
+        try:
+            self.counters = {key: 0 for key in self.counters}
+            specs = [self.kernels[o].spec for o in self.plan.occurrences]
+            with store.scratch(max_bytes=bounds.max_spill_bytes,
+                               max_io_bytes=max(1, bounds.max_row_bytes * 2)) as file:
+                def hydrate_record(record):
+                    return materialize_row(record, store=store, bounds=bounds,
+                        assignment=getattr(self.services, 'assignment', None)), record.schema_ref
+                configurations = [spec.configuration for spec in specs]
+                arena = bind_spool(file, self.services, spool_type=RegionSpool,
+                    configurations=configurations, counters=self.counters, hydrate_record=hydrate_record,
+                    reference_id=lambda index, sequence: logical_work_record_id(
+                        self.services, specs[index].configuration['occurrence_id'], 'join', sequence))
+                relations = {}
+                leaf_sizes = {}
+                entries = {(entry.consumer, entry.port): entry for entry in self.plan.inputs}
+                def read_leaf(entry, **filters):
+                    member = (entry.consumer, entry.port)
+                    records = self.kernels[entry.consumer].finite_join_records(entry.port, entry.fields)
+                    self.counters['partition_builds'] += 1
+                    try:
+                        relations[member], leaf_sizes[member] = arena.partition_input(records, entry.fields, **filters)
+                    finally:
+                        records.close()
+                def input_size(occurrence, port):
+                    member = (occurrence, port)
+                    if member in leaf_sizes:
+                        return leaf_sizes[member]
+                    return sum(chain.count for chain in relations[member])
                 for entry in self.plan.inputs:
                     if (entry.consumer, entry.port) in relations:
                         continue
@@ -149,8 +149,9 @@ class RelationalRegionRuntime:
                                 rid = logical_work_record_id(self.services, occurrence, 'join', header[4])
                                 yield _output_record(rid, {'join_index': header[4]}, row, header[4], self.services,
                                                      schema_ref=schema, material_refs=materials)
-            finally:
-                self.active = False
+        finally:
+            self.active = False
+
 
     def _ordered_groups(self, arena, chains, spec):
         from .relational import reduce_ordered_groups, batch_ordered_groups, admit_reducer
