@@ -311,7 +311,7 @@ def validate_model_call_options(arguments, *, scalar, described_catch=False):
     values = {**arguments, 'concurrency': concurrency, 'catch': arguments.get('catch') or ()}
     batch_options(values, described_catch=described_catch)
     forbidden = ('output', 'outputs', 'fn_args', 'fn_constructor_args', 'fn_constructor_kwargs',
-                 'cache', 'execution', 'callable_scope') if scalar else (
+                 'execution', 'callable_scope') if scalar else (
                  'fn_args', 'fn_constructor_args', 'fn_constructor_kwargs')
     defaults = {'execution': 'inline', 'callable_scope': 'stage'}
     if any(arguments.get(name) is not None and arguments[name] != defaults.get(name)
@@ -336,6 +336,32 @@ def analyze_managed_transform(arguments, *, scalar, inputs):
         flush_interval=arguments.get('flush_interval'), queue_depth=arguments.get('queue_depth') or arguments.get('concurrency') or 1,
         catch=arguments.get('catch') or [], label=arguments.get('label'), hard_timeout=arguments.get('hard_timeout'),
         request_policy=arguments.get('request_policy'))
+    if arguments.get('cache') is not None:
+        if not scalar:
+            raise ValueError('ModelSelection cache requires scalar map')
+        result['stream_arguments']['cache'] = _described_model_cache(arguments['cache'])
+    return result
+
+
+def _described_model_cache(value):
+    """Normalize cache bounds while retaining source-owned callable facts."""
+    from .result_cache import normalize_cache_configuration
+    if not isinstance(value, Mapping):
+        return normalize_cache_configuration(value)
+    predicates = {key: value[key] for key in ('when', 'cache_when') if key in value}
+    for key, predicate in predicates.items():
+        if predicate is None:
+            continue
+        # These are the original source inspector's function/symbol/actor
+        # descriptions. They are evidence, never executable replacement UDFs.
+        if type(predicate) is not dict or not (
+                set(predicate) in ({'callable'}, {'symbol'})
+                and all(type(item) is str and item for item in predicate.values())
+                or set(predicate) == {'actor', 'construction_id', 'args', 'kwargs', 'state'}
+                and type(predicate['actor']) is str and predicate['actor']):
+            raise TypeError('cache ' + key + ' requires a source callable declaration')
+    result = normalize_cache_configuration({**value, **{key: None for key in predicates}})
+    result.update(predicates)
     return result
 
 
@@ -343,7 +369,7 @@ def managed_transform(dataset, selection, *, scalar, inputs=None, parameters=Non
                       batch_size=None, batch_format="default", native_options=None,
                       concurrency=1, node_concurrency=None, concurrency_group=None,
                       batch_semantics='batch_dependent', flush_interval=None, queue_depth=None,
-                      catch=(), label=None, hard_timeout=None, request_policy=None):
+                      catch=(), label=None, hard_timeout=None, request_policy=None, cache=None):
     """Bind a model declaration to the original training value edge, without I/O."""
     from .dataset import Dataset
     from .plan import _validate_execution_limits
@@ -353,6 +379,10 @@ def managed_transform(dataset, selection, *, scalar, inputs=None, parameters=Non
     _validate_execution_limits(concurrency, node_concurrency, concurrency_group)
     bound, effective = model_transform_arguments(vars(spec), selection.steps, scalar=scalar,
         inputs=inputs, parameters=parameters, batch_size=batch_size, batch_format=batch_format)
+    from .result_cache import normalize_cache_configuration
+    if cache is not None and not scalar:
+        raise ValueError('ModelSelection cache requires scalar map')
+    cache = normalize_cache_configuration(cache)
     if hard_timeout is not None:
         from .plan import is_async_callable
         if not is_async_callable(spec.factory):
@@ -363,7 +393,8 @@ def managed_transform(dataset, selection, *, scalar, inputs=None, parameters=Non
     operation = PredictOp(selection.declaration, selection.steps, _freeze(bound), _freeze(effective),
         native_options=options, concurrency=concurrency, node_concurrency=node_concurrency,
         concurrency_group=concurrency_group, batch_semantics=batch_semantics, flush_interval=flush_interval,
-        queue_depth=queue_depth, catch=catch, label=label, hard_timeout=hard_timeout, request_policy=request_policy)
+        queue_depth=queue_depth, catch=catch, label=label, hard_timeout=hard_timeout,
+        request_policy=request_policy, cache=cache)
     return Dataset(dataset._source, dataset._plan.append(operation), dataset._executor, dataset._stages)
 
 

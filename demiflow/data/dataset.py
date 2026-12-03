@@ -334,6 +334,9 @@ class Dataset:
         selected step and explicit PredictorSpec.output_cardinality='one_to_one'.
         Its recipe owns batching, model loading and output schema; ``inputs``
         remaps model input names and ``fn_kwargs`` overrides model parameters.
+        Model caching retains each complete ordered recipe batch, including the
+        tail batch, with the selected model identity and effective parameters.
+        One-to-one cardinality does not imply independently cacheable rows.
         No ordinary constructor arguments or output patch is applied to models.
         Demiflow plans worker resources and parallelism at action time.
 
@@ -376,7 +379,7 @@ class Dataset:
                 native_options=backend_options, concurrency=1 if concurrency is None else concurrency,
                 node_concurrency=node_concurrency, concurrency_group=concurrency_group,
                 queue_depth=queue_depth, catch=() if catch is None else catch, label=label,
-                hard_timeout=hard_timeout, request_policy=request_policy)
+                hard_timeout=hard_timeout, request_policy=request_policy, cache=cache)
         from .result_cache import normalize_cache_configuration
         cache = normalize_cache_configuration(cache)
         spec = CallableSpec.create(

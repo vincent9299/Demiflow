@@ -372,6 +372,7 @@ class PredictOp(LogicalOp):
     steps: tuple[int, ...]
     inputs: Mapping[str, str]
     parameters: Mapping[str, Any]
+    cache: Mapping[str, Any] | None = field(default=None, kw_only=True)
     native_options: NativeOptions | None = field(default=None, kw_only=True)
     concurrency: int = field(default=1, kw_only=True)
     node_concurrency: int | None = field(default=None, kw_only=True)
