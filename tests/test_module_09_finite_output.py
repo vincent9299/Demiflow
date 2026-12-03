@@ -1,5 +1,5 @@
 """Whole producer completion stays with its original finite output owner."""
-from dataclasses import replace
+from dataclasses import asdict, replace
 from types import SimpleNamespace as NS
 
 import pytest
@@ -114,4 +114,27 @@ def test_invalid_work_cannot_create_a_finite_spool(tmp_path, change):
             runner._work_binding = runner.e._work_binding = (replace(work, partition_id='p0'), 1)
         with pytest.raises(DataflowError, match='FENCED|INVALID_CONTRACT'):
             runner._finite_buffer(spec)
+        assert runner._finite == {} and not runner.events
+
+
+def test_finite_control_authenticates_original_manifest_delivery_before_reading(tmp_path, monkeypatch):
+    from demiflow.execution.contracts.recovery_contract import identity
+    from test_runtime_v3_finite_borrow import make_seal
+    with store_fixture(tmp_path) as (_, store, _):
+        services, spec = fixture(store)
+        seal, _, _ = make_seal(services, spec)
+        runner, _ = finite_runner(store)
+        runner.partition = 'c0'
+        runner._work_binding = (replace(runner._work_binding[0], partition_id='c0'), 1)
+        runner.e._input_specs = (spec,)
+        runner.e._node_specs = {'consumer': NS()}
+        runner.e._graph = NS(edges=(NS(edge_id=spec.edge_id, producer='upstream', consumer='consumer'),))
+        command = dict(kind='finite_input', edge_id=spec.edge_id, seal_ref=asdict(seal),
+            delivery_id=identity([seal.digest, 'c0', 'scope-delivery']))
+        monkeypatch.setattr(store, 'read', lambda *a, **kw: pytest.fail('control admission read material'))
+        assert runner._validate_edge_control(command) is None
+        with pytest.raises(DataflowError, match='original seal identity'):
+            runner._validate_edge_control(dict(command, delivery_id='f'*64))
+        with pytest.raises(DataflowError, match='original seal'):
+            runner._validate_edge_control(dict(command, seal_ref={}))
         assert runner._finite == {} and not runner.events

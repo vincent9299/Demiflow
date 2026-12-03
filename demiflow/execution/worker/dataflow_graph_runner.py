@@ -1449,6 +1449,39 @@ class WorkerGraphRunner:
         del self._credit_payloads[delivery]
         self._parked_custody[delivery] = command
 
+    def _validate_edge_control(self, command):
+        """Check original control membership before queue/activity mutation."""
+        kind = command['kind']
+        if kind not in ('close_output', 'edge_eoi', 'input_drained', 'finite_input'):
+            return
+        edge_id = command.get('edge_id')
+        edge = next((edge for edge in self.e._graph.edges if edge.edge_id == edge_id), None)
+        if type(edge_id) is not str or edge is None:
+            raise DataflowError('FENCED', 'Edge control has no original sealed edge')
+        if kind == 'close_output':
+            if edge.producer not in self.e._node_specs:
+                raise DataflowError('FENCED', 'Output control is outside this original work')
+            return
+        spec = self._exchange.get(edge_id)
+        if (spec is None or spec not in self.e._input_specs
+                or edge.consumer not in self.e._node_specs or self.partition not in spec.consumer_partitions):
+            raise DataflowError('FENCED', 'Input control is outside this original work')
+        if kind == 'finite_input':
+            if spec.mode != 'finite_sealed' or self._work_binding[0].chunk is not None:
+                raise DataflowError('INVALID_CONTRACT', 'Finite input control requires its whole sealed input')
+            from demiflow.execution.contracts.recovery_contract import identity
+            try:
+                ref = ArtifactRef(**command.get('seal_ref', {}))
+            except (TypeError, ValueError) as error:
+                raise DataflowError('INVALID_CONTRACT', 'Finite input control requires its original seal') from error
+            if command.get('delivery_id') != identity([ref.digest, self.partition, 'scope-delivery']):
+                raise DataflowError('FENCED', 'Finite delivery changed its original seal identity')
+        elif (type(command.get('producer_partition')) is not str
+                or command['producer_partition'] not in spec.producer_partitions):
+            raise DataflowError('FENCED', 'Input control names an undeclared original producer')
+        elif kind == 'input_drained' and edge_id not in self._closed_inputs:
+            raise DataflowError('FENCED', 'Input drain precedes the original input stop')
+
     def receive(self, command):
         from collections.abc import Mapping
         if not isinstance(command, Mapping) or type(command.get('kind')) is not str:
@@ -1472,6 +1505,7 @@ class WorkerGraphRunner:
         if kind == 'data':
             return self._receive_queued_input(command)
         with self._condition:
+            self._validate_edge_control(command)
             if (getattr(self, '_inputs_sealed', False)
                     and kind in ('data', 'finite_input', 'edge_eoi', 'input_drained')):
                 if kind == 'finite_input' and self._already_adopted_finite(command):

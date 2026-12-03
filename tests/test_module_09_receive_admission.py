@@ -76,3 +76,33 @@ def test_invalid_park_membership_keeps_original_permission_and_channel_mapping(t
         assert runner._park_wait_authorized and runner._park_mode
         assert runner._source_quantum == runner._source_park_quantum
         assert runner._activity_generation == common['activity_generation']
+
+
+def test_original_edge_controls_reject_before_queue_or_activity_mutation(tmp_path):
+    with worker_env(tmp_path) as env:
+        producer, consumer = env.make(), env.make('transform')
+        _start(producer.worker)
+        _start(consumer.worker)
+        pr, cr = producer.worker._runner, consumer.worker._runner
+        spec, = producer.assignment.outputs
+        for runner, invalid in (
+            (pr, [dict(kind='close_output'), dict(kind='close_output', edge_id='f'*64),
+                  dict(kind='edge_eoi', edge_id=spec.edge_id, producer_partition=pr.partition)]),
+            (cr, [dict(kind='edge_eoi', edge_id='f'*64, producer_partition=pr.partition),
+                  dict(kind='edge_eoi', edge_id=spec.edge_id, producer_partition='foreign'),
+                  dict(kind='input_drained', edge_id=spec.edge_id, producer_partition=pr.partition),
+                  dict(kind='finite_input', edge_id=spec.edge_id),
+                  dict(kind='close_output', edge_id=spec.edge_id)])):
+            work, epoch = runner._work_binding
+            before = state(runner)
+            for payload in invalid:
+                with pytest.raises(DataflowError):
+                    runner.receive(dict(payload, work_id=work.work_id, assignment_epoch=epoch,
+                        activity_generation=runner._activity_generation+1))
+                assert state(runner) == before
+        work, epoch = cr._work_binding
+        command = dict(kind='edge_eoi', edge_id=spec.edge_id, producer_partition=pr.partition,
+            work_id=work.work_id, assignment_epoch=epoch, activity_generation=cr._activity_generation+1)
+        cr.receive(command)
+        assert list(cr._queue) == [command]
+        assert (spec.edge_id, pr.partition) not in cr._finished_inputs

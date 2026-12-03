@@ -101,11 +101,14 @@ def test_actual_worker_ready_batch_uses_original_routes_and_release_acknowledgem
             _send(consumer.worker, command)
         runner = consumer.worker._runner
         assert runner._ready_peer_commands() == commands
-        for _ in range(10):
+        def handing_off():
+            return any(getattr(runner, name, None) is not None for name in
+                       ('_active_delivery', '_active_kernel', '_active_graph', '_active_input_handoff'))
+        for _ in range(64):
             runner._step_ready()
-            if not runner._queue:
+            if not runner._queue and not handing_off():
                 break
-        assert not runner._queue
+        assert not runner._queue and not handing_off()
         acks = [thaw_record_value(event.payload) for event in _events(consumer) if event.kind == 'ack']
         _assert_receipts(acks, commands)
         for ack in acks:
