@@ -567,7 +567,8 @@ class DataflowWorkerExecutor:
             self._restored_boundary, _ = read_saved_boundary(contribution, work=work,
                 graph=self._graph, physical=self._physical, store=services.store, bounds=services.bounds)
         channel_refs = {key: ArtifactRef(**dict(value)) for key, value in contribution.channels.items()}
-        self._channels = restore_channels(self._input_specs + self._output_specs, channel_refs, services=services)
+        self._channels = restore_channels(tuple(spec for spec in self._input_specs + self._output_specs
+            if spec.chunk_domain_id is None), channel_refs, services=services)
         self._restored_cursors = {cursor.split_id: cursor for cursor in contribution.sources}
         self._restored_states = dict(contribution.operator_states)
         from demiflow.execution.contracts.recovery_contract import identity
@@ -679,8 +680,8 @@ class DataflowWorkerExecutor:
                         reader = open_source_reader(snapshot, split, cursor=cursor, services=services, **options)
                     self._readers[split.split_id] = reader
             if self._channels is None:
-                self._channels = open_channels(self._input_specs + self._output_specs,
-                                               services=self._services)
+                self._channels = open_channels(tuple(spec for spec in self._input_specs + self._output_specs
+                    if spec.chunk_domain_id is None), services=self._services)
             self._check_finite_stop()
             from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
             runner = WorkerGraphRunner(self)

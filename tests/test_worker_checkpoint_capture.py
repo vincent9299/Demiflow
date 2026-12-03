@@ -125,12 +125,16 @@ def test_pure_kernel_format_bound_and_restored_counter_match_actual_bytes():
     from demiflow.execution.contracts import state_codec
     from demiflow.execution.contracts.dataflow import thaw_json
     from demiflow.execution.kernels.operator import OperatorKernel, kernel_image_bound, PURE_IMAGE_VERSION
-    from test_dataflow_compile_inputs import _request, BOUNDS
+    from test_dataflow_compile_inputs import BOUNDS
+    from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
     from test_runtime_v3_k import services, program, rec
 
     def identity_row(value):
         return value
-    graph = lower_action(_request(data.range(3).map(identity_row)), bounds=BOUNDS).graph
+    dataset = data.range(3).map(identity_row)
+    action = CompileAction(kind='take', source=dataset._source, plan=dataset._plan,
+        arguments={'limit': 2}, action_id='inputs')
+    graph = lower_action(action, bounds=BOUNDS, inputs=CompileInputs()).graph
     node = next(node for node in graph.nodes if node.kind == 'transform')
     svc = services(programs={node.kernel.configuration['program']: program(identity_row)})
     kernel = OperatorKernel(node.kernel, services=svc, partition_id='p0')

@@ -90,6 +90,47 @@ class ExecutionGrant:
         _integer(self.slots)
 
 
+SOURCE_WINDOW_GRANT_SCHEMA = 'demiflow.source_window_grant.v1'
+
+
+@dataclass(frozen=True)
+class SourceWindowGrant:
+    """Source allowance from 07, scoped by the enclosing original work binding.
+
+    This passive value neither authenticates that binding nor returns capacity.
+    Its bytes count accepted Record.encoded_bytes, not resident or forest bytes.
+    Unavailable capacity is ShareWait; it is never represented by a zero grant.
+    """
+    grant_id: str
+    rows: int
+    bytes: int
+
+    def __post_init__(self):
+        _sequence(self.grant_id)
+        _integer(self.rows)
+        _integer(self.bytes)
+
+
+@dataclass(frozen=True)
+class SourceWindowUsage:
+    """Stopped use of one original grant; not a commit or permission to refund.
+
+    Capture and natural completion may freeze this fact before a cut exists.
+    The original checkpoint owner must prove coverage before 07 accepts an ACK.
+    """
+    grant: SourceWindowGrant
+    consumed_rows: int
+    consumed_bytes: int
+
+    def __post_init__(self):
+        if type(self.grant) is not SourceWindowGrant:
+            raise _invalid('source usage requires its original typed grant')
+        _integer(self.consumed_rows, minimum=0)
+        _integer(self.consumed_bytes, minimum=0)
+        if self.consumed_rows > self.grant.rows or self.consumed_bytes > self.grant.bytes:
+            raise _invalid('source usage exceeds its original grant')
+
+
 @dataclass(frozen=True)
 class WorkerBinding:
     """Original authority's current-work identity projection, not a credential.
@@ -319,6 +360,32 @@ def _fields(payload, kind):
     if not isinstance(payload, Mapping) or payload.keys() != {part.name for part in fields(kind)}:
         raise _invalid('unknown or missing control field')
     return dict(payload)
+
+
+def encode_source_window_grant(value, *, bounds):
+    """Encode the explicit source_credit version on the original resume route.
+
+    Work/run identity and the full control envelope remain the caller's existing
+    authenticated route. None is handled by that caller as absence of a grant.
+    """
+    if type(value) is not SourceWindowGrant:
+        raise _invalid('source credit requires a typed positive grant')
+    payload = {'schema': SOURCE_WINDOW_GRANT_SCHEMA, 'grant_id': value.grant_id,
+               'rows': value.rows, 'bytes': value.bytes}
+    _bounded(payload, bounds)
+    return payload
+
+
+def decode_source_window_grant(payload, *, bounds):
+    """Reject old local-cap dictionaries; they cannot prove a run grant."""
+    if (type(payload) is not dict or set(payload) != {'schema', 'grant_id', 'rows', 'bytes'}
+            or type(payload['schema']) is not str or payload['schema'] != SOURCE_WINDOW_GRANT_SCHEMA):
+        raise _invalid('source credit requires its explicit grant schema and exact fields')
+    # Fixed fields and bounded primitive validators run before any encoding.
+    # No arbitrary Mapping hooks or nested object can reach the JSON writer.
+    value = SourceWindowGrant(payload['grant_id'], payload['rows'], payload['bytes'])
+    _bounded(payload, bounds)
+    return value
 
 
 def encode_execution_share_payload(value, *, bounds):
