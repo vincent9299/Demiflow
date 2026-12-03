@@ -1196,6 +1196,17 @@ def test_actual_runner_idle_emitter_keeps_frozen_work_through_wire_after_executo
         'demiflow.dataflow_event.v4', original.work_id, 1)
     assert dict(event.payload) == payload
     assert executor._work_binding == (replacement, 2)
+    from demiflow.execution.hosts.endpoints import _EndpointBase
+    endpoint = _EndpointBase.__new__(_EndpointBase)
+    endpoint._assignment = executor.assignment
+    endpoint._allocation_id = event.allocation_id
+    endpoint._boot_id, endpoint._scope_id = event.boot_id, event.scope_id
+    endpoint._last_released_work = None
+    endpoint._work_binding = (original.work_id, 1)
+    endpoint._check_event_identity(event)
+    endpoint._work_binding = (replacement.work_id, 2)
+    with pytest.raises(d.DataflowError, match='dispatched work'):
+        endpoint._check_event_identity(event)
     # A physical idle observation remains representable without inventing work.
     physical = executor._event('idle', payload=payload, work_binding=(None, None))
     deliver(physical)
