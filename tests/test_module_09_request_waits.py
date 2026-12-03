@@ -1,5 +1,6 @@
 """Independent original waits share one physical control sequence."""
 from dataclasses import replace
+import asyncio
 import time
 from types import SimpleNamespace as NS
 
@@ -124,3 +125,68 @@ def test_wait_table_is_bounded_and_work_release_requires_confirmed_cancellation(
     with pytest.raises(DataflowError, match='retired'):
         view.cancel_quota_wait(RequestShareCancel(original.sender_id, 1, '3', '1'))
     assert not seen
+
+
+@pytest.mark.asyncio
+async def test_actual_sender_worker_and_authority_cancel_only_one_wait(monkeypatch):
+    from demiflow.execution.journal.request_shares import RequestShareState
+    from demiflow.execution.contracts.request_shares import (
+        QuotaLimit, RequestPolicyDeclaration, RequestResourceDeclaration, decode_worker_request_share,
+    )
+    from demiflow.services.sender_requests import SenderRequestAccess, SenderRequestControl
+    root, view, _, sent = client(monkeypatch)
+    state = RequestShareState(run_id='run', fence='fence', quota_epoch=1, bounds=root._bounds,
+        policies={'policy': RequestPolicyDeclaration()}, resources={
+            name: RequestResourceDeclaration('target', name, limit=QuotaLimit(1),
+                origins=(f'https://{name}.example',)) for name in ('a', 'b')})
+    sender, epoch = view.request_share_sender()
+    binding = RequestSenderBinding('run', epoch, 'fence', 'action', sender,
+        (root._lease.allocation_id, root._lease.boot_id), ('policy',),
+        work_id=view._work_binding[0], assignment_epoch=1, scope_id='scope')
+    other = replace(binding, sender_id='other', holder=('other', 'boot'))
+    state.register_sender(binding)
+    state.register_sender(other)
+    identities = {name: RequestIdentity('policy', None, None, name, None) for name in ('a', 'b')}
+    state.dispatch_authenticated(other, RequestShareRequest('other', epoch, '1', identities['a'], 1, {}))
+    def request(self, kind, operation_id, payload):
+        child, occurrence, value = decode_worker_request_share(kind, payload, bounds=root._bounds)
+        assert child is None
+        sent.append(kind)
+        result = state.dispatch_authenticated(binding, value)
+        return {'result': None if result is None else encode_request_share_reply(result, bounds=root._bounds)}
+    monkeypatch.setattr(WorkerJournalClient, '_request', request)
+    # The earlier fixture callbacks are not owners in this composed exercise.
+    root._request_share_receiver = root._request_share_wakeup = None
+    control = SenderRequestControl(view, 'run', state.keys.bindings, root._bounds)
+    access = SenderRequestAccess(lambda: view.check_request_share_work('occurrence', 'policy'),
+        lambda command: view.request_quota_shares('occurrence', command),
+        view.return_quota_shares, view.cancel_quota_wait)
+    control.attach()
+    route = lambda name: (identities[name], state.keys.matching(identities[name]))
+    due = asyncio.get_running_loop().time() + 3
+    a = asyncio.create_task(control.wait_ready(access, route('a'), due))
+    permit = None
+    try:
+        async with asyncio.timeout(2):
+            while len(root._share_waits) != 1:
+                await asyncio.sleep(.001)
+        await control.wait_ready(access, route('b'), due)
+        permit = control.try_start(access, route('b'), due)
+        assert permit is not None and not a.done()
+        a.cancel()
+        await asyncio.gather(a, return_exceptions=True)
+        async with asyncio.timeout(2):
+            while root._share_waits:
+                await asyncio.sleep(.001)
+        assert 'request_share_cancel' in sent and 'request_share_return' not in sent
+        view.close_work()  # No wait revives; a real late return still has original authority.
+        control.local_closed(permit)
+        permit = None
+    finally:
+        if not a.done():
+            a.cancel()
+        await asyncio.gather(a, return_exceptions=True)
+        if permit is not None:
+            control.local_closed(permit)
+        await control.detach()
+    assert not root._share_waits and not control._permits
