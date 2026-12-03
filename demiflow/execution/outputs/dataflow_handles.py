@@ -907,7 +907,9 @@ class StoredMaterializedHandle:
         from demiflow.execution.storage.arrow_payload import ArrowBatchCache
         from demiflow.execution.contracts.record_codec import is_arrow_record
         arrow = ArrowBatchCache(self._store, self._bounds)
-        from demiflow.execution.storage.segments import segment_refs, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA
+        from demiflow.execution.storage.segments import (segment_refs, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA,
+            ARROW_STREAM_MEDIA, SEGMENTS_MEDIA, FINITE_RECORDS_MEDIA)
+        _CURRENT_ONLY_MEDIA = (ARROW_STREAM_MEDIA, SEGMENTS_MEDIA, FINITE_RECORDS_MEDIA)
         from demiflow.execution.contracts.record_codec import decode_frame, decode_document, line_limit, read_chunk_bytes
         from demiflow.execution.storage.streams import frame_stream
         try:
@@ -920,6 +922,10 @@ class StoredMaterializedHandle:
                 if ref.media_type not in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA,
                                           'application/x-pickle-row-stream'):
                     raise _error('CORRUPT_ARTIFACT', 'Unknown historical materialized row format')
+                if ref.media_type in _CURRENT_ONLY_MEDIA:
+                    # The historical row stream is pickle. A current Arrow or
+                    # index leaf is never decoded through it.
+                    raise _error('CORRUPT_ARTIFACT', 'Historical materialized result holds a current-format leaf')
                 stream = (frame_stream(self._store.read(ref, max_bytes=max(1, ref.size_bytes),
                     chunk_bytes=read_chunk_bytes(self._bounds)), self._bounds)
                     if ref.media_type in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA) else
