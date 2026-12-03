@@ -393,6 +393,35 @@ class SourceChunkReader:
         return identity(['work-completion-owner-v1', a.run_id, a.action_id,
             a.lease.allocation_id, a.lease.boot_id, work.work_id, self.services.assignment_epoch])
 
+    # -- D16 public ports for the Worker (09) ---------------------------------
+    def ready_chunk(self, descriptor):
+        """Return (ordinal, chunk) for the one held ready whose exact descriptor matches."""
+        found = [(ordinal, item[0]) for ordinal, item in self._ready.items() if item[1] == descriptor]
+        if len(found) != 1:
+            raise DataflowError('FENCED', 'Source acceptance lacks its exact original ready material')
+        return found[0]
+
+    @property
+    def owner_identity(self):
+        """The original work-completion owner that holds this source's scopes."""
+        return self._owner()
+
+    @property
+    def read_sequence(self):
+        return self.reader.read_sequence
+
+    @property
+    def end_of_input(self):
+        return self.reader.end_of_input
+
+    @property
+    def input_exhausted(self):
+        return self.reader.input_exhausted
+
+    @property
+    def pending_record(self):
+        return self.reader.pending_record
+
     def ready_reference(self, chunk):
         """Return the exact held descriptor for the original Worker's event."""
         found = self._ready.get(chunk.chunk_ordinal)

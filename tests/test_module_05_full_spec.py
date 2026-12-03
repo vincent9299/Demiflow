@@ -221,3 +221,23 @@ def test_chunk_wrapped_reader_refuses_whole_batch_scan():
     reader._chunk_wrapped, reader._eoi = True, False
     with pytest.raises(DataflowError, match='chunk boundary'):
         reader.next_arrow_batch(1, 1)
+
+
+# -- D16 public ports ------------------------------------------------------------
+
+def test_d16_public_reader_ports_expose_contract_facts_without_private_access(tmp_path):
+    plan = RangeSource(2)
+    store = FakeStore()
+    snapshot = make_snapshot(plan, store)
+    split = first_split(snapshot, plan)
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=make_services(store, plan, snapshot.source_id))
+    calls = []
+    reader.bind_frame_call(lambda function, *a, **k: calls.append(function))
+    with pytest.raises(DataflowError):
+        reader.bind_frame_call('not callable')
+    assert reader.read_sequence == 0 and not reader.end_of_input and reader.pending_record is None
+    record = reader.next_record().record
+    assert reader.pending_record is record and reader.read_sequence == 1
+    reader.next_record()
+    assert reader.end_of_input and reader.input_exhausted
+    reader.close()

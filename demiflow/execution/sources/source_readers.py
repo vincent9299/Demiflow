@@ -221,6 +221,37 @@ class _BaseReader:
     def retained_bytes(self):
         return self.buffered_bytes + self.pending_record_bytes
 
+    # -- D16 public ports for the Worker (09); no caller reads private state --
+    def bind_frame_call(self, frame_call) -> None:
+        """Bind the Worker's original shared frame accounting call, or None.
+
+        Every later decode/conversion admission of this reader composes with
+        the same grant through it; binding creates no budget or authority.
+        """
+        if frame_call is not None and not callable(frame_call):
+            raise DataflowError('INVALID_CONTRACT', 'Source frame accounting requires a callable original hook')
+        self._shared_frame_call = frame_call
+
+    @property
+    def end_of_input(self) -> bool:
+        """True once the real source end has been read (replay may remain)."""
+        return self._eoi
+
+    @property
+    def input_exhausted(self) -> bool:
+        """Real end read and every restored pending frame already replayed."""
+        return self._eoi and not self._replay_pending
+
+    @property
+    def pending_record(self):
+        """The one read-but-not-handed-off Record this reader still holds."""
+        return self._pending_record
+
+    @property
+    def read_sequence(self) -> int:
+        """Next source sequence (exclusive count of records read so far)."""
+        return self._next_sequence
+
     def _admit_decode(self, peak):
         """Admit a decoder/conversion peak that already includes this reader's holding.
 
