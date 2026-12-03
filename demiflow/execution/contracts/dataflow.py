@@ -984,17 +984,21 @@ class ExchangeSpec:
                 raise _err('Chunk exchanges use their domain budget, without a finite scope or edge storage')
 
 
-def _native_limits(value):
+def _validate_native_limits(value):
     allowed = {'memory_bytes', 'max_rss_bytes', 'max_scratch_bytes', 'max_row_bytes',
                'batch_rows', 'threads', 'partitions', 'timeout_s', 'admission_timeout_s',
                'cgroup_headroom_bytes'}
     if not isinstance(value, _RuntimeMapping) or set(value) - allowed:
         raise _err('unknown native resource limit')
     for key, amount in value.items():
-        valid = (type(amount) in (int, float) and math.isfinite(amount) and amount > 0
-                 if key.endswith('_s') else type(amount) is int and amount > 0)
+        valid = (type(amount) in (int, float) and math.isfinite(amount) and 0 < amount <= CONTROL_INT_MAX
+                 if key.endswith('_s') else type(amount) is int and 0 < amount <= CONTROL_INT_MAX)
         if not valid:
             raise _err('native resource limit must be finite and positive: ' + key)
+
+
+def _native_limits(value):
+    _validate_native_limits(value)
     return _json_map(value, 'native_limits')
 
 
@@ -2872,6 +2876,11 @@ def resource_budget_operation_id(action_id, node_id, scope_id, step, sequence):
 
 
 def _resource_budget_options(command, options):
+    _validate_resource_budget_options(options, request_key=command.request_key,
+        operation_id=command.operation_id, action_id=command.action_id, node_id=command.node_id)
+
+
+def _validate_resource_budget_options(options, *, request_key, operation_id, action_id, node_id):
     step = options.get("step")
     if type(step) is not str or step not in _RESOURCE_BUDGET_FIELDS:
         raise _err("Invalid resource_budget step")
@@ -2879,13 +2888,13 @@ def _resource_budget_options(command, options):
         raise _err("Invalid resource_budget step fields")
     scope = _sha256(options["scope_id"], "resource_budget.scope_id")
     sequence = _int(options["sequence"], "resource_budget.sequence", minimum=1, maximum=2**31-1)
-    if scope != command.request_key or command.operation_id != resource_budget_operation_id(
-            command.action_id, command.node_id, scope, step, sequence):
+    if scope != request_key or operation_id != resource_budget_operation_id(
+            action_id, node_id, scope, step, sequence):
         raise _err("resource_budget control identity differs")
     if step == "open":
         record = _sha256(options["record_id"], "resource_budget.record_id")
         digest = _sha256(options["declaration_digest"], "resource_budget.declaration_digest")
-        if scope != resource_budget_scope(command.action_id, command.node_id, record, digest):
+        if scope != resource_budget_scope(action_id, node_id, record, digest):
             raise _err("resource_budget scope identity differs")
     for name in _RESOURCE_BUDGET_FIELDS[step] - {"declaration_digest", "record_id", "stage_id"}:
         _int(options[name], "resource_budget." + name,

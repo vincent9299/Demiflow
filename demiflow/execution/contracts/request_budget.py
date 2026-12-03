@@ -16,21 +16,29 @@ def budget_operation_id(action_id, node_id, request_key, operation, reservation_
 
 
 def validate_budget_command(command):
+    """Validate an existing native DTO through the same pure field rules."""
+    validate_budget_command_fields(operation=command.operation, reservation=command.reservation,
+        request_ref=command.request_ref, value_ref=command.value_ref, options=command.options,
+        operation_id=command.operation_id, action_id=command.action_id,
+        node_id=command.node_id, request_key=command.request_key)
+
+
+def validate_budget_command_fields(*, operation, reservation, request_ref, value_ref,
+                                  options, operation_id, action_id, node_id, request_key):
     """Check the existing no-body native budget shape and original RPC identity."""
     def invalid(message):
         raise DataflowError('INVALID_CONTRACT', message)
-    if command.operation not in OPERATIONS or command.reservation is None:
+    if operation not in OPERATIONS or reservation is None:
         invalid('Request budget needs its original reservation')
-    if command.request_ref is not None or command.value_ref is not None:
+    if request_ref is not None or value_ref is not None:
         invalid('Request budget cannot carry a request or response artifact')
-    reservation, charges = command.reservation
+    reservation, charges = reservation
     if not 1 <= len(charges) <= 4 or any(amount != 1 for amount, _ in charges.values()):
         invalid('Request budget requires one unit of each bounded component')
-    if command.operation == 'reserve':
-        if command.options:
+    if operation == 'reserve':
+        if options:
             invalid('Initial request budget has no options')
     else:
-        options = command.options
         if set(options) != {'expected_attempt', 'expected_status', 'max_attempts'}:
             invalid('Request retry options are not closed')
         if (any(type(value) is not int for value in options.values())
@@ -38,8 +46,8 @@ def validate_budget_command(command):
                 or not 1 <= options['expected_attempt'] < options['max_attempts']
                 or not 400 <= options['expected_status'] <= 599):
             invalid('Request retry exceeds its finite bounds')
-    if command.operation_id != budget_operation_id(command.action_id, command.node_id,
-            command.request_key, command.operation, reservation):
+    if operation_id != budget_operation_id(action_id, node_id,
+            request_key, operation, reservation):
         invalid('Request budget operation identity changed')
 
 

@@ -41,6 +41,7 @@ from types import MappingProxyType
 from typing import Mapping
 
 PROMPT_WORK_ADAPTER = 'detachable_http'
+EMBEDDING_WORK_ADAPTER = 'detachable_http'
 
 SHUFFLE_ORDER_FIELD = "shuffle_order_version"
 SHUFFLE_ORDER_VERSION = "typed-multiset-v1"
@@ -144,7 +145,8 @@ _RECORDS = (
     _kind("prompt", NATIVE, ("model", "instance"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)),
           ("adapter", "journaled", "remote_api", False),
           row_local_adapters=(PROMPT_WORK_ADAPTER,), resident_adapters=(PROMPT_WORK_ADAPTER,)),
-    _kind("embedding", NATIVE, ("model", "instance", "batch_instance", "batch_membership"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False)),
+    _kind("embedding", NATIVE, ("model", "instance", "batch_instance", "batch_membership"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False),
+          resident_adapters=(EMBEDDING_WORK_ADAPTER,)),
     _kind("agent", NATIVE, ("model", "instance"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False)),
     _kind("lance_lookup", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("search_vectors", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),

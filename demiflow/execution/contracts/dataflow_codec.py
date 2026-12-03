@@ -47,6 +47,11 @@ from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
 from .dataflow_kinds import REQUEST_SHARE_EVENTS, EXECUTION_SHARE_EVENTS
 from .transport import TransportEndpoint, TransferBlock
 
+from .execution_shares import (ExecutionGrant, ExecutionShareRequest, ExecutionShareReturn,
+    ExecutionDemand, ExecutionShareReclaim, ExecutionShareWakeup)
+from .request_shares import (QuotaGrant, ShareWait, RequestIdentity, RequestShareRequest,
+    RequestShareReturn, RequestShareReclaim, RequestShareWakeup)
+
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -156,7 +161,58 @@ from .dataflow import Distribution
 from .distribution import SCHEMA as DISTRIBUTION_SCHEMA, KINDS as DISTRIBUTION_KINDS, ORDERS as DISTRIBUTION_ORDERS
 
 
+_SHARE_IDENT = ('share_ident',)
+_SHARE_SEQUENCE = ('share_sequence',)
+_SHARE_HOLDER = ('share_holder',)
+_SHARE_WIRE_TYPES = frozenset(('ExecutionGrant', 'QuotaGrant', 'ShareWait', 'RequestIdentity',
+    'ExecutionShareRequest', 'ExecutionShareReturn', 'RequestShareRequest', 'RequestShareReturn',
+    'ExecutionDemand', 'ExecutionShareReclaim', 'ExecutionShareWakeup', 'RequestShareReclaim', 'RequestShareWakeup'))
+
 _WIRE_TYPES = {
+    'ExecutionDemand': (ExecutionDemand, (
+        ('quota_epoch', _i(1, maximum=CONTROL_INT_MAX)), ('declaration_id', _SHARE_IDENT),
+        ('revision', _i(1, maximum=CONTROL_INT_MAX)),
+        ('reason', _e({'ready', 'input_wait', 'output_blocked', 'share_wait'})),
+        ('desired', _i(0, maximum=CONTROL_INT_MAX)))),
+    'ExecutionShareReclaim': (ExecutionShareReclaim, (
+        ('quota_epoch', _i(1, maximum=CONTROL_INT_MAX)), ('grant_id', _SHARE_SEQUENCE),
+        ('dimensions', ('share_idents',)), ('control_kind', ('lit', 'execution')))),
+    'RequestShareReclaim': (RequestShareReclaim, (
+        ('quota_epoch', _i(1, maximum=CONTROL_INT_MAX)), ('grant_id', _SHARE_SEQUENCE),
+        ('dimensions', ('share_idents',)), ('control_kind', ('lit', 'request')))),
+    'ExecutionShareWakeup': (ExecutionShareWakeup, (
+        ('quota_epoch', _i(1, maximum=CONTROL_INT_MAX)), ('operation_id', _SHARE_SEQUENCE))),
+    'RequestShareWakeup': (RequestShareWakeup, (
+        ('quota_epoch', _i(1, maximum=CONTROL_INT_MAX)), ('operation_id', _SHARE_SEQUENCE))),
+    'ExecutionGrant': (ExecutionGrant, (
+        ('grant_id', _SHARE_SEQUENCE), ('quota_epoch', _i(1, maximum=CONTROL_INT_MAX)),
+        ('holder', _SHARE_HOLDER), ('declaration_id', _SHARE_IDENT), ('slots', _i(1, maximum=CONTROL_INT_MAX)))),
+    'QuotaGrant': (QuotaGrant, (
+        ('grant_id', _SHARE_SEQUENCE), ('quota_epoch', _i(1, maximum=CONTROL_INT_MAX)),
+        ('holder', _SHARE_HOLDER), ('sender_id', _SHARE_IDENT), ('quota_key', _SHARE_IDENT),
+        ('concurrency', _oi(1, maximum=CONTROL_INT_MAX)), ('rate_shares', _oi(1, maximum=CONTROL_INT_MAX)),
+        ('period_s', ('share_period',)))),
+    'ShareWait': (ShareWait, (
+        ('reason', _e({'capacity', 'cooldown', 'progress_reservation'})),
+        ('retry_after_ms', _oi(1, maximum=CONTROL_INT_MAX)))),
+    'RequestIdentity': (RequestIdentity, (
+        ('policy_ref', _SHARE_IDENT), ('account', ('opt_share_ident',)),
+        ('egress', ('opt_share_ident',)), ('target', ('share_target',)),
+        ('replica', ('opt_share_ident',)), ('pools', ('share_idents',)))),
+    'ExecutionShareRequest': (ExecutionShareRequest, (
+        ('declaration_id', _SHARE_IDENT), ('desired', _i(1, maximum=CONTROL_INT_MAX)),
+        ('operation_id', _SHARE_SEQUENCE), ('quota_epoch', _i(1, maximum=CONTROL_INT_MAX)))),
+    'ExecutionShareReturn': (ExecutionShareReturn, (
+        ('grant_id', _SHARE_SEQUENCE), ('idle_slots', _i(1, maximum=CONTROL_INT_MAX)),
+        ('operation_id', _SHARE_SEQUENCE), ('quota_epoch', _i(1, maximum=CONTROL_INT_MAX)))),
+    'RequestShareRequest': (RequestShareRequest, (
+        ('sender_id', _SHARE_IDENT), ('quota_epoch', _i(1, maximum=CONTROL_INT_MAX)),
+        ('operation_id', _SHARE_SEQUENCE), ('identity', _dto('RequestIdentity')),
+        ('desired_concurrency', _oi(1, maximum=CONTROL_INT_MAX)), ('desired_rate_shares', ('share_imap',)))),
+    'RequestShareReturn': (RequestShareReturn, (
+        ('sender_id', _SHARE_IDENT), ('quota_epoch', _i(1, maximum=CONTROL_INT_MAX)),
+        ('operation_id', _SHARE_SEQUENCE), ('grant_id', _SHARE_SEQUENCE),
+        ('idle_concurrency', _i(0, maximum=CONTROL_INT_MAX)), ('return_rate', _B))),
     'DrainedDomainOutput': (DrainedDomainOutput, (
         ('schema', ('lit', 'demiflow.drained_domain_output.v1')),
         ('cut_id', _I), ('domain_id', _S), ('sink_id', _I),
@@ -506,6 +562,36 @@ def _validate_field(value, spec, label, *, wire_schema=None):
             _check_ident(key, label + ' key')
             _validate_payload(item, spec[1], wire_schema=wire_schema)
         return
+    if kind in ('share_ident', 'opt_share_ident', 'share_sequence', 'share_holder',
+                'share_period', 'share_target', 'share_idents', 'share_imap'):
+        from .request_shares import _identifier, _period, request_operation_sequence, request_origin
+        if kind == 'share_ident' or kind == 'opt_share_ident' and value is not None:
+            _identifier(value)
+        elif kind == 'share_sequence':
+            request_operation_sequence(value)
+        elif kind == 'share_holder':
+            if type(value) is not list or len(value) != 2:
+                raise _err(label + ' requires allocation and boot')
+            for item in value:
+                _identifier(item)
+        elif kind == 'share_period' and value is not None:
+            _period(value)
+        elif kind == 'share_target':
+            if type(value) is str and '://' in value:
+                request_origin(value)
+            else:
+                _identifier(value)
+        elif kind == 'share_idents':
+            _validate_list(value, label, lambda item, _: _identifier(item))
+            if len(set(value)) != len(value):
+                raise _err(label + ' contains duplicate members')
+        elif kind == 'share_imap':
+            if type(value) is not dict:
+                raise _err(label + ' must be an object')
+            for key, item in value.items():
+                _identifier(key)
+                _check_int(item, label, 1)
+        return
     if kind == "sha256":
         _check_sha(value, label)
     elif kind == "opt_sha256":
@@ -812,6 +898,8 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
 
 
 def _frame_schema(type_name, payload):
+    if type_name in _SHARE_WIRE_TYPES:
+        return "demiflow.runtime_wire.v6"
     if type_name == 'NativeJournalCommand' and payload.get('reservation') is not None:
         return 'demiflow.runtime_wire.v5'
     from .chunk_checkpoint import CUT_SCHEMA, CONTRIBUTION_SCHEMA, IMAGE_SCHEMA
@@ -904,7 +992,7 @@ def _validate_payload(payload, type_name, *, wire_schema=None):
     cross = _CROSS_VALIDATORS.get(type_name)
     if cross is not None:
         cross(payload)
-    if (type_name in ('WorkChunk', 'ChunkFrontier', 'ChunkPolicy', 'WorkCompletion', 'PhysicalDataflow', 'HostDescriptor', 'ExchangeSpec', 'DrainedDomainOutput')
+    if (type_name in ('WorkChunk', 'ChunkFrontier', 'ChunkPolicy', 'WorkCompletion', 'PhysicalDataflow', 'DrainedDomainOutput')
             or type_name == 'PartitionWork' and payload.get('chunk') is not None):
         _construct_payload(payload, type_name)
 
@@ -943,6 +1031,9 @@ def _cross_transferblock(payload):
 
 
 def _cross_transport_assignment(payload):
+    if payload.get('native_limits') is not None:
+        from .dataflow import _validate_native_limits
+        _validate_native_limits(payload['native_limits'])
     if payload.get('schema') != 'demiflow.dataflow_assignment.v9' and any(
             item.get('chunk_domain_id') is not None for item in (*payload['inputs'], *payload['outputs'])):
         raise _err('Chunk exchange assignment requires the complete D14 activation protocol')
@@ -965,6 +1056,58 @@ def _cross_transport_assignment(payload):
                 diagnostic_selection(tuple(tuple(item) for item in value), payload['diagnostic_buffer_bytes'])
             except (TypeError, ValueError) as exc:
                 raise _err(str(exc)) from None
+
+
+def _cross_sourcecursor(payload):
+    if not payload['offset']:
+        raise _err('SourceCursor.offset must not be empty')
+
+
+def _cross_blockpartition(payload):
+    if payload['index'] >= payload['count']:
+        raise _err('BlockPartition.index must be below count')
+
+
+def _cross_valueedge(payload):
+    if (payload['kind'] == 'fixed_dataset' and payload['step'] is None
+            and payload['output_port'] == 'dataset'):
+        return
+    if payload['kind'] == 'model_manifest' and payload['output_port'] == 'manifest':
+        _check_int(payload['step'], 'ValueEdge.step', 1)
+        return
+    raise _err('Invalid value edge type, selector or output port')
+
+
+def _cross_runtimepolicy(payload):
+    if payload.get('worker_mode') is not None and (payload['worker_mode'] != 'thread' or payload['provider'] != 'local'):
+        raise _err('Thread worker mode requires the local provider')
+    if payload.get('native_limits') is not None:
+        from .dataflow import _validate_native_limits
+        _validate_native_limits(payload['native_limits'])
+
+
+def _cross_hostdescriptor(payload):
+    for name in ('source_domains', 'online_reclamation_domains'):
+        values = payload.get(name, ())
+        if len(values) != len(set(values)):
+            raise _err('Host capability domains must be unique')
+    if not set(payload.get('online_reclamation_domains', ())) <= set(payload['store_domains']):
+        raise _err('Online reclamation requires the same host store domain')
+
+
+def _cross_exchange(payload):
+    distribution = payload.get('distribution')
+    if distribution is not None:
+        if distribution['partitions'] != payload['consumer_partitions']:
+            raise _err('Exchange distribution differs from its ordered consumer buckets')
+        if payload['routing'] == 'hash' and (distribution['kind'] != 'hash'
+                or distribution['keys'] != payload['keys']):
+            raise _err('Hash exchange requires its distribution key proof')
+    elif payload.get('transport_requirement', 'any') != 'any':
+        raise _err('A constrained transport requires an explicit current exchange declaration')
+    if payload.get('chunk_domain_id') is not None and (payload['mode'] == 'finite_sealed'
+            or payload['scope_id'] is not None or payload['storage_bytes']):
+        raise _err('Chunk exchange uses its domain budget without finite scope or edge storage')
 
 
 def _cross_sourcepoll(p):
@@ -1018,6 +1161,12 @@ def _cross_workerevent(p):
         if (p['schema'] != 'demiflow.dataflow_event.v4' or type(p['payload']) is not dict
                 or p['payload'].keys() != {'occurrence_id', 'command'}):
             raise _err('Worker share event requires an original work and a closed inline command')
+        command_type = {
+            'request_share_request': 'RequestShareRequest', 'request_share_return': 'RequestShareReturn',
+            'execution_share_request': 'ExecutionShareRequest', 'execution_share_return': 'ExecutionShareReturn',
+            'execution_demand': 'ExecutionDemand',
+        }[p['kind']]
+        _validate_payload(p['payload']['command'], command_type)
         if p['kind'] in EXECUTION_SHARE_EVENTS:
             occurrence = p['payload']['occurrence_id']
             _validate_field(occurrence, _OS if p['kind'] == 'execution_share_return' else _S,
@@ -1027,7 +1176,7 @@ def _cross_workerevent(p):
             raise _err('Worker journal RPC requires an inline inner operation ID')
         _validate_field(p['payload']['operation_id'], _I, 'WorkerEvent.inner_operation_id')
         if p['kind'] == 'artifact':
-            decode_artifact_command(p['payload'], work_wire=True)
+            _validate_payload(p['payload'], 'ArtifactCommand')
     if p["kind"] == "work_started":
         payload = p["payload"]
         if (p["schema"] != "demiflow.dataflow_event.v4" or type(payload) is not dict
@@ -1048,7 +1197,28 @@ def _cross_controlreply(p):
 
 
 def _cross_artifactcommand(p):
-    decode_artifact_command(p, work_wire=True)
+    kind = p['kind']
+    if p.get('transfer_operation_id') is not None and kind != 'retire_scope':
+        raise _err('Artifact transfer is limited to producer retirement')
+    if (p.get('checkpoint_id') is None) != (p.get('checkpoint_capture_id') is None):
+        raise _err('Artifact checkpoint and capture identities must be paired')
+    if p.get('checkpoint_id') is not None and kind not in {
+            'begin_staging', 'prepare_staging', 'grow_staging', 'settle_staging', 'release_staging'}:
+        raise _err('Artifact checkpoints are limited to registered staging commands')
+    proposal = p.get('scope_proposal')
+    if proposal is not None:
+        if (kind != 'begin_staging' or p.get('allocation_scope_id') is None
+                or set(proposal) != {'domain_id', 'split_ordinal', 'chunk_ordinal', 'start'}):
+            raise _err('Invalid artifact scope proposal fields')
+        _check_sha(proposal['domain_id'], 'Artifact scope domain')
+        _check_int(proposal['split_ordinal'], 'Artifact scope split', 0)
+        _check_int(proposal['chunk_ordinal'], 'Artifact scope chunk', 0)
+        _validate_payload(proposal['start'], 'SourceCursor')
+    if kind in {'retain_closure', 'release_closure'} and (p['ref'] is None or p['size_bytes'] != 0):
+        raise _err('Artifact closure commands need a root reference and zero bytes')
+    if kind == 'retire_scope' and (p['ref'] is not None or p['size_bytes'] != 0
+            or p.get('allocation_scope_id') is None):
+        raise _err('Artifact retirement needs a scope and zero bytes without a reference')
 
 
 def _cross_journalreply(p):
@@ -1057,7 +1227,25 @@ def _cross_journalreply(p):
 
 
 def _cross_native_command(p):
-    decode_native_command(p)
+    operation = p['operation']
+    if operation in {'resource_budget', 'optional_document'}:
+        if p['request_ref'] is not None or p['value_ref'] is not None or p['reservation'] is not None:
+            raise _err(operation + ' carries only its closed options')
+    elif operation == 'write':
+        if p['request_ref'] is None or p['value_ref'] is not None or p['reservation'] is not None or p['options']:
+            raise _err('Write carries only its original request_ref and empty options')
+    elif p['reservation'] is None and p['request_ref'] is None:
+        raise _err('Native command requires its original request reference')
+    if operation == 'optional_document':
+        from .dataflow import _optional_document_options
+        _optional_document_options(p['options'])
+    elif operation == 'resource_budget':
+        from .dataflow import _validate_resource_budget_options
+        _validate_resource_budget_options(p['options'], request_key=p['request_key'],
+            operation_id=p['operation_id'], action_id=p['action_id'], node_id=p['node_id'])
+    elif p['reservation'] is not None:
+        from .request_budget import validate_budget_command_fields
+        validate_budget_command_fields(**p)
 
 
 def _cross_schedulechoice(p):
@@ -1066,6 +1254,12 @@ def _cross_schedulechoice(p):
 
 
 def _cross_stagespec(p):
+    windows = p.get('kernel_memory_bytes')
+    if windows is not None:
+        if not windows or not windows.keys() <= set(p['occurrences']):
+            raise _err('Kernel memory windows must name assigned occurrences')
+        for value in windows.values():
+            _check_int(value, 'Kernel memory window', 1)
     if not p["replica_min"] <= p["replica_target"] <= p["replica_max"]:
         raise _err("StageSpec replicas must satisfy min<=target<=max")
     if 'output_distributions' in p:
@@ -1117,7 +1311,36 @@ def _cross_recoveryimage(payload):
         raise _err('RecoveryImage currently supports whole work only')
 
 
+def _cross_quota_grant(payload):
+    if payload['concurrency'] is None and payload['rate_shares'] is None:
+        raise _err('Request grant has no quota')
+    if (payload['rate_shares'] is None) != (payload['period_s'] is None):
+        raise _err('Request rate grant requires both shares and period')
+
+
+def _cross_request_return(payload):
+    if not (payload['idle_concurrency'] or payload['return_rate']):
+        raise _err('Request return must release an actual quota dimension')
+
+
+def _cross_share_reclaim(payload):
+    dimensions = payload['dimensions']
+    if (not dimensions or set(dimensions) - {'concurrency', 'rate'}
+            or payload['control_kind'] == 'execution' and dimensions != ['concurrency']):
+        raise _err('Invalid share reclaim dimensions')
+
+
 _CROSS_VALIDATORS = {
+    'ExecutionShareReclaim': _cross_share_reclaim,
+    'RequestShareReclaim': _cross_share_reclaim,
+    'SourceCursor': _cross_sourcecursor,
+    'BlockPartition': _cross_blockpartition,
+    'ValueEdge': _cross_valueedge,
+    'RuntimePolicy': _cross_runtimepolicy,
+    'HostDescriptor': _cross_hostdescriptor,
+    'ExchangeSpec': _cross_exchange,
+    'QuotaGrant': _cross_quota_grant,
+    'RequestShareReturn': _cross_request_return,
     'Distribution': _cross_distribution,
     "TerminalResult": _cross_terminalresult,
     "RunResult": _cross_runresult,
@@ -1147,7 +1370,7 @@ def _construct_field(value, spec, label):
         return tuple(_construct_field(item, ('union', spec[1]), label) for item in value)
     if kind == 'unionmap':
         return {key: _construct_field(item, ('union', spec[1]), label) for key, item in value.items()}
-    if kind == 'position':
+    if kind in ('position', 'share_holder', 'share_idents'):
         return tuple(value)
     if kind == 'chunkchannels':
         return {key: {name: _construct_field(item[name], field, label + '.' + name)
@@ -1221,7 +1444,7 @@ def _project_field(value, spec):
         return [_project_field(item, ('union', spec[1])) for item in value]
     if kind == 'unionmap':
         return {key: _project_field(item, ('union', spec[1])) for key, item in value.items()}
-    if kind == 'position':
+    if kind in ('position', 'share_holder', 'share_idents'):
         return list(value)
     if kind == 'chunkchannels':
         return {key: {name: _project_field(item[name], field) for name, field in _CHUNK_CHANNEL_FIELDS}
@@ -1266,7 +1489,7 @@ def _project_field(value, spec):
         return {k: _project_payload(v, "ArtifactRef") for k, v in value.items()}
     if kind == "jmapmap":
         return {k: _thaw_json(v) for k, v in value.items()}
-    if kind in ("imap", "fmap"):
+    if kind in ("imap", "fmap", "share_imap"):
         return dict(value)
     if kind in ("strs", "texts"):
         return list(value)
@@ -1397,9 +1620,8 @@ def validate_dataflow_record(value, *, type_name: str, bounds: Bounds) -> None:
             raise _err("New TerminalResult payload requires write_receipts")
     else:
         raise _err(type_name + " must be a frozen DTO or a closed payload object")
-    state = _walk_budget(payload, bounds.max_depth)
-    if state[1] > bounds.max_control_bytes:
-        raise _budget_err("wire frame exceeds control byte budget")
+    frame = {"schema": _frame_schema(type_name, payload), "type": type_name, "payload": payload}
+    _measure_document(frame, bounds)
     _validate_payload(payload, type_name)
 
 
@@ -1453,7 +1675,17 @@ def _measure_document(frame, bounds):
             raise _budget_err("wire frame exceeds control byte budget")
         # Most control fields are ASCII identifiers. Their codepoint length is
         # already the exact UTF-8 width; do not allocate another bytes object.
-        utf8_bytes = len(value) if value.isascii() else len(value.encode("utf-8"))
+        if value.isascii():
+            utf8_bytes = len(value)
+        else:
+            utf8_bytes = 0
+            for char in value:
+                code = ord(char)
+                if 0xD800 <= code <= 0xDFFF:
+                    raise _err('Wire text contains an invalid Unicode scalar')
+                utf8_bytes += 1 if code < 128 else 2 if code < 2048 else 3 if code < 65536 else 4
+                if utf8_bytes + size + 2 > bounds.max_control_bytes:
+                    raise _budget_err('wire frame exceeds control byte budget')
         add(utf8_bytes + 2)
         if _JSON_ESCAPES.search(value) is None:
             return utf8_bytes
@@ -1509,7 +1741,11 @@ def _measure_document(frame, bounds):
             # integer that cannot possibly fit the remaining byte allowance.
             if value.bit_length() > 4 * (bounds.max_control_bytes - size):
                 raise _budget_err("wire frame exceeds control byte budget")
-            add(len(str(value)))
+            try:
+                width = len(str(value))
+            except ValueError as exc:
+                raise _budget_err('Wire integer exceeds the decimal conversion bound') from exc
+            add(width)
         elif kind is float:
             if in_payload:
                 legacy[1] += 32
@@ -1911,20 +2147,87 @@ def runtime_scope_id(plan_id: str, attempt: int) -> str:
 
 
 def _json_config(value):
-    """Project a declaration to strict JSON, rejecting live code/locks/clients."""
-    if value is None or type(value) in (str, bool, int):
-        return value
-    if type(value) is float:
-        if not math.isfinite(value):
-            raise DataflowError('INVALID_CONTRACT', 'Model configuration has a nonfinite number')
-        return value
-    if isinstance(value, Mapping):
-        return {str(key): _json_config(item) for key, item in value.items()}
-    if type(value) in (list, tuple):
-        return [_json_config(item) for item in value]
-    if is_dataclass(value) and not isinstance(value, type):
-        return {field.name: _json_config(getattr(value, field.name)) for field in fields(value)}
-    raise DataflowError('INVALID_CONTRACT', 'Model configuration must be declarative code/config, not a live object')
+    """Copy declarative configuration with one budget for the complete tree.
+
+    Configuration keys retain their original meaning. This is a control
+    declaration, not the business-value codec: integers use signed int63.
+    No encoder, repr, pickle or application conversion hook is used.
+    """
+    from .recovery_contract import MAX_DOCUMENT_BYTES, MAX_RECORDS
+
+    nodes = 0
+    size = 0
+
+    def charge(amount):
+        nonlocal size
+        size += amount
+        if size > MAX_DOCUMENT_BYTES:
+            raise _budget_err('Model configuration exceeds byte budget')
+
+    def text_size(text):
+        if len(text) + size + 2 > MAX_DOCUMENT_BYTES:
+            raise _budget_err('Model configuration exceeds byte budget')
+        charge(2)
+        if text.isascii() and _JSON_ESCAPES.search(text) is None:
+            charge(len(text))
+            return
+        for char in text:
+            code = ord(char)
+            if 0xD800 <= code <= 0xDFFF:
+                raise _err('Model configuration contains an invalid Unicode scalar')
+            charge((2 if char in '\"\\\b\f\n\r\t' else 6) if code < 32 or char in '\"\\'
+                   else 1 if code < 128 else 2 if code < 2048 else 3 if code < 65536 else 4)
+
+    def project(item, depth):
+        nonlocal nodes
+        nodes += 1
+        if nodes > _WIRE_MAX_NODES or depth > 32:
+            raise _budget_err('Model configuration exceeds structural budget')
+        kind = type(item)
+        if item is None or kind is bool:
+            charge(4 if item is None or item is True else 5)
+            return item
+        if kind is str:
+            text_size(item)
+            return item
+        if kind is int:
+            if not -CONTROL_INT_MAX - 1 <= item <= CONTROL_INT_MAX:
+                raise _err('Model configuration integer exceeds signed int63')
+            charge(len(str(item)))
+            return item
+        if kind is float:
+            if not math.isfinite(item):
+                raise _err('Model configuration has a nonfinite number')
+            charge(len(str(item)))
+            return item
+        if isinstance(item, Mapping):
+            count = len(item)
+            members = item.items
+            mapping = True
+        elif kind in (list, tuple):
+            count = len(item)
+            mapping = False
+        elif is_dataclass(item) and not isinstance(item, type):
+            declared = fields(item)
+            count = len(declared)
+            members = lambda: ((field.name, getattr(item, field.name)) for field in declared)
+            mapping = True
+        else:
+            raise _err('Model configuration must be declarative code/config, not a live object')
+        if count > MAX_RECORDS or count + nodes > _WIRE_MAX_NODES:
+            raise _budget_err('Model configuration exceeds collection budget')
+        charge(2 + max(0, count - 1) + (count if mapping else 0))
+        if mapping:
+            result = {}
+            for key, child in members():
+                if type(key) is not str:
+                    raise _err('Model configuration keys must be strings')
+                text_size(key)
+                result[key] = project(child, depth + 1)
+            return result
+        return [project(child, depth + 1) for child in item]
+
+    return project(value, 0)
 
 
 def decode_artifact_reference(value):
@@ -1941,15 +2244,8 @@ def encode_artifact_reference(ref):
     return artifact_reference_fields(ref)
 
 def validate_control_payload(event: WorkerEvent, bounds: "Bounds") -> None:
-    if event.payload is not None and event.payload_ref is not None:
-        raise DataflowError("INVALID_CONTRACT", "payload and payload_ref are mutually exclusive")
-    if event.payload is None and event.payload_ref is None:
-        raise DataflowError("INVALID_CONTRACT", "event needs payload or payload_ref")
-    if event.payload is not None:
-        from demiflow.execution.contracts.dataflow import thaw_record_value
-        raw = document(thaw_record_value(event.payload))
-        if len(raw) > bounds.max_control_bytes:
-            raise DataflowError("BUDGET_EXCEEDED", "control payload exceeds max_control_bytes")
+    """Validate the complete control frame, including references and envelope."""
+    validate_dataflow_record(event, type_name='WorkerEvent', bounds=bounds)
 
 def decode_effect_command(payload) -> EffectCommand:
     required = {"operation_id", "kind", "effect_id", "actor_id", "request_digest"}

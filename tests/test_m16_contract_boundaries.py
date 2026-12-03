@@ -220,3 +220,124 @@ def test_optional_document_limit_counts_utf8_not_codepoints():
     options.update(input_document='valid', method=[])
     with pytest.raises(d.DataflowError, match='closed'):
         d._optional_document_options(options)
+
+
+def test_declaration_projection_preserves_keys_and_copies_containers():
+    from dataclasses import dataclass
+    @dataclass(frozen=True)
+    class Declaration:
+        config: object
+    source = {'outer': [{'中文': 'value'}]}
+    projected = wire._json_config(Declaration(MappingProxyType(source)))
+    source['outer'][0]['中文'] = 'changed'
+    assert projected == {'config': {'outer': [{'中文': 'value'}]}}
+    with pytest.raises(d.DataflowError, match='keys must be strings'):
+        wire._json_config({1: 'first', '1': 'second'})
+
+
+@pytest.mark.parametrize('value', [2 ** 63, -(2 ** 63) - 1, float('nan'), '\ud800', object()])
+def test_declaration_projection_rejects_invalid_control_values(value):
+    with pytest.raises(d.DataflowError, match='INVALID_CONTRACT'):
+        wire._json_config(value)
+
+
+def test_declaration_projection_rejects_cycles_and_cumulative_budget():
+    cycle = []
+    cycle.append(cycle)
+    for value in [cycle, [None] * 16385, [['x' * 1000] * 1000, 'x' * 50000]]:
+        with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
+            wire._json_config(value)
+    assert wire._json_config({'lower': -(2 ** 63), 'upper': 2 ** 63 - 1}) == {
+        'lower': -(2 ** 63), 'upper': 2 ** 63 - 1}
+
+
+def test_embedding_residency_does_not_imply_row_local_execution():
+    from demiflow.execution.contracts.dataflow_kinds import (
+        EMBEDDING_WORK_ADAPTER, binding_adapter_for, permits_instance_residency,
+        permits_execution_adapter)
+    adapter = binding_adapter_for('embedding', EMBEDDING_WORK_ADAPTER)
+    assert adapter == {'adapter_id': 'demiflow.operator.embedding.detachable_http', 'version': '1'}
+    assert permits_instance_residency('embedding', adapter)
+    assert permits_execution_adapter('embedding', adapter, row_local=False)
+    assert not permits_execution_adapter('embedding', adapter, row_local=True)
+    assert not permits_instance_residency('embedding', dict(adapter, version='2'))
+
+
+@pytest.mark.parametrize('value', [
+    wire.ExecutionGrant('1', 1, ('allocation', 'boot'), 'node', 2),
+    wire.QuotaGrant('2', 1, ('allocation', 'boot'), 'sender', 'quota', 1, 3, 1.5),
+    wire.ShareWait('cooldown', 10),
+    wire.RequestIdentity('policy', 'account', None, 'https://example.test', None, ('pool',)),
+    wire.ExecutionShareRequest('node', 2, '3', 1),
+    wire.ExecutionShareReturn('1', 1, '4', 1),
+    wire.RequestShareRequest('sender', 1, '5', wire.RequestIdentity('policy', None, None, 'target', None), 1, {'quota': 2}),
+    wire.RequestShareReturn('sender', 1, '6', '2', 0, True),
+])
+def test_share_values_use_closed_wire_without_live_authority(value, monkeypatch):
+    name = type(value).__name__
+    raw = wire.encode_wire(value, type_name=name, bounds=bounds())
+    assert json.loads(raw)['schema'] == 'demiflow.runtime_wire.v6'
+    assert wire.decode_wire(raw, type_name=name, bounds=bounds()) == value
+    payload = json.loads(raw)['payload']
+    def forbidden(*args, **kwargs):
+        raise AssertionError('validate-only must not construct DTOs')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    wire.validate_dataflow_record(payload, type_name=name, bounds=bounds())
+    with pytest.raises(d.DataflowError):
+        wire.validate_dataflow_record(dict(payload, authority='forged'), type_name=name, bounds=bounds())
+
+
+def test_share_validate_only_rejects_composite_invalid_grants():
+    value = wire.QuotaGrant('1', 1, ('a', 'b'), 'sender', 'quota', 1, None, None)
+    payload = json.loads(wire.encode_wire(value, type_name='QuotaGrant', bounds=bounds()))['payload']
+    for changes in [{'concurrency': None}, {'rate_shares': 1}, {'holder': ['a']},
+                    {'grant_id': '01'}, {'sender_id': 'bad:id'}, {'period_s': True}]:
+        with pytest.raises(d.DataflowError):
+            wire.validate_dataflow_record(dict(payload, **changes), type_name='QuotaGrant', bounds=bounds())
+    returned = {'sender_id': 'sender', 'quota_epoch': 1, 'operation_id': '2', 'grant_id': '1',
+                'idle_concurrency': 0, 'return_rate': False}
+    with pytest.raises(d.DataflowError):
+        wire.validate_dataflow_record(returned, type_name='RequestShareReturn', bounds=bounds())
+
+
+@pytest.mark.parametrize('name,changes', [
+    ('SourceCursor', {'offset': {}}),
+    ('BlockPartition', {'index': 1, 'count': 1}),
+    ('ValueEdge', {'kind': 'model_manifest', 'step': None, 'output_port': 'manifest'}),
+    ('RuntimePolicy', {'worker_mode': 'invented'}),
+    ('RuntimePolicy', {'native_limits': {'threads': 2 ** 63}}),
+    ('StageSpec', {'kernel_memory_bytes': {'unassigned': 1}}),
+    ('HostDescriptor', {'source_domains': ['same', 'same'], 'online_reclamation_domains': []}),
+    ('HostDescriptor', {'source_domains': [], 'online_reclamation_domains': ['unknown']}),
+])
+def test_dictionary_validation_enforces_value_constructor_relations(name, changes, monkeypatch):
+    original = make(name)
+    payload = json.loads(wire.encode_wire(original, type_name=name, bounds=bounds()))['payload']
+    def forbidden(*args, **kwargs):
+        raise AssertionError('validate-only must not construct DTOs')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    wire.validate_dataflow_record(payload, type_name=name, bounds=bounds())
+    with pytest.raises(d.DataflowError):
+        wire.validate_dataflow_record(dict(payload, **changes), type_name=name, bounds=bounds())
+
+
+def test_validate_only_admits_full_frame_before_encoding(monkeypatch):
+    value = make('WorkerEvent', payload={'text': '\x01' * 1000})
+    raw = wire.encode_wire(value, type_name='WorkerEvent', bounds=bounds())
+    payload = json.loads(raw)['payload']
+    budget = bounds(max_control_bytes=len(raw) - 1)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('validate-only must not serialize')
+    monkeypatch.setattr(wire.json, 'dumps', forbidden)
+    for check in [lambda: wire.validate_dataflow_record(payload, type_name='WorkerEvent', bounds=budget),
+                  lambda: wire.validate_control_payload(value, budget)]:
+        with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
+            check()
+    wire.validate_control_payload(value, bounds(max_control_bytes=len(raw)))
+
+
+def test_wire_rejects_invalid_unicode_with_contract_error():
+    payload = json.loads(wire.encode_wire(make('WorkerEvent'), type_name='WorkerEvent', bounds=bounds()))['payload']
+    payload['payload'] = {'text': '\udfff'}
+    with pytest.raises(d.DataflowError, match='INVALID_CONTRACT'):
+        wire.validate_dataflow_record(payload, type_name='WorkerEvent', bounds=bounds())
