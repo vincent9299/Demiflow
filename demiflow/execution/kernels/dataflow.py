@@ -488,16 +488,21 @@ def invoke_unary(
             return
         if result is None:
             return
-        rows = (result,) if isinstance(result, Mapping) else result
+        rows = iter((result,)) if isinstance(result, Mapping) else iter(result)
         budget = _OutputBudget(spec, services)
-        for index, out_row in enumerate(rows):
-            _check_stop(services)
-            from demiflow.operators.arrow_batches import async_map_row
-            out_row = async_map_row(out_row)
-            child = record.record_id if index == 0 else _hash_id([RECORD_DOMAIN, record.record_id, _occurrence(spec), index])
-            out = output_record(child, position, out_row, sequence, services, material_refs=materials)
-            budget.charge(out)
-            yield out
+        try:
+            for index, out_row in enumerate(rows):
+                _check_stop(services)
+                from demiflow.operators.arrow_batches import async_map_row
+                out_row = async_map_row(out_row)
+                child = record.record_id if index == 0 else _hash_id([RECORD_DOMAIN, record.record_id, _occurrence(spec), index])
+                out = output_record(child, position, out_row, sequence, services, material_refs=materials)
+                budget.charge(out)
+                yield out
+        finally:
+            close = getattr(rows, 'close', None)
+            if close is not None:
+                close()
     elif kind == "SelectColumnsOp":
         columns = tuple(_cfg(spec, "columns"))
         from demiflow.operators.relational import select_columns
