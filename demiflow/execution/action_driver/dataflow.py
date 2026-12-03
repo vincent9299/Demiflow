@@ -292,6 +292,8 @@ class DataflowExecution:
         self._source_done = set()
         self._source_credit_needs_rotation = False
         self._node_metrics = {}
+        self._unavailable_node_metric_bases = set()
+        self._restored_metric_output_baseline = 0
         self._graph_finished = {}
         self._observed_workers = {}
         self._current_worker_observations = {}
@@ -2425,7 +2427,8 @@ class DataflowExecution:
             key = self._report_keys.get(occ)
             if key is not None:
                 self._checked.progress(key, **{k: metrics[k] - (old[k] or 0)
-                                              for k in metrics if metrics[k] is not None})
+                    for k in metrics if metrics[k] is not None
+                    and (k != 'rows_output' or (occ, partition) not in self._unavailable_node_metric_bases)})
                 self._checked.flush_observations()
             if self._driver_diagnostics is not None:
                 self._driver_diagnostics.submit(event, occurrences=assigned)
@@ -3880,6 +3883,7 @@ class DataflowExecution:
         action = self.request.action
         live_rows = None if action.replaying else {
             key: self._node_metrics[key]['rows_output'] for key in self._graph_finished
+            if key in self._node_metrics and key not in self._unavailable_node_metric_bases
         }
         committed = committed_graph_metrics(self._graph, self._physical, self._restore_image,
             self._store, bounds=self._bounds, live_rows=live_rows)
