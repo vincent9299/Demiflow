@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from demiflow.planning.dataflow_policy import DEFAULT_LIMITS
 
 
 @dataclass(frozen=True)
@@ -17,7 +18,7 @@ class LocalKernelOptions:
     workers: int = 4
     worker_mode: str = "process"
     partitions: int = 16
-    batch_rows: int = 8192
+    batch_rows: int = DEFAULT_LIMITS['batch_rows']
     memory_bytes: int = 256 * 1024 * 1024
     temp_directory: str | None = None
     native_resources: Any = None
