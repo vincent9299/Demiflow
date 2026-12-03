@@ -51,6 +51,133 @@ def _bind_gap_admission(handle):
 
 
 @dataclass(frozen=True)
+class FrozenTerminalOutputs:
+    """One original output prefix; no live writer or callback is captured."""
+    work: object
+    action_id: str
+    plan_id: str
+    plan_revision: int
+    terminal_spec: object
+    blocks: object
+    schema_ref: object
+    non_mapping_values: bool
+    prepared_sinks: object
+    metadata_bytes: int
+
+    @property
+    def retained_bytes(self):
+        return self.blocks.retained_bytes + self.metadata_bytes
+
+    def close(self):
+        self.blocks.close()
+
+
+def freeze_prepared_sinks(values, *, frame_call, bounds):
+    from collections.abc import Mapping
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    from demiflow.execution.outputs.manifests import MANIFEST_MEDIA
+    if (not isinstance(values, Mapping) or len(values) > bounds.max_nodes
+            or any(type(key) is not str or type(ref) is not ArtifactRef or ref.media_type != MANIFEST_MEDIA
+                   for key, ref in values.items())):
+        raise DataflowError('INVALID_CONTRACT', 'Prepared outputs require original work manifest references')
+    charge = owned_control_memory(values, maximum=bounds.max_resident_bytes,
+                                  unique=True, retained_only=True) + 256 + 64 * len(values)
+    frame_call(admit_workspace, charge, bounds)
+    return MappingProxyType(dict(values)), charge
+
+
+def frozen_terminal_outputs(*, work, services, terminal_spec, blocks, schema_ref,
+                            non_mapping_values, prepared_sinks, metadata_bytes):
+    """Project only values already fixed under the business boundary lock."""
+    from demiflow.execution.contracts.dataflow import PartitionWork
+    from demiflow.execution.storage.block_capture import FrozenRecordBlocks
+    assignment = services.assignment
+    if type(work) is not PartitionWork or type(blocks) is not FrozenRecordBlocks:
+        raise DataflowError('INVALID_CONTRACT', 'Output capture requires original work and frozen roots')
+    if blocks.partition_id != work.partition_id:
+        raise DataflowError('FENCED', 'Output capture changed its original logical partition')
+    return FrozenTerminalOutputs(work, assignment.action_id, assignment.plan_id, assignment.plan_revision,
+        terminal_spec, blocks, schema_ref, non_mapping_values, prepared_sinks, metadata_bytes)
+
+
+class _CompletionTerminalCapture:
+    """Natural completion's original business owner, including failed save roots."""
+    workspace = None  # The original business_scope retains failed peaks.
+
+    def __init__(self, frozen, services, frame_call):
+        self.frozen, self.services, self._frame_call = frozen, services, frame_call
+        self.save_roots, self.saved = [], None
+        self._saved_bytes = 0
+        self.closed = False
+
+    @property
+    def retained_bytes(self):
+        return 0 if self.closed else self.frozen.retained_bytes + 1024 + self._saved_bytes
+
+    def frame_call(self, function, *args, retained=0, _frame_retained=0, **kwargs):
+        return self._frame_call(function, *args, _frame_retained=retained + _frame_retained, **kwargs)
+
+    def close(self):
+        if self.closed:
+            return
+        from .chunk_snapshot import close_save_roots
+        close_save_roots(self)
+        self.frozen.close()
+        # The runner keeps a closed marker to reject reuse. Drop the actual
+        # prefix, services and bound call only after every real owner closes.
+        self.frozen = self.services = self._frame_call = self.saved = None
+        self._saved_bytes = 0
+        self.closed = True
+
+    def persist(self, *, final, retained):
+        from .dataflow_graph_runner import _capture_sink_manifests
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        if self.closed:
+            raise DataflowError('FENCED', 'Original terminal capture has already closed')
+        if self.saved is None:
+            saved = _capture_sink_manifests(self.frozen, services=self.services, final=final,
+                retained_metadata=retained, save_owner=self)
+            charge = owned_control_memory(saved, maximum=self.services.bounds.max_resident_bytes,
+                                          unique=True, retained_only=True)
+            self.frame_call(admit_workspace, charge, self.services.bounds)
+            self.saved, self._saved_bytes = saved, charge
+        return dict(self.saved)
+
+
+def capture_completion_terminal(runner):
+    """Freeze once before natural/chunk completion persistence can write."""
+    current = getattr(runner, '_terminal_capture', None)
+    if current is not None:
+        if current.closed or current.frozen.work != runner._work_binding[0]:
+            raise DataflowError('FENCED', 'Natural output capture lost its original work')
+        return current
+    if runner._terminal_spec is None:
+        if getattr(runner.e, '_prepared_sinks', {}):
+            raise DataflowError('FENCED', 'Prepared output has no original terminal')
+        return None
+    from demiflow.execution.storage.block_capture import capture_record_blocks
+    close_capture_cleanup_roots(runner)
+    prepared, metadata = freeze_prepared_sinks(getattr(runner.e, '_prepared_sinks', {}),
+        frame_call=runner._frame_call, bounds=runner.bounds)
+    runner._frame_call(admit_workspace, metadata + 1024, runner.bounds)
+    blocks = capture_record_blocks(runner._terminal_blocks, bounds=runner.bounds)
+    roots = getattr(runner, '_capture_cleanup_roots', None)
+    if roots is None:
+        roots = runner._capture_cleanup_roots = []
+    roots.append(blocks)  # Retain the real prefix before any fallible validation.
+    if (blocks.rows, blocks.size) != (runner._terminal_rows, runner._terminal_bytes):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Frozen output totals differ from their original work')
+    frozen = frozen_terminal_outputs(work=runner._work_binding[0], services=runner.services,
+        terminal_spec=runner._terminal_spec, blocks=blocks, schema_ref=runner._terminal_schema_ref,
+        non_mapping_values=runner._terminal_non_mapping_values, prepared_sinks=prepared, metadata_bytes=metadata)
+    owner = _CompletionTerminalCapture(frozen, runner.services, runner._frame_call)
+    roots[-1] = owner
+    runner._terminal_capture = owner
+    return owner
+
+
+@dataclass(frozen=True)
 class SnapshotHandle:
     """In-process immutable boundary; never a serialized runner or authority."""
     command: object
@@ -90,6 +217,8 @@ class SnapshotHandle:
     growth_holds: dict = field(default_factory=dict, compare=False)
     closed_roots: set = field(default_factory=set, compare=False)
     save_roots: list = field(default_factory=list, compare=False, repr=False)
+    prepared_sinks: object = field(default_factory=lambda: MappingProxyType({}), kw_only=True)
+    prepared_sink_bytes: int = field(default=0, kw_only=True)
 
     @property
     def work_binding(self):
@@ -288,6 +417,9 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
     from demiflow.execution.contracts.control_memory import owned_control_memory
     retained += owned_control_memory(usage, maximum=bounds.max_resident_bytes, unique=True, retained_only=True)
     runner._frame_call(admit_workspace, retained, bounds)
+    # Natural completion uses the same fixed terminal inputs as a periodic
+    # save. No later storage retry may inspect the running writer again.
+    capture_completion_terminal(runner)
     return CompletionCapture(runner._work_binding, reason, MappingProxyType(images), sources, channels,
         _freeze(frontier), _freeze(exact), tuple(_freeze(value) for value in sorted(inputs, key=lambda v:v['input_id'])),
         tuple(_freeze(value) for value in outputs), _freeze(prefix), tuple(e._effect_refs), retained,
@@ -555,6 +687,11 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     forest_limit = None if dynamic is None else dynamic['forest']
     terminal = capture_record_blocks(runner._terminal_blocks, bounds=bounds, capture_limit=forest_limit)
     captures.append(terminal)
+    if runner._terminal_spec is not None and (terminal.rows, terminal.size) != (
+            runner._terminal_rows, runner._terminal_bytes):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Snapshot output totals differ from their original work')
+    prepared_sinks, prepared_sink_bytes = freeze_prepared_sinks(e._prepared_sinks,
+        frame_call=runner._frame_call, bounds=bounds)
     finite = []
     for spec in e._output_specs:
         if spec.channel_id in runner._finite:
@@ -680,7 +817,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     from demiflow.execution.contracts.control_memory import owned_control_memory
     usage_retained = owned_control_memory(source_usage, maximum=bounds.max_resident_bytes,
                                          unique=True, retained_only=True)
-    retained = (context_bytes + usage_retained + sum(len(raw) for raw in images.values()) + len(frontier) + terminal.retained_bytes
+    retained = (context_bytes + usage_retained + prepared_sink_bytes + sum(len(raw) for raw in images.values()) + len(frontier) + terminal.retained_bytes
                 + sum(value.retained_bytes for _, value in finite)
                 + sum(value.retained_bytes for value in sources) + sum(gap.retained_bytes for gap in gaps)
                 + sum(value.retained_bytes for value in (chunk_input, chunk_output, chunk_retained) if value is not None)
@@ -706,7 +843,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         e._frame_workspace, prefix=prefix, pending_inputs=tuple(_freeze(item) for item in pending_inputs), physical=e._physical,
         finite_gaps=tuple(_freeze(value) for value in finite_gaps), graph=e._graph,
         chunk_input=chunk_input, chunk_output=chunk_output, chunk_retained=chunk_retained, chunk_progress=_freeze(chunk_progress),
-        source_window_usage=source_usage)
+        source_window_usage=source_usage, prepared_sinks=prepared_sinks, prepared_sink_bytes=prepared_sink_bytes)
     from functools import partial
     _bind_gap_admission(handle)
     object.__setattr__(captured_services, 'check_stop', partial(_check_deadline, deadline))
@@ -722,30 +859,15 @@ def _put(store, raw, media):
 
 
 def _persist_terminal(handle, retained):
-    from demiflow.execution.outputs.terminal_blocks import TerminalBlocks
-    from demiflow.execution.outputs.manifests import build_work_manifest, MANIFEST_MEDIA
-    from .chunk_snapshot import save_owners
-    if handle.terminal_spec is None:
+    from .dataflow_graph_runner import _capture_sink_manifests
+    if handle.terminal_spec is None and not handle.prepared_sinks:
         return {}
-    handle.frame_call(admit_workspace, 2 * handle.terminal_blocks.retained_bytes, handle.services.bounds)
-    with save_owners(handle) as owner:
-        blocks = owner.own(2, restore_record_blocks(handle.terminal_blocks, services=handle.services,
-                              frame_call=handle.frame_call, blocks_type=TerminalBlocks))
-        spec, capture = handle.terminal_spec, handle.terminal_blocks
-        sink = spec.configuration.get('sink_id', spec.kind)
-        with blocks.hold_metadata(retained):
-            partitions = blocks.manifest_partitions()
-            manifest = build_work_manifest(action_id=handle.services.assignment.action_id,
-                sink_id=sink, work=handle.work, partitions=partitions,
-                columns=None if capture.columns is None else list(capture.columns),
-                schema_ref=handle.terminal_schema_ref,
-                non_mapping_values=handle.terminal_non_mapping_values, bounds=handle.services.bounds)
-            if (manifest['rows'], manifest['bytes']) != (capture.rows, capture.size):
-                raise DataflowError('CORRUPT_ARTIFACT', 'Captured terminal totals differ from original leaves')
-            with blocks.hold_metadata(manifest):
-                size, chunks = blocks.manifest_chunks(manifest)
-                owner.own(0, chunks)
-                return {sink: handle.services.store.put(chunks, max_bytes=size, media_type=MANIFEST_MEDIA)}
+    frozen = frozen_terminal_outputs(work=handle.work, services=handle.services,
+        terminal_spec=handle.terminal_spec, blocks=handle.terminal_blocks,
+        schema_ref=handle.terminal_schema_ref, non_mapping_values=handle.terminal_non_mapping_values,
+        prepared_sinks=handle.prepared_sinks, metadata_bytes=handle.prepared_sink_bytes)
+    return _capture_sink_manifests(frozen, services=handle.services, final=handle.command.cut.final,
+                                  retained_metadata=retained, save_owner=handle)
 
 
 def _apply_completed_frontiers(handle):

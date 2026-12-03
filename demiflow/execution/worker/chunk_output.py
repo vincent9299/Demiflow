@@ -287,6 +287,11 @@ def capture_chunk_completion(runner, *, reason):
         sources=(), operator_states={}, channels=channels, buffers=(), effects=(),
         sinks=sinks, completion_reason=reason, chunk=work.chunk,
         source_window_usage=runner._source_window.freeze())
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    from demiflow.execution.contracts.record_codec import admit_workspace
+    held = owned_control_memory(completion, maximum=runner.bounds.max_resident_bytes,
+                                unique=True, retained_only=True)
+    runner._frame_call(admit_workspace, 4 * held, runner.bounds)
     raw = encode_wire(completion, type_name='WorkCompletion', bounds=runner.bounds)
     if len(raw) > policy.max_chunk_metadata_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Chunk completion exceeds its original metadata proof')

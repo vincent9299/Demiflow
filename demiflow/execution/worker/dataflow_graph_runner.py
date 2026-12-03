@@ -31,6 +31,91 @@ from demiflow.execution.contracts.transport import TERMINAL_ROUTE_EPOCH
 from demiflow.execution.storage.streams import frame_stream, read_document
 
 
+def _capture_sink_manifests(frozen_outputs, *, services, final, retained_metadata, save_owner):
+    """Persist one fixed output prefix through the original admitted owner.
+
+    The owner supplies accounting and cleanup only; all output identity, roots,
+    format and prepared references come from the immutable input.
+    """
+    from .snapshot import FrozenTerminalOutputs
+    from .chunk_snapshot import save_owners
+    from demiflow.execution.storage.block_capture import restore_record_blocks
+    from demiflow.execution.outputs.terminal_blocks import TerminalBlocks
+    from demiflow.execution.outputs.manifests import (
+        build_work_manifest, validate_work_manifest, chunk_coordinates, MANIFEST_MEDIA, WORK_SCHEMA)
+    from demiflow.execution.contracts.record_codec import admit_workspace, decode_metadata, json_copy_workspace, metadata_bytes
+    if type(frozen_outputs) is not FrozenTerminalOutputs or type(final) is not bool:
+        raise DataflowError('INVALID_CONTRACT', 'Sink saving requires its fixed original output capture')
+    frozen, assignment, bounds = frozen_outputs, services.assignment, services.bounds
+    if (frozen.action_id, frozen.plan_id, frozen.plan_revision) != (
+            assignment.action_id, assignment.plan_id, assignment.plan_revision):
+        raise DataflowError('FENCED', 'Frozen output differs from its original sealed plan')
+    if frozen.work != services.work:
+        raise DataflowError('FENCED', 'Frozen output changed its original service work')
+    if frozen.terminal_spec is None:
+        if frozen.prepared_sinks:
+            raise DataflowError('FENCED', 'Prepared output has no original terminal')
+        return {}
+    spec, capture = frozen.terminal_spec, frozen.blocks
+    sink = spec.configuration.get('sink_id', spec.kind)
+    if set(frozen.prepared_sinks) - {sink}:
+        raise DataflowError('FENCED', 'Prepared output changed its original terminal membership')
+    frame_call = save_owner.frame_call
+    frame_call(admit_workspace, 2 * frozen.retained_bytes, bounds)
+    with save_owners(save_owner) as owner:
+        # Even prepared material is authenticated against this exact frozen
+        # work and prefix; a receipt/ref alone cannot stand in for its state.
+        ref = frozen.prepared_sinks.get(sink)
+        prepared_manifest, prepared_bytes = None, 0
+        if ref is not None:
+            raw = frame_call(read_document, ref, services.store, bounds, _maximum=bounds.max_control_bytes)
+            manifest = frame_call(decode_metadata, raw, bounds)
+            del raw
+            frame_call(admit_workspace, 2 * json_copy_workspace(manifest), bounds)
+            validate_work_manifest(manifest, action_id=frozen.action_id, sink_id=sink,
+                                   expected_work=frozen.work, bounds=bounds)
+            prepared_manifest, prepared_bytes = manifest, metadata_bytes(manifest)
+        def captured_call(function, *args, retained=0, _frame_retained=0, **kwargs):
+            return frame_call(function, *args, retained=retained + prepared_bytes,
+                              _frame_retained=_frame_retained, **kwargs)
+        blocks = owner.own(2, restore_record_blocks(capture, services=services,
+                              frame_call=captured_call, blocks_type=TerminalBlocks))
+        with blocks.hold_metadata(retained_metadata):
+            partitions = blocks.manifest_partitions()
+            with blocks.hold_metadata(partitions):
+                blocks._check_workspace(2048 + (0 if capture.columns is None else 64 + 16 * len(capture.columns)))
+                columns = None if capture.columns is None else list(capture.columns)
+                with blocks.hold_metadata(columns):
+                    # The closed v4 builder validates and encodes the whole
+                    # metadata document. Measure its passive projection first;
+                    # copied partition dictionaries and absent block tags are
+                    # part of that same temporary peak, not another grant.
+                    projection = dict(schema=WORK_SCHEMA, action_id=frozen.action_id, sink_id=sink,
+                        work_id=frozen.work.work_id, stage_id=frozen.work.stage_id,
+                        partition_id=frozen.work.partition_id, chunk=chunk_coordinates(frozen.work.chunk),
+                        rows=capture.rows, bytes=capture.size, columns=columns,
+                        schema_ref=None if frozen.schema_ref is None else _artifact_json(frozen.schema_ref),
+                        non_mapping_values=frozen.non_mapping_values, partitions=partitions)
+                    with blocks.hold_metadata(projection):
+                        blocks._check_workspace(json_copy_workspace(projection) + 256 * len(partitions))
+                        manifest = build_work_manifest(action_id=frozen.action_id, sink_id=sink, work=frozen.work,
+                            partitions=partitions, columns=columns, schema_ref=frozen.schema_ref,
+                            non_mapping_values=frozen.non_mapping_values, bounds=bounds)
+                    del projection
+                if (manifest['rows'], manifest['bytes']) != (capture.rows, capture.size):
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Captured terminal totals differ from original leaves')
+                blocks._check_workspace(metadata=blocks._retained_metadata((manifest,)))
+            del partitions
+            with blocks.hold_metadata(manifest):
+                if prepared_manifest is not None:
+                    if prepared_manifest != manifest:
+                        raise DataflowError('CORRUPT_ARTIFACT', 'Prepared output differs from its frozen roots or prefix')
+                    return {sink: ref}
+                size, chunks = blocks.manifest_chunks(manifest)
+                owner.own(0, chunks)
+                return {sink: services.store.put(chunks, max_bytes=size, media_type=MANIFEST_MEDIA)}
+
+
 class WorkerGraphRunner:
     _fixed_key_exclusion = None
     _join_probe = None
@@ -126,6 +211,7 @@ class WorkerGraphRunner:
         self._completion_owner = None
         self._pending_completion_ref = None
         self._completion_capture = None
+        self._terminal_capture = None
         self._capture_cleanup_roots = []
         self._memory_frontiers = {}
         self._transport_tails = {}
@@ -1224,9 +1310,13 @@ class WorkerGraphRunner:
                         from demiflow.execution.contracts.dataflow import WorkCompletion
                         if type(completion) is WorkCompletion:
                             from demiflow.execution.contracts.dataflow_codec import encode_wire
-                            from demiflow.execution.contracts.record_codec import decode_metadata
-                            raw = self._frame_call(encode_wire, completion, type_name='WorkCompletion', bounds=self.bounds)
-                            payload = self._frame_call(decode_metadata, raw, self.bounds)
+                            from demiflow.execution.contracts.record_codec import admit_workspace, decode_metadata
+                            from demiflow.execution.contracts.control_memory import owned_control_memory
+                            held = owned_control_memory(completion, maximum=self.bounds.max_resident_bytes,
+                                                        unique=True, retained_only=True)
+                            self._frame_call(admit_workspace, 4 * held, self.bounds)
+                            raw = encode_wire(completion, type_name='WorkCompletion', bounds=self.bounds)
+                            payload = self._frame_call(decode_metadata, raw, self.bounds, _frame_retained=held)
                             self._send('work_finished', {'completion_wire': payload})
                         else:
                             self._send('work_finished', ref=completion)
@@ -3743,38 +3833,11 @@ class WorkerGraphRunner:
         return self._park_mode and set(self._credits) == set(self._credit_payloads)
 
     def _terminal_manifests(self, *, final, retained):
-        sinks = {}
-        if self._terminal_spec is None:
-            return sinks
-        blocks = self._terminal_blocks
-        with blocks.hold_metadata((retained, sinks)):
-            partitions = blocks.manifest_partitions()
-            with blocks.hold_metadata(partitions):
-                blocks._check_workspace(2048 + (0 if self._terminal_columns is None
-                                               else 64 + 16 * len(self._terminal_columns)))
-                sink_id = self._terminal_spec.configuration.get('sink_id', self._terminal_spec.kind)
-                from demiflow.execution.outputs.manifests import build_work_manifest, MANIFEST_MEDIA
-                columns = None if self._terminal_columns is None else list(self._terminal_columns)
-                with blocks.hold_metadata(columns):
-                    manifest = build_work_manifest(action_id=self.services.assignment.action_id,
-                        sink_id=sink_id, work=self.services.work, partitions=partitions,
-                        columns=columns, schema_ref=self._terminal_schema_ref,
-                        non_mapping_values=self._terminal_non_mapping_values, bounds=self.bounds)
-                if (manifest['rows'], manifest['bytes']) != (self._terminal_rows, self._terminal_bytes):
-                    raise DataflowError('CORRUPT_ARTIFACT', 'Original terminal totals differ from its output leaves')
-                # Construction temporarily holds both partition descriptions;
-                # the validated manifest owns its final copies thereafter.
-                blocks._check_workspace(metadata=blocks._retained_metadata((manifest,)))
-            del partitions
-            with blocks.hold_metadata(manifest):
-                size, chunks = blocks.manifest_chunks(manifest)
-                try:
-                    sinks[sink_id] = self.services.store.put(chunks, max_bytes=size, media_type=MANIFEST_MEDIA)
-                finally:
-                    close = getattr(chunks, 'close', None)
-                    if close is not None:
-                        close()
-        return sinks
+        from .snapshot import capture_completion_terminal
+        capture = capture_completion_terminal(self)
+        if capture is None:
+            return {}
+        return capture.persist(final=final, retained=retained)
 
     def _capture_channel_frontier(self):
         """Called under the same condition as ACKs and incoming work admission."""

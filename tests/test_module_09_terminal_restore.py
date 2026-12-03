@@ -43,7 +43,7 @@ def terminal_owner(store, *, chunked=False, mutation=None):
     runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
     runner.bounds, runner.partition = limits, work.partition_id
     runner.services = NS(store=store, bounds=limits, work=work, assignment_epoch=2,
-        assignment=NS(action_id='action-1'), check_stop=lambda: None)
+        assignment=NS(action_id='action-1', plan_id=identity('original-plan'), plan_revision=0), check_stop=lambda: None)
     runner._work_binding = (work, 2)
     runner._restore_contribution = contribution
     runner.e = NS(_work_binding=runner._work_binding, _restore_contribution=contribution,
@@ -80,6 +80,8 @@ def test_actual_v4_restore_retains_partition_prefix_and_continuous_ordinal(tmp_p
             import json
             assert json.loads(b''.join(store.read(saved, max_bytes=runner.bounds.max_control_bytes))) == manifest
         finally:
+            from demiflow.execution.worker.snapshot import close_capture_cleanup_roots
+            close_capture_cleanup_roots(runner)
             runner._terminal_blocks.close()
 
 

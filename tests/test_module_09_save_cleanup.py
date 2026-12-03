@@ -172,7 +172,7 @@ def test_terminal_save_failure_keeps_real_original_owners_for_retry(tmp_path, mo
         frozen = capture_record_blocks(live, bounds=runner.bounds)
         allow_close, done = threading.Event(), threading.Event()
         workspace = FrameWorkspace(runner.bounds.max_resident_bytes, lambda _: None)
-        handle = snapshot.SnapshotHandle(NS(capture_id='terminal-save'), runner.services.work,
+        handle = snapshot.SnapshotHandle(NS(capture_id='terminal-save', cut=NS(final=False)), runner.services.work,
             runner.services, time.monotonic()+10, 'boundary', (), (), {}, (), None, b'',
             frozen, runner._terminal_spec, None, False, (), (), frozen.retained_bytes,
             workspace=workspace)
