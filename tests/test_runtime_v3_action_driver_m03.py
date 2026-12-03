@@ -13,6 +13,76 @@ from demiflow.execution.pipeline.local_kernel import local_execution
 from demiflow.execution.pipeline.run_context import RunContext
 
 
+def test_external_prepare_proves_original_domain_before_worker_start(tmp_path, monkeypatch):
+    from dataclasses import asdict
+    from demiflow.objects import LocalObjectStore
+    from demiflow.execution.storage import owned_content
+    from demiflow.execution.contracts.dataflow import ExternalContent
+    from demiflow.execution.journal.run_journal import RunJournal
+    from test_checkpoint_work_window import prepared
+    from test_module_15_external_challenge import external_reader
+
+    root = tmp_path / 'external'
+    body = b'original provider content'
+    reference = LocalObjectStore(root, store_id='external').put(body)
+    registrations, calls = [], []
+    register = RunJournal.register_external_content_binding
+    prepare = owned_content.prepare_external_bindings
+    def observe_register(journal, fence, **kwargs):
+        register(journal, fence, **kwargs)
+        registrations.append(kwargs)
+    def observe_prepare(action, **kwargs):
+        assert action.context.journal.source_binding(action.action_id + '-dataflow-sealed') is not None
+        prepare(action, **kwargs)
+        calls.append((action, kwargs))
+    monkeypatch.setattr(RunJournal, 'register_external_content_binding', observe_register)
+    monkeypatch.setattr(owned_content, 'prepare_external_bindings', observe_prepare)
+    dataset = data.from_items([{'ref': asdict(reference)}]).map(external_reader(root))
+    with prepared(tmp_path, dataset, options={'max_active_workers': 1, 'worker_mode': 'thread'}) as ex:
+        assert not ex._endpoints
+        action, arguments = calls.pop()
+        assert not calls and registrations
+        assert action is ex._action
+        assert arguments['graph'] is ex._graph and arguments['hosts'] is ex.services.hosts
+        assert arguments['store'] is ex._store and arguments['bounds'] is ex._bounds
+        assert arguments['provider'] is ex.services.resources.provider
+        assert arguments['deadline'] == ex._preparation_deadline
+        for entry in registrations:
+            proof = entry['proof']
+            assert proof.host_id in {host.host_id for host in ex.services.hosts}
+            material = ExternalContent(kind='external_content', provider='local_sha256_v1', store_id='external',
+                object_ref=asdict(reference), size_bytes=len(body),
+                domain=proof, retention='provider_persistent')
+            binding = ex._action.context.journal.external_content_binding(material, bounds=ex._bounds)
+            assert binding['action_id'] == ex._action.action_id
+            assert binding['occurrence_id'] == entry['occurrence_id']
+
+
+def test_external_prepare_failure_prevents_start_and_closes_original_services(tmp_path, monkeypatch):
+    from demiflow.execution.storage import owned_content
+
+    acquired = []
+    make = driver.make_driver_services
+    def observe_services(*args, **kwargs):
+        result = make(*args, **kwargs)
+        acquired.append(result)
+        return result
+    def rejected(action, **kwargs):
+        assert action.context.journal.source_binding(action.action_id + '-dataflow-sealed') is not None
+        raise DataflowError('FENCED', 'original external proof rejected')
+    def unexpected_start(ex):
+        pytest.fail('External preparation failure must precede worker startup')
+    monkeypatch.setattr(driver, 'make_driver_services', observe_services)
+    monkeypatch.setattr(owned_content, 'prepare_external_bindings', rejected)
+    monkeypatch.setattr(driver.DataflowExecution, 'start', unexpected_start)
+    with pytest.raises(DataflowError, match='original external proof rejected'):
+        with RunContext.start(tmp_path / 'run'), local_execution():
+            data.range(1).take_all(max_rows=1, max_bytes=4096)
+    services, = acquired
+    assert services.journal_service.physically_stopped()
+    assert services.store._writer_closed
+
+
 def test_constructor_failure_closes_both_real_service_owners(tmp_path, monkeypatch):
     acquired, closed = [], []
     make = driver.make_driver_services
