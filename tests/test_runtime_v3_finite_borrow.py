@@ -193,9 +193,12 @@ def test_public_typed_sort_borrows_without_second_payload_copy(tmp_path, monkeyp
     finish = _SpoolPort.finish
     def observe(port):
         finish(port)
-        image = port.snapshot()
-        if image.get('borrowed'):
-            images.append(image)
+        # Observe the actual borrow/copy facts at finish. Encoding a new full
+        # state image here is extra work outside the registered capture path
+        # and needs its own codec workspace alongside the live finite input.
+        if port._borrowed:
+            images.append((bool(port._refs), bool(port._pending),
+                           sum(item['input']['rows'] for item in port._borrowed)))
     monkeypatch.setattr(_SpoolPort, 'finish', observe)
     from demiflow.execution.pipeline.execution_config import ExecutionConfig
     rows=[{'k':i,'value':(date(2026,11,16),b'bytes',Decimal('1.2'),frozenset({i}),-0.0)}
@@ -208,8 +211,8 @@ def test_public_typed_sort_borrows_without_second_payload_copy(tmp_path, monkeyp
         assert all(math.copysign(1,r['value'][-1])==-1 for r in result)
         # Observe the actual finite spool before confirmed-state GC retires it.
         borrowed=images
-        assert borrowed and all(not p['refs'] and not p['pending'] for p in borrowed)
-        assert all(sum(x['input']['rows'] for x in p['borrowed'])==len(rows) for p in borrowed)
+        assert borrowed and all(not refs and not pending for refs, pending, count in borrowed)
+        assert all(count == len(rows) for refs, pending, count in borrowed)
         assert any(c['status']=='acked' for c in run.journal.execution_commits('action-1'))
 
 
