@@ -4448,16 +4448,7 @@ class WorkerGraphRunner:
                 if edge.consumer in self.e._node_specs:
                     self._edge_eoi(edge.edge_id, self.partition)
                 elif self._exchange[edge.edge_id].mode == 'finite_sealed':
-                    from demiflow.execution.contracts.dataflow import ProducerCompletion
-                    spec = self._exchange[edge.edge_id]
-                    ref, count = self._seal_finite_producer(spec)
-                    self._send('eoi', {'scope': 'finite', 'edge_id': edge.edge_id,
-                        'producer_partition': self.partition, 'manifest_ref': _artifact_json(ref),
-                        'last_sequence': count - 1})
-                    self.e._channels.register_completion(spec.channel_id, ProducerCompletion(
-                        partition_id=self.partition, generation=spec.route_epoch, status='succeeded',
-                        manifest_ref=ref, last_sequence=count - 1))
-                    self._emitted_eoi.add(edge.edge_id)
+                    self._seal_finite_producer(self._exchange[edge.edge_id])
                 else:
                     spec = self._exchange[edge.edge_id]
                     self._flush_delivery_blocks(reason='eoi', edge_id=edge.edge_id)
@@ -4477,6 +4468,17 @@ class WorkerGraphRunner:
             self._send('progress', payload)
 
     def _finite_buffer(self, spec):
+        from demiflow.execution.contracts.dataflow import ExchangeSpec, PartitionWork
+        binding = self._work_binding
+        if (binding is None or type(binding[0]) is not PartitionWork
+                or binding != self.e._work_binding or binding[0].partition_id != self.partition):
+            raise DataflowError('FENCED', 'Finite output lost its original work binding')
+        if (binding[0].chunk is not None or type(spec) is not ExchangeSpec
+                or spec.mode != 'finite_sealed' or spec.chunk_domain_id is not None):
+            raise DataflowError('INVALID_CONTRACT', 'Finite producer spool requires whole work')
+        if (self._exchange.get(spec.edge_id) != spec or spec not in self.e._output_specs
+                or self.partition not in spec.producer_partitions):
+            raise DataflowError('FENCED', 'Finite output differs from the sealed producer membership')
         from demiflow.execution.exchange.segments import finite_buffer
         return finite_buffer(self._finite, spec, store=self.services.store, bounds=self.bounds,
             assignment=getattr(self.services, 'assignment', None), check_stop=self.services.check_stop,
@@ -4485,8 +4487,16 @@ class WorkerGraphRunner:
 
     def _seal_finite_producer(self, spec):
         stream = self._finite_buffer(spec)
+        from demiflow.execution.contracts.dataflow import ProducerCompletion
         from demiflow.execution.exchange.segments import seal_finite_blocks
-        return seal_finite_blocks(stream)
+        ref, count = seal_finite_blocks(stream)
+        self._send('eoi', {'scope': 'finite', 'edge_id': spec.edge_id,
+            'producer_partition': self.partition, 'manifest_ref': _artifact_json(ref),
+            'last_sequence': count - 1})
+        self.e._channels.register_completion(spec.channel_id, ProducerCompletion(
+            partition_id=self.partition, generation=spec.route_epoch, status='succeeded',
+            manifest_ref=ref, last_sequence=count - 1))
+        self._emitted_eoi.add(spec.edge_id)
 
     def _finite_frame_call(self, function, *args, retained=0, **kwargs):
         return self._frame_call(function, *args,
