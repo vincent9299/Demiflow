@@ -1701,6 +1701,11 @@ class DataflowExecution:
                 self._poll_control(min(deadline, time.monotonic() + .01))
                 continue
             ready, work = choice.work, choice.work.work
+            if work is not None and work.chunk is not None:
+                from .chunk_domains import dispatch_ready
+                if not dispatch_ready(self, ready, frontiers=frontiers, startup_deadline=deadline):
+                    self._poll_control(min(deadline, time.monotonic() + .01))
+                continue
             if work is None or pending.get(work.work_id) != work:
                 raise DataflowError('FENCED', 'Whole dispatch received a different original scheduling demand')
             stage = stages[work.stage_id]

@@ -579,3 +579,43 @@ def test_source_probe_uses_remaining_preparation_deadline_and_refuses_late_proof
     assert caught.value.code == 'DEADLINE_EXCEEDED'
     assert len(observed) == 1 and 79 <= observed[0] <= 80
     assert execution._services.hosts is original_hosts
+
+
+def test_shared_queue_chunk_choice_keeps_whole_cohort_admission(monkeypatch):
+    from demiflow.execution.action_driver import chunk_domains
+    from demiflow.execution.contracts.dataflow import ReadyWork
+    stage = _whole_stage('whole', 1, 1)
+    execution = _whole_driver((stage,))
+    work = execution._initial_work(stage, 'whole0')
+    execution._whole_runnable_cohort = lambda: (work,)
+    execution._chunk_domains = {'domain': {}}
+    execution._cut = execution._publication_future = None
+    execution._checkpoint_requested = execution._cancelled = False
+    execution._policy = SimpleNamespace(control_timeout_ms=1000)
+    execution._services = SimpleNamespace(clock_ms=lambda: 1)
+    execution._check_stop = lambda: None
+    execution._durable_residency = None
+    chunk = SimpleNamespace(work=SimpleNamespace(chunk=object(), work_id='chunk'))
+    whole = ReadyWork(work=work, resident_bytes=1024)
+    choices, calls = iter((chunk, whole)), []
+    execution._scheduler = SimpleNamespace(enqueue=lambda ready: None,
+        choose=lambda **kwargs: SimpleNamespace(work=next(choices)),
+        place=lambda *args, **kwargs: SimpleNamespace(allocation_id=('whole', 0)))
+    execution._place_hosts_before_deadline = lambda pending, **kwargs: {whole.operation_id: 'host'}
+    execution._dispatch_work = lambda lease, stage, selected, **kwargs: calls.append(('whole', selected))
+    execution._await_work_starts = lambda work_ids, **kwargs: calls.append(('started', tuple(work_ids)))
+    execution._bind_live_transport = lambda **kwargs: calls.append(('bound', None))
+    execution._resume_workers = lambda: calls.append(('resumed', None))
+    frontiers = {'domain': object()}
+    monkeypatch.setattr(chunk_domains, 'capture_frontiers', lambda ex: frontiers)
+
+    def chosen_chunk(ex, selected, **kwargs):
+        assert ex is execution and selected is chunk and kwargs['frontiers'] is frontiers
+        calls.append(('chunk', selected))
+        return True
+
+    monkeypatch.setattr(chunk_domains, 'dispatch_ready', chosen_chunk)
+    execution._dispatch_pending_whole()
+    assert calls == [('chunk', chunk), ('whole', work), ('started', (work.work_id,)),
+                     ('bound', None), ('resumed', None)]
+    assert execution._whole_pending == {}
