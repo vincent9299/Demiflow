@@ -499,8 +499,10 @@ class BufferBlock:
         if self.owner is None:
             _fail('native block requires its backing owner')
         validate_buffer_layout(self.layout, self.buffers, allow_unbound=True)
-        if self.resident_bytes < retained_buffer_bytes(self.buffers):
+        spans = _retained_buffer_spans(self.buffers)
+        if self.resident_bytes < sum(stop - start for start, stop in spans):
             _fail('native resident bytes omit retained buffers')
+        object.__setattr__(self, '_retained_spans', spans)
         object.__setattr__(self, 'layout', _freeze_json(thaw_json(self.layout), 'BufferBlock.layout'))
         # This immutable validated descriptor already has its bounded encoding.
         # Native row measurement must not re-encode it for every row/clone.

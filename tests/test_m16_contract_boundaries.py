@@ -469,3 +469,23 @@ def test_external_material_survives_native_layout_with_its_explicit_version():
 def test_control_residency_includes_passive_secret_and_external_descriptors():
     values = (_request_binding_fixture(), _external_material())
     assert owned_control_memory(values, maximum=10_000_000, unique=True) > 0
+
+
+def test_distinct_native_layouts_count_original_parent_once_until_last_slice():
+    from test_runtime_v3_c import sha
+    from demiflow.execution.contracts import buffer_layout as native, record_codec
+    row = {'bytes': b'x' * 8192}
+    record = d.Record(sha('parent'), {}, None, row,
+        record_codec.row_bytes(row, max_bytes=bounds().max_row_bytes), 0)
+    first = native.describe_buffer_block((record,), bounds=bounds())
+    second = native.BufferBlock(first.layout, first.buffers, first.owner, first.resident_bytes)
+    a = d.clone_record(record, inline=native.BufferRowRef(first, 0))
+    b = d.clone_record(record, inline=native.BufferRowRef(second, 0))
+    rows = (a, b)
+    separate = sum(record_codec.retained_record_bytes(item, bounds()) for item in rows)
+    together = record_codec.retained_records_bytes(rows, bounds())
+    assert separate + sys.getsizeof(rows) - together == first.resident_bytes
+    sizes = record_codec.retained_record_suffix_sizes(rows, bounds())
+    assert sum(sizes) == together - sys.getsizeof(rows)
+    assert sizes[-1] == record_codec.retained_record_bytes(b, bounds())
+    assert record_codec.retained_records_bytes((b,), bounds()) == sys.getsizeof((b,)) + sizes[-1]

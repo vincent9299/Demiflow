@@ -1017,54 +1017,73 @@ def retained_record_bytes(record, bounds):
             + (0 if record.block_partition is None else
                _json_shape(asdict(record.block_partition), bounds.max_control_bytes)[1]))
 
-def retained_records_bytes(records, bounds):
-    """Measure a bounded original collection with exact native-block sharing.
+def _retained_block_overlap(block, blocks, spans):
+    """Remove only proven shared layout/body already in this local holding."""
+    from .buffer_layout import buffer_block_resident_charge
+    key = (id(block), id(block.owner))
+    charge = buffer_block_resident_charge(block)
+    if key in blocks:
+        return charge + block._layout_resident_bytes
+    blocks.add(key)
+    if not charge:
+        return 0
+    incoming = block._retained_spans
+    if len(spans) + len(incoming) > _MAX_NODES:
+        _frame_budget_error('retained native parents exceed their structural bound')
+    before = sum(stop - start for start, stop in spans)
+    incoming_size = sum(stop - start for start, stop in incoming)
+    merged = []
+    for start, stop in sorted((*spans, *incoming)):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(stop, merged[-1][1]))
+        else:
+            merged.append((start, stop))
+    spans[:] = merged
+    added = sum(stop - start for start, stop in merged) - before
+    # Any caller-declared resident excess (e.g. another retained owner) remains
+    # charged to its block. Address equality never invents a remote free pin.
+    return min(charge, incoming_size - added)
 
-    Every Record shell, position, field projection and material reference is
-    charged. Only rows of the very same trusted BufferBlock and original owner
-    share its body/layout charge. Ordinary business mappings and arrays retain
-    the single-record conservative measurement; no alias is inferred for them.
-    Removing the last row drops that block from this local holding projection.
-    It does not release a transport, grant, lease or external view.
+
+def retained_records_bytes(records, bounds):
+    """Measure current rows, retaining each proven native parent exactly once.
+
+    Different layouts may retain the same complete native parent. The cached
+    spans come only from validated BufferBlocks and live original buffer owners;
+    ordinary business arrays do not acquire alias-based budget exemptions.
+    Every distinct block layout and every Record shell remains charged.
     """
-    from .buffer_layout import BufferRowRef, buffer_block_resident_charge
+    from .buffer_layout import BufferRowRef
     from .dataflow import Record
     if type(records) not in (list, tuple) or len(records) > bounds.max_pending_events:
         _frame_budget_error('record collection exceeds its original row bound')
-    total, blocks = sys.getsizeof(records), set()
+    total, blocks, spans = sys.getsizeof(records), set(), []
     for record in records:
         if type(record) is not Record:
             _frame_budget_error('record collection requires original Record values')
         total += retained_record_bytes(record, bounds)
         value = record.inline
         if type(value) is BufferRowRef:
-            key = (id(value.block), id(value.block.owner))
-            if key in blocks:
-                total -= buffer_block_resident_charge(value.block) + value.block._layout_resident_bytes
-            else:
-                blocks.add(key)
+            total -= _retained_block_overlap(value.block, blocks, spans)
             if value.field_map is not None:
                 total += metadata_bytes(value.field_map)
     return total
 
-def retained_record_suffix_sizes(records, bounds):
-    """Per-row holding with shared backing kept until its last pending member.
 
-    Summing a suffix keeps every live Record shell and exactly one original
-    BufferBlock backing. This is local measurement, never a transport release.
-    """
-    from .buffer_layout import BufferRowRef, buffer_block_resident_charge
+def retained_record_suffix_sizes(records, bounds):
+    """Keep every full native parent charged until its last pending row exits."""
+    from .buffer_layout import BufferRowRef
+    from .dataflow import Record
     if type(records) not in (list, tuple) or len(records) > bounds.max_pending_events:
         _frame_budget_error('record collection exceeds its original row bound')
-    sizes, blocks = [], set()
+    sizes, blocks, spans = [], set(), []
     for record in reversed(records):
+        if type(record) is not Record:
+            _frame_budget_error('record collection requires original Record values')
         amount = retained_record_bytes(record, bounds)
         value = record.inline
         if type(value) is BufferRowRef:
-            key = (id(value.block), id(value.block.owner))
-            if key in blocks:
-                amount -= buffer_block_resident_charge(value.block) + value.block._layout_resident_bytes
-            blocks.add(key)
+            amount -= _retained_block_overlap(value.block, blocks, spans)
             if value.field_map is not None:
                 amount += metadata_bytes(value.field_map)
         sizes.append(amount)
