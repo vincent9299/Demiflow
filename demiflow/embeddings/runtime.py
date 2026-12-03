@@ -4,7 +4,6 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import os
-import time
 
 from demiflow.services.request_limits import RequestGate, drain_on_service_stop
 from demiflow.services.blocking_io import BlockingIOPool
@@ -85,6 +84,9 @@ class EmbeddingActor:
         import httpx
         if self._started:
             raise RuntimeError('Embedding node is already executing another action')
+        if self._native_recovery is not None and not callable(getattr(self, '_create_service_task', None)):
+            from demiflow.execution.contracts.dataflow_errors import DataflowError
+            raise DataflowError('INVALID_CONTRACT', 'Native embedding requires its original service task owner')
         self._started = True
         self._close_task = None
         if self._request_sender is not None:
@@ -121,30 +123,33 @@ class EmbeddingActor:
         pool = self._prepare_pool if _prepare else self._response_pool if _response else self._pool
         return await pool.run(fn, *args, **kwargs)
 
-    async def _http(self, encoded):
-        return await asyncio.wait_for(self._read_http(encoded), self.options['timeout_s'])
+    async def _http(self, encoded, *, deadline, elapsed=None):
+        async with asyncio.timeout_at(deadline):
+            return await self._read_http(encoded, deadline=deadline, elapsed=elapsed)
 
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
-    async def _http_stream(self, encoded):
+    async def _http_stream(self, encoded, *, deadline, elapsed=None):
         url = self.model.base_url.rstrip('/') + '/embeddings'
         if self._request_sender is None:
             from demiflow.execution.operator_bindings.request_diagnostics import request_sample
-            with request_sample(self._diagnostics) as sample:
+            with request_sample(self._diagnostics, elapsed=elapsed) as sample:
                 async with self._client.stream('POST', url, content=encoded) as response:
                     sample.status(response.status_code)
                     yield response
             return
         async with self._request_sender.stream(self._client, 'POST', url, content=encoded,
                 timeout=self.options['timeout_s'], observations=self._diagnostics, sample_rows=1,
-                gate=self.request_gate,
+                gate=self.request_gate, elapsed=elapsed,
+                request_context=self._request_sender.request_context(gate=self.request_gate, deadline=deadline),
                 select=(lambda: service_request_slot(self._owner)) if self._owner is not None else None,
                 rewrite=lambda selected: selected.endpoint.rstrip('/') + '/embeddings' if selected else url) as response:
             yield response
 
-    async def _read_http(self, encoded):
-        async with self._http_stream(encoded) as response:
+    async def _read_http(self, encoded, *, deadline=None, elapsed=None):
+        deadline = asyncio.get_running_loop().time()+self.options['timeout_s'] if deadline is None else deadline
+        async with self._http_stream(encoded, deadline=deadline, elapsed=elapsed) as response:
             content = bytearray()
             async for chunk in response.aiter_bytes(chunk_size=65536):
                 if len(chunk) > self.options['max_response_bytes'] - len(content):
@@ -153,6 +158,11 @@ class EmbeddingActor:
             return response.status_code, bytes(content).decode('utf-8')
 
     async def _exchange(self, request, encoded, *, request_part=0):
+        deadline = asyncio.get_running_loop().time() + self.options['timeout_s']
+        async with asyncio.timeout_at(deadline):
+            return await self._exchange_until(request, encoded, request_part=request_part, deadline=deadline)
+
+    async def _exchange_until(self, request, encoded, *, request_part, deadline):
         journal = self._journal
         native = self._native_recovery
         if native is not None:
@@ -168,8 +178,12 @@ class EmbeddingActor:
                 raise LookupError('Embedding request missing from read-only journal: ' + request.request_key)
             if self.model.api_key_env and not self._api_key:
                 raise ValueError('Missing embedding API key environment variable: ' + self.model.api_key_env)
+            if native is not None:
+                native.action.context.check_stop()
             if self._owner is not None:
                 await self._owner.ensure_ready()
+            if native is not None:
+                native.action.context.check_stop()
             from contextlib import nullcontext
             admission = self.request_gate.enter() if self._request_sender is None else nullcontext()
             async with self._request_slots, admission:
@@ -191,8 +205,11 @@ class EmbeddingActor:
                             record = await io(journal.lookup, request)
                             reused = True
                         if record is None:
-                            self._calls += 1  # observation only; the run journal is the budget authority
-                            task = asyncio.create_task(self._fresh_exchange(request, encoded))
+                            create_task = getattr(self, '_create_service_task', None)
+                            if create_task is None:
+                                from demiflow.execution.contracts.dataflow_errors import DataflowError
+                                raise DataflowError('INVALID_CONTRACT', 'Native embedding requires its original service task owner')
+                            task = create_task(self._fresh_exchange(request, encoded, deadline=deadline))
                             native.inflight[reservation] = task
                             try:
                                 record, references = await drain_on_service_stop(task, enabled=True)
@@ -207,18 +224,17 @@ class EmbeddingActor:
                         record = await io(journal.lookup, request)
                         reused = True
                     if record is None:
-                        self._calls += 1
                         record, references = await drain_on_service_stop(
-                            self._fresh_exchange(request, encoded), enabled=True)
+                            self._fresh_exchange(request, encoded, deadline=deadline), enabled=True)
                 else:
                     if self.max_requests is not None and self._calls >= self.max_requests:
                         raise PromptBudgetExceededError('Embedding request budget exhausted')
                     self._calls += 1
                     record, references = await drain_on_service_stop(
-                        self._fresh_exchange(request, encoded), enabled=False)
+                        self._fresh_exchange(request, encoded, deadline=deadline), enabled=False)
         call = None
         if self.call_output:
-            call = {key: record[key] for key in ('computed_at', 'elapsed_s')}
+            call = {key: record[key] for key in ('computed_at', 'elapsed_s') if key in record}
             call.update(request_id=request.request_key, reused=reused)
             if records_enabled(journal):
                 call.update(references if references is not None else await io(journal.references, request))
@@ -229,26 +245,30 @@ class EmbeddingActor:
             response.raise_for_status()
         return record, call
 
-    async def _fresh_exchange(self, request, encoded):
+    async def _fresh_exchange(self, request, encoded, *, deadline):
         journal = self._journal
-        retain = bool(self.call_output or records_enabled(journal))
+        retain = bool(self.call_output)
         from demiflow.services.adaptive_requests import AdaptiveRequestGate
         # Adaptive latency is control state. Optional timings must not create
         # another default diagnostic clock or populate ordinary response rows.
-        started = time.monotonic() if retain or isinstance(self.request_gate, AdaptiveRequestGate) else None
+        measured = retain or isinstance(self.request_gate, AdaptiveRequestGate)
+        measured_ns = [None] if measured else None
+        elapsed_sink = (lambda value: measured_ns.__setitem__(0, value)) if measured else None
+        if self._native_recovery is not None:
+            self._native_recovery.action.context.check_stop()
         try:
             if self._request_sender is None and self._owner is not None:
                 async with service_request_slot(self._owner):
-                    status, raw = await self._http(encoded)
+                    status, raw = await self._http(encoded, deadline=deadline, elapsed=elapsed_sink)
             else:
-                status, raw = await self._http(encoded)
+                status, raw = await self._http(encoded, deadline=deadline, elapsed=elapsed_sink)
             record = await self._io(response_record, status, raw,
                                     _response=True)
         except BaseException as error:
             import httpx
-            elapsed = None if started is None else time.monotonic() - started
+            elapsed = None if measured_ns is None or measured_ns[0] is None else measured_ns[0] / 1e9
             if records_enabled(journal):
-                await record_failure(journal, request, error, elapsed, self._io)
+                await record_failure(journal, request, error, elapsed if retain else None, self._io)
             status = getattr(getattr(error, 'response', None), 'status_code', None)
             self.request_gate.result(
                 transient=isinstance(error, (httpx.TransportError, TimeoutError))
@@ -256,9 +276,11 @@ class EmbeddingActor:
                 fatal=f'embedding_http_{status}' if status in {400, 401, 403, 404} else '',
                 elapsed_s=elapsed)
             raise
-        elapsed = None if started is None else time.monotonic() - started
+        elapsed = None if measured_ns is None or measured_ns[0] is None else measured_ns[0] / 1e9
         if retain:
-            record.update(elapsed_s=elapsed, computed_at=datetime.now(timezone.utc).isoformat())
+            record['computed_at'] = datetime.now(timezone.utc).isoformat()
+            if elapsed is not None:
+                record['elapsed_s'] = elapsed
         # Preserve the complete provider response before interpreting vectors.
         references = None
         if records_enabled(journal):

@@ -344,6 +344,8 @@ async def test_embedding_rebind_keeps_http_pools_and_drops_old_authority(server)
         return svc
     first, second = work('action1'), work('action2')
     bind_embedding_adapter(actor, services=first, node_id='node')
+    from demiflow.execution.operator_bindings.work import bind_tasks
+    bind_tasks(actor, create_task=asyncio.create_task)
     await actor.astart()
     resources = actor._client, actor._pool, actor._prepare_pool, actor._response_pool
     old = actor._native_recovery.journal
@@ -397,12 +399,13 @@ async def test_worker_http_owner_retains_actual_cleanup_authority_after_rebind(t
 async def test_default_embedding_does_not_generate_optional_timing(server, monkeypatch):
     from types import SimpleNamespace
     from demiflow.embeddings import runtime
+    from demiflow.execution.operator_bindings import request_diagnostics
     actor = EmbeddingActor(model=server['model'], inputs={'text': 'text'}, output='embedding',
         call_output=None, error_output=None, concurrency=1, label=None,
         options={}, max_requests=None, service=None, request_gate=None)
     def forbidden(*args, **kwargs):
         pytest.fail('default request generated optional timing')
-    monkeypatch.setattr(runtime, 'time', SimpleNamespace(monotonic=forbidden))
+    monkeypatch.setattr(request_diagnostics, 'time', SimpleNamespace(monotonic_ns=forbidden))
     monkeypatch.setattr(runtime, 'datetime', SimpleNamespace(now=forbidden))
     await actor.astart()
     try:

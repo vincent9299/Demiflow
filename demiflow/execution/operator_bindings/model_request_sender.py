@@ -95,7 +95,7 @@ class ModelRequestSender:
     @asynccontextmanager
     async def stream(self, client, method, url, *, timeout, select=None, rewrite=None,
                      detached=False, before_send=None, prepare_send=None, observations=None, sample_rows=None,
-                     gate=None, request_context=None, route_proxy=None, **kwargs):
+                     gate=None, request_context=None, route_proxy=None, elapsed=None, **kwargs):
         """Wait outside the service slot, admit, send, then release after real close.
 
         select is the original model service context. rewrite receives its actual
@@ -167,7 +167,8 @@ class ModelRequestSender:
                                 route.access.check_active()
                             from .request_diagnostics import request_sample
                             count = sample_rows() if callable(sample_rows) else sample_rows
-                            sample = stack.enter_context(request_sample(observations, count)) if count is not None else None
+                            sample = (stack.enter_context(request_sample(observations, count, elapsed=elapsed))
+                                      if count is not None or elapsed is not None else None)
                             # All necessary accounting completed before shared
                             # admission; transport immediately consumes it.
                             request_started = True
