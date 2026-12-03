@@ -84,7 +84,7 @@ class WorkerGraphRunner:
         self._done_sent = False
         self._finished = set()
         self._track_input_progress = getattr(executor.assignment, 'track_input_progress', False)
-        self._metrics = {occ: {'rows_input': 0 if self._track_input_progress else None, 'rows_output': 0}
+        self._metrics = {occ: ({'rows_input': 0, 'rows_output': 0} if self._track_input_progress else {'rows_output': 0})
                          for occ in executor._node_specs}
         self._dirty_metrics = set()
         self._metrics_at = time.monotonic()
@@ -557,7 +557,8 @@ class WorkerGraphRunner:
                 if set(metrics) != set(self._metrics):
                     raise DataflowError('FENCED', 'restored metric ownership differs')
                 # Input progress belongs to this attempt; only output identity resumes.
-                self._metrics = {occ: {'rows_input': 0 if self._track_input_progress else None, 'rows_output': value['rows_output']}
+                self._metrics = {occ: (dict(rows_input=0, rows_output=value['rows_output'])
+                                      if self._track_input_progress else dict(rows_output=value['rows_output']))
                                  for occ, value in metrics.items()}
             with self.e._control_lock:
                 self.e._event_sequence = max(self.e._event_sequence, frontier.get('event_sequence', 0))
