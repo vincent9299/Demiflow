@@ -570,7 +570,7 @@ class DeliveryExchange:
         03 freezes the returned refs before dispatch and suppresses duplicate
         finite_input/redelivery for the same work. No state is retired here.
         """
-        from .dataflow_channels import project_whole_input_refs
+        from .dataflow_channels import _project_whole_input_refs
         refs = {} if parked_channels is None else dict(parked_channels)
         from .dataflow_channels import _whole_input_specs
         inputs = _whole_input_specs(work, self._physical, self._bounds)
@@ -585,8 +585,20 @@ class DeliveryExchange:
                     not entry['consumed'] and entry['payload']['edge_id'] == spec.edge_id
                     and entry['payload']['target_partition'] == work.partition_id for entry in self._parked.values()):
                 raise DataflowError('CAPACITY_PENDING', 'Parked whole input needs original typed channel custody')
-        return project_whole_input_refs(work, physical=self._physical, channel_refs=refs,
-                                       store=self._store, bounds=self._bounds)
+        projected, facts = _project_whole_input_refs(work, physical=self._physical, channel_refs=refs,
+                                                   store=self._store, bounds=self._bounds)
+        for key, entry in self._parked.items():
+            original = entry['payload']
+            if entry['consumed'] or original['target_partition'] != work.partition_id:
+                continue
+            candidate = next((payload for spec, _, complete, members in facts if not complete
+                              and spec.edge_id == original['edge_id'] for payload in members
+                              if payload['delivery_id'] == key), None)
+            if candidate is None:
+                raise DataflowError('CAPACITY_PENDING', 'Whole input omits an original parked delivery')
+            if candidate != original:
+                raise DataflowError('FENCED', 'Whole input changes original parked delivery material')
+        return projected
 
     def _finite_members(self, spec, seal):
         from .dataflow_channels import read_finite_seal_members

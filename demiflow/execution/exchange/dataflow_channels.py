@@ -981,6 +981,12 @@ def project_whole_input_refs(work, *, physical, channel_refs, store, bounds):
     images and their restore ranges before 03 freezes the refs in PartitionWork.
     Streaming inputs without saved carriers never delay dispatch.
     """
+    return _project_whole_input_refs(work, physical=physical, channel_refs=channel_refs,
+                                    store=store, bounds=bounds)[0]
+
+
+def _project_whole_input_refs(work, *, physical, channel_refs, store, bounds):
+    """Keep the already verified facts for 11's original parked-owner check."""
     from dataclasses import replace
     from ..contracts.record_codec import admit_workspace, metadata_bytes
     inputs = _whole_input_specs(work, physical, bounds)
@@ -1006,7 +1012,7 @@ def project_whole_input_refs(work, *, physical, channel_refs, store, bounds):
                       else channel_refs.get(spec.channel_id, ())))
     if tuple(spec.channel_id for spec, _, _, _ in facts) != expected:
         _fail('FENCED', 'Whole input carrier differs from its declared channel')
-    return projected.input_refs
+    return projected.input_refs, facts
 
 
 def validate_whole_input_refs(work, *, physical, store, bounds):
@@ -1078,7 +1084,7 @@ def validate_whole_input_refs(work, *, physical, store, bounds):
                 _fail('UNSUPPORTED_CAPABILITY', 'Whole input requires original typed block coordinates')
             if 'work_id' in value:
                 _validate_frontier(value, spec, state, bounds, legacy=ref.media_type == STATE_MEDIA_TYPE)
-            elif payloads:
+            elif payloads or state['leases']:
                 _fail('FENCED', 'Partial input lacks its original producer frontier')
             held[0] += metadata_bytes(state)
             for producer in spec.producer_partitions:

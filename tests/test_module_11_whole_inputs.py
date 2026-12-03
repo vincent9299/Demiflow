@@ -56,6 +56,7 @@ def test_complete_finite_projection_requires_all_producers_and_fixed_input_order
 def test_partial_park_uses_original_typed_channel_and_never_proves_finite_eoi(original):
     exchange,spec,store,_,_=original
     physical=exchange._physical; bounds=store._bounds
+    assert exchange.whole_input_refs(work_for())==()  # No finite port creates no wait.
     value=payload_for(store,spec)
     state=channels.open_channels((spec,),services=SimpleNamespace(store=store,bounds=bounds,check_stop=lambda:None))
     from test_runtime_v3_x import make_record
@@ -70,11 +71,17 @@ def test_partial_park_uses_original_typed_channel_and_never_proves_finite_eoi(or
         physical=physical,store=store,bounds=bounds)
     ref=bound[spec.channel_id]
     work=work_for()
+    from test_module_11_delivery_identity import route
+    route(original,value,parking=True,target=False)
     selected=exchange.whole_input_refs(work,parked_channels={spec.channel_id:ref})
     facts=channels.validate_whole_input_refs(replace(work,input_refs=selected),physical=physical,store=store,bounds=bounds)
     assert len(facts)==1 and facts[0][2] is False and facts[0][3]==(value,)
-    assert not exchange._inflight and not exchange.finite_seals
-    assert exchange.whole_input_refs(work)==()  # No finite port creates no wait.
+    assert exchange._inflight[value['delivery_id']].receiver is None and not exchange.finite_seals
+    with pytest.raises(DataflowError,match='typed channel custody'): exchange.whole_input_refs(work)
+    empty=channels.open_channels((spec,),services=SimpleNamespace(store=store,bounds=bounds,check_stop=lambda:None))
+    empty_refs=channels.snapshot_channels(empty,cut=_cut(completion),store=store)
+    with pytest.raises(DataflowError,match='omits an original parked delivery'):
+        exchange.whole_input_refs(work,parked_channels=empty_refs)
     for wrong in ((ref,ref),(value['block']['artifact'],)):
         with pytest.raises(DataflowError):
             channels.validate_whole_input_refs(replace(work,input_refs=wrong),physical=physical,store=store,bounds=bounds)
