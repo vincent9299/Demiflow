@@ -374,7 +374,7 @@ def _validate_v3_launch(launch_spec):
         raise DataflowError("INVALID_CONTRACT", "unsupported v3 worker entrypoint",
                             context={"entrypoint": str(v3.get("entrypoint"))})
     pin = v3.get("code_pin")
-    if not isinstance(pin, str) or len(pin) != 64:
+    if not isinstance(pin, str) or len(pin) != 64 or any(char not in '0123456789abcdef' for char in pin):
         raise DataflowError("CODE_MISMATCH", "v3 code pin must be a 64-hex digest")
     if "assignment" not in v3:
         raise DataflowError("INVALID_CONTRACT", "v3 assignment artifact is missing")
@@ -449,6 +449,8 @@ class LocalControlConnector:
 
     def stage(self, allocation_id, launch_spec):
         validate_worker_launch(launch_spec)
+        if allocation_id in self._staged and self._staged[allocation_id] != launch_spec:
+            raise ProtocolError('FENCED', 'Original allocation launch changed after staging')
         self._staged[allocation_id] = launch_spec
 
     def spawn_payload(self, allocation_id):

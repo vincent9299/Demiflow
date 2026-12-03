@@ -8,9 +8,9 @@ from pathlib import Path
 import sys
 import time
 
-from .capacity import OBSERVED_EXIT, observed_exit_reference
+from .capacity import OBSERVED_EXIT, observed_exit_reference, _check_deadline
 from .contracts import (
-    HOST_PHASES, ResourceError, document, identifier, spec_hash, validate_observation,
+    HOST_PHASES, ResourceError, document, identifier, spec_hash, validate_observation, decode_allocation_envelope,
 )
 from .process_observation import require_pidfds, unit_stopped, visibility
 from .process_unit import _live, process_identity
@@ -87,7 +87,7 @@ class LocalResourceProvider:
             return None
         return self._device_pool.released_device_seconds(allocation_id, spec_hash, device_type)
 
-    def _reserve(self, allocation_id, spec_hash_value, effective, deadline_ms, directory):
+    def _reserve(self, allocation_id, spec_hash_value, effective, deadline_ms, directory, *, deadline=None):
         """Reserve for a unit that will live in `directory`, recording who creates it.
 
         When the domain is full, units whose physical exit this process can prove
@@ -96,26 +96,27 @@ class LocalResourceProvider:
         origin = {"owner": process_identity(os.getpid()), **visibility(), "directory": str(directory),
                   "accelerators": bool(effective.get("accelerators"))}
         try:
-            return self.pool.reserve(allocation_id, spec_hash_value, effective, deadline_ms, origin=origin)
+            return self.pool.reserve(allocation_id, spec_hash_value, effective, deadline_ms, origin=origin, deadline=deadline)
         except ResourceError as exc:
-            if exc.code not in ("CAPACITY_PENDING", "QUOTA_EXCEEDED") or not self._release_gone():
+            if exc.code not in ("CAPACITY_PENDING", "QUOTA_EXCEEDED") or not self._release_gone(deadline=deadline):
                 raise
-        return self.pool.reserve(allocation_id, spec_hash_value, effective, deadline_ms, origin=origin)
+        return self.pool.reserve(allocation_id, spec_hash_value, effective, deadline_ms, origin=origin, deadline=deadline)
 
-    def _release_gone(self):
+    def _release_gone(self, *, deadline=None):
         now = time.monotonic()
         if now < self._observe_after:
             return 0
         self._observe_after = now + OBSERVE_INTERVAL_S
         here = visibility()
         released, held = 0, {"running": [0, 0], "orphaned": [0, 0], "unknown": [0, 0]}
-        for record in self.pool.live_records():
+        for record in self.pool.live_records(deadline=deadline):
+            _check_deadline(deadline)
             state = _unit_state(record, here)
             if state == "gone":
                 try:
                     self.pool.release(record["allocation_id"], {
                         "confirmed": True, "identity": record["identity"],
-                        "evidence_ref": observed_exit_reference(self.pool.root, record)})
+                        "evidence_ref": observed_exit_reference(self.pool.root, record)}, deadline=deadline)
                     released += 1
                 except ResourceError:
                     # Its owner released it first, under the ledger lock, with its
@@ -181,9 +182,16 @@ class LocalResourceProvider:
         effective = {"cpu_millis": requests["cpu_millis"], "memory_bytes": requests["memory_bytes"]}
         if "scratch_bytes" in requests:
             effective["scratch_bytes"] = requests["scratch_bytes"]
+            if requests['scratch_bytes'] > self.pool.capacity.get('scratch_bytes', 0):
+                raise ResourceError('UNSATISFIABLE_CONSTRAINT', 'Request exceeds the original scratch domain capacity')
         if self._device_pool is not None and requests.get("accelerators"):
             effective["accelerators"] = [dict(item) for item in requests["accelerators"]]
         normalized = {"effective": effective, "spec": spec, "spec_hash": spec_hash(spec)}
+        control_reserved = (binding or {}).get('control_reserved')
+        # Decode the original closed v2 projection before any reservation.
+        self._envelope(spec.get('allocation_id', 'probe'), normalized['spec_hash'], effective, control_reserved)
+        if control_reserved is not None:
+            normalized['control_reserved'] = control_reserved
         if self._device_pool is not None:
             normalized["warnings"] = device_plan["warnings"]
             normalized["device_plan"] = device_plan
@@ -204,12 +212,21 @@ class LocalResourceProvider:
         }
         return validate_observation(value)
 
-    def _release_devices(self, allocation_id, evidence_ref):
-        prior = self._device_pool.reservation_view(allocation_id) if self._device_pool is not None else None
+    def _envelope(self, allocation_id, spec_hash_value, effective, control_reserved):
+        value = {'schema': 'demiflow.allocation_envelope.v2',
+                 'allocation_id': allocation_id, 'spec_hash': spec_hash_value,
+                 'cpu_millis': effective['cpu_millis'], 'memory_bytes': effective['memory_bytes'],
+                 'scratch_bytes': effective.get('scratch_bytes', 0), 'control_reserved': control_reserved,
+                 'resource_directory': str(self.pool.root.parent / 'scratch' / allocation_id)}
+        decode_allocation_envelope(value)
+        return value
+
+    def _release_devices(self, allocation_id, evidence_ref, *, deadline=None):
+        prior = self._device_pool.reservation_view(allocation_id, deadline=deadline) if self._device_pool is not None else None
         if prior is not None and prior['state'] != 'RELEASED':
             self._device_pool.release(allocation_id, {
                 "confirmed": True, "identity": None, "evidence_ref": evidence_ref,
-            })
+            }, deadline=deadline)
 
     def resolve_evidence(self, scope_id, allocation_id, reference):
         if type(reference) is str and reference.startswith(OBSERVED_EXIT):
@@ -230,14 +247,14 @@ class LocalResourceProvider:
                 and observation.get('provider_uid') == _provider_uid(identity)
                 and _live(process.pid, identity['start']))
 
-    def _accept_observed_exit(self, scope_id, allocation_id):
+    def _accept_observed_exit(self, scope_id, allocation_id, *, deadline=None, exact_identity=None):
         """Confirm cleanup from the ledger's own release of this unit, if there is one.
 
         The ledger released it on its proof of physical exit. That stands for the
         unit this run spawned only when the identities agree; the unit lock is not
         consulted again and may be gone by now.
         """
-        observed = self._observed_exit(allocation_id)
+        observed = self._observed_exit(allocation_id, deadline=deadline)
         if observed is None:
             return None
         spawned = self.unit.resolve_evidence(
@@ -245,18 +262,21 @@ class LocalResourceProvider:
         if spawned is None or spawned["identity"] != observed["identity"]:
             raise ResourceError("ARTIFACT_MISMATCH", "ledger-observed release names another physical unit",
                                 allocation_id=allocation_id)
+        if exact_identity is not None and exact_identity.get('provider_uid') not in (None, _provider_uid(observed['identity'])):
+            raise ResourceError('ARTIFACT_MISMATCH', 'Cleanup names another original provider identity')
+        self._release_devices(allocation_id, observed['release_evidence'], deadline=deadline)
         self._spawned.pop(allocation_id, None)
         self._close_confirmed_control(allocation_id)
         return {"allocation_id": allocation_id, "cleanup": "CONFIRMED",
                 "evidence_ref": observed["release_evidence"], "observed_at_ms": _now_ms()}
 
-    def _observed_exit(self, allocation_id, reference=None):
+    def _observed_exit(self, allocation_id, reference=None, *, deadline=None):
         """The ledger's own release record of this allocation, verified, or None.
 
         A released state alone proves nothing here: the reference must be the one
         this ledger root derives from the record it actually stores.
         """
-        record = self.pool.record(allocation_id)
+        record = self.pool.record(allocation_id, deadline=deadline)
         if record is None or record["state"] != "RELEASED" or not str(
                 record.get("release_evidence")).startswith(OBSERVED_EXIT):
             if reference is not None:
@@ -269,15 +289,16 @@ class LocalResourceProvider:
                                 allocation_id=allocation_id)
         return record
 
-    def _device_placement(self, allocation_id):
+    def _device_placement(self, allocation_id, *, deadline=None):
         if self._device_pool is None:
             return None
-        view = self._device_pool.reservation_view(allocation_id)
+        view = self._device_pool.reservation_view(allocation_id, deadline=deadline)
         if view is None:
             return None
         return {"device_ids": [d["device_id"] for d in view["devices"]]}
 
-    def ensure_present(self, allocation_id, immutable_spec, *, deadline=None):
+    def ensure_present(self, allocation_id, immutable_spec, *, deadline):
+        _check_deadline(deadline, required=True)
         identifier(allocation_id)
         scope_id = immutable_spec["scope_id"]
         normalized = self.describe_and_normalize(
@@ -292,21 +313,23 @@ class LocalResourceProvider:
             return self._observation(scope_id, allocation_id, "RUNNING", "FRESH",
                                      identity=found["identity"], effective=effective,
                                      evidence_ref=found["evidence_ref"],
-                                     placement=self._device_placement(allocation_id))
+                                     placement=self._device_placement(allocation_id, deadline=deadline))
         if found["phase"] == "TERMINATED":
             return self._observation(scope_id, allocation_id, "TERMINATED", "FRESH",
                                      identity=found["identity"], effective=effective,
                                      conditions=["exited_before_present"], evidence_ref=found["evidence_ref"],
-                                     placement=self._device_placement(allocation_id))
+                                     placement=self._device_placement(allocation_id, deadline=deadline))
         if found["observation"] == "STALE_UNKNOWN":
             return self._observation(scope_id, allocation_id, found["phase"], "STALE_UNKNOWN",
                                      identity=found["identity"], effective=effective,
                                      conditions=["identity_or_lock_unverified"], evidence_ref=found["evidence_ref"],
-                                     placement=self._device_placement(allocation_id))
+                                     placement=self._device_placement(allocation_id, deadline=deadline))
         try:
-            self._reserve(allocation_id, immutable_spec["spec_hash"], effective,
+            reservation = self._reserve(allocation_id, immutable_spec["spec_hash"], effective,
                           immutable_spec["request"]["provision_deadline_ms"],
-                          self.unit.directory(scope_id, allocation_id))
+                          self.unit.directory(scope_id, allocation_id), deadline=deadline)
+            if reservation['state'] == 'BOUND':
+                raise ResourceError('OUTCOME_UNKNOWN', 'Bound allocation lacks its original process record')
         except ResourceError as exc:
             if exc.code == "CAPACITY_PENDING":
                 return self._capacity_pending(scope_id, allocation_id, effective)
@@ -322,21 +345,16 @@ class LocalResourceProvider:
                     deadline_ms=immutable_spec["request"]["provision_deadline_ms"],
                     device_memory_bytes=normalized.get("device_memory_bytes"),
                     device_ids=normalized["device_plan"]["device_ids"],
-                    pin_required=normalized["device_plan"]["pin_required"])
+                    pin_required=normalized["device_plan"]["pin_required"], deadline=deadline)
             except ResourceError as exc:
-                self.pool.cancel_reservation(allocation_id)
+                self.pool.cancel_reservation(allocation_id, deadline=deadline)
                 if exc.code == "CAPACITY_PENDING":
                     return self._observation(scope_id, allocation_id, "PENDING", "FRESH",
                                              effective=effective, conditions=["capacity_pending"])
                 raise
         request = immutable_spec["request"]
-        envelope = {
-            "schema": "demiflow.allocation_envelope.v2", "scratch_bytes": effective.get("scratch_bytes", 0),
-            "control_reserved": None,
-            "allocation_id": allocation_id, "spec_hash": immutable_spec["spec_hash"],
-            "cpu_millis": effective["cpu_millis"], "memory_bytes": effective["memory_bytes"],
-            "resource_directory": str(self.unit.directory(scope_id, allocation_id) / "native"),
-        }
+        envelope = self._envelope(allocation_id, immutable_spec['spec_hash'], effective, normalized.get('control_reserved'))
+        _check_deadline(deadline)
         payload = {}
         if self._control is not None:
             try:
@@ -346,14 +364,14 @@ class LocalResourceProvider:
                 self.pool.release(allocation_id, {
                     "confirmed": True, "identity": None,
                     "evidence_ref": "control-failed:" + allocation_id,
-                })
-                self._release_devices(allocation_id, "control-failed:" + allocation_id)
+                }, deadline=deadline)
+                self._release_devices(allocation_id, "control-failed:" + allocation_id, deadline=deadline)
                 return self._observation(scope_id, allocation_id, "FAILED", "FRESH",
                                          effective=effective, conditions=["LAUNCH_FAILED", str(exc)[:256]])
         # The device authority's actual reservation determines child visibility.
         # This is CUDA runtime binding, not a claim of kernel/driver isolation.
         if self._device_pool is not None:
-            placement = self._device_placement(allocation_id)
+            placement = self._device_placement(allocation_id, deadline=deadline)
             visible = ','.join((placement or {}).get('device_ids', ()))
             payload['extra_env'] = {**(payload.get('extra_env') or {}),
                                     'CUDA_VISIBLE_DEVICES': visible}
@@ -363,7 +381,7 @@ class LocalResourceProvider:
                 request["launch"]["argv"], envelope=envelope,
                 log_path=self.unit.directory(scope_id, allocation_id) / "host.log",
                 extra_env=payload.get("extra_env"), extra_pass_fds=payload.get("extra_pass_fds", ()),
-                **({"deadline": deadline} if deadline is not None else {}),
+                deadline=deadline,
             )
         except ResourceError as exc:
             if self._control is not None:
@@ -372,12 +390,12 @@ class LocalResourceProvider:
                 # Unknown spawn outcome keeps both pools charged until confirmed.
                 return self._observation(scope_id, allocation_id, "STARTING", "STALE_UNKNOWN",
                                          effective=effective, conditions=["spawn_outcome_unknown"],
-                                         placement=self._device_placement(allocation_id))
+                                         placement=self._device_placement(allocation_id, deadline=deadline))
             self.pool.release(allocation_id, {
                 "confirmed": True, "identity": None,
                 "evidence_ref": "launch-failed:" + allocation_id + ":" + exc.code,
-            })
-            self._release_devices(allocation_id, "launch-failed:" + allocation_id + ":" + exc.code)
+            }, deadline=deadline)
+            self._release_devices(allocation_id, "launch-failed:" + allocation_id + ":" + exc.code, deadline=deadline)
             return self._observation(scope_id, allocation_id, "FAILED", "FRESH",
                                      effective=effective, conditions=[exc.code, exc.reason])
         except OSError as exc:
@@ -386,27 +404,29 @@ class LocalResourceProvider:
             self.pool.release(allocation_id, {
                 "confirmed": True, "identity": None,
                 "evidence_ref": "launch-failed:" + allocation_id + ":OSError",
-            })
-            self._release_devices(allocation_id, "launch-failed:" + allocation_id + ":OSError")
+            }, deadline=deadline)
+            self._release_devices(allocation_id, "launch-failed:" + allocation_id + ":OSError", deadline=deadline)
             return self._observation(scope_id, allocation_id, "FAILED", "FRESH",
                                      effective=effective, conditions=["LAUNCH_FAILED", str(exc)[:256]])
-        if self._control is not None:
-            self._control.spawned(allocation_id)
         identity = spawned["identity"]
         self._spawned[allocation_id] = spawned["process"]
-        self.pool.bind_identity(allocation_id, identity)
+        if self._control is not None:
+            self._control.spawned(allocation_id)
+        self.pool.bind_identity(allocation_id, identity, deadline=deadline)
         return self._observation(scope_id, allocation_id, "RUNNING", "FRESH",
                                  identity=identity, effective=effective,
                                  evidence_ref=self.unit.evidence_ref(scope_id, allocation_id, 'process.json'),
-                                 placement=self._device_placement(allocation_id))
+                                 placement=self._device_placement(allocation_id, deadline=deadline))
 
-    def inspect(self, scope_id, page_token):
+    def inspect(self, scope_id, page_token, *, deadline):
+        _check_deadline(deadline, required=True)
         identifier(scope_id)
         root = self.unit.root / scope_id
         names = []
         if root.is_dir():
             with os.scandir(root) as entries:
                 for count, entry in enumerate(entries):
+                    _check_deadline(deadline)
                     if count >= 4096:
                         raise ResourceError("INVALID_SPEC", "scope unit inventory exceeds budget")
                     if entry.is_dir(follow_symlinks=False):
@@ -416,10 +436,11 @@ class LocalResourceProvider:
         if page_token is not None:
             if type(page_token) is not str or page_token not in names:
                 raise ResourceError("RESYNC_REQUIRED", "inventory page token expired")
-            start = names.index(page_token)
+            start = names.index(page_token) + 1
         page = names[start:start + PAGE_SIZE]
         allocations = []
         for allocation_id in page:
+            _check_deadline(deadline)
             found = self.unit.inspect(scope_id, allocation_id, process=self._spawned.get(allocation_id))
             allocations.append(self._observation(
                 scope_id, allocation_id, found["phase"], found["observation"],
@@ -441,46 +462,55 @@ class LocalResourceProvider:
                 allocation_id, exc_info=True)
 
     def ensure_absent(self, exact_identity, terminate_deadline_ms, *, strict_deadline=False):
+        if type(terminate_deadline_ms) is not int or terminate_deadline_ms <= 0:
+            raise ResourceError('INVALID_SPEC', 'Termination needs a positive remaining duration')
+        deadline = time.monotonic() + terminate_deadline_ms / 1000
         try:
-            return self._retire(exact_identity, terminate_deadline_ms, strict_deadline=strict_deadline)
+            return self._retire(exact_identity, deadline=deadline)
         except (OSError, ResourceError):
             # The unit's own files could not settle it: its lock is gone, or another
             # run's observation released the record between two ledger calls. A
             # ledger release that names this very unit then stands as its exit.
-            accepted = self._accept_observed_exit(exact_identity["scope_id"], exact_identity["allocation_id"])
+            accepted = self._accept_observed_exit(exact_identity['scope_id'], exact_identity['allocation_id'],
+                deadline=deadline, exact_identity=exact_identity)
             if accepted is None:
                 raise
             return accepted
 
-    def _retire(self, exact_identity, terminate_deadline_ms, *, strict_deadline=False):
+    def _retire(self, exact_identity, *, deadline):
+        _check_deadline(deadline)
         scope_id = exact_identity["scope_id"]
         allocation_id = exact_identity["allocation_id"]
         identifier(scope_id)
         identifier(allocation_id)
         process = self._spawned.get(allocation_id)
         found = self.unit.inspect(scope_id, allocation_id, process=process)
+        if exact_identity.get('provider_uid') not in (None, _provider_uid(found['identity'])):
+            raise ResourceError('ARTIFACT_MISMATCH', 'Cleanup names another original provider identity')
         if found["phase"] == "REQUESTED":
             # A capacity-pending request may never have reserved anything.
             # Unit absence proves no host existed; only an existing unbound
             # reservation needs release. A bound record still fails closed.
-            prior = self.pool.reservation_view(allocation_id)
+            prior = self.pool.reservation_view(allocation_id, deadline=deadline)
             if prior is not None and prior['state'] != 'RELEASED':
                 self.pool.release(allocation_id, {
                     "confirmed": True, "identity": None,
                     "evidence_ref": "never-spawned:" + allocation_id,
-                })
-            self._release_devices(allocation_id, "never-spawned:" + allocation_id)
+                }, deadline=deadline)
+            self._release_devices(allocation_id, 'never-spawned:' + allocation_id, deadline=deadline)
             self._close_confirmed_control(allocation_id)
             return {"allocation_id": allocation_id, "cleanup": "CONFIRMED",
                     "evidence_ref": "never-spawned:" + allocation_id, "observed_at_ms": _now_ms()}
-        evidence = self.unit.stop(scope_id, allocation_id, terminate_deadline_ms=terminate_deadline_ms,
-                                  process=process,
-                                  **({"strict_deadline": True} if strict_deadline else {}))
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            raise ResourceError('CLEANUP_UNCONFIRMED', 'Original termination deadline expired')
+        evidence = self.unit.stop(scope_id, allocation_id, terminate_deadline_ms=remaining_ms,
+                                  process=process, strict_deadline=True)
         if evidence["confirmed"]:
-            prior = self.pool.reservation_view(allocation_id)
+            prior = self.pool.reservation_view(allocation_id, deadline=deadline)
             if prior is None or prior['state'] != 'RELEASED':
-                self.pool.release(allocation_id, evidence)
-            self._release_devices(allocation_id, evidence["evidence_ref"])
+                self.pool.release(allocation_id, evidence, deadline=deadline)
+            self._release_devices(allocation_id, evidence['evidence_ref'], deadline=deadline)
             self._spawned.pop(allocation_id, None)
             self._close_confirmed_control(allocation_id)
             return {"allocation_id": allocation_id, "cleanup": "CONFIRMED",

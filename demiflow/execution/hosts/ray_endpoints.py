@@ -94,13 +94,15 @@ class DataflowRayConnector(_RayControlConnector):
             options['runtime_env'] = {'env_vars': dict(environment)}
         return options
 
-    def request_cut(self, allocation_id: str, request: "CutRequest") -> None:
+    def request_cut(self, allocation_id: str, request: "CutRequest", *, deadline) -> None:
+        _startup_remaining(deadline)
         ray.get(self._actor(allocation_id).request_cut.remote(request),
-                timeout=self._command_timeout_s)
+                timeout=_startup_remaining(deadline) / 1000)
 
-    def deliver_control_reply(self, allocation_id: str, reply: "ControlReply") -> None:
+    def deliver_control_reply(self, allocation_id: str, reply: "ControlReply", *, deadline) -> None:
+        _startup_remaining(deadline)
         ray.get(self._actor(allocation_id).deliver_control_reply.remote(reply),
-                timeout=self._command_timeout_s)
+                timeout=_startup_remaining(deadline) / 1000)
 
 class RayHostEndpoint(_EndpointBase):
     _entrypoint = "demiflow-worker-actor"
@@ -240,6 +242,8 @@ class RayHostEndpoint(_EndpointBase):
             return self._decode_control_pull(limit)
         if type(events) not in (tuple, list) or len(events) > self._pull_limit:
             raise DataflowError('INVALID_CONTRACT', 'Ray mailbox exceeded its requested event credit')
+        for event in events:
+            self._check_event_identity(event)
         return tuple(events)
 
     def _decode_control_pull(self, limit):
@@ -259,6 +263,7 @@ class RayHostEndpoint(_EndpointBase):
             del raw
             if event is None:
                 break  # Temporary occupancy; leave the exact frame and offset.
+            self._check_event_identity(event)
             decoded.append(event)
             offset += 4 + size
             remaining -= 1
@@ -282,10 +287,11 @@ class RayHostEndpoint(_EndpointBase):
             pending = actor.receive_many.remote(tuple(command for command, _ in frames))
         else:
             pending = actor.receive.remote(frames[0][0])
-        ray.get(pending, timeout=self._services.policy.control_timeout_ms / 1000)
+        ray.get(pending, timeout=_startup_remaining(self._operation_deadline()) / 1000)
 
     def prepare(self, assignment: "WorkerAssignment", *, deadline_ms, recovery_image=None) -> None:
         deadline = _startup_deadline(deadline_ms)
+        original = self._assignment
         if self._assignment is None:
             from demiflow.execution.hosts.environment import allocation_environment
             environment = allocation_environment(assignment, store=self._services.store,
@@ -295,19 +301,16 @@ class RayHostEndpoint(_EndpointBase):
         try:
             super().prepare(assignment, deadline_ms=_startup_remaining(deadline), recovery_image=recovery_image)
         except BaseException:
-            self._connector.abort(self._allocation_id)
+            if original is None:
+                self._connector.abort(self._allocation_id)
             raise
 
     def activate(self, assignment: "WorkerAssignment", *, deadline_ms) -> None:
         deadline = _startup_deadline(deadline_ms)
         if self._assignment != assignment:
             raise DataflowError("FENCED", "worker assignment was not staged before allocation")
-        binding = self._services.resources.state.read_allocation_identity(self._scope_id, self._allocation_id)
-        observed = binding['observation'] if binding is not None else None
-        if (observed is None or observed.get('phase') != 'RUNNING'
-                or observed.get('boot_id') != self._boot_id
-                or observed.get('allocation_id') != self._allocation_id):
-            raise DataflowError('FENCED', 'Ray worker lacks its original running allocation')
+        binding = self._running_allocation(assignment)
+        observed = binding['observation']
         effective = observed['effective_resources']
         self._allocation_envelope = {'schema': 'demiflow.allocation_envelope.v2',
             'scratch_bytes': 0, 'control_reserved': None, 'allocation_id': self._allocation_id,
@@ -317,9 +320,7 @@ class RayHostEndpoint(_EndpointBase):
         _, grant, manifest_ref = self._build_launch(assignment, deadline=deadline)
         self._activate_assignment(assignment, grant, manifest_ref, deadline=deadline)
 
-    def _send_k3(self, kind: str, payload: dict, *, timeout_ms=None, progress=None) -> dict:
-        deadline = time.monotonic() + min(self._services.policy.control_timeout_ms,
-            timeout_ms if timeout_ms is not None else payload.get("deadline_ms", self._services.policy.control_timeout_ms)) / 1000
+    def _send_k3_until(self, kind: str, payload: dict, *, deadline, progress=None) -> dict:
         self.flush_business()
         actor = self._connector._actor(self._allocation_id)
         _startup_remaining(deadline)
@@ -345,6 +346,12 @@ class RayHostEndpoint(_EndpointBase):
             if reply_admission is not None:
                 reply_admission.drained(0)
             raise DataflowError('DEADLINE_EXCEEDED', 'Original Ray K3 send deadline elapsed')
+        payload = dict(payload)
+        for name in ('deadline_ms', 'ready_deadline_ms'):
+            if name in payload:
+                payload[name] = min(payload[name], _startup_remaining(deadline))
+        if kind == 'Assign':
+            payload['assignment'] = dict(payload['assignment'], ready_deadline_ms=_startup_remaining(deadline))
         command = actor.handle.remote(self._k3_envelope(kind, payload),
             resource_envelope=getattr(self, '_allocation_envelope', None),
             encoded=reply_admission is not None)
@@ -436,5 +443,5 @@ class RayHostEndpoint(_EndpointBase):
 
     def deliver_reply(self, reply: "ControlReply") -> None:
         self.flush_business()
-        self._connector.deliver_control_reply(self._allocation_id, reply)
+        self._connector.deliver_control_reply(self._allocation_id, reply, deadline=self._operation_deadline())
 

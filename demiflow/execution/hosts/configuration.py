@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING
 from demiflow.execution.contracts.dataflow import DataLocation, DomainProof
@@ -30,6 +31,8 @@ def resource_scope_binding(resources, policy, *, attempt):
                        capacity_root=str(pool.root))
     elif policy.provider == 'native_remote':
         binding.update(worker_host_ref=resources.provider.deployment_ref, native_attempt=attempt)
+    elif policy.provider == 'ray_core':
+        binding.update(resources.provider.deployment_binding())
     if policy.provider in {'local', 'ray_core'}:
         from demiflow.execution.hosts.devices import device_configuration
         from demiflow.execution.contracts.recovery_contract import identity
@@ -38,10 +41,14 @@ def resource_scope_binding(resources, policy, *, attempt):
             binding['device_authority'] = identity(devices.authority())
     return binding
 
-def driver_resources(action: "RunAction", policy: RuntimePolicy, *, store=None, bounds=None):
+def driver_resources(action: "RunAction", policy: RuntimePolicy, *, store=None, bounds=None, deadline):
     from demiflow.resources.manager import ManagerBounds, ResourceManager
     from demiflow.execution.hosts.run_state import RunResourceState
     run = action.context
+    from demiflow.resources.capacity import inherited_envelope, _check_deadline
+    _check_deadline(deadline, required=True)
+    if run.resource_envelope != inherited_envelope():
+        raise DataflowError('FENCED', 'Run resource envelope differs from the original inherited allocation')
     root = run.directory.with_name(run.directory.name + "-driver-resources")
     state = RunResourceState(run.journal)
     if policy.provider == "native_remote":
@@ -51,7 +58,7 @@ def driver_resources(action: "RunAction", policy: RuntimePolicy, *, store=None, 
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Native Worker services require a trusted bound deployment')
         topology = getattr(run, '_native_worker_topology', None)
         if topology is None:
-            topology = deployment.open_run(run, store=store, policy=policy, bounds=bounds)
+            topology = deployment.open_run(run, store=store, policy=policy, bounds=bounds, deadline=deadline)
             run._native_worker_topology = topology
             sessions = topology[0]
             # The next action shares the original per-host controller.
@@ -124,7 +131,10 @@ def original_job_resources(run, scope_id):
                         ManagedProcessUnit(units), device_pool=devices), state)
 
 def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactStore,
-                  bounds: Bounds, *, provider=None) -> tuple[HostDescriptor, ...]:
+                  bounds: Bounds, *, provider=None, deadline_ms) -> tuple[HostDescriptor, ...]:
+    if type(deadline_ms) is not int or deadline_ms <= 0:
+        raise DataflowError('DEADLINE_EXCEEDED', 'Host preparation has no remaining deadline')
+    deadline = time.monotonic() + deadline_ms / 1000
     run = action.context
     revision = run.journal.recovery_identity()["platform_revision"]
     if policy.provider == "local":
@@ -147,7 +157,6 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
         raise DataflowError("INVALID_CONTRACT", "unsupported provider: " + str(policy.provider))
     from dataclasses import replace
     import secrets
-    deadline = time.monotonic() + min(bounds.timeout_ms, policy.control_timeout_ms) / 1000
     challenge_bytes = secrets.token_bytes(32)
     challenge = store.put(iter([challenge_bytes]), max_bytes=len(challenge_bytes),
                           media_type="application/octet-stream")
@@ -171,14 +180,21 @@ def _ray_hosts(policy: RuntimePolicy, revision: str, *, provider=None) -> tuple[
     for node in ray.nodes():
         if not node.get("Alive"):
             continue
+        resources = node.get('Resources', {})
+        if any(type(resources.get(key)) not in (int, float)
+               or not math.isfinite(resources[key]) or resources[key] < 0
+               for key in ('CPU', 'memory')):
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Ray host lacks observed CPU or memory capacity')
+        if resources['CPU'] == 0 or resources['memory'] == 0:
+            continue
         host_id = "ray-" + node["NodeID"]
         admitted_gpus = provider.device_host_capacity(host_id) if provider is not None else 0
         hosts.append(HostDescriptor(
             host_id=host_id, provider="ray_core", runtime_revision=revision,
             store_domains=(policy.store_id,),
-            logical_resources={"cpu_millis": float(node.get("Resources", {}).get("CPU", 1)) * 1000,
-                               "memory_bytes": float(node.get("Resources", {}).get("memory", 1024 ** 3)),
-                               "gpu": min(float(node.get("Resources", {}).get("GPU", 0)), admitted_gpus)},
+            logical_resources={"cpu_millis": float(resources['CPU']) * 1000,
+                               "memory_bytes": float(resources['memory']),
+                               "gpu": min(float(resources.get('GPU', 0)), admitted_gpus)},
             isolation_capabilities=("cpu-map", "stream")))
     if not hosts:
         raise DataflowError("RESOURCE_INFEASIBLE", "no alive Ray Core host is available")

@@ -118,11 +118,14 @@ class RunResourceState:
 
     @staticmethod
     def _ensure_tables(db):
-        db.executescript(_SCHEMA)
+        # This fixed DDL has no embedded semicolons. executescript() commits
+        # the caller's transaction, separating the fence check from its writes.
+        for statement in _SCHEMA.split(';'):
+            if statement.strip():
+                db.execute(statement)
 
     def _existing_cleanup_tables(self, db):
         if self.cleanup_only:
-            # executescript would commit the already-fenced transaction.
             # Recovery never creates a resource namespace or runs DDL.
             if not self._tables_exist(db):
                 raise ResourceError('INVALID_SPEC', 'original resource namespace is unavailable')
