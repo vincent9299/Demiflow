@@ -701,3 +701,105 @@ def test_unprojectable_native_material_blocks_full_gc(carrier):
     from test_runtime_v3_x import make_bounds
     with pytest.raises(DataflowError, match='INCOMPATIBLE_HISTORY.*complete typed material'):
         history.checkpoint_material_roots(carrier, bounds=make_bounds())
+
+
+def _dynamic_chunk_capture_case():
+    """Exercise 13 admission with real DTOs and an observed native reply boundary."""
+    import threading
+    from types import SimpleNamespace as NS
+    from demiflow.execution.contracts.dataflow import PartitionWork
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+    from demiflow.execution.contracts.local_boundary import checkpoint_logical_unit_id
+    from test_chunk_contract import chunk, work, policy, frontier
+    from test_chunk_cut_contract import cut
+    from test_runtime_v3_x import make_bounds
+    old = replace(work(), source_split_ids=())
+    current = replace(work(chunk(1)), source_split_ids=())
+    source = PartitionWork('demiflow.partition_work.v1', compute_whole_work_id(
+        'action-1', 0, 'source-stage', 'source-part'), 'source-stage', 'source-part',
+        ('b' * 64,), ())
+    stages = (NS(stage_id='source-stage', partitions=('source-part',), occurrences=('d' * 64,)),
+              NS(stage_id=old.stage_id, partitions=(old.partition_id,), occurrences=('e' * 64,)))
+    cp = policy(occurrences=('d' * 64, 'e' * 64))
+    before = frontier()
+    request = cut(old, source, chunk_frontiers={cp.domain_id: before})
+    pending = checkpoint._PendingCut(request)
+    pending.storage_key = 'f' * 64
+    for stage in stages:
+        for part in stage.partitions:
+            key = checkpoint_logical_unit_id(plan_revision=0, stage_id=stage.stage_id, partition_id=part)
+            pending.logical_units[key] = dict(stage_id=stage.stage_id, partition_id=part)
+    bindings, attempts, fail = {}, [], []
+    def register(fence, *, cut_key, capture_key, binding, bounds):
+        attempts.append(binding)
+        previous = bindings.setdefault(capture_key, binding)
+        if previous != binding:
+            raise DataflowError('FENCED', 'Native registration changed its original binding')
+        if fail:
+            fail.pop()
+            raise OSError('original native reply lost')
+    coordinator = object.__new__(checkpoint.DataflowCheckpointCoordinator)
+    coordinator._closed, coordinator._fence, coordinator._route_epoch = False, 'fence', 0
+    coordinator._lock, coordinator._last_image = threading.RLock(), None
+    coordinator._action = NS(action_id='action-1', context=NS(ref=NS(run_id='run'),
+        attempt=1, fence='fence', journal=NS(register_checkpoint_capture=register)))
+    coordinator._physical = NS(plan_revision=0, stages=stages, chunk_policies={cp.domain_id: cp},
+        splits=(NS(split_id='b' * 64, source_id='d' * 64),), bounds=make_bounds())
+    coordinator._pending = {request.cut_id: pending}
+    def admit(value, observed):
+        return coordinator.register_capture(request.cut_id, logical_unit=(value.stage_id, value.partition_id),
+            works={value.work_id: value}, assignments={value.work_id: ('allocation', 'boot', 3)}, completed={},
+            chunk_frontiers={cp.domain_id: observed}, handoff_completions={})
+    return coordinator, pending, old, current, source, before, admit, bindings, attempts, fail
+
+
+def test_chunk_units_freeze_actual_work_and_preserve_terminal_context():
+    from demiflow.execution.contracts.dataflow_codec import wire_digest
+    c, pending, old, current, source, before, admit, bindings, attempts, _ = _dynamic_chunk_capture_case()
+    delivery = replace(before, next_chunk_ordinal=1, released_position=(0, 1), head_output_rows=1)
+    terminal = admit(current, delivery)
+    assert terminal.work_ids == {current.work_id}
+    assert set(terminal.request.work_specs) == {current.work_id}
+    assert old.work_id not in terminal.request.work_specs
+    assert pending.initial_request.work_specs[old.work_id] == old
+    with pytest.raises(DataflowError, match='logical scope'):
+        c._require_capture_scope(pending)
+    later = replace(delivery, next_chunk_ordinal=2, released_position=(0, 2), head_output_rows=0,
+                    source_cursors=(current.chunk.end_cursor,))
+    upstream = admit(source, later)
+    assert upstream.work_ids == {source.work_id}
+    assert set(upstream.request.work_specs) == {current.work_id, source.work_id}
+    assert terminal.request is not upstream.request
+    fixed = upstream.request.chunk_frontiers[before.domain_id]
+    assert (fixed.next_chunk_ordinal, fixed.released_position, fixed.head_output_rows) == (1, (0, 1), 1)
+    assert fixed.source_cursors == later.source_cursors
+    assert terminal.request.chunk_frontiers[before.domain_id].source_cursors == ()
+    c._require_capture_scope(pending)
+    assert admit(current, delivery) is terminal
+    assert pending.request is upstream.request  # Old registration retry cannot roll back newer context.
+    assert bindings[terminal.capture_id]['request_digest'] == wire_digest(
+        terminal.request, 'CutRequest', c._physical.bounds)
+    assert [value['work_id'] for value in bindings[upstream.capture_id]['works']] == [source.work_id]
+    with pytest.raises(DataflowError, match='retry changed'):
+        admit(old, delivery)
+    assert len(attempts) == 3
+
+
+def test_lost_chunk_registration_reply_keeps_exact_request_without_authority():
+    c, pending, _, current, source, before, admit, bindings, attempts, fail = _dynamic_chunk_capture_case()
+    with pytest.raises(DataflowError, match='terminal delivery'):
+        admit(source, before)
+    assert not pending.capture_plans and not bindings
+    initial = pending.request
+    fail.append(True)
+    with pytest.raises(OSError, match='reply lost'):
+        admit(current, before)
+    assert len(bindings) == len(pending.capture_plans) == 1
+    assert not pending.captures and pending.request is initial
+    with pytest.raises(DataflowError, match='registration remains unconfirmed'):
+        admit(source, before)
+    registration = admit(current, before)
+    assert attempts[0] == attempts[1]
+    assert registration.request is pending.request
+    admit(source, before)
+    c._require_capture_scope(pending)

@@ -45,7 +45,7 @@ def persist_completed_chunk_boundary(completion, *, cut, work, physical, store, 
             or completion.buffers or transport.endpoint.controller_id is None):
         raise DataflowError('FENCED', 'Completed save differs from its original cut, work or physical owner')
     policy = validate_chunk_work(work, action_id=completion.action_id, plan_revision=physical.plan_revision,
-        stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies)
+        stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies, bounds=physical.bounds)
     digest = completed_identity(work, completion, bounds=bounds)
     context = store.checkpoint_context()
     if (context['driver_cut_key'] != checkpoint_storage_key(completion.action_id, cut.cut_id)
