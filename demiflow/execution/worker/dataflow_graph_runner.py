@@ -2216,6 +2216,26 @@ class WorkerGraphRunner:
         if blocks:
             blocks.flush(reason=reason, edge_id=edge_id)
 
+    def _hold_output_wait(self, edge):
+        # Only the producer of this blocked publication and its actual local
+        # call stack are affected. Buffered flushes retain edge provenance;
+        # unrelated branches and old works do not acquire a new demand fact.
+        occurrences = set(getattr(self, '_active_outputs', ()))
+        if edge is not None:
+            occurrences.add(edge.producer)
+        releases = []
+        try:
+            for occurrence in occurrences:
+                kernel = self.e._kernels.get((occurrence, self.partition))
+                calls = getattr(kernel, '_calls', None)
+                if calls is not None and calls.execution_slots is not None:
+                    releases.append(calls.hold_output_wait())
+        except BaseException:
+            for release in releases:
+                release()
+            raise
+        return releases
+
     def _publish_records(self, records, *, edge, spec, target, delivery,
                          first_sequence, last_sequence, output_releases, validated_raw=None):
         row_count = len(records)
@@ -2227,35 +2247,42 @@ class WorkerGraphRunner:
         output_release = output_release if callbacks else None
         delivery = delivery or self.e._next_operation_id('terminal')
         deadline = time.monotonic() + self.bounds.timeout_ms / 1000
-        while True:
-            self.services.check_stop()
-            if self.e._cancel_event.is_set():
-                raise DataflowError('CANCELLED', 'business execution cancelled')
-            with self._condition:
-                generation = self._wake_generation
-            try:
-                if (len(self._credits) >= self._credit_limit
-                        or not self.e._transport.has_capacity):
-                    raise DataflowError('CAPACITY_PENDING', 'data credit exhausted', retryable=True)
-                lease = (reserve_credit(spec.channel_id, target, rows=row_count, size_bytes=encoded_bytes,
-                           operation_id=delivery, state=self.e._channels) if spec is not None else None)
-                break
-            except DataflowError as exc:
-                if not exc.retryable:
-                    raise
-                if (self._park_mode and not (spec is not None
-                        and spec.mode == 'memory_incremental'
-                        and len(self._credits) < self._credit_limit)):
-                    raise DataflowError('RESOURCE_INFEASIBLE',
-                        'one operator invocation exceeds the parked durable credit window; co-resident execution required') from exc
-                if time.monotonic() >= deadline:
-                    raise DataflowError('DEADLINE_EXCEEDED', 'data delivery credit deadline') from exc
-                if self._advance_local_delivery():
-                    continue
+        output_wait = None
+        try:
+            while True:
+                self.services.check_stop()
+                if self.e._cancel_event.is_set():
+                    raise DataflowError('CANCELLED', 'business execution cancelled')
                 with self._condition:
-                    if (generation == self._wake_generation
-                            and not self.e._cancel_event.is_set()):
-                        self._condition.wait(.01)
+                    generation = self._wake_generation
+                try:
+                    if (len(self._credits) >= self._credit_limit
+                            or not self.e._transport.has_capacity):
+                        raise DataflowError('CAPACITY_PENDING', 'data credit exhausted', retryable=True)
+                    lease = (reserve_credit(spec.channel_id, target, rows=row_count, size_bytes=encoded_bytes,
+                               operation_id=delivery, state=self.e._channels) if spec is not None else None)
+                    break
+                except DataflowError as exc:
+                    if not exc.retryable:
+                        raise
+                    if output_wait is None:
+                        output_wait = self._hold_output_wait(edge)
+                    if (self._park_mode and not (spec is not None
+                            and spec.mode == 'memory_incremental'
+                            and len(self._credits) < self._credit_limit)):
+                        raise DataflowError('RESOURCE_INFEASIBLE',
+                            'one operator invocation exceeds the parked durable credit window; co-resident execution required') from exc
+                    if time.monotonic() >= deadline:
+                        raise DataflowError('DEADLINE_EXCEEDED', 'data delivery credit deadline') from exc
+                    if self._advance_local_delivery():
+                        continue
+                    with self._condition:
+                        if (generation == self._wake_generation
+                                and not self.e._cancel_event.is_set()):
+                            self._condition.wait(.01)
+        finally:
+            for release in output_wait or ():
+                release()
         payload = {'delivery_id': delivery, 'producer_partition': self.partition,
                    'target_partition': target, 'edge_id': edge.edge_id if edge else None,
                    'route_epoch': spec.route_epoch if spec is not None else TERMINAL_ROUTE_EPOCH,
@@ -2273,34 +2300,41 @@ class WorkerGraphRunner:
                         target=target, validated_raw=validated_raw, force_frames=force_frames)
                     while self._advance_local_delivery():
                         pass
-                    while True:
-                        self.services.check_stop()
-                        if self.e._cancel_event.is_set():
-                            raise DataflowError('CANCELLED', 'business execution cancelled')
-                        with self._condition:
-                            generation = self._wake_generation
-                        try:
-                            locator = self._peer.put(body, format=format, row_count=row_count,
-                                encoded_bytes=encoded_bytes, carriers=carriers,
-                                deadline_ms=max(1, int((deadline - time.monotonic()) * 1000)))
-                            break
-                        except DataflowError as exc:
-                            # This exact prepared body and channel lease remain on
-                            # the original business stack. No key/physical owner
-                            # has been installed and no source/kernel is rerun.
-                            if (exc.code != 'CAPACITY_PENDING' or not exc.retryable
-                                    or not exc.context.get('transport_publication_pending')):
-                                raise
-                            if self._park_mode and not (spec is not None and spec.mode == 'memory_incremental'):
-                                raise DataflowError('RESOURCE_INFEASIBLE',
-                                    'one operator invocation exceeds the parked physical output window; co-resident execution required') from exc
-                            if time.monotonic() >= deadline:
-                                raise DataflowError('DEADLINE_EXCEEDED', 'physical output release deadline') from exc
-                            if self._advance_local_delivery():
-                                continue
+                    output_wait = None
+                    try:
+                        while True:
+                            self.services.check_stop()
+                            if self.e._cancel_event.is_set():
+                                raise DataflowError('CANCELLED', 'business execution cancelled')
                             with self._condition:
-                                if generation == self._wake_generation and not self.e._cancel_event.is_set():
-                                    self._condition.wait(.01)
+                                generation = self._wake_generation
+                            try:
+                                locator = self._peer.put(body, format=format, row_count=row_count,
+                                    encoded_bytes=encoded_bytes, carriers=carriers,
+                                    deadline_ms=max(1, int((deadline - time.monotonic()) * 1000)))
+                                break
+                            except DataflowError as exc:
+                                # This exact prepared body and channel lease remain on
+                                # the original business stack. No key/physical owner
+                                # has been installed and no source/kernel is rerun.
+                                if (exc.code != 'CAPACITY_PENDING' or not exc.retryable
+                                        or not exc.context.get('transport_publication_pending')):
+                                    raise
+                                if output_wait is None:
+                                    output_wait = self._hold_output_wait(edge)
+                                if self._park_mode and not (spec is not None and spec.mode == 'memory_incremental'):
+                                    raise DataflowError('RESOURCE_INFEASIBLE',
+                                        'one operator invocation exceeds the parked physical output window; co-resident execution required') from exc
+                                if time.monotonic() >= deadline:
+                                    raise DataflowError('DEADLINE_EXCEEDED', 'physical output release deadline') from exc
+                                if self._advance_local_delivery():
+                                    continue
+                                with self._condition:
+                                    if generation == self._wake_generation and not self.e._cancel_event.is_set():
+                                        self._condition.wait(.01)
+                    finally:
+                        for release in output_wait or ():
+                            release()
                     key = locator['key']
                     block = TransferBlock('demiflow.transfer_block.v1', delivery, row_count,
                                           encoded_bytes, None, locator)

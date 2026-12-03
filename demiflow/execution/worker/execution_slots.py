@@ -83,6 +83,10 @@ class _ExecutionSlots:
             self._generation += 1
 
     def notify_demand(self, occurrence_id, reason, desired):
+        self.set_demand(occurrence_id, reason=reason, desired=desired)
+
+    def set_demand(self, occurrence_id, *, reason, desired):
+        """Coalesce the actual input, output and permit state for this work."""
         with self._lock:
             if occurrence_id not in self._declarations or self._binding is None:
                 return
@@ -95,7 +99,13 @@ class _ExecutionSlots:
             revision = 1 if previous is None else previous.revision + 1
             self._demand[occurrence_id] = ExecutionDemand(self._epoch,
                 self._declarations[occurrence_id], revision, reason, desired)
-            if reason == 'share_wait' and desired:
+            if (reason == 'output_blocked') != (previous is not None and previous.reason == 'output_blocked'):
+                # Previously deferred callbacks may run only after the same
+                # output owner reopens. No granted/active count changes here.
+                self._generation += 1
+            if reason in ('output_blocked', 'input_wait'):
+                self._needs.discard(occurrence_id)
+            elif desired:
                 self._needs.add(occurrence_id)
         self._wake()
 
@@ -106,6 +116,9 @@ class _ExecutionSlots:
             if occurrence_id not in self._limits:
                 raise DataflowError('FENCED', 'Callback is outside the sealed execution membership')
             limit = self._limits[occurrence_id]
+            demand = self._demand.get(occurrence_id)
+            if demand is not None and demand.reason == 'output_blocked':
+                return None  # An idle original grant is not output capacity.
             if self._active[occurrence_id] >= limit.replica:
                 return None
             declaration = self._declarations.get(occurrence_id)

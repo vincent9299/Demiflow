@@ -177,6 +177,7 @@ class ConcurrentCalls:
         self._call_states = {}
         self._call_lock = threading.RLock()
         self._business_active = set()
+        self._output_waits = 0
         self._restoring = False
         self._deferred_restore = None
         self._input_closed = False
@@ -331,6 +332,9 @@ class ConcurrentCalls:
                 self._charges[slot] = self._charge(input)
                 self.bytes_in_flight += self._charges[slot]
         if not self._restoring:
+            # This original input now belongs to the call queue. Publish its
+            # readiness before a real callback can take a previously idle slot.
+            self._report_demand()
             self._activate_controlled()
 
     def _activate_controlled(self):
@@ -352,17 +356,39 @@ class ConcurrentCalls:
                     # First admission, not just delivery, follows input order.
                     break
 
+    def hold_output_wait(self):
+        """Keep a real runner output wait visible until its original exit.
+
+        This is a local demand fact, not an execution permit or memory grant.
+        Active callbacks and generators keep their actual permits throughout.
+        """
+        with self._call_lock:
+            self._output_waits += 1
+            self._report_demand()
+        released = False
+        def release():
+            nonlocal released
+            with self._call_lock:
+                if released:
+                    return
+                released = True
+                self._output_waits -= 1
+                self._report_demand()
+        return release
+
     def _report_demand(self):
         if self.execution_slots is None:
             return
         with self._call_lock:
             states = tuple(self._call_states.values())
             desired = sum(not state['callback_finished'] for state in states)
-            blocked = any(output.full() for _, output, _, _ in self.jobs)
+            blocked = self._output_waits or any(output.full() for _, output, _, _ in self.jobs)
             waiting = any(not state['started'] and state['generation'] is not None for state in states)
             reason = ('output_blocked' if blocked else 'share_wait' if waiting
                       else 'ready' if desired else 'input_wait')
-        self.execution_slots.notify_demand(self.occurrence_id, reason, min(self.count, desired))
+            # Serialize observation and publication with actual completion; an
+            # older poll cannot overwrite a newly installed physical wait.
+            self.execution_slots.set_demand(self.occurrence_id, reason=reason, desired=min(self.count, desired))
 
     def _run_controlled(self, job):
         slot, output, future, metadata = job
