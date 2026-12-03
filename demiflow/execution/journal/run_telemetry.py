@@ -1,6 +1,7 @@
 """Optional bounded performance sidecar. Never authorizes or finalizes a run."""
 
 import time
+from collections.abc import Mapping
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
@@ -271,6 +272,11 @@ class Telemetry:
             return False
         return self._exporter.submit(action_id=action_id, allocation_id=allocation_id,
             boot_id=boot_id, work_id=work_id, assignment_epoch=assignment_epoch, samples=samples)
+
+    def request_samples_flush(self):
+        """Ask the existing optional exporter to flush, without waiting for I/O."""
+        if self._exporter is not None:
+            self._exporter.request_flush()
 
     def _drain_samples(self):
         self._exporter.run()
@@ -645,21 +651,34 @@ def committed_graph_metrics(graph, physical, image, store, *, bounds, live_rows=
     return result
 
 
-def record_execution_metadata(request, execution):
-    """Transfer the original final view, then retire actually closed control copies."""
+def record_execution_metadata(request, execution, *, initialize: bool = False,
+                              force: bool = False) -> Mapping | None:
+    """Return passive SDK facts and retire the original final control copies.
+
+    Initialization only projects the existing execution; it neither creates an
+    observation owner nor marks its final view delivered. A forced diagnostic
+    flush merely wakes the already admitted exporter. The SDK caller owns the
+    public metadata value and its observer, including callback failures.
+    """
+    if type(initialize) is not bool or type(force) is not bool:
+        raise TypeError('Metadata initialization and force flags must be bool')
     try:
-        _record_execution_metadata(request, execution)
+        if force:
+            diagnostics = getattr(execution, '_driver_diagnostics', None)
+            if diagnostics is not None:
+                diagnostics.request_flush()
+        return _record_execution_metadata(request, execution)
     finally:
-        retire = getattr(execution, 'retire_control_observations', None)
-        if retire is not None:
-            retire()
+        if not initialize:
+            retire = getattr(execution, 'retire_control_observations', None)
+            if retire is not None:
+                retire()
 
 
 def _record_execution_metadata(request, execution):
     """Retain the SDK result identity and original completion, without a report ledger."""
     if request.observe is None:
         return
-    from demiflow.data.stats import ExecutionMetadata
     graph, physical = execution._graph, execution._physical
     failure = getattr(execution, '_failure', None)
     if failure is not None:
@@ -676,8 +695,8 @@ def _record_execution_metadata(request, execution):
         'action_id': request.action.action_id}
     if failure is not None:
         diagnostics['failure_type'] = type(failure).__module__ + '.' + type(failure).__qualname__
-    request.observe(ExecutionMetadata(source_name=type(request.source).__name__, stages=(),
-        rows_output=execution._confirmed_rows, diagnostics=diagnostics, run_ref=request.action.context.ref))
+    return dict(source_name=type(request.source).__name__, stages=(),
+        rows_output=execution._confirmed_rows, diagnostics=diagnostics, run_ref=request.action.context.ref)
 
 
 def observe_stream_progress(execution, stats):
