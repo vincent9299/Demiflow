@@ -161,6 +161,38 @@ class ManagedProcessUnit:
             raise ResourceError("INVALID_SPEC", "persistent allocation spec differs", allocation_id=allocation_id)
         return directory
 
+    def acquire_unit(self, scope_id, allocation_id, spec_hash, *, deadline=None):
+        """Hold the original allocation inode before any physical child exists.
+
+        The caller owns the returned descriptor until it transfers it to the
+        original process or thread unit. This does not reserve another slice.
+        """
+        _check_deadline(deadline)
+        directory = self.prepare(scope_id, allocation_id, spec_hash)
+        lock_path = directory / 'unit.lock'
+        original = self._read_record(directory / 'identity.json')
+        if lock_path.exists() and original.get('unit') is None:
+            raise ResourceError('OUTCOME_UNKNOWN', 'Original unit lock identity is unavailable', allocation_id=allocation_id)
+        unit_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            info = os.fstat(unit_fd)
+            unit_identity = {'device': info.st_dev, 'inode': info.st_ino}
+            if original.get('unit') not in (None, unit_identity):
+                raise ResourceError('OUTCOME_UNKNOWN', 'Original unit lock was replaced', allocation_id=allocation_id)
+            try:
+                fcntl.flock(unit_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ResourceError('OUTCOME_UNKNOWN', 'unit lock is still owned; discover before creating',
+                                    allocation_id=allocation_id) from None
+            os.fsync(unit_fd)
+            if original.get('unit') is None:
+                _save(directory / 'identity.json', {**original, 'unit': unit_identity})
+            _check_deadline(deadline)
+            return unit_fd, unit_identity
+        except BaseException:
+            os.close(unit_fd)
+            raise
+
     def spawn(self, scope_id, allocation_id, spec_hash, argv, *, env=None,
               envelope=None, bootstrap_timeout_s=30, log_path=None,
               extra_env=None, extra_pass_fds=(), deadline=None):
@@ -184,27 +216,9 @@ class ManagedProcessUnit:
             raise ResourceError("OUTCOME_UNKNOWN", "allocation already has a spawn record; inspect first",
                                 allocation_id=allocation_id)
         lock_path = directory / "unit.lock"
-        original = self._read_record(directory / 'identity.json')
-        if lock_path.exists() and original.get('unit') is None:
-            raise ResourceError('OUTCOME_UNKNOWN', 'Original unit lock identity is unavailable', allocation_id=allocation_id)
-        unit_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        unit_fd, unit_identity = self.acquire_unit(scope_id, allocation_id, spec_hash, deadline=deadline)
         process = None
         try:
-            info = os.fstat(unit_fd)
-            unit_identity = {'device': info.st_dev, 'inode': info.st_ino}
-            if original.get('unit') not in (None, unit_identity):
-                raise ResourceError('OUTCOME_UNKNOWN', 'Original unit lock was replaced', allocation_id=allocation_id)
-            try:
-                fcntl.flock(unit_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise ResourceError("OUTCOME_UNKNOWN", "unit lock is still owned; discover before creating",
-                                    allocation_id=allocation_id) from None
-            os.fsync(unit_fd)
-            # Freeze the actual inode before a child can inherit it. Even if
-            # process.json fails later, this exact lock can prove all holders
-            # exited; a free replacement path never supplies that proof.
-            if original.get('unit') is None:
-                _save(directory / 'identity.json', {**original, 'unit': unit_identity})
             if deadline is not None:
                 bootstrap_timeout_s = min(bootstrap_timeout_s, deadline - time.monotonic())
                 if bootstrap_timeout_s <= 0:
@@ -238,8 +252,7 @@ class ManagedProcessUnit:
             if start is None:
                 raise ResourceError("OUTCOME_UNKNOWN", "spawned process vanished before identity binding",
                                     allocation_id=allocation_id)
-            identity = {"pid": process.pid, "start": start,
-                        "unit": {"device": info.st_dev, "inode": info.st_ino}}
+            identity = {"pid": process.pid, "start": start, "unit": unit_identity}
             _save(directory / "process.json", {
                 "identity": identity, "spec_hash": spec_hash,
                 "argv_digest": hashlib.sha256(document(list(argv))).hexdigest(),

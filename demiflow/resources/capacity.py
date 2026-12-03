@@ -27,18 +27,25 @@ def track_owned_thread(thread):
 
 
 _thread_envelope = ContextVar("demiflow_allocation_envelope", default=None)
+_thread_envelope_path = ContextVar("demiflow_allocation_envelope_path", default=None)
 
 
 @contextmanager
-def allocation_envelope(value, *, track_thread=None):
+def allocation_envelope(value, *, track_thread=None, unit_fd=None, envelope_path=None):
     """An admitted same-process host slice, without changing process env."""
     value = decode_allocation_envelope(value)
+    if (unit_fd is None) != (envelope_path is None):
+        raise ResourceError('INVALID_SPEC', 'Allocation unit and original envelope file must travel together')
+    from .process_observation import allocation_unit
     token = _thread_envelope.set(value)
+    path_token = _thread_envelope_path.set(envelope_path)
     tracker_token = _thread_tracker.set(track_thread)
     try:
-        yield
+        with allocation_unit(unit_fd):
+            yield
     finally:
         _thread_envelope.reset(token)
+        _thread_envelope_path.reset(path_token)
         _thread_tracker.reset(tracker_token)
 
 
@@ -119,7 +126,7 @@ def inherited_process_allocation():
         raise ResourceError('OUTCOME_UNKNOWN', 'Inherited allocation unit is not actually held')
     envelope = inherited_envelope()
     result = {UNIT_ENV: str(unit[0])} if unit else {}
-    path = os.environ.get(ENVELOPE_ENV)
+    path = _thread_envelope_path.get() or os.environ.get(ENVELOPE_ENV)
     if envelope is not None:
         if not unit or path is None:
             raise ResourceError('UNSUPPORTED_CAPABILITY', 'Process launch requires the original unit and envelope file')

@@ -8,6 +8,8 @@ its parent-death signal. This is participant coordination, not a sandbox.
 import fcntl
 import hashlib
 import ctypes
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 import platform
 import re
@@ -16,6 +18,26 @@ import signal
 import time
 
 UNIT_ENV = "DEMIFLOW_EXECUTION_UNIT_FD"
+_allocation_unit_fd = ContextVar('demiflow_allocation_unit_fd', default=None)
+
+
+@contextmanager
+def allocation_unit(fd):
+    """Carry an actually held unit through a same-process worker's context."""
+    if fd is not None and (type(fd) is not int or fd < 3):
+        raise ValueError('Invalid execution unit descriptor')
+    token = _allocation_unit_fd.set(fd)
+    try:
+        if fd is not None and held_unit() != (fd,):
+            raise ValueError('Allocation unit descriptor is not actually held')
+        yield
+    finally:
+        _allocation_unit_fd.reset(token)
+
+
+def _current_unit_fd():
+    current = _allocation_unit_fd.get()
+    return current if current is not None else os.environ.get(UNIT_ENV)
 
 
 def _pidfd(pid):
@@ -52,7 +74,7 @@ def require_pidfds():
 
 
 def inherited_unit():
-    value = os.environ.get(UNIT_ENV)
+    value = _current_unit_fd()
     if value is None:
         return ()
     fd = int(value)
@@ -68,7 +90,7 @@ def held_unit():
     Empty outside a unit, and in a process that inherited the unit's environment
     without the lock itself: only a descriptor still holding the flock is the lock.
     """
-    value = os.environ.get(UNIT_ENV)
+    value = _current_unit_fd()
     if value is None:
         return ()
     try:

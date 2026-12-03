@@ -6,6 +6,7 @@ resource grants, control protocol, journal RPC and snapshots remain unchanged.
 from concurrent.futures import Future, TimeoutError
 from contextvars import Context, copy_context
 from queue import Queue, Full
+import os
 import sys
 import threading
 import time
@@ -16,7 +17,8 @@ from demiflow.execution.worker.runtime import validate_worker_launch
 
 
 class _ThreadUnit:
-    def __init__(self, launch, *, spec_hash, envelope, context=None):
+    def __init__(self, launch, *, spec_hash, envelope, context=None,
+                 unit_fd=None, envelope_path=None, autostart=True):
         from demiflow.resources.contracts import decode_allocation_envelope
         self.launch = launch
         self.spec_hash = spec_hash
@@ -29,9 +31,14 @@ class _ThreadUnit:
         self.cleanup_error = None
         self._close_future = None
         self._stop_sent = False
+        self.unit_fd = unit_fd
+        self.envelope_path = envelope_path
+        info = None if unit_fd is None else os.fstat(unit_fd)
+        self.unit_identity = None if info is None else (info.st_dev, info.st_ino)
         self.thread = threading.Thread(target=(context or Context()).run, args=(self._run,),
                                        name='demiflow-thread-host', daemon=True)
-        self.thread.start()
+        if autostart:
+            self.thread.start()
 
     def _track(self, thread):
         with self.owned_lock:
@@ -44,7 +51,8 @@ class _ThreadUnit:
         from demiflow.resources.capacity import allocation_envelope
         from demiflow.execution.hosts.dataflow_worker_host import HostedDataflowWorker
         try:
-            with allocation_envelope(self.envelope, track_thread=self._track):
+            with allocation_envelope(self.envelope, track_thread=self._track,
+                                     unit_fd=self.unit_fd, envelope_path=self.envelope_path):
                 self.host = HostedDataflowWorker(self.launch, self.spec_hash, self.launch['boot_id'])
                 self.ready.set_result(None)
                 while True:
@@ -87,6 +95,9 @@ class _ThreadUnit:
 
     def shutdown(self, *, timeout_ms):
         deadline = time.monotonic() + timeout_ms / 1000
+        if self.thread.ident is None and not self.thread.is_alive():
+            self._release_unit()
+            return True
         if not self.ready.done():
             try:
                 self.ready.result(timeout=max(0, deadline-time.monotonic()))
@@ -127,7 +138,20 @@ class _ThreadUnit:
         for thread in owned:
             if thread is not threading.current_thread():
                 thread.join(timeout=max(0, deadline-time.monotonic()))
-        return not self.thread.is_alive() and all(not t.is_alive() for t in owned)
+        stopped = not self.thread.is_alive() and all(not t.is_alive() for t in owned)
+        if stopped:
+            self._release_unit()
+        return stopped
+
+    def _release_unit(self):
+        if self.unit_fd is not None:
+            info = os.fstat(self.unit_fd)
+            if (info.st_dev, info.st_ino) != self.unit_identity:
+                raise DataflowError('UNKNOWN_EFFECT', 'Original thread allocation descriptor changed')
+            # Do not LOCK_UN: descendants share this open file description.
+            # Closing this owner's descriptor preserves their original lock.
+            os.close(self.unit_fd)
+            self.unit_fd = None
 
 
 class DataflowThreadConnector:
@@ -153,14 +177,20 @@ class DataflowThreadConnector:
     def launch_spec(self, allocation_id):
         return self._staged[allocation_id]
 
-    def start(self, allocation_id, *, spec_hash, envelope):
+    def start(self, allocation_id, *, spec_hash, envelope, unit_fd=None, envelope_path=None):
         if allocation_id in self.units:
             original = self.units[allocation_id]
-            if original.spec_hash != spec_hash or original.envelope != envelope:
+            if (original.spec_hash != spec_hash or original.envelope != envelope
+                    or unit_fd is not None and original.unit_fd != unit_fd):
                 raise DataflowError('FENCED', 'thread allocation resources changed after start')
             return
-        self.units[allocation_id] = _ThreadUnit(self._staged[allocation_id],
-                                              spec_hash=spec_hash, envelope=envelope, context=self._contexts[allocation_id])
+        unit = _ThreadUnit(self._staged[allocation_id], spec_hash=spec_hash, envelope=envelope,
+                           context=self._contexts[allocation_id], unit_fd=unit_fd,
+                           envelope_path=envelope_path, autostart=False)
+        # Retain the exact physical owner even if starting the thread fails or
+        # its reply is interrupted after the thread has actually started.
+        self.units[allocation_id] = unit
+        unit.thread.start()
 
     def _host(self, allocation_id):
         unit = self.units[allocation_id]
@@ -187,6 +217,8 @@ class DataflowThreadConnector:
             with unit.owned_lock:
                 if unit.thread.is_alive() or any(thread.is_alive() for thread in unit.owned):
                     raise DataflowError('FENCED', 'cannot retire a live thread host or owned thread')
+            if getattr(unit, 'unit_fd', None) is not None:
+                raise DataflowError('FENCED', 'cannot retire a thread allocation still holding its unit')
         self.units.pop(allocation_id, None)
         self._staged.pop(allocation_id, None)
         self._contexts.pop(allocation_id, None)
@@ -363,4 +395,13 @@ def live_thread_units(provider):
         with unit.owned_lock:
             owned = tuple(unit.owned)
         live |= unit.thread.is_alive() or any(thread.is_alive() for thread in owned)
+        if not live and getattr(unit, 'unit_identity', None) is not None:
+            from pathlib import Path
+            from demiflow.resources.process_observation import unit_lock_status
+            device, inode = unit.unit_identity
+            try:
+                live |= unit_lock_status(Path(unit.envelope_path).parent / 'unit.lock',
+                                         {'device': device, 'inode': inode}) != 'released'
+            except OSError:
+                live = True
     return live
