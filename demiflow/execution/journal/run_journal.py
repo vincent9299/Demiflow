@@ -1566,6 +1566,12 @@ class RunJournal:
         from .run_reader import native_recovery_ids
         return native_recovery_ids(self, fence, bounds=bounds, parent_action_id=action_id)
 
+    def native_recovery_material_page(self, fence, *, kind, bounds, after=(), limit=32):
+        """Read original custody facts without inferring their recovery disposition."""
+        from .run_reader import native_recovery_material_page
+        return native_recovery_material_page(self, fence, kind=kind, bounds=bounds,
+                                             after=after, limit=limit)
+
     def set_action_snapshot(self, fence, action_id, snapshot):
         from demiflow.execution.contracts.recovery_contract import document, RecoveryContractError
         raw = document(snapshot).decode()
@@ -1683,7 +1689,7 @@ class RunJournal:
         return ensure(self, fence, action_id, physical_digest=physical_digest)
 
     def register_checkpoint_storage(self, fence, *, binding, bounds):
-        """Fix one cut's logical scope and reserve P in the original artifact budget."""
+        """Fix one cut's logical scope and its optional original plan P."""
         from demiflow.execution.contracts.dataflow import thaw_json
         from demiflow.execution.contracts.dataflow_errors import DataflowError
         from demiflow.execution.contracts.local_boundary import checkpoint_storage_key, decode_checkpoint_storage_binding
