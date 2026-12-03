@@ -26,7 +26,7 @@ def downstream_stage_order(graph, physical, stage_ids):
 
 class CaptureRound:
     """Only volatile orchestration; 13/15 still own registration and publication."""
-    def __init__(self, execution, works, owners, *, completed=None, residency=None, chunk_frontiers=None):
+    def __init__(self, execution, works, owners, *, completed=None, residency=None, chunk_frontiers=None, final=False):
         self.execution = execution
         self.chunk = chunk_frontiers is not None
         completed = completed or {}
@@ -59,7 +59,7 @@ class CaptureRound:
             inherited = execution._checkpoint.confirmed_chunk_sources(works, chunk_frontiers)
             for work, owner, value in inherited:
                 global_works[work.work_id], global_owners[work.work_id] = work, owner
-        self.cut = execution._checkpoint.begin(final=False, residency=residency,
+        self.cut = execution._checkpoint.begin(final=final, residency=residency,
             participants=tuple(participant(w) for w in global_works.values()),
             work_specs=global_works, work_assignments=global_owners, completed_work={},
             chunk_frontiers=chunk_frontiers or {}, handoff_completions=handoffs if self.chunk else {},

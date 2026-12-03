@@ -933,6 +933,70 @@ def test_next_whole_cut_waits_for_original_storage_reclamation(monkeypatch, all_
     assert execution._pending_completions == completions
 
 
+@pytest.mark.parametrize('mode', ['ordinary', 'finite', 'durable'])
+def test_whole_capture_registers_busy_actual_work_without_global_pause_or_planned_P(monkeypatch, mode):
+    from demiflow.execution.action_driver import checkpoint_capture
+    stage = _whole_stage('stage', 1, 1)
+    execution = _whole_driver((stage,))
+    execution._graph.edges = ()
+    execution._physical.checkpoint_storage_bytes = None
+    execution._whole_pending.clear()
+    work = execution._initial_work(stage, stage.partitions[0])
+    execution._works[work.work_id] = work
+    owner = ('allocation', 'boot', 1)
+    execution._phase_work_assignments[work.work_id] = owner
+    calls = []
+    endpoint = SimpleNamespace(_work_binding=(work.work_id, 1), _boot_id='boot',
+        request_capture=lambda command: calls.append(('capture', command)),
+        send_business=lambda command: pytest.fail('Normal capture paused the whole graph'),
+        request_cut=lambda cut: pytest.fail('Normal capture used a retired synchronous cut'))
+    execution._endpoints = {'allocation': endpoint}
+    execution._storage_pause_round = execution._awaiting_capture_image = None
+    execution._awaiting_release_image = execution._publication_future = None
+    execution._cut = execution._capture_round = execution._durable_residency = None
+    execution._phases, execution._phase_index = (('stage',),), 0
+    execution._completed_stages = set()
+    execution._contributions = {}
+    execution._state = 'running'
+    execution._checkpoint_requested = False
+    execution._idle = execution._done = set()
+    execution._bounds = object()
+    execution._completed_allocations = lambda workers: set()
+    execution._clear_checkpoint_wait = lambda: None
+    execution._check_checkpoint_deadline = lambda: None
+    execution._start_checkpoint_deadline = lambda: setattr(execution, '_checkpoint_deadline', time.monotonic() + 5)
+    execution._exchange.can_cut = lambda: pytest.fail('Capture waited for global exchange quiescence')
+    execution._phase_drained = lambda workers: False
+    execution._has_source_work = lambda endpoint: False
+    def begin(**kwargs):
+        calls.append(('begin', kwargs))
+        return SimpleNamespace(cut_id='original-cut', **kwargs)
+    def register(cut_id, **kwargs):
+        calls.append(('register', (cut_id, kwargs)))
+        assert kwargs['assignments'] == {work.work_id: owner}
+        return SimpleNamespace(capture_id='original-capture',
+            request=SimpleNamespace(work_assignments=kwargs['assignments']))
+    execution._checkpoint = SimpleNamespace(begin=begin, register_capture=register,
+        sources_exhausted=lambda: False, inputs_complete=lambda: False,
+        satisfied_splits=lambda: (), residency=None)
+    if mode == 'finite':
+        execution._phases = (('stage',), ('later',))
+    elif mode == 'durable':
+        execution._durable_residency = SimpleNamespace(active_index=0,
+            final=lambda *args, **kwargs: False, metadata=lambda *args: {'original': 'parked'})
+    monkeypatch.setattr(checkpoint_capture, 'checkpoint_capture_command',
+        lambda request, **kwargs: (request, kwargs))
+    execution.request_checkpoint()
+    assert not calls and not execution._idle
+    execution._advance_cut()
+    assert [name for name, _ in calls] == ['begin', 'register', 'capture']
+    assert calls[0][1]['checkpoint_storage_bytes'] is None
+    assert calls[0][1]['work_specs'] == {work.work_id: work}
+    assert execution._capture_round is not None and not execution._cut.final
+    execution._advance_cut()
+    assert [name for name, _ in calls] == ['begin', 'register', 'capture']
+
+
 def test_eight_whole_partitions_use_two_physical_demands_and_keep_pending_members():
     from demiflow.execution.contracts.dataflow import PartitionWork
     stage = _whole_stage('stage', 8, 2)
