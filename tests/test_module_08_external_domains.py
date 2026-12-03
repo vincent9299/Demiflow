@@ -81,3 +81,82 @@ def test_external_probe_reads_actual_full_nonce_and_never_grants_reclamation(tmp
                 verify_external_content_domain(host, declaration=declaration, challenge_ref=challenge,
                     store=store, bounds=bounds, deadline=time.monotonic() + 5)
             assert store.open_file_slots == original_slots
+
+
+@pytest.mark.parametrize('provider', ['local', 'native_remote'])
+def test_publication_probes_actual_driver_without_worker_capacity(tmp_path, provider):
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.hosts.configuration import verify_external_publication_domain
+    from demiflow.resources.process_observation import machine_identity
+    from test_module_08_domain_proofs import _declared_binding
+    from test_runtime_v3_artifact_accounting import store_fixture
+    actual = 'local' if provider == 'local' else identity(['demiflow-native-host-v1', machine_identity()])
+    external, challenge, declaration = _external(tmp_path)
+    with store_fixture(tmp_path) as (_, base, port):
+        binding = _declared_binding(base, provider, (actual,))
+        with closing(RunArtifactStore(root=base.root, store_id=base.store_id, journal=port,
+                bounds=base._bounds, reclamation_binding=binding)) as store:
+            before = store.open_file_slots
+            proof = verify_external_publication_domain(declaration=declaration, challenge_ref=challenge,
+                store=store, bounds=store._bounds, deadline=time.monotonic() + 5)
+            assert proof.host_id == actual and proof.store_id == 'raw'
+            assert proof.challenge_digest == challenge.sha256
+            assert proof.namespace_digest == external_content_namespace(
+                declaration['store_identity'], deadline=time.monotonic() + 5)
+            assert proof.durable and not proof.online_reclamation and proof.root_identity is None
+            assert store.open_file_slots == before
+            (external.directory / challenge.sha256[:2] / challenge.sha256).write_bytes(b'x' * 32)
+            with pytest.raises(DataflowError, match='original external content domain'):
+                verify_external_publication_domain(declaration=declaration, challenge_ref=challenge,
+                    store=store, bounds=store._bounds, deadline=time.monotonic() + 5)
+            assert store.open_file_slots == before
+        with pytest.raises(DataflowError, match='original reclamation binding'):
+            verify_external_publication_domain(declaration=declaration, challenge_ref=challenge,
+                store=base, bounds=base._bounds, deadline=time.monotonic() + 5)
+        base.close()
+
+
+def test_owned_domain_uses_original_registered_owner_and_detects_changes(tmp_path):
+    import hashlib
+    from demiflow.execution.hosts.configuration import verify_owned_content_domain
+    from demiflow.execution.hosts.store_capabilities import owned_content_namespace
+    from demiflow.execution.storage.object_resources import object_namespace, owner_bytes
+    from test_module_08_domain_proofs import _declared_binding
+    from test_runtime_v3_artifact_accounting import store_fixture
+    with store_fixture(tmp_path) as (run, base, port):
+        logical = tmp_path / 'objects'
+        namespace = run.object_namespace(logical)
+        resource = object_namespace(run.ref.run_id, logical)
+        assert resource in run.journal.object_roots()
+        binding = _declared_binding(base, 'local', ('local',))
+        with closing(RunArtifactStore(root=base.root, store_id=base.store_id, journal=port,
+                bounds=base._bounds, reclamation_binding=binding)) as store:
+            before = store.open_file_slots
+            proof = verify_owned_content_domain(resource=resource, store=store,
+                bounds=store._bounds, deadline=time.monotonic() + 5)
+            assert proof.host_id == 'local' and proof.store_id == resource['root_id']
+            assert proof.challenge_digest == hashlib.sha256(owner_bytes(resource)).hexdigest()
+            assert not proof.online_reclamation and proof.root_identity is None
+            assert store.open_file_slots == before
+            (namespace / 'normal-file').write_bytes(b'ordinary output')
+            assert verify_owned_content_domain(resource=resource, store=store,
+                bounds=store._bounds, deadline=time.monotonic() + 5) == proof
+            marker = namespace / '.owner'
+            marker.write_bytes(b'x' * len(owner_bytes(resource)))
+            with pytest.raises(DataflowError, match='marker changed'):
+                verify_owned_content_domain(resource=resource, store=store,
+                    bounds=store._bounds, deadline=time.monotonic() + 5)
+            marker.write_bytes(owner_bytes(resource))
+            prior = namespace.with_name('original-root')
+            namespace.rename(prior)
+            shutil.copytree(prior, namespace)
+            assert owned_content_namespace(resource, deadline=time.monotonic() + 5) != proof.namespace_digest
+            shutil.rmtree(namespace)
+            namespace.symlink_to(prior, target_is_directory=True)
+            with pytest.raises(OSError):
+                verify_owned_content_domain(resource=resource, store=store,
+                    bounds=store._bounds, deadline=time.monotonic() + 5)
+            namespace.unlink()
+            prior.rename(namespace)
+            assert store.open_file_slots == before
+        base.close()
