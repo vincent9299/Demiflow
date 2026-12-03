@@ -420,7 +420,12 @@ class DataflowCheckpointCoordinator:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Source boundary lacks its original saved worker frontier')
         value = read_json_artifact(self._store, ref, max_bytes=self._physical.bounds.max_state_bytes)
         usage = worker_frontier_source_window_usage(value, bounds=self._physical.bounds)
-        if set(value['splits']) != set(work.source_split_ids):
+        cursors = {cursor.split_id: cursor for cursor in contribution.sources}
+        # Frontier.splits records finished splits, not every assigned source.
+        # The original contribution carries membership and the actual cursor
+        # for a still-running source whose grant was just stopped at this cut.
+        if (set(cursors) != set(work.source_split_ids) or not set(value['splits']) <= cursors.keys()
+                or any(not cursors[key].end_of_input for key in value['splits'])):
             raise DataflowError('FENCED', 'Source usage frontier differs from its original work splits')
         return usage
 
