@@ -1853,6 +1853,45 @@ def test_assignment_projects_canonical_policy_union_without_outside_occurrences(
     assert assignment.schema == 'demiflow.dataflow_assignment.v10' and assignment.chunk_policies == {}
 
 
+
+@pytest.mark.parametrize('declared', [True, False])
+def test_sdk_prepare_keeps_noquota_routing_and_rejects_undeclared_policy(tmp_path, monkeypatch, declared):
+    from demiflow import RequestClient
+    from demiflow.execution.contracts.request_shares import RequestPolicyDeclaration, RequestResourceDeclaration
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    from test_request_client_resource import fetch
+
+    class PreparedBeforeBusiness(Exception):
+        pass
+
+    observed = []
+    config = ExecutionConfig(request_policies={'policy': RequestPolicyDeclaration()} if declared else {},
+        request_resources={'target': RequestResourceDeclaration('target', 'site',
+            origins=('https://site.test',))})
+    assert not config.has_request_quotas
+    def check_start(ex):
+        assert declared and ex._prepared and not ex._endpoints
+        assert ex._action.context._request_shares is None
+        control = ex.services.journal_service
+        assert control._request_shares is None
+        original = control.request_bindings(('policy',))
+        assert original.policies == config.request_policies
+        assert original.resources == config.request_resources
+        node, = (node for node in ex._graph.nodes if node.kernel.kind == 'MapOp')
+        assert node.kernel.configuration['request_policy_refs'] == ('policy',)
+        observed.append(ex)
+        raise PreparedBeforeBusiness()
+    monkeypatch.setattr(driver.DataflowExecution, 'start', check_start)
+    with pytest.raises(PreparedBeforeBusiness if declared else DataflowError) as caught:
+        with RunContext.start(tmp_path / 'run', execution=config):
+            data.from_items([{'url': 'https://site.test/ok'}]).map(fetch,
+                fn_kwargs={'client': RequestClient('policy')}).take_all(max_rows=1, max_bytes=4096)
+    if declared:
+        ex, = observed
+        assert ex.services.journal_service.physically_stopped() and ex.services.store._writer_closed
+    else:
+        assert not observed and caught.value.code == 'INVALID_CONTRACT'
+
 @pytest.mark.parametrize('writer_still_running', [False, True])
 def test_cancel_reconciles_only_exited_driver_cut_and_stops_remaining_owners(writer_still_running):
     execution = object.__new__(driver.DataflowExecution)

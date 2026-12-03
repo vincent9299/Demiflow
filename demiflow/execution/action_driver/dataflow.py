@@ -49,10 +49,6 @@ if TYPE_CHECKING:
     from ...resources.manager import ResourceManager
 
 
-def _now_ms() -> int:
-    return int(time.time() * 1000)
-
-
 def _retain_cleanup_error(primary, failure, label="Execution cleanup also failed: "):
     """Retain the first failure while independent owners finish cleanup."""
     if primary is None:
@@ -75,8 +71,9 @@ def _check_request_transport(graph, configuration):
         for reference in sealed_request_policy_set(node):
             if reference not in policies:
                 raise DataflowError('INVALID_CONTRACT', 'Unknown run request policy: ' + reference)
-            if not configuration.has_request_quotas:
-                raise DataflowError('UNSUPPORTED_CAPABILITY', 'Run policy has no bound request control sender')
+            # A declared route can have no quota. Its original policy/resource
+            # closure still reaches the Worker; 10/15 authenticate the actual
+            # sender and require permits only for declared limits.
 
 
 def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bounds, after_prepare=None, check_declaration=None) -> ActionHandle:
