@@ -472,19 +472,132 @@ def _verified_program_manifest(ref, *, expected_pin, store, bounds):
         raise DataflowError("INVALID_CONTRACT", "Program code identity must be a declaration")
     if identity(code_identity) != identity(expected_pin):
         raise DataflowError("INVALID_CONTRACT", "Program code pin differs from the sealed expectation")
+    sealed_material_refs(manifest, media_type=PROGRAM_MEDIA, bounds=bounds)
+    return manifest
+
+
+def _program_material_refs(manifest):
+    """Validate the original program fields without loading any business code."""
+    from demiflow.execution.contracts.dataflow import _sha256
+    from .business_sources import MAX_SOURCES, source_media
+    required = {'schema', 'occurrence_id', 'kind', 'code_identity'}
+    optional = {'payload_ref', 'thread_attempt', 'business_sources', 'shared_actor', 'shared_sources'}
+    if (type(manifest) is not dict or not required <= set(manifest) <= required | optional
+            or manifest['schema'] != PROGRAM_SCHEMA
+            or manifest['kind'] not in ('callable', 'source', 'aggregate', 'sink')
+            or type(manifest['code_identity']) is not dict):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Invalid sealed program fields')
+    _sha256(manifest['occurrence_id'], 'program occurrence')
     shared_sources = manifest.get('shared_sources')
-    if 'shared_actor' in manifest and (type(shared_sources) is not dict or set(shared_sources) != {'refs', 'imports'}):
+    if (('shared_actor' in manifest) != ('shared_sources' in manifest)
+            or 'shared_actor' in manifest and (type(shared_sources) is not dict
+                or set(shared_sources) != {'refs', 'imports'})):
         raise DataflowError('CORRUPT_ARTIFACT', 'Shared actor program has no complete source bundle')
+    if shared_sources is not None:
+        from demiflow.execution.contracts.dataflow import shared_binding
+        shared_binding({'shared_actor': manifest['shared_actor']}, manifest['occurrence_id'])
+    refs = {}
+
+    def add(raw, media):
+        ref = artifact_reference_from_fields(raw)
+        if ref.media_type != media:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Program material media differs from its declared field')
+        key = ref.store_id, ref.key
+        if key in refs and refs[key] != ref:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Program material identities conflict')
+        refs[key] = ref
+        return ref
+
     if 'thread_attempt' in manifest:
         if 'payload_ref' in manifest:
             raise DataflowError('CORRUPT_ARTIFACT', 'live program cannot also claim a pickle payload')
+        from .thread_programs import marker
+        if manifest['thread_attempt'] != marker(manifest['occurrence_id'], manifest['code_identity']):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Live program marker differs from its original identity')
     else:
         if 'payload_ref' not in manifest:
             raise DataflowError('CORRUPT_ARTIFACT', 'Program has no original payload reference')
-        payload = artifact_reference_from_fields(manifest['payload_ref'])
-        if payload.media_type != PAYLOAD_MEDIA or payload.size_bytes <= 0:
+        payload = add(manifest['payload_ref'], PAYLOAD_MEDIA)
+        if payload.size_bytes <= 0:
             raise DataflowError('CORRUPT_ARTIFACT', 'Program payload lacks its original finite extent')
-    return manifest
+
+    def sources(values, expected):
+        if (type(values) is not dict or type(expected) is not dict
+                or set(values) != set(expected) or len(values) > MAX_SOURCES):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Business import membership differs')
+        for name, raw in values.items():
+            fact = expected[name]
+            if (type(name) is not str or not name or type(fact) is not dict
+                    or set(fact) != {'sha256', 'bytes', 'package'}
+                    or type(fact['package']) is not bool or type(fact['bytes']) is not int
+                    or fact['bytes'] < 0):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Invalid original business source identity')
+            ref = add(raw, source_media(name))
+            if ref.digest != fact['sha256'] or ref.size_bytes != fact['bytes']:
+                raise DataflowError('CODE_MISMATCH', 'Business source differs from the program pin')
+
+    sources(manifest.get('business_sources', {}), manifest['code_identity'].get('imports', {}))
+    if shared_sources is not None:
+        sources(shared_sources['refs'], shared_sources['imports'])
+    return tuple(refs[key] for key in sorted(refs))
+
+
+def sealed_material_refs(value, *, media_type, bounds):
+    """Project declared dependencies from one bounded original sealed carrier.
+
+    Program payload and source fields carry material references. Code identities,
+    bridge observations and runtime constants are ordinary values even when they
+    contain reference-shaped JSON. This passive projection grants no execution,
+    storage ownership or reclamation authority and performs no artifact I/O.
+    """
+    from demiflow.execution.contracts.dataflow import _ident, _sha256
+    from demiflow.execution.contracts.dataflow_codec import _check_bounds, _measure_document
+    _check_bounds(bounds)
+    _measure_document(value, bounds)
+    if type(value) is not dict:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Sealed material carrier must be an object')
+    if media_type == PROGRAM_MEDIA:
+        return _program_material_refs(value)
+    if media_type == CONSTANTS_MEDIA:
+        _validate_execution_constants(value)
+        return ()
+    if media_type == CODE_PIN_MEDIA:
+        if (set(value) != {'schema', 'action_id', 'platform_revision', 'programs'}
+                or value['schema'] != CODE_PIN_SCHEMA or type(value['programs']) is not dict
+                or type(value['platform_revision']) is not str):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Invalid sealed code-pin fields')
+        _ident(value['action_id'], 'code-pin action')
+        for occurrence, pin in value['programs'].items():
+            _sha256(occurrence, 'code-pin occurrence')
+            if type(pin) is not dict:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Invalid original program code identity')
+        return ()
+    if media_type == BRIDGE_MEDIA:
+        _ident(value.get('action_id'), 'bridge action')
+        _sha256(value.get('dag_id'), 'bridge graph')
+        if value.get('schema') == 'demiflow.identity_bridge_unavailable.v3':
+            if (set(value) != {'schema', 'action_id', 'dag_id', 'plan_id', 'available', 'reason'}
+                    or value['available'] is not False
+                    or value['reason'] != 'checked_report_binding_missing'):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Invalid original unavailable bridge')
+            _sha256(value['plan_id'], 'bridge plan')
+        else:
+            if (set(value) != {'schema', 'action_id', 'dag_id', 'report_digest', 'entries'}
+                    or value['schema'] != 'demiflow.identity_bridge.v1'
+                    or type(value['entries']) is not list):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Invalid original identity bridge')
+            for entry in value['entries']:
+                if (type(entry) is not dict or set(entry) != {'report_node_id', 'report_occurrence',
+                        'logical_node_id', 'occurrence_id', 'mode'}):
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Invalid original bridge entry')
+            dag = {'dag_id': value['dag_id'], 'nodes': value['entries']}
+            try:
+                build_identity_bridge(dag, action_id=value['action_id'],
+                                      report_digest=value['report_digest'], bindings=value['entries'])
+            except (RecoveryContractError, KeyError, TypeError) as exc:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Invalid original identity bridge') from exc
+        return ()
+    raise DataflowError('UNSUPPORTED_CAPABILITY', 'Unknown sealed material carrier')
 
 
 def program_load_scratch_bytes(ref: ArtifactRef, *, expected_pin, store, bounds: Bounds) -> int:
@@ -1190,6 +1303,12 @@ def load_native_execution(run, action_id, *, execution_id):
 def read_execution_constants(ref: "ArtifactRef", *, store: RunArtifactStore, bounds: Bounds) -> dict:
     value = _read_json(store, ref, max_bytes=min(bounds.max_control_bytes, bounds.max_state_bytes),
                       media_type=CONSTANTS_MEDIA)
+    _validate_execution_constants(value)
+    return value
+
+
+def _validate_execution_constants(value):
+    """The original constants parser, shared by loading and material traversal."""
     if (type(value) is not dict or set(value) != {"schema", "action_id", "dag_id", "constants"}
             or value["schema"] != CONSTANTS_SCHEMA or type(value["constants"]) is not dict
             or any(type(fields) is not dict for fields in value["constants"].values())):
@@ -1199,7 +1318,6 @@ def read_execution_constants(ref: "ArtifactRef", *, store: RunArtifactStore, bou
     _sha256(value["dag_id"], "constants graph")
     for occurrence in value["constants"]:
         _sha256(occurrence, "constants occurrence")
-    return value
 
 
 def _verify_constants_graph(value, graph):
@@ -1214,7 +1332,8 @@ class _VerifiedPrograms(dict):
 def load_worker_programs(assignment: WorkerAssignment, *, store: RunArtifactStore, bounds: Bounds, cache=None) -> dict[str, LoadedProgram]:
     graph, physical, pin = load_sealed_dataflow(assignment.sealed,
         action_id=assignment.action_id, store=store, bounds=bounds)
-    if physical.chunk_policies and (assignment.schema != 'demiflow.dataflow_assignment.v9'
+    if physical.chunk_policies and (assignment.schema not in (
+            'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')
             or dict(assignment.chunk_policies) != dict(physical.chunk_policies)):
         raise DataflowError('FENCED', 'Chunk programs lack the original sealed assignment domain')
     from demiflow.execution.contracts.operator_execution import require_execution_contract
