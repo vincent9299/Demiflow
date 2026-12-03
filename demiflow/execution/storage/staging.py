@@ -780,8 +780,11 @@ class DriverArtifactPort:
         self._action = action
         self._bounds = bounds
         if action.context.journal.pending_dataflow_gc(mode='run_exclusive'):
-            from demiflow.execution.storage.gc import recover_published_gc
-            result = recover_published_gc(action.context.journal, action.context.fence)
+            from demiflow.execution.storage.gc import recover_published_gc, _maintenance_deadline
+            deadline = _maintenance_deadline(action.context, bounds)
+            if deadline is None:
+                raise DataflowError('UNKNOWN_EFFECT', 'Pending artifact recovery has insufficient original time')
+            result = recover_published_gc(action.context.journal, action.context.fence, deadline=deadline)
             if result['blocked']:
                 raise DataflowError('UNKNOWN_EFFECT', result['blocked'])
 
