@@ -286,6 +286,8 @@ class ExecutionShareState:
                 if stage is None or work.partition_id not in stage.partitions:
                     raise _fenced('source work is outside the original physical stage')
                 if set(stage.occurrences).intersection(graph.sources):
+                    if work.chunk is not None:
+                        raise _fenced('compute chunk cannot own an original source stage')
                     source_binding = (action_id, *key, work.work_id, assignment_epoch)
                     if source_binding in self._source_works:
                         raise _fenced('source work was already assigned')
@@ -369,7 +371,11 @@ class ExecutionShareState:
             used_bytes = sum(held.bytes for item in self._source_works.values() for held in item.grants.values())
             rows = min(desired[0], self._source_window['rows'] - used_rows)
             size = min(desired[1], self._source_window['bytes'])
-            available = rows > 0 and size <= self._source_window['bytes'] - used_bytes
+            # One original cut may be unACKed while its next generation
+            # reads (or naturally finishes). A third must await the old ACK;
+            # do not turn repeated captures into an unbounded usage history.
+            available = (len(work.grants) < 2 and rows > 0
+                         and size <= self._source_window['bytes'] - used_bytes)
             first = next(iter(self._source_waiters), binding)
             reply = SourceWindowGrant(str(operation), rows, size) if available and first == binding else None
             grants = dict(work.grants)

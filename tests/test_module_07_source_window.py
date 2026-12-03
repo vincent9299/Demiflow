@@ -273,3 +273,29 @@ def test_abandon_requires_stop_and_actual_exit_then_only_clears_its_action():
     assert lease(authority, other).rows == 4
     with pytest.raises(DataflowError):
         lease(authority, original, 2)
+
+
+def test_only_original_cut_and_next_generation_fit_one_source_work():
+    authority = state(rows=40, size=400)
+    *_, binding = assigned(authority)
+    first = lease(authority, binding)
+    seal(authority, binding, first)
+    second = lease(authority, binding, 2)
+    seal(authority, binding, second)
+    assert lease(authority, binding, 3) == ShareWait('capacity')
+    assert len(authority._source_works[binding].grants) == 2
+    assert lease(authority, binding, 3) == ShareWait('capacity')
+    ack(authority, binding, first)
+    third = lease(authority, binding, 3)
+    assert third.grant_id == '3' and len(authority._source_works[binding].grants) == 2
+
+
+def test_empty_split_source_stage_cannot_be_admitted_as_compute_chunk():
+    authority = state()
+    scheduler, _, instance, work, binding = assigned(authority)
+    scheduler.complete(work.work_id, assignment_epoch=binding[-1], completion_ref=make('ArtifactRef'))
+    malformed = replace(work, work_id=sha('source-as-compute'), chunk=make('WorkChunk'))
+    with pytest.raises(DataflowError, match='compute chunk cannot own'):
+        authority._admit_work('action', instance.allocation_id, instance.boot_id, (),
+                              work=malformed, assignment_epoch=binding[-1] + 1)
+    assert list(authority._source_works) == [binding]
