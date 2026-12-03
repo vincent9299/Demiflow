@@ -120,19 +120,31 @@ class _PeerDisconnected(ConnectionError):
     """An incomplete immutable transport read, never a business retry."""
 
 
-def _read(sock, size, *, chunk_bytes=65536):
+def _read(sock, size, *, chunk_bytes=65536, deadline=None):
     # A single admitted backing allocation, without an accumulator/join copy.
     if type(chunk_bytes) is not int or chunk_bytes <= 0:
         raise DataflowError('INVALID_CONTRACT', 'read chunk_bytes must be a positive int')
+    if deadline is not None:
+        _remaining(deadline)
     body = bytearray(size)
-    offset = 0
-    while offset < size:
-        amount = min(chunk_bytes, size - offset)
-        count = sock.recv_into(memoryview(body)[offset:offset + amount], amount)
-        if not count:
-            raise _PeerDisconnected('peer closed an incomplete data frame')
-        offset += count
-    return body
+    try:
+        offset = 0
+        while offset < size:
+            if deadline is not None:
+                sock.settimeout(_remaining(deadline))
+            amount = min(chunk_bytes, size - offset)
+            count = sock.recv_into(memoryview(body)[offset:offset + amount], amount)
+            if not count:
+                raise _PeerDisconnected('peer closed an incomplete data frame')
+            offset += count
+        if deadline is not None:
+            _remaining(deadline)
+        return body
+    except BaseException:
+        # The caller releases the original receive reservation on failure.
+        # A retained exception must not keep its unaccounted partial body.
+        body = None
+        raise
 
 
 def _json(value):
@@ -892,7 +904,7 @@ class PeerBuffers:
 
     def acquire(self, key, *, reader, deadline_ms, shared_backing=False,
                 bounds=None, frame_call=None):
-        _deadline(deadline_ms)
+        deadline = _deadline(deadline_ms)
         with self._lock:
             self._authorize(reader, shared=True)
             entry = self._buffers.get(key)
@@ -923,6 +935,7 @@ class PeerBuffers:
             # Keep the original sender pinned, but never wait for work
             # capacity while holding the peer lock needed by real releases.
             _admit_peer_read(charge, receiver._bounds if bounds is None else bounds, frame_call)
+            _remaining(deadline)
             return receiver._borrow(self.endpoint, source_key=key, body=entry.body, format=entry.format,
                 layout=entry.layout, views=entry.views, charge=charge,
                 callback=None, cleanup=release_local, shared_backing=shared_backing)
@@ -1123,7 +1136,8 @@ class PeerBuffers:
             for attempt in range(2):
                 key, sock, grant, requests = self._connection(target, unix=carrier in ('shm', 'probe'), deadline=deadline)
                 try:
-                    result = self._fetch_body(sock, locator, address=address, carrier=carrier, reservation=reservation)
+                    result = self._fetch_body(sock, locator, address=address, carrier=carrier,
+                                              reservation=reservation, deadline=deadline)
                     if requests + 1 >= MAX_PEER_BATCH:
                         sock.close(); grant.__exit__(None, None, None)
                     else:
@@ -1144,29 +1158,32 @@ class PeerBuffers:
                         raise DataflowError('CORRUPT_ARTIFACT', 'peer connection ended before the immutable body completed') from error
                     raise
 
-    def _fetch_body(self, sock, locator, *, address, carrier, reservation):
+    def _fetch_body(self, sock, locator, *, address, carrier, reservation, deadline):
         body, views = None, ()
         try:
             request = _json(dict(token=address['token'], reader=endpoint_document(self.endpoint),
                                  key=locator['key'], carrier=carrier))
             if len(request) > min(self._bounds.max_control_bytes, 8192):
                 _fail('BUDGET_EXCEEDED', 'peer request exceeds control budget')
+            sock.settimeout(_remaining(deadline))
             sock.sendall(struct.pack('!I', len(request)))
+            sock.settimeout(_remaining(deadline))
             sock.sendall(request)
             if carrier in ('shm', 'probe'):
-                return self._receive_fd(sock, locator, reservation=reservation)
-            size = struct.unpack('!Q', _read(sock, 8))[0]
+                return self._receive_fd(sock, locator, reservation=reservation, deadline=deadline)
+            size = struct.unpack('!Q', _read(sock, 8, deadline=deadline))[0]
             if size != locator['body_bytes']:
                 _fail('CORRUPT_ARTIFACT', 'peer body differs from declared size')
             if reservation is None:
                 with self._lock: self._reserve_bytes(size + 256)
-            body = _read(sock, size)
+            body = _read(sock, size, deadline=deadline)
             lengths = (size,) if locator['layout'] is None else tuple(b['length'] for b in locator['layout']['buffers'])
             offsets, pos = [], 0
             for length in lengths: offsets.append(pos); pos += length
             views = tuple(memoryview(body)[offset:offset + length].toreadonly() for offset, length in zip(offsets, lengths))
             if _hash(locator['layout'], views) != locator['sha256']:
                 _fail('CORRUPT_ARTIFACT', 'peer body checksum differs from locator')
+            _remaining(deadline)
             return body, views, lambda: None, size + 256
         except BaseException:
             # Do not retain failed allocations in the exception traceback while
@@ -1174,10 +1191,11 @@ class PeerBuffers:
             views = (); body = None
             raise
 
-    def _receive_fd(self, sock, locator, *, reservation=None):
+    def _receive_fd(self, sock, locator, *, reservation=None, deadline):
         grant = self._new_grant()
         descriptors, mapping = [], None
         try:
+            sock.settimeout(_remaining(deadline))
             header, ancillary, flags, _ = sock.recvmsg(4, socket.CMSG_SPACE(4 * 4))
             if not header and not ancillary:
                 raise _PeerDisconnected('peer closed before the original shared descriptor')
@@ -1188,11 +1206,11 @@ class PeerBuffers:
                     descriptors.extend(values)
             if flags & socket.MSG_CTRUNC or len(descriptors) != 1:
                 _fail('CORRUPT_ARTIFACT', 'shared transport requires exactly one sealed descriptor')
-            if len(header) < 4: header += _read(sock, 4 - len(header))
+            if len(header) < 4: header += _read(sock, 4 - len(header), deadline=deadline)
             size = struct.unpack('!I', header)[0]
             if size > min(self._bounds.max_control_bytes, 65536):
                 _fail('BUDGET_EXCEEDED', 'shared layout envelope exceeds control budget')
-            observed = json.loads(_read(sock, size))
+            observed = json.loads(_read(sock, size, deadline=deadline))
             lengths = ((locator['body_bytes'],) if locator['layout'] is None
                        else tuple(b['length'] for b in locator['layout']['buffers']))
             offsets, expected_size = _packing(locator['layout'], lengths)
@@ -1209,12 +1227,14 @@ class PeerBuffers:
             if _hash(locator['layout'], views) != locator['sha256']:
                 views = ()
                 _fail('CORRUPT_ARTIFACT', 'shared mapping checksum differs from locator')
+            _remaining(deadline)
             def cleanup():
                 mapping.close()
                 os.close(fd)
                 grant.__exit__(None, None, None)
             return mapping, views, cleanup, expected_size + 256
         except BaseException:
+            views = ()
             if mapping is not None: mapping.close()
             for fd in descriptors: os.close(fd)
             grant.__exit__(None, None, None)
@@ -1467,7 +1487,8 @@ def read_peer(locator, *, bounds, receiver, transport, deadline_ms, on_released,
     if carrier == 'local_channel':
         with _REGISTRY_LOCK: sender = _REGISTRY.get(producer.identity)
         if sender is None: _fail('FENCED', 'original local sender is absent')
-        borrowed = sender.acquire(locator['key'], reader=receiver, deadline_ms=deadline_ms,
+        borrowed = sender.acquire(locator['key'], reader=receiver,
+                                  deadline_ms=max(1, int(_remaining(deadline) * 1000)),
                                   shared_backing=shared_backing, bounds=bounds, frame_call=frame_call)
         borrowed.bind_release(on_released)
         return borrowed

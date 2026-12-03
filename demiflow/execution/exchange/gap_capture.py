@@ -219,6 +219,7 @@ class GapCapture:
         binds old blocks to the preceding original ACK.
         """
         self._open()
+        self._admit_metadata_copy(gap)
         gap = thaw_json(contract.normalize_checkpoint_gap(gap, bounds=self._bounds))
         if (gap['stream'] != self.stream or gap['coverage']['kind'] != 'edge'
                 or gap['recovery']['kind'] != 'material'):
@@ -268,7 +269,7 @@ class GapCapture:
         route ordinal arithmetic. The bounded window applies before adoption.
         """
         self._open()
-        self._admit_metadata_copy(payload)
+        self._admit_metadata_copy((payload, rows))
         block = validate_transfer_payload(payload)
         payload = thaw_json(payload)
         if any(payload[name] != self.stream[name] for name in
