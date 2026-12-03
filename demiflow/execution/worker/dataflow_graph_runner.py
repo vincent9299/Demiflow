@@ -1100,7 +1100,7 @@ class WorkerGraphRunner:
                         if type(completion) is WorkCompletion:
                             from demiflow.execution.contracts.dataflow_codec import _project_payload
                             self._send('work_finished', {'completion_wire': dict(schema='demiflow.runtime_wire.v6',
-                                type='WorkCompletion', payload=_project_payload(completion, 'WorkCompletion'))})
+                                type='WorkCompletion', payload=_project_payload(completion, 'WorkCompletion', bounds=self.bounds))})
                         else:
                             self._send('work_finished', ref=completion)
                         self.e._publish_checkpoint_work_completion(self._work_binding, completion)

@@ -280,7 +280,7 @@ class DataflowWorkerExecutor:
                 graph, physical, pin = load_sealed_dataflow(
                     assignment.sealed, action_id=assignment.action_id,
                     store=self._services.store, bounds=self._services.bounds)
-                if physical.chunk_policies and (assignment.schema != 'demiflow.dataflow_assignment.v9'
+                if physical.chunk_policies and (assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')
                         or dict(assignment.chunk_policies) != dict(physical.chunk_policies)):
                     raise _dataflow_error('FENCED', 'Chunk activation differs from the original sealed domain')
                 sealed = assignment.sealed
@@ -524,7 +524,7 @@ class DataflowWorkerExecutor:
         from demiflow.execution.contracts.chunk_restore import MEDIA, decode_chunk_restore
         if ref.media_type == MEDIA and (ref != self._work_restore_ref
                 or self._work_binding != (work, services.assignment_epoch)
-                or services.work != work or self.assignment.schema != 'demiflow.dataflow_assignment.v9'):
+                or services.work != work or self.assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')):
             raise _dataflow_error('FENCED', 'Chunk restore lacks its current registered work reference')
         raw = b''.join(read_sealed_chunks(services.store, ref, media_type=ref.media_type,
                                           max_bytes=services.bounds.max_control_bytes))
@@ -773,7 +773,7 @@ class DataflowWorkerExecutor:
         from ..contracts.dataflow import WorkerAssignment
         assignment = getattr(self, 'assignment', None)
         physical = getattr(self, '_physical', None)
-        if (type(assignment) is not WorkerAssignment or assignment.schema != 'demiflow.dataflow_assignment.v9'
+        if (type(assignment) is not WorkerAssignment or assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')
                 or physical is None or dict(assignment.chunk_policies) != dict(physical.chunk_policies)
                 or work.stage_id != assignment.lease.stage_id
                 or work.partition_id not in assignment.lease.partition_ids):

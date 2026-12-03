@@ -427,7 +427,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
                 raise
     from demiflow.execution.contracts.record_codec import metadata_bytes
     from demiflow.execution.contracts.dataflow_codec import _project_payload
-    context_bytes = metadata_bytes(_project_payload(command.cut, "CutRequest")) if chunk_mode else 0
+    context_bytes = metadata_bytes(_project_payload(command.cut, "CutRequest", bounds=bounds)) if chunk_mode else 0
     retained = (context_bytes + sum(len(raw) for raw in images.values()) + len(frontier) + terminal.retained_bytes
                 + sum(value.retained_bytes for _, value in finite)
                 + sum(value.retained_bytes for value in sources) + sum(gap.retained_bytes for gap in gaps)

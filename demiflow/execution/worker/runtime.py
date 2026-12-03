@@ -483,6 +483,7 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
     try:
         programs = load_worker_programs(assignment, store=store, bounds=bounds, cache=cache)
         journal.bind_request_policy_refs(getattr(programs, 'request_policy_refs', {}))
+        request_control = journal.bind_request_control(assignment)
         for occurrence, (binding, configuration) in programs.prediction_bindings.items():
             programs[occurrence] = _bind_prediction_program(programs[occurrence], binding, configuration)
         constants = read_execution_constants(assignment.sealed.constants_ref, store=store, bounds=bounds)
@@ -511,7 +512,9 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
         return RuntimeServices(store=store, journal=journal, bounds=bounds, assignment=assignment,
                                clock_ms=lambda: int(time.time() * 1000), check_stop=check_stop,
                                constants=constants, programs=programs,
-                               peer_bind_host=peer_bind_host, diagnostics=diagnostics)
+                               peer_bind_host=peer_bind_host, diagnostics=diagnostics,
+                               request_bindings=assignment.request_bindings,
+                               request_control=request_control)
     except BaseException as failure:
         if diagnostics is not None:
             diagnostics.buffer.close()
@@ -564,6 +567,11 @@ class WorkerJournalClient:
         self._seen_share_wakeup = 0
         self._sender_control_setup = threading.Lock()
         self._sender_control = None
+        self._sender_bindings = None
+        self._sender_run_id = None
+        self._sender_control_building = False
+        self._sender_control_bound = False
+        self._sender_control_failure = None
         self._active_work = None
 
     @property
@@ -816,8 +824,21 @@ class WorkerJournalClient:
     def request_share_sender(self):
         """Project the original physical sender from an authorized work view."""
         if self._work_binding is None:
-            raise DataflowError('FENCED', 'Worker request sender needs its original work view')
+            self._check_sender_binding()
+        # A retired work may still return its original grant after the real
+        # transport closes. Identity projection grants no new request access.
         return self._physical_request_sender()
+
+    def _check_sender_binding(self):
+        root = self._root
+        # Constructing the passive physical sender installs only its identity
+        # and notification callbacks. Acquiring or returning a share still
+        # uses the original, separately authenticated work access callbacks.
+        if self is root and root._sender_control_building and root._sender_bindings is not None:
+            return
+        if (self._work_binding is None or self._work_binding != root._active_work
+                or self._work_closed):
+            raise DataflowError('FENCED', 'Worker request sender needs its original work view')
 
     def _physical_request_sender(self):
         from demiflow.execution.contracts.request_shares import worker_request_sender_id
@@ -837,7 +858,8 @@ class WorkerJournalClient:
             raise DataflowError('INVALID_CONTRACT', 'Worker request share receiver must be callable')
         root = self._root
         with root._lock:
-            if self._work_binding != root._active_work or root._request_share_receiver is not None:
+            self._check_sender_binding()
+            if root._request_share_receiver is not None:
                 raise DataflowError('FENCED', 'Worker request share receiver cannot be replaced')
             root._request_share_receiver = receiver
 
@@ -848,7 +870,8 @@ class WorkerJournalClient:
             raise DataflowError('INVALID_CONTRACT', 'Worker request share wakeup receiver must be callable')
         root = self._root
         with root._lock:
-            if self._work_binding != root._active_work or root._request_share_wakeup is not None:
+            self._check_sender_binding()
+            if root._request_share_wakeup is not None:
                 raise DataflowError('FENCED', 'Worker request share wakeup receiver cannot be replaced')
             root._request_share_wakeup = receiver
 
@@ -965,22 +988,55 @@ class WorkerJournalClient:
     def read_configuration(self) -> Mapping[str, object]:
         return self._request("read_configuration", identity(["read-configuration-v3", self._lease.boot_id]), {})
 
-    def sender_request_control(self):
-        """Create the single trusted sender adapter after the work is authenticated."""
-        from demiflow.execution.contracts.request_shares import decode_request_bindings
+    def bind_request_control(self, assignment):
+        """Install the original v10 stage bindings and one passive physical sender.
+
+        This cold binding does not acquire quotas or authorize a business call.
+        Every request retains its current work's original access callbacks.
+        Historical assignments carry no inferred replacement configuration.
+        """
         from demiflow.services.sender_requests import SenderRequestControl
 
+        if (self._root is not self or type(assignment) is not WorkerAssignment
+                or assignment.lease != self._lease or assignment.bounds != self._bounds
+                or assignment.action_id != self._action_id or self._active_work is not None):
+            raise DataflowError('FENCED', 'Request bindings differ from the original physical assignment')
+        if assignment.schema != 'demiflow.dataflow_assignment.v10':
+            return None
+        bindings = assignment.request_bindings
+        refs = {ref for values in (self._request_policy_refs or {}).values() for ref in values}
+        if set(bindings.policies) != refs:
+            raise DataflowError('FENCED', 'Request bindings differ from the verified stage policy closure')
+        with self._sender_control_setup:
+            if self._sender_control_bound:
+                if bindings != self._sender_bindings or assignment.run_id != self._sender_run_id:
+                    raise DataflowError('FENCED', 'Physical request bindings cannot be replaced')
+                if self._sender_control_failure is not None:
+                    raise DataflowError('FENCED', 'Original request sender construction failed') from self._sender_control_failure
+                return self._sender_control
+            self._sender_bindings, self._sender_run_id = bindings, assignment.run_id
+            self._sender_control_bound = True
+            has_quota = (any(policy.quotas for policy in bindings.policies.values())
+                         or any(resource.limit is not None for resource in bindings.resources.values()))
+            if has_quota:
+                self._sender_control_building = True
+                try:
+                    self._sender_control = SenderRequestControl(self, assignment.run_id, bindings, self._bounds)
+                except BaseException as exc:
+                    self._sender_control_failure = exc
+                    raise
+                finally:
+                    self._sender_control_building = False
+            return self._sender_control
+
+    def sender_request_control(self):
+        """Return the same sealed physical sender to the current work only."""
         root = self._root
         with root._lock:
-            if self._work_binding is None or self._work_binding != root._active_work:
-                raise DataflowError('FENCED', 'Request sender requires the current work view')
+            self._check_sender_binding()
         with root._sender_control_setup:
-            if root._sender_control is None:
-                sender_facts = self.read_configuration()
-                if 'request_bindings' not in sender_facts:
-                    raise DataflowError('FENCED', 'Worker has no authenticated sender configuration')
-                bindings = decode_request_bindings(sender_facts['request_bindings'], bounds=self._bounds)
-                root._sender_control = SenderRequestControl(self, sender_facts['run_id'], bindings, self._bounds)
+            if not root._sender_control_bound or root._sender_control_failure is not None:
+                raise DataflowError('FENCED', 'Worker has no original assignment request bindings')
             return root._sender_control
 
     def check_grant(self) -> None:
