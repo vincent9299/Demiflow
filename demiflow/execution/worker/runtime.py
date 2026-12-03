@@ -579,7 +579,7 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
     host_source_domains = _validate_host_source_domains(host_source_domains, bounds=bounds)
     cache = Path(cache) / assignment.lease.allocation_id
     journal = WorkerJournalClient(transport=transport, lease=assignment.lease, bounds=bounds,
-                                  action_id=assignment.action_id)
+                                  action_id=assignment.action_id, assignment=assignment)
     journal.check_grant()
     shared_store = transport.store
     if shared_store is None:
@@ -649,7 +649,7 @@ class WorkerJournalClient:
     H037, H057, H070)."""
 
     def __init__(self, *, transport, lease: "WorkerLease", bounds: "Bounds", action_id=None,
-                 work_binding=None, owner=None):
+                 work_binding=None, owner=None, assignment=None):
         self._root = self if owner is None else owner
         self._work_binding = work_binding
         self._work_closed = False
@@ -669,6 +669,10 @@ class WorkerJournalClient:
             raise DataflowError('INVALID_CONTRACT', 'Physical Worker journal cannot carry work authority')
         if action_id is not None:
             identifier(action_id)
+        if assignment is not None and (type(assignment) is not WorkerAssignment
+                or assignment.lease != lease or assignment.action_id != action_id
+                or assignment.bounds != bounds):
+            raise DataflowError('FENCED', 'Journal grant must use its original physical assignment')
         self._action_id = action_id
         self._transport = transport
         self._physical_lease = lease
@@ -676,6 +680,8 @@ class WorkerJournalClient:
         self._pending = {}
         self._capture_pending = set()
         self._lock = threading.Lock()
+        self._grant_lock = threading.Lock()
+        self._grant_assignment = assignment
         self._grant_doc = None
         self._sealed_request_policy_refs = None
         self._request_share_receiver = None
@@ -745,13 +751,43 @@ class WorkerJournalClient:
     def _grant(self):
         if self._root is not self:
             return self._root._grant()
-        if self._grant_doc is None:
+        with self._grant_lock:
+            if self._grant_doc is not None:
+                return self._grant_doc
             store = getattr(self._transport, "store", None)
             if store is None:
                 raise DataflowError("INVALID_CONTRACT", "transport exposes no store for the worker grant")
             raw = b"".join(store.read(self._lease.grant_ref, max_bytes=self._bounds.max_control_bytes))
-            self._grant_doc = json.loads(raw)
-        return self._grant_doc
+            from demiflow.execution.contracts.envelope import validate_grant
+            from demiflow.execution.contracts.dataflow_codec import runtime_scope_id
+            try:
+                grant = json.loads(raw)
+                validate_grant({name: grant[name] for name in (
+                    'grant_id', 'run_id', 'attempt', 'fence', 'scope_id', 'allocation_id',
+                    'boot_id', 'controller_epoch', 'expires_at_ms')})
+            except (ValueError, TypeError, KeyError, ProtocolError) as error:
+                raise DataflowError('INVALID_CONTRACT', 'Worker grant document is malformed') from error
+            lease, assignment = self._lease, self._grant_assignment
+            expected = {'allocation_id': lease.allocation_id, 'boot_id': lease.boot_id}
+            # The original K3 authority projection does not require the
+            # scheduler's extra service-range metadata. When present it must
+            # still agree; sealed range validation remains on load/launch.
+            extra = {}
+            if self._action_id is not None:
+                extra.update(action_id=self._action_id, stage_id=lease.stage_id,
+                             partition_ids=list(lease.partition_ids))
+            if assignment is not None:
+                expected.update(run_id=assignment.run_id, attempt=assignment.attempt,
+                    fence=assignment.fence,
+                    plan_revision=assignment.plan_revision, controller_epoch=assignment.attempt,
+                    scope_id=runtime_scope_id(assignment.plan_id, assignment.attempt))
+                extra['plan_id'] = assignment.plan_id
+            expected.update((name, value) for name, value in extra.items() if name in grant)
+            if any(type(grant.get(name)) is not type(value) or grant.get(name) != value
+                   for name, value in expected.items()):
+                raise DataflowError('FENCED', 'Worker grant differs from its original assignment or lease')
+            self._grant_doc = grant
+            return grant
 
     def _event(self, kind: str, operation_id: str, payload) -> WorkerEvent:
         grant = self._grant()
