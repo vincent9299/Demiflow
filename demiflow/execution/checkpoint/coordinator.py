@@ -1090,7 +1090,7 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError("FENCED",
                                     "Participant contributed from a different boot in one cut")
             self._validate_contribution_bounds(contribution)
-            digest = _contribution_digest(contribution)
+            digest = _contribution_digest(contribution, bounds=self._physical.bounds)
             prior_digest = pending.digests.get(contribution.participant_id)
             if prior_digest is not None:
                 if prior_digest == digest:
@@ -1403,8 +1403,8 @@ class DataflowCheckpointCoordinator:
             else:
                 carrier = {"schema": _CUT_STATE_SCHEMA,
                     SOURCE_VECTOR_KEY: [_cursor_json(c) for c in source_vector],
-                    "cut": _cut_json(request),
-                    "contributions": [_contribution_json(c) for c in contributions],
+                    "cut": _cut_json(request, bounds=self._physical.bounds),
+                    "contributions": [_contribution_json(c, bounds=self._physical.bounds) for c in contributions],
                 }
                 if self._physical.jobs:
                     carrier["model_bindings"] = model_bindings

@@ -80,7 +80,8 @@ def validate_recovered_residency(physical, cut, contributions, residency, *,
             if contribution.participant_id in active_ids:
                 if contribution.cut_id != cut.cut_id:
                     reject('active contribution belongs to a different cut')
-            elif origins.get((contribution.cut_id, contribution.participant_id)) != _contribution_json(contribution):
+            elif origins.get((contribution.cut_id, contribution.participant_id)) != _contribution_json(
+                    contribution, bounds=physical.bounds):
                 reject('inherited contribution differs from its original ACKed worker fact')
     finite_ids = {e.channel_id for e in physical.exchanges if e.mode == 'finite_sealed'}
     seals = residency['finite_seals']
