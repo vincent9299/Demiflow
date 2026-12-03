@@ -16,7 +16,7 @@ def test_original_k3_assign_requires_activation_before_any_state_or_service_chan
         before = runtime.plan_revision, runtime.assignment
         try:
             with pytest.raises(ProtocolError, match='requires activation'):
-                runtime._execute('Assign', {'assignment': {}}, int(time.time()*1000))
+                runtime._execute('Assign', {'assignment': control}, int(time.time()*1000))
             assert (runtime.plan_revision, runtime.assignment) == before
             assert runtime._v3_executor is None
         finally:
@@ -87,3 +87,34 @@ def test_assign_rechecks_the_original_grant_before_opening_work_service(tmp_path
             assert not worker._kernels and not worker._readers
         finally:
             runtime.close()
+
+
+def test_failed_service_thread_creation_keeps_admission_closed_and_allows_cleanup(tmp_path, monkeypatch):
+    import threading
+    from test_runtime_v3_b import _activate
+    with worker_env(tmp_path) as env:
+        item = env.make(load=False)
+        runtime = _runtime_for(item, _launch(item, tmp_path))
+        try:
+            _activate(runtime, item)
+            worker = runtime._v3_executor
+            before = runtime.plan_revision, runtime.assignment
+            from demiflow.execution.contracts.worker import make_worker_control_assignment
+            pin = item.assignment.sealed.code_pin_ref.digest
+            control = make_worker_control_assignment(item.assignment, grant=runtime.grant,
+                manifest_ref={'manifest_id': pin, 'sha256': pin}, ready_deadline_ms=1000)
+            start = threading.Thread.start
+            def fail_service(thread):
+                if thread.name == 'dataflow-work-service':
+                    raise RuntimeError('cannot start new thread')
+                return start(thread)
+            with monkeypatch.context() as patch:
+                patch.setattr(threading.Thread, 'start', fail_service)
+                with pytest.raises(RuntimeError, match='cannot start new thread'):
+                    runtime._execute('Assign', {'assignment': control}, int(time.time()*1000))
+            assert (runtime.plan_revision, runtime.assignment) == before
+            assert worker._work_start_thread is None and not worker._admit_open
+            assert worker._work_binding is None and not worker._kernels and not worker._readers
+        finally:
+            runtime.close()
+        assert worker._closed

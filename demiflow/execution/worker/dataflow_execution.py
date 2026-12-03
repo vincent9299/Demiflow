@@ -808,7 +808,15 @@ class DataflowWorkerExecutor:
                 raise _dataflow_error('FENCED', 'The work service requires an activated instance')
             self._work_start_thread = threading.Thread(target=copy_context().run,
                 args=(self._serve_work,), name='dataflow-work-service', daemon=True)
-            self._work_start_thread.start()
+            try:
+                self._work_start_thread.start()
+            except BaseException:
+                self._admit_open = False
+                # Thread creation may fail before there is an actual owner to
+                # join. A thread that did start must remain reachable by close.
+                if self._work_start_thread.ident is None:
+                    self._work_start_thread = None
+                raise
             track_owned_thread(self._work_start_thread)
 
     def _start_work(self, command):
