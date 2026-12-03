@@ -76,6 +76,8 @@ def test_prepare_failure_still_closes_independent_owners(tmp_path, monkeypatch):
     assert execution.services.journal_service.physically_stopped()
     assert execution.services.store._writer_closed
     assert any('publication-failed' in note for note in caught.value.__notes__)
+    assert any('storage-pause-failed' in note for note in caught.value.__notes__)
+    assert any('fit-drain-failed' in note for note in caught.value.__notes__)
 
 
 def test_control_poll_budget_is_global_and_rotates_between_workers():
@@ -215,3 +217,58 @@ def test_demand_proof_is_bounded_across_deep_shared_subgraphs():
     assert execution._source_demand_satisfied('0')
     assert len(checked) == len(edges)
     assert not execution._source_demand_satisfied('terminal')
+
+
+@pytest.mark.parametrize('failed_lane', ['retained', 'auxiliary'])
+def test_close_retries_control_hold_after_physical_exit_without_restarting_cleanup(monkeypatch, failed_lane):
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+
+    execution = object.__new__(driver.DataflowExecution)
+    execution._action = SimpleNamespace(action_id='original-action')
+    execution._polled_events = deque()
+    for field in _RETAINED_FIELDS:
+        setattr(execution, field, {})
+    budget = ControlBudget(capacity_bytes=1 << 20, completion_bytes=1 << 18, optional_bytes=0)
+    residency = DriverControlResidency(execution, budget)
+    auxiliary = [residency.acquire(size, lane='control') for size in (128, 256)]
+    residency._auxiliary.update((id(hold), hold) for hold in auxiliary)
+    failed = residency._retained if failed_lane == 'retained' else auxiliary[0]
+    attempts, release = [], budget.release
+
+    def fail_original_hold_once(hold):
+        attempts.append(hold)
+        if hold is failed and attempts.count(failed) == 1:
+            raise OSError('control-release-incomplete')
+        release(hold)
+
+    monkeypatch.setattr(budget, 'release', fail_original_hold_once)
+    execution._control_physically_closed = execution._control_observations_delivered = True
+    execution._control_residency = residency
+    execution._services = SimpleNamespace(journal_service=SimpleNamespace(_control_ingress=residency))
+    before = budget.usage()['control']
+    assert before > 0
+    with pytest.raises(OSError, match='control-release-incomplete'):
+        execution.close()
+    assert execution._control_residency is residency
+    assert execution._services.journal_service._control_ingress is residency
+    assert budget.usage()['control'] == failed.size
+    assert not failed.released
+    assert all(hold.released for hold in (*auxiliary, residency._retained) if hold is not failed)
+    execution.close()
+    assert attempts.count(failed) == 2
+    assert budget.usage()['control'] == 0 and residency._retained.released
+    assert execution._control_residency is None
+    assert execution._services.journal_service._control_ingress is None
+    count = len(attempts)
+    execution.close()
+    assert len(attempts) == count
+
+
+def test_business_error_keeps_nested_cleanup_failures():
+    business = ValueError('business')
+    cleanup = OSError('first-owner')
+    driver._retain_cleanup_error(cleanup, RuntimeError('second-owner'))
+    driver._retain_cleanup_error(business, cleanup)
+    assert any('first-owner' in note for note in business.__notes__)
+    assert any('second-owner' in note for note in business.__notes__)

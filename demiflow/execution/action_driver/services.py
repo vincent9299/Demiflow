@@ -18,6 +18,7 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
         raise DataflowError("INVALID_CONTRACT", "bounds must be a Bounds")
     if type(exchange_shared_min_bytes) is not int or not 0 < exchange_shared_min_bytes < 2**63:
         raise DataflowError('INVALID_CONTRACT', 'exchange_shared_min_bytes must be a positive int63')
+    deadline = time.monotonic() + min(bounds.timeout_ms, policy.control_timeout_ms) / 1000
     run = action.context
     port = DriverArtifactPort(action, bounds=bounds)
     store = RunArtifactStore(root=run.directory / ".dataflow-store", store_id=policy.store_id,
@@ -27,6 +28,13 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
         from demiflow.execution.hosts.configuration import store_reclamation_binding
         from demiflow.execution.contracts.recovery_contract import identity
         from demiflow.execution.contracts.dataflow import thaw_json
+        if action.replaying and run.journal.source_binding(action.action_id + "-dataflow-sealed") is not None:
+            from dataclasses import replace
+            from demiflow.execution.seal.plan import load_dataflow
+            _, physical, _ = load_dataflow(run.directory, action.action_id, store=store, bounds=bounds)
+            policy = replace(policy, worker_mode=physical.policy.worker_mode)
+        resources, job_resources, job_gpu = driver_resources(action, policy, store=store, bounds=bounds,
+                                                            deadline=deadline)
         binding = store_reclamation_binding(store, provider=policy.provider)
         binding_key = identity(['artifact-reclamation-binding-v1', store.store_id])
         original_binding = run.journal.source_binding(binding_key)
@@ -45,16 +53,15 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
                     failure.add_note('Replacement store cleanup also failed: ' + str(cleanup))
                 raise
             store = final
+        from demiflow.execution.hosts.endpoints import _startup_remaining
+        hosts = driver_hosts(action, policy, store, bounds, provider=resources.provider,
+                             deadline_ms=_startup_remaining(deadline))
+        _startup_remaining(deadline)
+        if binding is not None:
+            # A prior database declaration is not today's host visibility proof.
             run.journal.bind_source(run.fence, binding_key, plain_binding)
-        if action.replaying and run.journal.source_binding(action.action_id + "-dataflow-sealed") is not None:
-            from dataclasses import replace
-            from demiflow.execution.seal.plan import load_dataflow
-            _, physical, _ = load_dataflow(run.directory, action.action_id, store=store, bounds=bounds)
-            policy = replace(policy, worker_mode=physical.policy.worker_mode)
-        resources, job_resources, job_gpu = driver_resources(action, policy, store=store, bounds=bounds)
-        hosts = driver_hosts(action, policy, store, bounds, provider=resources.provider)
         journal_service = DriverJournalService(action, store=store, bounds=bounds,
-                                               request_shares=getattr(run, 'request_shares', None))
+                                               request_shares=run.get_request_shares(bounds=bounds))
         return DriverServices(action=action, journal_service=journal_service, store=store,
                               resources=resources, policy=policy, bounds=bounds, hosts=hosts,
                               clock_ms=lambda: int(time.time() * 1000), job_resources=job_resources, job_gpu=job_gpu,

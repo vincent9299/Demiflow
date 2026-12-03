@@ -255,6 +255,8 @@ class DriverControlResidency:
 
     def close(self):
         """Called after the original queues/readers are dropped, not cancellation."""
+        if self.execution is None:
+            return
         self.execution._polled_events.clear()
         for field in _RETAINED_FIELDS:
             getattr(self.execution, field).clear()
@@ -262,11 +264,26 @@ class DriverControlResidency:
         self._frame_consumers.clear()
         self._event_frames.clear()
         self._finished_frames.clear()
+        errors = []
         for values in (self._events, self._frames, self._raw, self._auxiliary):
-            for hold in values.values():
-                hold.release()
-            values.clear()
-        self._retained.release()
+            for key, hold in tuple(values.items()):
+                try:
+                    hold.release()
+                except BaseException as exc:
+                    errors.append(exc)
+                else:
+                    del values[key]
+        if not self._retained.released:
+            try:
+                self._retained.release()
+            except BaseException as exc:
+                errors.append(exc)
+        if errors:
+            failure, *additional = errors
+            for exc in additional:
+                if exc is not failure:
+                    failure.add_note('Control owner release also failed: ' + str(exc))
+            raise failure
         self.execution = None
 
 
