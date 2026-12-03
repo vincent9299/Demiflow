@@ -1,5 +1,6 @@
 """Task grouping must retain the selected kernel's original instance grant."""
 import pytest
+from dataclasses import replace
 
 from demiflow import RequestClient
 from demiflow.data.native_options import NativeOptions
@@ -43,4 +44,16 @@ def test_explicit_worker_memory_must_fit_both_payload_and_instance():
                       native_options=NativeOptions('ray', worker_resources={'memory_bytes': 64 * 1024**2}))
     _, bounds = resolve_runtime_policy({}, {}, provider='local')
     with pytest.raises(DataflowError, match='working set'):
+        compile_kernel_spec(operation, program_ref=None, bounds=bounds)
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_fixed_request_instance_cannot_exceed_the_original_run_memory(explicit):
+    _, bounds = resolve_runtime_policy({}, {}, provider='local')
+    bounds = replace(bounds, max_resident_bytes=4096, max_batch_bytes=16,
+                     max_row_bytes=16, max_state_bytes=128)
+    native = NativeOptions('ray', worker_resources={'memory_bytes': 1 << 20}) if explicit else None
+    operation = MapOp(CallableSpec(fetch, call_kwargs={'client': RequestClient('policy')}),
+                      native_options=native)
+    with pytest.raises(DataflowError, match='fixed residency'):
         compile_kernel_spec(operation, program_ref=None, bounds=bounds)

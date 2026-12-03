@@ -278,14 +278,12 @@ def _with_operator_facts(kernel, *, operation=None, facts=None, bounds=None):
         raise _error('INVALID_CONTRACT', 'Additional instance bytes must be a finite nonnegative fact')
     if additional:
         resources = getattr(getattr(operation, 'native_options', None), 'worker_resources', None) or {}
-        if 'memory_bytes' in resources:
-            # An explicit grant includes both work and instance residency.
-            # Reuse the same minimum calculation; auxiliary resources cannot
-            # silently increase the caller's original worker ceiling.
-            default_profile(operation, bounds=bounds, state=kernel.state,
-                concurrency=kernel.configuration.get('concurrency', 1),
-                additional_instance_bytes=additional)
-        else:
+        # Fixed resources must fit the original run even without an explicit
+        # worker request. The same check also keeps them inside that request.
+        default_profile(operation, bounds=bounds, state=kernel.state,
+            concurrency=kernel.configuration.get('concurrency', 1),
+            additional_instance_bytes=additional)
+        if 'memory_bytes' not in resources:
             profile = replace(profile, requests={**profile.requests,
                               'memory_bytes': profile.requests['memory_bytes'] + additional})
     return replace(kernel, configuration=configuration, effect=effect, profile=profile)

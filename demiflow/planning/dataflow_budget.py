@@ -266,16 +266,17 @@ def default_profile(operation: LogicalOp | None, *, bounds: Bounds, state="none"
         minimum += bounds.max_state_bytes * owners
     from demiflow.execution.compiler_support.dataflow_native import collect_fixed_residency
     fixed = collect_fixed_residency(operation, concurrency=concurrency)
+    if type(additional_instance_bytes) is not int or additional_instance_bytes < 0:
+        raise _error('INVALID_CONTRACT', 'Additional instance bytes must be a finite nonnegative fact')
+    fixed += additional_instance_bytes
     if fixed > bounds.max_resident_bytes:
         from ..execution.contracts.dataflow_errors import DataflowRecoveryError
         raise DataflowRecoveryError("RESOURCE_INFEASIBLE",
                                     "Stream fixed residency exceeds its run memory budget")
     # Fixed decoder/object workspaces coexist with payload and state. They are
     # part of both codec-window endpoints, never optional slack to redistribute.
-    if type(additional_instance_bytes) is not int or additional_instance_bytes < 0:
-        raise _error('INVALID_CONTRACT', 'Additional instance bytes must be a finite nonnegative fact')
-    working_set += fixed + additional_instance_bytes
-    minimum += fixed + additional_instance_bytes
+    working_set += fixed
+    minimum += fixed
     requests = {"cpu_millis": 1000, "memory_bytes": working_set}
     native = getattr(operation, "native_options", None) if operation is not None else None
     resources = getattr(native, "worker_resources", None) or {}
