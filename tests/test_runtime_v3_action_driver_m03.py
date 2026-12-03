@@ -226,6 +226,77 @@ def test_pending_terminal_borrower_keeps_original_parents_for_close_retry(tmp_pa
         assert calls == ['stop-workers', 'stop-workers', 'journal', 'store', 'program-owner']
 
 
+@pytest.mark.parametrize('failure_at', [None, 'ack', 'journal', 'endpoint', 'expired'])
+def test_renewal_advances_only_after_original_ack_and_stops_unknown_owner(failure_at, monkeypatch):
+    from dataclasses import dataclass
+    from demiflow.execution.scheduler import placement
+
+    @dataclass(frozen=True)
+    class Lease:
+        allocation_id: str = 'original-allocation'
+        boot_id: str = 'original-boot'
+        expires_at_ms: int = 1400 if failure_at != 'expired' else 999
+
+    monkeypatch.setattr(placement, 'lease_ttl_ms', lambda policy: 1000)
+    ex = object.__new__(driver.DataflowExecution)
+    ex._cancelled = False
+    ex._policy = SimpleNamespace(control_timeout_ms=200)
+    ex._bounds = SimpleNamespace(timeout_ms=10000)
+    ex._began_at = time.monotonic()
+    calls = []
+    original = Lease()
+    error = OSError('original renewal outcome unknown')
+    def step(name, renewed):
+        assert renewed.boot_id == original.boot_id and renewed.expires_at_ms == 2000
+        calls.append(name)
+        assert ex._scheduler.leases[original.allocation_id] is original
+        if failure_at == name:
+            raise error
+    def ack(renewed, *, deadline_ms):
+        assert 0 < deadline_ms <= 200
+        step('ack', renewed)
+    endpoint = SimpleNamespace(renew_lease=ack, update_lease=lambda lease: step('endpoint', lease))
+    ex._endpoints = {original.allocation_id: endpoint}
+    ex._services = SimpleNamespace(clock_ms=lambda: 1000,
+        journal_service=SimpleNamespace(renew_worker=lambda lease: step('journal', lease)))
+    ex._scheduler = SimpleNamespace(leases={original.allocation_id: original},
+        cancel_ready=lambda: calls.append('ready-stop'))
+    def cancel(reason):
+        assert reason == 'cooperative:action_failed'
+        calls.append('cancel-original')
+        ex._cancelled = True
+    ex.cancel = cancel
+    if failure_at is None:
+        ex._renew_workers()
+        assert calls == ['ack', 'journal', 'endpoint']
+        assert ex._scheduler.leases[original.allocation_id].expires_at_ms == 2000
+    else:
+        with pytest.raises((OSError, DataflowError)) as caught:
+            ex._renew_workers()
+        assert caught.value is (ex._failure if failure_at == 'expired' else error)
+        assert ex._state == 'failed' and ex._cancelled
+        assert calls[-2:] == ['ready-stop', 'cancel-original']
+        assert ex._scheduler.leases[original.allocation_id] is original
+        assert ex._endpoints[original.allocation_id] is endpoint
+        before = list(calls)
+        ex._renew_workers()
+        assert calls == before
+
+
+def test_compile_inputs_explicit_none_does_not_consult_ambient_binding(monkeypatch):
+    from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
+    from demiflow.execution.pipeline import checked
+
+    monkeypatch.setattr(checked, 'current', lambda: pytest.fail('ambient report binding consulted'))
+    request = SimpleNamespace(execution=SimpleNamespace(batch_rows=4, block_size=5,
+        partitions=2, explicit_limits=frozenset()))
+    first, second = object(), object()
+    assert compile_inputs(request).report is None
+    assert compile_inputs(request, report_bindings=first).report is first
+    assert compile_inputs(request, report_bindings=second).report is second
+    assert compile_inputs(request, report_bindings=None).report is None
+
+
 def test_constructor_failure_closes_both_real_service_owners(tmp_path, monkeypatch):
     acquired, closed = [], []
     make = driver.make_driver_services
@@ -666,14 +737,17 @@ def test_unknown_exit_retains_original_endpoints_and_control_service():
     execution._endpoints = {'original-allocation': endpoint}
     execution._channels = None
     execution._terminal = None
-    execution._action = SimpleNamespace(context=SimpleNamespace())
+    blocked = []
+    execution._action = SimpleNamespace(context=SimpleNamespace(
+        register_cleanup_blocker=lambda action, **kw: blocked.append((action, kw))))
     # Closing a live owner must not even require accessing journal/store close.
     execution._services = SimpleNamespace()
     with pytest.raises(DataflowError) as caught:
         execution._close_owned_handles(physical_closed=False, deadline_ms=1)
     assert caught.value.code == 'UNKNOWN_EFFECT'
     assert execution._endpoints == {'original-allocation': endpoint}
-    assert execution._action.context._published_gc_guard_failed
+    assert blocked[0][0] is execution._action and blocked[0][1]['owner'] is execution
+    assert blocked[0][1]['retry'] == execution.close
 
 
 @pytest.mark.parametrize('operation', ['cancel', 'drain_cancel', 'release'])
@@ -881,7 +955,8 @@ def test_storage_driver_pause_failure_still_resumes_original_workers(failed_step
 
 @pytest.mark.parametrize('failed_kind,take_met', [
     ('pause', False), ('pause', True), ('satisfy', True),
-    ('execution_stop', True), ('fit_stop', True), (None, False), (None, True)])
+    ('execution_stop', True), ('fit_stop', True), ('ready_stop', True), ('model_stop', True),
+    (None, False), (None, True)])
 def test_terminal_stop_attempts_all_original_owners_without_inventing_completion(failed_kind, take_met):
     execution = object.__new__(driver.DataflowExecution)
     calls, held = [], []
@@ -901,7 +976,9 @@ def test_terminal_stop_attempts_all_original_owners_without_inventing_completion
         if kind == failed_kind:
             raise first
     execution._services = SimpleNamespace(execution_shares=SimpleNamespace(
-        stop_action=lambda action: stop_admission('execution_stop') if action == 'action' else pytest.fail('wrong action')))
+        stop_action=lambda action: stop_admission('execution_stop') if action == 'action' else pytest.fail('wrong action')),
+        journal_service=SimpleNamespace(stop_model_admission=lambda reason:
+            stop_admission('model_stop') if reason == 'cooperative:terminal_satisfied' else pytest.fail('wrong reason')))
     execution._fit = SimpleNamespace(cancel=lambda: stop_admission('fit_stop'))
     def send(key, command):
         # The original permission must survive an ambiguous send, without
@@ -912,7 +989,8 @@ def test_terminal_stop_attempts_all_original_owners_without_inventing_completion
             raise first if key == 'first' else second
     workers = {key: SimpleNamespace(_work_binding=(key + '-work', 4),
         send_business=lambda command, key=key: send(key, command)) for key in ('first', 'second', 'last')}
-    execution._scheduler = SimpleNamespace(leases={key: SimpleNamespace(boot_id=key + '-boot') for key in workers})
+    execution._scheduler = SimpleNamespace(leases={key: SimpleNamespace(boot_id=key + '-boot') for key in workers},
+        cancel_ready=lambda: stop_admission('ready_stop'))
     execution._current_work_endpoints = lambda: workers
     execution._completed_allocations = lambda endpoints: set()
     execution._current_work = lambda endpoint: SimpleNamespace(work_id=endpoint._work_binding[0], source_split_ids=('split',))
@@ -926,7 +1004,8 @@ def test_terminal_stop_attempts_all_original_owners_without_inventing_completion
     assert execution._terminal_stop_progress == {'work_id': 'last-work', 'consumed_rows': 3}
     assert held[0] == execution._terminal_stop_progress and not execution._idle
     assert held[1:] == [(key, execution._terminal_stop_sources[key]) for key in workers]
-    assert calls[1:3] == [('action', 'execution_stop'), ('action', 'fit_stop')]
+    assert calls[1:5] == [('action', 'ready_stop'), ('action', 'model_stop'),
+                         ('action', 'execution_stop'), ('action', 'fit_stop')]
     assert [(key, kind) for key, kind in calls[1:] if kind == 'pause'] == [(key, 'pause') for key in workers]
     if take_met:
         assert ('last', 'satisfy') in calls

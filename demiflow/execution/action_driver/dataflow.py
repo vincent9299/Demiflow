@@ -76,7 +76,8 @@ def _check_request_transport(graph, configuration):
             # sender and require permits only for declared limits.
 
 
-def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bounds, after_prepare=None, check_declaration=None) -> ActionHandle:
+def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bounds, after_prepare=None, check_declaration=None,
+                   track_input_progress=False, observation_rows=0) -> ActionHandle:
     from demiflow.execution.executors.plan_capture import current_capture
     capture = current_capture()
     if capture is not None:
@@ -90,7 +91,8 @@ def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bou
         deadline=preparation_deadline)
     execution = None
     try:
-        execution = DataflowExecution(request, services=services)
+        execution = DataflowExecution(request, services=services,
+            track_input_progress=track_input_progress, observation_rows=observation_rows)
         execution._preparation_deadline = preparation_deadline
         execution.prepare()
         if check_declaration is not None:
@@ -183,11 +185,19 @@ def run_graph_action(request, *, control_timeout_s):
 
 
 class DataflowExecution:
-    def __init__(self, request: ActionRequest, *, services: DriverServices) -> None:
+    def __init__(self, request: ActionRequest, *, services: DriverServices,
+                 track_input_progress=False, observation_rows=0) -> None:
         if not isinstance(request, ActionRequest):
             raise DataflowError("INVALID_CONTRACT", "execution requires an ActionRequest")
         if services is None:
             raise DataflowError("INVALID_CONTRACT", "execution requires DriverServices")
+        if (type(track_input_progress) is not bool or type(observation_rows) is not int
+                or observation_rows < 0 or observation_rows >= 2**63):
+            raise DataflowError('INVALID_CONTRACT', 'Stream observation configuration must be finite')
+        self._track_input_progress = track_input_progress
+        self._observation_rows = observation_rows
+        self._cleanup_registered = False
+        self._chunk_gc_cursor = None
         self._request = request
         self._services = services
         self._action = request.action
@@ -341,7 +351,12 @@ class DataflowExecution:
         workers = self._current_work_endpoints()
         self._idle = self._completed_allocations(workers)
         failure = None
-        admissions = []
+        from ..contracts.control_errors import (COOPERATIVE_TERMINAL_STOP_REASON,
+                                                COOPERATIVE_RUN_STOP_REASON)
+        reason = (COOPERATIVE_TERMINAL_STOP_REASON if completion == 'terminal_satisfied'
+                  else COOPERATIVE_RUN_STOP_REASON)
+        admissions = [self._scheduler.cancel_ready,
+                      lambda: self._services.journal_service.stop_model_admission(reason)]
         if self._services.execution_shares is not None:
             admissions.append(lambda: self._services.execution_shares.stop_action(self._action.action_id))
         if self._fit:
@@ -535,7 +550,7 @@ class DataflowExecution:
         return WorkerAssignment(
             schema="demiflow.dataflow_assignment.v10", capture_cohort=self._phase_capture_cohort,
             chunk_policies=self._physical.chunk_policies, request_bindings=request_bindings,
-            track_input_progress=getattr(self._action, '_track_input_progress', False),
+            track_input_progress=self._track_input_progress,
             diagnostics=self.services.diagnostics, diagnostic_buffer_bytes=self.services.diagnostic_buffer_bytes,
             model_bindings=({o: self._fit.bindings[o] for o in stage.occurrences if o in self._fit.bindings}
                             if self._fit else None), run_id=self._run_id(),
@@ -910,7 +925,7 @@ class DataflowExecution:
         groups = execution.node_groups if execution is not None else {}
         for _ in range(self._bounds.max_nodes + 1):
             _startup_remaining(self._preparation_deadline)
-            inputs = compile_inputs(self._request,
+            inputs = compile_inputs(self._request, report_bindings=self._compilation.report_bindings,
                 control_declarations=getattr(context, 'control_declarations', {}),
                 control_replay=replay, node_groups=groups)
             lower = lower_action if original is None else revalidate_action
@@ -957,6 +972,7 @@ class DataflowExecution:
             raise DataflowError("CANCELLED", "execution is closed")
         _startup_remaining(self._preparation_deadline)
         self._check_stop()
+        self._compilation = self._action.compilation_context()
         normalize_native_options(self._request.arguments.get("native_options"),
                                  operation_kind=self._request.kind)
         execution_config = getattr(self._action.context, 'execution', None)
@@ -992,11 +1008,8 @@ class DataflowExecution:
             from ..hosts.configuration import validate_local_read_access
             validate_local_read_access(compiled.graph, self._services.hosts)
             _check_request_transport(compiled.graph, execution_config)
-            from demiflow.execution.pipeline.checked import current
-            from demiflow.execution.pipeline.managed_native import NativeExecution
-            checked = current()
-            if isinstance(checked, NativeExecution):
-                compiled = checked.admit_compiled(self._request, compiled, bounds=self._bounds)
+            if self._compilation.admit_compiled is not None:
+                compiled = self._compilation.admit_compiled(self._request, compiled, bounds=self._bounds)
             graph = stage_dataflow_programs(compiled, action=self._action, store=self._store,
                                             bounds=self._bounds, worker_mode=self._policy.worker_mode)
             snapshots, splits, source_declarations = [], [], []
@@ -1051,18 +1064,16 @@ class DataflowExecution:
                     finite_spool_bound=finite_spool_storage_bound,
                     source_domains=self._source_access_domains,
                     node_groups=execution_config.node_groups if execution_config is not None else {})
-            from demiflow.execution.pipeline.checked import current
             from demiflow.execution.seal.plan import build_dataflow_identity_bridge
             from ..contracts.dataflow import thaw_record_value
-            checked = current()
             bridge = None
-            if checked is not None and checked.report_digest:
+            if self._compilation.report_digest:
                 bindings = {binding['report_node_id']: thaw_record_value(binding)
                             for binding in compiled.report_bindings}
                 if len(bindings) != len(compiled.report_bindings):
                     raise DataflowError('INVALID_CONTRACT', 'Report identity bindings contain duplicate node IDs')
                 bridge = build_dataflow_identity_bridge(graph,
-                    report_digest=checked.report_digest, bindings=bindings)
+                    report_digest=self._compilation.report_digest, bindings=bindings)
             _startup_remaining(self._preparation_deadline)
             sealed = seal_dataflow(self._action, graph, physical, store=self._store, identity_bridge=bridge,
                                    observation_labels=compiled.observation_labels)
@@ -1089,11 +1100,10 @@ class DataflowExecution:
         self._store.bind_driver_bounds(self._bounds)
         self._services.journal_service.bind_bounds(self._bounds)
         self._check_stop()
-        from demiflow.execution.pipeline.checked import current
-        self._checked = current()
         from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
         publication_reservation = PublicationReservation(graph, physical.stages, physical.bounds,
-            declared=physical.residency.control_reserved_bytes)
+            declared=physical.residency.control_reserved_bytes,
+            checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes)
         if any(node.kernel.configuration.get('target_kind') == 'datasink'
                and 'completion_barrier' in node.kernel.configuration for node in graph.nodes):
             # The original target instance spans start, publication and ACK.
@@ -1158,12 +1168,13 @@ class DataflowExecution:
             bounds=self._bounds, ports=operator_ports(authority),
             bind_operator_bindings=partial(bind_operator_bindings, authority),
             action_kind=self._action.declaration.get('kind'), replaying=self._action.replaying,
-            managed=self._checked is not None,
+            managed=self._compilation.managed,
             object_reference_name=partial(object_reference_name, self._action),
             read_artifact=self._store.read,
             temporary_bytes=partial(owned_temporary_bytes, self._action.context),
             persist_received=self._action.context.persist_admitted_effect,
-            bind_object_outputs=partial(bind_object_outputs, self._action, self._sinks, store=self._store),
+            bind_object_outputs=partial(bind_object_outputs, self._action, self._sinks,
+                                        store=self._store, bounds=self._bounds),
             reserve_storage=partial(reserve_received_storage, self._action),
             effect_watermark=partial(self._action.context.journal.budget_consumed,
                                      image_request_budget(self._action.action_id)),
@@ -2317,22 +2328,40 @@ class DataflowExecution:
         """
         from dataclasses import replace
         from ..scheduler.placement import lease_ttl_ms
+        if self._cancelled:
+            return
         now = self._services.clock_ms()
         ttl = lease_ttl_ms(self._policy)
         for allocation_id, lease in tuple(self._scheduler.leases.items()):
             if lease.expires_at_ms - now > ttl // 2:
                 continue
-            if lease.expires_at_ms <= now:
-                raise DataflowError('FENCED', 'Worker authorization expired before driver renewal')
-            renewed = replace(lease, expires_at_ms=now + ttl)
-            endpoint = self._endpoints[allocation_id]
-            endpoint.send_business({'kind': 'renew_lease', 'run_id': self._run_id(),
-                'attempt': self._attempt(), 'fence': self._fence(),
-                'allocation_id': allocation_id, 'boot_id': lease.boot_id,
-                'expires_at_ms': renewed.expires_at_ms})
-            self._services.journal_service.renew_worker(renewed)
-            endpoint.update_lease(renewed)
-            self._scheduler.leases[allocation_id] = renewed
+            try:
+                if lease.expires_at_ms <= now:
+                    raise DataflowError('FENCED', 'Worker authorization expired before driver renewal')
+                remaining = int((self._began_at + self._bounds.timeout_ms / 1000 - time.monotonic()) * 1000)
+                deadline_ms = min(remaining, self._policy.control_timeout_ms, lease.expires_at_ms - now)
+                if deadline_ms <= 0:
+                    raise DataflowError('DEADLINE_EXCEEDED', 'No original time remains for worker renewal')
+                renewed = replace(lease, expires_at_ms=now + ttl)
+                endpoint = self._endpoints[allocation_id]
+                endpoint.renew_lease(renewed, deadline_ms=deadline_ms)
+                # Only the original worker's applied reply permits local
+                # authority to advance. A partial local update is still owned
+                # by this boot, even when the remote success is already known.
+                self._services.journal_service.renew_worker(renewed)
+                endpoint.update_lease(renewed)
+                self._scheduler.leases[allocation_id] = renewed
+            except BaseException as error:
+                self._failure = error
+                from ..contracts.control_errors import COOPERATIVE_FAILURE_STOP_REASON
+                for stop in (self._scheduler.cancel_ready,
+                             lambda: self.cancel(COOPERATIVE_FAILURE_STOP_REASON)):
+                    try:
+                        stop()
+                    except BaseException as cleanup:
+                        _retain_cleanup_error(error, cleanup)
+                self._state = 'failed'
+                raise
 
     def _handle_event(self, event):
         # WorkerEvent carries finite Json, whose immutable arrays are tuples.
@@ -3559,7 +3588,7 @@ class DataflowExecution:
 
     def _resume_endpoint(self, endpoint, *, publishing, source_credit):
         endpoint.send_business({'kind': 'resume', 'publishing': publishing,
-            'observation_rows': getattr(self._action, '_observation_rows', 0),
+            'observation_rows': self._observation_rows,
             **self._restored_output_occupancy(endpoint._work_binding[0], self._restore_image),
             **({'durable_peers_live': True} if getattr(self, '_durable_peers_live', False) else {}),
             'source_credit': source_credit})
@@ -4109,6 +4138,7 @@ class DataflowExecution:
         if self._control_physically_closed:
             if self._control_observations_delivered:
                 self.retire_control_observations()
+            self._release_cleanup_obligation()
             return
         # A previous bounded close can retain unconfirmed physical owners.
         # Only its original quarantine thread may continue while it is alive.
@@ -4375,7 +4405,7 @@ class DataflowExecution:
             # Worker exit cannot prove that this local borrower released its
             # mappings, replay reader or transport receipts. The same close
             # must retry with its original channel, journal and store alive.
-            self._action.context._published_gc_guard_failed = True
+            cleanup(self._retain_cleanup_obligation)
             pending = DataflowError('UNKNOWN_EFFECT', 'Original terminal borrower has not physically closed')
             raise _retain_cleanup_error(cleanup_error, pending)
         if self._channels is not None:
@@ -4386,7 +4416,7 @@ class DataflowExecution:
         if not physical_closed:
             # A stop request does not transfer the live worker's storage/RPC
             # ownership. Keep the same endpoint and service for reconciliation.
-            self._action.context._published_gc_guard_failed = True
+            cleanup(self._retain_cleanup_obligation)
             pending = DataflowError('UNKNOWN_EFFECT', 'Original workers have not confirmed physical exit')
             raise _retain_cleanup_error(cleanup_error, pending)
         control = self._services.journal_service
@@ -4402,7 +4432,7 @@ class DataflowExecution:
                 time.sleep(.01)
         stopped = physically_stopped()
         if not stopped or self._publication_future is not None or self._completed_save is not None:
-            self._action.context._published_gc_guard_failed = True
+            cleanup(self._retain_cleanup_obligation)
             pending = DataflowError('UNKNOWN_EFFECT', 'Original driver I/O has not confirmed physical exit')
             raise _retain_cleanup_error(cleanup_error, pending)
         if self._graph_write is not None:
@@ -4410,6 +4440,7 @@ class DataflowExecution:
             if not closed and self._failure is not None:
                 _retain_cleanup_error(self._failure, cleanup_error, 'Write lifecycle cleanup also failed: ')
             if self._graph_write.close_pending:
+                cleanup(self._retain_cleanup_obligation)
                 # Actual sink close is required before store/GC/owner release.
                 self._defer_write_cleanup()
                 pending = DataflowError('UNKNOWN_EFFECT', 'Original write staging has not physically closed')
@@ -4454,9 +4485,12 @@ class DataflowExecution:
             if self._physical is None and self._state == 'succeeded':
                 pass  # Direct metadata reads publish no artifacts to collect.
             else:
-                _, self._published_gc = cleanup(lambda: collect_published_orphans(self._action, bounds=self._bounds))
+                collected, self._published_gc = cleanup(lambda: collect_published_orphans(self._action, bounds=self._bounds))
+                if not collected or self._published_gc['blocked'] is not None:
+                    cleanup(lambda: self._action.context.request_material_gc(self._bounds))
         else:
-            self._action.context._published_gc_guard_failed = True
+            cleanup(self._retain_cleanup_obligation)
+            cleanup(lambda: self._action.context.request_material_gc(self._bounds))
         from demiflow.execution.seal.thread_programs import owner, release
         cleanup(lambda: release(owner(self._action)))
         if cleanup_error is None:
@@ -4475,7 +4509,19 @@ class DataflowExecution:
         if self._control_observations_delivered:
             cleanup(self.retire_control_observations)
         if cleanup_error is not None:
+            cleanup(self._retain_cleanup_obligation)
             raise cleanup_error
+        self._release_cleanup_obligation()
+
+    def _retain_cleanup_obligation(self):
+        self._action.context.register_cleanup_blocker(self._action, owner=self,
+            retry=self.close, check_complete=self._check_deferred_cleanup)
+        self._cleanup_registered = True
+
+    def _release_cleanup_obligation(self):
+        if self._cleanup_registered:
+            self._action.context.release_cleanup_blocker(self._action, owner=self)
+            self._cleanup_registered = False
 
     def retire_control_observations(self):
         """After original result projection, retire only physically closed copies."""

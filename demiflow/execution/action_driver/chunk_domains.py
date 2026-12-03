@@ -578,7 +578,18 @@ def _retire_confirmed_durable(ex, domain_id):
     if not wanted:
         return
     from demiflow.execution.storage.gc import collect_retired_chunks
-    result = collect_retired_chunks(ex._action, bounds=ex._bounds)
+    try:
+        result = collect_retired_chunks(ex._action, bounds=ex._bounds, cursor=ex._chunk_gc_cursor)
+    except BaseException as error:
+        try:
+            ex._action.context.request_material_gc(ex._bounds)
+        except BaseException as cleanup:
+            from .dataflow import _retain_cleanup_error
+            _retain_cleanup_error(error, cleanup)
+        raise
+    ex._chunk_gc_cursor = result['next_cursor']
+    if result['blocked'] is not None:
+        ex._action.context.request_material_gc(ex._bounds)
     settled = state.setdefault('settled_scopes', set())
     settled.intersection_update(wanted)
     settled.update(scope for scope in result['settled_scopes'] if scope in wanted)

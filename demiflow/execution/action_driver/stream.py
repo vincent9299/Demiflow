@@ -35,9 +35,6 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
     body_failed = False
     tick = time.monotonic()
     previous, reported = 0, 0
-    request.action._observation_rows = log_every if on_progress is not None else 0
-    request.action._track_input_progress = bool(on_progress is not None or on_drain is not None
-                                               or stall_timeout is not None)
 
     def observe():
         if handle is None:
@@ -69,7 +66,10 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
         if stop_file is not None and Path(stop_file).exists():
             raise ServiceStopped('operator_stop_file')
         handle = execute_action(request, policy=policy, bounds=bounds,
-                                check_declaration=_check_declaration)
+                                check_declaration=_check_declaration,
+                                observation_rows=log_every if on_progress is not None else 0,
+                                track_input_progress=bool(on_progress is not None or on_drain is not None
+                                                          or stall_timeout is not None))
         execution = handle._execution
         execution._observe_progress = report_progress
         while True:
@@ -109,8 +109,6 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
     finally:
         if handle is not None:
             handle._execution._observe_progress = None
-        request.action._observation_rows = 0
-        request.action._track_input_progress = False
         def cleanup(operation, *args):
             nonlocal failure
             try:
