@@ -62,11 +62,17 @@ class NativeWorkerProvider:
             raise DataflowError('FENCED', 'native worker lease changed after admission')
 
     def stage(self, allocation_id, launch):
+        from .worker_bootstrap import _validate_v3_launch
+        _validate_v3_launch(launch)
         prepared = self._prepared[allocation_id]
         carrier = launch['dataflow_v3']
         projection = {key: carrier[key] for key in (
             'entrypoint', 'bounds', 'limits', 'code_pin', 'assignment', 'recovery_image_ref',
+            'source_domains', 'reclamation_binding',
         ) if key in carrier}
+        if prepared.launch_context is not None and (
+                prepared.scope_id != launch['scope_id'] or prepared.launch_context != projection):
+            raise DataflowError('FENCED', 'Native worker launch changed after staging')
         prepared.scope_id = launch['scope_id']
         prepared.launch_context = projection
 
