@@ -1257,8 +1257,13 @@ class DataflowCheckpointCoordinator:
             if value.completion_ref is not None:
                 completion = self._read_boundary_completion(value)
                 completed[value.work_id] = completion
-                terminals.update(completed_terminal_evidence(completion, graph=graph,
-                    physical=self._physical, store=self._store, bounds=self._physical.bounds))
+                if value.schema == 'demiflow.dataflow_cut_contribution.v7':
+                    work, boundary, _ = self._completed_local_boundary(value, completion, graph)
+                    terminals.update(terminal_boundary_evidence(boundary, value, work=work,
+                        graph=graph, store=self._store, bounds=self._physical.bounds))
+                else:
+                    terminals.update(completed_terminal_evidence(completion, graph=graph,
+                        physical=self._physical, store=self._store, bounds=self._physical.bounds))
                 continue
             if value.local_boundary_ref is None or value.work_id not in pending.local_boundaries:
                 raise DataflowError('UNSUPPORTED_CAPABILITY', 'Mixed candidate lacks an original local boundary or natural completion')
@@ -1294,6 +1299,19 @@ class DataflowCheckpointCoordinator:
             raise DataflowError('CORRUPT_ARTIFACT', 'Completed boundary differs from its original authenticated contribution')
         return value
 
+    def _completed_local_boundary(self, contribution, completion, graph):
+        from demiflow.execution.contracts.dataflow import PartitionWork
+        from demiflow.execution.exchange.local_capture import read_saved_boundary
+        # This read-only logical identity comes from authenticated completion;
+        # inherited work must never acquire a current runnable assignment.
+        work = PartitionWork('demiflow.partition_work.v1', completion.work_id,
+            completion.stage_id, completion.partition_id,
+            tuple(cursor.split_id for cursor in completion.sources), ())
+        boundary, digest = read_saved_boundary(contribution, work=work, graph=graph,
+            physical=self._physical, store=self._store, bounds=self._physical.bounds,
+            completion=completion)
+        return work, boundary, digest
+
     def _verify_confirmed_boundaries(self, image):
         from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA
         if image.schema == IMAGE_SCHEMA:
@@ -1309,16 +1327,13 @@ class DataflowCheckpointCoordinator:
             if value.completion_ref is not None:
                 completion = self._read_boundary_completion(value)
                 if value.schema == 'demiflow.dataflow_cut_contribution.v7':
-                    from demiflow.execution.contracts.dataflow import PartitionWork
-                    # Inherited completed work is absent from current active
-                    # membership; its exact original identity remains evidence.
-                    work = PartitionWork('demiflow.partition_work.v1', completion.work_id,
-                        completion.stage_id, completion.partition_id,
-                        tuple(cursor.split_id for cursor in completion.sources), ())
-                    read_saved_boundary(value, work=work, graph=graph, physical=self._physical,
-                        store=self._store, bounds=self._physical.bounds, completion=completion)
-                terminals.update(completed_terminal_evidence(completion, graph=graph,
-                    physical=self._physical, store=self._store, bounds=self._physical.bounds))
+                    work, boundary, digest = self._completed_local_boundary(value, completion, graph)
+                    boundaries[value.work_id], digests[value.work_id] = boundary, digest
+                    terminals.update(terminal_boundary_evidence(boundary, value, work=work,
+                        graph=graph, store=self._store, bounds=self._physical.bounds))
+                else:
+                    terminals.update(completed_terminal_evidence(completion, graph=graph,
+                        physical=self._physical, store=self._store, bounds=self._physical.bounds))
                 continue
             work = image.cut.work_specs.get(value.work_id)
             if value.local_boundary_ref is None or work is None:
