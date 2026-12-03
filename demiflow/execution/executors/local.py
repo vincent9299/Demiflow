@@ -103,6 +103,19 @@ class LocalDatasetExecutor(DatasetExecutor):
         self._run_ref = None
         self.resource_root = Path(resource_root or '.').resolve()
         self.diagnostics_root = Path(diagnostics_root).resolve() if diagnostics_root is not None else None
+        if not self._configuration_from_run:
+            from demiflow.execution.pipeline.execution_config import ExecutionConfig
+            self._execution_config = ExecutionConfig(
+                workers=self._workers, block_size=self._block_size,
+                resource_root=self.resource_root, diagnostics_root=self.diagnostics_root,
+                planning=self._planning_policy.to_dict(),
+                worker_mode=(local_kernel.worker_mode if local_kernel is not None
+                             and local_kernel.worker_mode_explicit else None),
+                partitions=local_kernel.partitions if local_kernel is not None else None,
+                batch_rows=local_kernel.batch_rows if local_kernel is not None else None,
+                memory_bytes=local_kernel.memory_bytes if local_kernel is not None else None,
+                native_resources=local_kernel.native_resources if local_kernel is not None else None,
+            )
 
     def plan(
         self, source, plan, action_kind, *, terminal_category="action",
