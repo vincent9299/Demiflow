@@ -252,7 +252,22 @@ def project_columns(columns, kind, configuration):
     return None
 
 
-from demiflow.execution.contracts.relational_keys import key_token, group_key
+from demiflow.execution.contracts.relational_keys import key_token, group_key as _encoded_group_key
+
+
+def group_key_row(row: Mapping[str, Any], fields: tuple[str, ...]) -> dict:
+    """Select grouping values: an absent column has the same key as NULL.
+
+    This is operator semantics, not a new byte representation. Routing for the
+    selected relational distribution uses this same projection before the
+    original codec validation; ordinary sorting still requires its columns.
+    """
+    return {field: row.get(field) for field in fields}
+
+
+def group_key(row: Mapping[str, Any], fields: tuple[str, ...]) -> str:
+    """Encode the selected grouping values with the original versioned codec."""
+    return _encoded_group_key(group_key_row(row, fields), fields)
 
 
 def group_key_values(raw):

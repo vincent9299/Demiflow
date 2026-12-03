@@ -483,8 +483,9 @@ def descending_flags(value, count: int) -> tuple[bool, ...]:
     return flags
 
 def repartition_sort_key(row, configuration):
-    from demiflow.operators.relational import group_key as _group_key
+    from demiflow.operators.relational import group_key as _group_key, group_key_row
     keys = tuple(configuration.get('keys') or ())
+    row = group_key_row(row, keys)
     bucket = int.from_bytes(hashlib.sha256(_group_key(row, keys).encode()).digest()[:8], 'big') % configuration['num_blocks']
     fields = tuple(sort_field_token(row[key], False) for key in keys) if configuration.get('sort') else ()
     return ((0, bucket), *fields)
