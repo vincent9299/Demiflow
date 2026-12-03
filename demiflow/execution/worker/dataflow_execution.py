@@ -341,6 +341,7 @@ class DataflowWorkerExecutor:
                 sealed_stages = {s.stage_id: s for s in physical.stages}
                 if any(sealed_stages.get(stage.stage_id) != stage for stage in assignment.stages):
                     raise _dataflow_error("CODE_MISMATCH", "worker stage differs from its sealed physical plan")
+                self._validate_sealed_inputs(assignment, graph, physical)
                 programs = self._services.programs
                 owned = {occurrence for stage in assignment.stages for occurrence in stage.occurrences}
                 if set(programs) != set(pin["programs"]).intersection(owned):
@@ -473,6 +474,15 @@ class DataflowWorkerExecutor:
             raise _dataflow_error("INVALID_CONTRACT", "assignment has no stages")
         if not assignment.lease.partition_ids:
             raise _dataflow_error("INVALID_CONTRACT", "assignment has no partitions")
+        stage_ids = [stage.stage_id for stage in assignment.stages]
+        if len(set(stage_ids)) != len(stage_ids):
+            raise _dataflow_error('INVALID_CONTRACT', 'Assignment repeats an allowed stage template')
+        stage = next((stage for stage in assignment.stages
+                      if stage.stage_id == assignment.lease.stage_id), None)
+        partitions = assignment.lease.partition_ids
+        if (stage is None or len(set(partitions)) != len(partitions)
+                or not set(partitions) <= set(stage.partitions)):
+            raise _dataflow_error('FENCED', 'Physical lease exceeds its assigned stage or partitions')
         if assignment.plan_revision < 0 or assignment.attempt < 1:
             raise _dataflow_error("INVALID_CONTRACT", "assignment revision/attempt invalid")
         bounds = assignment.bounds
@@ -487,6 +497,27 @@ class DataflowWorkerExecutor:
         if resident > int(bounds.max_resident_bytes):
             raise _dataflow_error("BUDGET_EXCEEDED", "stage residency exceeds worker budget",
                                   context={"resident_bytes": resident})
+
+    @staticmethod
+    def _validate_sealed_inputs(assignment, graph, physical):
+        """Validate existing declared references before installing any owner."""
+        owned = {occ for stage in assignment.stages for occ in stage.occurrences}
+        edges = {edge.edge_id: edge for edge in graph.edges}
+        exchanges = {spec.edge_id: spec for spec in physical.exchanges}
+        for direction, specs in (('consumer', assignment.inputs), ('producer', assignment.outputs)):
+            if len({spec.edge_id for spec in specs}) != len(specs):
+                raise _dataflow_error('FENCED', 'Assignment repeats an original exchange boundary')
+            for spec in specs:
+                edge = edges.get(spec.edge_id)
+                if (exchanges.get(spec.edge_id) != spec or edge is None
+                        or getattr(edge, direction) not in owned):
+                    raise _dataflow_error('FENCED', 'Assignment exchange differs from its sealed boundary')
+        splits = {split.split_id: split for split in physical.splits}
+        if len({split.split_id for split in assignment.source_splits}) != len(assignment.source_splits):
+            raise _dataflow_error('FENCED', 'Assignment repeats an original source split')
+        if any(splits.get(split.split_id) != split or split.source_id not in owned
+               for split in assignment.source_splits):
+            raise _dataflow_error('FENCED', 'Assignment source split differs from its sealed source')
 
     def _prepare_factories(self, assignment, graph, physical):
         from dataclasses import replace
