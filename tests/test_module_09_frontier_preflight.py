@@ -20,6 +20,7 @@ def _runner(store, value):
     ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/json')
     runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
     runner._thread = None
+    runner._source_readers = {}
     runner.partition = 'p'
     runner._restore_contribution = object()
     runner._metrics = {'node': {'rows_output': 0}}

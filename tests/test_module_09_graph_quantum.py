@@ -12,6 +12,8 @@ from test_runtime_v3_k import rec
 
 
 def test_two_real_synchronous_kernels_keep_the_original_recursive_call_stack():
+    from demiflow.execution.contracts.recovery_contract import identity
+    first, second = identity(["first"]), identity(["second"])
     from types import SimpleNamespace as NS
     import threading
     from demiflow.execution.kernels.operator import OperatorKernel
@@ -20,10 +22,10 @@ def test_two_real_synchronous_kernels_keep_the_original_recursive_call_stack():
     from test_runtime_v3_k import spec, program
     from test_module_09_kernel_work_binding import bound_services as services
     svc = services(programs={
-        'first': program(lambda row: ({'v': row['v'] + n} for n in range(3))),
-        'second': program(lambda row: ({'v': row['v'] * 10 + n} for n in range(2)))})
+        first: program(lambda row: ({'v': row['v'] + n} for n in range(3))),
+        second: program(lambda row: ({'v': row['v'] * 10 + n} for n in range(2)))})
     kernels = {name: OperatorKernel(spec('FlatMapOp', {'occurrence_id': name, 'program': name}),
-        services=svc, partition_id='p0') for name in ('first', 'second')}
+        services=svc, partition_id='p0') for name in (first, second)}
     runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
     runner.services, runner.bounds, runner.partition = svc, svc.bounds, 'p0'
     runner._condition = threading.Condition()
@@ -37,27 +39,27 @@ def test_two_real_synchronous_kernels_keep_the_original_recursive_call_stack():
     runner._metrics = {name: {'rows_input': 0, 'rows_output': 0} for name in kernels}
     runner.e = NS(_node_specs={name: NS(kind='transform') for name in kernels},
         _kernels={(name, 'p0'): kernel for name, kernel in kernels.items()})
-    runner._outgoing = {'first': (NS(edge_id='local', consumer='second', input_port='input'),), 'second': ()}
-    iterator = runner._push_steps('first', 'input', rec({'v': 1}))
+    runner._outgoing = {first: (NS(edge_id='local', consumer=second, input_port='input'),), second: ()}
+    iterator = runner._push_steps(first, 'input', rec({'v': 1}))
     try:
         for kernel in kernels.values():
             kernel.start()
             assert kernel._calls is None
         assert next(iterator) == 1
         owner = runner._active_graph
-        assert [frame.occurrence for frame in owner.frames] == ['first', 'second']
-        assert runner._metrics['first']['rows_output'] == 0
-        assert runner._metrics['second']['rows_output'] == 1
+        assert [frame.occurrence for frame in owner.frames] == [first, second]
+        assert runner._metrics[first]['rows_output'] == 0
+        assert runner._metrics[second]['rows_output'] == 1
         assert owner.retained_bytes() > 8192
         while True:
-            before = runner._metrics['second']['rows_output']
+            before = runner._metrics[second]['rows_output']
             try:
                 assert next(iterator) == 1
             except StopIteration:
                 break
-            assert runner._metrics['second']['rows_output'] - before <= 1
-        assert runner._metrics == {'first': {'rows_input': 1, 'rows_output': 3},
-                                   'second': {'rows_input': 3, 'rows_output': 6}}
+            assert runner._metrics[second]['rows_output'] - before <= 1
+        assert runner._metrics == {first: {'rows_input': 1, 'rows_output': 3},
+                                   second: {'rows_input': 3, 'rows_output': 6}}
         assert runner._active_graph is None and owner.closed and not owner.frames
     finally:
         iterator.close()

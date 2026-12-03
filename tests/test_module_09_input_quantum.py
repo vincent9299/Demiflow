@@ -17,6 +17,7 @@ def bind_original_handoff(runner):
     """Supply the original work/step owners missing from old reader fixtures."""
     runner._work_binding = getattr(runner, '_work_binding', (NS(work_id='original'), 3))
     runner.e._work_binding = runner._work_binding
+    runner._source_readers = dict(getattr(runner.e, '_readers', {}))
     runner._active_input_handoff = runner._active_graph = None
     runner._busy_owner = None
     runner._checkpoint_window = getattr(runner, '_checkpoint_window', None)

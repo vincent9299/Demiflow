@@ -14,6 +14,8 @@ def test_finite_restore_rejects_second_invalid_member_without_adopting_first(tmp
         seal, _, _ = make_seal(services, spec)
         source, source_runner, _ = reader(services, spec)
         restored, restored_runner, rows = reader(services, spec)
+        source_runner._source_readers = {}
+        restored_runner._source_readers = {}
         source_runner._queue = []
         restored_runner._queue = []
         try:

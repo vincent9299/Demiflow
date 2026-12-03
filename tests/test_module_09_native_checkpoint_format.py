@@ -13,7 +13,7 @@ from demiflow.execution.worker.checkpoint_budget import (
 )
 from test_module_05_native_followthrough import fixture, collect
 from test_runtime_v3_s import source_policy
-from test_checkpoint_work_window import prepared, identity_row
+from test_module_09_chunk_input_proof import prepared, identity_row
 from test_chunk_checkpoint_bounds import candidate
 
 
