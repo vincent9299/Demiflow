@@ -663,7 +663,8 @@ def parquet_group_bound(metadata, group, columns):
     return pages, row
 
 
-def parquet_rows(path, *, columns, bounds, chunk, admit, hold, check_stop, on_schema, open_input=None):
+def parquet_rows(path, *, columns, bounds, chunk, admit, hold, check_stop, on_schema,
+                 open_input=None, native_rows=None):
     """See _parquet_rows; the published holding is cleared on any real exit.
 
     ``open_input(path)`` supplies the fixed source's content-proven descriptor;
@@ -673,20 +674,22 @@ def parquet_rows(path, *, columns, bounds, chunk, admit, hold, check_stop, on_sc
     try:
         with stream:
             yield from _parquet_rows(stream, columns=columns, bounds=bounds, chunk=chunk, admit=admit,
-                                     hold=hold, check_stop=check_stop, on_schema=on_schema)
+                                     hold=hold, check_stop=check_stop, on_schema=on_schema,
+                                     native_rows=native_rows)
     finally:
         hold(0)
 
 
-def _parquet_rows(stream, *, columns, bounds, chunk, admit, hold, check_stop, on_schema):
+def _parquet_rows(stream, *, columns, bounds, chunk, admit, hold, check_stop, on_schema, native_rows):
     """One-row Parquet batches, each row group admitted from footer facts first.
 
     The footer length is read and checked before pyarrow decodes metadata.
     pre_buffer is disabled and column chunks stream through a bounded buffer.
     Before each row group, its page/dictionary state and one decoded row are
-    admitted from parquet_group_bound; each Python row is admitted from its
-    actual Arrow offsets/types (arrow_row_bound) before to_pylist. These are
-    format bounds: Arrow allocator and thrift object overhead stay with 08.
+    admitted from parquet_group_bound. The source's native adapter keeps the
+    actual batch parent; unsupported types retain the original Python fallback,
+    admitted from arrow_row_bound before to_pylist. These are format bounds:
+    Arrow allocator and thrift object overhead stay with 08.
     """
     import pyarrow.parquet as pq
     from demiflow.execution.outputs.row_memory import arrow_row_bound
@@ -709,6 +712,12 @@ def _parquet_rows(stream, *, columns, bounds, chunk, admit, hold, check_stop, on
                             _budget('Parquet row exceeds max_row_bytes')
                         on_schema(batch.schema)
                         buffers = batch.get_total_buffer_size()
+                        admit(state + max(buffers, row_bound))
+                        hold(state + buffers)
+                        native = native_rows(batch) if native_rows is not None else None
+                        if native is not None:
+                            yield from native
+                            continue
                         rows = []
                         if batch.num_rows:
                             conversion = sum(arrow_row_bound(batch, i) for i in range(batch.num_rows))
@@ -717,7 +726,7 @@ def _parquet_rows(stream, *, columns, bounds, chunk, admit, hold, check_stop, on
                             rows.reverse()
                     finally:
                         del batch
-                    hold(state)
+                        hold(state)
                     while rows:
                         yield rows.pop()
                     del rows

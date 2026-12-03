@@ -11,6 +11,7 @@ from demiflow.execution.contracts.dataflow_codec import (
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 from .chunk_metadata import source_chunk_metadata_bounds, validate_source_chunk_metadata
+from demiflow.execution.contracts.chunk_work import validate_chunk_representation
 
 
 class _ChunkServices:
@@ -89,10 +90,10 @@ def _validate_restored_window(snapshot, split, policy, *, frontier, chunks, buil
         if (type(chunk) is not WorkChunk or chunk.domain_id != policy.domain_id
                 or chunk.split_ordinal != ordinal or chunk.chunk_ordinal != consumed + 1 + index
                 or chunk.start_cursor.split_id != split.split_id or type(chunk.input_ref) is not ArtifactRef
-                or chunk.row_count > policy.max_rows or chunk.encoded_bytes > policy.max_input_bytes
                 or previous is not None and previous.end_cursor != chunk.start_cursor
                 or chunk.last_in_split and (chunk != chunks[-1] or building is not None)):
             raise DataflowError('FENCED', 'Restored source material is not its original contiguous window')
+        validate_chunk_representation(chunk, policy=policy, bounds=bounds)
         if block_totals(store, chunk.input_ref, bounds) != (chunk.row_count, chunk.encoded_bytes):
             raise DataflowError('CORRUPT_ARTIFACT', 'Restored source material differs from its saved counts')
         previous = chunk
@@ -198,13 +199,12 @@ class SourceChunkReader:
             self._open_building()
             if self._blocks is None:
                 from .chunk_capture import restore_chunk_records
+                from demiflow.execution.contracts.record_codec import resident_limit
                 self._records = list(restore_chunk_records(building, store=services.store,
-                    bounds=services.bounds, resident_bytes=policy.max_chunk_resident_bytes))
-                for row in self._records:
-                    validate_source_chunk_metadata(reader._snapshot, split, building.end_cursor,
-                                                   row, bounds=services.bounds)
-                    if row.record_id != identity([split.source_id, split.split_id, thaw_json(row.source_position)]):
-                        raise DataflowError('CORRUPT_ARTIFACT', 'Restored source member has another source identity')
+                    bounds=services.bounds, resident_bytes=min(policy.max_chunk_resident_bytes,
+                        resident_limit(services.bounds, stage_resident_bytes(services.assignment))),
+                    retained_bytes=reader.retained_bytes,
+                    policy=policy, snapshot=reader._snapshot, split=split))
                 self._rows, self._bytes = len(self._records), sum(row.encoded_bytes for row in self._records)
             else:
                 self._blocks.restore(dict(data_ref=asdict(building.input_ref),
@@ -222,9 +222,9 @@ class SourceChunkReader:
     def _validate_chunk(self, chunk):
         if (type(chunk) is not WorkChunk or chunk.domain_id != self.policy.domain_id
                 or chunk.split_ordinal != self.split_ordinal
-                or chunk.start_cursor.split_id != self.split.split_id
-                or chunk.row_count > self.policy.max_rows or chunk.encoded_bytes > self.policy.max_input_bytes):
+                or chunk.start_cursor.split_id != self.split.split_id):
             raise DataflowError('FENCED', 'Chunk material differs from the sealed source range')
+        validate_chunk_representation(chunk, policy=self.policy, bounds=self.services.bounds)
         if type(chunk.input_ref) is not ArtifactRef:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Source recovery cannot revive a live peer')
         from demiflow.execution.storage.segments import block_totals
@@ -395,11 +395,12 @@ class SourceChunkReader:
             raise DataflowError('FENCED', 'Source release is not an accepted original chunk prefix')
         self.consumed_through = max(self.consumed_through, through_chunk_ordinal)
 
-    def snapshot(self):
+    def snapshot(self, *, maximum_material_bytes=None):
         """Synchronous wrapper; the Worker uses separate capture and persistence."""
         from .source_readers import capture_source_state, persist_source_state
         return persist_source_state(capture_source_state(self, bounds=self.services.bounds),
-                                    store=self.services.store, bounds=self.services.bounds)
+                                    store=self.services.store, bounds=self.services.bounds,
+                                    maximum_material_bytes=maximum_material_bytes)
 
     @property
     def retained_bytes(self):
