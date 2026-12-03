@@ -40,8 +40,9 @@ def phase_contract(monkeypatch, *, provider='local', fused=False, finite_phases=
         original = decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=execution._physical.bounds)
         assert original == image and len(cuts) < 128
         cuts[str(run.directory), image.commit_id] = {
-            'image': original, 'cut': cut_json(original.cut),
-            'contributions': [contribution_json(c) for c in original.contributions],
+            'image': original, 'cut': cut_json(original.cut, bounds=execution._physical.bounds),
+            'contributions': [contribution_json(c, bounds=execution._physical.bounds)
+                              for c in original.contributions],
             'dataflow.sources.v3': [cursor_json(c) for c in original.source_vector],
             'residency': carrier['residency'],
         }
