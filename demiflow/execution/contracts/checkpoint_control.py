@@ -305,12 +305,13 @@ def validate_checkpoint_capture_owner(command, *, assignment, work, assignment_e
     if command.role == 'business':
         from .chunk_checkpoint import CUT_SCHEMA
         if cut.schema == CUT_SCHEMA:
-            if assignment.schema != 'demiflow.dataflow_assignment.v9' or not assignment.chunk_policies:
+            if assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') or not assignment.chunk_policies:
                 raise DataflowError('FENCED', 'Chunk capture has no original sealed assignment')
             if work.chunk is not None:
                 from .chunk_work import validate_chunk_work
                 validate_chunk_work(work, action_id=assignment.action_id, plan_revision=assignment.plan_revision,
-                    stages=assignment.stages, splits=assignment.source_splits, policies=assignment.chunk_policies)
+                    stages=assignment.stages, splits=assignment.source_splits, policies=assignment.chunk_policies,
+                    bounds=assignment.bounds)
             elif (not work.source_split_ids or not set(work.source_split_ids) <=
                   {split.split_id for split in assignment.source_splits}
                   or not any(set(work.source_split_ids) <= set(policy.source_split_ids)

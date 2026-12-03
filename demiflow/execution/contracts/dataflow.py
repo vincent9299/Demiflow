@@ -2714,7 +2714,8 @@ class RuntimeServices:
                     raise _err('RuntimeServices chunk work requires its explicit deployed domain')
                 validate_chunk_work(self.work, action_id=self.assignment.action_id,
                     plan_revision=self.assignment.plan_revision, stages=self.assignment.stages,
-                    splits=self.assignment.source_splits, policies=self.assignment.chunk_policies)
+                    splits=self.assignment.source_splits, policies=self.assignment.chunk_policies,
+                    bounds=self.assignment.bounds)
             else:
                 from .dataflow_codec import compute_whole_work_id
                 if self.work.work_id != compute_whole_work_id(self.assignment.action_id,

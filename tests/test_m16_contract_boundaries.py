@@ -758,3 +758,132 @@ def test_host_source_domains_require_explicit_canonical_original_facts(domains):
 def test_host_source_domains_obey_original_node_bound():
     with pytest.raises(d.DataflowError, match='bounded tuple'):
         make('RuntimeServices', bounds=bounds(max_nodes=1), host_source_domains=('a', 'b'))
+
+
+def test_cancel_requires_original_remaining_deadline_in_explicit_worker_v2():
+    from demiflow.execution.contracts import worker, envelope
+    from demiflow.execution.contracts.errors import ProtocolError
+    message = dict(protocol_version=dict(envelope.WORKER_PROTOCOL_VERSION), kind='Cancel',
+        scope_id='scope', run_id='run', operation_id='outer', controller_epoch=1,
+        authority_ref='authority', allocation_id='allocation', boot_id='boot',
+        payload=dict(operation_id='inner', reason='stop', deadline_ms=17))
+    assert worker.validate_message(message) is message
+    assert message['protocol_version'] == {'major': 2, 'minor': 0}
+    for invalid in (None, False, 0, -1, 2**63):
+        bad = dict(message, payload=dict(message['payload'], deadline_ms=invalid))
+        with pytest.raises(ProtocolError, match='deadline_ms'):
+            worker.validate_message(bad)
+    legacy = dict(message, protocol_version={'major': 1, 'minor': 0},
+        payload=dict(operation_id='inner', reason='stop'))
+    # The historical envelope remains a document, never a new executable command.
+    assert envelope.validate_envelope(legacy, kinds=worker.MESSAGE_KINDS) is legacy
+    with pytest.raises(ProtocolError, match='PROTOCOL_VERSION_UNSUPPORTED'):
+        worker.validate_message(legacy)
+    with pytest.raises(ProtocolError, match='payload key set'):
+        worker.validate_message(dict(legacy, protocol_version=message['protocol_version']))
+
+
+def test_completed_boundary_reuses_original_facts_without_synthetic_cut(monkeypatch):
+    from demiflow.execution.contracts import local_boundary as local
+    from test_local_boundary_contract import input_, zero_output
+    item = input_(states=())
+    output = zero_output(item)
+    original = dict(schema=local.COMPLETED_BOUNDARY_SCHEMA, work_id='a' * 64,
+        inputs=[item], outputs=[output], pending_inputs=[], gaps=[], state_ids=[],
+        prefix=dict(inputs=[], outputs=[], output_positions=[]))
+    # The common v2 grammar requires the original explicit output position,
+    # including zero-output terminal positions.
+    original['prefix']['output_positions'] = [dict(occurrence_id='filter',
+        partition_id='downstream', output_port='main', end_output=0)]
+    def forbidden(*args, **kwargs):
+        raise AssertionError('constructed a synthetic cut boundary')
+    monkeypatch.setattr(local, '_boundary', forbidden)
+    value = local.decode_completed_boundary(original, bounds=bounds())
+    assert set(value) == set(original)
+    assert value['outputs'][0]['rows'] == 0
+    assert local.completed_boundary_roots(value, bounds=bounds()) == ()
+    with pytest.raises(TypeError):
+        value['work_id'] = 'b' * 64
+    with pytest.raises(d.DataflowError, match='unexpected or missing'):
+        local.decode_completed_boundary(dict(original, cut_id='b' * 64), bounds=bounds())
+    from test_local_boundary_contract import coverage, material
+    pending = {key: item[key] for key in ('input_id', 'port', 'stream', 'coverage')}
+    pending.update(coverage=coverage(rows=((0, 1),)), materials=[material()])
+    with pytest.raises(d.DataflowError, match='natural completion still has pending'):
+        local.decode_completed_boundary(dict(original, pending_inputs=[pending]), bounds=bounds())
+
+
+def test_completed_boundary_projects_only_original_material_fields():
+    from demiflow.execution.contracts import local_boundary as local
+    from test_local_boundary_contract import input_, source, ref
+    item = input_(source(), covered=dict(kind='source', through=1, complete=[]))
+    item['cursor']['lease_ref'] = ref('original_lease')
+    item['cursor']['offset'] = ref('opaque_offset_not_material')
+    original = dict(schema=local.COMPLETED_BOUNDARY_SCHEMA, work_id='a' * 64,
+        inputs=[item], outputs=[], pending_inputs=[], gaps=[], state_ids=['kernel'],
+        prefix=dict(inputs=[], outputs=[], output_positions=[]))
+    assert local.completed_boundary_roots(original, bounds=bounds()) == (d.ArtifactRef(**ref('original_lease')),)
+
+
+def test_boundary_copy_preflights_total_bytes_and_proxy_backing():
+    from demiflow.execution.contracts.local_boundary import _Budget
+    with pytest.raises(d.DataflowError, match='builtin mapping'):
+        _Budget(bounds()).copy(MappingProxyType(HookMapping()))
+    with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
+        _Budget(bounds(max_control_bytes=1024)).copy(['x' * 700, 'y' * 700])
+
+
+def test_execution_slots_shape_never_invokes_dynamic_port_hooks():
+    class Slots:
+        def try_begin(self, occurrence_id):
+            raise AssertionError('shape validation cannot admit work')
+        def finish(self, permit_id):
+            raise AssertionError('shape validation cannot release work')
+        def callbacks_idle(self, occurrence_id):
+            raise AssertionError('shape validation cannot observe execution')
+    slots = Slots()
+    services = make('RuntimeServices', execution_slots=slots)
+    assert services.execution_slots is slots
+    assert services.with_journal(object()).execution_slots is slots
+    class Dynamic:
+        def __getattr__(self, name):
+            raise AssertionError('dynamic lookup executed')
+        @property
+        def try_begin(self):
+            raise AssertionError('property executed')
+    for value in (False, object(), Dynamic()):
+        with pytest.raises(d.DataflowError, match='declared callable ports'):
+            make('RuntimeServices', execution_slots=value)
+
+
+def test_chunk_representation_uses_original_union_and_mode_without_new_byte_authority():
+    from demiflow.execution.contracts.chunk_work import validate_chunk_representation, validate_chunk_work
+    from test_chunk_contract import chunk, policy, work
+    from test_transport_contracts import peer
+    original_bounds = bounds(max_spill_bytes=4096)
+    memory = policy(max_input_bytes=1024)
+    saved = chunk(encoded_bytes=2048)
+    # Saved memory frame bytes have their own original descriptor ceiling;
+    # actual candidate P and decoded logical source totals remain owner checks.
+    validate_chunk_representation(saved, policy=memory, bounds=original_bounds)
+    assert saved.schema == 'demiflow.work_chunk.v1'
+    assert 'source_encoded_bytes' not in saved.__dataclass_fields__
+    with pytest.raises(d.DataflowError, match='descriptor ceiling'):
+        validate_chunk_representation(saved, policy=memory, bounds=bounds(max_spill_bytes=1024))
+    durable = replace(memory, handoff_mode='durable_incremental', max_chunk_spill_bytes=4096)
+    with pytest.raises(d.DataflowError, match='descriptor ceiling'):
+        validate_chunk_representation(saved, policy=durable, bounds=original_bounds)
+    live_ref = d.TransferBlock('demiflow.transfer_block.v1', 'c' * 64, saved.row_count,
+        saved.encoded_bytes, None, peer(None, format='records'))
+    live = replace(saved, input_ref=live_ref)
+    with pytest.raises(d.DataflowError, match='descriptor ceiling'):
+        validate_chunk_representation(live, policy=memory, bounds=original_bounds)
+    with pytest.raises(d.DataflowError, match='handoff mode'):
+        validate_chunk_representation(live, policy=durable, bounds=original_bounds)
+    with pytest.raises(d.DataflowError, match='original Bounds'):
+        validate_chunk_representation(saved, policy=memory, bounds=None)
+    logical_work = replace(work(saved), source_split_ids=())
+    stage = make('StageSpec', stage_id=logical_work.stage_id,
+        partitions=(logical_work.partition_id,), occurrences=memory.occurrences)
+    assert validate_chunk_work(logical_work, action_id='action-1', plan_revision=0,
+        stages=(stage,), splits=(), policies={memory.domain_id: memory}, bounds=original_bounds) is memory
