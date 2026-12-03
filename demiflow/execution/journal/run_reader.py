@@ -1630,7 +1630,7 @@ def _latest_stream_lance_scope(journal, parent, node):
 
 def action_recovery_facts(directory, action_id, *, attempt=None, deadline=None):
     """Journal-only recovery eligibility; never proof that a target is absent."""
-    from demiflow.execution.outputs.lance_sink import create_target_absent_binding
+    from demiflow.execution.outputs.write_history import create_absence_history_binding
     _check_deadline(deadline)
     # The readonly protocol shares this single transaction for the entire fact.
     with read_run(directory, deadline=deadline) as reader:
@@ -1641,19 +1641,12 @@ def action_recovery_facts(directory, action_id, *, attempt=None, deadline=None):
         facts, _, _ = reader._output_selection(selected, action_id)
         native = journal.execution_action(action_id)
         identity = journal.recovery_identity()
-        binding = (create_target_absent_binding(identity['run_id'], action_id, native['declaration'], facts.get('intent'))
-                   if native is not None and identity is not None else None)
         absence = journal.source_binding(action_id + '-create-target-absent')
-        if absence is not None:
-            from demiflow.execution.outputs.lance_sink import spec_from_identity
-            if native is None or identity is None or type(absence) is not dict:
-                raise PublicationMismatch('Create absence has no original native action')
-            spec = spec_from_identity(native['declaration']['sink'])
-            recorded = create_target_absent_binding(identity['run_id'], action_id, native['declaration'],
-                dict(kind='write_table', spec=spec.to_dict(), request_hash=absence.get('request_hash'),
-                     operation_id=absence.get('operation_id')))
-            if recorded is None or absence != recorded:
-                raise PublicationMismatch('Create absence binding differs from original action')
+        if absence is not None and (native is None or identity is None):
+            raise PublicationMismatch('Create absence has no original native action')
+        binding = (create_absence_history_binding(identity['run_id'], action_id,
+            native['declaration'], facts.get('intent'), recorded=absence)
+            if native is not None and identity is not None else None)
         restricted = journal.source_binding(action_id + '-state-recovery-restriction')
         return dict(action_id=action_id, attempt=selected, current_attempt=current,
                     revision=(reader.document('execution_state', 65536) or {}).get('revision', 0),
@@ -1669,7 +1662,7 @@ def read_maintenance_snapshot(journal, expected_attempt, expected_revision, *, t
     import json
     from demiflow.errors import ExecutionConflict
     from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
-    from demiflow.execution.outputs.lance_sink import create_target_absent_binding
+    from demiflow.execution.outputs.write_history import create_absence_history_binding
     with read_run(journal.directory, deadline=journal._maintenance_deadline) as reader:
         state = reader.document('execution_state', 65536)
         if (state is None or state.get('attempt') != expected_attempt
@@ -1717,10 +1710,12 @@ def read_maintenance_snapshot(journal, expected_attempt, expected_revision, *, t
                 if 'attempt' in columns else None)
             committed = reader.has_table('runtime_commits') and reader.db.execute(
                 'SELECT 1 FROM runtime_commits WHERE action_id=? LIMIT 1', (action_id,)).fetchone()
-            if not committed:
-                binding = create_target_absent_binding(configuration['run_id'], action_id, declaration, intent)
             recorded = document('runtime_sources', 'document', ' WHERE action_id=?',
                                 (action_id + '-create-target-absent',))
+            eligible = create_absence_history_binding(configuration['run_id'], action_id,
+                declaration, intent, recorded=recorded)
+            if not committed:
+                binding = eligible
             if binding is not None and recorded is not None and recorded != binding:
                 raise RecoveryContractError('Fixed source binding differs')
         else:
