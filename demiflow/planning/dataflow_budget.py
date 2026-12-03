@@ -124,9 +124,43 @@ def _finite_input_kernel_proof(kernel, inputs, selected, *, bounds, policy):
             or any(type(value) is not int or not 0 <= value < 2**63 for value in proof.values())
             or not 0 < proof['resident_bytes'] <= working):
         raise _error('INVALID_CONTRACT', 'Finite input owner returned an invalid residency proof')
-    # No independent kernel-spool storage grant exists on the first candidate.
-    # Original durable producer quotas cannot be spent a second time here.
-    return proof if proof['storage_bytes'] == 0 else None
+    # Storage is one peak shared by all finite ports of this logical work.
+    # The caller must seal it on StageSpec and charge simultaneous work in the
+    # original solver; a proof alone does not grant the runtime any storage.
+    return proof if proof['storage_bytes'] <= bounds.max_spill_bytes else None
+
+
+def bind_finite_spill(graph, stages, exchanges, snapshots, splits, *, bounds, policy):
+    """Seal only proved, independent finite-spool shares on current grants.
+
+    Reliable finite/durable inputs keep their existing exchange ownership;
+    this projection grants no second spool to an adopted input. Recompute
+    after every grant or handoff change, including optional workspace slack.
+    """
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    modes = {edge.edge_id: edge.mode for edge in exchanges}
+    incoming = {occ: [] for occ in nodes}
+    for edge in graph.edges:
+        incoming[edge.consumer].append(edge)
+    result = []
+    for stage in stages:
+        shares = {}
+        for occurrence in stage.occurrences:
+            kernel = nodes[occurrence].kernel
+            edges = incoming[occurrence]
+            if (len(stage.occurrences) != 1 or not edges or not kernel.inputs
+                    or any(port.requirement != 'finite_complete' for port in kernel.inputs)
+                    or any(modes[edge.edge_id] != 'memory_incremental' for edge in edges)):
+                continue
+            proof = complete_input_residency(graph, occurrence, stage, snapshots, splits,
+                                             bounds=bounds, policy=policy)
+            if proof is None:
+                raise _error('RESOURCE_INFEASIBLE', 'Finite memory candidate lacks its original work/storage proof')
+            if proof['storage_bytes']:
+                shares[occurrence] = proof['storage_bytes']
+        # None on a historical/ordinary stage carries no independent permit.
+        result.append(replace(stage, kernel_spill_bytes=shares or None))
+    return tuple(result)
 
 
 def complete_input_floor_graph(graph, floor_graph, snapshots, splits, *, bounds, policy):
@@ -265,7 +299,7 @@ def default_profile(operation: LogicalOp | None, *, bounds: Bounds, state="none"
         working_set += bounds.max_state_bytes * owners
         minimum += bounds.max_state_bytes * owners
     from demiflow.execution.compiler_support.dataflow_native import collect_fixed_residency
-    fixed = collect_fixed_residency(operation, concurrency=concurrency)
+    fixed = collect_fixed_residency(operation, bounds=bounds, concurrency=concurrency)
     if type(additional_instance_bytes) is not int or additional_instance_bytes < 0:
         raise _error('INVALID_CONTRACT', 'Additional instance bytes must be a finite nonnegative fact')
     fixed += additional_instance_bytes
@@ -511,7 +545,7 @@ def codec_window(kernel, operation, bounds, *, explicit_limits=frozenset()):
         # A platform actor that bounds what it appends reserves that bound
         # instead of a full output row; the kernel holds every output to it.
         from demiflow.execution.compiler_support.dataflow_native import declared_output_growth
-        growth = declared_output_growth(operation, row_bytes=bounds.max_row_bytes) if operation is not None else None
+        growth = declared_output_growth(operation, bounds=bounds, concurrency=calls) if operation is not None else None
         call_input = bounds.max_row_bytes
         call_output = bounds.max_row_bytes if growth is None else min(bounds.max_row_bytes, growth)
         minimum -= calls * (bounds.max_batch_bytes + bounds.max_row_bytes) - (

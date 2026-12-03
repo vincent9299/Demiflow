@@ -86,6 +86,14 @@ def _fit(capture, decl, path):
         capture.active_fits.remove(decl)
 
 
+def _predictor_declaration(operation):
+    from demiflow.execution.operator_bindings.dataflow_model_factory import prediction_cache_declaration
+    predictor = operation.fit.recipe.predictor
+    if operation.cache is not None and predictor.output_cardinality != 'one_to_one':
+        raise DataflowError('INVALID_CONTRACT', 'Prediction cache requires the original fixed one-to-one batch')
+    return prediction_cache_declaration(CallableSpec.create(predictor.factory), operation.cache)
+
+
 def predict_batch_operation(operation):
     """The one map_batches operation a PredictOp lowers to; constructs nothing.
 
@@ -94,7 +102,7 @@ def predict_batch_operation(operation):
     """
     from .dataflow_compile import _plain
     predictor = operation.fit.recipe.predictor
-    spec = CallableSpec.create(predictor.factory)
+    spec, _ = _predictor_declaration(operation)
     return spec, MapBatchesOp(spec, predictor.batch_size, predictor.batch_format, False,
                          operation.native_options or parse_native_options(_plain(predictor.native_options), family="batch_transform"),
                          concurrency=operation.concurrency, node_concurrency=operation.node_concurrency,
@@ -106,7 +114,7 @@ def predict_batch_operation(operation):
 
 def validate_predict_declaration(operation, *, bounds, batch=None):
     """Static run preflight of a PredictOp: its predictor batch kernel and step bound."""
-    from .dataflow_compile import compile_kernel_spec
+    from .dataflow_compile import compile_kernel_spec, _plain
     if batch is None:
         _, batch = predict_batch_operation(operation)
     if len(operation.steps) > bounds.max_partitions:
@@ -122,7 +130,13 @@ def validate_predict_declaration(operation, *, bounds, batch=None):
         visited.add(id(declaration))
         _validate_parent_selection(declaration.parent)
         declaration = declaration.parent.declaration
-    return compile_kernel_spec(batch, program_ref=None, bounds=bounds), batch
+    kernel = compile_kernel_spec(batch, program_ref=None, bounds=bounds)
+    _, cache_fields = _predictor_declaration(operation)
+    if cache_fields:
+        # The owner keeps callback predicates in this same original class
+        # program; only its passive normalized configuration enters JSON.
+        kernel = replace(kernel, configuration={**_plain(kernel.configuration), **cache_fields})
+    return kernel, batch
 
 
 def capture_predict(capture, operation, holdout, path):

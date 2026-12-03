@@ -111,15 +111,10 @@ def _topo_order(graph: DataflowGraph) -> list[str]:
 
 
 def _isolation_tokens(profile: ResourceProfile) -> tuple[str, ...]:
-    requirements = profile.requirements or {}
-    token = requirements.get("isolation") if isinstance(requirements, Mapping) else None
-    if token is None:
-        return ()
-    if isinstance(token, str):
-        return (token,)
-    if isinstance(token, (list, tuple)):
-        return tuple(str(item) for item in token)
-    return ()
+    # Keep one compiler-local facade for all host and slack checks; the
+    # resource contract owns interpretation and INVALID_SPEC propagation.
+    from demiflow.resources.contracts import required_isolation
+    return required_isolation(profile)
 
 
 def _partition_ids(stage_id: str, count: int) -> tuple[str, ...]:
@@ -527,15 +522,25 @@ def plan_exchanges(
                         optimize=True, seal_windows=seal_windows)
 
 
-def _share_exchange_storage(exchanges, bounds):
+def _share_exchange_storage(exchanges, bounds, *, stages=(), snapshots=()):
     """Divide the one run ceiling; each edge cannot reserve the whole pool."""
     durable = [edge for edge in exchanges if edge.mode in _DURABLE_MODES]
-    if not durable or sum(edge.storage_bytes for edge in durable) <= bounds.max_spill_bytes:
+    available = bounds.max_spill_bytes
+    if stages and any(stage.kernel_spill_bytes for stage in stages):
+        groups, seen = [], set()
+        for stage in stages:
+            if stage.stage_id not in seen:
+                group = _memory_group(stages, exchanges, stage.stage_id)
+                groups.append(tuple(s.stage_id for s in stages if s.stage_id in group))
+                seen.update(group)
+        available -= _kernel_spill_reservation(stages, tuple(groups),
+            source_widths=_source_widths(stages, snapshots))
+    if not durable or sum(edge.storage_bytes for edge in durable) <= available:
         return exchanges
-    share = bounds.max_spill_bytes // len(durable)
+    share = available // len(durable)
     if share < 1:
         raise _error('BUDGET_EXCEEDED', 'spill budget cannot admit every durable edge',
-                     resource='max_spill_bytes', required=len(durable), available=bounds.max_spill_bytes)
+                     resource='max_spill_bytes', required=len(durable), available=available)
     return tuple(replace(edge, storage_bytes=min(edge.storage_bytes, share),
                          credit_bytes=min(edge.credit_bytes, share))
                  if edge.mode in _DURABLE_MODES else edge for edge in exchanges)
@@ -668,6 +673,30 @@ def _prove_host_groups(ordered_components, *, hosts, source_domains, transport_g
 
 
 
+def _kernel_spill_reservation(stages, simultaneous_groups, *, chunk_stages=(), source_widths=None):
+    """Reserve each selected work's shared finite-port peak once.
+
+    Each stage uses its proven active-work count, never logical P or a count
+    of input ports. Shares of distinct phases remain reserved together: the
+    compiler has no authority to assume that an older retained spool has
+    already been released. Durable inputs retain their separate edge quotas.
+    """
+    by_id = {stage.stage_id: stage for stage in stages}
+    total = 0
+    for keys in simultaneous_groups:
+        group = tuple(by_id[key] for key in keys)
+        for stage in group:
+            shares = stage.kernel_spill_bytes or {}
+            if (not isinstance(shares, Mapping) or set(shares) - set(stage.occurrences)
+                    or any(type(value) is not int or not 0 <= value < 2**63 for value in shares.values())):
+                raise _error('INVALID_CONTRACT', 'Finite spool shares must belong to their original kernels')
+            if stage.stage_id in chunk_stages and any(shares.values()):
+                raise _error('INVALID_CONTRACT', 'A row-local chunk cannot grant a finite-input spool')
+            total += sum(shares.values()) * _resident_replicas(stage, group,
+                chunk_stages=chunk_stages, source_widths=source_widths)
+    return total
+
+
 def solve_residency(
     stages: tuple[StageSpec, ...],
     exchanges: tuple[ExchangeSpec, ...],
@@ -789,9 +818,11 @@ def solve_residency(
                      resource="memory_bytes", required=smallest, available=(
                          bounds.max_resident_bytes - domain_reserved - publication_reservation.base if publication_reservation else available))
 
+    kernel_spill = _kernel_spill_reservation(stages, tuple(simultaneous),
+        chunk_stages=chunk_stages, source_widths=source_widths)
     required_spill = (sum(ex.storage_bytes for ex in exchanges if ex.mode in _DURABLE_MODES)
                       + sum(chunk.max_pending_chunks * chunk.max_chunk_spill_bytes for chunk in chunk_policies.values())
-                      + progress_spill_bytes)
+                      + progress_spill_bytes + kernel_spill)
     if required_spill > bounds.max_spill_bytes:
         raise _error("BUDGET_EXCEEDED", "durable channel storage exceeds the spill budget",
                      resource="max_spill_bytes", required=required_spill, spill_bytes=required_spill, available=bounds.max_spill_bytes)
@@ -839,6 +870,7 @@ def solve_residency(
         control_reserved_bytes=control_reserved,
         consumer_reserved_slots=consumer_slots,
         required_spill_bytes=required_spill,
+        checkpoint_workspace_bytes=checkpoint_workspace_bytes,
     )
 
 
@@ -961,7 +993,9 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
         expected = checkpoint_storage_requirement(graph, physical.stages, bounds=physical.bounds,
             exchanges=physical.exchanges, residency=physical.residency,
             policy=physical.policy, splits=physical.splits, sources=physical.sources)
-        durable = sum(ex.storage_bytes for ex in physical.exchanges if ex.mode in _DURABLE_MODES)
+        durable = (sum(ex.storage_bytes for ex in physical.exchanges if ex.mode in _DURABLE_MODES)
+                   + _kernel_spill_reservation(physical.stages, physical.residency.simultaneous_groups,
+                       source_widths=_source_widths(physical.stages, physical.sources)))
         if (expected != physical.checkpoint_storage_bytes
                 or physical.residency.required_spill_bytes != durable + expected
                 or physical.residency.required_spill_bytes + checkpoint_business_minimum(bounds=physical.bounds)
@@ -1061,24 +1095,28 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
     finite_edges = {exchange.edge_id for exchange in physical.exchanges
                     if exchange.reason.startswith(_COMPLETE_INPUT_MEMORY_REASON)}
     modes = {exchange.edge_id: exchange.mode for exchange in physical.exchanges}
-    # Repartition previously had only sealed complete inputs. Its new memory
-    # mode requires the proof even if a supplied plan removes the explanation.
+    # A direct finite memory handoff requires its proof even if a supplied
+    # plan removes the explanation or the claimed storage share.
     finite_edges.update(edge.edge_id for edge in graph.edges
                         if modes[edge.edge_id] == _MEMORY_MODE
-                        and nodes[edge.consumer].kernel.kind == 'RepartitionOp'
+                        and len(owner[edge.consumer].occurrences) == 1
                         and _input_port(nodes[edge.consumer], edge.input_port).requirement == 'finite_complete')
     finite_memory = {edge.consumer for edge in graph.edges if edge.edge_id in finite_edges}
     if finite_memory:
         from .dataflow_budget import complete_input_residency
         for occurrence in finite_memory:
             stage = owner[occurrence]
-            if (len(stage.occurrences) != 1
+            proof = complete_input_residency(graph, occurrence, stage,
+                physical.sources, physical.splits, bounds=physical.bounds, policy=physical.policy)
+            if (len(stage.occurrences) != 1 or proof is None
                     or any(modes[edge.edge_id] != _MEMORY_MODE for edge in graph.edges
                            if edge.consumer == occurrence)
-                    or complete_input_residency(graph, occurrence, stage,
-                        physical.sources, physical.splits, bounds=physical.bounds,
-                        policy=physical.policy) is None):
+                    or (stage.kernel_spill_bytes or {}).get(occurrence, 0) != proof['storage_bytes']):
                 raise _error('INVALID_CONTRACT', 'Sealed finite input lacks its complete residency proof')
+    for stage in physical.stages:
+        if any(value and occurrence not in finite_memory
+               for occurrence, value in (stage.kernel_spill_bytes or {}).items()):
+            raise _error('INVALID_CONTRACT', 'Finite spool allowance has no original direct memory input')
 
     incoming: dict[str, set[str]] = {occ: set() for occ in nodes}
     for edge in graph.edges:
@@ -1153,16 +1191,25 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
                         if edge.chunk_domain_id is None and edge.mode in _DURABLE_MODES)
                     + sum(chunk.max_pending_chunks * chunk.max_chunk_spill_bytes
                           for chunk in physical.chunk_policies.values())
-                    + (physical.checkpoint_storage_bytes or 0))
+                    + (physical.checkpoint_storage_bytes or 0)
+                    + _kernel_spill_reservation(physical.stages, physical.residency.simultaneous_groups,
+                        chunk_stages={stage.stage_id for stage in physical.stages
+                            if any(set(stage.occurrences).intersection(chunk.occurrences)
+                                   for chunk in physical.chunk_policies.values())},
+                        source_widths=_source_widths(physical.stages, physical.sources)))
         if required != physical.residency.required_spill_bytes or required > physical.bounds.max_spill_bytes:
             raise _error('INVALID_CONTRACT', 'Sealed spill differs from original exchange, domain and checkpoint storage')
-        if not physical.chunk_policies:
-            # Reuse the publication owner's selected-grant interpretation.
-            # Earlier finite phases may reuse its optional publication space;
-            # the original control/driver minimum must remain reserved.
-            from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
-            reservation = PublicationReservation(graph, physical.stages, physical.bounds,
-                                                 declared=physical.residency.control_reserved_bytes)
+        # The publication owner interprets T=C+O+S+H. H is never available to
+        # ordinary control or publication and is not added again here.
+        checkpoint_workspace = physical.residency.checkpoint_workspace_bytes
+        if not physical.chunk_policies and checkpoint_workspace not in (None, 0):
+            raise _error('INVALID_CONTRACT', 'Whole plan has no independent checkpoint workspace proof')
+        if physical.chunk_policies and checkpoint_workspace is None:
+            raise _error('INVALID_CONTRACT', 'Historical chunk plan lacks an explicit checkpoint workspace proof')
+        from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
+        reservation = PublicationReservation(graph, physical.stages, physical.bounds,
+            declared=physical.residency.control_reserved_bytes,
+            checkpoint_workspace_bytes=checkpoint_workspace)
     source_widths = _source_widths(physical.stages, physical.sources)
     chunk_occurrences = {occ for chunk in physical.chunk_policies.values() for occ in chunk.occurrences}
     chunk_stages = {stage.stage_id for stage in physical.stages
@@ -1407,6 +1454,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                     and all(n.kernel.state != "nonrecoverable" for n in graph.nodes))
         owners = _partition_owner(stages)
         candidates = [e for e in exchanges if e.mode == _MEMORY_MODE
+                      and not e.reason.startswith(_COMPLETE_INPUT_MEMORY_REASON)
                       and owners[e.producer_partitions[0]].stage_id != owners[e.consumer_partitions[0]].stage_id]
         if not eligible and bounds.max_spill_bytes > 0:
             # Finish a real finite source before starting its downstream
@@ -1426,7 +1474,8 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                     mode='finite_sealed', scope_id='scope-' + edge.edge_id,
                     storage_bytes=bounds.max_spill_bytes,
                     reason='independent_source_completion;' + edge.reason)
-                    if edge.edge_id in material else edge for edge in exchanges), bounds)
+                    if edge.edge_id in material else edge for edge in exchanges), bounds,
+                    stages=stages, snapshots=snapshots)
                 try:
                     selected = solve_residency(stages, proposal, hosts=hosts, bounds=bounds,
                         max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
@@ -1490,7 +1539,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
             if not parked:
                 raise failure
             current = _share_exchange_storage(tuple(park(e, reason) if e in parked else e
-                                                    for e in current), bounds)
+                                                    for e in current), bounds, stages=stages, snapshots=snapshots)
             selected = current
             # Change both sides together only after the original placement has
             # selected them for parking. Unknown or insufficient storage keeps
@@ -2013,7 +2062,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
                     whole = memory
     if source_domains is None:
         return whole
-    from .dataflow_chunks import _compile_chunk_candidate, prefer_chunk_candidate, _domain
+    from .dataflow_chunks import _compile_chunk_candidate, prefer_chunk_candidate, _domains
     candidate = _compile_chunk_candidate(graph, whole, hosts=hosts, source_domains=source_domains)
     selected = candidate if prefer_chunk_candidate(graph, whole, candidate) else whole
     # The optional one-worker shortcuts can consume the only reader boundary
@@ -2022,7 +2071,8 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     if any(len(stage.occurrences) > 1 and set(stage.occurrences).intersection(graph.sources)
            for stage in whole.stages):
         unfused = partition_stages(graph, policy=policy, bounds=bounds)
-        if _domain(graph, unfused, snapshots, splits, source_domains) is not None:
+        unfused = _refine_source_partitions(graph, unfused, splits, snapshots, policy, bounds, _source_width)
+        if _domains(graph, unfused, snapshots, splits, source_domains):
             try:
                 original_sources = _compile_whole_physical(graph, snapshots, splits, **arguments,
                                                           _preserve_chunk_sources=True)
@@ -2123,12 +2173,17 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                                           exchange_overrides=adapted, seal_windows=False)
     if finite_memory:
         owners = _stage_of_occurrence(stages)
-        eligible = {occ for occ in finite_memory if len(owners[occ].occurrences) == 1}
+        eligible = {occ for occ in finite_memory if len(owners[occ].occurrences) == 1
+                    and not any(edge.edge_id in ordered_material for edge in graph.edges if edge.consumer == occ)}
         edges = {edge.edge_id for edge in graph.edges if edge.consumer in eligible
                  and edge.edge_id not in ordered_material}
         exchanges = tuple(replace(edge, mode=_MEMORY_MODE, scope_id=None, storage_bytes=0,
                                   reason=_COMPLETE_INPUT_MEMORY_REASON + edge.reason)
                           if edge.edge_id in edges else edge for edge in exchanges)
+        from .dataflow_budget import bind_finite_spill
+        stages = bind_finite_spill(declared_graph, stages, exchanges, snapshots, splits,
+                                   bounds=bounds, policy=policy)
+        exchanges = _share_exchange_storage(exchanges, bounds, stages=stages, snapshots=snapshots)
     graph_requested_exchanges = exchanges
     try:
         stages, exchanges, residency = _select_budgeted_residency(
@@ -2165,7 +2220,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     if constrained != exchanges:
         # Automatic durable parking must not discard an explicit graph limit.
         # Keep the same sole solver's sealed spill/accounting facts consistent.
-        exchanges = _share_exchange_storage(constrained, bounds)
+        exchanges = _share_exchange_storage(constrained, bounds, stages=stages, snapshots=snapshots)
         from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
         residency = solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,
             max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
@@ -2185,7 +2240,9 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         # outside those quotas in the same original run budget.
         from demiflow.execution.compiler_support.capabilities import checkpoint_business_minimum
         from demiflow.execution.compiler_support.capabilities import minimum_record_storage
-        ordinary = bounds.max_spill_bytes - checkpoint_bytes - checkpoint_business_minimum(bounds=bounds)
+        ordinary = (bounds.max_spill_bytes - checkpoint_bytes - checkpoint_business_minimum(bounds=bounds)
+                    - _kernel_spill_reservation(stages, residency.simultaneous_groups,
+                        source_widths=_source_widths(stages, snapshots)))
         if ordinary < sum(exchange.mode in _DURABLE_MODES for exchange in exchanges):
             checkpoint_bytes = None
         else:
@@ -2246,6 +2303,12 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     # already present in exchanges remain upper bounds.
     from .dataflow_distribution import bind_layouts
     stages, exchanges = bind_layouts(declared_graph, stages, exchanges)
+    if finite_memory:
+        # The slack allocator may change the owner proof's RAM/storage tradeoff.
+        # Seal the exact final grant, not the earlier search floor.
+        from .dataflow_budget import bind_finite_spill
+        stages = bind_finite_spill(declared_graph, stages, exchanges, snapshots, splits,
+                                   bounds=bounds, policy=policy)
     # Validate the exact grants and the original (not floor) publication contract.
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
     residency = solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,

@@ -29,7 +29,7 @@ def _facts(graph, stages, *, split_count=1):
     return graph, stages, snapshots, splits, {source: 'local' for source in graph.sources}
 
 
-def _two_paths(*, opaque_second=False):
+def _two_paths(*, opaque_second=False, whole_third=False):
     owner = object()
     first = _rows(0, owner).select_columns(['id'])
     second = _rows(10, owner)
@@ -39,7 +39,10 @@ def _two_paths(*, opaque_second=False):
                             arguments={}, action_id='m04-domains')
     capture = _Capture(request, bounds, CompileInputs())
     paths, terminals = [], []
-    for index, dataset in enumerate((first, second)):
+    datasets = (first, second)
+    if whole_third:
+        datasets += (_rows(20, owner).map(lambda row: row),)
+    for index, dataset in enumerate(datasets):
         start = len(capture.nodes)
         producer = capture.capture_chain(dataset._source, dataset._plan, (str(index),))
         terminal = capture.capture_terminal(producer)
@@ -92,3 +95,62 @@ def test_shared_physical_owner_cannot_be_split_across_independent_domains():
     fused = replace(first, occurrences=first.occurrences + second.occurrences)
     stages = tuple(fused if stage is first else stage for stage in stages if stage is not second)
     assert _linear_source_domains(graph, stages, snapshots, splits, domains) == ()
+
+
+def _sealed_domains():
+    from types import SimpleNamespace
+    from demiflow.execution.contracts.dataflow_codec import compute_chunk_domain_id
+    from test_module_04_contract_fixtures import policy, edge
+    from demiflow.planning.dataflow_chunks import _domains
+    args, paths = _two_paths(whole_third=True)
+    graph, stages, snapshots, splits, domains = args
+    assert _domains(*args) == paths[:2]
+    revision = 3
+    chunks = {}
+    member = {}
+    owners = {occ: stage for stage in stages for occ in stage.occurrences}
+    for path in paths[:2]:
+        selected = tuple(split.split_id for split in splits if split.source_id == path[0])
+        key = compute_chunk_domain_id(graph.action_id, revision, path, selected)
+        chunks[key] = policy(domain_id=key, occurrences=path, source_split_ids=selected)
+        member.update((occ, key) for occ in path)
+    exchanges = tuple(edge(owners[e.producer], owners[e.consumer], edge_id=e.edge_id,
+                           chunk_domain_id=member.get(e.producer)) for e in graph.edges)
+    return graph, SimpleNamespace(stages=stages, sources=snapshots, splits=splits,
+        chunk_policies=chunks, exchanges=exchanges, plan_revision=revision), paths
+
+
+def test_all_domain_identities_and_outside_whole_edges_rechecked():
+    from demiflow.planning.dataflow_chunks import _validate_domain_membership
+    graph, physical, paths = _sealed_domains()
+    members = _validate_domain_membership(graph, physical)
+    assert set(members) == set(paths[0]) | set(paths[1])
+    assert not set(members).intersection(paths[2])
+    assert len(physical.exchanges) == len(graph.edges)
+
+
+def test_domain_identity_never_reuses_another_sources_split():
+    import pytest
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.planning.dataflow_chunks import _validate_domain_membership
+    graph, physical, _ = _sealed_domains()
+    first, second = tuple(physical.chunk_policies.values())
+    physical.chunk_policies[second.domain_id] = replace(second, source_split_ids=first.source_split_ids)
+    with pytest.raises(DataflowError, match='original independent linear domain'):
+        _validate_domain_membership(graph, physical)
+
+
+def test_domain_labels_cannot_cover_whole_edges_or_changed_revision():
+    import pytest
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.planning.dataflow_chunks import _validate_domain_membership
+    graph, physical, _ = _sealed_domains()
+    physical.plan_revision += 1
+    with pytest.raises(DataflowError, match='original independent linear domain'):
+        _validate_domain_membership(graph, physical)
+    physical.plan_revision -= 1
+    foreign = next(iter(physical.chunk_policies))
+    physical.exchanges = tuple(replace(e, chunk_domain_id=foreign)
+        if e.chunk_domain_id is None else e for e in physical.exchanges)
+    with pytest.raises(DataflowError, match='labels whole work'):
+        _validate_domain_membership(graph, physical)

@@ -87,7 +87,10 @@ def test_sort_floor_contains_the_actual_algorithm_window_without_enlarging_bound
     windows = finite_spool_windows(kernel, bounds=bounds, memory_bytes=minimum)
     assert windows['execution_bytes'] >= floor
     assert finite_spool_windows(kernel, bounds=bounds, memory_bytes=minimum - 1)['execution_bytes'] < floor
-    assert sort_windows(bounds, windows['execution_bytes'])[2].max_runs >= 1
+    algorithm = sort_windows(bounds, windows['execution_bytes'])[2]
+    assert algorithm.run_metadata_bytes > 0
+    with pytest.raises(DataflowError, match='run metadata'):
+        sort_windows(bounds, floor - 1)
     assert kernel.profile.requests['memory_bytes'] > default_profile(
         operation, bounds=bounds, state=kernel.state).requests['memory_bytes']
 

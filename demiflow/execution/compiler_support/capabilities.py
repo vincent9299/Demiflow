@@ -127,7 +127,8 @@ def materialized_record_materials_bound(source):
     return bound(source)
 
 
-def chunk_requirements(graph, stages, *, exchanges, snapshots, splits, policy, bounds, chunk_policy):
+def chunk_requirements(graph, stages, *, exchanges, snapshots, splits, policy, bounds,
+                       chunk_policy=None, chunk_policies=None):
     """Compose the existing Worker, checkpoint and terminal owner proofs.
 
     Values are passive format/workspace facts. Neither this query nor the
@@ -136,10 +137,24 @@ def chunk_requirements(graph, stages, *, exchanges, snapshots, splits, policy, b
     from demiflow.execution.worker.checkpoint_budget import work_snapshot_bounds, chunk_snapshot_overhead
     from demiflow.execution.checkpoint.coordinator import checkpoint_storage_bound
     from demiflow.execution.outputs.sinks import chunk_terminal_supported
-    if not chunk_terminal_supported(graph):
-        return None
+    from demiflow.execution.contracts.dataflow import ChunkPolicy
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from collections.abc import Mapping
+    if chunk_policy is not None and chunk_policies is not None:
+        raise DataflowError('INVALID_CONTRACT', 'Chunk proof accepts one domain policy form')
+    if chunk_policies is None:
+        if type(chunk_policy) is not ChunkPolicy:
+            raise DataflowError('INVALID_CONTRACT', 'Chunk proof requires original typed policies')
+        chunk_policies = {chunk_policy.domain_id: chunk_policy}
+    if (not isinstance(chunk_policies, Mapping) or not chunk_policies
+            or any(type(value) is not ChunkPolicy or key != value.domain_id
+                   for key, value in chunk_policies.items())):
+        raise DataflowError('INVALID_CONTRACT', 'Chunk proof requires a nonempty original domain map')
+    for chunk in chunk_policies.values():
+        if not chunk_terminal_supported(graph, occurrences=chunk.occurrences):
+            return None
     args = dict(exchanges=exchanges, splits=splits, sources=snapshots,
-                policy=policy, bounds=bounds, chunk_policy=chunk_policy)
+                policy=policy, bounds=bounds, chunk_policies=chunk_policies)
     works = work_snapshot_bounds(graph, stages, **args)
     overhead = chunk_snapshot_overhead(graph, stages, **args)
     storage = checkpoint_storage_bound(graph, stages, **args)

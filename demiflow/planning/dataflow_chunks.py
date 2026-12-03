@@ -75,20 +75,74 @@ def _linear_source_domains(graph, stages, snapshots, splits, source_domains):
     return tuple(result)
 
 
-def _domain(graph, stages, snapshots, splits, source_domains):
-    # Full-graph owner proofs currently admit only one complete domain.
-    # Structural multi-domain discovery never authorizes unsupported handoff.
-    if graph.jobs or len(graph.sources) != 1 or len(graph.terminals) != 1 or len(stages) < 2:
-        return None
-    source = graph.sources[0]
-    owner = next((stage for stage in stages if source in stage.occurrences), None)
-    # 03/09 launch one original work per split, sequentially on one reader.
-    # Keep every source partition; neither a fused reader nor packing several
-    # splits into one work satisfies that original launch contract.
-    if owner is None or owner.occurrences != (source,) or len(owner.partitions) != len(splits):
-        return None
+def _domains(graph, stages, snapshots, splits, source_domains):
+    """Structural domains in the complete graph, preserving outside whole work."""
+    if graph.jobs:
+        return ()
     paths = _linear_source_domains(graph, stages, snapshots, splits, source_domains)
+    owners = {occ: stage for stage in stages for occ in stage.occurrences}
+    accepted, used = [], set()
+    for path in paths:
+        source = path[0]
+        original_splits = tuple(split for split in splits if split.source_id == source)
+        owner = owners[source]
+        # One original source work per split, sequentially on its one reader.
+        # Fusing a reader or packing splits cannot manufacture this proof.
+        if (owner.occurrences != (source,) or len(owner.partitions) != len(original_splits)
+                or used.intersection(path)):
+            continue
+        accepted.append(path)
+        used.update(path)
+    return tuple(accepted)
+
+
+def _domain(graph, stages, snapshots, splits, source_domains):
+    """The single full-graph case retained for the original candidate caller."""
+    paths = _domains(graph, stages, snapshots, splits, source_domains)
     return paths[0] if len(paths) == 1 and len(paths[0]) == len(graph.nodes) else None
+
+
+def _validate_domain_membership(graph, physical):
+    """Recompute every domain from the original graph/action/revision/splits.
+
+    DTO checks cannot recompute action identity or prove the domain is an
+    independent ordered path. Whole edges outside the chosen domains keep
+    their original mode and ownership; they cannot acquire a domain label.
+    """
+    domains = {}
+    for split in physical.splits:
+        if domains.setdefault(split.source_id, split.required_domain) != split.required_domain:
+            raise DataflowError('INVALID_CONTRACT', 'Source splits disagree on their original domain')
+    paths = set(_domains(graph, physical.stages, physical.sources, physical.splits, domains))
+    members, used_splits = {}, set()
+    for key, chunk in physical.chunk_policies.items():
+        originals = tuple(split.split_id for split in physical.splits
+                          if split.source_id in chunk.occurrences)
+        if (key != chunk.domain_id or chunk.occurrences not in paths
+                or originals != chunk.source_split_ids
+                or used_splits.intersection(originals)
+                or set(members).intersection(chunk.occurrences)
+                or compute_chunk_domain_id(graph.action_id, physical.plan_revision,
+                    chunk.occurrences, originals) != key):
+            raise DataflowError('INVALID_CONTRACT', 'Sealed chunk differs from its original independent linear domain')
+        members.update((occ, key) for occ in chunk.occurrences)
+        used_splits.update(originals)
+    original_edges = {edge.edge_id: edge for edge in graph.edges}
+    if (len(physical.exchanges) != len(original_edges)
+            or {edge.edge_id for edge in physical.exchanges} != set(original_edges)):
+        raise DataflowError('INVALID_CONTRACT', 'Chunk candidate lost original graph edge coverage')
+    for exchange in physical.exchanges:
+        edge = original_edges[exchange.edge_id]
+        first, second = members.get(edge.producer), members.get(edge.consumer)
+        if first != second:
+            raise DataflowError('INVALID_CONTRACT', 'Chunk edge crosses its original independent domain')
+        if exchange.chunk_domain_id != first:
+            raise DataflowError('INVALID_CONTRACT', 'Chunk edge has a foreign domain or labels whole work')
+        if first is not None and (not _linear_exchange(exchange)
+                or exchange.mode != physical.chunk_policies[first].handoff_mode
+                or exchange.scope_id is not None or exchange.storage_bytes != 0):
+            raise DataflowError('INVALID_CONTRACT', 'Chunk edge differs from its original domain handoff')
+    return members
 
 
 def parallel_chunk_stage(graph, stage):
@@ -104,7 +158,7 @@ def _expand_replicas(graph, stages, chunk, policy, prove):
     ceiling = min(policy.max_replicas, policy.max_active_workers or policy.max_replicas, chunk.max_pending_chunks)
     stages, placed = tuple(stages), None
     for index, stage in enumerate(stages):
-        if not parallel_chunk_stage(graph, stage):
+        if not set(stage.occurrences) <= set(chunk.occurrences) or not parallel_chunk_stage(graph, stage):
             continue
         target = ceiling
         while target > len(stage.partitions) and target > stage.replica_max:
@@ -121,10 +175,19 @@ def _expand_replicas(graph, stages, chunk, policy, prove):
     return stages, placed
 
 
-def _exchanges(exchanges, chunk):
-    return tuple(replace(exchange, mode=chunk.handoff_mode, scope_id=None,
-                         storage_bytes=0, chunk_domain_id=chunk.domain_id)
-                 for exchange in exchanges)
+def _exchanges(graph, exchanges, policies):
+    """Rewrite selected domains while retaining every outside whole edge."""
+    owners = {occ: chunk for chunk in policies.values() for occ in chunk.occurrences}
+    edges = {edge.edge_id: edge for edge in graph.edges}
+    result = []
+    for exchange in exchanges:
+        edge = edges[exchange.edge_id]
+        chunk = owners.get(edge.producer)
+        if chunk != owners.get(edge.consumer):
+            raise DataflowError('INVALID_CONTRACT', 'Chunk handoff crosses its original independent domain')
+        result.append(exchange if chunk is None else replace(exchange,
+            mode=chunk.handoff_mode, scope_id=None, storage_bytes=0, chunk_domain_id=chunk.domain_id))
+    return tuple(result)
 
 
 def _linear_exchange(exchange):
@@ -141,6 +204,9 @@ def _stage_grants(graph, stages, chunk, works, overhead):
     captures = dict(overhead.stage_capture_memory)
     result = []
     for stage in stages:
+        if not set(stage.occurrences).intersection(chunk.occurrences):
+            result.append(stage)
+            continue
         business = sum((stage.kernel_memory_bytes or {}).get(occ,
             nodes[occ].kernel.profile.requests['memory_bytes']) for occ in stage.occurrences)
         # Frozen older bodies can coexist with the next active work. Their W
@@ -161,6 +227,9 @@ def _chunk_replica_bounds(graph, stages, chunk):
     sources = set(graph.sources)
     result = []
     for stage in stages:
+        if not set(stage.occurrences).intersection(chunk.occurrences):
+            result.append(stage)
+            continue
         ceiling = 1 if sources.intersection(stage.occurrences) else chunk.max_pending_chunks
         ceiling = min(stage.replica_max, ceiling)
         if stage.replica_min > ceiling:
@@ -199,7 +268,7 @@ def _evaluate(graph, stages, snapshots, splits, exchanges, residency, *, plan_re
                 0 if mode == 'memory_incremental' else bounds.max_spill_bytes,
                 bounds.max_control_bytes, max(item[0] for item in source_bounds),
                 max(item[1] for item in source_bounds))
-            rewritten = _exchanges(exchanges, candidate)
+            rewritten = _exchanges(graph, exchanges, {domain: candidate})
             proof = chunk_requirements(graph, stages, exchanges=rewritten, snapshots=snapshots,
                 splits=splits, policy=policy, bounds=bounds, chunk_policy=candidate)
             if proof is not None:
@@ -290,7 +359,9 @@ def _compile_chunk_candidate(graph, whole, *, hosts, source_domains):
         stages, exchanges = bind_layouts(graph, stages, exchanges)
     candidate = replace(whole, schema=('demiflow.physical_dataflow.v8'
                         if whole.schema == 'demiflow.physical_dataflow.v8' else 'demiflow.physical_dataflow.v7'),
-        stages=stages, exchanges=exchanges, residency=residency, scopes=(),
+        stages=stages, exchanges=exchanges, residency=residency,
+        scopes=tuple(scope for scope in whole.scopes
+                     if scope.scope_id in {edge.scope_id for edge in exchanges if edge.scope_id is not None}),
         chunk_policies={chunk.domain_id: chunk}, checkpoint_storage_bytes=progress)
     candidate = replace(candidate, plan_id=compute_physical_digest(candidate))
     from .dataflow_place import validate_physical_dataflow
@@ -330,6 +401,7 @@ def prefer_chunk_candidate(graph, whole, candidate):
 
 def validate_chunk_candidate(graph, physical):
     """Recheck frozen topology, identity and owner budgets without live grants."""
+    _validate_domain_membership(graph, physical)
     policies = tuple(physical.chunk_policies.values())
     if len(policies) != 1:
         raise DataflowError('INVALID_CONTRACT', 'Current chunk candidate requires one complete proved domain')
@@ -358,7 +430,9 @@ def validate_chunk_candidate(graph, physical):
     if any(original.resident_bytes != checked.resident_bytes or original.profile != checked.profile
            for original, checked in zip(physical.stages, grants)):
         raise DataflowError('INVALID_CONTRACT', 'Sealed chunk lacks its complete Worker body/capture workspace')
-    from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
-    if physical.residency.control_reserved_bytes < (
-            PublicationReservation(graph, physical.stages, physical.bounds).maximum + overhead.memory.additional_bytes):
+    if physical.residency.checkpoint_workspace_bytes != overhead.memory.additional_bytes:
         raise DataflowError('INVALID_CONTRACT', 'Sealed chunk lacks its domain capture workspace')
+    from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
+    PublicationReservation(graph, physical.stages, physical.bounds,
+        declared=physical.residency.control_reserved_bytes,
+        checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes)

@@ -52,9 +52,10 @@ STAGES = ('capture', 'graph', 'budget', 'final')
 # captures. These are specific rules, not a default rejection of every present
 # or future 'invariant' category. The shape predicates remain in COMPILER_KEYS.
 _REJECT_BINDINGS = frozenset({'occurrence_binding', 'program_binding', 'terminal_kind',
-                              'external_content_binding'})
+                              'external_content_binding', 'publication_range'})
 _REJECT_SHAPES = frozenset({'actor_binding_version', 'occurrence_id', 'program',
-    'fixed_dataset_source', 'local_read_roots', 'external_content_stores', 'publication_workspace', 'row_result', 'task_batch_rows', 'task_group', 'task_origin', 'terminal_memory'})
+    'fixed_dataset_source', 'local_read_roots', 'external_content_stores', 'publication_workspace',
+    'publication_min_bytes', 'driver_workspace_bytes', 'row_result', 'task_batch_rows', 'task_group', 'task_origin', 'terminal_memory'})
 _NEW = object()
 _HISTORY_REVALIDATION = object()
 _SCHEMA_ONLY = object()
@@ -136,9 +137,13 @@ def _terminal_memory(value) -> bool:
 
 
 def _publication(value) -> bool:
-    return (_mapping(value) and set(value) == {'schema', 'resident_bytes'}
-            and _text(value['schema']) and value['schema'] in PUBLICATION_SCHEMAS
-            and _count(value['resident_bytes']))
+    from demiflow.execution.scheduler.dataflow_publication_budget import workspace_bytes
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    try:
+        workspace_bytes({'publication_workspace': value})
+    except DataflowError:
+        return False
+    return True
 
 
 def _shared_actor(value) -> bool:
@@ -168,6 +173,7 @@ PREDICTION_KEYS = {key.name: key for key in (
     _key('predict_input_schema', 'lowering', _mapping, 'required holdout columns and types'),
     _key('predict_output_schema', 'lowering', _mapping, 'the columns and types emitted by the predictor'),
     _key('predict_model_format', 'lowering', _text, 'model format accepted by the predictor'),
+    _key('prediction_cache', 'lowering', _mapping, 'owner-normalized raw fixed batch cache; callbacks stay in the predictor program'),
 )}
 
 def _policy_refs(value):
@@ -250,7 +256,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('batch_size', 'capture', _count, 'fixed write batch size taken from the executor; rows'),
     _key('local_read_roots', 'lowering', _local_read_roots, 'sealed local filesystem reads requiring actual deployment access proof'),
     _key('request_budgets', 'lowering', _sequence, 'sealed passive model quota alternatives; no request bodies or runtime clients'),
-    _key('driver_workspace_bytes', 'lowering', lambda value: type(value) is int and 0 < value < 2**63, 'serial driver operation peak reserved beside workers and publication'),
+    _key('driver_workspace_bytes', 'lowering', lambda value: type(value) is int and 0 <= value < 2**63, 'serial driver operation peak reserved beside workers and publication'),
     _key('instance_resident_bytes', 'lowering', lambda value: type(value) is int and value >= 0, 'proven fixed instance bytes within the original worker memory grant'),
     _key('shared_instance_resident_bytes', 'lowering', lambda value: type(value) is int and value >= 0, 'the part of instance_resident_bytes held once by a genuinely shared actor instance'),
     _key('task_load_bytes', 'seal', _count, 'peak input buffer bytes for private task program loading'),
@@ -507,6 +513,15 @@ def _node_findings(node, by_occurrence, *, stage='final'):
         if not described.shape(value):
             invalid.add(name)
             yield finding('compiler_key_shape', 'key ' + name + ' does not have the shape its writer gives it', key=name)
+    if ('publication_workspace' in configuration or 'publication_min_bytes' in configuration) and not (
+            {'publication_workspace', 'publication_min_bytes'} & invalid):
+        from demiflow.execution.scheduler.dataflow_publication_budget import workspace_bytes
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        try:
+            workspace_bytes(configuration)
+        except DataflowError:
+            yield finding('publication_range', 'publication minimum and target must share the original owner contract',
+                          key='publication_workspace')
     if 'occurrence_id' not in invalid and configuration.get('occurrence_id') != node.occurrence_id:
         yield finding('occurrence_binding', 'occurrence_id does not name this node', key='occurrence_id')
     for name, code in (('program', 'program_binding'), ('reducer_program', 'reducer_binding')):
