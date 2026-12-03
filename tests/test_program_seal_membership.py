@@ -80,7 +80,7 @@ def _compile_declaration_case(env, variant):
     elif variant == 'reduce':
         ds = ds.reduce_by_key('x', _reduce_row)
     elif variant == 'datasink':
-        ds = ds.write(Callback(env.run_dir / 'never-written'), mode='create')
+        ds = ds.write(Callback(env.run_dir / 'never-written'), mode='append')
     elif variant in ('native_write', 'selected_write'):
         ds = ds.write(LanceWriteSpec(str(env.run_dir / 'never-created.lance'),
             mode='create', schema=pa.schema([('x', pa.string())])), mode='create',
