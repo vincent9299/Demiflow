@@ -8,6 +8,13 @@ OPTIONAL_TAIL_BYTES = 64 << 10
 
 
 def bind_run_control(run, *, capacity_bytes, raw_window_bytes, operation_bytes=0):
+    """Delegate to the run owner's public, lifecycle-checked unique binding."""
+    return run.bind_driver_control_budget(capacity_bytes=capacity_bytes,
+        raw_window_bytes=raw_window_bytes, operation_bytes=operation_bytes)
+
+
+def prepare_control_budget(existing, *, capacity_bytes, raw_window_bytes,
+                           operation_bytes=0) -> ControlBudget:
     """Keep one run account, including an optional owner still actually exiting.
 
     The carrier supplies its original indivisible raw receive window. Original
@@ -38,11 +45,9 @@ def bind_run_control(run, *, capacity_bytes, raw_window_bytes, operation_bytes=0
         # even when no service operation is executing.
         ingress_bytes=ingress + spare // 8, optional_bytes=OPTIONAL_TAIL_BYTES,
         operation_bytes=operation_bytes)
-    with run._object_resource_lock:
-        original = run._driver_control_budget
-        if original is None:
-            original = ControlBudget(**arguments)
-            run._driver_control_budget = original
-        else:
-            original.rebind(**arguments)
-        return original
+    if existing is None:
+        return ControlBudget(**arguments)
+    if type(existing) is not ControlBudget:
+        raise DataflowError('INVALID_CONTRACT', 'Control binding requires its original budget account')
+    existing.rebind(**arguments)
+    return existing

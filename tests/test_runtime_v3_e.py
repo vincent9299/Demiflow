@@ -3,7 +3,6 @@
 Only the scheduler's resource-provider observation boundary is simulated. The
 execution cases launch real managed workers; no replacement DTO/module graph.
 """
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -21,9 +20,9 @@ from demiflow.execution.executors import dataflow_api as API
 from demiflow.execution.scheduler import placement as S
 from demiflow.execution.contracts import dataflow as dto
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.action_driver.services import make_driver_services
+from demiflow.execution.action_driver.services import admitted_worker_host, make_driver_services
 from demiflow.execution.contracts.recovery_contract import identity
-from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 from demiflow.resources.contracts import ResourceProfile
 
@@ -40,7 +39,7 @@ def inspection_run(directory):
     class InspectionEnded(Exception):
         pass
     try:
-        with RunContext.start(directory) as run:
+        with RunContext.start(directory, execution=ExecutionConfig(workers=4)) as run:
             yield run
             # Lifecycle inspection deliberately ends before a business cut.
             # Mark it interrupted instead of falsely finishing the run green.
@@ -59,8 +58,12 @@ def runtime(tmp_path, *, kind='take_all'):
         with run.action(declaration) as action:
             request = dto.ActionRequest(kind, source, plan, arguments, None, (), 'local', action)
             policy, bounds = resolve_runtime_policy({}, run.limits, provider='local')
-            services = make_driver_services(action, policy=policy, bounds=bounds)
+            deadline = time.monotonic() + min(bounds.timeout_ms, policy.control_timeout_ms) / 1000
+            host = admitted_worker_host(request)
+            services = make_driver_services(action, policy=policy, bounds=bounds,
+                                            deployment=host.control, deadline=deadline)
             execution = E.DataflowExecution(request, services=services)
+            execution._preparation_deadline = deadline
             try:
                 yield execution
             finally:
@@ -70,11 +73,19 @@ def runtime(tmp_path, *, kind='take_all'):
 class ResourceObservations:
     """Provider observations only; production scheduler constructs all grants."""
     def __init__(self, *, phase='RUNNING', cleanup='CONFIRMED'):
-        self.state = NS(resource_owner=lambda: ('run-1', 1, 'fence-1'))
-        self.provider = NS()
+        self.state = NS(resource_owner=lambda: ('run-1', 1, 'fence-1'),
+                        runtime_revision=lambda: 'test-runtime')
+        self.provider = NS(worker_argv=lambda host: ('fixture-worker',),
+                           verifies_running_observation=self.verifies_running_observation)
         self.phase, self.cleanup = phase, cleanup
         self.allocations, self.applied = {}, []
         self.boots = {}
+
+    def verifies_running_observation(self, scope, allocation, boot, observation, *, work_authority):
+        # Explicit provider-boundary double; no claim of a real K3/host proof.
+        return (self.boots.get(allocation) == boot and observation.get('boot_id') == boot
+                and observation.get('observation') == 'FRESH'
+                and observation.get('phase') == 'RUNNING' and observation.get('cleanup') != 'CONFIRMED')
 
     def prepare(self, lease, stage, *, deadline_ms):
         self.boots[lease.allocation_id] = lease.boot_id
@@ -84,7 +95,7 @@ class ResourceObservations:
         self.applied.append(plan)
         for worker in plan.desired_workers:
             self.allocations[worker.allocation_id] = dict(allocation_id=worker.allocation_id,
-                phase=self.phase, boot_id=self.boots[worker.allocation_id], cleanup='PENDING',
+                phase=self.phase, boot_id=self.boots[worker.allocation_id], cleanup='PENDING', observation='FRESH',
                 effective_resources=worker.profile.to_dict()['requests'])
         for release in plan.retirements:
             self.allocations[release.allocation_id]['cleanup'] = self.cleanup
@@ -590,7 +601,7 @@ def test_partial_group_launch_retires_original_workers(tmp_path, monkeypatch, fa
     monkeypatch.setattr(E.DataflowExecution, '_activate', activate)
     monkeypatch.setattr(ResourceManager, 'apply', apply)
     with pytest.raises(KeyboardInterrupt, match='second worker'):
-        with RunContext.start(tmp_path/'run') as run, _local_execution(workers=2):
+        with RunContext.start(tmp_path/'run', execution=ExecutionConfig(workers=2)) as run:
             data.from_items([{'n': n} for n in range(8)]).map(lambda row: {'n': row['n'] + 1}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(starts) == 2
     assert activated == ([starts[0][1].allocation_id] if failure == 'second_activate' else [])

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sys
 import time
 import uuid
 from collections import deque
@@ -105,6 +104,7 @@ class DataflowScheduler:
         self._publication_reservation = publication_reservation
         self._consumer_slots = self._residency.consumer_reserved_slots
         self._ready_limit = self._bounds.max_pending_events
+        self._ready_cancelled = False
         self._worker_limit = min(sum(stage.replica_max for stage in physical.stages),
                                  self._policy.max_active_workers or sum(stage.replica_max for stage in physical.stages))
         self._lease_limit = self._worker_limit
@@ -166,7 +166,7 @@ class DataflowScheduler:
 
     # -- E010 enqueue -----------------------------------------------------
     def enqueue(self, work: ReadyWork) -> None:
-        if self._closed or self._closing:
+        if self._closed or self._closing or self._ready_cancelled:
             raise DataflowError("CANCELLED", "scheduler is closed")
         if not isinstance(work, ReadyWork):
             raise DataflowError("INVALID_CONTRACT", "enqueue requires ReadyWork")
@@ -211,6 +211,21 @@ class DataflowScheduler:
         self._ready.append(work)
         self._ready_index[work.operation_id] = work
 
+    def cancel_ready(self) -> None:
+        """Stop ready admission and drop only work not yet selected for dispatch.
+
+        Idempotent terminal satisfaction preserves assigned work, uncertain
+        dispatches, leases and physical charges. Their original completion,
+        retirement and close paths remain usable.
+        """
+        if self._ready_cancelled:
+            return
+        self._ready_cancelled = True
+        self._ready.clear()
+        self._ready_index.clear()
+        if not self._closed:
+            self._release_inactive_execution_progress()
+
     def _validate_work(self, work):
         """Check the sealed logical identity before keeping any scheduling state."""
         from ..contracts.dataflow_codec import compute_whole_work_id
@@ -245,15 +260,20 @@ class DataflowScheduler:
         host = next((host for host in self._hosts if host.host_id == host_id), None)
         return host is not None and required <= set(host.source_domains)
 
-    def _host_allowed(self, stage_id, profile, host, *, input_refs=()):
-        from ...planning.dataflow_place import _isolation_tokens
+    def _host_allowed(self, stage_id, profile, host, *, input_refs=(), provider=None):
+        from ...resources.contracts import required_isolation
         if host.provider != ('local' if stage_id not in self._stages else self._policy.provider):
             return False
-        journal = getattr(self._resources.state, 'journal', None)
-        revisions = {item.runtime_revision for item in self._hosts}
-        revision = (journal.recovery_identity()['platform_revision'] if journal is not None
-                    else next(iter(revisions)) if len(revisions) == 1 else None)
-        if revision is None or host.runtime_revision != revision:
+        read_revision = getattr(self._resources.state, 'runtime_revision', None)
+        if not callable(read_revision):
+            raise DataflowError('FENCED', 'Original resource state has no runtime revision proof')
+        try:
+            revision = read_revision()
+        except ResourceError as error:
+            raise DataflowError(error.code, error.reason) from error
+        if not isinstance(revision, str) or not revision:
+            raise DataflowError('FENCED', 'Original resource state has no runtime revision proof')
+        if host.runtime_revision != revision:
             return False
         roots = [self._physical.constants_ref]
         if self._sealed is not None:
@@ -264,9 +284,10 @@ class DataflowScheduler:
             roots.extend(stage.kernel_refs)
         roots.extend(ref for ref in input_refs if isinstance(ref, ArtifactRef))
         stores = {self._policy.store_id, *(ref.store_id for ref in roots)}
-        device_feasible = getattr(self._resources.provider, 'device_host_feasible', None)
+        provider = self._resources.provider if provider is None else provider
+        device_feasible = getattr(provider, 'device_host_feasible', None)
         return (stores <= set(host.store_domains)
-                and set(_isolation_tokens(profile)) <= set(host.isolation_capabilities)
+                and set(required_isolation(profile)) <= set(host.isolation_capabilities)
                 and self._source_host_allowed(stage_id, host.host_id)
                 and (not gpu_count(profile) or callable(device_feasible)
                      and device_feasible(host.host_id, profile) is True))
@@ -338,7 +359,8 @@ class DataflowScheduler:
         self._job_hosts = tuple(replace(h, logical_resources={**h.logical_resources, 'gpu': gpu})
                                 for h in self._hosts if h.provider == 'local')
 
-    def place_job(self, occurrence, profile, operation_id):
+    def place_job(self, occurrence, profile, operation_id, *, provider):
+        """Select one job host using its own provider's static capacity proof."""
         stage = next((job for job in self._physical.jobs if job.occurrence_id == occurrence), None)
         if (self._closing or stage is None or self._resident_by_allocation
                 or self._pending_apply is not None or self._pending_retirement is not None):
@@ -349,7 +371,9 @@ class DataflowScheduler:
             raise DataflowError('RESOURCE_INFEASIBLE', 'Training job exceeds admitted action resources')
         if gpu_count(profile) > self._job_budget.get('accelerator_gpu', 0):
             raise DataflowError('RESOURCE_INFEASIBLE', 'Training GPU group exceeds the authorized inventory')
-        return self._place_demands([demand], hosts=self._job_hosts)[operation_id], dict(self._job_budget)
+        if provider is None:
+            raise DataflowError('INVALID_CONTRACT', 'Job placement requires its original provider')
+        return self._place_demands([demand], hosts=self._job_hosts, provider=provider)[operation_id], dict(self._job_budget)
 
     def _live_demands(self):
         """Original observations determine occupied capacity; no grant is created."""
@@ -358,8 +382,8 @@ class DataflowScheduler:
             stage = self._stages[self._lease_stage[key]]
             observation = self._observation(key)
             effective = None if observation is None else observation.get('effective_resources')
-            if effective is None:
-                raise DataflowError('CAPACITY_PENDING', 'Original allocation capacity is not observed', retryable=True)
+            if effective is None or observation.get('observation') != 'FRESH':
+                raise DataflowError('CAPACITY_PENDING', 'Original allocation capacity is not observed as fresh', retryable=True)
             try:
                 observed_profile = ResourceProfile(requests=effective)
             except ResourceError as error:
@@ -374,7 +398,7 @@ class DataflowScheduler:
         return live
 
     def _place_demands(self, pending, *, hosts=None, include_live=False, work_inputs=None,
-                       requested_hosts=None):
+                       requested_hosts=None, provider=None):
         pending = tuple(pending)
         work_inputs = {} if work_inputs is None else work_inputs
         requested_hosts = {} if requested_hosts is None else requested_hosts
@@ -382,7 +406,7 @@ class DataflowScheduler:
         # failure caused by current occupation as retryable backpressure.
         if include_live and pending and (self.leases or self._pending_apply is not None):
             self._place_demands(pending, hosts=hosts, work_inputs=work_inputs,
-                                requested_hosts=requested_hosts)
+                                requested_hosts=requested_hosts, provider=provider)
         live = self._live_demands() if include_live else []
         if include_live and self._pending_apply is not None:
             work, lease, *_ = self._pending_apply
@@ -452,7 +476,7 @@ class DataflowScheduler:
                                 for _, _, operation, _ in demands)
                         and all(need[key] <= capacity.get(key, 0) for key in need)
                         and all(self._host_allowed(stage, profile, descriptors[host],
-                                                  input_refs=work_inputs.get(operation, ()))
+                                                  input_refs=work_inputs.get(operation, ()), provider=provider)
                             for stage, profile, operation, _ in demands)]
             if not feasible:
                 reject('No verified host satisfies worker capacity and sealed transport placement')
@@ -665,7 +689,7 @@ class DataflowScheduler:
         return True
 
     def choose(self, *, now_ms: int, chunk_frontiers=None) -> ScheduleChoice:
-        if self._closed or self._closing:
+        if self._closed or self._closing or self._ready_cancelled:
             raise DataflowError("CANCELLED", "scheduler is closed")
         if type(now_ms) is not int or now_ms < 0:
             raise DataflowError('INVALID_CONTRACT', 'Scheduling time must be a nonnegative local timestamp')
@@ -721,8 +745,9 @@ class DataflowScheduler:
             "digest": self._physical.constants_ref.digest,
             "location": "store://" + self._physical.constants_ref.store_id + "/" + self._physical.constants_ref.key}
         worker_argv = getattr(self._resources.provider, 'worker_argv', None)
-        argv = ((sys.executable, "-B", "-m", 'demiflow.execution.hosts.worker_bootstrap')
-                if worker_argv is None else worker_argv(host_id))
+        if not callable(worker_argv):
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Provider has no original worker launch command port')
+        argv = worker_argv(host_id)
         return WorkerLaunchSpec(
             artifact_refs=artifact_refs, entrypoint="demiflow-worker",
             argv=argv,
@@ -796,7 +821,13 @@ class DataflowScheduler:
         raise DataflowError('CAPACITY_PENDING', 'Original allocation observation exhausted its deadline', retryable=True)
 
     def _matches_running_worker(self, lease, observation, *, work_authority):
-        if (not observation or observation.get('allocation_id') != lease.allocation_id
+        if observation is None:
+            return False
+        if (observation.get('allocation_id') != lease.allocation_id
+                or observation.get('scope_id', self.scope_id) != self.scope_id
+                or observation.get('boot_id') not in (None, lease.boot_id)):
+            raise DataflowError('FENCED', 'Observation conflicts with the original worker identity')
+        if (observation.get('observation') != 'FRESH'
                 or observation.get('phase') != 'RUNNING' or observation.get('cleanup') == 'CONFIRMED'):
             return False
         effective = observation.get('effective_resources')
@@ -822,14 +853,9 @@ class DataflowScheduler:
             actual = effective.get('custom', {}).get(key)
             if actual is None or actual['unit'] != value['unit'] or actual['amount'] < value['amount']:
                 return False
-        boot = observation.get('boot_id')
-        if boot is not None:
-            return boot == lease.boot_id
-        provider = self._resources.provider
-        connector = getattr(provider, '_control', None)
-        verify = getattr(connector, 'verifies_running_observation', None)
-        return (verify is not None and verify(provider, self.scope_id, lease.allocation_id, lease.boot_id, observation,
-                                              work_authority=work_authority))
+        verify = getattr(self._resources.provider, 'verifies_running_observation', None)
+        return (callable(verify) and verify(self.scope_id, lease.allocation_id, lease.boot_id, observation,
+                                            work_authority=work_authority) is True)
 
     def _apply_launch(self):
         # Each mutation replaces the scope's whole desired plan. Serialize an
@@ -989,7 +1015,8 @@ class DataflowScheduler:
             raise DataflowError('CAPACITY_PENDING', 'Original allocation capacity is not observed', retryable=True,
                                 context={'allocation_id': allocation_id})
         if not self._matches_running_worker(lease, observed, work_authority=False):
-            raise DataflowError('FENCED', 'Provider has no matching original physical worker evidence')
+            raise DataflowError('CAPACITY_PENDING', 'Provider has no fresh original physical worker evidence',
+                                retryable=True, context={'allocation_id': allocation_id})
         if self._hosts:
             # Normalization can round the provider's actual occupation upward.
             # Recheck the whole live group before handing its lease to 03.
@@ -1019,7 +1046,7 @@ class DataflowScheduler:
             raise DataflowError('FENCED', 'Work grant belongs to a different execution owner')
         self._validate_work(work)
         if not self._matches_running_worker(current, self._observation(lease.allocation_id), work_authority=True):
-            raise DataflowError('FENCED', 'Work has no current running physical allocation')
+            raise DataflowError('CAPACITY_PENDING', 'Work has no fresh running physical allocation', retryable=True)
         previous = self._work_assignments.get(lease.allocation_id)
         if previous is not None:
             old_work, epoch, old_restore = previous

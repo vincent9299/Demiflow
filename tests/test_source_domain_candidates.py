@@ -43,7 +43,9 @@ def compile_and_place(graph, snapshots, policy, bounds, hosts, domains):
                    for split in _driver_splits(snapshots))
     selected = compile_physical_dataflow(graph, snapshots, splits, policy=policy, bounds=bounds,
         hosts=hosts, constants_ref=_constants(), source_domains=domains)
-    scheduler = DataflowScheduler(selected, action_id=graph.action_id, resources=ResourceObservations(), hosts=hosts,
+    resources = ResourceObservations()
+    resources.state.runtime_revision = lambda: 'rev-1'  # Same explicit original runtime as _host's fixture.
+    scheduler = DataflowScheduler(selected, action_id=graph.action_id, resources=resources, hosts=hosts,
                                   source_domains=domains)
     stages = {stage.stage_id: stage for stage in selected.stages}
     placements = {}

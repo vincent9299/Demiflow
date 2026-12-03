@@ -3,7 +3,6 @@
 These tests certify compilation and sealing, not a successful hosted run.
 All run state is isolated beneath pytest's /tmp/demiflow-* basetemp.
 """
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from contextlib import contextmanager
 from dataclasses import replace
 import math
@@ -20,15 +19,16 @@ from demiflow.execution.contracts.dataflow import Record, thaw_record_value
 from demiflow.execution.contracts.dataflow import WorkerLease, RuntimeServices
 from demiflow.execution.contracts.dataflow_codec import compute_graph_digest, compute_physical_digest
 from demiflow.execution.action_driver.dataflow import DataflowExecution
-from demiflow.execution.executors.dataflow_api import make_action_request
+from demiflow.execution.executors.dataflow_api import declare_action_v3, make_action_request
 from demiflow.execution.sources.materialized_input import build_input_handle
 from demiflow.execution.seal.plan import load_dataflow
 from demiflow.execution.seal.plan import verify_dataflow_program
-from demiflow.execution.action_driver.services import make_driver_services
+from demiflow.execution.action_driver.services import admitted_worker_host, make_driver_services
 from demiflow.execution.sources.snapshots import spool_record
 from demiflow.execution.sources.snapshots import open_source_reader
 from demiflow.execution.seal.program_identity import source_identity
-from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
+from demiflow.execution.hosts.capacity import local_capacity_domain
 from demiflow.planning.dataflow_compile import lower_action
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 
@@ -41,18 +41,27 @@ class PreparationOnly(Exception):
 def prepared(tmp_path, dataset, *, kind="take", arguments=None):
     # An intentionally preparation-only run must never be marked succeeded.
     with pytest.raises(PreparationOnly):
-        with RunContext.start(tmp_path / "run") as run:
-            request = make_action_request(dataset._executor, dataset._source, dataset._plan,
-                                          kind=kind, arguments=arguments or {"limit": 1})
-            policy, bounds = resolve_runtime_policy({}, run.limits, provider="local")
-            services = make_driver_services(request.action, policy=policy, bounds=bounds)
-            execution = DataflowExecution(request, services=services)
-            try:
-                execution.prepare()
-                yield execution, services
-            finally:
-                execution.close()
-            raise PreparationOnly()
+        with local_capacity_domain(str(tmp_path / "capacity"), scratch_bytes=1 << 30), \
+                RunContext.start(tmp_path / "run", execution=ExecutionConfig(workers=4, partitions=4)) as run:
+            arguments = arguments or {"limit": 1}
+            declaration = declare_action_v3(dataset._source, dataset._plan,
+                kind=kind, arguments=arguments, sink_declaration=None)
+            with run.action(declaration):
+                request = make_action_request(dataset._executor, dataset._source, dataset._plan,
+                                              kind=kind, arguments=arguments)
+                policy, bounds = resolve_runtime_policy({}, run.limits, provider="local")
+                deadline = time.monotonic() + min(bounds.timeout_ms, policy.control_timeout_ms) / 1000
+                host = admitted_worker_host(request)
+                services = make_driver_services(request.action, policy=policy, bounds=bounds,
+                                                deployment=host.control, deadline=deadline)
+                execution = DataflowExecution(request, services=services)
+                execution._preparation_deadline = deadline
+                try:
+                    execution.prepare()
+                    yield execution, services
+                finally:
+                    execution.close()
+                raise PreparationOnly()
 
 
 def test_real_compiler_seal_roundtrip(tmp_path):
@@ -147,7 +156,55 @@ def reader_services(ex, services):
                 expected_pin=pin["programs"][node.occurrence_id], store=services.store,
                 bounds=services.bounds) for node in ex._graph.nodes if node.program_ref}
     return RuntimeServices(services.store, services.journal_service, services.bounds,
-                           assignment, lambda: int(time.time() * 1000), lambda: None, {}, programs)
+                           assignment, lambda: int(time.time() * 1000), lambda: None, {}, programs,
+                           host_source_domains=tuple(sorted({split.required_domain for split in ex._physical.splits})),
+                           host_store_domains=(services.store.store_id,))
+
+
+
+class SourceOpenings:
+    """Test lifecycle owner retaining failed closes for the same-owner retry."""
+
+    def __init__(self):
+        self.pending = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def register(self, opening):
+        self.pending.append(opening)
+
+    def close(self):
+        failure = None
+        for opening in tuple(self.pending):
+            try:
+                opening.close()
+            except Exception as error:
+                if failure is None:
+                    failure = error
+                else:
+                    failure.add_note(str(error))
+            else:
+                self.pending.remove(opening)
+        if failure is not None:
+            raise failure
+
+
+def _open_reader(snapshot, split, *, cursor, services, owners):
+    """Keep the same opening reachable and close it before its prepared run ends."""
+    registered = []
+    def register(opening):
+        assert not registered, 'one source open must register exactly one owner'
+        registered.append(opening)
+        owners.register(opening)
+    reader = open_source_reader(snapshot, split, cursor=cursor, services=services,
+                                register_opening=register)
+    assert len(registered) == 1
+    assert reader is registered[0].reader or reader is registered[0].chunk_reader
+    return reader
 
 
 def test_real_reader_and_callable_kernel_receive_sealed_parameters(tmp_path):
@@ -155,10 +212,10 @@ def test_real_reader_and_callable_kernel_receive_sealed_parameters(tmp_path):
     from demiflow.execution.storage.streams import materialize_row as _materialize_row
     dataset = data.from_iter(lambda: iter([{"x": 2}])).map(
         lambda row, delta: {"x": row["x"] + delta}, fn_kwargs={"delta": 3})
-    with prepared(tmp_path, dataset) as (ex, services):
+    with prepared(tmp_path, dataset) as (ex, services), SourceOpenings() as source_owners:
         runtime = reader_services(ex, services)
-        reader = open_source_reader(ex._physical.sources[0], ex._physical.splits[0],
-                                    cursor=None, services=runtime)
+        reader = _open_reader(ex._physical.sources[0], ex._physical.splits[0],
+                                    cursor=None, services=runtime, owners=source_owners)
         node = next(node for node in ex._graph.nodes if node.kind == "transform")
         kernel = make_kernel(node.kernel, services=runtime, partition_id="test-partition")
         try:
@@ -170,7 +227,7 @@ def test_real_reader_and_callable_kernel_receive_sealed_parameters(tmp_path):
             assert reader.next_record().status == "eoi"
         finally:
             kernel.close()
-            reader.close()
+            source_owners.close()
 
 
 def test_assignment_only_contains_sources_owned_by_its_stage(tmp_path):
@@ -218,10 +275,10 @@ def test_real_source_kernel_exchange_codec_roundtrip(tmp_path):
     from demiflow.execution.kernels.dataflow import make_kernel
     from demiflow.execution.storage.streams import materialize_row as _materialize_row
     value = {"negative": [-0.0], "positive": [0.0], "tuple": (b"data", [None])}
-    with prepared(tmp_path, data.from_items([value]).map(lambda r: r)) as (ex, services):
+    with prepared(tmp_path, data.from_items([value]).map(lambda r: r)) as (ex, services), SourceOpenings() as source_owners:
         runtime = reader_services(ex, services)
-        reader = open_source_reader(ex._physical.sources[0], ex._physical.splits[0],
-                                    cursor=None, services=runtime)
+        reader = _open_reader(ex._physical.sources[0], ex._physical.splits[0],
+                                    cursor=None, services=runtime, owners=source_owners)
         node = next(node for node in ex._graph.nodes if node.kind == "transform")
         kernel = make_kernel(node.kernel, services=runtime, partition_id="partition")
         try:
@@ -238,7 +295,7 @@ def test_real_source_kernel_exchange_codec_roundtrip(tmp_path):
             assert math.copysign(1, actual["positive"][0]) == 1
         finally:
             kernel.close()
-            reader.close()
+            source_owners.close()
 
 
 def test_two_real_local_allocations_share_manager_and_close_confirmed(tmp_path):
@@ -264,15 +321,15 @@ def test_two_real_local_allocations_share_manager_and_close_confirmed(tmp_path):
 
 
 def test_source_resume_replays_pending_record_with_original_provenance(tmp_path):
-    with prepared(tmp_path, data.from_items([{"x": 1}, {"x": 2}])) as (ex, services):
+    with prepared(tmp_path, data.from_items([{"x": 1}, {"x": 2}])) as (ex, services), SourceOpenings() as source_owners:
         runtime = reader_services(ex, services)
-        reader = open_source_reader(ex._physical.sources[0], ex._physical.splits[0],
-                                    cursor=None, services=runtime)
+        reader = _open_reader(ex._physical.sources[0], ex._physical.splits[0],
+                                    cursor=None, services=runtime, owners=source_owners)
         first = reader.next_record().record
         cursor = reader.snapshot()  # simulate death after read, before ordered publish
-        reader.close()
-        resumed = open_source_reader(ex._physical.sources[0], ex._physical.splits[0],
-                                     cursor=cursor, services=runtime)
+        source_owners.close()
+        resumed = _open_reader(ex._physical.sources[0], ex._physical.splits[0],
+                                     cursor=cursor, services=runtime, owners=source_owners)
         try:
             replay = resumed.next_record().record
             assert replay == first
@@ -280,7 +337,7 @@ def test_source_resume_replays_pending_record_with_original_provenance(tmp_path)
             assert second.sequence == first.sequence + 1 and second.record_id != first.record_id
             assert resumed.next_record().status == "eoi"
         finally:
-            resumed.close()
+            source_owners.close()
 
 
 def test_native_operation_has_one_type_authority():
@@ -326,12 +383,14 @@ def test_real_native_cut_commit_and_recovery_with_typed_sink_record(tmp_path, mo
         if point == 'after_prepared':
             raise RuntimeError('original prepared reply lost')
     with pytest.raises(RuntimeError, match='original prepared reply lost'):
-        with RunContext.start(tmp_path / 'typed-native') as run, _local_execution():
+        with local_capacity_domain(str(tmp_path / 'typed-capacity'), scratch_bytes=1 << 30), \
+                RunContext.start(tmp_path / 'typed-native', execution=ExecutionConfig(workers=4, partitions=4)) as run:
             reference = run.ref
             with monkeypatch.context() as fault:
                 fault.setattr(native, 'fault_point', lose_reply)
                 collect()
-    with RunContext.resume(reference) as run, _local_execution():
+    with local_capacity_domain(str(tmp_path / 'typed-capacity'), scratch_bytes=1 << 30), \
+            RunContext.resume(reference) as run:
         before, = run.journal.execution_commits('action-1')
         assert before['status'] == 'prepared'
         rows = collect()
@@ -443,10 +502,10 @@ def test_real_sort_spill_preserves_typed_records_and_provenance(tmp_path):
     from demiflow.execution.kernels.ordering import build_sort_runs, merge_sort_runs
     from demiflow.execution.storage.streams import materialize_row as _materialize_row
     original = [{"x": 2, "typed": (-0.0, b"two")}, {"x": 1, "typed": [0.0, b"one"]}]
-    with prepared(tmp_path, data.from_items(original).sort("x")) as (ex, services):
+    with prepared(tmp_path, data.from_items(original).sort("x")) as (ex, services), SourceOpenings() as source_owners:
         runtime = reader_services(ex, services)
-        reader = open_source_reader(ex._physical.sources[0], ex._physical.splits[0],
-                                    cursor=None, services=runtime)
+        reader = _open_reader(ex._physical.sources[0], ex._physical.splits[0],
+                                    cursor=None, services=runtime, owners=source_owners)
         try:
             records = [reader.next_record().record, reader.next_record().record]
             spec = next(n.kernel for n in ex._graph.nodes if n.kernel.kind == "SortOp")
@@ -472,7 +531,7 @@ def test_real_sort_spill_preserves_typed_records_and_provenance(tmp_path):
             assert denied.value.code == 'BUDGET_EXCEEDED'
             assert runtime.store.open_file_slots == files_before
         finally:
-            reader.close()
+            source_owners.close()
 
 
 def test_resume_validation_reads_wire_plan_and_checks_platform_pin(tmp_path):
@@ -502,14 +561,14 @@ def test_real_join_kernel_uses_same_row_codec_on_write_and_read(tmp_path):
     from demiflow.execution.storage.streams import materialize_row as _materialize_row
     left = data.from_items([{"key": 1, "left": (b"one", -0.0)}, {"key": None, "left": ()}])
     right = data.from_items([{"key": 1, "right": [b"a"]}, {"key": 1, "right": [b"b"]}])
-    with prepared(tmp_path, left.join(right, on="key")) as (ex, services):
+    with prepared(tmp_path, left.join(right, on="key")) as (ex, services), SourceOpenings() as source_owners:
         runtime = reader_services(ex, services)
         sources = []
         readers = []
         try:
             for snap in ex._physical.sources:
                 split = next(s for s in ex._physical.splits if s.source_id == snap.source_id)
-                reader = open_source_reader(snap, split, cursor=None, services=runtime)
+                reader = _open_reader(snap, split, cursor=None, services=runtime, owners=source_owners)
                 readers.append(reader)
                 rows = []
                 while True:
@@ -526,7 +585,7 @@ def test_real_join_kernel_uses_same_row_codec_on_write_and_read(tmp_path):
             assert all(type(r["left"]) is tuple and type(r["right"]) is list for r in rows)
             assert all(math.copysign(1, r["left"][1]) == -1 for r in rows)
         finally:
-            for reader in readers: reader.close()
+            source_owners.close()
 
 
 def test_control_cancel_wakes_waiter_without_confirming_unknown_effect(tmp_path):

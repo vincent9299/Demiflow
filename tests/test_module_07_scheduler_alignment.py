@@ -453,7 +453,11 @@ def test_reuse_and_assignment_require_current_original_capacity(broken):
         restore = replace(_ref(), store_id='not-observed')
     with pytest.raises(DataflowError):
         sched.assign_work(lease, works[1], restore_ref=restore, chunk_frontiers={})
-    if broken != 'restore_store':
+    if broken == 'boot':
+        with pytest.raises(DataflowError) as conflict:
+            sched._reusable_lease(ReadyWork(work=works[1], resident_bytes=16))
+        assert conflict.value.code == 'FENCED'
+    elif broken != 'restore_store':
         assert sched._reusable_lease(ReadyWork(work=works[1], resident_bytes=16)) is None
     assert sched._assignment_epoch == epoch and not sched._work_assignments
     assert sched._resident_used == 16 and len(resources.applied) == 1
@@ -710,12 +714,12 @@ def test_job_uses_approved_profile_budget_and_rejects_unknown_data_creation():
     budget = {'cpu_millis': 1000, 'memory_bytes': 128, 'max_workers': 1}
     sched.bind_job_capacity(budget, 0)
     profile = ResourceProfile({'cpu_millis': 100, 'memory_bytes': 16})
-    host, returned_budget = sched.place_job('f' * 64, profile, 'job-operation')
+    host, returned_budget = sched.place_job('f' * 64, profile, 'job-operation', provider=resources.provider)
     assert host == 'local' and returned_budget == budget
     returned_budget['cpu_millis'] = 99999
-    assert sched.place_job('f' * 64, profile, 'job-operation')[1] == budget
+    assert sched.place_job('f' * 64, profile, 'job-operation', provider=resources.provider)[1] == budget
     with pytest.raises(DataflowError) as over_budget:
-        sched.place_job('f' * 64, ResourceProfile({'cpu_millis': 1001, 'memory_bytes': 16}), 'job-operation')
+        sched.place_job('f' * 64, ResourceProfile({'cpu_millis': 1001, 'memory_bytes': 16}), 'job-operation', provider=resources.provider)
     assert over_budget.value.code == 'RESOURCE_INFEASIBLE'
     apply = resources.apply
     def uncertain_creation(context, plan):
@@ -726,5 +730,5 @@ def test_job_uses_approved_profile_budget_and_rejects_unknown_data_creation():
         prepare(sched, resources)
     assert sched._pending_apply is not None and not sched._resident_by_allocation
     with pytest.raises(DataflowError) as pending_data:
-        sched.place_job('f' * 64, profile, 'job-operation')
+        sched.place_job('f' * 64, profile, 'job-operation', provider=resources.provider)
     assert pending_data.value.code == 'INVALID_CONTRACT' and len(resources.applied) == 1

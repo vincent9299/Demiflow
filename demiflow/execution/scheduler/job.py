@@ -27,12 +27,15 @@ class JobAllocation:
             raise DataflowError('INVALID_CONTRACT', 'Job admission requires a positive remaining deadline')
         scratch = profile.requests.get('scratch_bytes', 0)
         if scratch:
-            capacity = self.manager.provider.pool.capacity.get('scratch_bytes')
+            from demiflow.execution.hosts.training_provider_io import job_scratch_capacity
+            capacity = job_scratch_capacity(self.manager)
             if capacity is None:
                 raise DataflowError('RESOURCE_INFEASIBLE', 'Managed job deployment declares no scratch capacity')
+            if type(capacity) is not int or not 0 <= capacity < 2**63:
+                raise DataflowError('INVALID_CONTRACT', 'Job scratch capacity must be finite nonnegative bytes')
             if scratch > capacity or scratch > self.run.limits['max_scratch_bytes']:
                 raise DataflowError('RESOURCE_INFEASIBLE', 'Managed job scratch exceeds original deployment or run capacity')
-        host, budget = scheduler.place_job(occurrence, profile, self.key)
+        host, budget = scheduler.place_job(occurrence, profile, self.key, provider=self.manager.provider)
         if 'scratch_bytes' in profile.requests:
             budget = {**budget, 'scratch_bytes': min(profile.requests['scratch_bytes'], self.run.limits['max_scratch_bytes'])}
         if host != 'local':

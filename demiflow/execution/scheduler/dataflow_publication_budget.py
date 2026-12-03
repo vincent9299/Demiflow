@@ -6,7 +6,6 @@ Old sealed kernels without this declaration keep their original budget behavior.
 """
 from collections.abc import Mapping
 
-from demiflow.execution.contracts.dataflow import TERMINAL_WORKSPACE
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 FIELD = 'publication_workspace'
@@ -14,29 +13,32 @@ SCHEMA = 'demiflow.native_publication_workspace.v1'
 PHASE_SCHEMA = 'demiflow.native_publication_workspace.v2'
 
 
-  # First block and its first forest root.
-
-
 def workspace_bytes(configuration):
+    """Validate one closed publication declaration and return its target bytes."""
     if FIELD not in configuration:
+        if 'publication_min_bytes' in configuration:
+            raise DataflowError('INVALID_CONTRACT', 'Publication minimum requires its workspace declaration')
         return 0
     value = configuration[FIELD]
     if (not isinstance(value, Mapping) or set(value) != {'schema', 'resident_bytes'}
             or value['schema'] not in (SCHEMA, PHASE_SCHEMA) or type(value['resident_bytes']) is not int
-            or value['resident_bytes'] <= 0):
+            or not 0 < value['resident_bytes'] < 2**63):
         raise DataflowError('INVALID_CONTRACT', 'invalid native publication workspace')
+    minimum = configuration.get('publication_min_bytes', value['resident_bytes'])
+    if type(minimum) is not int or not 0 < minimum <= value['resident_bytes']:
+        raise DataflowError('INVALID_CONTRACT', 'Publication minimum must fit its original target')
     return value['resident_bytes']
 
 
 def with_publication_workspace(kernel, publication_bytes):
     """Select this occurrence's sealed workspace within the shared serial grant."""
     from dataclasses import replace
+    maximum = workspace_bytes(kernel.configuration)
     if FIELD not in kernel.configuration:
         return kernel
     from demiflow.execution.contracts.dataflow import thaw_json
     config = thaw_json(kernel.configuration)
-    maximum = workspace_bytes(config)
-    if type(publication_bytes) is not int or publication_bytes <= 0:
+    if type(publication_bytes) is not int or not 0 < publication_bytes < 2**63:
         raise DataflowError('INVALID_CONTRACT', 'publication grant must be positive integer bytes')
     publication_bytes = min(publication_bytes, maximum)
     if not config.get('publication_min_bytes', maximum) <= publication_bytes:
@@ -72,7 +74,22 @@ class PublicationReservation:
     finite stages may use that space only while no terminal is resident. The
     scheduler retains those stages until its original physical-exit proof.
     """
-    def __init__(self, graph, stages, bounds, *, declared=None):
+    def __init__(self, graph, stages, bounds, *, declared=None, checkpoint_workspace_bytes=None):
+        # None denotes the legacy format, never evidence of a new zero grant.
+        # The physical-plan owner rejects ambiguous old chunk plans before
+        # invoking this graph-only projection. Pure compilation has no H yet.
+        if (checkpoint_workspace_bytes is not None and
+                (type(checkpoint_workspace_bytes) is not int
+                 or not 0 <= checkpoint_workspace_bytes < 2**63)):
+            raise DataflowError('INVALID_CONTRACT', 'Checkpoint workspace must be finite nonnegative bytes')
+        if declared is not None and (type(declared) is not int or not 0 <= declared < 2**63):
+            raise DataflowError('INVALID_CONTRACT', 'Declared control reservation must be finite bytes')
+        if declared is None and checkpoint_workspace_bytes not in (None, 0):
+            raise DataflowError('INVALID_CONTRACT', 'Compilation reserves checkpoint RAM in the original solver')
+        self.checkpoint_workspace_bytes = checkpoint_workspace_bytes
+        checkpoint = checkpoint_workspace_bytes or 0
+        for node in graph.nodes:
+            workspace_bytes(node.kernel.configuration)
         terminals = [n for n in graph.nodes if FIELD in n.kernel.configuration]
         if not any(n.kind != 'terminal' for n in terminals):
             terminals = [n for n in graph.nodes if n.kind == 'terminal']
@@ -84,19 +101,19 @@ class PublicationReservation:
         base = max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8)) + self.operation_bytes
         if declared is not None and self.bytes:
             # The selected layout seals its driver grant inside control_reserved_bytes.
-            selected = declared - base
+            selected = declared - base - checkpoint
             if not 0 < selected <= self.bytes:
                 raise DataflowError('INVALID_CONTRACT', 'publication reservation exceeds original graph range')
             self.bytes = selected
             for node in terminals:
                 with_publication_workspace(node.kernel, self.bytes)
-        self.maximum = base + self.bytes if declared is None else declared
-        if self.maximum < base + self.bytes:
-            raise DataflowError('INVALID_CONTRACT', 'publication workspace lacks its original reservation')
-        self.base = self.maximum - self.bytes
+        self.maximum = base + self.bytes + checkpoint if declared is None else declared
+        if self.maximum != base + self.bytes + checkpoint:
+            raise DataflowError('INVALID_CONTRACT', 'Control reservation differs from its sealed C/O/S/H composition')
+        self.base = base
 
     def reserved(self, active, *, publishing=False):
-        return self.base + (self.bytes if publishing or not self.scoped
+        return self.base + (self.checkpoint_workspace_bytes or 0) + (self.bytes if publishing or not self.scoped
                             or self.stages.intersection(active) else 0)
 
     def admit(self, active, resident, maximum, *, publishing=False):

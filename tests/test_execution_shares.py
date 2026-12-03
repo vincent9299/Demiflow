@@ -397,7 +397,7 @@ def test_scheduler_place_reserves_the_whole_cohort_and_exit_retires_only_origina
     graph, physical = register(authority, declarations=(('a', 2, None, 'group'), ('b', 2, None, 'group')),
                                progress={'a': 1, 'b': 1}, groups={'group': 2})
     resources = ResourceObservations()
-    resources.state = SimpleNamespace(resource_owner=lambda: ('run', 1, 'fence'))
+    resources.state.resource_owner = lambda: ('run', 1, 'fence')
     scheduler = DataflowScheduler(physical, resources=resources, action_id='action', execution_shares=authority,
                                   sealed=make_sealed(physical), hosts=(make_host(physical),))
     work = make('PartitionWork', work_id=compute_whole_work_id('action', physical.plan_revision, 'stage', 'p0'),

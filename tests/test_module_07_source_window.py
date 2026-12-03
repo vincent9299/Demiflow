@@ -39,7 +39,7 @@ def assigned(authority, action='action', *, source=True):
     physical = make('PhysicalDataflow', dag_id=graph.dag_id, stages=(stage,), bounds=authority._bounds)
     authority.register_action(action, graph, physical)
     resources = ResourceObservations()
-    resources.state = SimpleNamespace(resource_owner=lambda: ('run', authority.quota_epoch, 'fence'))
+    resources.state.resource_owner = lambda: ('run', authority.quota_epoch, 'fence')
     scheduler = DataflowScheduler(physical, resources=resources, action_id=action, execution_shares=authority,
                                   sealed=make_sealed(physical), hosts=(make_host(physical),))
     work = make('PartitionWork', work_id=compute_whole_work_id(action, physical.plan_revision, 'stage', 'p0'),
