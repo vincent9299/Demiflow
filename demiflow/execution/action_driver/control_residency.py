@@ -19,6 +19,7 @@ _RETAINED_FIELDS = (
     '_observed_workers', '_current_worker_observations', '_last_checkpoint_outputs',
     '_checkpoint_finite_wait', '_checkpoint_wait_sequence', '_checkpoint_pressure_sequences',
     '_checkpoint_deferred', '_completed_stages', '_source_done', '_idle', '_done',
+    '_publication_ack_summaries',
 )
 
 
