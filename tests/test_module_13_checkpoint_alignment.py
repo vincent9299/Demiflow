@@ -15,6 +15,7 @@ from test_release_work_authority import _bound_worker
 from test_runtime_v3_artifact_accounting import store_fixture
 from test_runtime_v3_d import make_adapter, SINK_ID
 from test_runtime_v3_w import _checkpoint_manifest
+from test_physical_history_projection import original
 
 
 def test_failed_initialization_does_not_claim_action(tmp_path, monkeypatch):
@@ -59,7 +60,8 @@ def test_final_root_requires_complete_retain_receipt_before_prepare_record(tmp_p
                 coordinator.commit(value.cut_id, sinks={SINK_ID:
                     make_adapter(service._action, coordinator._physical, store)},
                     preflight_receipts=driver._preflight_publication_receipts)
-        assert uncertain and all(pending.owned_refs[ref] is None for ref in uncertain)
+        assert uncertain and set(uncertain) <= pending.uncertain_refs
+        assert not set(uncertain) & pending.owned_refs.keys()
         assert all(service._journal.recoverable_driver_closure(ref, owner=value.cut_id) for ref in uncertain)
         fact, = service._journal.execution_commits(service._action.action_id)
         assert fact['status'] == 'pending' and fact['prepared'] is None and not fact['receipts']
@@ -257,7 +259,6 @@ def test_chunk_model_membership_uses_original_work_stage(tmp_path):
 
 @pytest.mark.parametrize('failure', ['completion', 'register_reply'])
 def test_failed_begin_closes_original_storage_and_stops_same_attempt_retry(tmp_path, monkeypatch, failure):
-    from demiflow.execution.contracts.local_boundary import checkpoint_storage_key
     with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
         coordinator = _coordinator(store, service, work)
         original = service._journal.register_checkpoint_storage
@@ -281,3 +282,92 @@ def test_failed_begin_closes_original_storage_and_stops_same_attempt_retry(tmp_p
         assert coordinator.close()
         with pytest.raises(DataflowError, match='closed'):
             coordinator.begin(final=False, checkpoint_storage_bytes=65536)
+
+
+@pytest.mark.parametrize('reply_kind', ['complete', 'foreign_operation', 'partial'])
+def test_pending_handoff_preserves_each_original_scope_and_checks_receipt(reply_kind):
+    """Consumer protocol test only; 14/15 integration remains separately required."""
+    from types import SimpleNamespace
+    from demiflow.execution.contracts.dataflow import ArtifactRef, ArtifactReply, CutRequest
+    from demiflow.execution.contracts.recovery_contract import identity
+    from test_runtime_v3_d import make_bounds
+    ref = ArtifactRef('a' * 64, 1, 'run', 'a' * 64, 'application/octet-stream')
+    other = replace(ref, digest='b' * 64, key='b' * 64)
+    request = CutRequest('c' * 64, 1, 0, 0, (), False)
+    pending = checkpoint._PendingCut(request)
+    original = ArtifactReply('d' * 64, True, 0)
+    for root, scope in ((ref, None), (other, 'original-chunk-scope')):
+        pending.owned_refs[root] = checkpoint._RetainedRoot(root, request.cut_id, scope, original)
+    calls = []
+    def retain(fence, root, *, owner, operation_id, allocation_scope_id, bounds, pending_commit_id):
+        calls.append((root, allocation_scope_id, pending_commit_id, operation_id))
+        assert fence == 'fence' and owner == request.cut_id
+        return ArtifactReply('e' * 64 if reply_kind == 'foreign_operation' else operation_id,
+                             reply_kind != 'partial', 0)
+    coordinator = object.__new__(checkpoint.DataflowCheckpointCoordinator)
+    coordinator._action = SimpleNamespace(action_id='action')
+    coordinator._fence = 'fence'
+    coordinator._physical = SimpleNamespace(bounds=make_bounds())
+    coordinator._commit = SimpleNamespace(journal=SimpleNamespace(retain_artifact_closure=retain))
+    if reply_kind != 'complete':
+        with pytest.raises(DataflowError, match='handoff is not complete'):
+            coordinator._associate_pending_material(pending, 'f' * 64)
+        assert not pending.pending_receipts
+        assert set(pending.owned_refs) == {ref, other}
+        return
+    coordinator._associate_pending_material(pending, 'f' * 64)
+    assert [(root, scope) for root, scope, _, _ in calls] == [(ref, None), (other, 'original-chunk-scope')]
+    from dataclasses import asdict
+    assert all(op == identity(['pending-cut-hold-v1', 'action', request.cut_id, commit_id, scope, asdict(root)])
+               for root, scope, commit_id, op in calls)
+    assert set(pending.pending_receipts) == {ref, other}
+    pending.uncertain_refs.add(replace(ref, digest='0' * 64, key='0' * 64))
+    with pytest.raises(DataflowError, match='unconfirmed material custody'):
+        coordinator._associate_pending_material(pending, 'f' * 64)
+    assert len(calls) == 2
+
+
+def test_old_physical_resume_check_uses_only_authenticated_readonly_projection(original, monkeypatch):
+    from contextlib import closing
+    from demiflow.execution.contracts import dataflow_codec as codec
+    from demiflow.execution.seal.history import load_v3_binding
+    from demiflow.execution.seal.sealed_plans import sealed_read_bounds
+    from demiflow.execution.storage.objects import readonly_run_store
+    root, action_id, marker, raw = original
+    binding = load_v3_binding(marker['run_id'], root, action_id, marker)
+    construct = codec._construct_payload
+    def no_executable_plan(payload, name):
+        assert name not in {'StageSpec', 'PhysicalDataflow'}
+        return construct(payload, name)
+    monkeypatch.setattr(codec, '_construct_payload', no_executable_plan)
+    with closing(readonly_run_store(root, store_id=binding.original_plan_ref.store_id, bounds=sealed_read_bounds())) as store:
+        report = history.validate_resume_compatibility(binding, store=store)
+    assert not report.supported
+    assert any('no verified current-runtime adapter' in reason for reason in report.reasons)
+
+
+def test_durable_frontier_callback_carries_only_frozen_original_work_identity(tmp_path, monkeypatch):
+    from demiflow.execution.checkpoint import residency
+    with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
+        coordinator = _coordinator(store, service, work)
+        try:
+            cut = coordinator.begin(final=False, work_specs={work.work_id: work},
+                work_assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)},
+                completed_work={}, chunk_frontiers={}, handoff_completions={})
+            contribution = _contribution({'cut_id': cut.cut_id}, lease, work)
+            state = object()
+            monkeypatch.setattr(residency, 'frontier', lambda *args, **kwargs: state)
+            observed = []
+            def proof(cut_id, partition, actual, *, work_id, assignment_epoch):
+                observed.append((cut_id, partition, actual, work_id, assignment_epoch))
+            def check(value):
+                residency.prove_durable_contributions(coordinator._physical, cut,
+                    {value.participant_id: value}, store=store, bounds=coordinator._physical.bounds,
+                    transform_occurrences=frozenset(), prove_frontier=proof)
+            with pytest.raises(DataflowError, match='frozen work owner'):
+                check(replace(contribution, assignment_epoch=4))
+            assert not observed
+            check(contribution)
+            assert observed == [(cut.cut_id, work.partition_id, state, work.work_id, 3)]
+        finally:
+            coordinator.close()

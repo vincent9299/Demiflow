@@ -193,7 +193,8 @@ def _validate_ref(ref, *, what: str) -> None:
 
 class _PendingCut:
     __slots__ = ("request", "contributions", "digests", "boots", "aborted", "residency", "inherited",
-                 "completion_contributions", "owned_refs", "storage_key", "logical_units", "captures", "initial_request",
+                 "completion_contributions", "owned_refs", "uncertain_refs", "pending_receipts",
+                 "storage_key", "logical_units", "captures", "initial_request",
                  "saved_captures", "publication_store", "captured_events", "local_boundaries", "boundary_digests", "chunk_projection", "drained_outputs", "preparation_uncertain")
 
     def __init__(self, request: CutRequest):
@@ -206,6 +207,8 @@ class _PendingCut:
         self.inherited = ()
         self.completion_contributions = {}
         self.owned_refs = {}
+        self.uncertain_refs = set()
+        self.pending_receipts = {}
         self.storage_key = None
         self.logical_units = {}
         self.captures = {}
@@ -218,6 +221,14 @@ class _PendingCut:
         self.chunk_projection = None
         self.drained_outputs = ()
         self.preparation_uncertain = False
+
+
+@dataclass(frozen=True)
+class _RetainedRoot:
+    ref: ArtifactRef
+    owner: str
+    allocation_scope_id: str | None
+    receipt: object
 
 
 @dataclass(frozen=True)
@@ -652,11 +663,14 @@ class DataflowCheckpointCoordinator:
         try:
             registered = context.journal.register_checkpoint_storage(self._fence, binding=root,
                                                                       bounds=self._physical.bounds)
-        except BaseException:
+        except BaseException as error:
             # The call may have committed before losing its response. Only the
             # original journal's absence proves there is no storage owner to close.
-            if context.journal.source_binding(key) is None:
-                pending.storage_key = None
+            try:
+                if context.journal.source_binding(key) is None:
+                    pending.storage_key = None
+            except BaseException as inspection:
+                error.add_note('Checkpoint registration observation remains unknown: ' + str(inspection))
             raise
         if registered != key:
             raise DataflowError('FENCED', 'Checkpoint storage registration returned another owner')
@@ -1192,23 +1206,43 @@ class DataflowCheckpointCoordinator:
 
     def _retain_contribution(self, pending, contribution):
         roots = self._contribution_roots(contribution)
-        if len(roots | pending.owned_refs.keys()) > _MAX_CONTRIBUTION_REFS:
+        if len(roots | pending.owned_refs.keys() | pending.uncertain_refs) > _MAX_CONTRIBUTION_REFS:
             raise DataflowError('BUDGET_EXCEEDED', 'Cut material roots exceed their original metadata bound')
         for ref in roots:
             self._retain_pending_root(pending, ref)
 
     def _retain_pending_root(self, pending, ref, *, store=None):
-        if pending.owned_refs.get(ref) is not None:
+        if ref in pending.owned_refs:
             return
-        if ref not in pending.owned_refs and len(pending.owned_refs) >= _MAX_CONTRIBUTION_REFS:
+        if len(pending.owned_refs.keys() | pending.uncertain_refs | {ref}) > _MAX_CONTRIBUTION_REFS:
             raise DataflowError('BUDGET_EXCEEDED', 'Cut material roots exceed their original metadata bound')
         # Keep uncertain acquisitions for reconciliation, including final roots
         # first produced by sink.prepare. They are not completed custody receipts.
-        pending.owned_refs[ref] = None
+        pending.uncertain_refs.add(ref)
         reply = (self._store if store is None else store).retain_closure(ref, owner=pending.request.cut_id)
         if reply.present is not True or reply.charged_bytes != 0:
             raise DataflowError('UNKNOWN_EFFECT', 'Cut has not fully adopted its original material closure')
-        pending.owned_refs[ref] = reply
+        # The original receipt wire has no scope field. Only this exact complete
+        # journal owner/root lookup may supply it; absence is never run-wide None.
+        scope = self._commit.journal.closure_scope(ref, owner=pending.request.cut_id)
+        pending.owned_refs[ref] = _RetainedRoot(ref, pending.request.cut_id, scope, reply)
+        pending.uncertain_refs.remove(ref)
+
+    def _associate_pending_material(self, pending, commit_id):
+        from dataclasses import asdict
+        if pending.uncertain_refs:
+            raise DataflowError('UNKNOWN_EFFECT', 'Pending commit still has unconfirmed material custody')
+        # Freeze this candidate's complete root set before handing it to the
+        # same native intent. No caller-supplied leaf list can replace 15's proof.
+        for hold in tuple(pending.owned_refs.values()):
+            operation = identity(['pending-cut-hold-v1', self._action.action_id, hold.owner,
+                                  commit_id, hold.allocation_scope_id, asdict(hold.ref)])
+            reply = self._commit.journal.retain_artifact_closure(self._fence, hold.ref,
+                owner=hold.owner, operation_id=operation, allocation_scope_id=hold.allocation_scope_id,
+                bounds=self._physical.bounds, pending_commit_id=commit_id)
+            if reply.operation_id != operation or reply.present is not True or reply.charged_bytes != 0:
+                raise DataflowError('UNKNOWN_EFFECT', 'Original pending commit material handoff is not complete')
+            pending.pending_receipts[hold.ref] = reply
 
     def _validate_contribution_bounds(self, contribution: CutContribution) -> None:
         refs = 0
@@ -1455,11 +1489,15 @@ class DataflowCheckpointCoordinator:
                         preflight_receipts(image, boundary_proof)
                     # Final sink descriptors and inherited roots join the same
                     # original candidate hold before the prepared handoff.
-                    for ref in (*image.material_roots, *image.evidence_refs):
+                    for ref in image.material_roots:
                         self._retain_pending_root(pending, ref)
-                    self._commit.journal.associate_checkpoint_material(self._fence,
-                        action_id=self._action.action_id, cut_id=request.cut_id,
-                        commit_id=context.commit_id, bounds=self._physical.bounds)
+                    previous = self._last_image
+                    inherited_evidence = (set(previous.material_roots) | set(previous.evidence_refs)
+                                          if previous is not None else set())
+                    for ref in image.evidence_refs:
+                        if ref not in inherited_evidence:
+                            self._retain_pending_root(pending, ref)
+                    self._associate_pending_material(pending, context.commit_id)
                     frame = json.loads(encode_wire(image, type_name='RecoveryImage', bounds=self._physical.bounds))
                     return {_CUT_STATE_KEY: {
                         'schema': _WHOLE_CUT_STATE_SCHEMA, 'run_id': self._action.context.ref.run_id,
@@ -2003,11 +2041,13 @@ class DataflowCheckpointCoordinator:
                     errors.append(error)
             if errors:
                 raise ExceptionGroup('Checkpoint buffer cleanup remains owned', errors)
-        for ref in tuple(pending.owned_refs):
+        for ref in tuple(pending.owned_refs.keys() | pending.uncertain_refs):
             reply = self._store.release_closure(ref, owner=pending.request.cut_id)
             if reply.present is not None or reply.charged_bytes != 0:
                 raise DataflowError('UNKNOWN_EFFECT', 'Cut material cleanup is not confirmed')
-            del pending.owned_refs[ref]
+            pending.owned_refs.pop(ref, None)
+            pending.uncertain_refs.discard(ref)
+            pending.pending_receipts.pop(ref, None)
 
     def close(self) -> bool:
         """Reconcile unprepared candidates after producers stop; report whether all are clear."""

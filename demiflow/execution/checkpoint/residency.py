@@ -364,10 +364,17 @@ def prove_durable_contributions(physical, cut, contributions, *, store, bounds,
     for partition, stage in owned.items():
         cid = compute_participant_id(stage.stage_id, partition)
         contribution = by_id.get(cid)
-        if contribution is None:
+        if contribution is None or cid not in cut.participants:
             continue
+        work = (cut.work_specs or {}).get(contribution.work_id)
+        owner = (cut.work_assignments or {}).get(contribution.work_id)
+        if (work is None or work.chunk is not None or contribution.cut_id != cut.cut_id
+                or (work.stage_id, work.partition_id) != (stage.stage_id, partition)
+                or owner != (contribution.allocation_id, contribution.boot_id, contribution.assignment_epoch)):
+            raise DataflowError('FENCED', 'Durable frontier differs from its original frozen work owner')
         state = frontier(contribution, partition, store, bounds, physical=physical)
-        prove_frontier(cut.cut_id, partition, state)
+        prove_frontier(cut.cut_id, partition, state, work_id=contribution.work_id,
+                       assignment_epoch=contribution.assignment_epoch)
         # Nonrecoverable state cannot disappear merely because it has a cut.
         from demiflow.execution.contracts import state_codec
         from demiflow.execution.storage.streams import read_kernel_image

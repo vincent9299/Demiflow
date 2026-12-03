@@ -34,15 +34,15 @@ def latest_checkpoint_image(journal, directory, action_id, *, max_bytes):
         return None
     states = fact["prepared"].get("state")
     if type(states) is not dict:
-        return None
-    for ref in states.values():
+        raise DataflowError('CORRUPT_ARTIFACT', 'ACKed state references are not an object')
+    for state_id, ref in states.items():
         if type(ref) is not dict or set(ref) not in ({'path', 'sha256', 'bytes'},
                                                     {'state_id', 'path', 'sha256', 'bytes'}):
-            continue
+            raise DataflowError('CORRUPT_ARTIFACT', 'ACKed state has no complete original carrier reference')
         if 'state_id' in ref:
             from demiflow.execution.contracts.recovery_contract import identifier
             identifier(ref['state_id'])
-            if ref['path'] != 'state/' + ref['sha256'] + '.json':
+            if ref['state_id'] != state_id or ref['path'] != 'state/' + ref['sha256'] + '.json':
                 raise DataflowError('CORRUPT_ARTIFACT', 'Original checkpoint state reference escapes its owner')
             ref = {key: ref[key] for key in ('path', 'sha256', 'bytes')}
         # A journal-selected carrier is authoritative. Missing or corrupt bytes
@@ -106,17 +106,33 @@ def _translate_manifest(manifest, fact):
                "topology_revision", "route_epoch", "plan_revision", "artifact_manifest_ref",
                "participants", "source_progress", "channel_cuts", "operator_states",
                "inflight", "sink_receipts", "seal"}
-    if set(manifest) != allowed:
+    if type(manifest) is not dict or set(manifest) != allowed or manifest['schema_version'] != CHECKPOINT_MANIFEST_SCHEMA:
         raise _err("INCOMPATIBLE_HISTORY", "checkpoint manifest has unknown fields")
     if type(manifest.get('seal')) is not dict or manifest['seal'].get("sealed") is not True:
         raise _err("INCOMPATIBLE_HISTORY", "checkpoint manifest is not sealed")
+    seal = manifest['seal']
+    if (set(seal) - {'sealed', 'digest'} or 'digest' in seal and
+            (type(seal['digest']) is not str or len(seal['digest']) != 64
+             or set(seal['digest']) - set('0123456789abcdef'))):
+        raise _err('INCOMPATIBLE_HISTORY', 'checkpoint seal description is unsupported')
+    if (type(fact['sequence']) is not int or fact['sequence'] < 1
+            or any(type(manifest[key]) is not int or manifest[key] < 0
+                   for key in ('epoch', 'topology_revision', 'plan_revision', 'route_epoch'))):
+        raise _err('INCOMPATIBLE_HISTORY', 'checkpoint revisions or native sequence are invalid')
+    for key in ('channel_cuts', 'operator_states', 'inflight', 'sink_receipts'):
+        if type(manifest[key]) is not list:
+            raise _err('INCOMPATIBLE_HISTORY', 'checkpoint ' + key + ' must retain its original list')
     participants = manifest["participants"]
-    if type(participants) is not dict:
+    if type(participants) is not dict or set(participants) - {'sources', 'channels', 'operators', 'sinks'}:
         raise _err('INCOMPATIBLE_HISTORY', 'checkpoint participants are not an object')
     sources = participants.get("sources", [])
     progress = manifest["source_progress"]
     if type(sources) is not list or type(progress) is not list:
         raise _err("INCOMPATIBLE_HISTORY", "checkpoint source progress does not match participants")
+    if (manifest['inflight'] or manifest['sink_receipts'] or manifest['channel_cuts']
+            or participants.get('channels') or participants.get('sinks')):
+        raise _err('INCOMPATIBLE_HISTORY',
+                   'native effect, sink or channel history lacks a complete content reference; original results remain readable')
     progress_by_key = {}
     for item in progress:
         if type(item) is not dict or set(item) != {'source_id', 'partition_id', 'position'}:
@@ -154,27 +170,33 @@ def _translate_manifest(manifest, fact):
         ["dataflow-cut-v3", manifest["action_id"], manifest["plan_revision"],
          manifest["route_epoch"], manifest["checkpoint_id"]],
         sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    participant_ids = tuple(sorted(set(
-        [s["source_id"] for s in sources]
-        + [c["channel_id"] for c in manifest["channel_cuts"]]
-        + [o["occurrence_id"] for o in manifest["operator_states"]]
-        + [s["sink_id"] for s in manifest["sink_receipts"]])))
-    cut = CutRequest(cut_id=cut_id, sequence=int(fact["sequence"]),
-                     plan_revision=int(manifest["plan_revision"]),
-                     route_epoch=int(manifest["route_epoch"]),
-                     participants=participant_ids, final=False)
     operator_states = {}
     for entry in manifest["operator_states"]:
+        if (type(entry) is not dict or not {'occurrence_id', 'state_ref'} <= set(entry)
+                or set(entry) - {'occurrence_id', 'state_ref', 'logical_node_id', 'partition_id', 'state_schema_version'}
+                or type(entry['occurrence_id']) is not str):
+            raise _err('INCOMPATIBLE_HISTORY', 'checkpoint operator state entry is unsupported')
         ref = entry.get("state_ref")
         if (type(ref) is not dict or set(ref) not in ({'path', 'sha256', 'bytes'},
                 {'state_id', 'path', 'sha256', 'bytes'}) or entry['occurrence_id'] in operator_states):
             raise _err('INCOMPATIBLE_HISTORY', 'checkpoint operator state has no unique content reference')
-        operator_states[entry['occurrence_id']] = _carrier_ref(ref)
+        try:
+            operator_states[entry['occurrence_id']] = _carrier_ref(ref)
+        except DataflowError as error:
+            raise _err('INCOMPATIBLE_HISTORY', 'checkpoint state content reference is invalid') from error
     # These native fields carry journal IDs/offsets, not content references.
     # Neither a 64-digit ID nor a sealed flag proves bytes, EOF or known effects.
-    if manifest['inflight'] or manifest['sink_receipts'] or manifest['channel_cuts']:
-        raise _err('INCOMPATIBLE_HISTORY',
-                   'native effect, sink or channel history lacks a complete content reference; original results remain readable')
+    if 'operators' in participants:
+        operators = participants['operators']
+        if (type(operators) is not list or any(type(item) is not dict
+                or type(item.get('occurrence_id')) is not str for item in operators)
+                or len(operators) != len({item['occurrence_id'] for item in operators})
+                or {item['occurrence_id'] for item in operators} != set(operator_states)):
+            raise _err('INCOMPATIBLE_HISTORY', 'checkpoint state does not cover unique operator participants')
+    participant_ids = tuple(sorted({s['source_id'] for s in sources} | set(operator_states)))
+    cut = CutRequest(cut_id=cut_id, sequence=fact['sequence'],
+                     plan_revision=manifest['plan_revision'], route_epoch=manifest['route_epoch'],
+                     participants=participant_ids, final=False)
     contribution = CutContribution(
         cut_id=cut_id, participant_id=manifest["action_id"], boot_id=manifest["checkpoint_id"],
         sources=tuple(cursors), operator_states=operator_states, channels={},
@@ -301,6 +323,10 @@ def validate_resume_compatibility(binding: HistoricalBinding, *, current_runtime
             recovery = "attempt_only"
     if binding.restore_image is None:
         reasons.append("historical binding has no journal-proven recovery image")
+    elif (binding.schema_version in {DATAFLOW_SEALED_SCHEMA, TRAINING_SEAL_SCHEMA}
+            and binding.restore_image.cut.work_specs is None):
+        reasons.append('historical recovery image has no authenticated logical-work membership; '
+                       'confirmed results remain readable, but computation requires a new run')
     elif binding.restore_image.cut.work_specs is not None:
         from demiflow.execution.contracts.dataflow_codec import recovery_image_roots
         try:
