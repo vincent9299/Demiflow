@@ -19,7 +19,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError as _err
 
 
 @contextmanager
-def _held_carrier(directory, name, check):
+def _held_carrier(directory, name, check, *, missing_reason='corrupt_artifact'):
     """Keep no-follow parents and the actual regular-file descriptor together."""
     path = Path(directory).absolute() / name
     parent = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -45,7 +45,7 @@ def _held_carrier(directory, name, check):
         if version(before) != version(after) or version(linked) != version(after):
             raise PlanContractError('corrupt_artifact', 'artifact carrier changed while reading')
     except FileNotFoundError as exc:
-        raise PlanContractError('corrupt_artifact', 'artifact carrier is missing') from exc
+        raise PlanContractError(missing_reason, 'artifact carrier is missing') from exc
     except OSError as exc:
         raise PlanContractError('unsafe_artifact', 'artifact carrier is unsafe or unreadable') from exc
     finally:
@@ -192,7 +192,7 @@ def read_f1_carrier(directory, ref, maximum):
         raise PlanContractError('unsafe_artifact', 'Carrier path is not run relative')
     _require(type(maximum) is int and maximum >= 0,
              'invalid_contract', 'Carrier read budget must be a nonnegative int')
-    with _held_carrier(directory, name, lambda: None) as (fd, before):
+    with _held_carrier(directory, name, lambda: None, missing_reason='unsafe_artifact') as (fd, before):
         if before.st_size > maximum or ref['bytes'] > maximum:
             raise PlanContractError('artifact_too_large', 'Carrier exceeds read budget')
         raw = bytearray()

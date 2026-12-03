@@ -98,3 +98,14 @@ def test_original_run_directory_spelling_keeps_parent_components(tmp_path, reade
     value = (read_plan_artifact(directory, ref, max_bytes=1024) if reader == 'plan'
              else read_f1_carrier(directory, ref, 1024))
     assert value == {'original': True}
+
+
+@pytest.mark.parametrize(('reader', 'reason'), [('plan', 'corrupt_artifact'), ('f1', 'unsafe_artifact')])
+def test_missing_carrier_keeps_its_original_error_category(tmp_path, reader, reason):
+    ref = dict(path='absent.json', bytes=0, sha256=hashlib.sha256(b'').hexdigest())
+    with pytest.raises(PlanContractError) as error:
+        if reader == 'plan':
+            read_plan_artifact(tmp_path, ref, max_bytes=1024)
+        else:
+            read_f1_carrier(tmp_path, ref, 1024)
+    assert error.value.reason == reason
