@@ -85,3 +85,30 @@ def test_unproven_allocation_is_rejected_before_full_observation_fetch(tmp_path,
             journal._connection = connection
     finally:
         service.close(deadline_ms=1000)
+
+
+def test_worker_forget_remains_retryable_after_original_transaction_rolls_back(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import sqlite3
+    service, journal = _service(tmp_path)
+    worker = service._leases['a']
+    try:
+        service.register_worker(worker, (), business_enabled=False)
+        original = service._worker_binding('a')
+        guard = journal.execution_guard
+        @contextmanager
+        def interrupted(fence):
+            with guard(fence) as db:
+                yield db
+                raise sqlite3.OperationalError('original commit failed')
+        with monkeypatch.context() as patch:
+            patch.setattr(journal, 'execution_guard', interrupted)
+            with pytest.raises(sqlite3.OperationalError, match='original commit failed'):
+                service._forget_worker(worker)
+        assert service._leases['a'] is worker
+        assert service._worker_binding('a') == original
+        assert service._forget_worker(worker) is True
+        assert 'a' not in service._leases
+        assert service._worker_binding('a') is None
+    finally:
+        service.close(deadline_ms=1000)

@@ -938,9 +938,11 @@ class DriverJournalService:
             scope = self._worker_request_scopes.get(owner)
             if scope is not None:
                 self._require_confirmed_worker_cleanup(lease.allocation_id, scope=scope)
-            del self._leases[lease.allocation_id]
             with self._journal.execution_guard(self._fence) as db:
                 db.execute('DELETE FROM runtime_worker_bindings WHERE allocation_id=?', (lease.allocation_id,))
+            # A failed original transaction must remain retryable. Retiring the
+            # cache first loses the boot needed to finish its durable deletion.
+            del self._leases[lease.allocation_id]
             self._worker_occurrences.pop(owner, None)
             self._worker_request_scopes.pop(owner, None)
             for operation, bound in tuple(self._native_reserve_owners.items()):
