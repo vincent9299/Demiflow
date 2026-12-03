@@ -312,3 +312,12 @@ def test_early_fragment_cannot_expand_the_later_original_frontier(bounds):
         install_frontier(current,value,bounds)
         with pytest.raises(DataflowError): current.snapshot()  # Other original rows are still missing.
     finally: current.close()
+
+
+@pytest.mark.parametrize('selected',[False,True])
+def test_late_frontier_after_original_capture_close_is_fenced(bounds,selected):
+    _,value=original_material(bounds,rows=10)
+    current=capture(bounds,**({'selected':coverage(value,[[2,5]])} if selected else {}))
+    current.close()
+    with pytest.raises(DataflowError) as raised: install_frontier(current,value,bounds)
+    assert raised.value.code=='FENCED' and current.retained_bytes==0

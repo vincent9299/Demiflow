@@ -576,18 +576,18 @@ class GapCapture:
             prefix_through=certificate['through_route'] if certificate is not None else 0)
 
     def _install_frontier(self, frontier, expected, *, prefix_through):
-        if self._selected is not None:
-            for key, block in self._expected.items():
-                actual = expected.get(key)
-                if (actual is None or not contract.checkpoint_block_matches(actual, block)
-                        or not contract.checkpoint_ranges_contain(actual['rows'], block['rows'])):
-                    _fail('FENCED', 'selected fragment lies outside supplied original frontier')
-            return
-        for block in expected.values():
-            block['rows'] = self._needed(block)
-        expected = {key: block for key, block in expected.items() if block['rows']}
         with self._lock:
             self._open()
+            if self._selected is not None:
+                for key, block in self._expected.items():
+                    actual = expected.get(key)
+                    if (actual is None or not contract.checkpoint_block_matches(actual, block)
+                            or not contract.checkpoint_ranges_contain(actual['rows'], block['rows'])):
+                        _fail('FENCED', 'selected fragment lies outside supplied original frontier')
+                return
+            for block in expected.values():
+                block['rows'] = self._needed(block)
+            expected = {key: block for key, block in expected.items() if block['rows']}
             if self._frontier is not None and self._frontier != frontier:
                 _fail('FENCED', 'captured producer frontier cannot advance or be rebound')
             for key, entry in self._entries.items():
@@ -779,6 +779,7 @@ class GapCapture:
             self._capture_admission = None
             self._retained_metadata = self._frontier_metadata = 0
             self._frontier = self._expected = None
+            self._selected = None
             self._saved = {}
             self._same_cut = {}
             self.stream = self._processed = self._pending = None
