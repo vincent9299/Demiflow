@@ -12,7 +12,7 @@ from demiflow.execution.contracts.errors import UnprovenGC
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.hosts.capacity import local_capacity_domain
 from demiflow.execution.pipeline.run_context import RunContext
-from demiflow.execution.storage.lease import collector_domain, shared_here
+from demiflow.execution.storage.lease import collector_domain, collector_fact_here, shared_here
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 from test_host_domain_proofs import declaration
 from test_runtime_v3_artifact_accounting import consumed
@@ -51,10 +51,22 @@ def test_original_driver_preparation_proves_collector_and_holds_actual_root(tmp_
     with prepared_domain(tmp_path) as (run, store, port):
         before, slots = consumed(run), store.open_file_slots
         original = store.reclamation_binding['root_identity']['root_v2']
+        with pytest.raises(DataflowError, match='No original collector'):
+            collector_fact_here(store.root, store_id=store.store_id, host_id='local')
         with enter(run, store, port) as (view, binding, host):
             assert host == 'local' and binding == store.reclamation_binding
             assert view._readonly and shared_here(store.root, original)
             assert store.open_file_slots == slots + 1
+            from demiflow.execution.contracts.dataflow import thaw_json
+            fact = collector_fact_here(store.root, store_id=store.store_id, host_id=host)
+            assert thaw_json(fact) == run.journal.artifact_domain_proof(store_id=store.store_id,
+                host_id=host, action_id=port._action.action_id, max_bytes=65536)
+            with pytest.raises(TypeError):
+                fact['proof']['payload']['namespace_digest'] = 'f' * 64
+            with pytest.raises(DataflowError, match='No original collector'):
+                collector_fact_here(store.root, store_id=store.store_id, host_id='other')
+        with pytest.raises(DataflowError, match='No original collector'):
+            collector_fact_here(store.root, store_id=store.store_id, host_id='local')
         assert not shared_here(store.root, original)
         assert consumed(run) == before and store.open_file_slots == slots
 
