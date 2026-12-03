@@ -219,6 +219,7 @@ class DataflowExecution:
         self._works = {}
         self._chunk_domains = {}
         self._chunk_metric_origins = {}
+        self._restored_chunk_metric_rows = {}
         self._completed_frontier_coordinates = {}
         self._phase_work_assignments = {}
         self._phase_capture_cohort = ()
@@ -814,7 +815,8 @@ class DataflowExecution:
                 base = old['rows_output'] - rows_output
                 if occurrence not in stage.occurrences or partition != work.partition_id or base < 0:
                     raise DataflowError('FENCED', 'Restored work counter exceeds its original occurrence total')
-                self._chunk_metric_origins[key] = (work.work_id, epoch), dict(old, rows_output=base)
+                self._chunk_metric_origins[key] = (work.work_id, epoch), {
+                    'rows_input': None, **old, 'rows_output': base}
         journal.register_worker(lease, stage.occurrences, work=work, assignment_epoch=epoch)
         self._works[work.work_id] = work
         self._phase_work_assignments[work.work_id] = (lease.allocation_id, lease.boot_id, epoch)
@@ -2381,10 +2383,13 @@ class DataflowExecution:
             if occ not in assigned or partition not in active_partitions:
                 raise DataflowError("FENCED", "node observation is outside assigned stage")
             from demiflow.execution.journal.dataflow_operator_observations import validated_node_counters
-            metrics = validated_node_counters(payload['metrics'])
-            if (metrics['rows_input'] is not None) != endpoint._assignment.track_input_progress:
-                raise DataflowError('FENCED', 'input progress differs from its original deployment')
-            old = self._node_metrics.get((occ, partition), {'rows_input': None, 'rows_output': 0})
+            metrics = validated_node_counters(payload['metrics'],
+                track_input_progress=endpoint._assignment.track_input_progress)
+            # Only the sealed deployment controls the wire shape. Internal
+            # display/attempt counters may represent unavailable input as None;
+            # this normalized view is never sent back as worker authority.
+            metrics = {'rows_input': None, **metrics}
+            old = {'rows_input': None, **self._node_metrics.get((occ, partition), {'rows_output': 0})}
             if work.chunk is not None:
                 counter_key = occ, partition
                 owner = work.work_id, event.assignment_epoch
@@ -2393,6 +2398,8 @@ class DataflowExecution:
                     origin = self._chunk_metric_origins[counter_key] = owner, dict(old)
                 metrics = {key: None if value is None else value + (origin[1][key] or 0)
                            for key, value in metrics.items()}
+                if any(value is not None and value >= 2**63 for value in metrics.values()):
+                    raise DataflowError('INVALID_CONTRACT', 'Cumulative node counters exceed int63')
             if any(metrics[k] < old[k] for k in metrics if metrics[k] is not None and old[k] is not None):
                 raise DataflowError("FENCED", "node counters moved backwards within a worker boot")
             self._node_metrics[(occ, partition)] = metrics

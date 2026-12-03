@@ -106,6 +106,98 @@ def test_control_poll_budget_is_global_and_rotates_between_workers():
     assert len(seen) == 9
 
 
+@pytest.mark.parametrize('tracking', [False, True])
+def test_progress_uses_sealed_counter_shape_and_aggregates_original_chunks(monkeypatch, tracking):
+    from demiflow.execution.journal import dataflow_operator_observations as observations
+
+    # The exact M15 provider is not merged in this component tree. This strict
+    # boundary spy checks the agreed signature; the real driver performs all
+    # work/epoch checks, aggregation and original telemetry calls below.
+    calls = []
+
+    def counters(metrics, *, track_input_progress=False):
+        calls.append(track_input_progress)
+        expected = {'rows_output', 'rows_input'} if track_input_progress else {'rows_output'}
+        if set(metrics) != expected or any(type(v) is not int or not 0 <= v < 2**63
+                                          for v in metrics.values()):
+            raise DataflowError('INVALID_CONTRACT', 'sealed counter shape')
+        return dict(metrics)
+
+    monkeypatch.setattr(observations, 'validated_node_counters', counters)
+    execution = object.__new__(driver.DataflowExecution)
+    stage = SimpleNamespace(occurrences=('source', 'map'))
+    endpoint = SimpleNamespace(_assignment=SimpleNamespace(stages=(stage,), track_input_progress=tracking))
+    execution._endpoints = {'allocation': endpoint}
+    execution._scheduler = SimpleNamespace(leases={'allocation': SimpleNamespace(stage_id='stage')})
+    execution._node_metrics = {}
+    execution._chunk_metric_origins = {}
+    execution._graph_finished = {}
+    execution._report_keys = {}
+    execution._driver_diagnostics = None
+    execution._bounds = SimpleNamespace(max_control_bytes=1 << 20)
+    execution._graph = SimpleNamespace(sources=('source',), nodes=tuple(
+        SimpleNamespace(occurrence_id=occ, kernel=SimpleNamespace(configuration={'graph_observe': True}))
+        for occ in stage.occurrences))
+    execution._works, execution._phase_work_assignments = {}, {}
+
+    def observe(work_id, epoch, partition, occurrence, rows, *, override=None):
+        execution._works[work_id] = SimpleNamespace(work_id=work_id, partition_id=partition, chunk=object())
+        execution._phase_work_assignments[work_id] = ('allocation', 'boot', epoch)
+        metrics = dict(rows_output=rows)
+        if tracking:
+            metrics['rows_input'] = rows + 2
+        if override is not None:
+            metrics = override
+        event = SimpleNamespace(kind='progress', allocation_id='allocation', boot_id='boot',
+            work_id=work_id, assignment_epoch=epoch, payload={
+                'occurrence_id': occurrence, 'partition_id': partition,
+                'metrics': metrics, 'node_finished': True})
+        execution._handle_event(event)
+
+    for partition, counts in [('p0', (3, 7)), ('p1', (11, 13))]:
+        for ordinal, count in enumerate(counts):
+            for occurrence in stage.occurrences:
+                for _ in range(2):  # Replayed cumulative observation adds no rows.
+                    observe(partition + str(ordinal), ordinal + 1, partition, occurrence, count)
+    assert execution._checkpoint_frontiers() == (34, {'map': 34})
+    assert len(execution._graph_finished) == 4
+    assert all(value is tracking for value in calls)
+    assert execution._node_metrics[('map', 'p0')] == {
+        'rows_input': 14 if tracking else None, 'rows_output': 10}
+
+    # The old permissive rows_input=None wire shape cannot enter a deployment
+    # that declared output-only counters; missing input fails a tracking one.
+    bad = {'rows_output': 1} if tracking else {'rows_input': None, 'rows_output': 1}
+    with pytest.raises(DataflowError, match='sealed counter shape'):
+        observe('bad', 1, 'p0', 'map', 1, override=bad)
+    with pytest.raises(DataflowError, match='backwards'):
+        observe('p01', 2, 'p0', 'map', 6)
+    with pytest.raises(DataflowError, match='int63'):
+        observe('next', 3, 'p0', 'map', 2**63 - 4)
+
+
+def test_restored_metric_and_credit_frontiers_stay_on_original_control_hold():
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+
+    execution = SimpleNamespace(_action=SimpleNamespace(action_id='action'), _polled_events=deque())
+    for field in _RETAINED_FIELDS:
+        setattr(execution, field, {})
+    budget = ControlBudget(capacity_bytes=1 << 20, completion_bytes=1 << 18)
+    residency = DriverControlResidency(execution, budget)
+    before = residency.retained_bytes()
+    rows = {'work': {('occurrence', 'partition'): 19}}
+    window = {'work': ('original-cut', {'channel': 2})}
+    residency.reserve_retained((rows, window))
+    execution._restored_chunk_metric_rows = rows
+    execution._restored_window_frontiers = window
+    assert residency.retained_bytes() > before
+    assert residency._retained.size >= residency._base + residency.retained_bytes()
+    residency.close()
+    assert not rows and not window
+    assert budget.usage()['control'] == 0
+
+
 def test_unknown_exit_retains_original_endpoints_and_control_service():
     execution = object.__new__(driver.DataflowExecution)
     endpoint = object()
