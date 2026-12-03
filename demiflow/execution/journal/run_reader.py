@@ -1359,15 +1359,16 @@ class _ReadonlyJournal:
 
     @staticmethod
     def _commit(db, commit_id):
+        from demiflow.execution.contracts.recovery_contract import COMMIT_STATES
         identifier(commit_id)
         row = db.execute('SELECT ' + ','.join((_text_column('action_id', 128), _integer_column('sequence'),
-            _text_column('status', 16), _json_column('intent', MAX_DOCUMENT_BYTES),
+            _text_column('status', 32), _json_column('intent', MAX_DOCUMENT_BYTES),
             _json_column('prepared', MAX_DOCUMENT_BYTES, nullable=True))) +
             ' FROM runtime_commits WHERE commit_id=?', (commit_id,)).fetchone()
         if row is None:
             return None
         identifier(row[0])
-        if type(row[1]) is not int or not 1 <= row[1] < 2**63 or row[2] not in ('pending', 'prepared', 'acked'):
+        if type(row[1]) is not int or not 1 <= row[1] < 2**63 or row[2] not in COMMIT_STATES:
             raise RunReadError('Invalid original commit identity or state')
         raw_receipts = db.execute('SELECT ' + _text_column('sink_id', 128) + ',' +
             _json_column('document', MAX_DOCUMENT_BYTES) +

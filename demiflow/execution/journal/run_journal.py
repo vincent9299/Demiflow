@@ -599,13 +599,11 @@ class RunJournal:
                 db.execute('UPDATE attempts SET document=? WHERE attempt=?', (raw, value['attempt']))
 
     def list_attempts(self):
+        from .run_reader import RunReader
         with self._connection() as db:
             if not self._modern(db):
                 return []
-            rows = db.execute('SELECT document FROM attempts ORDER BY attempt LIMIT 33').fetchall()
-            if len(rows) > 32 or any(len(row[0].encode()) > 65536 for row in rows):
-                raise ValueError('Attempt history exceeds budget')
-            return [json.loads(row[0]) for row in rows]
+            return RunReader(db).list_attempts()
 
     def action_history(self, action_ids, *, before_attempt, kinds):
         """Bounded read-only projection of prior action facts, without manifests."""
@@ -664,7 +662,9 @@ class RunJournal:
                        (*parameters, action_id, kind, raw))
 
     def execution_view(self, *, detail='full', action_ids=None):
-        """Read one snapshot; optional control/event projection never interprets a manifest."""
+        """Read original control facts in one snapshot, without interpreting outputs."""
+        from .run_reader import RunReader, _bounded_object, _json_column, _text_column, _integer_column
+        from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES, RecoveryContractError
         if detail not in {'full', 'summary', 'identity'}:
             raise ValueError('Invalid execution read detail')
         if action_ids is not None and (type(action_ids) not in (tuple, list) or len(action_ids) > 10000
@@ -674,42 +674,55 @@ class RunJournal:
             raise ValueError('Run journal unavailable or exceeds budget')
         with self._connection() as db:
             db.execute('BEGIN')
-            for table, maximum in (('manifest', 8 * 1024**2), ('execution_state', 65536)):
-                size = db.execute(f'SELECT length(CAST(document AS BLOB)) FROM {table}').fetchone()
-                if size and size[0] > maximum:
-                    raise ValueError('Execution control exceeds byte budget')
-            manifest = db.execute('SELECT document FROM manifest').fetchone()
-            manifest = json.loads(manifest[0]) if manifest else None
-            state = db.execute('SELECT document FROM execution_state').fetchone()
+            reader = RunReader(db)
+            manifest = reader.document('manifest', 8 * 1024**2)
+            state = reader.document('execution_state', 65536)
+            if state is not None:
+                state, _ = reader.state(self.attempt)
             scope, scoped = self._scope(db)
-            if scope:
-                state = db.execute('SELECT document FROM attempts' + scope, scoped).fetchone()
-                if state is None:
-                    raise ValueError('Unknown execution attempt')
-            completion = db.execute('SELECT document FROM completion' + scope, scoped).fetchone() if detail == 'full' else None
-            rows = []
-            if detail != 'identity':
-                where, parameters = scope, scoped
-                if action_ids is not None:
-                    parameters = (*scoped, *action_ids)
-                    where += (' AND ' if scope else ' WHERE ') + 'action_id IN (' + ','.join('?' for _ in action_ids) + ')'
-                count, size = db.execute('SELECT count(*), coalesce(sum(length(CAST(document AS BLOB))),0) FROM action_events' + where, parameters).fetchone()
-                if count > 10000 or size > 16 * 1024**2:
-                    raise ValueError('Action journal exceeds budget')
-                rows = db.execute('SELECT sequence, action_id, kind, document FROM action_events' + where + ' ORDER BY sequence LIMIT 10001', parameters).fetchall()
+            selected = scoped[0] if scoped else None
+            events = [] if detail == 'identity' else reader._events(attempt=selected, action_ids=action_ids)
+            completion = None
+            if detail == 'full':
+                row = db.execute('SELECT ' + _json_column('document', MAX_DOCUMENT_BYTES) +
+                                 ' FROM completion' + scope + ' LIMIT 1', scoped).fetchone()
+                if row is not None:
+                    if len(row[0]) > MAX_DOCUMENT_BYTES:
+                        raise ValueError('Completion exceeds byte budget')
+                    completion = _bounded_object(row[0], _object=False)
             observations = []
-            if detail == 'full' and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_observations'").fetchone():
-                count, size = db.execute('SELECT count(*), coalesce(sum(length(CAST(document AS BLOB))),0) FROM node_observations' + scope, scoped).fetchone()
-                if count > OBSERVATION_COUNT or size > OBSERVATION_TOTAL_BYTES:
-                    raise ValueError('Node observation store exceeds budget')
-                observations = [dict(action_id=action, node_id=node, occurrence=occurrence, **json.loads(raw))
-                                for action, node, occurrence, raw in db.execute('SELECT action_id,node_id,occurrence,document FROM node_observations' + scope + ' ORDER BY action_id,node_id,occurrence', scoped)]
-            return {'manifest': manifest,
-                    'state': json.loads(state[0]) if state else None,
-                    'completion': json.loads(completion[0]) if completion else None,
-                    'observations': observations,
-                    'events': [dict(sequence=seq, action_id=aid, kind=kind, value=json.loads(raw))
-                               for seq, aid, kind, raw in rows]}
+            diagnostics = dict(availability='disabled', reason='not_requested', attempt=selected)
+            if detail == 'full':
+                diagnostics.update(availability='unavailable', reason='not_recorded')
+                try:
+                    if reader.has_table('node_observations'):
+                        where, parameters = scope, scoped
+                        if action_ids is not None:
+                            where += (' AND ' if scope else ' WHERE ') + 'action_id IN (' + ','.join('?' for _ in action_ids) + ')'
+                            parameters += tuple(action_ids)
+                        count, size = db.execute('SELECT count(*),coalesce(sum(length(CAST(document AS BLOB))),0) '
+                                                'FROM node_observations' + where, parameters).fetchone()
+                        if count > OBSERVATION_COUNT or size > OBSERVATION_TOTAL_BYTES:
+                            raise ValueError('Node observation store exceeds budget')
+                        fields = (_text_column('action_id', 256), _text_column('node_id', 256),
+                                  _integer_column('occurrence'), _json_column('document', OBSERVATION_BYTES))
+                        for action, node, occurrence, raw in db.execute('SELECT ' + ','.join(fields) +
+                                ' FROM node_observations' + where + ' ORDER BY action_id,node_id,occurrence LIMIT ?',
+                                (*parameters, OBSERVATION_COUNT + 1)):
+                            _node_key(action, node, occurrence)
+                            if len(raw) > OBSERVATION_BYTES:
+                                raise ValueError('Node observation exceeds record budget')
+                            value = _bounded_object(raw)
+                            _node_document(value)
+                            observations.append(dict(value, action_id=action, node_id=node, occurrence=occurrence))
+                        diagnostics.update(availability='available' if observations else 'unavailable',
+                                           reason=None if observations else 'not_recorded')
+                except (sqlite3.Error, ValueError, TypeError, RecoveryContractError):
+                    observations = []
+                    diagnostics.update(availability='unavailable', reason='invalid_history')
+            return dict(manifest=manifest, state=state, completion=completion, observations=observations,
+                        observation_diagnostics=diagnostics,
+                        events=[{key: value for key, value in event.items() if key != 'attempt'} for event in events])
 
     def execution_status(self):
         """Small read-only control poll; do not reload source identities/events."""
@@ -1557,12 +1570,9 @@ class RunJournal:
         return self.execution_action(action_id)
 
     def execution_action(self, action_id):
+        from .run_reader import _ReadonlyJournal
         with self._connection() as db:
-            row = db.execute('SELECT declaration,snapshot,result FROM runtime_actions WHERE action_id=?', (action_id,)).fetchone()
-            if row is None:
-                return None
-            return dict(zip(('declaration', 'snapshot', 'result'),
-                            (json.loads(v) if v is not None else None for v in row)))
+            return _ReadonlyJournal(self.directory, connection=db).execution_action(action_id)
 
     def native_recovery_action_ids(self, fence, *, bounds):
         """Read every original native action identity, including unconfirmed work."""
@@ -2172,14 +2182,8 @@ class RunJournal:
 
     @staticmethod
     def _execution_commit(db, commit_id):
-        row = db.execute('SELECT action_id,sequence,status,intent,prepared FROM runtime_commits WHERE commit_id=?', (commit_id,)).fetchone()
-        if row is None:
-            return None
-        receipts = {key: json.loads(raw) for key, raw in db.execute(
-            'SELECT sink_id,document FROM runtime_receipts WHERE commit_id=?', (commit_id,))}
-        return dict(commit_id=commit_id, action_id=row[0], sequence=row[1], status=row[2],
-                    intent=json.loads(row[3]), prepared=json.loads(row[4]) if row[4] else None,
-                    receipts=receipts)
+        from .run_reader import _ReadonlyJournal
+        return _ReadonlyJournal._commit(db, commit_id)
 
     def latest_execution_commit(self, action_id, *, include_pending: bool = True):
         """Latest original commit; excluding pending does not imply an ACK."""
@@ -2892,6 +2896,8 @@ class RunJournal:
     def allocate_artifact(self, fence, path, *, commit_id=None, size=0, atomic=True, checkpoint=None):
         """Record ownership before allocation, including the atomic staging file."""
         from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+        if type(size) is not int or not 0 <= size < 2**63 or type(atomic) is not bool:
+            raise RecoveryContractError('Invalid artifact byte reservation or atomic mode')
         relative = Path(path)
         if (relative.is_absolute() or '..' in relative.parts or not relative.parts
                 or relative.parts[0] not in {'state', 'materializations', 'scratch'}):
@@ -2936,7 +2942,7 @@ class RunJournal:
     def resize_artifact(self, fence, path, size, *, atomic=False):
         """Reserve a known file's next size before writing, then settle actual bytes."""
         from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-        if type(size) is not int or size < 0:
+        if type(size) is not int or not 0 <= size < 2**63 or type(atomic) is not bool:
             raise RecoveryContractError('Invalid artifact byte reservation')
         with self.execution_guard(fence) as db:
             for name in (path, path + '.staging') if atomic else (path,):
@@ -3046,11 +3052,8 @@ class RunJournal:
         with self._connection() as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_object_roots'").fetchone():
                 return []
-            rows = db.execute('SELECT root_id,logical_root,physical_root,run_id FROM runtime_object_roots LIMIT 65').fetchall()
-        from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-        if len(rows)>64:
-            raise RecoveryContractError('Object resource count exceeds ceiling')
-        return [dict(zip(('root_id','logical_root','physical_root','run_id'), row)) for row in rows]
+            from .run_reader import _read_object_roots
+            return _read_object_roots(db)
 
     def budget_consumed(self,name):
         if not self.path.exists():return 0
