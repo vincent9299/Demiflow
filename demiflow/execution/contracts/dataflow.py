@@ -1967,6 +1967,15 @@ class CutContribution:
             return
         if self.completion_ref is not None and self.operator_states:
             raise _err('Completion contribution cannot carry resumable operator state')
+        completed_source = chunk_version and self.chunk is None and self.completion_ref is not None
+        if completed_source:
+            from .local_boundary import LOCAL_BOUNDARY_MEDIA_V3
+            if (self.completion_ref.media_type != WORK_COMPLETION_MEDIA
+                    or type(self.local_boundary_ref) is not ArtifactRef
+                    or self.local_boundary_ref.media_type != LOCAL_BOUNDARY_MEDIA_V3
+                    or len(self.sources) != 1 or not self.sources[0].end_of_input
+                    or self.channels or self.buffers or self.effects or self.sinks):
+                raise _err('Completed source contribution requires one EOF cursor and original completion/local v3 evidence')
         if self.schema == 'demiflow.dataflow_cut_contribution.v5' or chunk_version and self.local_boundary_ref is not None:
             from .local_boundary import LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_MEDIA_V3
             allowed_media = ((LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_MEDIA_V3)
@@ -1976,7 +1985,7 @@ class CutContribution:
                 and self.local_boundary_ref.media_type == LOCAL_BOUNDARY_MEDIA_V3)
             if (not isinstance(self.local_boundary_ref, ArtifactRef)
                     or self.local_boundary_ref.media_type not in allowed_media
-                    or self.completion_ref is not None and not completed_chunk):
+                    or self.completion_ref is not None and not (completed_chunk or completed_source)):
                 raise _err('Local contribution requires its own boundary material and no completion substitute')
         elif self.local_boundary_ref is not None:
             raise _err('Legacy contribution cannot acquire a local boundary by inference')

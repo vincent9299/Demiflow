@@ -1688,12 +1688,21 @@ def _cross_cutcontribution(p):
         return
     if completion is not None and p['operator_states']:
         raise _err('Completion contribution cannot carry resumable operator state')
+    completed_source = chunk_version and p.get('chunk') is None and completion is not None
+    if completed_source:
+        from .dataflow import WORK_COMPLETION_MEDIA
+        from .local_boundary import LOCAL_BOUNDARY_MEDIA_V3
+        if (completion['media_type'] != WORK_COMPLETION_MEDIA or boundary is None
+                or boundary['media_type'] != LOCAL_BOUNDARY_MEDIA_V3
+                or len(p['sources']) != 1 or not p['sources'][0]['end_of_input']
+                or p['channels'] or p['buffers'] or p['effects'] or p['sinks']):
+            raise _err('Completed source contribution requires one EOF cursor and original completion/local v3 evidence')
     if schema == 'demiflow.dataflow_cut_contribution.v5' or chunk_version and boundary is not None:
         from .local_boundary import LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_MEDIA_V3
         allowed = (LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_MEDIA_V3) if chunk_version else (LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2)
         completed_chunk = (chunk_version and p.get('chunk') is not None and boundary is not None
                            and boundary['media_type'] == LOCAL_BOUNDARY_MEDIA_V3)
-        if boundary is None or boundary['media_type'] not in allowed or completion is not None and not completed_chunk:
+        if boundary is None or boundary['media_type'] not in allowed or completion is not None and not (completed_chunk or completed_source):
             raise _err('Local contribution requires original boundary material and no completion substitute')
     elif boundary is not None:
         raise _err('Legacy contribution cannot acquire inferred local boundary')
