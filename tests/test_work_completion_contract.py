@@ -257,14 +257,112 @@ def _whole_cut(coordinator, work, *, residency=None, finished=None, final=False)
         completed_work={} if finished is None else {work_id: finished}, chunk_frontiers={}, handoff_completions={})
 
 
+def _actual_outputs(env, physical, work, sinks):
+    from dataclasses import asdict
+    from demiflow.execution.contracts import local_boundary as local
+    from demiflow.execution.outputs.manifests import validate_work_manifest
+    from demiflow.execution.storage.reading import read_json_artifact
+    stage = next(stage for stage in physical.stages if stage.stage_id == work.stage_id)
+    outputs = []
+    for sink_id, ref in (sinks or {}).items():
+        manifest = validate_work_manifest(read_json_artifact(env.store, ref,
+            max_bytes=physical.bounds.max_control_bytes),
+            action_id=env.action.action_id, sink_id=sink_id, expected_work=work, bounds=physical.bounds)
+        rows = sum(part['rows'] for part in manifest['partitions'])
+        output = dict(output_id='0' * 64, occurrence_id=stage.occurrences[-1], partition_id=work.partition_id,
+            output_port='main', start_output=0, end_output=rows, rows=rows,
+            data_ref=asdict(ref) if rows else None, input_slices=[], blocks=[])
+        output['output_id'] = local.checkpoint_output_id(output, work_id=work.work_id, bounds=physical.bounds)
+        outputs.append(output)
+    return outputs
+
+
 def _actual_completion(env, physical, work, *, buffers=(), sinks=None, boot='boot'):
     from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
-    value = completion(run_id=env.ctx.ref.run_id, action_id=env.action.action_id, attempt=env.ctx.attempt,
+    from demiflow.execution.exchange.local_capture import persist_completion_boundary
+    outputs = _actual_outputs(env, physical, work, sinks)
+    boundary = persist_completion_boundary(work=work, inputs=[], outputs=outputs, pending_inputs=[], gaps=[],
+        prefix=dict(inputs=[], outputs=[], output_positions=[]), state_ids=[], store=env.store, bounds=physical.bounds)
+    value = completion(schema='demiflow.work_completion.v2', boundary_ref=boundary,
+        run_id=env.ctx.ref.run_id, action_id=env.action.action_id, attempt=env.ctx.attempt,
         fence=env.ctx.fence, plan_id=physical.plan_id, plan_revision=physical.plan_revision,
         stage_id=work.stage_id, partition_id=work.partition_id, work_id=work.work_id, boot_id=boot,
         participant_id=compute_participant_id(work.stage_id, work.partition_id), buffers=buffers, sinks=sinks or {})
     raw = encode_wire(value, type_name='WorkCompletion', bounds=physical.bounds)
     return env.store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+
+
+def _saved_active(env, coordinator, cut, work, sinks):
+    """A structural worker captures and saves through its original registered view."""
+    from dataclasses import fields
+    from demiflow.execution.contracts import local_boundary as local
+    from demiflow.execution.contracts.dataflow import WorkerEvent, thaw_json
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.worker.runtime import WorkerJournalClient
+    from test_release_work_authority import _Loopback
+    from test_runtime_v3_h import mklease
+
+    physical = coordinator._physical
+    bounds = physical.bounds
+    stage = next(stage for stage in physical.stages if stage.stage_id == work.stage_id)
+    lease = replace(mklease(), allocation_id='allocation', boot_id='boot',
+                    stage_id=work.stage_id, partition_ids=(work.partition_id,))
+    env.svc.register_worker(lease, stage.occurrences, work=work, assignment_epoch=3)
+    registration = coordinator.register_capture(cut.cut_id,
+        logical_unit=(work.stage_id, work.partition_id), works={work.work_id: work},
+        assignments={work.work_id: ('allocation', 'boot', 3)}, completed={})
+    client = WorkerJournalClient(transport=_Loopback(env.store, env.svc), lease=lease,
+                                 bounds=bounds, action_id=env.action.action_id)
+    client._grant_doc = dict(run_id=env.ctx.ref.run_id, attempt=env.ctx.attempt,
+        fence=env.ctx.fence, scope_id='scope-1', controller_epoch=env.ctx.attempt)
+    view = client.bind_work(work, assignment_epoch=3)
+    prefix = dict(inputs=[], outputs=[], output_positions=[])
+    if coordinator._last_image is not None and work.work_id in coordinator._last_image.resume_work_ids:
+        prefix = thaw_json(coordinator.confirmed_prefix(coordinator._last_image, work.work_id))
+    outputs = _actual_outputs(env, physical, work, sinks)
+    boundary = dict(schema=local.LOCAL_BOUNDARY_SCHEMA_V2, cut_id=cut.cut_id,
+        work_id=work.work_id, plan_revision=physical.plan_revision, inputs=[], outputs=outputs,
+        pending_inputs=[], gaps=[], state_ids=[], prefix=prefix)
+    raw = local.encode_local_boundary(boundary, bounds=bounds)
+    worker_store = env.store.with_journal(view)
+    saver_bounds = replace(bounds, **{field.name: min(getattr(bounds, field.name),
+        getattr(env.store._bounds, field.name)) for field in fields(bounds)})
+    saver_store = worker_store.scoped(None, bounds=saver_bounds, checkpoint_id=cut.cut_id,
+                                      checkpoint_capture_id=registration.capture_id)
+    try:
+        ref = saver_store.put(iter((raw,)), max_bytes=len(raw), media_type=local.LOCAL_BOUNDARY_MEDIA_V2)
+    finally:
+        saver_store.close()
+        worker_store.close()
+    contribution = CutContribution(cut.cut_id, compute_participant_id(work.stage_id, work.partition_id),
+        'boot', (), {}, {}, (), (), sinks, cut.final, schema='demiflow.dataflow_cut_contribution.v5',
+        work_id=work.work_id, allocation_id='allocation', assignment_epoch=3, local_boundary_ref=ref)
+    digest = local.local_boundary_digest(**{key: boundary[key] for key in
+        ('cut_id', 'work_id', 'plan_revision', 'inputs', 'outputs', 'pending_inputs', 'prefix')},
+        state_digests={}, bounds=bounds)
+    frontier = dict(schema=local.LOGICAL_FRONTIER_SCHEMA_V2, work_id=work.work_id, prefix=prefix,
+                    outputs=[{key: value for key, value in output.items() if key != 'data_ref'}
+                             for output in outputs])
+    captured = WorkerEvent('demiflow.dataflow_event.v4', 'checkpoint_captured',
+        identity(['captured', cut.cut_id, work.work_id]), env.ctx.ref.run_id, env.ctx.attempt,
+        env.ctx.fence, lease.allocation_id, lease.boot_id, physical.plan_revision,
+        'scope-1', env.ctx.attempt, None, dict(cut_id=cut.cut_id, capture_id=registration.capture_id,
+            boundary_digest=digest, output_frontier=frontier), work.work_id, 3)
+    saved = replace(captured, kind='checkpoint_saved', operation_id=identity(['saved', cut.cut_id, work.work_id]),
+        payload=dict(cut_id=cut.cut_id, capture_id=registration.capture_id, boundary_digest=digest,
+            contribution_wire=encode_wire(contribution, type_name='CutContribution', bounds=bounds).decode()))
+    coordinator.observe_captured(captured)
+    coordinator.contribute_saved(registration.capture_id, contribution, event=saved)
+    from test_checkpoint_receipt_preflight import receipt_driver
+    return receipt_driver(coordinator, registration, contribution)._preflight_publication_receipts
+
+
+def _terminal_graph(action_id):
+    """Keep the membership fixture free of unrelated resumable kernel state."""
+    from demiflow.execution.contracts.dataflow_codec import compute_graph_digest
+    graph = make_graph(action_id)
+    graph = replace(graph, nodes=(graph.nodes[-1],), edges=(), sources=())
+    return replace(graph, dag_id=compute_graph_digest(graph))
 
 
 def _two_terminal_graph(action_id):
@@ -294,7 +392,6 @@ def test_whole_checkpoint_inherits_only_acked_completion_and_reads_only_current_
         physical = replace(physical, stages=stages)
         physical = replace(physical, plan_id=compute_physical_digest(physical))
         finished, active = (_work_for(env.action, physical, stage) for stage in stages)
-        owner = lambda work: compute_participant_id(work.stage_id, work.partition_id)
         leaf = env.store.put(iter((b'first-output',)), max_bytes=12, media_type='application/octet-stream')
         original_output = prepare_partition(env.action, physical, env.store, 'p0', [{'x': 1}])
         ref = _actual_completion(env, physical, finished, buffers=(leaf,), sinks={SINK_ID: original_output})
@@ -317,10 +414,8 @@ def test_whole_checkpoint_inherits_only_acked_completion_and_reads_only_current_
                                      satisfied_splits=(), finite_seals={})
             cut = _whole_cut(coord, active, residency=second)
             output = prepare_partition(env.action, physical, env.store, 'p1', [{'x': 2}])
-            coord.contribute(CutContribution(cut.cut_id, owner(active), 'boot', (), {}, {}, (), (),
-                {SINK_ID: output}, False, schema='demiflow.dataflow_cut_contribution.v4',
-                work_id=active.work_id, allocation_id='allocation', assignment_epoch=3))
-            current = coord.commit(cut.cut_id, sinks=sinks)
+            preflight = _saved_active(env, coord, cut, active, {SINK_ID: output})
+            current = coord.commit(cut.cut_id, sinks=sinks, preflight_receipts=preflight)
             assert dict(current.completed_work) == {finished.work_id: ref}
             assert current.resume_work_ids == (active.work_id,)
             assert current.chunk_frontiers == {} and current.drained_outputs == ()
@@ -369,17 +464,16 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
     from test_runtime_v3_h import driver_env
 
     with driver_env('whole-final-resumable') as env:
-        physical = make_physical(env.action.action_id, make_graph(env.action.action_id), env.store, partitions=('p0',))
+        graph = _terminal_graph(env.action.action_id)
+        physical = make_physical(env.action.action_id, graph, env.store, partitions=('p0',))
         work = _work_for(env.action, physical, physical.stages[0])
         sink = make_adapter(env.action, physical, env.store)
         sinks = {SINK_ID: sink}
-        coord = _sealed_coordinator(env, physical)
+        coord = _sealed_coordinator(env, physical, graph)
         try:
             cut = _whole_cut(coord, work, final=True)
             output = prepare_partition(env.action, physical, env.store, 'p0', [{'x': 1}])
-            coord.contribute(CutContribution(cut.cut_id, cut.participants[0], 'boot', (), {}, {}, (), (),
-                {SINK_ID: output}, True, schema='demiflow.dataflow_cut_contribution.v4', work_id=work.work_id,
-                allocation_id='allocation', assignment_epoch=3))
+            _saved_active(env, coord, cut, work, {SINK_ID: output})
             with pytest.raises(DataflowError, match='completion evidence'):
                 coord.commit(cut.cut_id, sinks=sinks)
             assert env.ctx.journal.execution_commits(env.action.action_id) == []
@@ -511,7 +605,8 @@ def test_current_whole_cut_omits_only_work_completed_by_previous_ack(phase_kind)
     from test_runtime_v3_h import driver_env
 
     with driver_env('whole-current-membership') as env:
-        physical = make_physical(env.action.action_id, make_graph(env.action.action_id), env.store)
+        graph = _terminal_graph(env.action.action_id)
+        physical = make_physical(env.action.action_id, graph, env.store)
         stage = physical.stages[0]
         works = [_work_for(env.action, physical, replace(stage, partitions=(part,)))
                  for part in stage.partitions]
@@ -524,7 +619,7 @@ def test_current_whole_cut_omits_only_work_completed_by_previous_ack(phase_kind)
                 active_stages=(stage.stage_id,), active_partitions=stage.partitions,
                 visited=set(), completed=set(), phase_done=False, finite_seals={},
                 satisfied_splits=(), deliveries={}, edge_eoi=(), satisfied_inputs=(), bounds=physical.bounds)
-        coord = _sealed_coordinator(env, physical)
+        coord = _sealed_coordinator(env, physical, graph)
         sinks = {SINK_ID: make_adapter(env.action, physical, env.store)}
         finished, running = works
         finished_output = prepare_partition(env.action, physical, env.store, finished.partition_id, [])
@@ -538,17 +633,12 @@ def test_current_whole_cut_omits_only_work_completed_by_previous_ack(phase_kind)
                 work_assignments={work.work_id: ('allocation', 'boot', 3) for work in selected},
                 completed_work=complete or {}, chunk_frontiers={}, handoff_completions={})
 
-        def ordinary(cut):
-            return CutContribution(cut.cut_id, compute_participant_id(running.stage_id, running.partition_id),
-                'boot', (), {}, {}, (), (), {SINK_ID: running_output}, False, schema='demiflow.dataflow_cut_contribution.v4',
-                work_id=running.work_id, allocation_id='allocation', assignment_epoch=3)
-
         try:
             with pytest.raises(DataflowError, match='omitted .*work'):
                 begin([running])
             first = begin(works, complete={finished.work_id: ref})
-            coord.contribute(ordinary(first))
-            previous = coord.commit(first.cut_id, sinks=sinks)
+            preflight = _saved_active(env, coord, first, running, {SINK_ID: running_output})
+            previous = coord.commit(first.cut_id, sinks=sinks, preflight_receipts=preflight)
             assert dict(previous.completed_work) == {finished.work_id: ref}
 
             with pytest.raises(DataflowError, match='cannot join'):
@@ -558,8 +648,8 @@ def test_current_whole_cut_omits_only_work_completed_by_previous_ack(phase_kind)
                     completed_work={}, chunk_frontiers={}, handoff_completions={})
 
             second = begin([running])
-            coord.contribute(ordinary(second))
-            current = coord.commit(second.cut_id, sinks=sinks)
+            preflight = _saved_active(env, coord, second, running, {SINK_ID: running_output})
+            current = coord.commit(second.cut_id, sinks=sinks, preflight_receipts=preflight)
             assert tuple(current.cut.work_specs) == current.resume_work_ids == (running.work_id,)
             assert dict(current.completed_work) == {finished.work_id: ref}
             carried = next(value for value in current.contributions if value.work_id == finished.work_id)
