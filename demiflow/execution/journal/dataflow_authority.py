@@ -1642,7 +1642,7 @@ class DriverJournalService:
             occurrence_id=command.node_id, host_id=lease.host_id, provider=options['provider'],
             store_identity=options['store_identity'], bounds=self._bounds,
             memory_admission=self.control_memory_port())
-        return NativeJournalReply(command.operation_id, value, None)
+        return NativeJournalReply(command.operation_id, thaw_json(value), None)
 
     def _read_action(self, action_id):
         identifier(action_id)
