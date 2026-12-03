@@ -324,13 +324,9 @@ HISTORICAL_KEYS: Mapping[str, str] = {
     'initial_program': 'program holding the initial accumulator of a reduce sealed in the earlier form',
     'reducer_kwargs': 'inline reducer keyword arguments of a reduce sealed in the earlier form',
 }
-# The declaration of a kernel that exists and has unit tests, but that no compile
-# stage produces. No compiled plan can reach these kernels:
-# - the kernel-level aggregate (kernels/aggregate.py): the aggregate terminal of a
-#   compiled plan is computed in the worker terminal from its action program;
-UNPRODUCED_KEYS: Mapping[str, str] = {
-    'aggregates': 'aggregate declarations of the kernel-level aggregate',
-}
+# The retired kernel-level aggregate has no execution reader. AggregateOp's
+# callable tuple belongs to its sealed program, never an inline configuration.
+UNPRODUCED_KEYS: Mapping[str, str] = {}
 # A newly compiled graph that carried one of either group would be reported.
 READ_WITHOUT_WRITER: Mapping[str, str] = {**HISTORICAL_KEYS, **UNPRODUCED_KEYS}
 
@@ -344,7 +340,7 @@ def declared_fields(kind: str):
         return None
     keys = frozenset(field.name for field in fields(operation)) - NOT_COPIED
     # The callable tuple is sealed as a program. Only aggregate_names is
-    # emitted by the new lowering. The old inline key has reader-only status.
+    # emitted by the lowering; an inline callable tuple is never admitted.
     return keys - {'aggregates'} if kind == 'AggregateOp' else keys
 
 
