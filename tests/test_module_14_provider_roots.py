@@ -44,23 +44,26 @@ def test_physical_wire_carrier_uses_original_declared_fields_only(tmp_path):
 
 def test_natural_completion_v2_declares_boundary_without_promoting_evidence(tmp_path):
     from demiflow.execution.contracts import dataflow as d, dataflow_codec as wire, local_boundary as local
+    from demiflow.execution.exchange.local_capture import persist_completion_boundary
     from test_work_completion_contract import completion, cut_for
     with store_fixture(tmp_path) as (run, store, _):
         old = completion()
         boundary = dict(schema=local.COMPLETED_BOUNDARY_SCHEMA, work_id=old.work_id,
             inputs=[], outputs=[], pending_inputs=[], gaps=[], state_ids=[],
             prefix=dict(inputs=[], outputs=[], output_positions=[]))
-        boundary_ref = put(store, json.dumps(boundary).encode(), local.COMPLETED_BOUNDARY_MEDIA)
+        original_work = cut_for(old).work_specs[old.work_id]
+        boundary_ref = persist_completion_boundary(work=original_work, store=store, bounds=store._bounds,
+            **{name: boundary[name] for name in ('inputs', 'outputs', 'pending_inputs', 'gaps', 'prefix', 'state_ids')})
         value = replace(old, schema=d.WORK_COMPLETION_SCHEMA_V2, boundary_ref=boundary_ref)
         raw = wire.encode_wire(value, type_name='WorkCompletion', bounds=store._bounds)
         frame = json.loads(raw)
         assert frame['schema'] == 'demiflow.runtime_wire.v8'
         trace = _Trace(run.journal, store._bounds, typed_roots=True)
         trace.value(frame)
-        # Boundary body verification belongs to 11's canonical reader; this
-        # assertion covers storage's exact v2 declared-root dispatch.
         assert tuple(trace.refs.values()) == (boundary_ref,)
         completion_ref = put(store, raw, d.WORK_COMPLETION_MEDIA)
+        assert _Trace(run.journal, store._bounds, typed_roots=True).walk(roots=(completion_ref,)) == {
+            (ref.store_id, ref.digest) for ref in (completion_ref, boundary_ref)}
         cut = cut_for(value)
         local_value = dict(schema=local.LOCAL_BOUNDARY_SCHEMA_V4, cut_id=cut.cut_id,
             work_id=value.work_id, plan_revision=cut.plan_revision, inputs=[], outputs=[],
