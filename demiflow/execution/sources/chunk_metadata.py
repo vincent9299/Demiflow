@@ -42,6 +42,42 @@ def source_inline_payload_bound(snapshot, *, bounds):
         return None
 
 
+def source_native_layout_bound(snapshot, split, *, bounds):
+    """Describe the existing bounded native source layout without reading data.
+
+    This is the maximum for one complete source-owned layout and its entire
+    original parent, even when a retained Record selects only one row. It also
+    covers that layout's construction workspace. Record metadata, decoder
+    state, reliable framing and capture/restore coexistence are separate
+    owners' obligations; this fact alone never authorizes a chunk candidate.
+    Unknown source grammars return no proof, including old Lance snapshots.
+    """
+    if type(snapshot) is not SourceSnapshot or type(bounds) is not Bounds:
+        raise DataflowError('INVALID_CONTRACT', 'Native source proof requires original snapshot and Bounds')
+    if not snapshot.finite or snapshot.replay != 'seek':
+        return None
+    facts = snapshot.immutable_identity
+    if snapshot.kind == 'file':
+        if facts.get('kind') != 'FileSource' or facts.get('format') not in ('csv', 'parquet'):
+            return None
+    elif snapshot.kind == 'lance':
+        # Key-only sources currently use key_rows, not native_source_rows.
+        if facts.get('position_schema') != 'lance-scan-v1':
+            return None
+    else:
+        return None
+    if source_chunk_metadata_bounds(snapshot, split, bounds=bounds) is None:
+        return None
+    from demiflow.execution.contracts.buffer_layout import FrozenRowLayoutBound
+    from demiflow.execution.contracts.record_codec import json_metadata_memory_bound
+    encoded = min(1024 * 1024, bounds.max_control_bytes)
+    # native_source_rows bounds the complete base+rows layout before creating
+    # it and admits three structural copies. BufferBlock's retained charge is
+    # also covered. Native decoder buffers remain outside this metadata fact.
+    metadata = max(3 * encoded, 3 * json_metadata_memory_bound(encoded))
+    return FrozenRowLayoutBound(encoded, metadata, bounds.max_batch_bytes)
+
+
 def source_control_integer(value, label, *, advance=0, history=False):
     """Check one platform counter 0..C before it is used or advanced.
 

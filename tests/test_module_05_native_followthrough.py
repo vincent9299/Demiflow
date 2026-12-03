@@ -18,7 +18,8 @@ from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.contracts.record_codec import retained_record_bytes, retained_records_bytes
 from demiflow.execution.sources import snapshots as source
 from demiflow.execution.sources.source_readers import capture_source_state, persist_source_state
-from demiflow.execution.sources.chunk_metadata import source_chunk_metadata_bounds, validate_source_chunk_metadata
+from demiflow.execution.sources.chunk_metadata import (
+    source_chunk_metadata_bounds, source_native_layout_bound, validate_source_chunk_metadata)
 from test_runtime_v3_s import FakeStore, make_bounds, make_assignment
 
 DOMAIN = 'source-host-proof'
@@ -73,6 +74,13 @@ def test_csv_native_rows_keep_parent_across_layouts_and_close(tmp_path):
         records = collect(reader)
         assert len(records) == 4000
         assert all(type(row.inline) is BufferRowRef and row.payload_ref is None for row in records)
+        proof = source_native_layout_bound(snapshot, split, bounds=services.bounds)
+        assert proof is not None
+        from demiflow.execution.contracts.buffer_layout import layout_bytes
+        for block in {id(row.inline.block): row.inline.block for row in records}.values():
+            assert len(layout_bytes(block.layout)) <= proof.encoded_bytes
+            assert block._layout_resident_bytes <= proof.metadata_bytes
+            assert block.resident_bytes <= proof.backing_bytes
         assert len({id(row.inline.block) for row in records}) > 1
         assert [row.source_position['record_index'] for row in records] == list(range(4000))
         first, last = records[0], records[-1]
@@ -194,6 +202,19 @@ def test_native_source_admits_entire_parent_before_publishing_a_slice():
         next(native_source_rows(piece, reader=reader))
     assert reader._native_source_hold == 0
     assert reader._native_source_block is None
+
+
+def test_native_source_format_fact_does_not_open_or_prove_other_grammars(tmp_path, monkeypatch):
+    path = tmp_path / 'source.csv'
+    path.write_text('x\n1\n')
+    snapshot, split, services = fixture(FileSource('csv', (str(path),), {}))
+    monkeypatch.setattr(source, 'open_source_reader', lambda *a, **k: pytest.fail('passive proof opened a reader'))
+    path.unlink()
+    assert source_native_layout_bound(snapshot, split, bounds=services.bounds) is not None
+    for format_ in ('json', 'text', 'images', 'unknown'):
+        altered = replace(snapshot, immutable_identity={**thaw_json(snapshot.immutable_identity), 'format': format_})
+        assert source_native_layout_bound(altered, split, bounds=services.bounds) is None
+    assert source_native_layout_bound(replace(snapshot, finite=False), split, bounds=services.bounds) is None
 
 
 def test_native_memory_chunks_preserve_rows_and_capture(tmp_path):
