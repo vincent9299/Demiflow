@@ -655,7 +655,7 @@ class DataflowExecution:
         from demiflow.execution.worker.checkpoint_budget import checkpoint_work_windows
         physical = self._physical
         windows = (checkpoint_work_windows(self._graph, physical.stages, exchanges=physical.exchanges,
-            splits=physical.splits, policy=physical.policy, bounds=physical.bounds)
+            sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=physical.bounds)
             if physical.checkpoint_storage_bytes is not None else None)
         from ..worker.checkpoint_budget import checkpoint_capture_cohort
         cohort = checkpoint_capture_cohort(self._graph, physical, self._phase_capture_cohort)
@@ -786,7 +786,7 @@ class DataflowExecution:
                     from ..worker.checkpoint_budget import checkpoint_work_windows
                     physical = self._physical
                     windows = checkpoint_work_windows(self._graph, physical.stages,
-                        exchanges=physical.exchanges, splits=physical.splits,
+                        exchanges=physical.exchanges, sources=physical.sources, splits=physical.splits,
                         policy=physical.policy, bounds=physical.bounds)
                     if windows is not None and work.stage_id in windows:
                         if residency is not None:
@@ -3592,7 +3592,7 @@ class DataflowExecution:
         from ..contracts.control_memory import owned_control_memory
         from ..contracts.dataflow import TransferBlock
         from ..contracts.transport import endpoint_from_document
-        from ..worker.checkpoint_budget import checkpoint_work_windows, _closed_row_sizes, _row_shape_options
+        from ..worker.checkpoint_budget import checkpoint_work_windows, checkpoint_row_format_bound
         from ..journal.control_decode import ControlDecode
         cut = registration.request if saver_request is None else saver_request
         work = cut.work_specs[completion.work_id]
@@ -3603,15 +3603,19 @@ class DataflowExecution:
         if work.chunk is not None:
             policy = self._physical.chunk_policies[work.chunk.domain_id]
             windows = checkpoint_work_windows(self._graph, self._physical.stages,
-                exchanges=self._physical.exchanges, splits=self._physical.splits,
+                exchanges=self._physical.exchanges, sources=self._physical.sources, splits=self._physical.splits,
                 policy=self._physical.policy, bounds=self._physical.bounds, chunk_policy=policy)
             if policy.handoff_mode != 'memory_incremental' or windows is None or work.stage_id not in windows:
                 raise DataflowError('FENCED', 'Completed saver lacks its sealed complete-work window')
             window = windows[work.stage_id]
             rows = window.admission_units * max(sum(value.rows for value in entry.outputs)
                                                for entry in window.entries.values())
-        frame = _closed_row_sizes(bounds=self._physical.bounds, policy=self._physical.policy,
-            **_row_shape_options(self._graph, self._physical.exchanges))[0]
+        row_format = checkpoint_row_format_bound(self._graph, exchanges=self._physical.exchanges,
+            sources=self._physical.sources, splits=self._physical.splits,
+            policy=self._physical.policy, bounds=self._physical.bounds)
+        if row_format is None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Completed saver lacks its original sealed row format bound')
+        frame = row_format[0]
         maximum = self._control_residency.budget.capacities['control']
         retained = 4096 + owned_control_memory((cut, completion, work), maximum=maximum, unique=True)
         hold = self._control_residency.acquire(retained, lane='control')

@@ -1861,21 +1861,34 @@ def test_source_save_demand_keeps_ready_chunks_at_or_after_consumption_head(tmp_
         assert all(chunk.input_ref.peer['key'] in producer._buffers for chunk in selected)
 
 
-@pytest.mark.parametrize('bind_fails', [False, True])
-def test_original_driver_source_saver_binds_live_w_and_keeps_same_store(tmp_path, bind_fails):
+@pytest.mark.parametrize('failure', [None, 'publisher', 'format'])
+def test_original_driver_source_saver_binds_live_w_and_keeps_same_store(tmp_path, monkeypatch, failure):
     from demiflow.execution.action_driver.control_residency import DriverControlResidency
     from demiflow.execution.scheduler.control_budget import ControlBudget
     from demiflow.execution.contracts.local_boundary import decode_local_boundary
     from demiflow.execution.contracts.dataflow import ArtifactRef, thaw_json
     from demiflow.execution.contracts.dataflow_codec import decode_wire_document
-    from test_module_11_source_completion import original_source_bodies, original_source
+    from test_module_11_source_completion import original_source_bodies
     from test_checkpoint_capture_registration import _amounts
     with original_source_bodies(tmp_path) as (done, args, chunks, producer, parent, service):
         execution = object.__new__(driver.DataflowExecution)
         execution._completed_save = execution._publication_future = None
         execution._cancelled = execution._publication_stopping = False
         execution._physical, execution._bounds = args['physical'], args['bounds']
-        execution._graph = original_source()[-1]['graph']
+        snapshot, = args['physical'].sources
+        execution._graph = SimpleNamespace(nodes=(SimpleNamespace(kind='source',
+            occurrence_id=snapshot.source_id,
+            kernel=SimpleNamespace(kind=snapshot.kind, configuration={})),))
+        from demiflow.execution.worker import checkpoint_budget
+        row_format = checkpoint_budget.checkpoint_row_format_bound
+        def original_format(graph, **kwargs):
+            assert graph is execution._graph
+            assert kwargs['sources'] is execution._physical.sources
+            assert kwargs['splits'] is execution._physical.splits
+            assert kwargs['policy'] is execution._physical.policy
+            assert kwargs['bounds'] is execution._physical.bounds
+            return None if failure == 'format' else row_format(graph, **kwargs)
+        monkeypatch.setattr(checkpoint_budget, 'checkpoint_row_format_bound', original_format)
         execution._cut = args['cut']
         execution._checkpoint_deadline = time.monotonic() + 5
         execution._pending_completions = {done.work_id: dict(completion=done, hold_released=False)}
@@ -1892,7 +1905,7 @@ def test_original_driver_source_saver_binds_live_w_and_keeps_same_store(tmp_path
             assert publisher == producer.endpoint and receiver == args['transport'].endpoint
             assert 0 < deadline_ms <= 5000 and execution._completed_save is None
             calls.append(publisher)
-            if bind_fails:
+            if failure == 'publisher':
                 raise OSError('original source publisher unavailable')
         def adopt(capture_id, completion, *, boundary_ref):
             assert capture_id == 'source-capture' and completion is done
@@ -1906,10 +1919,15 @@ def test_original_driver_source_saver_binds_live_w_and_keeps_same_store(tmp_path
             calls.append((key, value)))
         registration = SimpleNamespace(capture_id='source-capture', request=args['cut'])
         charge = _amounts(service._journal)[0]
-        if bind_fails:
-            with pytest.raises(OSError, match='original source publisher unavailable'):
+        if failure is not None:
+            expected = OSError if failure == 'publisher' else DataflowError
+            message = ('original source publisher unavailable' if failure == 'publisher'
+                       else 'original sealed row format bound')
+            with pytest.raises(expected, match=message):
                 execution._start_completed_save(registration, done)
             assert execution._completed_save is None and not residency._auxiliary and not adopted
+            if failure == 'format':
+                assert not calls  # No publisher binding or body read without F0.
         else:
             assert execution._start_completed_save(registration, done)
             slot = execution._completed_save
