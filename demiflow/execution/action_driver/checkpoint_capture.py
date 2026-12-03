@@ -99,9 +99,28 @@ class CaptureRound:
                 raise DataflowError('FENCED', 'Local capture lost its actual original work owner')
             assignments[key] = owner
         work = members[anchor]
+        context = {}
+        if self.chunk:
+            from .chunk_domains import capture_frontiers
+            domains = {domain for domain, state in e._chunk_domains.items()
+                       if work.stage_id in state['stages']}
+            if len(domains) != 1:
+                raise DataflowError('FENCED', 'Chunk capture unit lacks its unique sealed domain')
+            frontiers = {domain: frontier for domain, frontier in capture_frontiers(e).items()
+                         if domain in domains}
+            domain_works = {key: value for key, value in e._works.items()
+                if key in e._phase_work_assignments and any(
+                    value.stage_id in e._chunk_domains[domain]['stages'] for domain in domains)}
+            handoffs = e._checkpoint.confirmed_chunk_handoffs(domain_works, frontiers)
+            handoffs.update({key: item['ref'] if type(item['ref']) is ArtifactRef else item['completion']
+                for key, item in e._pending_completions.items() if key in domain_works})
+            # The coordinator fixes only the fields owned by this sealed unit.
+            # A later source admission cannot replace an earlier terminal head;
+            # the returned request keeps its original immutable readonly context.
+            context = dict(chunk_frontiers=frontiers, handoff_completions=handoffs)
         registration = e._checkpoint.register_capture(self.cut.cut_id,
             logical_unit=(work.stage_id, work.partition_id), works=members,
-            assignments=assignments, completed=completed)
+            assignments=assignments, completed=completed, **context)
         # 13 returns the immutable original local request. Its members never
         # mutate after this admission even if the same physical shell is reused.
         for key in members:

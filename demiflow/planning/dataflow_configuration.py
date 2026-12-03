@@ -51,9 +51,10 @@ STAGES = ('capture', 'graph', 'budget', 'final')
 # Qualified by fixed compiler corpus and seven read-only real pipeline entry
 # captures. These are specific rules, not a default rejection of every present
 # or future 'invariant' category. The shape predicates remain in COMPILER_KEYS.
-_REJECT_BINDINGS = frozenset({'occurrence_binding', 'program_binding', 'terminal_kind'})
+_REJECT_BINDINGS = frozenset({'occurrence_binding', 'program_binding', 'terminal_kind',
+                              'external_content_binding'})
 _REJECT_SHAPES = frozenset({'actor_binding_version', 'occurrence_id', 'program',
-    'fixed_dataset_source', 'local_read_roots', 'publication_workspace', 'row_result', 'task_batch_rows', 'task_group', 'task_origin', 'terminal_memory'})
+    'fixed_dataset_source', 'local_read_roots', 'external_content_stores', 'publication_workspace', 'row_result', 'task_batch_rows', 'task_group', 'task_origin', 'terminal_memory'})
 _NEW = object()
 _HISTORY_REVALIDATION = object()
 _SCHEMA_ONLY = object()
@@ -193,6 +194,19 @@ def _explicit_request_resources(value):
             and len(value['policy_refs']) <= value['count'] <= 32)
 
 
+def _external_content_stores(value):
+    # The first actual native adapter owns exactly one closed local store.
+    # Its provider validates identity; paths alone confer no material authority.
+    from demiflow.objects import validate_external_content_declaration
+    if type(value) not in (list, tuple) or len(value) != 1:
+        return False
+    try:
+        validate_external_content_declaration(value[0])
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('fixed_dataset_source', 'capture', fixed_dataset_source,
          'passive complete source reference capability; snapshot/version proof is separate'),
@@ -206,6 +220,8 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('explicit_request_resources', 'lowering', _explicit_request_resources,
          'passive original callable HTTP resource declarations, copied and bound per instance'),
     _key('material_output', 'lowering', _true, 'trusted adapter emits the common material sidecar'),
+    _key('external_content_stores', 'lowering', _external_content_stores,
+         'original native reader store declarations; live domain and retention proof is separate'),
     _key('occurrence_id', 'capture', _text, 'the occurrence this kernel was captured as; equals the node identity'),
     _key('execution_contract', 'lowering', _mapping, 'sealed operator execution capabilities'),
     _key('ordered_output', 'lowering', _flag, 'original output ordering commitment'),
@@ -377,7 +393,7 @@ def _admitted(node) -> frozenset | None:
     if _has_field(kind, '_execution_token'):
         keys |= CONTROL_KEYS
     if kind == 'MapOp' and node.kernel.configuration.get('material_output') is True:
-        keys |= {'resource_budget', 'material_output', 'request_policy_ref'}
+        keys |= {'resource_budget', 'material_output', 'request_policy_ref', 'external_content_stores'}
     if kind == 'MapBatchesOp':
         keys |= {'default_batch_size', *PREDICTION_KEYS}
     if kind == 'SortOp':
@@ -479,6 +495,13 @@ def _node_findings(node, by_occurrence, *, stage='final'):
             yield finding(code, name + ' does not name this node', key=name)
     if node.kind == 'terminal' and configuration.get('kind') != kind:
         yield finding('terminal_kind', 'terminal kind differs from its kernel kind', key='kind')
+    if 'external_content_stores' in configuration:
+        from ..execution.contracts.dataflow_kinds import binding_adapter_for
+        if (node.kind != 'transform' or kind != 'MapOp'
+                or configuration.get('material_output') is not True
+                or configuration.get('binding_adapter') != binding_adapter_for('MapOp', 'material_output')):
+            yield finding('external_content_binding', 'external stores require the original material reader binding',
+                          key='external_content_stores')
     if node.kind != 'transform':
         reference = configuration.get('lance_key_source')
         # Hashability is insufficient: [] freezes to a hashable tuple, [{}] to

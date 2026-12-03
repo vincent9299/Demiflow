@@ -63,6 +63,9 @@ def execute_probe(request, *, root, store_id, host_id, deadline, limits=None):
                     raise DataflowError('INVALID_CONTRACT', 'Host read challenge exceeds original bound')
                 raw = b''.join(store.read(ref, max_bytes=256))
                 result = dict(digest=hashlib.sha256(raw).hexdigest())
+            elif kind == 'host_write':
+                from ..storage.staging import execute_host_write_probe
+                result = execute_host_write_probe(store, payload, host_id=host_id, deadline=deadline)
             elif kind == 'lock':
                 if type(payload) is not dict or set(payload) != {'artifact', 'exclusive', 'root_v2', 'object_version'}:
                     raise DataflowError('INVALID_CONTRACT', 'Host lock probe shape differs')
@@ -212,3 +215,35 @@ def invoke_probe(host, request, *, store, bounds, deadline, provider=None, retai
 
 def request(kind, payload, bounds):
     return dict(kind=kind, payload=payload, bounds=asdict(bounds))
+
+
+def verify_host_write(host, *, store, challenge, bounds, deadline, provider=None):
+    """Finish an actual target write through the same original staging owner."""
+    from ..storage.staging import prepare_host_write_probe, finish_host_write_probe
+    remaining(deadline)
+    key = (host.host_id, challenge)
+    pending = getattr(store, '_pending_domain_write', None)
+    if pending is not None and pending['key'] != key:
+        raise DataflowError('UNKNOWN_EFFECT', 'Original domain writer has not settled')
+    if pending is None:
+        # Even an unobserved preparation reply may have admitted bytes. Retain
+        # that original attempt; recovery must settle it before another grant.
+        pending = dict(key=key, command=None, owner=None, result=None)
+        store._pending_domain_write = pending
+        command, owner = prepare_host_write_probe(store, host_id=host.host_id,
+            challenge_ref=challenge, bounds=bounds, deadline=deadline)
+        pending.update(command=command, owner=owner)
+    if pending['owner'] is None:
+        raise DataflowError('UNKNOWN_EFFECT', 'Original domain writer preparation needs recovery')
+    if pending['result'] is None:
+        observed = invoke_probe(host, request('host_write', pending['command'], bounds),
+            store=store, bounds=bounds, deadline=deadline, provider=provider, retain_ref=challenge)
+        if observed.get('complete') is not True:
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Host has no completed original write proof')
+        pending['result'] = observed.get('result')
+    remaining(deadline)
+    actual = finish_host_write_probe(pending['owner'], pending['result'], deadline=deadline)
+    if actual != challenge:
+        raise DataflowError('FENCED', 'Host write settled another original challenge')
+    remaining(deadline)
+    store._pending_domain_write = None

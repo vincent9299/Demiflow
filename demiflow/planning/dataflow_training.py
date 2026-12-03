@@ -145,6 +145,8 @@ def capture_predict(capture, operation, holdout, path):
 
 
 def validate_values(graph, nodes):
+    from demiflow.execution.operator_bindings.passive_facts import prediction_consumer_supported
+
     jobs = {job.occurrence_id: job for job in graph.jobs}
     if len(jobs) != len(graph.jobs) or jobs.keys() & nodes.keys():
         raise DataflowError("INVALID_CONTRACT", "duplicate training occurrence")
@@ -179,7 +181,7 @@ def validate_values(graph, nodes):
     for node in graph.nodes:
         edge = connected.get((node.occurrence_id, "model"))
         step = node.kernel.configuration.get("predict_step")
-        if step is not None and (node.kernel.kind != "MapBatchesOp" or edge is None or edge.step != step):
+        if step is not None and (not prediction_consumer_supported(node.kernel) or edge is None or edge.step != step):
             raise DataflowError("INVALID_CONTRACT", "prediction branch lacks exact model selection")
     for edge in graph.value_edges:
         if edge.kind != "model_manifest":
@@ -187,7 +189,7 @@ def validate_values(graph, nodes):
         if edge.consumer in jobs and edge.input_port == "parent" and jobs[edge.consumer].configuration["parent"] is None:
             continue
         node = nodes.get(edge.consumer)
-        if (not node or node.kernel.kind != "MapBatchesOp" or edge.input_port != "model"
+        if (not node or not prediction_consumer_supported(node.kernel) or edge.input_port != "model"
                 or edge.step != node.kernel.configuration.get("predict_step")):
             raise DataflowError("INVALID_CONTRACT", "model value targets an incompatible consumer")
 

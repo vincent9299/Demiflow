@@ -409,9 +409,9 @@ class NativeBudgetGuard:
 
 
 def verify_host_domain(host, *, store, challenge, bounds, deadline=None, deadline_ms=None, provider=None):
-    """Prove actual object access and optional lock capability on the target host."""
+    """Prove target reads, writes and optional locks in the original store."""
     from dataclasses import replace
-    from .domain_probe import invoke_probe, request
+    from .domain_probe import invoke_probe, request, verify_host_write
     from .reclamation import _probe_reclamation_domain
     from ..contracts.dataflow import thaw_json
     if deadline is None:
@@ -422,6 +422,8 @@ def verify_host_domain(host, *, store, challenge, bounds, deadline=None, deadlin
     identifier(host.host_id)
     if store.store_id not in host.store_domains:
         raise DataflowError('INVALID_CONTRACT', 'Host cannot reach the declared store domain')
+    verify_host_write(host, store=store, challenge=challenge, bounds=bounds,
+                      deadline=deadline, provider=provider)
     result = invoke_probe(host, request('read', _ref_dict(challenge), bounds), store=store, bounds=bounds,
                           deadline=deadline, provider=provider, retain_ref=challenge)
     if result.get('complete') is not True or result['result'] != dict(digest=challenge.digest):

@@ -55,3 +55,33 @@ def test_ambiguous_original_facts_never_issue_a_width(invalid):
     with pytest.raises(DataflowError) as failed:
         whole_source_wave_widths(stages, sources)
     assert failed.value.code == 'INVALID_CONTRACT'
+
+
+def test_actual_compiler_consumer_uses_source_proof_and_keeps_all_memory_readers():
+    from demiflow.planning.dataflow_place import solve_residency, _seal_whole_replica_targets
+    from test_chunk_physical_candidate import stage, edge, host
+    from test_runtime_v3_x import make_bounds
+
+    source = replace(stage('source', 'a' * 64, memory=1000, replicas=8),
+                     replica_min=1, replica_target=2, replica_max=2)
+    consumer = replace(stage('consumer', 'b' * 64, memory=1000, replicas=4),
+                       replica_min=1, replica_target=1)
+    snapshot = SourceSnapshot('a' * 64, 'items', {}, True, 'seek', None)
+    stages = (source, consumer)
+    exchange = edge(source, consumer, routing='rebalance')
+    args = dict(hosts=(host(memory=6000, sources=('original-source',)),), bounds=make_bounds(),
+                source_domains={'a' * 64: 'original-source'}, source_snapshots=(snapshot,))
+    # This goes through 04's public solver and original capability bridge to
+    # the real 07 provider, without injecting a width or replacing the query.
+    residency = solve_residency(stages, (exchange,), max_active_workers=6, **args)
+    sealed = _seal_whole_replica_targets(stages, residency, source_snapshots=(snapshot,))
+    assert residency.simultaneous_groups == (('source', 'consumer'),)
+    assert tuple(stage.replica_target for stage in sealed) == (2, 4)
+    assert tuple(stage.partitions for stage in sealed) == (source.partitions, consumer.partitions)
+    with pytest.raises(DataflowError) as over_budget:
+        solve_residency(stages, (exchange,), max_active_workers=5, **args)
+    assert over_budget.value.code == 'RESOURCE_INFEASIBLE'
+    # No source proof permits the same source/consumer cohort to lose readers.
+    args['source_snapshots'] = (replace(snapshot, replay='attempt_only'),)
+    with pytest.raises(DataflowError, match='replica ceiling'):
+        solve_residency(stages, (exchange,), max_active_workers=6, **args)

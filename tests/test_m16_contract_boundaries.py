@@ -781,3 +781,53 @@ def test_cancel_requires_original_remaining_deadline_in_explicit_worker_v2():
         worker.validate_message(legacy)
     with pytest.raises(ProtocolError, match='payload key set'):
         worker.validate_message(dict(legacy, protocol_version=message['protocol_version']))
+
+
+def test_completed_boundary_reuses_original_facts_without_synthetic_cut(monkeypatch):
+    from demiflow.execution.contracts import local_boundary as local
+    from test_local_boundary_contract import input_, zero_output
+    item = input_(states=())
+    output = zero_output(item)
+    original = dict(schema=local.COMPLETED_BOUNDARY_SCHEMA, work_id='a' * 64,
+        inputs=[item], outputs=[output], pending_inputs=[], gaps=[], state_ids=[],
+        prefix=dict(inputs=[], outputs=[], output_positions=[]))
+    # The common v2 grammar requires the original explicit output position,
+    # including zero-output terminal positions.
+    original['prefix']['output_positions'] = [dict(occurrence_id='filter',
+        partition_id='downstream', output_port='main', end_output=0)]
+    def forbidden(*args, **kwargs):
+        raise AssertionError('constructed a synthetic cut boundary')
+    monkeypatch.setattr(local, '_boundary', forbidden)
+    value = local.decode_completed_boundary(original, bounds=bounds())
+    assert set(value) == set(original)
+    assert value['outputs'][0]['rows'] == 0
+    assert local.completed_boundary_roots(value, bounds=bounds()) == ()
+    with pytest.raises(TypeError):
+        value['work_id'] = 'b' * 64
+    with pytest.raises(d.DataflowError, match='unexpected or missing'):
+        local.decode_completed_boundary(dict(original, cut_id='b' * 64), bounds=bounds())
+    from test_local_boundary_contract import coverage, material
+    pending = {key: item[key] for key in ('input_id', 'port', 'stream', 'coverage')}
+    pending.update(coverage=coverage(rows=((0, 1),)), materials=[material()])
+    with pytest.raises(d.DataflowError, match='natural completion still has pending'):
+        local.decode_completed_boundary(dict(original, pending_inputs=[pending]), bounds=bounds())
+
+
+def test_completed_boundary_projects_only_original_material_fields():
+    from demiflow.execution.contracts import local_boundary as local
+    from test_local_boundary_contract import input_, source, ref
+    item = input_(source(), covered=dict(kind='source', through=1, complete=[]))
+    item['cursor']['lease_ref'] = ref('original_lease')
+    item['cursor']['offset'] = ref('opaque_offset_not_material')
+    original = dict(schema=local.COMPLETED_BOUNDARY_SCHEMA, work_id='a' * 64,
+        inputs=[item], outputs=[], pending_inputs=[], gaps=[], state_ids=['kernel'],
+        prefix=dict(inputs=[], outputs=[], output_positions=[]))
+    assert local.completed_boundary_roots(original, bounds=bounds()) == (d.ArtifactRef(**ref('original_lease')),)
+
+
+def test_boundary_copy_preflights_total_bytes_and_proxy_backing():
+    from demiflow.execution.contracts.local_boundary import _Budget
+    with pytest.raises(d.DataflowError, match='builtin mapping'):
+        _Budget(bounds()).copy(MappingProxyType(HookMapping()))
+    with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
+        _Budget(bounds(max_control_bytes=1024)).copy(['x' * 700, 'y' * 700])
