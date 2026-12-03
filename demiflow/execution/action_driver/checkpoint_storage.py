@@ -125,9 +125,9 @@ class StoragePauseRound:
         if not self.resuming:
             if self.quiesced != self.commands.keys():
                 return
-            if not self._driver_pause():
-                return
             try:
+                if not self._driver_pause():
+                    return
                 from ..storage.gc import collect_retired_checkpoint_material
                 self.result = collect_retired_checkpoint_material(e._action,
                     pause_id=self.pause_id, bounds=e._bounds)

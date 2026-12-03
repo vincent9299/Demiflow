@@ -747,6 +747,130 @@ def test_storage_pause_failure_still_resumes_independent_original_owners(failed_
     assert not pause.complete and pause.failure is first
     assert driver_facts == ['paused', 'resumed', 'recorded']
 
+@pytest.mark.parametrize('failed_step', ['physical_pause', 'record_pause'])
+def test_storage_driver_pause_failure_still_resumes_original_workers(failed_step, monkeypatch):
+    from demiflow.execution.action_driver.checkpoint_storage import StoragePauseRound
+    from demiflow.execution.storage import gc
+
+    pause = object.__new__(StoragePauseRound)
+    pause.pause_id, pause.deadline = 'a' * 64, time.monotonic() + 10
+    pause.commands = {key: dict(kind='checkpoint_storage_pause', pause_id=pause.pause_id,
+        deadline_ms=10000) for key in ('first', 'last')}
+    pause.sent = set(pause.commands)
+    pause.quiesced = set(pause.commands)
+    pause.resume_sent, pause.resumed = set(), set()
+    pause.resume_commands = None
+    pause.driver_started = pause.driver_quiesced = pause.driver_resumed = False
+    pause.resuming = pause.complete = pause.invalidated = False
+    pause.failure = pause.result = None
+    calls, resumes = [], []
+    failure = OSError('driver pause did not settle')
+    pause_fact, resume_fact = object(), object()
+    def physical_pause(pause_id):
+        assert pause_id == pause.pause_id
+        calls.append('physical_pause')
+        if failed_step == 'physical_pause':
+            raise failure
+        return pause_fact
+    def record_pause(*args, **kwargs):
+        assert kwargs['facts'] is pause_fact
+        calls.append('record_pause')
+        raise failure
+    def physical_resume(pause_id):
+        assert pause_id == pause.pause_id
+        calls.append('physical_resume')
+        return resume_fact
+    def record_resume(*args, **kwargs):
+        assert kwargs['facts'] is resume_fact and kwargs['pause_id'] == pause.pause_id
+        calls.append('record_resume')
+    pause.execution = SimpleNamespace(_endpoints={key: SimpleNamespace(
+        request_checkpoint_storage=lambda command, key=key: resumes.append((key, command)))
+        for key in pause.commands}, _store=SimpleNamespace(
+            pause_checkpoint_storage=physical_pause, resume_checkpoint_storage=physical_resume),
+        _action=SimpleNamespace(action_id='action', context=SimpleNamespace(journal=SimpleNamespace(
+            record_checkpoint_storage_pause=record_pause, end_checkpoint_storage_pause=record_resume))),
+        _fence=lambda: 'fence', _bounds=object())
+    monkeypatch.setattr(gc, 'collect_retired_checkpoint_material',
+        lambda *a, **k: pytest.fail('Failed quiescence must never authorize collection'))
+    pause.advance()
+    assert [key for key, _ in resumes] == list(pause.commands)
+    assert all(command['kind'] == 'checkpoint_storage_resume' for _, command in resumes)
+    assert calls == ['physical_pause'] + (['record_pause'] if failed_step == 'record_pause' else []) + [
+        'physical_resume', 'record_resume']
+    assert pause.failure is failure and pause.resuming and pause.driver_resumed
+    assert not pause.complete and not pause.resumed
+    assert set(pause.commands) == {'first', 'last'}
+
+
+@pytest.mark.parametrize('failed_kind,take_met', [
+    ('pause', False), ('pause', True), ('satisfy', True),
+    ('execution_stop', True), ('fit_stop', True), (None, False), (None, True)])
+def test_terminal_stop_attempts_all_original_owners_without_inventing_completion(failed_kind, take_met):
+    execution = object.__new__(driver.DataflowExecution)
+    calls, held = [], []
+    first, second = OSError('first send outcome unknown'), OSError('second send outcome unknown')
+    execution._terminal = SimpleNamespace(publication_progress=lambda: ('last-work', 3))
+    execution._control_residency = SimpleNamespace(reserve_retained=held.append)
+    execution._chunk_domains = {}
+    execution._stopping, execution._state = False, 'running'
+    execution._action = SimpleNamespace(action_id='action', context=SimpleNamespace(limits={'cancel_grace_s': 2}))
+    execution._start_checkpoint_deadline = lambda: calls.append('deadline')
+    execution._limit, execution._terminal_seen = (3 if take_met else None), 3
+    execution._terminal_stop_sources = {}
+    execution._physical = SimpleNamespace(plan_revision='revision')
+    execution._attempt, execution._fence = lambda: 2, lambda: 'fence'
+    def stop_admission(kind):
+        calls.append(('action', kind))
+        if kind == failed_kind:
+            raise first
+    execution._services = SimpleNamespace(execution_shares=SimpleNamespace(
+        stop_action=lambda action: stop_admission('execution_stop') if action == 'action' else pytest.fail('wrong action')))
+    execution._fit = SimpleNamespace(cancel=lambda: stop_admission('fit_stop'))
+    def send(key, command):
+        # The original permission must survive an ambiguous send, without
+        # deriving any acknowledgement or next-work authority from it.
+        assert key in execution._terminal_stop_sources
+        calls.append((key, command['kind']))
+        if command['kind'] == failed_kind and key != 'last':
+            raise first if key == 'first' else second
+    workers = {key: SimpleNamespace(_work_binding=(key + '-work', 4),
+        send_business=lambda command, key=key: send(key, command)) for key in ('first', 'second', 'last')}
+    execution._scheduler = SimpleNamespace(leases={key: SimpleNamespace(boot_id=key + '-boot') for key in workers})
+    execution._current_work_endpoints = lambda: workers
+    execution._completed_allocations = lambda endpoints: set()
+    execution._current_work = lambda endpoint: SimpleNamespace(work_id=endpoint._work_binding[0], source_split_ids=('split',))
+    if failed_kind is None:
+        execution.satisfy_terminal()
+    else:
+        with pytest.raises(OSError) as caught:
+            execution.satisfy_terminal()
+        assert caught.value is first
+    assert execution._stopping and execution._state == 'running'
+    assert execution._terminal_stop_progress == {'work_id': 'last-work', 'consumed_rows': 3}
+    assert held == [execution._terminal_stop_progress] and not execution._idle
+    assert calls[1:3] == [('action', 'execution_stop'), ('action', 'fit_stop')]
+    assert [(key, kind) for key, kind in calls[1:] if kind == 'pause'] == [(key, 'pause') for key in workers]
+    if take_met:
+        assert ('last', 'satisfy') in calls
+    else:
+        assert all(kind != 'satisfy' for _, kind in calls[1:])
+    assert execution._terminal_stop_sources == {key: (key + '-boot', 2, 'fence', 'revision',
+        key + '-work', 4, frozenset({'split'})) for key in workers}
+    original_calls = list(calls)
+    execution.satisfy_terminal()
+    assert calls == original_calls
+
+
+@pytest.mark.parametrize('stopping,cancelled', [(True, False), (False, True)])
+def test_stopped_action_cannot_restart_waiting_fit_or_launch_a_new_phase(stopping, cancelled):
+    execution = object.__new__(driver.DataflowExecution)
+    execution._stopping, execution._cancelled = stopping, cancelled
+    execution._waiting_for_fit = True
+    execution._fit = SimpleNamespace(ready=lambda *a, **k: pytest.fail('Stopped action cannot admit training'))
+    execution._launch_phase()
+    assert execution._waiting_for_fit  # The waiting dependency was not completed.
+
+
 def test_cancelled_pump_still_advances_terminal_release_receipts():
     execution = object.__new__(driver.DataflowExecution)
     released = []

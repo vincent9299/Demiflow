@@ -340,23 +340,39 @@ class DataflowExecution:
         self._start_checkpoint_deadline()
         workers = self._current_work_endpoints()
         self._idle = self._completed_allocations(workers)
+        failure = None
+        admissions = []
+        if self._services.execution_shares is not None:
+            admissions.append(lambda: self._services.execution_shares.stop_action(self._action.action_id))
+        if self._fit:
+            admissions.append(self._fit.cancel)
+        for stop_admission in admissions:
+            try:
+                stop_admission()
+            except BaseException as exc:
+                failure = _retain_cleanup_error(failure, exc)
         for allocation_id, endpoint in workers.items():
             if allocation_id in self._idle:
                 continue
-            endpoint.send_business({"kind": "pause"})
-            # Reaching a declared terminal limit completes its demand. An
-            # iterator close or stream stop only asks to checkpoint a prefix:
-            # source EOI alone cannot prove every finite kernel emitted its rows.
-            if self._limit is not None and self._terminal_seen >= self._limit:
-                endpoint.send_business({"kind": "satisfy"})
-            # This is permission to stop this live source owner, not proof that
-            # its input was exhausted. A prefix cut must remain non-final.
-            lease = self._scheduler.leases[allocation_id]
-            work = self._current_work(endpoint)
-            self._terminal_stop_sources[allocation_id] = (
-                lease.boot_id, self._attempt(), self._fence(), self._physical.plan_revision,
-                work.work_id, endpoint._work_binding[1],
-                frozenset(work.source_split_ids))
+            try:
+                lease = self._scheduler.leases[allocation_id]
+                work = self._current_work(endpoint)
+                # Record permission before the send: an ambiguous return can
+                # still be followed by this exact owner's real stopped prefix.
+                # This is neither an EOI receipt nor proof of physical release.
+                self._terminal_stop_sources[allocation_id] = (
+                    lease.boot_id, self._attempt(), self._fence(), self._physical.plan_revision,
+                    work.work_id, endpoint._work_binding[1],
+                    frozenset(work.source_split_ids))
+                endpoint.send_business({"kind": "pause"})
+                # An iterator close only requests a prefix cut. Only a met
+                # declared take limit can authorize satisfying the demand.
+                if self._limit is not None and self._terminal_seen >= self._limit:
+                    endpoint.send_business({"kind": "satisfy"})
+            except BaseException as exc:
+                failure = _retain_cleanup_error(failure, exc)
+        if failure is not None:
+            raise failure
 
     # -- helpers ----------------------------------------------------------
     def _fence(self) -> str:
@@ -1515,6 +1531,8 @@ class DataflowExecution:
                 raise DataflowError('CORRUPT_ARTIFACT', 'completed residency lacks final publication')
 
     def _launch_phase(self):
+        if self._stopping or self._cancelled:
+            return
         phase_index = (self._durable_residency.active_index if self._durable_residency is not None else self._phase_index)
         # A durable handoff starts only after the original cut was ACKed and
         # every old owner was retired. K1/K2 admission performs no new business;
@@ -1928,7 +1946,7 @@ class DataflowExecution:
         self._check_stop()
         if self._state == "succeeded" and self._physical is None:
             return ExecutionStatus(state=self._state, pending_events=0, confirmed_rows=self._confirmed_rows)
-        if self._waiting_for_fit:
+        if self._waiting_for_fit and not self._stopping:
             self._launch_phase()
             if self._waiting_for_fit:
                 time.sleep(min(.05, deadline_ms / 1000))
