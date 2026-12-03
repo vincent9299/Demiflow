@@ -3622,7 +3622,9 @@ class PromptJournalPort(ABC):
     @abstractmethod
     def response(self, request, record): raise NotImplementedError
     @abstractmethod
-    def failed(self, request, error, elapsed): raise NotImplementedError
+    def failed(self, request, error, elapsed: float | None = None):
+        """Retain actual failure; None means duration was not measured."""
+        raise NotImplementedError
     @abstractmethod
     def references(self, request): raise NotImplementedError
     @abstractmethod
