@@ -1363,6 +1363,27 @@ def test_received_control_retirement_retains_original_owner_until_release_succee
     residency.close()
 
 
+@pytest.mark.parametrize('present', [False, True])
+def test_control_retirement_drops_immutable_gc_cursor_and_returns_original_hold(present):
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    from demiflow.execution.storage.gc import ChunkGCCursor
+
+    ex = SimpleNamespace(_action=SimpleNamespace(action_id='original-action'), _polled_events=deque())
+    for field in _RETAINED_FIELDS:
+        setattr(ex, field, {})
+    original = ChunkGCCursor(after=('store', 'a' * 64), scope_after='scope') if present else None
+    ex._chunk_gc_cursor = original
+    budget = ControlBudget(capacity_bytes=65536, completion_bytes=8192)
+    residency = DriverControlResidency(ex, budget)
+    assert budget.usage()['control'] > 0
+    residency.close()
+    assert ex._chunk_gc_cursor is None and budget.usage()['control'] == 0
+    if original is not None:
+        assert original.scope_after == 'scope' and original.after == ('store', 'a' * 64)
+    residency.close()
+
+
 def test_drained_control_reader_releases_siblings_but_keeps_failed_original_holds(monkeypatch):
     from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
     from demiflow.execution.scheduler.control_budget import ControlBudget

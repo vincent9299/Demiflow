@@ -267,7 +267,7 @@ class DriverControlResidency:
             return
         self.execution._polled_events.clear()
         for field in _RETAINED_FIELDS:
-            if field in ('_publication_frontiers', '_capture_progress_frontiers'):
+            if field in ('_publication_frontiers', '_capture_progress_frontiers', '_chunk_gc_cursor'):
                 setattr(self.execution, field, None)
             else:
                 getattr(self.execution, field).clear()
