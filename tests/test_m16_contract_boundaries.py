@@ -1158,13 +1158,48 @@ def test_business_event_cannot_drop_its_original_work_binding(kind):
         wire.validate_dataflow_record(payload, type_name='WorkerEvent', bounds=bounds())
 
 
-@pytest.mark.parametrize('kind', ['ready', 'idle', 'closed'])
+@pytest.mark.parametrize('kind', ['ready', 'closed'])
 def test_physical_event_keeps_no_invented_work(kind):
     value = make('WorkerEvent', kind=kind)
     assert wire.decode_wire(wire.encode_wire(value, type_name='WorkerEvent', bounds=bounds()),
         type_name='WorkerEvent', bounds=bounds()) == value
     with pytest.raises(d.DataflowError, match='Physical WorkerEvent'):
         replace(value, schema='demiflow.dataflow_event.v4', work_id='b' * 64, assignment_epoch=1)
+
+
+def test_actual_runner_idle_emitter_keeps_frozen_work_through_wire_after_executor_rebind():
+    import threading
+    from types import SimpleNamespace
+    from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+
+    executor = DataflowWorkerExecutor.__new__(DataflowWorkerExecutor)
+    executor.assignment = make('WorkerAssignment', attempt=1)
+    executor._event_sequence = 0
+    executor._control_lock = threading.RLock()
+    original = make('PartitionWork', work_id='b' * 64)
+    replacement = replace(original, work_id='c' * 64)
+    executor._work_binding = (replacement, 2)
+    received = []
+    def deliver(event):
+        raw = wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds())
+        received.append(wire.decode_wire(raw, type_name='WorkerEvent', bounds=bounds()))
+    executor._mailbox = SimpleNamespace(send=deliver)
+    runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+    runner.e, runner._work_binding = executor, (original, 1)
+    # Exercise the real producer helper, including its explicit frozen binding.
+    payload = {'done': False, 'activity_generation': 3, 'source_done': False}
+    runner._send('idle', payload)
+    assert len(received) == 1
+    event = received[0]
+    assert (event.schema, event.work_id, event.assignment_epoch) == (
+        'demiflow.dataflow_event.v4', original.work_id, 1)
+    assert dict(event.payload) == payload
+    assert executor._work_binding == (replacement, 2)
+    # A physical idle observation remains representable without inventing work.
+    physical = executor._event('idle', payload=payload, work_binding=(None, None))
+    deliver(physical)
+    assert received[-1].work_id is None and received[-1].assignment_epoch is None
 
 
 def test_original_physical_journal_subset_and_startup_failure_remain_readable():
