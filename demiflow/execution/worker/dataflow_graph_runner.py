@@ -116,6 +116,71 @@ def _capture_sink_manifests(frozen_outputs, *, services, final, retained_metadat
                 return {sink: services.store.put(chunks, max_bytes=size, media_type=MANIFEST_MEDIA)}
 
 
+class _DeliveryContinuation:
+    """The original input iterator and its real roots across bounded steps."""
+    def __init__(self, runner, command, *, prefetched=None, reservations=None):
+        self.runner, self.command = runner, command
+        self.binding = runner._work_binding
+        self.reservations = reservations
+        self.context = copy_context()
+        self.records = self.borrowed = self.raw = self.record = None
+        self.after_close = None
+        self.decoder_bytes = self.record_bytes = 0
+        self.done = self.closed = False
+        self.iterator = runner._receive_delivery_owned(command, prefetched=prefetched,
+            reservations=reservations, owner=self)
+
+    @property
+    def retained_bytes(self):
+        return (0 if self.closed else 4096 + self.decoder_bytes + self.record_bytes
+                + (0 if self.raw is None else len(self.raw)))
+
+    def close_roots(self):
+        failures = []
+        for name in ('records', 'borrowed'):
+            root = getattr(self, name)
+            if root is not None:
+                try:
+                    root.close()
+                except BaseException as error:
+                    failures.append(error)
+                else:
+                    setattr(self, name, None)
+        if self.records is None:
+            self.raw = self.record = None
+            self.decoder_bytes = self.record_bytes = 0
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup('Original delivery roots have not all closed', failures)
+        if self.after_close is not None:
+            self.after_close()
+            self.after_close = None
+
+    def close(self):
+        if self.closed:
+            return
+        primary = None
+        try:
+            self.context.run(self.iterator.close)
+        except BaseException as error:
+            primary = error
+        try:
+            self.close_roots()
+        except BaseException as cleanup:
+            if primary is None:
+                primary = cleanup
+            else:
+                primary.add_note(f'Original delivery cleanup remains pending: {cleanup!r}')
+        if primary is not None:
+            raise primary
+        if self.reservations is not None:
+            for value in self.reservations:
+                value.release()
+        self.reservations = self.iterator = self.context = self.runner = self.command = None
+        self.closed = True
+
+
 class WorkerGraphRunner:
     _fixed_key_exclusion = None
     _join_probe = None
@@ -319,6 +384,7 @@ class WorkerGraphRunner:
                                     if windows else physical.policy.checkpoint_rows)
         self._peer = executor._peer
         self._read_batch = None
+        self._active_delivery = None
         self._frame_metadata_bytes = None
         self._terminal_rows = 0
         self._terminal_bytes = 0
@@ -908,6 +974,7 @@ class WorkerGraphRunner:
                     or self.e._work_binding != self._work_binding or self._paused or self._storage_pause_id is not None
                     or self._sealed_cut is not None or self._inputs_sealed or self._cut_controls
                     or self.e._cancel_event.is_set() or self._queue or self._replaying_checkpoint
+                    or getattr(self, '_active_delivery', None) is not None
                     or self._direct_context is None
                     or (payload.get('work_id'), payload.get('assignment_epoch')) != (work.work_id, epoch)
                     or not self._step_lock.acquire(blocking=False)):
@@ -1383,6 +1450,7 @@ class WorkerGraphRunner:
             return False
         try:
             if (self._active_finishes or getattr(self, '_delivery_blocks', None)
+                    or getattr(self, '_active_delivery', None) is not None
                     or any(kernel.physical_calls_pending for kernel in self.e._kernels.values())):
                 return False
             self._suspend_storage_readers()
@@ -1421,6 +1489,7 @@ class WorkerGraphRunner:
                 deadline_ms=deadline_ms, drain_only=True, _deadline=deadline)
         self._flush_delivery_blocks(reason='pause')
         if (not self._active_finishes and self._read_batch is None
+                and getattr(self, '_active_delivery', None) is None
                 and not any(kernel.physical_calls_pending for kernel in self.e._kernels.values())):
             self._suspend_storage_readers()
             self._storage_pause_candidate = True
@@ -1492,6 +1561,8 @@ class WorkerGraphRunner:
         return result
 
     def _step_ready(self):
+        if getattr(self, '_active_delivery', None) is not None:
+            return self.step(max_records=1, deadline_ms=50).processed
         commands = self._ready_peer_commands()
         if len(commands) < 2:
             return self.step(max_records=1, deadline_ms=50).processed
@@ -1514,6 +1585,8 @@ class WorkerGraphRunner:
                         break  # A priority close/satisfy command must run first.
                 before = self._read_batch[2]
                 processed += self.step(max_records=1, deadline_ms=50).processed
+                if getattr(self, '_active_delivery', None) is not None:
+                    break
                 if self._read_batch is None or self._read_batch[2] == before:
                     break  # Control arrived between the head check and dequeue.
         finally:
@@ -1675,7 +1748,8 @@ class WorkerGraphRunner:
             try:
                 result = self._step_owned(max_records=max_records, deadline_ms=deadline_ms)
             finally:
-                self._active_command = None
+                delivery = getattr(self, '_active_delivery', None)
+                self._active_command = None if delivery is None else delivery.command
                 self._frame_metadata_bytes = None
             from demiflow.execution.contracts.record_codec import admit_workspace
             self._frame_call(admit_workspace, 0, self.bounds)
@@ -1715,6 +1789,9 @@ class WorkerGraphRunner:
             raise DataflowError('INVALID_CONTRACT', 'step budgets must be positive')
         deadline = time.monotonic() + deadline_ms / 1000
         processed = 0
+        if getattr(self, '_active_delivery', None) is not None:
+            processed = self._advance_delivery(max_records=max_records, deadline=deadline)
+            return WorkerStep(processed, not bool(processed), False, ())
         def remaining():
             return processed < max_records and time.monotonic() < deadline
         # These bodies were published before the pause. Keep their producer
@@ -1838,13 +1915,9 @@ class WorkerGraphRunner:
                 from .source_chunks import receive_source_chunk
                 receive_source_chunk(self, command)
             elif command['kind'] == 'data':
-                from demiflow.execution.worker.checkpoint_window import growth_scope
-                try:
-                    self._receive_data(command, reservations=reservation)
-                finally:
-                    if reservation is not None:
-                        for value in reservation:
-                            value.release()
+                self._start_delivery(command, reservations=reservation)
+                count = self._advance_delivery(max_records=max_records-processed, deadline=deadline)
+                return WorkerStep(processed + count, not bool(processed + count), False, ())
             elif command['kind'] == 'deliver_local':
                 self._deliver_local(command)
             elif command['kind'] == 'finite_input':
@@ -2019,7 +2092,7 @@ class WorkerGraphRunner:
         return WorkerStep(processed=processed, blocked=not bool(processed), end_of_input=done, events=())
 
     def _whole_drained(self):
-        if getattr(self, '_delivery_blocks', None):
+        if getattr(self, '_delivery_blocks', None) or getattr(self, '_active_delivery', None) is not None:
             return False
         if self._work_binding is not None and self._work_binding[0].chunk is not None:
             return (not self.e._cancel_event.is_set() and self._finite_input.chunk_eof
@@ -2335,6 +2408,11 @@ class WorkerGraphRunner:
             if completion_capture is not None:
                 retained += completion_capture.retained
             retained += sum(root.retained_bytes for root in getattr(self, '_capture_cleanup_roots', ()))
+            delivery = getattr(self, '_active_delivery', None)
+            if delivery is not None:
+                retained += delivery.retained_bytes
+                if delivery.record is not None and any(value is delivery.record for value in args):
+                    retained -= delivery.record_bytes
             retained += getattr(self, '_arrow_output_metadata_bytes', 0)
             arrow_records = getattr(self, '_arrow_output_records', ())
             if arrow_records:
@@ -2932,17 +3010,66 @@ class WorkerGraphRunner:
             finally:
                 self._frame_input_hold_bytes = previous_input_hold
 
-    def _receive_delivery(self, command, *, prefetched=None, reservations=None):
-        previous = getattr(self, '_active_input_values', ())
+    def _start_delivery(self, command, *, prefetched=None, reservations=None):
+        if getattr(self, '_active_delivery', None) is not None:
+            raise DataflowError('CAPACITY_PENDING', 'Original delivery still owns its input iterator')
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        try:
+            self._frame_call(admit_workspace, 4096, self.bounds)
+            self._active_delivery = _DeliveryContinuation(self, command,
+                prefetched=prefetched, reservations=reservations)
+        except BaseException:
+            if reservations is not None:
+                for value in reservations:
+                    value.release()
+            raise
         self._active_input_values = (command,)
         self._frame_metadata_bytes = None
-        try:
-            return self._receive_delivery_owned(command, prefetched=prefetched, reservations=reservations)
-        finally:
-            self._active_input_values = previous
-            self._frame_metadata_bytes = None
 
-    def _receive_delivery_owned(self, command, *, prefetched=None, reservations=None):
+    def _advance_delivery(self, *, max_records, deadline):
+        owner = self._active_delivery
+        if self._work_binding != owner.binding or self.e._work_binding != owner.binding:
+            raise DataflowError('FENCED', 'Delivery continuation lost its original work binding')
+        edge = next((edge for edge in self.e._graph.edges
+                     if edge.edge_id == owner.command['edge_id']), None)
+        previous = self._enter_node(edge.consumer) if edge is not None else self._busy_owner
+        processed = 0
+        try:
+            while not owner.done and processed < max_records and time.monotonic() < deadline:
+                self.services.check_stop()
+                try:
+                    processed += owner.context.run(next, owner.iterator)
+                except StopIteration as result:
+                    processed += result.value or 0
+                    owner.done = True
+            if owner.done:
+                owner.close()
+                self._active_delivery = None
+                self._active_input_values = ()
+                self._frame_metadata_bytes = None
+            return processed
+        except BaseException as primary:
+            try:
+                owner.close()
+            except BaseException as cleanup:
+                primary.add_note(f'Original delivery cleanup remains pending: {cleanup!r}')
+            else:
+                self._active_delivery = None
+                self._active_input_values = ()
+                self._frame_metadata_bytes = None
+            raise
+        finally:
+            self._leave_node(previous)
+
+    def _receive_delivery(self, command, *, prefetched=None, reservations=None):
+        # The original direct-call entry remains synchronous. Queued input
+        # uses the same iterator but returns between actual accepted rows.
+        self._start_delivery(command, prefetched=prefetched, reservations=reservations)
+        while self._active_delivery is not None:
+            self._advance_delivery(max_records=self.bounds.max_pending_events,
+                                   deadline=time.monotonic() + self.bounds.timeout_ms / 1000)
+
+    def _receive_delivery_owned(self, command, *, prefetched=None, reservations=None, owner):
         from demiflow.execution.contracts.transport import validate_transfer_payload
         from demiflow.execution.contracts.record_codec import admit_workspace
         payload = {key: value for key, value in command.items()
@@ -2992,10 +3119,11 @@ class WorkerGraphRunner:
                 raise DataflowError('FENCED', 'Original queued material has already entered its callback')
             staged['processing'] = True
             prefetched, release = staged['borrowed'], staged['release']
-        borrowed = prefetched
+        borrowed = owner.borrowed = prefetched
         records = None
         count = 0
         admission_complete = False
+        primary = None
         previous_input_hold = getattr(self, '_frame_input_hold_bytes', 0)
         try:
             if prefetched is not None and staged is None:
@@ -3007,11 +3135,11 @@ class WorkerGraphRunner:
                 batch = self._read_batch
                 if batch is not None and batch[2] < len(batch[0]) and batch[0][batch[2]] is command:
                     release = batch[3][batch[2]]
-                    borrowed = next(batch[1])
+                    borrowed = owner.borrowed = next(batch[1])
                     batch[2] += 1
                     self._frame_metadata_bytes = None
                 else:
-                    borrowed = read_peer(peer, bounds=self.bounds,
+                    borrowed = owner.borrowed = read_peer(peer, bounds=self.bounds,
                         receiver=self._peer.endpoint, transport=self._peer,
                         deadline_ms=self.bounds.timeout_ms, on_released=release.release,
                         requirement=spec.transport_requirement if spec is not None else 'any',
@@ -3020,14 +3148,27 @@ class WorkerGraphRunner:
                 raw = (staged['raw'] if staged is not None else
                     self._frame_call(read_document, artifact, self.services.store,
                         self.bounds, _maximum=self.bounds.max_batch_bytes))
-                records = self._transfer_records(raw, 'record_frames')
+                owner.raw = raw
+                records = owner.records = self._transfer_records(raw, 'record_frames',
+                    body_is_retained=True, owner=owner)
                 if staged is None:
                     release.release()
             else:
                 # Nested direct delivery may alias a native parent. The largest
                 # original live borrow is a safe floor, not another byte charge.
                 self._frame_input_hold_bytes = max(previous_input_hold, borrowed.held_bytes)
-                records = self._transfer_records(borrowed.body, borrowed.format, body_is_retained=True)
+                records = owner.records = self._transfer_records(borrowed.body, borrowed.format,
+                    body_is_retained=True, owner=owner)
+            if staged is not None:
+                def retire_staged():
+                    if borrowed is None:
+                        release.release()
+                        staged['raw'] = None
+                        self._checkpoint_ingress.pop(command['delivery_id'], None)
+                    else:
+                        staged['borrowed'] = None
+                    self._frame_metadata_bytes = None
+                owner.after_close = retire_staged
             self.e._capture_delivery_gap(payload, borrowed)
             if prefetched is None and self._read_batch is None:
                 # The body/capture now owns every physical dependency. This
@@ -3045,6 +3186,11 @@ class WorkerGraphRunner:
             for record in records:
                 if count >= row_count:
                     raise DataflowError('CORRUPT_ARTIFACT', 'Transfer contains excess records')
+                if record.encoded_bytes > encoded_bytes - logical_bytes:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Transfer exceeds its declared logical bytes')
+                owner.record = record
+                owner.record_bytes = self._peer.pending_record_bytes((record,))
+                self._frame_call(admit_workspace, 0, self.bounds)
                 if memory or consumed is None:
                     if reservations is None:
                         self._push(edge.consumer, edge.input_port, record)
@@ -3054,6 +3200,11 @@ class WorkerGraphRunner:
                             self._push(edge.consumer, edge.input_port, record)
                 count += 1
                 logical_bytes += record.encoded_bytes
+                # The last row also verifies the decoder's actual EOF before
+                # returning. Earlier rows retain this exact iterator, body
+                # and checkpoint reservation until the next business step.
+                if count < row_count:
+                    yield 1
             if count != row_count or logical_bytes != encoded_bytes:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Transfer record count/bytes differ from declaration')
             if memory:
@@ -3066,7 +3217,9 @@ class WorkerGraphRunner:
             self._receiver_admission.complete(command)
             admission_complete = True
             release.admit(count)
-        except BaseException as primary:
+            return int(bool(count))
+        except BaseException as error:
+            primary = error
             if count and not admission_complete and (memory or consumed is None):
                 # A failed later callback does not erase the earlier actual
                 # handoffs. Report that prefix without granting admission or
@@ -3079,18 +3232,11 @@ class WorkerGraphRunner:
             raise
         finally:
             try:
-                if records is not None:
-                    records.close()
-                if borrowed is not None:
-                    if staged is not None:
-                        staged['borrowed'] = None
-                    borrowed.close()
-                elif staged is not None:
-                    staged['raw'] = None
-                    raw = None
-                    self._checkpoint_ingress.pop(command['delivery_id'], None)
-                    self._frame_metadata_bytes = None
-                    release.release()
+                owner.close_roots()
+            except BaseException as cleanup:
+                if primary is None or isinstance(primary, GeneratorExit):
+                    raise
+                primary.add_note(f'Original delivery roots remain pending: {cleanup!r}')
             finally:
                 self._frame_input_hold_bytes = previous_input_hold
 
@@ -3242,7 +3388,7 @@ class WorkerGraphRunner:
             for table in (self._checkpoint_input_blocks, self._checkpoint_output_blocks)
             for blocks in table.values() for item in blocks.values())
 
-    def _transfer_records(self, body, format, *, body_is_retained=False):
+    def _transfer_records(self, body, format, *, body_is_retained=False, owner=None):
         if format == 'records':
             yield from body
         elif format == 'buffer_views':
@@ -3279,9 +3425,17 @@ class WorkerGraphRunner:
                 # The outer envelope is no longer needed when decoding its
                 # document. Keep only the original body and actual metadata.
                 del line, match
-                yield self._frame_call(decode_document, raw,
+                record = self._frame_call(decode_document, raw,
                     record_id=metadata['record_id'], sequence=metadata['sequence'],
                     bounds=self.bounds, _frame_retained=body_bytes + metadata_bytes(metadata))
+                if owner is not None:
+                    owner.decoder_bytes = len(raw) + metadata_bytes(metadata)
+                try:
+                    yield record
+                finally:
+                    if owner is not None:
+                        owner.decoder_bytes = 0
+                del record
                 del raw, metadata
                 offset = end + 1
         else:
@@ -4024,6 +4178,13 @@ class WorkerGraphRunner:
                 return False
             return True
 
+        delivery = getattr(self, '_active_delivery', None)
+        if delivery is not None and close(delivery):
+            self._active_delivery = None
+            self._active_input_values = ()
+            self._active_command = None
+            self._frame_input_hold_bytes = 0
+
         # A failed iterator still owns its input readers/spools. Keep those
         # dependencies until its actual close succeeds, while other roots can
         # retire independently. Successful iterators are never closed twice.
@@ -4036,7 +4197,7 @@ class WorkerGraphRunner:
                 setattr(self, name, None)
         if self._join_probe is not None and close(self._join_probe[3]):
             self._join_probe_values = self._join_probe = None
-        if not self._active_finishes:
+        if not self._active_finishes and getattr(self, '_active_delivery', None) is None:
             for name in ('_chunk_output', '_delivery_blocks'):
                 owner = getattr(self, name, None)
                 if owner is not None and close(owner):
@@ -4058,7 +4219,8 @@ class WorkerGraphRunner:
         except BaseException as error:
             failures.append(error)
         terminal = getattr(self, '_terminal_blocks', None)
-        if (not self._active_finishes and not getattr(self, '_terminal_cleanup_closed', False)
+        if (not self._active_finishes and getattr(self, '_active_delivery', None) is None
+                and not getattr(self, '_terminal_cleanup_closed', False)
                 and terminal is not None and close(terminal)):
             # Finite stream cleanup may still query this original terminal's
             # closed metadata. Keep that immutable shell, not another close.

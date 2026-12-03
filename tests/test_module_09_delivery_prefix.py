@@ -36,6 +36,8 @@ def test_original_block_failure_reports_consumed_prefix_without_admission(tmp_pa
         monkeypatch.setattr(runner, '_push', push)
         _send(consumer.worker, command)
         _events(consumer)
+        assert consumer.worker.step(max_records=1, deadline_ms=50).processed == 1
+        assert runner._active_delivery is not None and len(accepted) == 1
         with pytest.raises(ValueError) as error:
             consumer.worker.step(max_records=1, deadline_ms=50)
         assert error.value is primary and len(accepted) == 1

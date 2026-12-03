@@ -621,6 +621,8 @@ def close_capture_cleanup_roots(runner):
 
 def capture_snapshot(runner, command, *, deadline):
     """Called only under the original business step lock; perform no writes."""
+    if getattr(runner, '_active_delivery', None) is not None:
+        raise DataflowError('CAPACITY_PENDING', 'Capture awaits original delivery row iterator')
     close_capture_cleanup_roots(runner)
     captures = []
     try:
