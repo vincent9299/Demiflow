@@ -663,10 +663,45 @@ class DeliveryExchange:
     def snapshot_acks(self):
         return self._acked, self._edge_acks.copy()
 
-    def published(self, sampled_count):
+    def snapshot_ack_summaries(self, *, reserve_retained):
+        """Freeze the original bounded released identities for one real cut.
+
+        The caller's existing control owner admits construction and retention
+        before any tuple/hash copy. The readonly original table includes the
+        full identities; two measured copies also cover the smaller sorted
+        key/fingerprint projection and its bounded hash workspace.
+        """
+        from types import MappingProxyType
+        if not callable(reserve_retained):
+            raise DataflowError('INVALID_CONTRACT', 'ACK summary freeze requires original control admission')
+        reserve_retained(MappingProxyType(self._released_peers), copies=2)
+        return tuple((key, identity(self._released_peers[key])) for key in sorted(self._released_peers))
+
+    def published(self, sampled_count, *, captured_summaries):
         if type(sampled_count) is not int or not 0 <= sampled_count <= self._acked:
             raise DataflowError('INVALID_CONTRACT', 'published ACK count exceeds its original sampled prefix')
+        from ..contracts.dataflow import _sha256
+        if type(captured_summaries) is not tuple or len(captured_summaries) > self._peer_history_limit:
+            raise DataflowError('INVALID_CONTRACT', 'Published ACK summaries exceed their original closed window')
+        previous = None
+        for item in captured_summaries:
+            if type(item) is not tuple or len(item) != 2:
+                raise DataflowError('INVALID_CONTRACT', 'Published ACK summary is not an immutable identity pair')
+            key, fingerprint = item
+            _sha256(key, 'Published original delivery')
+            _sha256(fingerprint, 'Published original summary')
+            if previous is not None and key <= previous:
+                raise DataflowError('INVALID_CONTRACT', 'Published ACK summaries repeat or reorder original identities')
+            previous = key
+        # Validate the complete projection before changing either progress or
+        # summaries. A later ACK, changed binding or live body remains intact.
         self._acked -= sampled_count
+        for key, fingerprint in captured_summaries:
+            summary = self._released_peers.get(key)
+            if key not in self._inflight and summary is not None and identity(summary) == fingerprint:
+                del self._released_peers[key]
+                if self._finite_acks.get(key) == summary[1]:
+                    self._finite_acks.pop(key, None)
 
     def transfer_parked_custody(self, *, image, deliveries, producer, completion, frontier):
         """Transfer only the finished producer's exact, already committed parked records."""
