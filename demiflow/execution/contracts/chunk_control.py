@@ -36,15 +36,18 @@ def _reference(value, media):
 
 def _inline(value, name):
     from .dataflow import thaw_json
-    from .dataflow_codec import _validate_payload, _construct_payload
+    from .dataflow_codec import _validate_payload, _frame_schema
     _fields(value, {'schema', 'type', 'payload'})
-    if value['schema'] != 'demiflow.runtime_wire.v6' or value['type'] != name:
-        _bad('Chunk inline material requires the exact v6 wire type')
+    if (value['type'] != name or type(value['schema']) is not str
+            or value['schema'] not in ('demiflow.runtime_wire.v6', 'demiflow.runtime_wire.v9')):
+        _bad('Chunk inline material requires its original wire schema and type')
     payload = thaw_json(value['payload'])
-    _validate_payload(payload, name)
+    _validate_payload(payload, name, wire_schema=value['schema'])
+    if value['schema'] != _frame_schema(name, payload):
+        _bad('Chunk inline material requires its exact original wire schema')
     if name == 'WorkCompletion' and payload.get('chunk') is None:
         _bad('Chunk completion event cannot carry whole work')
-    return _construct_payload(payload, name)
+    return payload
 
 
 def validate_chunk_event_shape(schema, kind, payload, payload_ref, *, identity=None):
@@ -78,7 +81,7 @@ def validate_chunk_event_shape(schema, kind, payload, payload_ref, *, identity=N
     if name == 'WorkCompletion' and identity is not None:
         for key in ('run_id', 'attempt', 'fence', 'allocation_id', 'boot_id',
                     'plan_revision', 'work_id', 'assignment_epoch'):
-            if getattr(value, key) != identity[key]:
+            if value[key] != identity[key]:
                 _bad('Inline completion differs from the original Worker event identity')
 
 

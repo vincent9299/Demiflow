@@ -1439,6 +1439,7 @@ class PartitionWork:
 WORK_CHUNK_MEDIA = "application/x-demiflow-work-chunk-v1"
 WORK_COMPLETION_MEDIA = "application/x-demiflow-work-completion-v1"
 WORK_COMPLETION_SCHEMA_V2 = 'demiflow.work_completion.v2'
+WORK_COMPLETION_SCHEMA_V3 = 'demiflow.work_completion.v3'
 CUT_CONTRIBUTION_SCHEMA_V7 = 'demiflow.dataflow_cut_contribution.v7'
 RECOVERY_IMAGE_SCHEMA_V7 = 'demiflow.dataflow_recovery_image.v7'
 
@@ -1446,7 +1447,7 @@ RECOVERY_IMAGE_SCHEMA_V7 = 'demiflow.dataflow_recovery_image.v7'
 @dataclass(frozen=True)
 class WorkCompletion:
     """A finished logical work and its held evidence, never a commit receipt."""
-    schema: Literal["demiflow.work_completion.v1", "demiflow.work_completion.v2"]
+    schema: Literal["demiflow.work_completion.v1", "demiflow.work_completion.v2", "demiflow.work_completion.v3"]
     run_id: str
     action_id: str
     attempt: int
@@ -1469,11 +1470,19 @@ class WorkCompletion:
     completion_reason: Literal["source_exhausted", "terminal_satisfied", "chunk_exhausted"]
     chunk: WorkChunk | None = None
     boundary_ref: ArtifactRef | None = None
+    source_window_usage: tuple | None = None
 
     def __post_init__(self):
-        if self.schema not in ("demiflow.work_completion.v1", WORK_COMPLETION_SCHEMA_V2) or (self.chunk is not None and type(self.chunk) is not WorkChunk):
+        if self.schema not in ("demiflow.work_completion.v1", WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3) or (self.chunk is not None and type(self.chunk) is not WorkChunk):
             raise _err("WorkCompletion requires a supported schema and typed chunk")
-        if self.schema == WORK_COMPLETION_SCHEMA_V2:
+        if self.schema == WORK_COMPLETION_SCHEMA_V3:
+            from .execution_shares import freeze_source_window_usage
+            object.__setattr__(self, 'source_window_usage', freeze_source_window_usage(self.source_window_usage))
+        elif self.source_window_usage is not None:
+            raise _err('Historical completion cannot infer source window usage')
+        whole_boundary = (self.schema == WORK_COMPLETION_SCHEMA_V2
+                          or self.schema == WORK_COMPLETION_SCHEMA_V3 and self.chunk is None)
+        if whole_boundary:
             from .local_boundary import COMPLETED_BOUNDARY_MEDIA
             if (self.chunk is not None or type(self.boundary_ref) is not ArtifactRef
                     or self.boundary_ref.media_type != COMPLETED_BOUNDARY_MEDIA):
@@ -1506,7 +1515,7 @@ class WorkCompletion:
         if self.completion_reason == 'source_exhausted' and any(not c.end_of_input for c in self.sources):
             raise _err('Whole source exhaustion requires actual source EOF cursors')
         states = _ref_map(self.operator_states, 'WorkCompletion.operator_states')
-        if states and self.schema != WORK_COMPLETION_SCHEMA_V2:
+        if states and not whole_boundary:
             raise _err('A finished work cannot carry resumable operator state')
         object.__setattr__(self, 'operator_states', states)
         if not isinstance(self.channels, _RuntimeMapping):
@@ -2172,7 +2181,7 @@ def _validate_worker_event_binding(schema, kind, payload):
 
 @dataclass(frozen=True)
 class WorkerEvent:
-    schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5", "demiflow.dataflow_event.v6"]
+    schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5", "demiflow.dataflow_event.v6", "demiflow.dataflow_event.v7"]
     kind: Literal["ready", "work_started", "work_finished", "work_released", "chunk_ready", "progress", "cut", "effect", "artifact", "reserve", "read_action", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
     operation_id: str
     run_id: str
@@ -2189,7 +2198,7 @@ class WorkerEvent:
     assignment_epoch: int | None = None
 
     def __post_init__(self):
-        if self.schema in ("demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5", "demiflow.dataflow_event.v6"):
+        if self.schema in ("demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5", "demiflow.dataflow_event.v6", "demiflow.dataflow_event.v7"):
             _sha256(self.work_id, "WorkerEvent.work_id")
             _int(self.assignment_epoch, "WorkerEvent.assignment_epoch", minimum=1, maximum=CONTROL_INT_MAX)
         elif (self.schema != "demiflow.dataflow_event.v3" or self.work_id is not None
@@ -2198,6 +2207,7 @@ class WorkerEvent:
         from .chunk_control import CHUNK_EVENT_SCHEMA, CHUNK_EVENT_KINDS, validate_chunk_event_shape
         _enum(self.kind, "WorkerEvent.kind",
               {'checkpoint_completed'} if self.schema == 'demiflow.dataflow_event.v6'
+              else {'checkpoint_captured'} if self.schema == 'demiflow.dataflow_event.v7'
               else CHUNK_EVENT_KINDS if self.schema == CHUNK_EVENT_SCHEMA else _EVENT_KINDS)
         _sha256(self.operation_id, "WorkerEvent.operation_id")
         _ident(self.run_id, "WorkerEvent.run_id")

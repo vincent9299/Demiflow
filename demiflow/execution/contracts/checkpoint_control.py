@@ -18,6 +18,7 @@ from .local_boundary import (
 from .checkpoint_kinds import CHECKPOINT_EVENTS
 
 MEMORY_COMPLETED_EVENT_SCHEMA = 'demiflow.dataflow_event.v6'
+SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA = 'demiflow.dataflow_event.v7'
 
 
 def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch, event_schema=None):
@@ -27,6 +28,8 @@ def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch,
     """
     if event_schema == MEMORY_COMPLETED_EVENT_SCHEMA and kind != 'checkpoint_completed':
         raise DataflowError('INVALID_CONTRACT', 'Memory completion schema only carries its completion outcome')
+    if event_schema == SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA and kind != 'checkpoint_captured':
+        raise DataflowError('INVALID_CONTRACT', 'Source capture schema only carries its original stopped usage')
     if kind == 'checkpoint_pressure':
         _digest(work_id)
         _uint(assignment_epoch, positive=True)
@@ -66,8 +69,12 @@ def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch,
         return
     detail = {'checkpoint_captured': 'output_frontier', 'checkpoint_saved': 'contribution_wire',
               'checkpoint_gap_saved': 'gap'}[kind]
-    if not isinstance(payload, Mapping) or set(payload) != {'cut_id', 'capture_id', 'boundary_digest', detail}:
+    extra = {'source_window_usage'} if event_schema == SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA else set()
+    if not isinstance(payload, Mapping) or set(payload) != {'cut_id', 'capture_id', 'boundary_digest', detail} | extra:
         raise DataflowError('INVALID_CONTRACT', 'Checkpoint event has unexpected or missing fields')
+    if extra:
+        from .execution_shares import _validate_source_window_usage
+        _validate_source_window_usage(payload['source_window_usage'], frozen=True)
     _digest(payload['cut_id'])
     _digest(payload['capture_id'])
     _digest(payload['boundary_digest'])
@@ -91,13 +98,16 @@ def decode_checkpoint_captured(event, *, bounds):
     """
     from .dataflow import WorkerEvent
     from .local_boundary import decode_logical_output_frontier
-    if (type(event) is not WorkerEvent or event.schema != 'demiflow.dataflow_event.v4'
+    if (type(event) is not WorkerEvent or event.schema not in ('demiflow.dataflow_event.v4', SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA)
             or event.kind != 'checkpoint_captured' or event.payload_ref is not None):
         raise DataflowError('INVALID_CONTRACT', 'Capture proof requires the original inline work event')
     value = _Budget(bounds, durable=False).copy(event.payload)
     validate_checkpoint_event_shape(event.kind, value, work_id=event.work_id,
-                                    assignment_epoch=event.assignment_epoch)
+                                    assignment_epoch=event.assignment_epoch, event_schema=event.schema)
     value['output_frontier'] = decode_logical_output_frontier(value['output_frontier'], bounds=bounds)
+    if event.schema == SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA:
+        from .execution_shares import decode_source_window_usage
+        value['source_window_usage'] = decode_source_window_usage(value['source_window_usage'], bounds=bounds)
     return _freeze(value)
 
 
