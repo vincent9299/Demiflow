@@ -1108,3 +1108,29 @@ def test_historical_terminal_results_stay_readonly_and_cannot_be_reencoded(kind,
         wire.validate_dataflow_record(payload, type_name='TerminalResult', bounds=bounds())
     assert wire.decode_wire_document(frame, type_name='TerminalResult', bounds=bounds()) == old
     assert raw == saved and json.loads(raw) == frame
+
+
+def test_worker_capture_route_waits_only_for_original_active_work_without_rewriting_cut():
+    from demiflow.execution.contracts.checkpoint_control import (
+        checkpoint_capture_command, decode_checkpoint_capture_command, checkpoint_bundle_members)
+    from test_chunk_contract import chunk, work, done
+    from test_chunk_cut_contract import cut
+    active, completed = work(), work(chunk(1))
+    completion = done(completed.chunk, assignment_epoch=4)
+    request = cut(active, completed,
+        work_assignments={active.work_id: ('allocation', 'boot', 3),
+                          completed.work_id: ('allocation', 'boot', 4)},
+        handoff_completions={completed.work_id: completion})
+    original = wire.encode_wire(request, type_name='CutRequest', bounds=bounds())
+    raw = checkpoint_capture_command(request, capture_id='a' * 64, role='business',
+        work_id=active.work_id, assignment_epoch=3, deadline_ms=1000, gap_binding=None, bounds=bounds())
+    command = decode_checkpoint_capture_command(raw, bounds=bounds())
+    assert checkpoint_bundle_members(command, bounds=bounds()) == {active.work_id: 3}
+    assert wire.encode_wire(command.cut, type_name='CutRequest', bounds=bounds()) == original
+    assert command.cut.handoff_completions[completed.work_id] == completion
+    with pytest.raises(d.DataflowError, match='Driver saver'):
+        checkpoint_bundle_members(replace(command, work_id=completed.work_id, assignment_epoch=4), bounds=bounds())
+    with pytest.raises(d.DataflowError, match='original work assignment'):
+        checkpoint_bundle_members(replace(command, assignment_epoch=4), bounds=bounds())
+    with pytest.raises(d.DataflowError, match='original decoded command'):
+        checkpoint_bundle_members(command, bounds=None)
