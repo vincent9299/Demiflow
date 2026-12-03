@@ -912,7 +912,7 @@ def seal_dataflow(action: RunAction, graph: DataflowGraph, physical: PhysicalDat
 
 # -- D013 -----------------------------------------------------------------
 def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _reader=None,
-                  _max_carrier_bytes=None, _deadline=None):
+                  _max_carrier_bytes=None, _deadline=None, _read_budget=None):
     identifier(action_id)
     if _max_carrier_bytes is not None and (type(_max_carrier_bytes) is not int or _max_carrier_bytes <= 0):
         raise DataflowError('INVALID_CONTRACT', 'Invalid carrier read budget')
@@ -932,7 +932,11 @@ def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _re
 
     def read_fact(method, *args):
         check_read()
-        result = method(*args)
+        if _read_budget is None:
+            result = method(*args)
+        else:
+            result = method(*args, bounds=_read_budget.remaining_bounds())
+            _read_budget.retain(result)
         check_read()
         return result
 
@@ -984,7 +988,10 @@ def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _re
         raise DataflowError("INCOMPATIBLE_HISTORY",
                             "Historical action schema " + str(schema)
                             + " is not a v3 sealed dataflow")
-    _validate_seal_marker(facts)
+    if _read_budget is None:
+        _validate_seal_marker(facts)
+    else:
+        _read_budget.validate(_validate_seal_marker, facts)
     run_identity = read_fact(journal.recovery_identity)
     if type(run_identity) is not dict or facts['run_id'] != run_identity.get('run_id'):
         raise DataflowError('CORRUPT_ARTIFACT', 'Sealed run differs from its original journal')
@@ -998,14 +1005,25 @@ def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _re
     if facts.get("action_id") != action_id:
         raise DataflowError("INVALID_CONTRACT", "Sealed action differs from the requested action")
     logical_ref = artifact_reference_from_fields(facts["logical_ref"])
-    graph = decode_wire(_read_bytes(store, logical_ref, max_bytes=bounds.max_control_bytes,
-                                    media_type=GRAPH_MEDIA),
-                        type_name="DataflowGraph", bounds=bounds)
-    check_read()
     physical_ref = artifact_reference_from_fields(facts["physical_ref"])
-    physical = decode_wire(_read_bytes(store, physical_ref, max_bytes=bounds.max_control_bytes,
-                                       media_type=PHYSICAL_MEDIA),
-                           type_name="PhysicalDataflow", bounds=bounds)
+    if _read_budget is None:
+        graph = decode_wire(_read_bytes(store, logical_ref, max_bytes=bounds.max_control_bytes,
+                                        media_type=GRAPH_MEDIA),
+                            type_name="DataflowGraph", bounds=bounds)
+        check_read()
+        physical = decode_wire(_read_bytes(store, physical_ref, max_bytes=bounds.max_control_bytes,
+                                           media_type=PHYSICAL_MEDIA),
+                               type_name="PhysicalDataflow", bounds=bounds)
+    else:
+        graph = _read_budget.read_wire(store, logical_ref, media_type=GRAPH_MEDIA,
+                                       type_name='DataflowGraph')
+        _read_budget.retain(graph)
+        physical = _read_budget.read_wire(store, physical_ref, media_type=PHYSICAL_MEDIA,
+                                          type_name='PhysicalDataflow')
+        _read_budget.retain(physical)
+        # Digest and membership validation create transient projections while
+        # both original decoded plans and journal facts are still retained.
+        _read_budget.check(4 * _read_budget.measure((graph, physical)))
     verify_fit_membership(facts, graph)
     if compute_graph_digest(graph) != facts["graph_digest"]:
         raise DataflowError("CORRUPT_ARTIFACT", "Sealed graph digest differs")
@@ -1032,7 +1050,10 @@ def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _re
                              identity_bridge_ref=identity_bridge_ref, source_refs=source_refs,
                              constants_ref=constants_ref)
     check_read()
-    _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds)
+    if _read_budget is not None:
+        _read_budget.retain(sealed)
+    _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds,
+                              _read_budget=_read_budget)
     check_read()
     return graph, physical, sealed
 
@@ -1213,7 +1234,7 @@ def verify_fit_membership(marker, graph):
         raise DataflowError("CORRUPT_ARTIFACT", "seal marker differs from original fit occurrences")
 
 
-def _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds):
+def _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds, *, _read_budget=None):
     if graph.action_id != action_id:
         raise DataflowError("CODE_MISMATCH", "Sealed action differs from assignment")
     if graph.dag_id != compute_graph_digest(graph):
@@ -1226,30 +1247,55 @@ def _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds)
     programs = tuple(node.program_ref for node in (*graph.nodes, *graph.jobs) if node.program_ref is not None)
     if programs != sealed.programs or physical.constants_ref != sealed.constants_ref:
         raise DataflowError("CORRUPT_ARTIFACT", "Sealed program/constants membership differs")
-    _verify_constants_graph(read_execution_constants(sealed.constants_ref, store=store, bounds=bounds), graph)
+    from contextlib import nullcontext
+
+    def read_json(ref, media, *, max_bytes=None):
+        maximum = bounds.max_control_bytes if max_bytes is None else min(bounds.max_control_bytes, max_bytes)
+        if _read_budget is None:
+            return _read_json(store, ref, max_bytes=maximum, media_type=media)
+        return _read_budget.read_json(store, ref, max_bytes=maximum, media_type=media)
+
+    def holding(value):
+        return nullcontext() if _read_budget is None else _read_budget.holding(value)
+
+    def validate(callback, *args, **kwargs):
+        if _read_budget is None:
+            return callback(*args, **kwargs)
+        return _read_budget.validate(callback, *args, **kwargs)
+
+    constants = read_json(sealed.constants_ref, CONSTANTS_MEDIA, max_bytes=bounds.max_state_bytes)
+    with holding(constants):
+        validate(_validate_execution_constants, constants)
+        validate(_verify_constants_graph, constants, graph)
+    del constants
     if tuple(s.manifest_ref for s in physical.sources if s.manifest_ref is not None) != sealed.source_refs:
         raise DataflowError("CORRUPT_ARTIFACT", "Sealed source membership differs")
-    pin = _read_json(store, sealed.code_pin_ref, max_bytes=bounds.max_control_bytes,
-                     media_type=CODE_PIN_MEDIA)
-    sealed_material_refs(pin, media_type=CODE_PIN_MEDIA, bounds=bounds)
-    expected = {node.occurrence_id for node in (*graph.nodes, *graph.jobs) if node.program_ref is not None}
-    if (pin.get("schema") != CODE_PIN_SCHEMA or pin.get("action_id") != action_id
-            or type(pin.get("programs")) is not dict or set(pin["programs"]) != expected):
-        raise DataflowError("CODE_MISMATCH", "Code-pin manifest membership differs")
-    for node in (*graph.nodes, *graph.jobs):
-        if node.program_ref is None:
-            continue
-        manifest = _read_json(store, node.program_ref, max_bytes=bounds.max_control_bytes,
-                              media_type=PROGRAM_MEDIA)
-        sealed_material_refs(manifest, media_type=PROGRAM_MEDIA, bounds=bounds)
-        _verify_node_program_manifest(node, manifest, expected_pin=pin['programs'][node.occurrence_id])
-    bridge = _read_json(store, sealed.identity_bridge_ref, max_bytes=bounds.max_control_bytes,
-                        media_type=BRIDGE_MEDIA)
-    sealed_material_refs(bridge, media_type=BRIDGE_MEDIA, bounds=bounds)
-    _verify_history_bridge(bridge, graph, {'plan_id': physical.plan_id})
-    for ref in (*programs, *sealed.source_refs, sealed.constants_ref):
-        if not store.inspect(ref):
-            raise DataflowError("CORRUPT_ARTIFACT", "Sealed artifact is absent")
+    pin = read_json(sealed.code_pin_ref, CODE_PIN_MEDIA)
+    with holding(pin):
+        validate(sealed_material_refs, pin, media_type=CODE_PIN_MEDIA, bounds=bounds)
+        expected = {node.occurrence_id for node in (*graph.nodes, *graph.jobs) if node.program_ref is not None}
+        with holding(expected):
+            if (pin.get("schema") != CODE_PIN_SCHEMA or pin.get("action_id") != action_id
+                    or type(pin.get("programs")) is not dict or set(pin["programs"]) != expected):
+                raise DataflowError("CODE_MISMATCH", "Code-pin manifest membership differs")
+        del expected
+        for node in (*graph.nodes, *graph.jobs):
+            if node.program_ref is None:
+                continue
+            manifest = read_json(node.program_ref, PROGRAM_MEDIA)
+            with holding(manifest):
+                validate(sealed_material_refs, manifest, media_type=PROGRAM_MEDIA, bounds=bounds)
+                validate(_verify_node_program_manifest, node, manifest,
+                         expected_pin=pin['programs'][node.occurrence_id])
+            del manifest
+        bridge = read_json(sealed.identity_bridge_ref, BRIDGE_MEDIA)
+        with holding(bridge):
+            validate(sealed_material_refs, bridge, media_type=BRIDGE_MEDIA, bounds=bounds)
+            validate(_verify_history_bridge, bridge, graph, {'plan_id': physical.plan_id})
+        del bridge
+        for ref in (*programs, *sealed.source_refs, sealed.constants_ref):
+            if not store.inspect(ref):
+                raise DataflowError("CORRUPT_ARTIFACT", "Sealed artifact is absent")
     return pin
 
 

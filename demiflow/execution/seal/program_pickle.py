@@ -83,7 +83,7 @@ def load_payload(chunks, *, store, payload_ref, bounds):
     @contextmanager
     def material():
         check_deadline()
-        if store._readonly:
+        if store.readonly:
             from demiflow.resources.capacity import allocation_temporary_file
             with allocation_temporary_file(max_bytes=maximum, max_io_bytes=window, store=store,
                                            deadline_ms=bounds.timeout_ms) as stream:

@@ -96,24 +96,53 @@ def _load_sealed_v3(directory, action_id, marker, *, _reader=None, _max_carrier_
         store.close()
 
 
-def load_execution_plan(directory, action_id, *, _max_carrier_bytes=None):
-    """Load the current sealed execution for checkpoint authorities, never history."""
+def load_execution_plan(directory, action_id, *, _max_carrier_bytes=None,
+                        bounds=None, deadline=None):
+    """Authenticate the original execution within the caller's remaining bounds.
+
+    Explicit bounds cover journal facts, concurrent decoded plans and nested
+    validation workspaces. Deadline is one absolute monotonic cutoff, never
+    renewed between carriers. Neither parameter grants execution authority.
+    Omitting bounds preserves the original independent reader's limits.
+    """
     from demiflow.execution.seal.plan import load_dataflow, _validate_seal_marker, _SEAL_KEY
     from demiflow.execution.contracts.dataflow_codec import decode_history_reference
     from demiflow.execution.storage.objects import readonly_run_store
     from demiflow.execution.journal.run_reader import _ReadonlyJournal
+    from dataclasses import fields
+    from demiflow.execution.contracts.dataflow import Bounds
+    from demiflow.execution.contracts.dataflow_codec import _check_bounds
+    from .read_budget import SealReadBudget
     _check_action_id(action_id)
     if _max_carrier_bytes is not None and (type(_max_carrier_bytes) is not int or _max_carrier_bytes <= 0):
         raise DataflowError('INVALID_CONTRACT', 'Invalid carrier read budget')
-    reader = _ReadonlyJournal(directory)
-    facts = reader.source_binding(action_id + _SEAL_KEY)
-    _validate_seal_marker(facts)
+    read_bounds = sealed_read_bounds()
+    budget = None
+    if bounds is not None:
+        _check_bounds(bounds)
+        read_bounds = Bounds(**{field.name: min(getattr(read_bounds, field.name), getattr(bounds, field.name))
+                                for field in fields(Bounds)})
+    # Validate even the default caller's explicit deadline before journal I/O.
+    checked = SealReadBudget(read_bounds, deadline=deadline, max_carrier_bytes=_max_carrier_bytes)
+    if bounds is not None:
+        budget = checked
+    reader = _ReadonlyJournal(directory, deadline=deadline)
+    checked.check()
+    facts = (reader.source_binding(action_id + _SEAL_KEY) if budget is None else
+             reader.source_binding(action_id + _SEAL_KEY, bounds=budget.remaining_bounds()))
+    checked.check()
+    if budget is None:
+        _validate_seal_marker(facts)
+    else:
+        budget.retain(facts)
+        budget.validate(_validate_seal_marker, facts)
     ref = decode_history_reference(facts['physical_ref'], 'physical_ref')
-    bounds = sealed_read_bounds()
-    store = readonly_run_store(directory, store_id=ref.store_id, bounds=bounds)
+    store = readonly_run_store(directory, store_id=ref.store_id, bounds=read_bounds)
     try:
         graph, physical, sealed = load_dataflow(Path(directory), action_id, store=store,
-            bounds=bounds, _reader=reader, _max_carrier_bytes=_max_carrier_bytes)
+            bounds=read_bounds, _reader=reader, _max_carrier_bytes=_max_carrier_bytes,
+            _deadline=deadline, _read_budget=budget)
+        checked.check()
         return dict(facts=facts, graph=graph, physical=physical, sealed=sealed)
     finally:
         store.close()
@@ -211,10 +240,14 @@ def _load_bindings_v3(directory, action_id, sealed_plan):
     from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields as _ref_json
     graph, physical, sealed = sealed_plan["graph"], sealed_plan["physical"], sealed_plan["sealed"]
     from demiflow.execution.storage.objects import readonly_run_store
-    store = readonly_run_store(directory, store_id=sealed.physical_ref.store_id, bounds=sealed_read_bounds())
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    bounds = sealed_read_bounds()
+    retained = owned_control_memory(sealed_plan, maximum=bounds.max_resident_bytes)
+    store = readonly_run_store(directory, store_id=sealed.physical_ref.store_id, bounds=bounds)
     ref = sealed.identity_bridge_ref
     try:
-        doc = _store_read_json(store, ref, max_bytes=MAX_BINDINGS_BYTES)
+        doc = _store_read_json(store, ref, max_bytes=MAX_BINDINGS_BYTES, bounds=bounds,
+                              resident_bytes=bounds.max_resident_bytes, retained=retained)
     finally:
         store.close()
     _require(doc.get("action_id") == action_id,

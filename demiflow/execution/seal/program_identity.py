@@ -171,6 +171,20 @@ def _function_source_hash(filename):
     return hashlib.sha256(source).hexdigest()
 
 
+def _identity_fields(value):
+    """Keep the original eight-field identity of an exact whole Lance target."""
+    from demiflow.lance.model import LanceWriteSpec
+    for field in fields(value):
+        if field.name in {'runtime_contract', 'label'}:
+            continue
+        if field.name == '_execution_token' and type(value).__module__ == 'demiflow.data.plan':
+            continue
+        if (type(value) is LanceWriteSpec and field.name == 'commit_scope'
+                and value.commit_scope == 'whole'):
+            continue
+        yield field
+
+
 def describe(value, depth=0):
     if depth > 32:
         raise RecoveryContractError("Plan identity exceeds depth budget")
@@ -297,8 +311,7 @@ def describe(value, depth=0):
         # Runtime validators/observation coordinates are not semantic parameters.
         return {"type": type(value).__module__ + "." + type(value).__qualname__,
                 "fields": {f.name: describe(getattr(value, f.name), depth + 1)
-                           for f in fields(value) if f.name not in {"runtime_contract", "label"}
-                           and not (f.name == '_execution_token' and type(value).__module__ == 'demiflow.data.plan')}}
+                           for f in _identity_fields(value)}}
     native = getattr(value, "recovery_identity", None)
     if callable(native):
         return {"native": describe(type(value), depth + 1), "declaration": native()}
@@ -608,9 +621,7 @@ def literal_source_digest(value, *, max_bytes=256 * 1024**2):
             # The canonical wrapper has fields before type. Its wrapper is not
             # another semantic depth level in the existing describe function.
             emit(b'{"fields":{', sink)
-            members = sorted(f.name for f in fields(item)
-                             if f.name not in {'runtime_contract', 'label'}
-                             and not (f.name == '_execution_token' and type(item).__module__ == 'demiflow.data.plan'))
+            members = sorted(f.name for f in _identity_fields(item))
             for index, name in enumerate(members):
                 if index:
                     emit(b',', sink)

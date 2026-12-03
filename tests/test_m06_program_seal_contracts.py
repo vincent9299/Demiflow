@@ -294,6 +294,7 @@ def test_legacy_seal_keeps_original_bytes_and_honors_carrier_budget(tmp_path, le
 def test_legacy_carrier_read_stops_on_original_deadline_or_reader_cancel(
         tmp_path, legacy_seal_writer, monkeypatch, failure):
     from pathlib import Path
+    from demiflow.execution.seal import sealed_plans
     from test_sealed_execution_bindings import _sealed, chain_fixture
     from demiflow.execution.seal.sealed_plans import load_sealed_plan
     from demiflow.execution.journal.run_reader import _ReadonlyJournal
@@ -302,41 +303,35 @@ def test_legacy_carrier_read_stops_on_original_deadline_or_reader_cancel(
     reader = _ReadonlyJournal(original.root)
     facts = reader.source_binding(original.action_id + '-sealed-plan')
     logical = original.root / facts['logical_dag_ref']['path']
-    physical = original.root / facts['physical_plan_ref']['path']
     instant = [time.monotonic()]
     deadline = instant[0] + 10
     cancelled = False
     opened = []
-    open_file = Path.open
+    read_carrier = sealed_plans.read_plan_artifact
 
-    class OriginalRead:
-        def __init__(self, stream):
-            self.stream = stream
-        def __enter__(self):
-            return self
-        def __exit__(self, *_):
-            self.stream.close()
-        def read(self, size):
-            nonlocal cancelled
-            value = self.stream.read(size)
-            assert size <= 65536, 'historical carrier must use bounded chunks'
-            if failure == 'deadline':
-                instant[0] = deadline
-            else:
-                cancelled = True
-            return value
-
-    def open_then_expire(path, *args, **kwargs):
-        stream = open_file(path, *args, **kwargs)
-        if path in (logical, physical):
-            opened.append(path)
-        return OriginalRead(stream) if path == logical else stream
+    def expire_within_original_read(directory, ref, **kwargs):
+        # Fault the declared reader callback, not M14's choice of Path.open
+        # versus no-follow os.open descriptors. Keep the real reader running.
+        opened.append(Path(directory) / ref['path'])
+        check = kwargs['check_read']
+        checks = 0
+        def while_reading():
+            nonlocal checks, cancelled
+            checks += 1
+            if checks == 2:
+                if failure == 'deadline':
+                    instant[0] = deadline
+                else:
+                    cancelled = True
+            check()
+        kwargs['check_read'] = while_reading
+        return read_carrier(directory, ref, **kwargs)
 
     def check_read():
         if cancelled:
             raise DataflowError('CANCELLED', 'original history reader cancelled')
 
-    monkeypatch.setattr(Path, 'open', open_then_expire)
+    monkeypatch.setattr(sealed_plans, 'read_plan_artifact', expire_within_original_read)
     monkeypatch.setattr(time, 'monotonic', lambda: instant[0])
     monkeypatch.setattr(reader, 'check_read', check_read)
     with pytest.raises(DataflowError) as error:
