@@ -107,15 +107,19 @@ def capture_predict(capture, operation, holdout, path):
     spec, batch = predict_batch_operation(operation)
     identity = _callable_code_identity(spec)
     kernel, _ = validate_predict_declaration(operation, bounds=capture.bounds, batch=batch)
+    configuration = _plain(kernel.configuration)
+    # Cardinality is a distinct proof. A fixed predictor batch does not become
+    # row-local, replay-equivalent or reusable merely because it preserves N.
+    configuration['execution_contract']['output_cardinality'] = (
+        'one' if predictor.output_cardinality == 'one_to_one' else 'unknown')
     branches = []
     for step in operation.steps:
         facts = {"predict_step": step, "predict_inputs": _plain(operation.inputs),
                  "predict_parameters": _plain(operation.parameters),
                  "predict_input_schema": prediction_columns(operation.inputs, predictor.input_schema),
                  "predict_model_format": recipe.model_format,
-                 "predict_output_schema": _plain(predictor.output_schema),
-                 "predict_output_cardinality": predictor.output_cardinality}
-        member = replace(kernel, configuration={**_plain(kernel.configuration), **facts}, mergeable=False)
+                 "predict_output_schema": _plain(predictor.output_schema)}
+        member = replace(kernel, configuration={**configuration, **facts}, mergeable=False)
         index = capture._add_node("transform", member, _plain(member.configuration), {}, identity, None)
         if operation._execution_token is not None:
             # All selected steps belong to the same public declaration. The

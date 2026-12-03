@@ -23,8 +23,9 @@ A key reaches a node from exactly one of these writers, in the order they run:
 
 ``configuration_findings`` and ``report_configuration`` remain report-only
 diagnostic APIs. New compilation also rejects the explicitly qualified rules
-below, through the same scan. Other findings still warn. Budget probes and the
-two historical declaration rechecks only report; sealed graphs are not checked
+below, through the same scan. Static schema compilation enforces these same
+structural rules. Other findings still warn. The two historical declaration
+rechecks only report; sealed graphs are not checked
 retroactively. Purpose is an internal call-site token, never a DTO/config field.
 
 The key names owned by other modules (``publication_workspace``,
@@ -623,8 +624,9 @@ def report_configuration_stage(nodes, connections, *, action_id, stage, edge_cou
 
     Connections are occurrence pairs, including at stages with private integer
     edge indices. No intermediate public graph, digest or configuration copy is
-    needed. Probes and historical declaration rechecks retain warning semantics.
+    needed. Only historical declaration rechecks retain warning semantics.
     """
     _check_purpose(_purpose)
     _report(_scan(nodes, connections, stage=stage), action_id=action_id, stage=stage,
-            node_count=len(nodes), edge_count=edge_count, collect_all=False, _reject=_purpose is _NEW)
+            node_count=len(nodes), edge_count=edge_count, collect_all=False,
+            _reject=_purpose is _NEW or _purpose is _SCHEMA_ONLY)

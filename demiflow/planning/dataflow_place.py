@@ -138,10 +138,27 @@ def _independent_row_work(node):
             and kernel.effect in ('pure', 'replayable_external'))
 
 
+def _partitioned_key_work(node):
+    """Independent keyed owners require the same explicit hash contract on every input.
+
+    A partition or key state label alone is not proof: unknown input placement,
+    global order and a shared semantic lifetime all keep a single owner.
+    """
+    facts = node.kernel.configuration.get('execution_contract', {})
+    requirements = tuple(facts.get('input_distribution', {}).values())
+    return (bool(requirements) and all(port['kind'] == 'hash' for port in requirements)
+            and len({(port['key_encoding_version'], port['partition_function'], len(port['keys']))
+                     for port in requirements}) == 1
+            and facts.get('state_ownership') in ('none', 'partition', 'key')
+            and facts.get('instance_scope') == 'work'
+            and not node.kernel.configuration.get('ordered_output', False)
+            and node.kernel.effect == 'pure')
+
+
 def _replica_bounds(node, partitions: int, policy: RuntimePolicy) -> tuple[int, int, int]:
     kernel = node.kernel
     if node.kind != 'source':
-        if not _independent_row_work(node):
+        if not (_independent_row_work(node) or _partitioned_key_work(node)):
             return 1, 1, 1
     elif kernel.state != 'none' or kernel.effect != 'pure' or _is_multi_input(node):
         return 1, 1, 1
@@ -163,7 +180,8 @@ def partition_stages(
         node = nodes[occ]
         kernel = node.kernel
         stage_id = "stage-" + occ
-        count = partitions
+        count = partitions if (node.kind == 'source' or _independent_row_work(node)
+                               or _partitioned_key_work(node)) else 1
         # A sealed thread_attempt borrows the authenticated driver's live
         # declaration, not a second independent resident state owner. Keep the
         # original profile (including its function image allowance), input,
@@ -230,7 +248,7 @@ def partition_stages(
         stages.append(StageSpec(
             stage_id=stage_id,
             occurrences=(occ,),
-            partitions=_partition_ids(stage_id, count if _independent_row_work(node) else replica_target),
+            partitions=_partition_ids(stage_id, count),
             profile=profile,
             replica_min=replica_min,
             replica_target=replica_target,
@@ -263,6 +281,11 @@ def _fusible(a: StageSpec, b: StageSpec, node_a, node_b) -> bool:
     for node in (node_a, node_b):
         kernel = node.kernel
         if kernel.effect != "pure" or kernel.state != "none" or not kernel.mergeable:
+            return False
+        facts = kernel.configuration.get('execution_contract', {})
+        if (not _independent_row_work(node) or facts.get('instance_scope') != 'work'
+                or any(port.requirement != 'incremental' or port.ordering != 'none'
+                       for port in kernel.inputs)):
             return False
         if node.kind in {"source", "terminal"} or _is_multi_input(node):
             return False
@@ -368,6 +391,16 @@ def _input_port(node, port_name: str):
 def _routing(node, input_port="main"):
     kind = node.kernel.kind
     config = node.kernel.configuration
+    requirement = config.get('execution_contract', {}).get('input_distribution', {}).get(input_port)
+    if requirement is not None:
+        if requirement['kind'] == 'range':
+            raise _error('UNSUPPORTED_CAPABILITY', 'Range partition execution is not implemented')
+        if requirement['kind'] == 'hash':
+            return 'hash', tuple(requirement['keys'])
+        if requirement['kind'] == 'round_robin':
+            return 'rebalance', ()
+        if requirement['kind'] == 'single':
+            return 'forward', ()
     if kind == "broadcast":
         return "broadcast", ()
     if kind in {"join", "reduce", "groups", "repartition", "repartition_hash"}:
@@ -1058,17 +1091,14 @@ def _refine_source_partitions(
         if count > bounds.max_partitions:
             raise _error("BUDGET_EXCEEDED", "source splits exceed max_partitions", source_id=source_occ)
         node = next(n for n in graph.nodes if n.occurrence_id == source_occ)
-        logical = min(count, width or count)
-        replica_min, replica_target, replica_max = _replica_bounds(node, logical, policy)
-        snapshot = sources[source_occ]
-        # Fixed finite split cursors permit temporal work on this stage.
-        # External leases and attempt-only readers retain their existing layout.
-        may_cycle_splits = (snapshot.finite and snapshot.replay in {'seek', 'durable_spool'}
-                            and node.kernel.state == 'none' and node.kernel.effect == 'pure'
-                            and not _is_multi_input(node))
+        replica_min, replica_target, replica_max = _replica_bounds(node, count, policy)
+        if width is not None:
+            replica_target, replica_max = min(replica_target, width), min(replica_max, width)
+        # Every original split keeps a logical bucket. Width only limits live
+        # readers; residency proves whether all required consumers can advance.
         refined.append(replace(
             stage,
-            partitions=_partition_ids(stage.stage_id, logical if may_cycle_splits else replica_target),
+            partitions=_partition_ids(stage.stage_id, count),
             replica_min=replica_min,
             replica_target=replica_target,
             replica_max=replica_max,
@@ -1350,7 +1380,7 @@ def _parked_edges(physical):
 
 
 def _narrower_source_plan(graph, snapshots, splits, selected, arguments):
-    """Read a source with fewer partitions rather than park stages that could stream together.
+    """Read a source with fewer simultaneous readers while preserving every bucket.
 
     Only consulted when the full-width selection parked an edge or found no
     layout. Each narrower width (halving) is a fresh selection by the same
@@ -2051,15 +2081,20 @@ def batch_carrier(graph, physical):
     terminal = next(node for node in graph.nodes if node.kind == 'terminal')
     writes = [node for node in graph.nodes if node.kernel.kind == 'WriteOp']
     graph_write = terminal.kernel.kind == 'run' and bool(writes)
+    # The finite aggregate reader already consumes original Arrow Records via
+    # its bounded cache and emits a new ordinary row. Collectors after that
+    # boundary measure the result, never the source carrier's size estimate.
+    aggregate = (terminal.kernel.kind in {'run', 'take', 'take_all', 'materialize', 'iter_rows', 'iter_batches'}
+                 and any(node.kernel.kind == 'AggregateOp' for node in graph.nodes))
     # Retired write_lance/count terminals are not current consumers (their
     # confirmed history is only inspected, never executed through a carrier).
-    if not graph_write and terminal.kernel.kind not in ('materialize', 'iter_rows'):
+    if not graph_write and not aggregate and terminal.kernel.kind not in ('materialize', 'iter_rows'):
         # size_bytes/summary and bounded collectors retain their original exact
         # row accounting. The carrier estimate is a resource bound, not a new
         # public measurement of a row's serialized size.
         return None
     mapped_arrow = terminal.kernel.configuration.get('input_carrier') == 'mapped_arrow.v1'
-    if any(node.kind not in ('source', 'terminal') and node.kernel.kind != 'LimitOp'
+    if any(node.kind not in ('source', 'terminal') and node.kernel.kind not in ('LimitOp', 'AggregateOp')
            and not (mapped_arrow and node.kernel.kind == 'MapBatchesOp')
            # An ordinary write barrier publishes through 12/13, then forwards
            # the same Records. Target type is irrelevant to carrier selection.
