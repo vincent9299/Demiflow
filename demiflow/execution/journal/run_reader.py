@@ -1278,11 +1278,14 @@ class _ReadonlyJournal:
         return iter_execution_commits(action_id, through_sequence=through_sequence,
             connection=self._connection, read_commit=self.execution_commit, error=RunReadError)
 
-    def latest_execution_commit(self, action_id, *, confirmed=False):
+    def latest_execution_commit(self, action_id, *, include_pending: bool = True):
+        """Excluding pending still admits prepared, unconfirmed original facts."""
+        if type(include_pending) is not bool:
+            raise RunReadError('Invalid include_pending', code='invalid_request')
         with self._connection() as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commits'").fetchone():
                 return None
-            row = db.execute('SELECT commit_id FROM runtime_commits WHERE action_id=?' + (" AND status!='pending'" if confirmed else '') + ' ORDER BY sequence DESC LIMIT 1', (action_id,)).fetchone()
+            row = db.execute('SELECT commit_id FROM runtime_commits WHERE action_id=?' + (" AND status!='pending'" if not include_pending else '') + ' ORDER BY sequence DESC LIMIT 1', (action_id,)).fetchone()
             return self._commit(db, row[0]) if row else None
 
     def execution_commits(self, action_id):

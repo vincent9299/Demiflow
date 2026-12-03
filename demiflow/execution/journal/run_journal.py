@@ -1249,6 +1249,22 @@ class RunJournal:
             complete_chunk(self, db, scope_id=allocation_scope_id, context=chunk_context, origin=origin,
                            owner=owner, ref=ref, operation_id=operation_id)
 
+    def closure_scope(self, ref, *, owner):
+        """Read the exact complete owner's recorded scope; absence is not None."""
+        from dataclasses import asdict
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.contracts.recovery_contract import document, identifier
+        digest, store_id, key = self._artifact_ref_key(ref)
+        identifier(owner)
+        expected = document(asdict(ref))
+        with self._connection() as db:
+            rows = db.execute('SELECT substr(CAST(root_document AS BLOB),1,8193),status,allocation_scope_id '
+                'FROM runtime_artifact_closures WHERE store_id=? AND digest=? AND key=? AND owner=? LIMIT 2',
+                (store_id, digest, key, owner)).fetchall()
+        if len(rows) != 1 or rows[0][:2] != (expected, 'complete'):
+            raise DataflowError('FENCED', 'Closure scope requires its exact complete original owner and root')
+        return rows[0][2]
+
     def retire_artifact_scope(self, fence, allocation_scope_id, *, owner, transfer_operation_id, binding=None):
         """Retire only the original producer after complete takeover or actual cleanup."""
         from demiflow.execution.journal.chunk_custody import retire
@@ -1366,6 +1382,50 @@ class RunJournal:
             if row[0] != pin_operation_id:
                 raise RecoveryContractError('Materialized release does not own the original pin')
             self._release_direct_artifact_pin(db, (digest, store_id, key, owner))
+
+    def release_materialized_closure_owner(self, ref, *, owner, retain_operation_id):
+        """Retire one original driver handle's closure after execution has ended.
+
+        The exact retained root and operation are the capability. This path has
+        no worker RPC, publication, storage refund or physical deletion power.
+        """
+        from dataclasses import asdict
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.contracts.recovery_contract import document, identifier, identity
+        from demiflow.execution.journal.chunk_scopes import has_owner
+        digest, store_id, key = self._artifact_ref_key(ref)
+        identifier(owner)
+        identifier(retain_operation_id)
+        root = document(asdict(ref)).decode()
+        release = identity(['materialized-closure-release-v1', retain_operation_id, owner, asdict(ref)])
+        while True:
+            with self._transaction() as db:
+                row = db.execute('SELECT root_document,worker_origin,status,release_operation_id,'
+                    'pending_commit_id,recovery_role FROM runtime_artifact_closures '
+                    'WHERE operation_id=? AND store_id=? AND digest=? AND key=? AND owner=?',
+                    (retain_operation_id, store_id, digest, key, owner)).fetchone()
+                if (row is None or row[0] != root or row[1] is not None
+                        or row[3] not in (None, release) or row[4:] != (None, None)):
+                    raise DataflowError('FENCED', 'Materialized closure release lacks its original driver capability')
+                if row[2] == 'released':
+                    return
+                if row[2] not in ('complete', 'releasing'):
+                    raise DataflowError('UNKNOWN_EFFECT', 'Incomplete materialized closure remains held')
+                db.execute("UPDATE runtime_artifact_closures SET status='releasing',release_operation_id=? "
+                           'WHERE operation_id=?', (release, retain_operation_id))
+                page = db.execute('SELECT digest,store_id,key,owner FROM runtime_artifact_closure_members '
+                    'WHERE operation_id=? ORDER BY store_id,digest,key LIMIT 64', (retain_operation_id,)).fetchall()
+                for member in page:
+                    db.execute('DELETE FROM runtime_artifact_closure_members WHERE operation_id=? '
+                               'AND digest=? AND store_id=? AND key=? AND owner=?', (retain_operation_id, *member))
+                    if not has_owner(db, member):
+                        db.execute('DELETE FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=? '
+                            'AND direct=0 AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closure_members '
+                            'WHERE digest=? AND store_id=? AND key=? AND owner=?)', (*member, *member))
+                if len(page) < 64:
+                    db.execute("UPDATE runtime_artifact_closures SET status='released' WHERE operation_id=?",
+                               (retain_operation_id,))
+                    return
 
     def artifact_owners(self, ref, *, limit, cursor=None):
         """Bounded keyset page of pins for one ref; a failed page raises, never empty."""
@@ -2125,10 +2185,13 @@ class RunJournal:
                     intent=json.loads(row[3]), prepared=json.loads(row[4]) if row[4] else None,
                     receipts=receipts)
 
-    def latest_execution_commit(self, action_id, *, confirmed=False):
+    def latest_execution_commit(self, action_id, *, include_pending: bool = True):
+        """Latest original commit; excluding pending does not imply an ACK."""
+        if type(include_pending) is not bool:
+            raise ValueError('include_pending must be a bool')
         with self._connection() as db:
             sql = 'SELECT commit_id FROM runtime_commits WHERE action_id=?'
-            if confirmed:
+            if not include_pending:
                 sql += " AND status!='pending'"
             row = db.execute(sql + ' ORDER BY sequence DESC LIMIT 1', (action_id,)).fetchone()
             return self._execution_commit(db, row[0]) if row else None
