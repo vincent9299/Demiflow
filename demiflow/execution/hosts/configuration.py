@@ -553,6 +553,53 @@ def verify_external_content_domain(host, *, declaration, challenge_ref, store, b
         challenge_digest=challenge_ref.sha256, namespace_digest=namespace, durable=True)
 
 
+def _publication_observer(store, *, deadline):
+    """Identify the current participant without manufacturing an executable host."""
+    from .store_capabilities import collector_host_id
+    from .domain_probe import _OriginalCollectorProbe
+    from ..seal.program_identity import platform_identity
+    binding = store.reclamation_binding
+    actual = collector_host_id(binding, deadline=deadline)
+    descriptor = HostDescriptor(host_id=actual, provider=binding['root_identity']['provider_id'],
+        runtime_revision=platform_identity(), store_domains=(store.store_id,),
+        logical_resources={}, isolation_capabilities=())
+    return _OriginalCollectorProbe(descriptor, binding)
+
+
+def verify_external_publication_domain(*, declaration, challenge_ref, store, bounds, deadline, provider=None):
+    """Prove this actual Driver can read the originally declared persistent root.
+
+    The original artifact binding identifies the participant only. The nonce,
+    full content read and namespace proof belong to the external store itself.
+    """
+    observer = _publication_observer(store, deadline=deadline)
+    return verify_external_content_domain(observer, declaration=declaration,
+        challenge_ref=challenge_ref, store=store, bounds=bounds, deadline=deadline, provider=provider)
+
+
+def verify_owned_content_domain(*, resource, store, bounds, deadline, provider=None):
+    """Observe the actual Driver and one registered run object's physical root.
+
+    No new nonce is written: the original charged owner marker is inspected.
+    Registration, typed material ownership and reclamation remain with 14/15.
+    """
+    import hashlib
+    from .domain_probe import _check_collector_probe, remaining
+    from .store_capabilities import owned_content_namespace
+    from ..storage.object_resources import owner_bytes
+    from ..contracts.record_codec import admit_workspace
+    observer = _publication_observer(store, deadline=deadline)
+    admit_workspace(8192, bounds)
+    # Root + marker remain open while a second no-follow walk checks the path.
+    with store.file_slots(4):
+        namespace = owned_content_namespace(resource, deadline=deadline)
+    _check_collector_probe(observer, store, deadline=deadline)
+    remaining(deadline)
+    return DomainProof(host_id=observer.host_id, store_id=resource['root_id'],
+        challenge_digest=hashlib.sha256(owner_bytes(resource)).hexdigest(),
+        namespace_digest=namespace, durable=True)
+
+
 def resolve_data_location(ref: "ArtifactRef", *, host: "HostDescriptor", store: "ArtifactStore") -> DataLocation:
     identifier(ref.digest)
     if store.store_id not in host.store_domains:
