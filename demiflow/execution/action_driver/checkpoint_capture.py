@@ -33,6 +33,7 @@ class CaptureRound:
         self.registrations, self.captured, self.saved, self.released = {}, {}, set(), set()
         self.boundary_digests = {}
         self.completed = {}
+        self.inline_completed = {}
         self.completion_frontiers = dict(getattr(execution._restore_image, 'completed_work', {}))
         self.completion_frontiers.update(completed)
         self.sent = set()
@@ -108,6 +109,7 @@ class CaptureRound:
         self.registered.add(anchor)
         for key, ref in completed.items():
             if type(ref) is not ArtifactRef:
+                self.inline_completed[key] = ref
                 continue
             value = e._checkpoint.contribute_completion(self.cut.cut_id, ref)
             e._contributions[value.participant_id] = value
@@ -145,11 +147,17 @@ class CaptureRound:
         for work_id in self.groups:
             members = self.groups[work_id]
             dependencies = set().union(*(self.downstream[key] for key in members))
-            if (work_id in self.captured or work_id in self.saved or work_id in self.sent
-                    or not dependencies <= self.captured.keys() | self.saved):
+            if not dependencies <= self.captured.keys() | self.saved:
                 continue
             self._register(work_id)
+            for key in members:
+                if key in self.inline_completed and key not in self.saved:
+                    e._start_completed_save(self.registrations[key], self.inline_completed[key])
+            if any(key in self.inline_completed and key not in self.saved for key in members):
+                continue
             if set(members) <= self.saved:
+                continue
+            if work_id in self.captured or work_id in self.saved or work_id in self.sent:
                 continue
             if work_id not in self.sent:
                 registration = self.registrations[work_id]
@@ -162,6 +170,15 @@ class CaptureRound:
             # Independent partitions are dispatched in this same original
             # control turn. Only a real downstream capture blocks its producer;
             # an unrelated slow capture or background save is not a barrier.
+
+    def completed_saved(self, work_id, contribution):
+        """Adopt only the original driver's material save after actual exit."""
+        if (work_id not in self.inline_completed or contribution.work_id != work_id
+                or contribution.cut_id != self.cut.cut_id):
+            raise DataflowError('FENCED', 'Completed material save changed its original local capture')
+        self.execution._contributions[contribution.participant_id] = contribution
+        self.saved.add(work_id)
+        self.released.add(work_id)
 
     def observe(self, event):
         e = self.execution

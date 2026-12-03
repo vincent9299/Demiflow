@@ -248,7 +248,7 @@ def register_input(ex, work, lease, epoch):
     block, = work.input_refs
     spec, = (spec for spec in receiver._assignment.inputs if spec.chunk_domain_id == work.chunk.domain_id)
     payload = dict(delivery_id=block.block_id, producer_partition=partition, target_partition=work.partition_id,
-        edge_id=spec.edge_id, route_epoch=spec.route_epoch, block=transfer_document(block),
+        edge_id=spec.edge_id, route_epoch=spec.route_epoch, block=transfer_document(block, bounds=ex._bounds),
         first_route_sequence=0 if block.row_count else None, last_route_sequence=block.row_count - 1 if block.row_count else None)
     ex._exchange.route(payload, spec, producer, {work.partition_id: receiver}, parking=False,
         bounds=ex._bounds, dispatch=False, producer_work=(producer_work, producer_epoch),
@@ -564,7 +564,8 @@ def _retire_confirmed_durable(ex, domain_id):
             return
         entry = state['retained'][position]
         _, members = wanted[scope]
-        ex._scheduler.complete_phase(commit_id=image.commit_id, completed_work_ids=members)
+        released = tuple(key for key in members if key in ex._scheduler.released_work_ids)
+        ex._scheduler.complete_phase(commit_id=image.commit_id, completed_work_ids=released)
         for key in members:
             work = ex._works.pop(key)
             ex._pending_completions.pop(key, None)
