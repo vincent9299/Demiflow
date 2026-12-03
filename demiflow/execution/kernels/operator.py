@@ -157,6 +157,34 @@ def _segment_rows(services: RuntimeServices) -> int:
     return 8192
 
 
+def finite_spool_windows(spec: KernelSpec, *, bounds, memory_bytes: int):
+    """Partition one original working grant across finite inputs and execution.
+
+    ``memory_bytes`` excludes the existing task-load and resident-instance
+    owners. Each actual finite port receives ``port_bytes``; the two recovery
+    ports retain separate reservations because their hook is discovered at
+    instance startup. Codec and native state/output execution use the remaining
+    named windows. The result allocates no resource and authorizes no spill.
+    """
+    from types import MappingProxyType
+    from demiflow.execution.contracts.dataflow import Bounds
+    if (type(spec) is not KernelSpec or type(bounds) is not Bounds
+            or type(memory_bytes) is not int or not 0 < memory_bytes <= CONTROL_INT_MAX):
+        raise _err('INVALID_CONTRACT', 'Finite spool needs its original positive working grant')
+    if len(spec.inputs) > bounds.max_nodes:
+        raise _err('BUDGET_EXCEEDED', 'Finite spool port membership exceeds its original bound')
+    ports = sum(port.requirement == 'finite_complete' or spec.kind == 'union' for port in spec.inputs)
+    available = min(memory_bytes, bounds.max_resident_bytes)
+    codec = min(bounds.max_batch_bytes, available // 4)
+    retained = (available - codec) // 2
+    execution = available - codec - retained
+    per_port = retained // (ports + 2)
+    if min(codec, execution, per_port) <= 0:
+        raise _err('RESOURCE_INFEASIBLE', 'Finite input, codec and execution cannot fit the original grant')
+    return MappingProxyType(dict(port_bytes=per_port, recovery_input_bytes=per_port,
+        recovery_output_bytes=per_port, codec_bytes=codec, execution_bytes=execution))
+
+
 def _resolve_instance(spec: KernelSpec, services: RuntimeServices, *, declaration=None) -> Any:
     key = spec.configuration.get("program")
     if key is None and spec.implementation_ref is not None:
