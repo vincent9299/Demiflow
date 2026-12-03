@@ -130,6 +130,7 @@ class DataflowWorkerExecutor:
         self._output_specs: tuple = ()
         self._kernel_specs: dict = {}
         self._node_specs: dict = {}
+        self._snapshot_by_source: dict = {}
         self._programs: dict = {}
         self._graph = None
         self._physical = None
@@ -334,7 +335,6 @@ class DataflowWorkerExecutor:
                 for snapshot in physical.sources:
                     snapshots.setdefault(snapshot.source_id, snapshot)
                 self._instance_services = self._services = self._services.with_source_snapshots(snapshots)
-                self._prepare_factories(assignment, graph, physical)
                 self._prepare_execution_slots(assignment, graph)
                 self._prepare_transport(assignment)
             except BaseException:
@@ -476,9 +476,16 @@ class DataflowWorkerExecutor:
         from dataclasses import replace
         from demiflow.execution.contracts.dataflow import thaw_json
 
+        work = self._services.work
+        if (work is None or self._work_binding != (work, self._services.assignment_epoch)
+                or self._state != 'starting'):
+            raise _dataflow_error('FENCED', 'Kernel factories require the original starting work')
+        stage = next((stage for stage in assignment.stages if stage.stage_id == work.stage_id), None)
+        if stage is None or work.partition_id not in stage.partitions:
+            raise _dataflow_error('FENCED', 'Kernel factories exceed the original work stage')
         if bool(graph.jobs) != (assignment.model_bindings is not None):
             raise _dataflow_error("INVALID_CONTRACT", "worker assignment version differs from sealed graph")
-        assigned = {occ: stage for stage in assignment.stages for occ in stage.occurrences}
+        assigned = dict.fromkeys(stage.occurrences, stage)
         node_specs = {}
         constants = self._services.constants.get('constants', {})
         for node in graph.nodes:
@@ -500,11 +507,19 @@ class DataflowWorkerExecutor:
                     config[field] = list(binding['column_binding'])
                     node = replace(node, kernel=replace(spec, configuration=config))
                 node_specs[node.occurrence_id] = node
-        if not node_specs:
-            raise _dataflow_error("INVALID_CONTRACT", "no assigned occurrences found in graph")
+        if not node_specs or node_specs.keys() != assigned.keys():
+            raise _dataflow_error("INVALID_CONTRACT", "work stage occurrences differ from the sealed graph")
+        source_ids = {split.source_id for split in self._work_source_splits}
+        snapshots = self._instance_services.source_snapshots
+        if not source_ids <= snapshots.keys():
+            raise _dataflow_error('SOURCE_CHANGED', 'Work source lacks its original pinned snapshot')
         self._node_specs = node_specs
         self._kernel_specs = {occ: node.kernel for occ, node in node_specs.items()}
-        self._snapshot_by_source = {snap.source_id: snap for snap in physical.sources}
+        self._snapshot_by_source = {source: snapshots[source] for source in source_ids}
+        incoming = {edge.edge_id for edge in graph.edges if edge.consumer in node_specs}
+        outgoing = {edge.edge_id for edge in graph.edges if edge.producer in node_specs}
+        self._input_specs = tuple(spec for spec in assignment.inputs if spec.edge_id in incoming)
+        self._output_specs = tuple(spec for spec in assignment.outputs if spec.edge_id in outgoing)
 
     def _source_splits_for_work(self, work):
         assignment = self.assignment
@@ -877,6 +892,7 @@ class DataflowWorkerExecutor:
                 alignment=alignment, deadline_ms=deadline_ms)
         self._services = parent.with_work(work, assignment_epoch=epoch, journal=journal, store=store,
                                           processes=processes, output_buffer=output_buffer)
+        self._prepare_factories(self.assignment, self._graph, self._physical)
         if self._execution_slots is not None:
             self._execution_ports[(work.work_id, epoch)] = journal
             self._execution_slots.bind_work(work, assignment_epoch=epoch)
@@ -1590,6 +1606,11 @@ class DataflowWorkerExecutor:
             self._restored_source_frontier = None
             self._restored_checkpoint_deliveries = frozenset()
             self._work_source_splits = ()
+            self._node_specs = {}
+            self._kernel_specs = {}
+            self._snapshot_by_source = {}
+            self._input_specs = tuple(self.assignment.inputs)
+            self._output_specs = tuple(self.assignment.outputs)
             self._work_restore_ref = None
             self._work_started_event = None
             self._effect_refs.clear()
