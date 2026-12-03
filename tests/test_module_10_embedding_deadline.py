@@ -72,6 +72,53 @@ async def test_private_response_record_does_not_enable_unrequested_timestamps(se
         await value.aclose()
 
 
+@pytest.mark.asyncio
+async def test_private_reservation_precedes_actual_http_admission(server, tmp_path):
+    value = actor(server, sqlite_journal={'path': str(tmp_path / 'admission.sqlite')})
+    await value.astart()
+    reserve = value._journal.reserve
+    admission = []
+    def record(request):
+        admission.append((value.request_gate.active, value.request_gate.admitted))
+        return reserve(request)
+    value._journal.reserve = record
+    try:
+        await value([{'text': 'one'}])
+        assert admission == [(0, 0)]
+        assert value.request_gate.admitted == len(server['bodies']) == 1
+        assert value.request_gate.active == 0
+    finally:
+        await value.aclose()
+
+
+@pytest.mark.asyncio
+async def test_standalone_embedding_uses_actual_service_selection(server):
+    from dataclasses import replace
+    from contextlib import asynccontextmanager
+    from demiflow.services.contracts import ServiceSelection
+    value = actor(server)
+    value.model = replace(value.model, base_url='http://127.0.0.1:1')
+    await value.astart()
+    selections = []
+    class Owner:
+        async def ensure_ready(self): pass
+        async def aclose(self): pass
+        @asynccontextmanager
+        async def request_slot(self):
+            selections.append('enter')
+            try:
+                yield ServiceSelection(server['model'].base_url, 'actual-replica')
+            finally:
+                selections.append('closed')
+    value._owner = Owner()
+    try:
+        assert (await value([{'text': 'selected'}]))[0]['embedding'] is not None
+        assert len(server['bodies']) == 1 and selections == ['enter', 'closed']
+        assert value.request_gate.active == 0
+    finally:
+        await value.aclose()
+
+
 def test_actual_attempt_reuses_one_clock_for_control_and_optional_diagnostic(monkeypatch):
     from demiflow.execution.operator_bindings import request_diagnostics as diagnostics
     ticks = iter((10, 40))

@@ -133,12 +133,23 @@ class EmbeddingActor:
     async def _http_stream(self, encoded, *, deadline, elapsed=None):
         url = self.model.base_url.rstrip('/') + '/embeddings'
         if self._request_sender is None:
+            from contextlib import nullcontext
             from demiflow.execution.operator_bindings.request_diagnostics import request_sample
-            with request_sample(self._diagnostics, elapsed=elapsed) as sample:
-                async with self._client.stream('POST', url, content=encoded) as response:
-                    sample.status(response.status_code)
-                    yield response
-            return
+            while True:
+                await self.request_gate.wait_ready(deadline=deadline)
+                slot = service_request_slot(self._owner) if self._owner is not None else nullcontext(None)
+                async with slot as selection:
+                    # A service member may have awaited. Recheck local capacity
+                    # without holding its slot while waiting for another request.
+                    async with self.request_gate.try_enter(deadline=deadline) as admitted:
+                        if not admitted:
+                            continue
+                        endpoint = selection.endpoint.rstrip('/') + '/embeddings' if selection else url
+                        with request_sample(self._diagnostics, elapsed=elapsed) as sample:
+                            async with self._client.stream('POST', endpoint, content=encoded) as response:
+                                sample.status(response.status_code)
+                                yield response
+                        return
         async with self._request_sender.stream(self._client, 'POST', url, content=encoded,
                 timeout=self.options['timeout_s'], observations=self._diagnostics, sample_rows=1,
                 gate=self.request_gate, elapsed=elapsed,
@@ -184,9 +195,7 @@ class EmbeddingActor:
                 await self._owner.ensure_ready()
             if native is not None:
                 native.action.context.check_stop()
-            from contextlib import nullcontext
-            admission = self.request_gate.enter() if self._request_sender is None else nullcontext()
-            async with self._request_slots, admission:
+            async with self._request_slots:
                 if native is not None:
                     # The reservation covers reserve through fresh send/persist;
                     # the run journal applies it in the same savepoint as intent.
@@ -257,11 +266,7 @@ class EmbeddingActor:
         if self._native_recovery is not None:
             self._native_recovery.action.context.check_stop()
         try:
-            if self._request_sender is None and self._owner is not None:
-                async with service_request_slot(self._owner):
-                    status, raw = await self._http(encoded, deadline=deadline, elapsed=elapsed_sink)
-            else:
-                status, raw = await self._http(encoded, deadline=deadline, elapsed=elapsed_sink)
+            status, raw = await self._http(encoded, deadline=deadline, elapsed=elapsed_sink)
             record = await self._io(response_record, status, raw,
                                     _response=True)
         except BaseException as error:
