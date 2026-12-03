@@ -14,7 +14,7 @@ from demiflow.execution.contracts.execution_shares import (
     encode_execution_share_payload, encode_execution_share_reply, execution_cohort_id,
     decode_worker_execution_share_notice, encode_worker_execution_share_notice,
 )
-from demiflow.execution.contracts.request_shares import ShareWait
+from demiflow.execution.contracts.request_shares import ShareWait, RequestShareReturn, request_control_value
 from test_runtime_v3_c import bounds, make, sha
 
 
@@ -85,11 +85,15 @@ def test_live_binding_and_slots_are_not_wire_credentials():
 
 
 def test_execution_progress_changes_plan_identity_without_reinterpreting_old_plans():
-    old = make('PhysicalDataflow')
+    old = make('PhysicalDataflow', schema='demiflow.physical_dataflow.v3')
     old_frame = json.loads(encode_wire(old, type_name='PhysicalDataflow', bounds=bounds()))
     assert 'execution_progress' not in old_frame['payload']['residency']
     assert 'chunk_policies' not in old_frame['payload']
-    assert decode_wire(json.dumps(old_frame).encode(), type_name='PhysicalDataflow', bounds=bounds()) == old
+    old_raw = json.dumps(old_frame).encode()
+    with pytest.raises(DataflowError, match='INCOMPATIBLE_HISTORY'):
+        decode_wire(old_raw, type_name='PhysicalDataflow', bounds=bounds())
+    # Published-byte identity checks use the original writer fixtures in
+    # test_physical_history_projection; a current factory is not an old writer.
     minimum = {'cohort': {'node-a': 1, 'node-b': 1}}
     progress = replace(old.residency, execution_progress=minimum)
     current = replace(old, schema='demiflow.physical_dataflow.v5', residency=progress)
@@ -136,7 +140,11 @@ def test_old_request_return_and_new_execution_events_keep_distinct_shapes():
     # The request protocol already returns by original grant without an occurrence.
     returned = make('WorkerEvent', schema='demiflow.dataflow_event.v4',
                     kind='request_share_return', work_id=sha('work'), assignment_epoch=2,
-                    payload={'occurrence_id': None, 'command': {}})
+                    payload={'occurrence_id': None, 'command': request_control_value(
+                        RequestShareReturn('sender', 1, '2', '1', 1, False))})
+    with pytest.raises(DataflowError):
+        encode_wire(replace(returned, payload={'occurrence_id': None, 'command': {}}),
+                    type_name='WorkerEvent', bounds=bounds())
     assert decode_wire(encode_wire(returned, type_name='WorkerEvent', bounds=bounds()),
                        type_name='WorkerEvent', bounds=bounds()) == returned
     request = ExecutionShareRequest('declaration', 1, '1', 1)

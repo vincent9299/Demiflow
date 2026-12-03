@@ -745,24 +745,76 @@ class BlockPartition:
             raise _err("BlockPartition.index must be below count")
 
 
+@dataclass(frozen=True)
+class ExternalContent:
+    """A typed material dependency; actual access and custody belong to 14.
+
+    The original URI/digest and DomainProof describe content and observed
+    reachability. They do not authenticate a provider or prove a physical
+    incarnation. No I/O or secret/provider resolution occurs in this value.
+    """
+    kind: str
+    provider: str
+    store_id: str
+    object_ref: Mapping[str, str]
+    size_bytes: int
+    domain: DomainProof
+    retention: str
+
+    def __post_init__(self):
+        from urllib.parse import urlsplit
+        if type(self.kind) is not str or self.kind != 'external_content':
+            raise _err('ExternalContent requires its explicit kind')
+        _ident(self.provider, 'ExternalContent.provider')
+        _ident(self.store_id, 'ExternalContent.store_id')
+        if not isinstance(self.object_ref, _RuntimeMapping) or set(self.object_ref) != {'uri', 'sha256'}:
+            raise _err('ExternalContent.object_ref requires only uri and sha256')
+        uri = _text(self.object_ref['uri'], 'ExternalContent.object_ref.uri', max_len=4096)
+        if any(ord(char) < 32 or ord(char) == 127 for char in uri):
+            raise _err('ExternalContent URI contains control characters')
+        try:
+            if not urlsplit(uri).scheme:
+                raise ValueError('missing scheme')
+        except ValueError as exc:
+            raise _err('ExternalContent URI requires an explicit valid scheme') from exc
+        _sha256(self.object_ref['sha256'], 'ExternalContent.object_ref.sha256')
+        object.__setattr__(self, 'object_ref', MappingProxyType(dict(self.object_ref)))
+        _int(self.size_bytes, 'ExternalContent.size_bytes', maximum=CONTROL_INT_MAX)
+        if (type(self.domain) is not DomainProof or not self.domain.durable
+                or self.domain.store_id != self.store_id):
+            raise _err('ExternalContent requires its original durable store domain')
+        _enum(self.retention, 'ExternalContent.retention', {'provider_persistent', 'engine_owned'})
+
+    def __hash__(self):
+        # Equality includes every field. This smaller hash is only a bounded
+        # in-process collection key and never a content/permission identity.
+        return hash((self.provider, self.store_id, self.object_ref['uri'], self.object_ref['sha256']))
+
+
 MAX_RECORD_MATERIAL_REFS = 64
 
 
 def validate_record_material_refs(refs):
-    """The native artifact subset of the material sidecar."""
+    """Closed material dependencies, without granting access or retention."""
     if type(refs) is not tuple:
-        raise _err("Record.material_refs must be a tuple of ArtifactRef")
+        raise _err('Record.material_refs must be a tuple of material references')
     if len(refs) > MAX_RECORD_MATERIAL_REFS:
-        raise _budget_err("Record.material_refs exceeds its reference budget")
+        raise _budget_err('Record.material_refs exceeds its reference budget')
     seen = {}
     for ref in refs:
-        if type(ref) is not ArtifactRef or ref.key != ref.digest:
-            raise _err("Record.material_refs requires content-addressed ArtifactRef")
-        previous = seen.setdefault((ref.store_id, ref.digest), ref.size_bytes)
+        if type(ref) is ArtifactRef and ref.key == ref.digest:
+            key = ('artifact', ref.store_id, ref.digest)
+        elif type(ref) is ExternalContent:
+            domain = ref.domain
+            key = ('external', ref.provider, ref.store_id, ref.object_ref['uri'], ref.object_ref['sha256'],
+                   domain.host_id, domain.namespace_digest, domain.challenge_digest, ref.retention)
+        else:
+            raise _err('Record.material_refs requires content-addressed ArtifactRef or exact ExternalContent')
+        previous = seen.setdefault(key, ref.size_bytes)
         if previous != ref.size_bytes:
-            raise _err("Record.material_refs has conflicting artifact sizes")
+            raise _err('Record.material_refs has conflicting material sizes')
     if len(set(refs)) != len(refs):
-        raise _err("Record.material_refs contains duplicate references")
+        raise _err('Record.material_refs contains duplicate references')
     return refs
 
 
@@ -770,7 +822,7 @@ def validate_record_material_refs(refs):
 class MaterialOutput:
     """In-process result from an adapter with a sealed material-output capability."""
     value: object
-    material_refs: tuple[ArtifactRef, ...] = ()
+    material_refs: tuple[ArtifactRef | ExternalContent, ...] = ()
 
     def __post_init__(self):
         validate_record_material_refs(self.material_refs)
@@ -803,7 +855,7 @@ class Record:
     sequence: int
     schema_ref: ArtifactRef | None = None
     block_partition: BlockPartition | None = None
-    material_refs: tuple[ArtifactRef, ...] = ()
+    material_refs: tuple[ArtifactRef | ExternalContent, ...] = ()
     _transport_hold: object | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):

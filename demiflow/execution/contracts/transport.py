@@ -47,6 +47,25 @@ def _choices(value, label, choices):
         _fail(label + ' must be a nonempty unique capability tuple')
 
 
+def _validate_endpoint_fields(value):
+    if (value['allocation_id'] is None) == (value['controller_id'] is None):
+        _fail('transport endpoint requires exactly one worker/controller identity')
+    for name in ('allocation_id', 'controller_id', 'sharing_domain'):
+        if value[name] is not None:
+            _text(value[name], 'TransportEndpoint.' + name)
+    for name in ('boot_id', 'host_id', 'process_key'):
+        _text(value[name], 'TransportEndpoint.' + name)
+    for name, choices in (('carriers', CARRIERS), ('formats', FORMATS)):
+        members = value[name]
+        if type(members) not in (tuple, list) or len(members) > len(choices):
+            _fail('transport capability must be a bounded array')
+        _choices(tuple(members), 'TransportEndpoint.' + name, choices)
+    if 'shm' in value['carriers'] and value['sharing_domain'] is None:
+        _fail('shared transport requires an observed sharing domain')
+    if tuple(value['formats']) == ('records',) and not set(value['carriers']) <= {'local_ref', 'local_channel'}:
+        _fail('records-only endpoints cannot advertise network/shared buffers')
+
+
 @dataclass(frozen=True)
 class TransportEndpoint:
     """Observed physical identity; capability offers do not authorize a reader."""
@@ -61,20 +80,9 @@ class TransportEndpoint:
     formats: tuple[str, ...]
 
     def __post_init__(self):
-        if (self.allocation_id is None) == (self.controller_id is None):
-            _fail('transport endpoint requires exactly one worker/controller identity')
-        for name in ('allocation_id', 'controller_id', 'sharing_domain'):
-            value = getattr(self, name)
-            if value is not None:
-                _text(value, 'TransportEndpoint.' + name)
-        for name in ('boot_id', 'host_id', 'process_key'):
-            _text(getattr(self, name), 'TransportEndpoint.' + name)
-        _choices(self.carriers, 'TransportEndpoint.carriers', CARRIERS)
-        _choices(self.formats, 'TransportEndpoint.formats', FORMATS)
-        if 'shm' in self.carriers and self.sharing_domain is None:
-            _fail('shared transport requires an observed sharing domain')
-        if self.formats == ('records',) and not set(self.carriers) <= {'local_ref', 'local_channel'}:
-            _fail('records-only endpoints cannot advertise network/shared buffers')
+        if type(self.carriers) is not tuple or type(self.formats) is not tuple:
+            _fail('TransportEndpoint capabilities must be immutable tuples')
+        _validate_endpoint_fields(vars(self))
 
     @property
     def identity(self):
@@ -104,12 +112,21 @@ def endpoint_from_document(value):
 
 
 def validate_peer_locator(value, *, row_count=None):
+    """Return the observed producer after validating its original locator."""
+    producer = _validate_peer_locator_document(value, row_count=row_count)
+    return endpoint_from_document(producer)
+
+
+def _validate_peer_locator_document(value, *, row_count=None):
     """Check a peer v2 description without trusting its address or opening it."""
     if not isinstance(value, Mapping) or set(value) != _PEER_FIELDS:
         _fail('peer locator must use the complete v2 closed fields')
     if value['schema'] != 'demiflow.peer.v2':
         _fail('unsupported peer locator schema')
-    producer = endpoint_from_document(value['producer'])
+    producer = value['producer']
+    if not isinstance(producer, Mapping) or set(producer) != _ENDPOINT_FIELDS:
+        _fail('transport endpoint has unexpected fields')
+    _validate_endpoint_fields(producer)
     if type(value['key']) is not str or re.fullmatch('[0-9a-f]{32}', value['key']) is None:
         _fail('peer locator requires an opaque 128-bit key')
     if type(value['format']) is not str or value['format'] not in FORMATS:
@@ -118,7 +135,7 @@ def validate_peer_locator(value, *, row_count=None):
     if type(offers) not in (list, tuple):
         _fail('peer offers must be an array')
     _choices(tuple(offers), 'peer.offers', CARRIERS)
-    if not set(offers) <= set(producer.carriers) or value['format'] not in producer.formats:
+    if not set(offers) <= set(producer['carriers']) or value['format'] not in producer['formats']:
         _fail('peer representation exceeds producer capabilities')
     for field in ('bytes', 'body_bytes'):
         _integer(value[field], 'peer.' + field)

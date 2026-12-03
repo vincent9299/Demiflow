@@ -66,6 +66,9 @@ def aref(key: str | None = None) -> d.ArtifactRef:
 
 
 _WIRE_OVERRIDE = {
+    'QuotaLimit': {'concurrency': 1},
+    'QuotaRule': {'selector': {'account': 'account'}},
+    'RequestResourceDeclaration': {'credential_header': 'Authorization', 'credential_prefix': 'Bearer '},
     'QuotaGrant': {'concurrency': 1},
     'RequestShareReturn': {'return_rate': True},
     'ExecutionShareReclaim': {'dimensions': ('concurrency',)},
@@ -95,6 +98,18 @@ def _min(spec):
     kind = spec[0]
     if kind in ('share_ident', 'share_target'):
         return 'id0'
+    if kind == 'rate_period':
+        return 1.0
+    if kind == 'request_scope':
+        return 'run'
+    if kind == 'blank_text':
+        return ''
+    if kind in ('opt_secret', 'request_proxy', 'share_pairs', 'share_adaptive'):
+        return None
+    if kind in ('share_dtomap', 'share_membership', 'share_strmap'):
+        return {}
+    if kind == 'request_origins':
+        return ()
     if kind == 'share_sequence':
         return '1'
     if kind == 'share_holder':

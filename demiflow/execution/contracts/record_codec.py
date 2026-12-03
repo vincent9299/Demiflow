@@ -19,7 +19,7 @@ import math
 import sys
 import re
 from collections.abc import Mapping
-from demiflow.execution.contracts.dataflow import ArtifactRef, BlockPartition, MAX_RECORD_MATERIAL_REFS, Record, _FrozenRowList, _FrozenRowSet, thaw_record_value, validate_record_material_refs
+from demiflow.execution.contracts.dataflow import ArtifactRef, ExternalContent, DomainProof, BlockPartition, MAX_RECORD_MATERIAL_REFS, Record, _FrozenRowList, _FrozenRowSet, thaw_record_value, validate_record_material_refs
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, document, identifier
 
@@ -45,6 +45,7 @@ PAYLOAD_SCHEMA = "demiflow.record_payload.v3"
 
 _CODEC_VERSION = 3
 _MATERIAL_CODEC_VERSION = 4
+_EXTERNAL_MATERIAL_CODEC_VERSION = 5
 _REF_FIELDS = {"digest", "size_bytes", "store_id", "key", "media_type"}
 
 _MAX_DEPTH = 32
@@ -417,10 +418,10 @@ def _same_codec_tree(left, right):
     return left == right
 
 def _record_document_materials(doc):
-    if type(doc) is not dict or type(doc.get("v")) is not int or doc["v"] not in (_CODEC_VERSION, _MATERIAL_CODEC_VERSION):
+    if type(doc) is not dict or type(doc.get("v")) is not int or doc["v"] not in (_CODEC_VERSION, _MATERIAL_CODEC_VERSION, _EXTERNAL_MATERIAL_CODEC_VERSION):
         _fail("CORRUPT_ARTIFACT", "record document version is unsupported")
     required = {"v", "sp", "eb", "p", "r"}
-    if doc["v"] == _MATERIAL_CODEC_VERSION:
+    if doc["v"] in (_MATERIAL_CODEC_VERSION, _EXTERNAL_MATERIAL_CODEC_VERSION):
         required.add("mr")
     if set(doc) - {"s", "bp"} != required:
         _fail("CORRUPT_ARTIFACT", "record document key set is unsupported")
@@ -431,7 +432,19 @@ def _record_document_materials(doc):
         _fail("CORRUPT_ARTIFACT", "record material sidecar is malformed")
     if len(refs) > MAX_RECORD_MATERIAL_REFS:
         _fail("BUDGET_EXCEEDED", "record material sidecar exceeds its reference budget")
-    return validate_record_material_refs(tuple(_decode_ref(ref) for ref in refs))
+    try:
+        if doc['v'] == _EXTERNAL_MATERIAL_CODEC_VERSION:
+            from .dataflow_codec import decode_record_material_reference
+            materials = tuple(decode_record_material_reference(ref) for ref in refs)
+            if not any(type(ref) is ExternalContent for ref in materials):
+                _fail('CORRUPT_ARTIFACT', 'external record version requires an external dependency')
+        else:
+            materials = tuple(_decode_ref(ref) for ref in refs)
+        return validate_record_material_refs(materials)
+    except DataflowError as exc:
+        if exc.code in {'BUDGET_EXCEEDED', 'CORRUPT_ARTIFACT'}:
+            raise
+        raise DataflowError('CORRUPT_ARTIFACT', 'Invalid record material descriptor') from exc
 
 
 def _decode_ref(doc):
@@ -935,7 +948,7 @@ def metadata_bytes(value):
     This deliberately does not measure business objects or invoke their hooks.
     References alias immutable strings, so identity de-duplicates those leaves.
     """
-    from demiflow.execution.contracts.dataflow import ArtifactRef, SourceCursor, WorkChunk, TransferBlock
+    from demiflow.execution.contracts.dataflow import ArtifactRef, ExternalContent, DomainProof, SourceCursor, WorkChunk, TransferBlock
     from types import MappingProxyType
     seen = set()
     def visit(item):
@@ -945,7 +958,7 @@ def metadata_bytes(value):
         seen.add(key)
         if len(seen) > 262144:
             _frame_budget_error('finite metadata exceeds its bounded node count')
-        if type(item) in (ArtifactRef, SourceCursor, WorkChunk, TransferBlock):
+        if type(item) in (ArtifactRef, ExternalContent, DomainProof, SourceCursor, WorkChunk, TransferBlock):
             return sys.getsizeof(item) + visit(vars(item))
         if isinstance(item, dict):
             size = dict.__sizeof__(item) + 64
@@ -978,8 +991,11 @@ def _record_metadata(record):
     if record.schema_ref is not None: metadata['s'] = _ref_document(record.schema_ref)
     if record.block_partition is not None: metadata['bp'] = asdict(record.block_partition)
     if record.material_refs:
-        metadata['v'] = _MATERIAL_CODEC_VERSION
-        metadata['mr'] = [_ref_document(ref) for ref in record.material_refs]
+        from .dataflow_codec import encode_record_material_reference
+        metadata['v'] = (_EXTERNAL_MATERIAL_CODEC_VERSION
+                         if any(type(ref) is ExternalContent for ref in record.material_refs)
+                         else _MATERIAL_CODEC_VERSION)
+        metadata['mr'] = [encode_record_material_reference(ref) for ref in record.material_refs]
     return metadata
 
 def record_material_resident_bytes(record):

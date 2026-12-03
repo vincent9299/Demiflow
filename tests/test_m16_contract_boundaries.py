@@ -341,3 +341,131 @@ def test_wire_rejects_invalid_unicode_with_contract_error():
     payload['payload'] = {'text': '\udfff'}
     with pytest.raises(d.DataflowError, match='INVALID_CONTRACT'):
         wire.validate_dataflow_record(payload, type_name='WorkerEvent', bounds=bounds())
+
+
+def _request_binding_fixture(*, quota=True):
+    from demiflow.secrets import Secret
+    from demiflow.execution.contracts.request_shares import request_pool_membership
+    resources = {
+        'account': wire.RequestResourceDeclaration('account', 'shared_account',
+            credential_ref=Secret('M16_TEST_SECRET'), origins=('https://example.test',)),
+        'alias': wire.RequestResourceDeclaration('account', 'shared_account'),
+        'pool': wire.RequestResourceDeclaration('pool', 'pool', members=('account',), member_kind='account'),
+        'target': wire.RequestResourceDeclaration('target', 'target', origins=('https://example.test',)),
+    }
+    rules = {'rule': wire.QuotaRule({'account': 'account'}, wire.QuotaLimit(concurrency=2))} if quota else {}
+    return wire.RequestBindings({'policy': wire.RequestPolicyDeclaration(quotas=rules, accounts=('account',))},
+                                resources, request_pool_membership(resources))
+
+
+@pytest.mark.parametrize('quota', [False, True])
+def test_request_binding_wire_preserves_routes_and_secret_names_without_resolving(quota, monkeypatch):
+    from demiflow.secrets import Secret
+    from demiflow.execution.contracts.request_quota_keys import RequestQuotaKeys
+    value = _request_binding_fixture(quota=quota)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('secret resolution and DTO construction forbidden during validation')
+    monkeypatch.setattr(Secret, 'resolve', forbidden)
+    raw = wire.encode_wire(value, type_name='RequestBindings', bounds=bounds())
+    restored = wire.decode_wire(raw, type_name='RequestBindings', bounds=bounds())
+    assert restored == value
+    assert restored.resources['account'].credential_ref.env == 'M16_TEST_SECRET'
+    assert restored.member_pools == {'account': ('pool',), 'alias': ('pool',)}
+    assert bool(RequestQuotaKeys('run', restored).limits) == quota
+    payload = json.loads(raw)['payload']
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    wire.validate_dataflow_record(payload, type_name='RequestBindings', bounds=bounds())
+    payload['member_pools'].pop('alias')
+    with pytest.raises(d.DataflowError, match='pool index'):
+        wire.validate_dataflow_record(payload, type_name='RequestBindings', bounds=bounds())
+
+
+def test_request_binding_wire_enforces_closed_resource_semantics_and_total_bound():
+    value = _request_binding_fixture()
+    payload = json.loads(wire.encode_wire(value, type_name='RequestBindings', bounds=bounds()))['payload']
+    with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
+        wire.validate_dataflow_record(payload, type_name='RequestBindings', bounds=bounds(max_nodes=1))
+    for changes in [dict(credential_ref={'token': 'never-accepted'}), dict(origins=[]),
+                    dict(proxy='http://proxy.test'), dict(members=['account']),
+                    dict(credential_header='Host')]:
+        malformed = json.loads(json.dumps(payload))
+        malformed['resources']['account'].update(changes)
+        with pytest.raises(d.DataflowError):
+            wire.validate_dataflow_record(malformed, type_name='RequestBindings', bounds=bounds())
+
+
+def _external_material():
+    from test_runtime_v3_c import sha
+    domain = make('DomainProof', store_id='external', durable=True)
+    return d.ExternalContent('external_content', 'local_sha256_v1', 'external',
+        {'uri': 'file:///unopened-original-root/aa/content', 'sha256': sha('external')},
+        8, domain, 'provider_persistent')
+
+
+def test_external_material_value_freezes_shape_without_granting_access():
+    material = _external_material()
+    source = dict(material.object_ref)
+    copied = replace(material, object_ref=source)
+    source['uri'] = 'file:///different'
+    assert copied == material
+    assert wire.decode_record_material_reference(wire.encode_record_material_reference(material)) == material
+    for changes in [dict(object_ref={'uri': 'relative/path', 'sha256': material.object_ref['sha256']}),
+                    dict(domain=replace(material.domain, durable=False)), dict(store_id='other'),
+                    dict(size_bytes=True), dict(retention='unknown')]:
+        with pytest.raises(d.DataflowError):
+            replace(material, **changes)
+    with pytest.raises(d.DataflowError, match='conflicting'):
+        d.validate_record_material_refs((material, replace(material, size_bytes=9)))
+    with pytest.raises(d.DataflowError, match='duplicate'):
+        d.validate_record_material_refs((material, material))
+
+
+def test_external_material_survives_record_frames_clone_state_and_dependency_read():
+    from test_runtime_v3_c import sha
+    from demiflow.execution.contracts import record_codec, state_codec
+    material = _external_material()
+    row = {'x': 1}
+    plain = d.Record(sha('original_record'), {}, None, row,
+                     record_codec.row_bytes(row, max_bytes=bounds().max_row_bytes), 0)
+    old = record_codec.encode_document(plain, bounds())
+    record = d.clone_record(plain, material_refs=(material,))
+    frame = record_codec.encode_frame(record, bounds(), target='p0')
+    raw, envelope = record_codec.decode_frame(frame, bounds(), finite=True)
+    restored = record_codec.decode_document(raw, record_id=envelope['record_id'],
+                                            sequence=envelope['sequence'], bounds=bounds())
+    assert restored == record
+    assert json.loads(old)['v'] == 3 and json.loads(raw)['v'] == 5
+    assert d.clone_record(record, inline={'x': 2}).material_refs == (material,)
+    assert record_codec.record_dependency_refs(json.loads(raw)) == ((), (material,))
+    encoded_state = state_codec.dumps({'pending': [record]}, max_bytes=bounds().max_state_bytes)
+    assert state_codec.loads(encoded_state, max_bytes=bounds().max_state_bytes)['pending'][0] == record
+    assert record_codec.record_material_resident_bytes(record) > 0
+    legacy = json.loads(raw)
+    legacy['v'] = 4
+    with pytest.raises(d.DataflowError, match='CORRUPT_ARTIFACT'):
+        record_codec.record_dependency_refs(legacy)
+    with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
+        record_codec.encode_document(record, bounds(max_control_bytes=128))
+
+
+def test_external_material_survives_native_layout_with_its_explicit_version():
+    from test_runtime_v3_c import sha
+    from demiflow.execution.contracts import buffer_layout, record_codec
+    row = {'bytes': b'native immutable data'}
+    material = _external_material()
+    record = d.Record(sha('native_record'), {}, None, row,
+        record_codec.row_bytes(row, max_bytes=bounds().max_row_bytes), 0, material_refs=(material,))
+    block = buffer_layout.describe_buffer_block((record,), bounds=bounds())
+    assert block.layout['schema'] == 'demiflow.buffer_layout.v2'
+    restored, = buffer_layout.restore_buffer_block(block.layout, block.buffers, owner=block, bounds=bounds())
+    assert restored.material_refs == (material,)
+    assert restored.inline['bytes'] == row['bytes']
+    old = d.thaw_json(block.layout)
+    old['schema'] = 'demiflow.buffer_layout.v1'
+    with pytest.raises(d.DataflowError, match='buffer_layout.v2'):
+        buffer_layout.validate_buffer_layout(old, block.buffers, bounds=bounds())
+
+
+def test_control_residency_includes_passive_secret_and_external_descriptors():
+    values = (_request_binding_fixture(), _external_material())
+    assert owned_control_memory(values, maximum=10_000_000, unique=True) > 0
