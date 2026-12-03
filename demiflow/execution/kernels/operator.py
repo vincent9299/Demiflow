@@ -1557,7 +1557,16 @@ class OperatorKernel:
             if instance is not None:
                 instance.check_lifecycle()
         if self._calls is not None:
-            yield from self._emit(self._calls.poll(max_records=1))
+            emitted = False
+            records = self._emit(self._calls.poll(max_records=1))
+            try:
+                for record in records:
+                    emitted = True
+                    yield record
+            finally:
+                records.close()
+            if emitted:
+                return
             if self._calls._deferred_restore is not None or not self._calls.slots:
                 # A restored call waits for the original output-occupancy
                 # control before activation. A timer must not occupy this
@@ -1578,7 +1587,7 @@ class OperatorKernel:
                 self._batch_deadline = None
                 yield from self._invoke_batch(batch)
         if self._spec.kind in _STREAM_GROUP_KINDS:
-            yield from self._emit(self._flush_expired_groups())
+            yield from self._emit(self._flush_expired_groups(max_groups=1))
 
     def _validate_profile(self) -> None:
         profile = self._spec.profile
@@ -1887,12 +1896,16 @@ class OperatorKernel:
         if interval is not None and self._timer_deadline is None:
             self._timer_deadline = self._services.clock_ms() + max(1,int(float(interval) * 1000))
 
-    def _flush_expired_groups(self) -> Iterator[Record]:
+    def _flush_expired_groups(self, *, max_groups=None) -> Iterator[Record]:
         if self._timer_deadline is None:
             return
         if self._services.clock_ms() >= self._timer_deadline:
-            for key in list(self._groups):
-                yield from self._emit_group(key, last=False)
+            emitted = 0
+            while self._groups:
+                yield from self._emit_group(next(iter(self._groups)), last=False)
+                emitted += 1
+                if max_groups is not None and emitted >= max_groups:
+                    return  # Remaining groups and their expired timer stay owned.
             self._timer_deadline = None
 
     def _flush_oldest_group(self) -> Iterator[Record]:
