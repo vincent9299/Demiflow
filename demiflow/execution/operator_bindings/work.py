@@ -22,6 +22,8 @@ class OperatorAdapter:
     detach: Callable | None = None
     rebind: Callable | None = None
     admits: Callable | None = None
+    finish: Callable | None = None
+    restore_finish: Callable | None = None
 
 
 _DEFAULT_ADAPTER = OperatorAdapter()
@@ -40,9 +42,14 @@ def bind_explicit_resources(declaration, *, spec, services, occurrence):
 
 def resolve_operator_adapter(spec: KernelSpec) -> OperatorAdapter:
     """Resolve the trusted lifecycle implementation for this sealed adapter."""
-    from demiflow.execution.contracts.dataflow_kinds import PROMPT_WORK_ADAPTER, binding_adapter_for
+    from demiflow.execution.contracts.dataflow_kinds import (
+        PROMPT_WORK_ADAPTER, binding_adapter_for, permits_execution_adapter,
+    )
 
     adapter = spec.configuration.get('binding_adapter')
+    if not permits_execution_adapter(spec.kind, adapter, row_local=False):
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        raise DataflowError('INVALID_CONTRACT', 'Unknown sealed operator adapter or version')
     prompt = binding_adapter_for('prompt', PROMPT_WORK_ADAPTER)
     if adapter == prompt:
         from demiflow.execution.operator_bindings.dataflow_model_journal import (
@@ -50,6 +57,15 @@ def resolve_operator_adapter(spec: KernelSpec) -> OperatorAdapter:
         )
         from demiflow.execution.operator_bindings.dataflow_model_factory import prompt_residency_declared
         return OperatorAdapter(detach_prompt_work, rebind_prompt_work, prompt_residency_declared)
+    if spec.kind == 'embedding' and adapter == binding_adapter_for('embedding', 'detachable_http'):
+        from demiflow.execution.operator_bindings.dataflow_model_journal import (
+            detach_embedding_work, rebind_embedding_work,
+        )
+        from demiflow.execution.operator_bindings.dataflow_model_factory import embedding_residency_declared
+        return OperatorAdapter(detach_embedding_work, rebind_embedding_work, embedding_residency_declared)
+    if spec.kind == 'WriteOp':
+        from demiflow.execution.kernels.dataflow import finish_kernel, restore_finish_cursor
+        return OperatorAdapter(finish=finish_kernel, restore_finish=restore_finish_cursor)
     return _DEFAULT_ADAPTER
 
 
@@ -81,7 +97,8 @@ def bind_invocation(target, *, record_ids: tuple[str, ...], ordinal: int) -> Non
 
 async def detach_work(target, *, adapter: OperatorAdapter, deadline: float):
     """Run the declared work cleanup on the original actor loop."""
-    await adapter.detach(target, deadline=deadline)
+    if adapter.detach is not None:
+        await adapter.detach(target, deadline=deadline)
 
 
 def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeServices,

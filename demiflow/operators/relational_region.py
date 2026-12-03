@@ -157,7 +157,12 @@ def select_offsets(arena, relations, configurations, *, occurrences, check_stop,
 
 def matching_references(arena, left, right, configuration, native, intermediates, index):
     if native is None:
-        for lpart, rpart in zip(left, right):
+        from itertools import zip_longest
+        missing = object()
+        for lpart, rpart in zip_longest(left, right, fillvalue=missing):
+            if lpart is missing or rpart is missing:
+                from demiflow.execution.contracts.dataflow_errors import DataflowError
+                raise DataflowError('INVALID_CONTRACT', 'Paired relation partitions have different lengths')
             yield from hash_join_pairs(arena, lpart, rpart, how=configuration.get('how', 'inner'))
         return
     # Validate every logical intermediate under its original row and output

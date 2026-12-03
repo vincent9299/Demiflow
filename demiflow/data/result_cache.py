@@ -399,16 +399,6 @@ class CacheCall:
             origin = self._cache_origin(result, replayable=not prior.get('rejected_hit', False)) if hasattr(self, '_cache_owner') else None
             self.store.put_many([(key, result)], _origin=origin, _origin_only=replay)
 
-    def error(self, key, error):
-        # One last error per lock shard, not an unbounded exception history.
-        path = self.directory/(key[:3]+'.error.json')
-        payload = json.dumps({'type': type(error).__name__, 'error': str(error)[:2048]})
-        try:
-            path.write_text(payload)
-        except OSError as exc:
-            error.add_note('Cache error diagnostic could not be written: '+type(exc).__name__)
-
-
 class CachedSyncMap(CacheCall):
     def __init__(self, fn, *args, **kwargs):
         if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, '__call__', None)):
@@ -432,19 +422,14 @@ class CachedSyncMap(CacheCall):
             cached = self.cached(key)
             if cached['hit']:
                 return self.attach(row, cached['value'])
-            try:
-                result = self.call(value)
-                if inspect.isawaitable(result):
-                    if inspect.iscoroutine(result):
-                        result.close()
-                    raise TypeError('synchronous map_cached rejects async callables')
-                projected = self.attach(row, result)
-                self.save(key, result, cached)
-                return projected
-            except Exception as exc:
-                if not cached.get('state_replay'):
-                    self.error(key, exc)
-                raise
+            result = self.call(value)
+            if inspect.isawaitable(result):
+                if inspect.iscoroutine(result):
+                    result.close()
+                raise TypeError('synchronous map_cached rejects async callables')
+            projected = self.attach(row, result)
+            self.save(key, result, cached)
+            return projected
 
 
 class CachedMap(CacheCall):
@@ -452,9 +437,19 @@ class CachedMap(CacheCall):
         task = asyncio.create_task(asyncio.to_thread(fn, *args))
         try:
             return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await asyncio.gather(task, return_exceptions=True)
-            raise
+        except asyncio.CancelledError as cancelled:
+            # Repeated cancellation must not release the enclosing cache lock
+            # while the original thread still reads or commits its result.
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except BaseException:
+                    break
+            if not task.cancelled():
+                task.exception()
+            raise cancelled
 
     async def __call__(self, row):
         if not selected(self.when, row):
@@ -473,23 +468,17 @@ class CachedMap(CacheCall):
             cached = await self._io(self.cached, key)
             if cached['hit']:
                 return self.attach(row, cached['value'])
-            try:
-                result = self.call(value)
-                if inspect.isawaitable(result):
-                    result = await result
-                projected = self.attach(row, result)
-                await self._io(self.save, key, result, cached)
-                return projected
-            except Exception as exc:
-                if not cached.get('state_replay'):
-                    await self._io(self.error, key, exc)
-                raise
+            result = self.call(value)
+            if inspect.isawaitable(result):
+                result = await result
+            projected = self.attach(row, result)
+            await self._io(self.save, key, result, cached)
+            return projected
 
 
 def cache_constructor_options(actor):
     options = {name: getattr(actor, name) for name in ('inputs', 'output', 'outputs',
-        'when', 'cache_when', 'wait_timeout_s', 'max_input_bytes',
-        'call_args', 'call_kwargs', 'runtime_contract')}
+        'when', 'cache_when', 'wait_timeout_s', 'max_input_bytes')}
     options.update(namespace=actor.store.namespace, max_result_bytes=actor.store.max_value_bytes,
                    max_entries=actor.store.max_entries, max_cache_bytes=actor.store.max_bytes)
     return options

@@ -129,12 +129,18 @@ def bind_spool(file, services, *, spool_type=None, **options):
 
 def join_pairs(left, right, *, left_keys, right_keys, how, services, bounded=False, retained_key=None, try_small_right=False):
     """Yield matching real Records; spill/FD/RAM limits precede growth."""
+    from contextlib import ExitStack
     bounds = services.bounds
-    # The scratch extent, input reader and external payload reader coexist.
-    files = services.store.file_window(maximum=bounds.max_open_files)
-    files.require(files.scratch_files + 2 * files.read_files)
-    with services.store.scratch(max_bytes=bounds.max_spill_bytes,
-            max_io_bytes=max(1, _resident_limit(services) // 4)) as file:
+    with ExitStack() as owners:
+        for source in (left,) if left is right else (left, right):
+            close = getattr(source, 'close', None)
+            if close is not None:
+                owners.callback(close)
+        # The scratch extent, input reader and external payload reader coexist.
+        files = services.store.file_window(maximum=bounds.max_open_files)
+        files.require(files.scratch_files + 2 * files.read_files)
+        file = owners.enter_context(services.store.scratch(max_bytes=bounds.max_spill_bytes,
+            max_io_bytes=max(1, _resident_limit(services) // 4)))
         spool = bind_spool(file, services, bounded=bounded, retained_key=retained_key, reuse_groups=try_small_right)
         from demiflow.operators.join_spool import join_inputs
         yield from join_inputs(left, right, left_keys=left_keys, right_keys=right_keys,

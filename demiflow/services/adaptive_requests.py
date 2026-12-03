@@ -1,12 +1,10 @@
 """Optional AIMD capacity for a shared model/service gate; never retries work."""
 import asyncio
 import copy
-import json
 import math
 import time
 from collections import deque
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from demiflow.services.request_limits import RequestGate
 
@@ -50,10 +48,11 @@ class AdaptiveRequestGate(RequestGate):
     subsequent entry; active calls are never cancelled by resizing.
     """
     def __init__(self, policy, *, failures=5, state_path=None):
+        if state_path is not None:
+            raise ValueError('Adaptive state_path is retired; diagnostics use the original observation port')
         self.policy=request_admission_policy(policy)
         if self.policy is None:raise ValueError('An explicit admission policy is required')
         super().__init__(self.policy['max_concurrency'],failures=failures)
-        self.state_path=Path(state_path) if state_path else None
         self._reset_adaptive()
 
     def _reset_adaptive(self):
@@ -77,7 +76,6 @@ class AdaptiveRequestGate(RequestGate):
     def begin_action(self):
         super().begin_action()
         self._reset_adaptive()
-        self._persist(None)
 
     def snapshot(self):
         return {'capacity':self.capacity,'maximum':self.concurrency,'active':self.active,
@@ -90,19 +88,8 @@ class AdaptiveRequestGate(RequestGate):
             'observed_at':time.time(),'stopped':self.stopped,
             'recovery_remaining_s':max(0,self.recover_at-time.monotonic())}
 
-    def _persist(self,event):
-        if self.state_path is None:return
-        self.state_path.parent.mkdir(parents=True,exist_ok=True)
-        temporary=self.state_path.with_suffix(self.state_path.suffix+'.tmp')
-        temporary.write_text(json.dumps(self.snapshot(),ensure_ascii=False)+'\n')
-        temporary.replace(self.state_path)
-        if event is not None:
-            with self.state_path.with_suffix('.events.jsonl').open('a') as stream:
-                stream.write(json.dumps(event,ensure_ascii=False)+'\n')
-
     def result(self, *, success=False, transient=False, fatal='', elapsed_s=None, backpressure=False):
         transient=bool(transient or backpressure)
-        event=None
         now=time.monotonic()
         p=self.policy
         before=self.capacity
@@ -151,12 +138,7 @@ class AdaptiveRequestGate(RequestGate):
             self.adjustments+=1
             self.last_reason=reason
             self.changed.set()
-            event={'observed_at':time.time(),'reason':reason,'before':before,'after':self.capacity,
-                   'fresh_responses':self.fresh_responses,'active':self.active}
-        try:
-            super().result(success=success,transient=transient,fatal=fatal,elapsed_s=elapsed_s)
-        finally:
-            self._persist(event)
+        super().result(success=success,transient=transient,fatal=fatal,elapsed_s=elapsed_s)
 
     @asynccontextmanager
     async def enter(self):
