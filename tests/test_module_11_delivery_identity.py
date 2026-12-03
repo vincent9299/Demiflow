@@ -412,7 +412,7 @@ def test_control_facts_share_one_metadata_limit_and_never_install_a_partial_proo
     work, epoch = consumer.logical_worker_identity[1]
     with pytest.raises(DataflowError, match='state window'):
         exchange.prove_frontier(identity('candidate'), 'c',
-            {'consumed_deliveries': [payload['delivery_id']], 'finished_ports': [spec.edge_id]},
+            {'consumed_deliveries': {payload['delivery_id']: spec.channel_id}, 'finished_ports': [spec.edge_id]},
             work_id=work, assignment_epoch=epoch)
     assert exchange.parked_snapshot() == before
     assert not exchange._finished_input_ports and payload['delivery_id'] in exchange._inflight
