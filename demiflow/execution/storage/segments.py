@@ -598,30 +598,41 @@ class RecordBlocks:
         self.append_parts(record, iter((raw,)), size=len(raw))
 
     def append_parts(self, record, chunks, *, size):
-        if type(size) is not int or not 0 < size < 2**63:
-            raise DataflowError('INVALID_CONTRACT', 'Record frame size must be a positive int63')
-        if self._append_failed:
-            raise DataflowError('FENCED', 'terminal tail requires recovery after a partial append')
-        if self._tail_appended:
-            self.flush()
-        if self._workspace_limit is not None:
-            from demiflow.execution.contracts.record_codec import _typed_shape, record_material_resident_bytes
-            # frame_parts retains the original encoded document and its
-            # bounded escaping/suffix buffers while a block switch flushes.
-            native = _typed_shape(record.inline, self.bounds.max_row_bytes)[1] if record.inline is not None else 0
-            self._pending_resident = native + record_material_resident_bytes(record) + size + 4096
+        failure = None
         try:
+            if type(size) is not int or not 0 < size < 2**63:
+                raise DataflowError('INVALID_CONTRACT', 'Record frame size must be a positive int63')
+            if self._append_failed:
+                raise DataflowError('FENCED', 'terminal tail requires recovery after a partial append')
+            if self._tail_appended:
+                self.flush()
+            if self._workspace_limit is not None:
+                from demiflow.execution.contracts.record_codec import _typed_shape, record_material_resident_bytes
+                # The producer can already own a live read lease or encoded
+                # frame when preflight fails. Keep every exit inside cleanup.
+                native = _typed_shape(record.inline, self.bounds.max_row_bytes)[1] if record.inline is not None else 0
+                self._pending_resident = native + record_material_resident_bytes(record) + size + 4096
             self._append_parts(record, chunks, size=size)
+        except BaseException as exc:
+            failure = exc
+            raise
         finally:
             self._pending_resident = 0
-            close = getattr(chunks, 'close', None)
-            if close is not None:
-                close()
+            try:
+                close = getattr(chunks, 'close', None)
+                if close is not None:
+                    close()
+            except BaseException as cleanup:
+                if failure is None:
+                    raise
+                failure.add_note('Record frame cleanup also failed: ' + str(cleanup))
 
     def _append_parts(self, record, chunks, *, size):
         if (self.rows + 1 >= 2**63 or self.bytes + size >= 2**63
                 or self._tail_rows + 1 >= 2**63 or self._tail_bytes + size >= 2**63):
             raise DataflowError('INVALID_CONTRACT', 'Record block counters exceed int63')
+        if self.bytes + size > self.bounds.max_spill_bytes or self.rows >= self.bounds.max_output_rows:
+            raise DataflowError('BUDGET_EXCEEDED', 'terminal output exceeds disk/row budget')
         if self._reference_only:
             ref = record.payload_ref
             if (record.inline is not None or ref is None or ref.media_type != 'application/octet-stream'
@@ -650,8 +661,6 @@ class RecordBlocks:
         if self._tail is None:
             self._tail = ScratchStream(self.store, max_bytes=self.bounds.max_spill_bytes,
                 max_io_bytes=self.bounds.max_row_bytes + self.bounds.max_control_bytes)
-        if self.bytes + size > self.bounds.max_spill_bytes or self.rows >= self.bounds.max_output_rows:
-            raise DataflowError('BUDGET_EXCEEDED', 'terminal output exceeds disk/row budget')
         from demiflow.execution.contracts.record_codec import _RecordFrameParts
         joined = (chunks.coalesce(record, self.bounds, size=size, max_write_bytes=self._tail._io,
                                  admit=self._coalescing_fits)

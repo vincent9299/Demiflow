@@ -68,12 +68,17 @@ class KernelScratch:
         except BaseException as exc:
             # A definitive rejection owns no reservation. An unknown reply
             # retains its locked-inode evidence for the original reconciler.
-            if isinstance(exc, RecoveryContractError) and not self.begun:
-                self.lease.remove()
-            if self.begun:
-                self.__exit__(type(exc), exc, exc.__traceback__)
-            else:
-                self.lease.close()
+            try:
+                if self.begun:
+                    self.__exit__(type(exc), exc, exc.__traceback__)
+                else:
+                    try:
+                        if isinstance(exc, RecoveryContractError):
+                            self.lease.remove()
+                    finally:
+                        self.lease.close()
+            except BaseException as cleanup:
+                exc.add_note('Scratch admission cleanup also failed: ' + str(cleanup))
             raise
 
     def _check(self, offset, count):
