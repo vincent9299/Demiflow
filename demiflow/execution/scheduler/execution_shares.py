@@ -340,7 +340,9 @@ class ExecutionShareState:
         The binding is registered by the original scheduler, not authenticated
         by its shape. Retrying an uncertain delivery returns the same immutable
         grant. An older sealed grant remains charged while a next generation
-        reads. ``ShareWait`` never authorizes reading or reserves extra bytes.
+        reads. The byte portion is indivisible: a smaller remainder must not
+        turn a legal next record into a spurious hard-window overflow. Rows may
+        be subdivided. ``ShareWait`` authorizes no reading or extra bytes.
         """
         from demiflow.execution.contracts.execution_shares import SourceWindowGrant
         operation = _positive(operation_id)
@@ -366,9 +368,10 @@ class ExecutionShareState:
             used_rows = sum(held.rows for item in self._source_works.values() for held in item.grants.values())
             used_bytes = sum(held.bytes for item in self._source_works.values() for held in item.grants.values())
             rows = min(desired[0], self._source_window['rows'] - used_rows)
-            size = min(desired[1], self._source_window['bytes'] - used_bytes)
+            size = min(desired[1], self._source_window['bytes'])
+            available = rows > 0 and size <= self._source_window['bytes'] - used_bytes
             first = next(iter(self._source_waiters), binding)
-            reply = SourceWindowGrant(str(operation), rows, size) if rows > 0 and size > 0 and first == binding else None
+            reply = SourceWindowGrant(str(operation), rows, size) if available and first == binding else None
             grants = dict(work.grants)
             if reply is not None:
                 if sum(len(item.grants) for item in self._source_works.values()) >= self._bounds.max_pending_events:
@@ -449,6 +452,31 @@ class ExecutionShareState:
             work.acknowledged = operation
             if not work.active and not work.grants and binding[1:3] not in self._admitted:
                 del self._source_works[binding]
+
+    def abandon_source_windows(self, action_id):
+        """Forget this stopped action's source debt after its original cleanup.
+
+        Only 03's original close path calls this after actual worker and driver
+        I/O exit, publication drain, 13 candidate cleanup, completion and source
+        custody release, and successful store close, with no cleanup error.
+        Those material facts belong to their original owners; physical exit or
+        work release alone never calls this port. Local guards also reject a
+        still-admitted boot or active source work. Repeated cleanup is harmless.
+        """
+        _ident(action_id)
+        with self._lock:
+            if action_id not in self._actions or action_id not in self._stopped_actions:
+                raise _fenced('source abandonment requires its stopped original action')
+            if (action_id in self._admitted.values()
+                    or any(holder.binding.action_id == action_id for holder in self._holders.values())
+                    or any(binding[0] == action_id and work.active
+                           for binding, work in self._source_works.items())):
+                raise DataflowError('CAPACITY_PENDING', 'Source abandonment still has original live owners',
+                                    retryable=True)
+            for binding in tuple(self._source_works):
+                if binding[0] == action_id:
+                    del self._source_works[binding]
+                    self._source_waiters.pop(binding, None)
 
     @staticmethod
     def _source_sequence(value):

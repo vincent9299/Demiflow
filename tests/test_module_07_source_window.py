@@ -95,14 +95,14 @@ def test_two_actions_concurrently_share_one_cap_and_uncertain_send_reuses_grant(
     barrier = Barrier(2)
     def ask(binding):
         barrier.wait()
-        return lease(authority, binding)
+        return lease(authority, binding, size=25)
     with ThreadPoolExecutor(2) as threads:
         futures = [threads.submit(ask, binding) for binding in (a, b)]
         grants = [future.result(timeout=5) for future in futures]
     assert sum(item.rows for item in grants) == 5
     assert sum(item.bytes for item in grants) == 50
     for binding, grant in zip((a, b), grants):
-        assert lease(authority, binding) is grant
+        assert lease(authority, binding, size=25) is grant
     with pytest.raises(DataflowError, match='payload'):
         lease(authority, a, rows=2)
 
@@ -115,15 +115,15 @@ def test_capture_does_not_refund_and_next_generation_shares_original_headroom():
         lease(authority, binding, 2, rows=2, size=20)
     assert failed.value.code == 'CAPACITY_PENDING'
     seal(authority, binding, first)
-    second = lease(authority, binding, 2, rows=2, size=20)
+    second = lease(authority, binding, 2, rows=2, size=10)
     assert (second.rows, second.bytes) == (2, 10)
     seal(authority, binding, second, rows=0, size=0)
-    assert lease(authority, binding, 3, rows=4, size=40) == ShareWait('capacity')
+    assert lease(authority, binding, 3, rows=4, size=20) == ShareWait('capacity')
     with pytest.raises(DataflowError, match='skipped'):
         ack(authority, binding, second)
     ack(authority, binding, first)
     ack(authority, binding, first)  # The overlapping later cut cannot refund it twice.
-    third = lease(authority, binding, 3, rows=4, size=40)
+    third = lease(authority, binding, 3, rows=4, size=20)
     assert (third.rows, third.bytes) == (2, 20)
     assert sum(item.bytes for item in authority._source_works[binding].grants.values()) == 30
 
@@ -233,3 +233,43 @@ def test_grant_bound_rejection_preserves_original_debt_and_sequence():
     assert authority._source_works[binding].sequence == 1
     ack(authority, binding, first)
     assert lease(authority, binding, 2).rows == 4
+
+
+def test_small_remainder_waits_instead_of_shortening_a_legal_record_portion():
+    authority = state(rows=5, size=50)
+    *_, a = assigned(authority, 'a')
+    *_, b = assigned(authority, 'b')
+    first = lease(authority, a)
+    # A legitimate 25-byte record fits the requested 40-byte read portion.
+    # The remaining ten bytes must not become a delivered grant for b.
+    assert lease(authority, b) == ShareWait('capacity')
+    seal(authority, a, first, rows=1, size=25)
+    assert lease(authority, b) == ShareWait('capacity')
+    ack(authority, a, first)
+    assert lease(authority, b).bytes == 40
+
+
+def test_abandon_requires_stop_and_actual_exit_then_only_clears_its_action():
+    authority = state()
+    scheduler, _, instance, work, original = assigned(authority)
+    *_, other = assigned(authority, 'other')
+    grant = lease(authority, original)
+    with pytest.raises(DataflowError) as failure:
+        authority.abandon_source_windows('action')
+    assert failure.value.code == 'FENCED'
+    authority.stop_action('action')
+    scheduler.complete(work.work_id, assignment_epoch=original[-1], completion_ref=make('ArtifactRef'))
+    with pytest.raises(DataflowError) as failure:
+        authority.abandon_source_windows('action')
+    assert failure.value.code == 'CAPACITY_PENDING'  # work release is not exit
+    assert lease(authority, other) == ShareWait('capacity')
+    scheduler.retire_worker(instance, deadline_ms=1000)
+    assert authority._source_works[original].grants
+    # The provider port is called only after 03 also verifies 13/material/store
+    # closure. Those external proofs are not manufactured by this component test.
+    authority.abandon_source_windows('action')
+    authority.abandon_source_windows('action')
+    assert original not in authority._source_works and other in authority._source_works
+    assert lease(authority, other).rows == 4
+    with pytest.raises(DataflowError):
+        lease(authority, original, 2)
