@@ -1206,17 +1206,27 @@ def test_original_physical_journal_subset_and_startup_failure_remain_readable():
     assert not hasattr(d.WorkerJournalPort, 'read_configuration')
     assert 'read_configuration' not in d.JOURNAL_EVENT_KINDS
     for kind in ('check_grant', 'failure'):
-        value = make('WorkerEvent', kind=kind, payload={'operation_id': 'request'})
+        value = make('WorkerEvent', kind=kind, payload={})
         for event in (value, replace(value, schema='demiflow.dataflow_event.v4',
-                                    work_id='b' * 64, assignment_epoch=1)):
+                                    work_id='b' * 64, assignment_epoch=1,
+                                    payload={'operation_id': 'request'})):
             assert wire.decode_wire(wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds()),
                 type_name='WorkerEvent', bounds=bounds()) == event
+    with pytest.raises(d.DataflowError, match='inner operation ID'):
+        wire.encode_wire(make('WorkerEvent', kind='check_grant',
+            schema='demiflow.dataflow_event.v4', work_id='b' * 64,
+            assignment_epoch=1, payload={}), type_name='WorkerEvent', bounds=bounds())
     for kind in ('begin_staging', 'grow_staging', 'inspect', 'release_staging'):
         command = make('ArtifactCommand', kind=kind)
-        payload = wire._project_payload(command, 'ArtifactCommand', bounds=bounds())
+        payload = {key: value for key, value in
+            wire._project_payload(command, 'ArtifactCommand', bounds=bounds()).items()
+            if key in {'operation_id', 'kind', 'ref', 'owner', 'size_bytes'}}
         event = make('WorkerEvent', kind='artifact', payload=payload)
         assert wire.decode_wire(wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds()),
             type_name='WorkerEvent', bounds=bounds()) == event
+        with pytest.raises(d.DataflowError, match='fields are not closed'):
+            wire.encode_wire(replace(event, payload={**payload, 'allocation_scope_id': 'scope'}),
+                type_name='WorkerEvent', bounds=bounds())
     for kind in ('prepare_staging', 'settle_staging', 'pin', 'unpin', 'retain_closure', 'retire_scope'):
         with pytest.raises(d.DataflowError, match='original work'):
             make('WorkerEvent', kind='artifact', payload={'kind': kind})
