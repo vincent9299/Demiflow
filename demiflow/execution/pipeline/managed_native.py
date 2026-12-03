@@ -39,16 +39,34 @@ def capture_managed_pipeline(entry, arguments, *, limits, explicit_limits=None, 
 
 
 
-def submission_contract(request, compiled, *, bounds):
-    """Derive write grants from actual native declarations before any execution."""
+def submission_contract(request, compiled, *, bounds, provider):
+    """Project a runtime or passive declaration using its caller's provider.
+
+    Runtime callers pass the original admitted host's provider; passive
+    inspection passes its compile policy. Neither projection grants execution.
+    """
+    from demiflow.execution.contracts.dataflow import ActionRequest
+    from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction
+    if type(request) is ActionRequest:
+        action_id = request.action.action_id
+    elif type(request) is CompileAction:
+        action_id = request.action_id
+    else:
+        raise DataflowError('INVALID_CONTRACT',
+                            'Native submission requires an ActionRequest or CompileAction')
+    return _submission_graph_contract(action_id, request.kind, compiled.graph,
+                                      bounds=bounds, provider=provider)
+
+
+def _submission_graph_contract(action_id, kind, graph, *, bounds, provider):
+    """Project the same graph facts for capture, runtime and sealed validation."""
     from demiflow.execution.contracts.dataflow_codec import encode_wire
     from demiflow.execution.outputs.target_grants import graph_write_target
-    if request.provider != 'local' or request.kind not in {
+    if provider != 'local' or kind not in {
             'take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'}:
         raise DataflowError('UNSUPPORTED_CAPABILITY',
                             'Managed native submission requires an ordinary Local consumer')
-    graph = compiled.graph
-    outputs = [graph_write_target(node, request.action.action_id)
+    outputs = [graph_write_target(node, action_id)
                for node in graph.nodes if node.kernel.kind == 'WriteOp']
     if len(outputs) > 32 or len({o['uri'] for o in outputs}) != len(outputs):
         raise DataflowError('INVALID_CONTRACT', 'Managed native outputs must be unique and bounded to 32')
@@ -94,7 +112,7 @@ def submission_contract(request, compiled, *, bounds):
     # Full wire equality includes configuration, bounds, resources, ports and
     # code identities. dag_id alone is never the admission comparison.
     wire = encode_wire(graph, type_name='DataflowGraph', bounds=bounds).decode()
-    return dict(format=FORMAT, action_id=request.action.action_id, kind=request.kind,
+    return dict(format=FORMAT, action_id=action_id, kind=kind,
                 graph=json.loads(wire), outputs=outputs, object_roots=sorted(object_roots),
                 credential_names=sorted(credentials),
                 **({'local_read_roots': sorted(read_roots)} if read_roots else {}))
@@ -102,7 +120,6 @@ def submission_contract(request, compiled, *, bounds):
 
 def validate_native_submission(contract, *, limits):
     """Admit only a complete current first graph and its original closed facts."""
-    from types import SimpleNamespace
     from demiflow.execution.contracts.pipeline import NATIVE_CONSUMPTION_KINDS
     from demiflow.execution.contracts.dataflow_codec import decode_wire_document
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
@@ -114,14 +131,14 @@ def validate_native_submission(contract, *, limits):
         graph = decode_wire_document(contract.get('graph'), type_name='DataflowGraph', bounds=bounds)
     except DataflowError as exc:
         raise ValueError(str(exc)) from exc
-    request = SimpleNamespace(provider='local', kind=contract['kind'], action=SimpleNamespace(action_id='action-1'))
     terminal = next((node for node in graph.nodes if node.occurrence_id == graph.terminals[0]), None)
     if terminal is None or terminal.kernel.kind != contract['kind']:
         raise ValueError('Managed consumption differs from its sealed terminal')
     if graph.action_id != 'action-1':
         raise ValueError('Managed first graph belongs to another action')
     try:
-        actual = submission_contract(request, SimpleNamespace(graph=graph), bounds=bounds)
+        actual = _submission_graph_contract('action-1', contract['kind'], graph,
+                                            bounds=bounds, provider='local')
     except DataflowError as exc:
         raise ValueError(str(exc)) from exc
     expected = dict(contract)
@@ -220,7 +237,8 @@ class NativeExecution(_ExecutionObservations):
             self.permission = None
 
     def admit_compiled(self, request, compiled, *, bounds):
-        actual = submission_contract(request, compiled, bounds=bounds)
+        actual = submission_contract(request, compiled, bounds=bounds,
+                                     provider=request.worker_host_ref.provider)
         from demiflow.execution.outputs.target_grants import bind_write_grants, prepare_write_target
         permission_refs = None
         if self.sequence is None:

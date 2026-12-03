@@ -106,6 +106,195 @@ def test_control_poll_budget_is_global_and_rotates_between_workers():
     assert len(seen) == 9
 
 
+@pytest.mark.parametrize('tracking', [False, True])
+def test_progress_uses_sealed_counter_shape_and_aggregates_original_chunks(monkeypatch, tracking):
+    from demiflow.execution.journal import dataflow_operator_observations as observations
+
+    # The exact M15 provider is not merged in this component tree. This strict
+    # boundary spy checks the agreed signature; the real driver performs all
+    # work/epoch checks, aggregation and original telemetry calls below.
+    calls = []
+
+    def counters(metrics, *, track_input_progress=False):
+        calls.append(track_input_progress)
+        expected = {'rows_output', 'rows_input'} if track_input_progress else {'rows_output'}
+        if set(metrics) != expected or any(type(v) is not int or not 0 <= v < 2**63
+                                          for v in metrics.values()):
+            raise DataflowError('INVALID_CONTRACT', 'sealed counter shape')
+        return dict(metrics)
+
+    monkeypatch.setattr(observations, 'validated_node_counters', counters)
+    execution = object.__new__(driver.DataflowExecution)
+    stage = SimpleNamespace(occurrences=('source', 'map'))
+    endpoint = SimpleNamespace(_assignment=SimpleNamespace(stages=(stage,), track_input_progress=tracking))
+    execution._endpoints = {'allocation': endpoint}
+    execution._scheduler = SimpleNamespace(leases={'allocation': SimpleNamespace(stage_id='stage')})
+    execution._node_metrics = {}
+    execution._chunk_metric_origins = {}
+    execution._graph_finished = {}
+    execution._report_keys = {}
+    execution._driver_diagnostics = None
+    execution._bounds = SimpleNamespace(max_control_bytes=1 << 20)
+    execution._graph = SimpleNamespace(sources=('source',), nodes=tuple(
+        SimpleNamespace(occurrence_id=occ, kernel=SimpleNamespace(configuration={'graph_observe': True}))
+        for occ in stage.occurrences))
+    execution._works, execution._phase_work_assignments = {}, {}
+
+    def observe(work_id, epoch, partition, occurrence, rows, *, override=None):
+        execution._works[work_id] = SimpleNamespace(work_id=work_id, partition_id=partition, chunk=object())
+        execution._phase_work_assignments[work_id] = ('allocation', 'boot', epoch)
+        metrics = dict(rows_output=rows)
+        if tracking:
+            metrics['rows_input'] = rows + 2
+        if override is not None:
+            metrics = override
+        event = SimpleNamespace(kind='progress', allocation_id='allocation', boot_id='boot',
+            work_id=work_id, assignment_epoch=epoch, payload={
+                'occurrence_id': occurrence, 'partition_id': partition,
+                'metrics': metrics, 'node_finished': True})
+        execution._handle_event(event)
+
+    for partition, counts in [('p0', (3, 7)), ('p1', (11, 13))]:
+        for ordinal, count in enumerate(counts):
+            for occurrence in stage.occurrences:
+                for _ in range(2):  # Replayed cumulative observation adds no rows.
+                    observe(partition + str(ordinal), ordinal + 1, partition, occurrence, count)
+    assert execution._checkpoint_frontiers() == (34, {'map': 34})
+    assert len(execution._graph_finished) == 4
+    assert all(value is tracking for value in calls)
+    assert execution._node_metrics[('map', 'p0')] == {
+        'rows_input': 14 if tracking else None, 'rows_output': 10}
+
+    # The old permissive rows_input=None wire shape cannot enter a deployment
+    # that declared output-only counters; missing input fails a tracking one.
+    bad = {'rows_output': 1} if tracking else {'rows_input': None, 'rows_output': 1}
+    with pytest.raises(DataflowError, match='sealed counter shape'):
+        observe('bad', 1, 'p0', 'map', 1, override=bad)
+    with pytest.raises(DataflowError, match='backwards'):
+        observe('p01', 2, 'p0', 'map', 6)
+    with pytest.raises(DataflowError, match='int63'):
+        observe('next', 3, 'p0', 'map', 2**63 - 4)
+
+
+def test_restored_metric_and_credit_frontiers_stay_on_original_control_hold():
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+
+    execution = SimpleNamespace(_action=SimpleNamespace(action_id='action'), _polled_events=deque())
+    for field in _RETAINED_FIELDS:
+        setattr(execution, field, {})
+    budget = ControlBudget(capacity_bytes=1 << 20, completion_bytes=1 << 18)
+    residency = DriverControlResidency(execution, budget)
+    before = residency.retained_bytes()
+    rows = {'work': {('occurrence', 'partition'): 19}}
+    window = {'work': ('original-cut', {'channel': 2})}
+    residency.reserve_retained((rows, window))
+    execution._restored_chunk_metric_rows = rows
+    execution._restored_window_frontiers = window
+    assert residency.retained_bytes() > before
+    assert residency._retained.size >= residency._base + residency.retained_bytes()
+    residency.close()
+    assert not rows and not window
+    assert budget.usage()['control'] == 0
+
+
+def _completed_whole_fixture():
+    from dataclasses import replace
+    from demiflow.execution.contracts.dataflow import ArtifactRef, PhysicalDataflow, ResidencyPlan
+    from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    from test_runtime_v3_x import make_bounds
+    from test_whole_channel_completion import _stage, _completion
+
+    bounds = make_bounds()
+    policy, _ = resolve_runtime_policy({}, {}, provider='local')
+    physical = PhysicalDataflow(schema='demiflow.physical_dataflow.v3', dag_id=identity('dag'),
+        plan_id=identity('plan'), plan_revision=1, stages=(_stage('p1'),), exchanges=(),
+        residency=ResidencyPlan((), 0, 0, 0), scopes=(), sources=(), splits=(), policy=policy,
+        bounds=bounds, recovery='checkpoint', limitations=(),
+        constants_ref=ArtifactRef(identity('constants'), 2, 'store', 'constants', 'application/json'))
+    physical = replace(physical, plan_id=compute_physical_digest(physical))
+    return _completion(physical, {}), physical
+
+
+@pytest.mark.parametrize('schema', ['demiflow.dataflow_recovery_image.v5', 'demiflow.dataflow_recovery_image.v7'])
+def test_completed_channel_restore_consumes_original_whole_work_in_new_image(schema):
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    from demiflow.execution.contracts.recovery_contract import identity
+    value, physical = _completed_whole_fixture()
+    bounds = physical.bounds
+    raw = encode_wire(value, type_name='WorkCompletion', bounds=bounds)
+    ref = ArtifactRef(identity('original-completion'), len(raw), 'store', 'completion',
+        'application/vnd.demiflow.work_completion.v1')
+    reads = []
+
+    def read(original, *, max_bytes):
+        assert original == ref and len(raw) <= max_bytes
+        reads.append(original)
+        return iter((raw,))
+
+    execution = object.__new__(driver.DataflowExecution)
+    execution._bounds, execution._store = bounds, SimpleNamespace(read=read)
+    execution._control_residency = None
+    execution._physical = physical
+    execution._exchange = SimpleNamespace()
+    execution._completed_frontier_coordinates = {}
+    # This is the coordinator's authenticated image boundary, not a v7 codec
+    # test: the exact newer 13/16 providers are combined in the root candidate.
+    execution._restore_image = SimpleNamespace(schema=schema,
+        completed_work={value.work_id: ref}, contributions=(), material_roots=())
+    execution._restore_completed_channels()
+    assert reads == [ref]
+    assert execution._completed_frontier_coordinates[value.work_id] == (ref, value.stage_id, value.partition_id)
+    execution._restore_image.completed_work = {identity('other-work'): ref}
+    with pytest.raises(DataflowError, match='original acknowledged work'):
+        execution._restore_completed_channels()
+
+
+def test_whole_completion_can_share_original_pending_map_with_inline_chunk():
+    from demiflow.execution.contracts.dataflow import ArtifactRef, PartitionWork
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    from demiflow.execution.contracts.recovery_contract import identity
+    value, physical = _completed_whole_fixture()
+    bounds = physical.bounds
+    work = PartitionWork('demiflow.partition_work.v1', value.work_id, value.stage_id,
+        value.partition_id, (), ())
+    raw = encode_wire(value, type_name='WorkCompletion', bounds=bounds)
+    ref = ArtifactRef(identity('completion'), len(raw), 'store', 'completion',
+        'application/vnd.demiflow.work_completion.v1')
+    holds, accepted = [], []
+
+    def retain(original, *, owner):
+        holds.append((original, owner))
+        return SimpleNamespace(present=True, charged_bytes=0)
+
+    execution = object.__new__(driver.DataflowExecution)
+    execution._bounds, execution._control_residency = bounds, None
+    execution._works = {work.work_id: work}
+    execution._chunk_domains = {}
+    execution._phase_work_assignments = {work.work_id: (value.allocation_id, value.boot_id, value.assignment_epoch)}
+    execution._done, execution._idle = {value.allocation_id}, set()
+    inline = {'ref': identity('original-inline-completion')}
+    execution._pending_completions = {'original-other-domain': inline}
+    execution._run_id, execution._attempt, execution._fence = lambda: value.run_id, lambda: value.attempt, lambda: value.fence
+    execution._action = SimpleNamespace(action_id=value.action_id)
+    execution._physical = physical
+    execution._endpoints = {value.allocation_id: SimpleNamespace(_assignment=SimpleNamespace(source_splits=()))}
+    execution._store = SimpleNamespace(read=lambda original, **kw: iter((raw,)), retain_closure=retain)
+    execution._cut = None
+    execution._send_completion_accepted = accepted.append
+    event = SimpleNamespace(work_id=work.work_id, allocation_id=value.allocation_id,
+        boot_id=value.boot_id, assignment_epoch=value.assignment_epoch, payload_ref=ref)
+    execution._accept_work_completion(event)
+    execution._accept_work_completion(event)
+    assert execution._pending_completions['original-other-domain'] is inline
+    assert execution._pending_completions[work.work_id]['completion'] == value
+    assert len(holds) == 1 and holds[0][0] == ref
+    assert accepted == [work.work_id, work.work_id]
+
+
 def test_unknown_exit_retains_original_endpoints_and_control_service():
     execution = object.__new__(driver.DataflowExecution)
     endpoint = object()
@@ -289,6 +478,7 @@ def _whole_driver(stages, exchanges=()):
     execution._works = {}
     execution._endpoints = {}
     execution._stopping = False
+    execution._cancelled = execution._publication_stopping = False
     execution._phase_work_assignments = {}
     execution._pending_completions = {}
     for stage in stages:
@@ -856,3 +1046,115 @@ def test_assignment_projects_canonical_policy_union_without_outside_occurrences(
     assignment = execution._assignment(SimpleNamespace(partition_ids=stage.partitions), stage)
     assert calls == [expected] and assignment.request_bindings is bindings
     assert assignment.schema == 'demiflow.dataflow_assignment.v10' and assignment.chunk_policies == {}
+
+
+@pytest.mark.parametrize('writer_still_running', [False, True])
+def test_cancel_reconciles_only_exited_driver_cut_and_stops_remaining_owners(writer_still_running):
+    execution = object.__new__(driver.DataflowExecution)
+    execution._cancelled = execution._closed = False
+    execution._state = 'running'
+    execution._cut = object()
+    execution._publication_future = None
+    execution._completed_save = object()
+    calls = []
+    first = OSError('fit-cancel')
+
+    def fit_cancel():
+        calls.append('fit')
+        raise first
+
+    def drain():
+        calls.append('drain')
+        if not writer_still_running:
+            execution._completed_save = None
+        raise RuntimeError('drain-notification')
+
+    def abort(cut, *, reason):
+        assert cut is execution._cut and reason == 'test-cancel'
+        assert execution._completed_save is None
+        calls.append('abort')
+        raise RuntimeError('pending-cut-retained')
+
+    execution._fit = SimpleNamespace(cancel=fit_cancel)
+    execution._services = SimpleNamespace(execution_shares=None,
+        journal_service=SimpleNamespace(stop_model_admission=lambda reason: calls.append('model')))
+    execution._checkpoint = SimpleNamespace(abort_pending=abort)
+    execution._settle_polled_controls = lambda: calls.append('settle')
+    execution._drain_publication = drain
+    execution._endpoint_drain_order = lambda: ('first-endpoint', 'second-endpoint')
+    execution._cleanup_grace_ms = lambda: 100
+    execution._stop_endpoints = lambda endpoints, **kwargs: calls.extend(endpoints)
+    with pytest.raises(OSError) as caught:
+        execution.cancel('test-cancel')
+    assert caught.value is first
+    assert calls == ['fit', 'model', 'settle', 'drain',
+                     *([] if writer_still_running else ['abort']), 'first-endpoint', 'second-endpoint']
+    assert any('drain-notification' in note for note in first.__notes__)
+    assert any(('original driver writer' if writer_still_running else 'pending-cut-retained') in note
+               for note in first.__notes__)
+
+
+@pytest.mark.parametrize('notice_first', [False, True])
+def test_natural_inline_capture_waits_for_both_original_facts_before_driver_save(monkeypatch, notice_first):
+    from demiflow.execution.action_driver import checkpoint_capture
+    capture = object.__new__(checkpoint_capture.CaptureRound)
+    work_id, digest = 'a' * 64, 'b' * 64
+    original = SimpleNamespace(cut_id='cut', handoff_completions={})
+    completion = SimpleNamespace(work_id=work_id)
+    derived = SimpleNamespace(cut_id='cut', handoff_completions={work_id: completion})
+    registration = SimpleNamespace(capture_id='capture', request=original)
+    event = SimpleNamespace(kind='checkpoint_completed', work_id=work_id, allocation_id='allocation',
+        payload={'cut_id': 'cut', 'capture_id': 'capture', 'completion_digest': digest})
+    # The new v6 closed codec belongs to16. This focused driver test consumes
+    # its agreed decoded identity; the actualwire test lives with that owner.
+    monkeypatch.setattr(checkpoint_capture, 'decode_checkpoint_completed',
+                        lambda event, **kwargs: event.payload['completion_digest'])
+    calls = []
+
+    def bind(notice, *, completion):
+        assert notice is event and completion is execution._pending_completions[work_id]['completion']
+        calls.append('bind')
+        return derived
+
+    def save(actual_registration, actual_completion, *, saver_request):
+        assert actual_registration is registration and actual_completion is completion
+        assert saver_request is derived and registration.request is original
+        if execution._completed_save is not None:
+            return False
+        execution._completed_save = object()
+        calls.append('save')
+        return True
+
+    def acknowledge(notice, *, completion_ref):
+        assert notice is event and completion_ref == digest and work_id in capture.saved
+        assert execution._completed_save is None
+        calls.append('ack')
+
+    execution = SimpleNamespace(_cancelled=False, _publication_stopping=False, _bounds=None,
+        _pending_completions={}, _contributions={}, _completed_save=None,
+        _checkpoint=SimpleNamespace(bind_completed_capture=bind), _start_completed_save=save,
+        _endpoints={'allocation': SimpleNamespace(acknowledge_completed_capture=acknowledge)},
+        _send_completion_accepted=lambda key: calls.append('accepted'))
+    capture.execution, capture.cut, capture.chunk = execution, original, True
+    capture.registrations = {work_id: registration}
+    capture.groups, capture.downstream = {work_id: (work_id,)}, {work_id: set()}
+    capture.registered, capture.sent = {work_id}, {work_id}
+    capture.saved, capture.released = set(), set()
+    capture.completed, capture.inline_completed, capture.saver_requests = {}, {}, {}
+    capture.captured, capture.completion_frontiers = {}, {}
+    if notice_first:
+        capture.observe(event)
+    else:
+        execution._pending_completions[work_id] = {'ref': digest, 'completion': completion}
+        capture.advance()
+    assert calls == [] and not capture.saved
+    execution._pending_completions[work_id] = {'ref': digest, 'completion': completion}
+    capture.observe(event)
+    capture.advance()
+    assert calls == ['bind', 'save'] and not capture.released
+    assert original.handoff_completions == {}
+    execution._completed_save = None  # Real join/adoption is tested separately above.
+    capture.completed_saved(work_id, SimpleNamespace(work_id=work_id, cut_id='cut', participant_id='participant'))
+    assert calls == ['bind', 'save', 'ack', 'accepted'] and capture.all_released
+    capture.observe(event)
+    assert calls == ['bind', 'save', 'ack', 'accepted']

@@ -22,8 +22,9 @@ def inputs(*, count=16, opaque=False):
         plan=LogicalPlan((*prefix, RepartitionOp(num_blocks=8))), arguments={})
     graph = lower_action(request, bounds=bounds, inputs=CompileInputs()).graph
     snapshot = snapshot_source(source, action=SimpleNamespace(action_id=request.action_id),
-                               store=None, bounds=bounds, source_id=graph.sources[0])
-    splits = plan_source_splits(snapshot, source, target_partitions=4, bounds=bounds)
+                               store=None, bounds=bounds, source_id=graph.sources[0], policy=policy)
+    splits = plan_source_splits(snapshot, source, target_partitions=4, bounds=bounds,
+                               required_domain='local')
     occurrence, = (n.occurrence_id for n in graph.nodes if n.kernel.kind == 'RepartitionOp')
     return graph, occurrence, (snapshot,), splits, bounds, policy
 

@@ -1,15 +1,49 @@
 """Closed, passive host probes over the existing local/native/Ray carriers."""
 from contextlib import ExitStack, closing
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import time
 import threading
 
-from ..contracts.dataflow import ArtifactRef, Bounds
+from ..contracts.dataflow import ArtifactRef, Bounds, HostDescriptor
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.recovery_contract import document
 from ..storage.lease import ObjectFileLease, ObjectLease, protocol_identity
 from ..storage.objects import RunArtifactStore
+
+
+@dataclass(frozen=True, eq=False)
+class _OriginalCollectorProbe:
+    """Current-process observer only; never an executable host or wire value."""
+    descriptor: HostDescriptor
+    binding: object
+
+    @property
+    def host_id(self):
+        return self.descriptor.host_id
+
+    @property
+    def provider(self):
+        return self.descriptor.provider
+
+    @property
+    def store_domains(self):
+        return self.descriptor.store_domains
+
+
+def _check_collector_probe(host, store, *, deadline):
+    from .store_capabilities import collector_host_id
+    from ..storage.lease import validate_reclamation_binding
+    descriptor = host.descriptor
+    if (type(descriptor) is not HostDescriptor or descriptor.logical_resources
+            or descriptor.isolation_capabilities or descriptor.store_domains != (store.store_id,)):
+        raise DataflowError('FENCED', 'Collector observation cannot carry execution capacity')
+    binding = validate_reclamation_binding(host.binding, store_id=store.store_id)
+    if (binding is None or binding != store.reclamation_binding
+            or binding['root_identity']['provider_id'] != descriptor.provider
+            or collector_host_id(binding, deadline=deadline) != descriptor.host_id):
+        raise DataflowError('FENCED', 'Collector observation differs from the actual original participant')
+    return descriptor.host_id
 
 
 def remaining(deadline):
@@ -175,7 +209,12 @@ def invoke_probe(host, request, *, store, bounds, deadline, provider=None, retai
     duration = remaining(deadline)
     if any(not item.closed for item in getattr(store, '_pending_host_probes', ())):
         raise DataflowError('UNKNOWN_EFFECT', 'Original host probe has not actually returned')
-    if host.provider == 'local':
+    if type(host) is _OriginalCollectorProbe:
+        actual = _check_collector_probe(host, store, deadline=deadline)
+        reply = execute_probe(request, root=store.root, store_id=store.store_id,
+                              host_id=actual, deadline=deadline)
+        _check_collector_probe(host, store, deadline=deadline)
+    elif host.provider == 'local':
         if host.host_id != 'local':
             raise DataflowError('FENCED', 'Local proof cannot authenticate another host identity')
         reply = execute_probe(request, root=store.root, store_id=store.store_id,

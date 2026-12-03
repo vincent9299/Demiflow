@@ -71,9 +71,12 @@ class FetchCall:
             raise DataflowError('INVALID_CONTRACT', 'Invalid passive download declaration')
         self.declaration = declaration
         self.transfer = self.io = self.route = None
+        self._closing = False
+        self._close_task = None
+        self._route_attached = False
 
     def bind(self, services, occurrence, projection, *, request_policy_ref):
-        if (self.io is not None or dict(projection) != self.declaration.budget_projection(services.bounds)
+        if (self._closing or self.io is not None or dict(projection) != self.declaration.budget_projection(services.bounds)
                 or request_policy_ref != self.declaration.request_policy_ref):
             raise DataflowError('FENCED', 'Download adapter differs from its sealed work')
         self.store = services.store
@@ -87,6 +90,8 @@ class FetchCall:
         self.projection = dict(projection)
 
     async def astart(self):
+        if self._closing:
+            raise DataflowError('CANCELLED', 'Download owner is closing')
         from demiflow.services.blocking_io import BlockingIOPool
         concurrency = self.declaration.concurrency
         self.io = BlockingIOPool(concurrency, name='demiflow-download')
@@ -118,23 +123,62 @@ class FetchCall:
                                              journal.return_quota_shares)
                 route = RequestRoute(control, access, ref, self.declaration.policy, keys=keys)
             transfer = Transfer(self.declaration.policy, self.declaration.concurrency, self.io)
-            transfer.open(request_route=route)
-            if route is not None and route.control is not None:
-                route.control.attach()
             self.transfer, self.route = transfer, route
+            try:
+                transfer.open(request_route=route)
+                if route is not None and route.control is not None:
+                    route.control.attach()
+                    self._route_attached = True
+            except BaseException:
+                self._closing = True
+                raise
 
     async def aclose(self):
-        try:
-            if self.transfer is not None:
-                await self.transfer.aclose()
-        finally:
+        self._closing = True
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_owned())
+        task, cancelled = self._close_task, None
+        while not task.done():
             try:
-                if self.route is not None and self.route.control is not None:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = error
+            except BaseException:
+                break
+        try:
+            task.result()
+        except BaseException:
+            if self._close_task is task:
+                self._close_task = None
+            raise
+        if cancelled is not None:
+            raise cancelled
+
+    async def _close_owned(self):
+        # Until transport close is confirmed it still owns the request route
+        # and may need its original I/O pool. Do not detach or discard either.
+        if self.transfer is not None:
+            await self.transfer.aclose()
+            self.transfer = None
+        errors = []
+        if self.route is not None:
+            try:
+                if self._route_attached:
                     await self.route.control.detach()
-            finally:
-                if self.io is not None:
-                    await self.io.aclose()
-                self.transfer = self.io = self.route = None
+            except BaseException as error:
+                errors.append(error)
+            else:
+                self.route = None
+                self._route_attached = False
+        if self.io is not None:
+            try:
+                await self.io.aclose()
+            except BaseException as error:
+                errors.append(error)
+            else:
+                self.io = None
+        if errors:
+            raise BaseExceptionGroup('Download cleanup failed', errors)
 
     async def _open(self, budget, timeout):
         deadline = time.monotonic() + timeout
@@ -151,6 +195,9 @@ class FetchCall:
     async def __call__(self, row):
         from demiflow.collect.raw_transport import Outcome
         from demiflow.execution.worker.row_scope import current_row_scope
+
+        if self._closing:
+            raise DataflowError('CANCELLED', 'Download owner is closing')
 
         declaration = self.declaration
         policy = declaration.policy

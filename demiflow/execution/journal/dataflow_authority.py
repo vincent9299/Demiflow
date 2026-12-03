@@ -1260,17 +1260,16 @@ class DriverJournalService:
                 or binding['action_id'] != self._action.action_id):
             raise DataflowError('FENCED', 'Worker has no current original authorization')
         if event.work_id is None:
-            if event.kind in REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS:
-                raise DataflowError('FENCED', 'Worker request control has no original assigned work')
+            if event.assignment_epoch is not None:
+                raise DataflowError('FENCED', 'Physical journal command cannot carry an assignment epoch')
             if event.kind == 'artifact':
                 if (artifact_kind in PROGRAM_SCRATCH_CLEANUP_KINDS
                         or binding['program_loading'] and artifact_kind in PROGRAM_SCRATCH_WRITE_KINDS):
                     return lease, binding
                 raise DataflowError('FENCED', 'Physical program loading cannot admit this artifact command')
-            if (binding['work_id'] is not None or not binding['business_enabled']) and event.kind not in {
-                    'read_configuration', 'check_grant'}:
-                raise DataflowError('FENCED', 'Physical program loading cannot admit business journal commands')
-            return lease, binding
+            if event.kind == 'check_grant':
+                return lease, binding
+            raise DataflowError('FENCED', 'Worker business journal command requires its original assigned work')
         current = (binding['work_id'], binding['assignment_epoch'])
         source = (event.work_id, event.assignment_epoch)
         capture = event.kind == 'artifact' and payload.get('checkpoint_id') is not None
@@ -1414,11 +1413,11 @@ class DriverJournalService:
                 if payload.get('occurrence_id') not in self._worker_occurrences.get((lease.allocation_id, lease.boot_id), ()):
                     raise DataflowError('FENCED', 'Worker does not own the recovery restriction occurrence')
                 value = self._restrict_recovery(payload.get("occurrence_id"))
-            elif event.kind == "read_configuration":
-                value = self._read_configuration()
-            else:
+            elif event.kind == "check_grant":
                 self._check_grant()
                 value = {"operation_id": inner_id}
+            else:
+                raise DataflowError('INVALID_CONTRACT', 'Journal command has no current fixed handler')
         except DataflowError as exc:
             return self._failure_reply(event, exc)
         finally:
@@ -1648,13 +1647,6 @@ class DriverJournalService:
         self._journal.bind_source(self._fence,
             self._action.action_id + '-state-recovery-restriction', fact)
         return {'occurrence_id': occurrence_id, 'recovery': 'attempt_only'}
-
-    def _read_configuration(self):
-        """Read original run facts; stage routing travels only in its assignment."""
-        identity_doc = self._journal.recovery_identity(memory_admission=self.control_memory_port())
-        if identity_doc is None:
-            raise DataflowError("UNKNOWN_EFFECT", "sealed configuration is unavailable")
-        return {"limits": identity_doc["limits"], "run_id": identity_doc["run_id"]}
 
     def _check_grant(self, *, db=None):
         from contextlib import nullcontext

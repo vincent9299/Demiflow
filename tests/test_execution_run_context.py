@@ -155,7 +155,7 @@ def test_sdk_actions_with_different_graph_budgets_lower_commit_and_place_with_on
     from demiflow.execution.contracts.dataflow import SourceSnapshot
     from demiflow.planning.dataflow_compile import lower_action
     from demiflow.planning.dataflow_place import compile_physical_dataflow
-    from test_dataflow_compile_inputs import _request
+    from demiflow.execution.executors.dataflow_api import make_action_request
     from test_execution_control_declarations import never_called
     from test_runtime_v3_p import _constants, _host
 
@@ -168,7 +168,9 @@ def test_sdk_actions_with_different_graph_budgets_lower_commit_and_place_with_on
         for _ in range(8):
             many = many.map(never_called, node_concurrency=2, concurrency_group='group-0')
         with run.action({'kind': 'run', 'purpose': 'compile larger original graph'}) as first:
-            request = replace(_request(many, kind='run', arguments={}, action_id=first.action_id), action=first)
+            request = make_action_request(many._executor, many._source, many._plan,
+                                          kind='run', arguments={})
+            assert request.action is first and request.worker_host_ref is run.worker_host
             compiled = lower_action(request, bounds=large, inputs=compile_inputs(request,
                 control_declarations=run.control_declarations, node_groups=run.execution.node_groups))
             assert len(compiled.control_bindings) == 8
@@ -177,7 +179,9 @@ def test_sdk_actions_with_different_graph_budgets_lower_commit_and_place_with_on
             first.complete({'compile_only': True})
         one = data.range(2).map(never_called, node_concurrency=1, concurrency_group='group-1')
         with run.action({'kind': 'run', 'purpose': 'compile smaller subsequent graph'}) as second:
-            request = replace(_request(one, kind='run', arguments={}, action_id=second.action_id), action=second)
+            request = make_action_request(one._executor, one._source, one._plan,
+                                          kind='run', arguments={})
+            assert request.action is second and request.worker_host_ref is run.worker_host
             compiled = lower_action(request, bounds=small, inputs=compile_inputs(request,
                 control_declarations=run.control_declarations, node_groups=run.execution.node_groups))
             assert len(compiled.graph.nodes) == 3 and len(compiled.control_bindings) == 1

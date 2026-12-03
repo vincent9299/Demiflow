@@ -89,7 +89,7 @@ _DURABILITIES = frozenset({"ephemeral", "durable"})
 _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown", "release_unsent"})
 _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknown", "unsent"})
 JOURNAL_EVENT_KINDS = frozenset({
-    "effect", "artifact", "reserve", "read_action", "read_configuration", "check_grant",
+    "effect", "artifact", "reserve", "read_action", "check_grant",
     "restrict_recovery", "native_request",
 }) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS
 _EVENT_KINDS = JOURNAL_EVENT_KINDS | frozenset({
@@ -2151,10 +2151,26 @@ class EffectReply:
         _opt_ref(self.receipt_ref, "EffectReply.receipt_ref")
 
 
+def _validate_worker_event_binding(schema, kind, payload):
+    """Check passive event/work shape; original journal/host authority is separate."""
+    physical_only = {'ready', 'idle', 'closed'}
+    if schema == 'demiflow.dataflow_event.v3':
+        # Storage observations describe the actual physical lease even while
+        # idle. A real startup failure likewise has no invented business work.
+        if kind in physical_only | {'failure', 'check_grant'} | STORAGE_CHECKPOINT_EVENTS:
+            return
+        if (kind == 'artifact' and isinstance(payload, _RuntimeMapping)
+                and payload.get('kind') in {'begin_staging', 'grow_staging', 'inspect', 'release_staging'}):
+            return
+        raise _err('Business WorkerEvent requires its original work and assignment epoch')
+    if schema == 'demiflow.dataflow_event.v4' and kind in physical_only:
+        raise _err('Physical WorkerEvent cannot acquire a business work identity')
+
+
 @dataclass(frozen=True)
 class WorkerEvent:
     schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5", "demiflow.dataflow_event.v6"]
-    kind: Literal["ready", "work_started", "work_finished", "work_released", "chunk_ready", "progress", "cut", "effect", "artifact", "reserve", "read_action", "read_configuration", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
+    kind: Literal["ready", "work_started", "work_finished", "work_released", "chunk_ready", "progress", "cut", "effect", "artifact", "reserve", "read_action", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
     operation_id: str
     run_id: str
     attempt: int
@@ -2201,6 +2217,7 @@ class WorkerEvent:
             from .transport import validate_event_transport
             validate_event_transport(self.kind, self.payload, work_id=self.work_id,
                                      assignment_epoch=self.assignment_epoch)
+        _validate_worker_event_binding(self.schema, self.kind, self.payload)
         validate_chunk_event_shape(self.schema, self.kind, self.payload, self.payload_ref, identity=vars(self))
         if self.schema == CHUNK_EVENT_SCHEMA:
             return
@@ -3451,7 +3468,6 @@ class WorkerJournalPort(Protocol):
     def reserve(self, operation_id: str, amounts: Mapping[str, int]) -> None: ...
     def read_action(self, action_id: str) -> Mapping[str, Json]: ...
     def restrict_recovery(self, occurrence_id: str) -> None: ...
-    def read_configuration(self) -> Mapping[str, Json]: ...
     def check_grant(self) -> None: ...
 
 

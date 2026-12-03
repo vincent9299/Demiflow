@@ -5,8 +5,8 @@ from types import SimpleNamespace
 from demiflow.data.dataset import Dataset
 from demiflow.data.plan import LogicalPlan
 from demiflow.data.sources import ItemsSource
-from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
-from demiflow.execution.contracts.dataflow import ActionRequest, SourceSnapshot, thaw_json
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
+from demiflow.execution.contracts.dataflow import SourceSnapshot, thaw_json
 from demiflow.execution.sources.snapshots import _split
 from demiflow.planning.dataflow_compile import lower_action
 from demiflow.planning.dataflow_place import _fusible, _refine_source_partitions, _routing, partition_stages
@@ -15,8 +15,8 @@ from demiflow.planning.dataflow_policy import resolve_runtime_policy
 
 def compiled(dataset, **options):
     policy, bounds = resolve_runtime_policy(options, {}, provider='local')
-    request = ActionRequest('run', dataset._source, dataset._plan, {}, None, (), 'local',
-                            SimpleNamespace(action_id='m04-layout'))
+    request = CompileAction(kind='run', source=dataset._source, plan=dataset._plan,
+                            arguments={}, action_id='m04-layout')
     graph = lower_action(request, bounds=bounds, inputs=CompileInputs()).graph
     return graph, policy, bounds, partition_stages(graph, policy=policy, bounds=bounds)
 
@@ -105,8 +105,7 @@ def test_real_native_aggregate_preserves_result_and_original_source_carrier(tmp_
     import pyarrow as pa
     from demiflow import data
     from demiflow.data.aggregate import Count, Sum
-    from demiflow.execution.pipeline.local_kernel import local_execution
-    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
     import demiflow.planning.dataflow_place as place
     observed = []
     original = place.batch_carrier
@@ -115,7 +114,8 @@ def test_real_native_aggregate_preserves_result_and_original_source_carrier(tmp_
         observed.append(result)
         return result
     monkeypatch.setattr(place, 'batch_carrier', record)
-    with RunContext.start(tmp_path / 'run'), local_execution(workers=2, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(
+            workers=2, worker_mode='thread')):
         result = data.from_arrow(pa.table({'v': range(19)})).aggregate(Count(), Sum('v')).take_all(
             max_rows=1, max_bytes=4096)
     assert result == [{'count()': 19, 'sum(v)': 171}]
@@ -124,11 +124,10 @@ def test_real_native_aggregate_preserves_result_and_original_source_carrier(tmp_
 
 def test_real_keyed_join_and_reduce_cover_all_buckets_with_two_workers(tmp_path):
     from demiflow import data
-    from demiflow.execution.pipeline.local_kernel import local_execution
     from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
     from demiflow.execution.seal.sealed_plans import load_execution_plan
     with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(
-            workers=2, partitions=8, worker_mode='thread')) as run, local_execution():
+            workers=2, partitions=8, worker_mode='thread')) as run:
         left = data.from_items([{'k': i % 5, 'v': i} for i in range(23)])
         right = data.from_items([{'k': k, 'w': 2} for k in range(5)])
         result = left.join(right, on='k').reduce_by_key(

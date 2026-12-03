@@ -553,7 +553,6 @@ class WorkerJournalClient:
         self._root = self if owner is None else owner
         self._work_binding = work_binding
         self._work_closed = False
-        self._capture_purpose = None
         if owner is not None:
             import re
 
@@ -624,26 +623,6 @@ class WorkerJournalClient:
             self._active_work = binding
             return view
 
-    def capture_completed_work(self, work, *, assignment_epoch, checkpoint_id, capture_id):
-        """Borrow the same physical journal for one immutable material purpose.
-
-        No active-work binding is installed. Every command is restricted here
-        and independently rechecked against the original 15 registration.
-        """
-        from demiflow.execution.contracts.dataflow import PartitionWork
-        import re
-        root = self._root
-        if (root is not self or type(work) is not PartitionWork or work.chunk is None
-                or work.stage_id != root._lease.stage_id or work.partition_id not in root._lease.partition_ids
-                or any(type(value) is not str or re.fullmatch('[0-9a-f]{64}', value) is None
-                       for value in (checkpoint_id, capture_id))):
-            raise DataflowError('FENCED', 'Completed capture view differs from its original physical work')
-        view = WorkerJournalClient(transport=root._transport, lease=root._lease, bounds=root._bounds,
-            action_id=root._action_id, work_binding=(work.work_id, assignment_epoch), owner=root)
-        view._work_closed = True
-        view._capture_purpose = (checkpoint_id, capture_id)
-        return view
-
     def close_work(self):
         """Retire business admission; registered capture RPCs keep their real owner.
 
@@ -707,9 +686,6 @@ class WorkerJournalClient:
             # A legacy cut id alone is still ordinary work-scoped traffic.
             capture = (decoded.checkpoint_id is not None and decoded.checkpoint_capture_id is not None)
         root = self._root
-        if self._capture_purpose is not None and (not capture or
-                (payload.get('checkpoint_id'), payload.get('checkpoint_capture_id')) != self._capture_purpose):
-            raise DataflowError('FENCED', 'Completed capture view only admits its original checkpoint material purpose')
         event = self._event(kind, operation_id, payload)
         wire_id = event.operation_id
         deadline_ms = self._bounds.timeout_ms
@@ -724,7 +700,7 @@ class WorkerJournalClient:
                 program_scratch = (kind == 'artifact' and payload.get('kind') in
                                    PROGRAM_SCRATCH_WRITE_KINDS | PROGRAM_SCRATCH_CLEANUP_KINDS)
                 if (self._work_binding is None and not program_scratch
-                        and kind not in {'check_grant', 'read_configuration'}):
+                        and kind != 'check_grant'):
                     raise DataflowError('FENCED', 'Worker journal business needs an original work view')
                 if (self._work_binding is not None and self._work_binding != root._active_work and not capture
                         and kind not in {'request_share_return', 'execution_share_return'}):
@@ -1003,9 +979,6 @@ class WorkerJournalClient:
         identifier(occurrence_id)
         self._request('restrict_recovery', identity(['restrict-recovery-v3',
             self._lease.boot_id, occurrence_id]), {'occurrence_id': occurrence_id})
-
-    def read_configuration(self) -> Mapping[str, object]:
-        return self._request("read_configuration", identity(["read-configuration-v3", self._lease.boot_id]), {})
 
     def bind_request_control(self, assignment):
         """Install the original v10 stage bindings and one passive physical sender.

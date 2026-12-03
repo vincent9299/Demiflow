@@ -219,6 +219,7 @@ class DataflowExecution:
         self._works = {}
         self._chunk_domains = {}
         self._chunk_metric_origins = {}
+        self._restored_chunk_metric_rows = {}
         self._completed_frontier_coordinates = {}
         self._phase_work_assignments = {}
         self._phase_capture_cohort = ()
@@ -784,6 +785,8 @@ class DataflowExecution:
                         exchanges=physical.exchanges, splits=physical.splits,
                         policy=physical.policy, bounds=physical.bounds)
                     if windows is not None and work.stage_id in windows:
+                        if residency is not None:
+                            residency.reserve_retained((work.work_id, contribution.cut_id, prefix['outputs']))
                         self._restored_window_frontiers[work.work_id] = (contribution.cut_id, prefix['outputs'])
                     elif prefix['outputs']:
                         raise DataflowError('FENCED', 'Restored output occupancy has no original bounded work window')
@@ -814,7 +817,8 @@ class DataflowExecution:
                 base = old['rows_output'] - rows_output
                 if occurrence not in stage.occurrences or partition != work.partition_id or base < 0:
                     raise DataflowError('FENCED', 'Restored work counter exceeds its original occurrence total')
-                self._chunk_metric_origins[key] = (work.work_id, epoch), dict(old, rows_output=base)
+                self._chunk_metric_origins[key] = (work.work_id, epoch), {
+                    'rows_input': None, **old, 'rows_output': base}
         journal.register_worker(lease, stage.occurrences, work=work, assignment_epoch=epoch)
         self._works[work.work_id] = work
         self._phase_work_assignments[work.work_id] = (lease.allocation_id, lease.boot_id, epoch)
@@ -1311,7 +1315,8 @@ class DataflowExecution:
                 self._set_result(self._restore_image)
                 return
             from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA
-            if self._restore_image.schema not in (RECOVERY_IMAGE_SCHEMA, 'demiflow.dataflow_recovery_image.v6'):
+            if self._restore_image.schema not in (RECOVERY_IMAGE_SCHEMA,
+                    'demiflow.dataflow_recovery_image.v6', 'demiflow.dataflow_recovery_image.v7'):
                 raise DataflowError('INCOMPATIBLE_HISTORY',
                     'Continuing this action needs original logical work recovery evidence. Start a new run.')
             restore_node_metrics(self, self._restore_image)
@@ -1343,6 +1348,13 @@ class DataflowExecution:
                     parts |= member_partitions(self._physical, residency, 'active')
                 retired_ids = set(participant_ids(self._physical, parts))
             for contribution in self._restore_image.contributions:
+                if (contribution.completion_ref is not None
+                        and self._restore_image.completed_work.get(contribution.work_id)
+                            == contribution.completion_ref):
+                    # A v7 natural completion can retain actual operator state
+                    # as evidence. Its work is already complete, so this state
+                    # is never hydrated or required to resume an actor.
+                    continue
                 # Older iterator-close cuts can mark the terminal's input
                 # closed while a finite kernel still has an unproduced suffix.
                 # This is not evidence of satisfying the declared action: the
@@ -2381,10 +2393,13 @@ class DataflowExecution:
             if occ not in assigned or partition not in active_partitions:
                 raise DataflowError("FENCED", "node observation is outside assigned stage")
             from demiflow.execution.journal.dataflow_operator_observations import validated_node_counters
-            metrics = validated_node_counters(payload['metrics'])
-            if (metrics['rows_input'] is not None) != endpoint._assignment.track_input_progress:
-                raise DataflowError('FENCED', 'input progress differs from its original deployment')
-            old = self._node_metrics.get((occ, partition), {'rows_input': None, 'rows_output': 0})
+            metrics = validated_node_counters(payload['metrics'],
+                track_input_progress=endpoint._assignment.track_input_progress)
+            # Only the sealed deployment controls the wire shape. Internal
+            # display/attempt counters may represent unavailable input as None;
+            # this normalized view is never sent back as worker authority.
+            metrics = {'rows_input': None, **metrics}
+            old = {'rows_input': None, **self._node_metrics.get((occ, partition), {'rows_output': 0})}
             if work.chunk is not None:
                 counter_key = occ, partition
                 owner = work.work_id, event.assignment_epoch
@@ -2393,6 +2408,8 @@ class DataflowExecution:
                     origin = self._chunk_metric_origins[counter_key] = owner, dict(old)
                 metrics = {key: None if value is None else value + (origin[1][key] or 0)
                            for key, value in metrics.items()}
+                if any(value is not None and value >= 2**63 for value in metrics.values()):
+                    raise DataflowError('INVALID_CONTRACT', 'Cumulative node counters exceed int63')
             if any(metrics[k] < old[k] for k in metrics if metrics[k] is not None and old[k] is not None):
                 raise DataflowError("FENCED", "node counters moved backwards within a worker boot")
             self._node_metrics[(occ, partition)] = metrics
@@ -2725,7 +2742,7 @@ class DataflowExecution:
             channel_producer_completions, read_completion_frontiers, read_cut_output_stops,
         )
         image = self._restore_image
-        if image is None or image.schema != RECOVERY_IMAGE_SCHEMA:
+        if image is None or image.schema not in (RECOVERY_IMAGE_SCHEMA, 'demiflow.dataflow_recovery_image.v7'):
             return
         remaining = self._bounds.max_state_bytes
         specs = {item.channel_id: item for item in self._physical.exchanges}
@@ -2839,7 +2856,8 @@ class DataflowExecution:
                 self._send_completion_accepted(work.work_id)
             return
         if (len(self._pending_completions) >= self._bounds.max_partitions
-                or sum(item['ref'].size_bytes for item in self._pending_completions.values())
+                or sum(item['ref'].size_bytes for item in self._pending_completions.values()
+                       if type(item['ref']) is ArtifactRef)
                     + ref.size_bytes > self._bounds.max_state_bytes):
             raise DataflowError('BUDGET_EXCEEDED', 'Pending work completions exceed the original metadata budget')
         residency = getattr(self, '_control_residency', None)
@@ -3532,7 +3550,7 @@ class DataflowExecution:
         for target in self._exchange.redeliver_parked(self._by_partition):
             self._idle.discard(target._allocation_id)
 
-    def _start_completed_save(self, registration, completion):
+    def _start_completed_save(self, registration, completion, *, saver_request=None):
         """Borrow one candidate's original driver window; never revive a worker."""
         if self._completed_save is not None:
             return False
@@ -3547,7 +3565,7 @@ class DataflowExecution:
         from ..contracts.transport import endpoint_from_document
         from ..worker.checkpoint_budget import checkpoint_work_windows, _closed_row_sizes, _row_shape_options
         from ..journal.control_decode import ControlDecode
-        cut = registration.request
+        cut = registration.request if saver_request is None else saver_request
         work = cut.work_specs[completion.work_id]
         item = self._pending_completions.get(work.work_id)
         if (item is None or item['completion'] is not completion or item['hold_released']
@@ -3906,8 +3924,16 @@ class DataflowExecution:
             self._drain_publication()
         except BaseException as exc:
             pending_error = _retain_cleanup_error(pending_error, exc)
-        # Close reconciles the unpublished cut after its actual saves have
-        # stopped. Cancellation alone gives no permission to drop a hold.
+        try:
+            if self._cut is not None and self._checkpoint is not None:
+                if self._publication_future is not None or self._completed_save is not None:
+                    raise DataflowError('UNKNOWN_EFFECT', 'Pending cut still has an original driver writer')
+                # 13 closes new cut writes and releases only its own unprepared
+                # holds. Active worker/physical/P obligations stay with their
+                # original owners; prepared or uncertain publication is retained.
+                self._checkpoint.abort_pending(self._cut, reason=reason)
+        except BaseException as exc:
+            pending_error = _retain_cleanup_error(pending_error, exc)
         try:
             self._stop_endpoints(self._endpoint_drain_order(), reason=reason, cancel=True,
                 deadline=time.monotonic() + self._cleanup_grace_ms() / 1000)

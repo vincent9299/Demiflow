@@ -27,9 +27,12 @@ def test_public_first_action_capture_keeps_original_graph_and_no_host(passive_on
     reached = []
 
     def entry():
+        result = data.range(3).map(forbidden).take_all(max_rows=4, max_bytes=65536)
+        reached.append(result)
+
+    def configured_preview():
         with local_execution(worker_mode='thread', workers=2, batch_rows=7, block_size=7):
-            result = data.range(3).map(forbidden).take_all(max_rows=4, max_bytes=65536)
-            reached.append(result)
+            return entry()
 
     observed = []
     if submission:
@@ -38,10 +41,10 @@ def test_public_first_action_capture_keeps_original_graph_and_no_host(passive_on
         assert captured.submission['action_id'] == 'action-1'
         assert captured.submission['outputs'] == []
     else:
-        captured = capture_pipeline(entry, {}, on_compiled=observed.append)
+        captured = capture_pipeline(configured_preview, {}, on_compiled=observed.append)
         assert captured.submission is None
+        assert captured.policy.max_active_workers == 2
     assert captured.kind == 'take_all' and captured.provider == 'local'
-    assert captured.policy.max_active_workers == 2
     assert [n.kernel.kind for n in captured.compiled.graph.nodes] == ['range', 'MapOp', 'take_all']
     assert len(observed) == 1 and not reached and not captured.entry_completed
 

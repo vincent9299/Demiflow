@@ -185,6 +185,32 @@ def finite_spool_windows(spec: KernelSpec, *, bounds, memory_bytes: int):
         recovery_output_bytes=per_port, codec_bytes=codec, execution_bytes=execution))
 
 
+def finite_spool_record_bound(*, bounds, policy, payload_bytes: int, block_partition=False) -> int:
+    """Complete original state-codec fragment for the proved closed grammar.
+
+    Only the caller's hard payload proof may narrow this passive calculation.
+    The input has its original source metadata and no external/native material;
+    arbitrary callbacks and hints cannot establish these facts. This is neither
+    a runtime byte cap nor the different record_frames representation.
+    """
+    import json
+    from demiflow.execution.contracts.dataflow import Bounds, RuntimePolicy
+    from demiflow.execution.contracts.recovery_contract import document
+    from demiflow.execution.worker.checkpoint_budget import _closed_record_metadata
+    if (type(bounds) is not Bounds or type(policy) is not RuntimePolicy
+            or type(payload_bytes) is not int or not 0 < payload_bytes <= bounds.max_row_bytes
+            or type(block_partition) is not bool):
+        raise _err('INVALID_CONTRACT', 'Finite record proof requires original closed metadata and a hard payload bound')
+    metadata = _closed_record_metadata(policy=policy, block_partition=block_partition)
+    document_bytes = payload_bytes + len(document(metadata, bounds.max_control_bytes))
+    prefix = json.dumps(['record', 'f' * 64, CONTROL_INT_MAX],
+                        separators=(',', ':'), ensure_ascii=False).encode()[:-1] + b',"'
+    # record_fragment embeds one valid UTF-8 document; only quotes/backslashes
+    # gain a byte. Keep the original list envelope as its max_bytes check does.
+    return (len(prefix) + 2 * document_bytes + 2
+            + len(state_codec.RECORD_LIST_PREFIX) + len(state_codec.RECORD_LIST_SUFFIX))
+
+
 def finite_spool_input_bound(*, rows: int, record_bytes: int, material_bytes: int,
                             segment_rows: int, bounds) -> int:
     """Passive complete-input proof for original plain, no-material Records.
@@ -1315,12 +1341,8 @@ class OperatorKernel:
 
         # Only the original explicit argument graph is rebound. The business
         # factory sees these values; its target and semantic owner are unchanged.
-        # This is cold, so a factory failure owns no started resource/HTTP task.
         declaration, resources = bind_explicit_resources(declaration, spec=self._spec,
             services=self._services, occurrence=self._occurrence)
-        instance = bind(_resolve_instance(self._spec, self._services, declaration=declaration))
-        import inspect
-        owner = self._state_owner(instance)
         lifecycle = None  # Lifecycle control stays in AsyncInstance, not diagnostics.
         # A unified row map may return an awaitable dynamically even when its
         # synchronous entry runs in the original bounded thread pool. Resolve
@@ -1328,6 +1350,31 @@ class OperatorKernel:
         await_calls = (self._spec.configuration.get('row_result') == 'mapping'
                        if self._spec.kind in {'MapOp', 'BoundMapOp'} else
                        self._spec.configuration.get('execution') != 'thread')
+        partial = None
+        def retain_partial(instance):
+            instance._adapter_detached = True
+            self._install_instance(slot, instance)
+        if self._shared_actor is None:
+            # Retain a real lifecycle owner before resource wiring, the user
+            # factory or work binding can fail. Until a target exists there is
+            # no semantic adapter to detach and no user close hook to call.
+            partial = AsyncInstance(object(), self._services, lifecycle=lifecycle,
+                timeout=self._spec.configuration.get('hard_timeout'),
+                await_calls=await_calls, resident=key is not None)
+            retain_partial(partial)
+            if resources is not None:
+                partial.bind_resources(resources)
+        else:
+            partial = self._shared_actor.acquire(self._occurrence, object(), self._services,
+                lifecycle=lifecycle, timeout=self._spec.configuration.get('hard_timeout'),
+                await_calls=await_calls, resources=resources, retain=retain_partial)
+        target = _resolve_instance(self._spec, self._services, declaration=declaration)
+        partial.target = target
+        if self._shared_actor is None:
+            partial.owner = self._state_owner(target)
+        partial._adapter_detached = False
+        instance = bind(target)
+        owner = self._state_owner(instance)
         if self._shared_actor is not None:
             state_adapter = self._shared_actor.state_adapter
             if state_adapter is not None:
@@ -1335,15 +1382,8 @@ class OperatorKernel:
                     state_binding=self._operator_state_binding(slot))
             if owner is not self._shared_actor.owner:
                 raise _err('CORRUPT_ARTIFACT', 'Shared actor call resolved to a different owner')
-            instance = self._shared_actor.acquire(self._occurrence, instance, self._services,
-                lifecycle=lifecycle, timeout=self._spec.configuration.get('hard_timeout'),
-                await_calls=await_calls, resources=resources)
-        else:
-            instance = AsyncInstance(instance, self._services,
-                                     owner=owner, lifecycle=lifecycle,
-                                     timeout=self._spec.configuration.get('hard_timeout'),
-                                     await_calls=await_calls, resident=key is not None,
-                                     resources=resources)
+        partial.target, partial.owner = instance, owner
+        instance = partial
         self._install_instance(slot, instance)
         if key is not None:
             self._instance_pool.own(key, instance)
@@ -1419,11 +1459,25 @@ class OperatorKernel:
 
     @property
     def can_snapshot_pending(self):
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
         from demiflow.execution.operator_bindings.state import snapshot_ready
-        if not self._instances:
+        from demiflow.execution.operator_bindings.checkpoint import pending_image_capability
+        fact = pending_image_capability(self._spec)
+        # A state-free semantic owner does not prove that an arbitrary live
+        # callback has a complete, bounded invocation image.
+        if not self._instances or fact is None or not fact['snapshot_pending']:
             return False
-        return all(snapshot_ready(None if instance is None else self._state_owner(instance),
-                                  spec=self._spec, pending=True) for instance in self._instances)
+        try:
+            return all(snapshot_ready(None if instance is None else self._state_owner(instance),
+                                      spec=self._spec, pending=True) for instance in self._instances)
+        except DataflowError as error:
+            if error.code != 'UNSUPPORTED_CAPABILITY':
+                raise
+            # The semantic provider cannot snapshot this owner. Keep running
+            # until its actual call exits; do not turn that into replay proof.
+            if self.recovery_restriction is None:
+                self._mark_recovery_restriction(str(error))
+            return False
 
     @property
     def cooperative_finish(self):

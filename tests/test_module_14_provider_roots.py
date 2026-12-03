@@ -40,3 +40,67 @@ def test_physical_wire_carrier_uses_original_declared_fields_only(tmp_path):
         trace.value(frame)
         assert trace.walk(roots=()) == {(actual.store_id, actual.digest)}
         store.close()
+
+
+def test_natural_completion_v2_declares_boundary_without_promoting_evidence(tmp_path):
+    from demiflow.execution.contracts import dataflow as d, dataflow_codec as wire, local_boundary as local
+    from demiflow.execution.exchange.local_capture import persist_completion_boundary
+    from test_work_completion_contract import completion, cut_for
+    with store_fixture(tmp_path) as (run, store, _):
+        old = completion()
+        boundary = dict(schema=local.COMPLETED_BOUNDARY_SCHEMA, work_id=old.work_id,
+            inputs=[], outputs=[], pending_inputs=[], gaps=[], state_ids=[],
+            prefix=dict(inputs=[], outputs=[], output_positions=[]))
+        original_work = cut_for(old).work_specs[old.work_id]
+        boundary_ref = persist_completion_boundary(work=original_work, store=store, bounds=store._bounds,
+            **{name: boundary[name] for name in ('inputs', 'outputs', 'pending_inputs', 'gaps', 'prefix', 'state_ids')})
+        value = replace(old, schema=d.WORK_COMPLETION_SCHEMA_V2, boundary_ref=boundary_ref)
+        raw = wire.encode_wire(value, type_name='WorkCompletion', bounds=store._bounds)
+        frame = json.loads(raw)
+        assert frame['schema'] == 'demiflow.runtime_wire.v8'
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        trace.value(frame)
+        assert tuple(trace.refs.values()) == (boundary_ref,)
+        completion_ref = put(store, raw, d.WORK_COMPLETION_MEDIA)
+        assert _Trace(run.journal, store._bounds, typed_roots=True).walk(roots=(completion_ref,)) == {
+            (ref.store_id, ref.digest) for ref in (completion_ref, boundary_ref)}
+        cut = cut_for(value)
+        local_value = dict(schema=local.LOCAL_BOUNDARY_SCHEMA_V4, cut_id=cut.cut_id,
+            work_id=value.work_id, plan_revision=cut.plan_revision, inputs=[], outputs=[],
+            pending_inputs=[], gaps=[], state_ids=[], prefix=boundary['prefix'],
+            completed_digest=wire.wire_digest(value, 'WorkCompletion', store._bounds))
+        local_ref = put(store, local.encode_local_boundary(local_value, bounds=store._bounds),
+                        local.LOCAL_BOUNDARY_MEDIA_V4)
+        contribution = d.CutContribution(cut.cut_id, value.participant_id, value.boot_id,
+            (), {}, {}, (), (), {}, True, schema=d.CUT_CONTRIBUTION_SCHEMA_V7,
+            work_id=value.work_id, allocation_id=value.allocation_id,
+            assignment_epoch=value.assignment_epoch, completion_ref=completion_ref,
+            local_boundary_ref=local_ref)
+        image = d.RecoveryImage(identity('original-native-image'), cut, (contribution,), {}, (),
+            schema=d.RECOVERY_IMAGE_SCHEMA_V7, completed_work={value.work_id: completion_ref},
+            material_roots=(local_ref,), evidence_refs=(completion_ref,))
+        image_ref = put(store, wire.encode_wire(image, type_name='RecoveryImage', bounds=store._bounds),
+                        'application/json')
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        assert trace.walk(roots=(image_ref,)) == {
+            (ref.store_id, ref.digest) for ref in (image_ref, local_ref, completion_ref)}
+        assert trace.ref_roles[(completion_ref.store_id, completion_ref.key, completion_ref.media_type)] == 'evidence'
+        store.close()
+
+
+def test_local_v4_boundary_keeps_only_original_typed_source_material(tmp_path):
+    from demiflow.execution.contracts import local_boundary as local
+    from test_local_boundary_contract import input_, source, WORK, CUT
+    with store_fixture(tmp_path) as (run, store, _):
+        lease = put(store, b'original source lease')
+        business = put(store, b'opaque offset')
+        item = input_(source(), covered=dict(kind='source', through=1, complete=[]))
+        item['cursor']['lease_ref'] = asdict(lease)
+        item['cursor']['offset'] = asdict(business)
+        value = dict(schema=local.LOCAL_BOUNDARY_SCHEMA_V4, cut_id=CUT, work_id=WORK,
+            plan_revision=1, inputs=[item], outputs=[], pending_inputs=[], gaps=[], state_ids=['kernel'],
+            prefix=dict(inputs=[], outputs=[], output_positions=[]), completed_digest='c' * 64)
+        ref = put(store, local.encode_local_boundary(value, bounds=store._bounds), local.LOCAL_BOUNDARY_MEDIA_V4)
+        assert _Trace(run.journal, store._bounds, typed_roots=True).walk(roots=(ref,)) == {
+            (member.store_id, member.digest) for member in (ref, lease)}
+        store.close()

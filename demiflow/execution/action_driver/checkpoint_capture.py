@@ -34,6 +34,7 @@ class CaptureRound:
         self.boundary_digests = {}
         self.completed = {}
         self.inline_completed = {}
+        self.saver_requests = {}
         self.completion_frontiers = dict(getattr(execution._restore_image, 'completed_work', {}))
         self.completion_frontiers.update(completed)
         self.sent = set()
@@ -145,8 +146,12 @@ class CaptureRound:
 
     def advance(self):
         e = self.execution
+        if e._cancelled or e._publication_stopping:
+            return  # Late original receipts must not admit another local save.
         for work_id, event in self.completed.items():
             if work_id in self.saved:
+                if work_id not in self.released:
+                    self._release_completed_capture(work_id)
                 continue
             item = e._pending_completions.get(work_id)
             if item is None:
@@ -154,13 +159,17 @@ class CaptureRound:
             ref = decode_checkpoint_completed(event, bounds=e._bounds)
             if item['ref'] != ref:
                 raise DataflowError('FENCED', 'Unused capture differs from original adopted work completion')
+            if type(ref) is str:
+                if work_id not in self.saver_requests:
+                    request = e._checkpoint.bind_completed_capture(event, completion=item['completion'])
+                    self.saver_requests[work_id] = request
+                    self.inline_completed[work_id] = item['completion']
+                continue  # The original single driver saver below owns material.
             value = e._checkpoint.contribute_completed_capture(event)
             e._contributions[value.participant_id] = value
-            e._endpoints[event.allocation_id].acknowledge_completed_capture(event, completion_ref=ref)
             self.saved.add(work_id)
-            self.released.add(work_id)
             self.completion_frontiers[work_id] = ref
-            e._send_completion_accepted(work_id)
+            self._release_completed_capture(work_id)
             for receiver_id in self.captured:
                 self._forward(receiver_id, work_id)
         for work_id in self.groups:
@@ -171,7 +180,8 @@ class CaptureRound:
             self._register(work_id)
             for key in members:
                 if key in self.inline_completed and key not in self.saved:
-                    e._start_completed_save(self.registrations[key], self.inline_completed[key])
+                    e._start_completed_save(self.registrations[key], self.inline_completed[key],
+                        saver_request=self.saver_requests.get(key))
             if any(key in self.inline_completed and key not in self.saved for key in members):
                 continue
             if set(members) <= self.saved:
@@ -197,7 +207,21 @@ class CaptureRound:
             raise DataflowError('FENCED', 'Completed material save changed its original local capture')
         self.execution._contributions[contribution.participant_id] = contribution
         self.saved.add(work_id)
+        if work_id in self.completed:
+            self._release_completed_capture(work_id)
+        else:
+            self.released.add(work_id)
+
+    def _release_completed_capture(self, work_id):
+        """Retire only the unused original route after 13 adopted its material."""
+        e = self.execution
+        event = self.completed[work_id]
+        ref = decode_checkpoint_completed(event, bounds=e._bounds)
+        if work_id not in self.saved or e._pending_completions[work_id]['ref'] != ref:
+            raise DataflowError('FENCED', 'Capture release lacks its original adopted completion')
+        e._endpoints[event.allocation_id].acknowledge_completed_capture(event, completion_ref=ref)
         self.released.add(work_id)
+        e._send_completion_accepted(work_id)
 
     def observe(self, event):
         e = self.execution

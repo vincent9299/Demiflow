@@ -202,7 +202,7 @@ def test_idempotency_conflict_on_payload_change(env):
 
 def test_cancel_retires_from_any_state(env):
     rt = _runtime(env)
-    receipt = _handle(env, rt, "Cancel", {"operation_id": uuid.uuid4().hex, "reason": "stop"})
+    receipt = _handle(env, rt, "Cancel", {"operation_id": uuid.uuid4().hex, "reason": "stop", "deadline_ms": 1000})
     assert receipt["state"] == "RETIRED" and rt.state == "RETIRED"
 
 

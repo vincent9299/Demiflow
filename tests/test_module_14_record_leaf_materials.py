@@ -43,3 +43,24 @@ def test_material_metadata_failure_precedes_first_receipt_byte(tmp_path):
             assert leaf.count == 0
             assert leaf._scratch.size == 0
         store.close()
+
+
+def test_partial_frame_failure_fences_receipt_append_and_publication(tmp_path, monkeypatch):
+    with store_fixture(tmp_path) as (run, store, _):
+        bounds = bounds_for(store)
+        with ReservedRecordLeaf(store, bounds, rows=1, payload_bytes=128, origin='receipt') as leaf:
+            original = leaf._scratch.append
+            def interrupted(part):
+                original(part)
+                raise OSError('interrupted actual write')
+            with monkeypatch.context() as patch:
+                patch.setattr(leaf._scratch, 'append', interrupted)
+                with pytest.raises(OSError, match='actual write'):
+                    leaf.append({'receipt': 1})
+            assert leaf._scratch.size > 0
+            with pytest.raises(DataflowError, match='incomplete original append'):
+                leaf.append({'receipt': 1})
+            with pytest.raises(DataflowError, match='incomplete original append'):
+                leaf.seal()
+        assert consumed(run) == 0 and not list(store._objects.iterdir())
+        store.close()

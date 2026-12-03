@@ -1,6 +1,7 @@
 """Managed execution depends on its original seal, not optional reports."""
 
 import json
+from pathlib import Path
 
 import lance
 import pytest
@@ -9,6 +10,74 @@ from demiflow.forge.runs import manager as runs
 from demiflow.forge.schema import ForgeError
 from test_forge_runs import base, root, prepared, execute, wait
 from test_forge_resume import stopped
+from test_managed_sequence_permissions import catalog, inspect_flow
+
+
+@pytest.mark.parametrize('inherit_authority', [True, False])
+def test_inspection_child_inherits_only_the_original_authorized_allocation(tmp_path, inherit_authority):
+    import sys
+    import time
+    from demiflow.resources.process_unit import ManagedProcessUnit
+    from test_module_08_host_resources import _envelope
+
+    unit = ManagedProcessUnit(tmp_path / 'units')
+    grant = _envelope(tmp_path)
+    result = tmp_path / 'result.json'
+    child = '''import json,os,sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from demiflow.resources.capacity import inherited_envelope,ENVELOPE_ENV
+from demiflow.resources.process_observation import held_unit,UNIT_ENV
+fds=held_unit()
+grant=inherited_envelope()
+Path(sys.argv[2]).write_text(json.dumps(dict(grant=None if grant is None else dict(grant),
+    envelope=os.environ.get(ENVELOPE_ENV),unit=os.environ.get(UNIT_ENV),
+    preparation=os.environ.get('DEMIFLOW_FORGE_PREPARATION_FD'),
+    identity=None if not fds else dict(device=os.fstat(fds[0]).st_dev,inode=os.fstat(fds[0]).st_ino))))
+'''
+    parent = '''import os,subprocess,sys
+sys.path.insert(0,sys.argv[1])
+from demiflow.forge.platform_worker import inspection_environment
+read_fd,write_fd=os.pipe()
+try:
+    env,fds=inspection_environment((read_fd,),inherit_authority=sys.argv[4]=='True')
+    subprocess.run([sys.executable,'-B','-c',sys.argv[3],*sys.argv[1:3]],
+        env=env,pass_fds=fds,check=True,timeout=10)
+finally:
+    os.close(read_fd);os.close(write_fd)
+'''
+    spawned = unit.spawn('scope', 'allocation', '0' * 64,
+        [sys.executable, '-B', '-c', parent, str(Path(__file__).resolve().parents[1]),
+         str(result), child, str(inherit_authority)], envelope=grant,
+        deadline=time.monotonic() + 5, log_path=tmp_path / 'process.log')
+    process = spawned['process']
+    assert process.wait(timeout=15) == 0, (tmp_path / 'process.log').read_text()
+    observed = json.loads(result.read_text())
+    if inherit_authority:
+        assert observed['grant'] == grant
+        assert observed['envelope'] == str(unit.directory('scope', 'allocation') / 'envelope.json')
+        assert observed['identity'] == spawned['identity']['unit']
+        assert observed['unit'] is not None and observed['preparation'] is not None
+    else:
+        assert all(value is None for value in observed.values())
+    assert unit.inspect('scope', 'allocation', process=process)['phase'] == 'TERMINATED'
+
+
+@pytest.mark.parametrize('scope', ['whole', 'batch'])
+def test_receipt_selection_uses_the_original_target_scope(tmp_path, catalog, scope):
+    report = inspect_flow(tmp_path, catalog,
+        "    result = data.range(2).write(LanceWriteSpec(target, mode='create', "
+        "commit_scope=" + repr(scope) + "), mode='create').run()\n"
+        "    return next(iter(result.write_receipts.values()))\n")
+    if scope == 'whole':
+        assert report['status'] == 'checked', report['diagnostics']
+        write, = (node for node in report['nodes'] if node['kind'] == 'write')
+        assert 'commit_scope' not in write['normalized_parameters']
+        assert write['normalized_parameters']['target']['value']['commit_scope'] == scope
+    else:
+        assert report['status'] != 'checked'
+        assert any('one original whole WriteOp' in row['detail'] for row in report['diagnostics'])
+    assert not (tmp_path / 'output.lance').exists()
 
 
 @pytest.mark.parametrize('report_state', ['missing', 'corrupt'])

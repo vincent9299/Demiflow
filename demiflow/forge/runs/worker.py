@@ -300,7 +300,7 @@ def _supervise(root, run_id, lease, attempt=None, *, run):
     import time
     from demiflow.forge.runs import manager as runs
     from demiflow.execution.host.control import RunJournal
-    from demiflow.resources.process_observation import inherited_unit
+    from demiflow.resources.capacity import ENVELOPE_ENV, inherited_process_allocation
     from demiflow.resources.process_observation import signal_owned
     from demiflow.resources.process_observation import UNIT_ENV
 
@@ -371,9 +371,10 @@ def _supervise(root, run_id, lease, attempt=None, *, run):
                                       project_root=root)
         env['DEMIFLOW_INSPECTION_PARENT'] = str(os.getpid())
         env['TMPDIR'] = str(work)
-        unit_fds = inherited_unit()
-        if unit_fds:
-            env[UNIT_ENV] = str(unit_fds[0])
+        inherited_environment, unit_fds = inherited_process_allocation()
+        for name in (UNIT_ENV, ENVELOPE_ENV):
+            env.pop(name, None)
+        env.update(inherited_environment)
         dependencies = manifest.get('project_dependencies')
         python = sys.executable
         if dependencies is not None:

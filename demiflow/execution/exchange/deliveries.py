@@ -153,7 +153,7 @@ class DeliveryExchange:
             if work.chunk is not None:
                 from ..contracts.chunk_work import validate_chunk_work
                 validate_chunk_work(work, action_id=graph.action_id, plan_revision=physical.plan_revision,
-                    stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies)
+                    stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies, bounds=physical.bounds)
             by_partition[work.partition_id] = stage
             if set(stage.occurrences) & set(graph.terminals):
                 lanes.add(('terminal', work.partition_id))

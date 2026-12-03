@@ -59,19 +59,29 @@ def validate(db, source_key, raw, size, *, max_bytes):
     return value
 
 
+def scope_action(db, allocation_scope_id):
+    """Return an original scope's action identity, without a recovery grant."""
+    identifier(allocation_scope_id)
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_artifact_scopes'").fetchone():
+        raise UnprovenGC('Domain fact has no original allocation scope')
+    row = db.execute('SELECT CASE WHEN length(CAST(s.action_id AS BLOB))<=128 THEN s.action_id END '
+        'FROM runtime_artifact_scopes s JOIN runtime_actions a ON a.action_id=s.action_id '
+        'WHERE s.scope_id=?', (allocation_scope_id,)).fetchone()
+    if row is None or row[0] is None:
+        raise UnprovenGC('Domain fact has no bounded original allocation scope and action')
+    try:
+        return identifier(row[0])
+    except RecoveryContractError as exc:
+        raise UnprovenGC('Original allocation scope action is invalid') from exc
+
+
 def read(db, *, store_id, host_id, action_id=None, allocation_scope_id=None, max_bytes):
     """Read the same source fact inside a caller's original transaction."""
     maximum = bound(max_bytes)
     if (action_id is None) == (allocation_scope_id is None):
         raise DataflowError('INVALID_CONTRACT', 'Domain fact needs exactly one original action or scope')
     if allocation_scope_id is not None:
-        identifier(allocation_scope_id)
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_artifact_scopes'").fetchone():
-            raise UnprovenGC('Domain fact has no original allocation scope')
-        row = db.execute('SELECT action_id FROM runtime_artifact_scopes WHERE scope_id=?', (allocation_scope_id,)).fetchone()
-        if row is None:
-            raise UnprovenGC('Domain fact has no original allocation scope')
-        action_id = row[0]
+        action_id = scope_action(db, allocation_scope_id)
     source_key = key(action_id, store_id, host_id)
     row = db.execute('SELECT length(CAST(document AS BLOB)), '
         'CASE WHEN length(CAST(document AS BLOB))<=? THEN document END '
