@@ -339,7 +339,7 @@ def test_restored_durable_wave_uses_acknowledged_completion_and_stop_before_choo
                  'completed_stages': [], 'phase_complete': False, 'deliveries': {}, 'edge_eoi': [],
                  'satisfied_inputs': [[spec.edge_id, 'p2']]}
         ledger = DeliveryExchange(bounds=store._bounds, physical=physical, store=store)
-        graph = SimpleNamespace(sources=physical.stages[0].occurrences)
+        graph = SimpleNamespace(action_id=value.action_id, sources=physical.stages[0].occurrences)
 
         def restore_original_output():
             assert ledger.consumers_satisfied(spec.edge_id, ('p2',))
@@ -351,7 +351,8 @@ def test_restored_durable_wave_uses_acknowledged_completion_and_stop_before_choo
                                     restore_outputs=restore_original_output)
         assert restored.completed == {'p1'}
         assert restored.partition_groups[restored.active_index] == ('p2',)
-        assert restored.final(True)
+        assert restored.final(True, completed_work_ids=frozenset(image.completed_work), chunk_frontiers={})
+        assert not restored.final(True, completed_work_ids=frozenset(), chunk_frontiers={})
 
 
 def test_original_completion_accepts_only_tighter_resume_validation_bounds(tmp_path):
