@@ -84,6 +84,7 @@ class StagingLease:
     def __init__(self, path, fd):
         self.path, self.fd = path, fd
         self._root_access = None
+        self._claim_key = None
         self.inode = _same_inode(path, fd)
 
     @classmethod
@@ -105,22 +106,23 @@ class StagingLease:
             raise
 
     @classmethod
-    def claim(cls, path, inode, *, physical_proof=None, reclamation_binding=None):
+    def claim(cls, path, inode, *, physical_proof=None, reclamation_binding=None, collector_host=None):
         """None means the original owner is alive or its exit is unprovable."""
-        access, fd = None, None
+        fd = None
         try:
+            path = Path(path)
             if physical_proof is not None:
-                from .lease import validate_reclamation_binding, shared_access
-                path = Path(path)
+                from .lease import validate_reclamation_binding, collector_fact_here, _LOCAL
+                from types import MappingProxyType
                 store_id, root = path.parents[1].name, path.parents[2]
                 reservation_id = path.name.removeprefix('.owner-')
                 if path.parent.name != 'staging' or not path.name.startswith('.owner-'):
                     return None
                 identifier(reservation_id)
                 binding = validate_reclamation_binding(reclamation_binding, store_id=store_id)
-                if (binding is None or binding['root_identity']['provider_id'] != 'local'
-                        or binding['root_identity']['host_ids'] != ('local',)):
-                    return None  # No cross-host observation is installed yet.
+                if binding is None or collector_host not in binding['root_identity']['host_ids']:
+                    return None
+                collector_fact_here(root, store_id=store_id, host_id=collector_host)
                 lock_domain = identity(['artifact-lock-domain-v1', binding['reclamation_protocol'],
                                         binding['root_identity']['root_v2']])
                 proof = physical_proof
@@ -128,24 +130,31 @@ class StagingLease:
                         'owner_inode', 'owner_version', 'creator_host'}
                         or proof['schema'] != 'demiflow.staging_owner_proof.v1'
                         or proof['capability_digest'] != binding['capability_digest']
-                        or proof['lock_domain'] != lock_domain or proof['creator_host'] != 'local'
+                        or proof['lock_domain'] != lock_domain
+                        or proof['creator_host'] not in binding['root_identity']['host_ids']
                         or type(proof['owner_inode']) is not int or not 0 <= proof['owner_inode'] < 2**63
+                        or proof['owner_inode'] != inode[1]
                         or proof['owner_version'] != identity(['staging-owner-v1', lock_domain,
                             store_id, reservation_id, proof['owner_inode']])):
                     return None
-                access = shared_access(root, binding['root_identity']['root_v2'], require_protocol=True)
-                root_lease = access.__enter__()
             fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             lease = cls(path, fd)
-            if lease.inode != inode:
-                return None
-            if physical_proof is not None:
-                root_lease.check()
+            if physical_proof is None:
+                if lease.inode != inode:
+                    return None  # Legacy device identity is local and cannot be upgraded.
+            else:
+                collector_fact_here(root, store_id=store_id, host_id=collector_host)
                 if (lease.inode[1] != physical_proof['owner_inode']
                         or os.fstatvfs(fd).f_fsid != binding['root_identity']['root_v2'][1]):
                     return None
-            lease._root_access, access = access, None
+                # The existing collector owns root SH through the caller. Keep
+                # only this real owner EX in the same thread's physical scope.
+                key = (str(root.absolute()), store_id, reservation_id)
+                lease._claim_key = key
+                lease._claim_binding = binding
+                lease._claim_proof = MappingProxyType(dict(proof, creator_host=collector_host))
+                _LOCAL.staging_claims = {**getattr(_LOCAL, 'staging_claims', {}), key: lease}
             fd = None
             return lease
         except (OSError, DataflowError, ValueError):
@@ -153,8 +162,6 @@ class StagingLease:
         finally:
             if fd is not None:
                 os.close(fd)
-            if access is not None:
-                access.__exit__(None, None, None)
 
     def remove(self):
         from demiflow.execution.storage.objects import _sync_directory
@@ -163,6 +170,12 @@ class StagingLease:
         _sync_directory(self.path.parent)
 
     def close(self):
+        if self._claim_key is not None:
+            from .lease import _LOCAL
+            key, self._claim_key = self._claim_key, None
+            claims = getattr(_LOCAL, 'staging_claims', {})
+            if claims.get(key) is self:
+                _LOCAL.staging_claims = {k: value for k, value in claims.items() if k != key}
         if self.fd is not None:
             fd, self.fd = self.fd, None
             try:
@@ -171,6 +184,27 @@ class StagingLease:
                 if self._root_access is not None:
                     access, self._root_access = self._root_access, None
                     access.__exit__(None, None, None)
+
+
+def staging_claim_here(root, *, store_id, reservation_id):
+    """Project only this thread's current owner EX and original collector fact."""
+    from .lease import _LOCAL, collector_fact_here
+    root = Path(root).absolute()
+    key = (str(root), store_id, reservation_id)
+    lease = getattr(_LOCAL, 'staging_claims', {}).get(key)
+    if lease is None or lease.fd is None:
+        raise DataflowError('FENCED', 'No original staging owner claim is held here')
+    proof, binding = lease._claim_proof, lease._claim_binding
+    collector_fact_here(root, store_id=store_id, host_id=proof['creator_host'])
+    owner, pending = staging_paths(root, store_id, reservation_id)
+    if (lease.path != owner or _same_inode(owner, lease.fd)[1] != proof['owner_inode']
+            or os.fstatvfs(lease.fd).f_fsid != binding['root_identity']['root_v2'][1]):
+        raise DataflowError('FENCED', 'Original staging owner claim changed its physical identity')
+    try:
+        pending.lstat()
+    except FileNotFoundError:
+        return proof
+    raise DataflowError('FENCED', 'Original staging claim still has pending bytes')
 
 
 def inspect_held_owner(path, *, original_program_owner=None):
@@ -445,6 +479,35 @@ def inspect_chunk_staging_owner(action, *, store_id, reservation_id, bounds, dea
         raise DataflowError('FENCED', 'Staging registration lacks an original verified host domain') from exc
 
 
+@contextmanager
+def _staging_recovery_store(journal, *, root, store_id, reservation, proof, bounds, deadline):
+    from contextlib import closing
+    from dataclasses import fields, replace
+    from .gc import _scope_recovery_bounds
+    from .lease import collector_domain
+    from .objects import RunArtifactStore
+    from ..contracts.errors import UnprovenGC
+    scope = journal.artifact_staging_scope(reservation, store_id=store_id)
+    if scope is None:
+        if proof is not None:
+            raise UnprovenGC('Staging physical proof has no original scope')
+        with closing(RunArtifactStore(root=root, store_id=store_id, journal=None,
+                                      bounds=bounds, readonly=True)) as store:
+            yield store, None, None
+        return
+    if proof is None:
+        raise UnprovenGC('Scoped staging has no original physical owner proof')
+    original = _scope_recovery_bounds(journal,
+        dict(store_id=store_id, allocation_scope_id=scope), deadline=deadline)
+    # Current admission may tighten an old operation, never grant it a larger
+    # budget. Its immutable authority and scope still come from the old seal.
+    limits = replace(original, **{field.name: min(getattr(original, field.name), getattr(bounds, field.name))
+                                  for field in fields(original)})
+    with collector_domain(journal, store_id=store_id, bounds=limits, deadline=deadline,
+                          allocation_scope_id=scope) as (store, binding, host):
+        yield store, binding, host
+
+
 def recover_staging(action, *, bounds, max_items=1024, released_work=None, deadline=None):
     """Bounded journal-driven reconciliation; immutable objects are preserved.
 
@@ -455,8 +518,8 @@ def recover_staging(action, *, bounds, max_items=1024, released_work=None, deadl
     leaves the run's recovery cursor unchanged.
     """
     from demiflow.execution.contracts.dataflow import ArtifactRef
-    from demiflow.execution.storage.objects import RunArtifactStore, _no_symlink, _sync_directory
-    from contextlib import closing
+    from demiflow.execution.storage.objects import _no_symlink, _sync_directory
+    from ..contracts.errors import UnprovenGC
     import time
     if type(max_items) is not int or not 0 < max_items <= 4096:
         raise ValueError('Recovery item limit must be in 1..4096')
@@ -503,23 +566,21 @@ def recover_staging(action, *, bounds, max_items=1024, released_work=None, deadl
             except (OSError, DataflowError):
                 unknown += 1
                 continue
-            binding = (None if proof is None else journal.source_binding(
-                identity(['artifact-reclamation-binding-v1', store_id])))
             try:
                 check_time()
-                with closing(RunArtifactStore(root=root, store_id=store_id, journal=None,
-                        bounds=bounds, readonly=True, reclamation_binding=binding)) as store, store.file_slots(2):
-                    # Root SH + owner EX (or legacy owner + transient directory
-                    # sync) are charged to the same account as this view's reads.
+                with _staging_recovery_store(journal, root=root, store_id=store_id, reservation=reservation,
+                        proof=proof, bounds=bounds, deadline=deadline) as (store, binding, host), store.file_slots(1):
+                    # Collector owns its charged root SH; this slot owns the
+                    # original writer's actual owner EX until settlement ends.
                     lease = StagingLease.claim(owner, (device, inode), physical_proof=proof,
-                                               reclamation_binding=binding)
+                                               reclamation_binding=binding, collector_host=host)
                     if lease is None:
                         unknown += 1
                         continue
                     try:
                         ref = ArtifactRef(**publication) if publication else None
                         if ref is not None:
-                            if inspected_bytes + ref.size_bytes > bounds.max_spill_bytes:
+                            if inspected_bytes + ref.size_bytes > store._bounds.max_spill_bytes:
                                 unknown += 1
                                 continue
                             inspected_bytes += ref.size_bytes
@@ -539,6 +600,8 @@ def recover_staging(action, *, bounds, max_items=1024, released_work=None, deadl
                         reclaimed += 1
                     finally:
                         lease.close()
+            except UnprovenGC:
+                unknown += 1
             except DataflowError as exc:
                 if exc.code != 'DEADLINE_EXCEEDED':
                     raise
