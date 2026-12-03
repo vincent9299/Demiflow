@@ -20,7 +20,7 @@ def residency():
     state.completed, state.visited = {'source'}, set()
     state._value_inputs, state._sources = {}, set()
     state._exchange = SimpleNamespace(finite_seals={'input': object()}, edge_eoi={},
-        committed_parked=lambda **kwargs: None, parked_work_ready=lambda *args: False)
+        committed_parked=lambda image: None, parked_work_ready=lambda *args: False)
     return state
 
 
@@ -55,7 +55,8 @@ def test_finite_drain_requires_original_input_and_no_absent_incremental_peer(mis
 def test_finite_launch_keeps_idle_shell_out_of_original_exchange_controls():
     state = residency()
     messages, assigned = [], []
-    active = SimpleNamespace(_work_binding=('active-work', 3), send_business=messages.append)
+    active = SimpleNamespace(_work_binding=('active-work', 3), _work_started=True,
+        _allocation_id='original-allocation', _boot_id='original-boot', send_business=messages.append)
     spare = SimpleNamespace(_work_binding=None, send_business=lambda command: pytest.fail('idle business control'))
 
     def launch(assignments, by_partition, edges):
@@ -63,7 +64,9 @@ def test_finite_launch_keeps_idle_shell_out_of_original_exchange_controls():
         return iter(())
 
     state._exchange.launch_parked = launch
-    list(state.launched({'active': active, 'spare': spare}, {'active': active}))
+    work = SimpleNamespace(work_id='active-work', partition_id='active')
+    list(state.launched({'active': active, 'spare': spare}, {'active': active},
+        active_work_assignments={work.work_id: (work, ('original-allocation', 'original-boot', 3))}))
     assert assigned == [(active, {'active'})] and messages == []
 
 

@@ -266,31 +266,51 @@ class ThreadHostEndpoint(_EndpointBase):
         self._finish_control_frame(result)
         return receipt
 
-    def drain(self, *, deadline_ms, progress=None):
-        """Drain startup or active commands within the original cleanup budget.
-
-        ``progress`` keeps existing journal replies live while waiting; only
-        the provider's later physical exit observation can release capacity.
-        """
-        if self._cleanup_completed:
+    def _begin_stop_until(self, kind, payload, *, deadline):
+        if self._allocation_id not in self._connector.units:
             return
-        if not self._activated:
-            # A timed-out Verify can still own this real control thread and
-            # wait for an original journal reply. Keep that reply path alive
-            # through Cancel before asking the provider for physical exit.
-            # A Future timeout is not cancellation or an exit observation.
-            if self._allocation_id in self._connector.units:
-                self.cancel('execution_close', deadline_ms=deadline_ms, progress=progress)
-            return
-        super().drain(deadline_ms=deadline_ms, progress=progress)
-
-    def cancel(self, reason, *, deadline_ms, progress=None):
-        import uuid
+        _startup_remaining(deadline)
+        envelope = self._k3_envelope(kind, payload)
+        pending = self._stop_pending = {'envelope': envelope, 'result': None, 'future': None}
         try:
-            self._send_k3('Cancel', {'operation_id': uuid.uuid4().hex, 'reason': reason},
-                          timeout_ms=deadline_ms, progress=progress)
-        except DataflowError:
-            pass  # Original provider retains every unconfirmed physical owner.
+            pending['future'] = self._connector.units[self._allocation_id].submit('handle', envelope)
+        except BaseException as error:
+            pending['failure'] = error
+            raise
+
+    def _finish_stop_until(self, pending, *, deadline, progress=None):
+        if pending.get('failure') is not None:
+            raise pending['failure']
+        future = pending['future']
+        while not future.done():
+            _startup_remaining(deadline)
+            self.deliver_pending_journal_replies()
+            if progress is not None:
+                progress(self, deadline)
+            for event in self._connector.pull(self._allocation_id, limit=self._services.bounds.max_pending_events,
+                    admission=None if self._control_residency is None else self._control_residency.admit_event):
+                self._early_event(event)
+            try:
+                future.result(timeout=min(.01, _startup_remaining(deadline) / 1000))
+            except TimeoutError:
+                pass  # Retain this exact Future, including an actual failure.
+        if pending['result'] is None:
+            try:
+                result = future.result()
+            except BaseException as error:
+                pending['failure'] = error
+                raise
+            if self._frame_admission is not None:
+                self._frame_admission.admit_owned_reply(result)
+            pending['result'] = result
+        if progress is not None:
+            progress(self, deadline)
+        self._finish_stop_result(pending)
+
+    def poll_received(self, *, max_events, deadline_ms):
+        if self._stop_pending is not None and not self._cleanup_completed:
+            return self.poll(max_events=max_events, deadline_ms=deadline_ms)
+        return super().poll_received(max_events=max_events, deadline_ms=deadline_ms)
 
     def send_business(self, command):
         host = self._connector._host(self._allocation_id)

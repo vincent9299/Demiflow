@@ -37,6 +37,8 @@ _MAX_CONTROL_OUTBOX = 4096
 
 class HostedDataflowWorker:
     def __init__(self, launch_spec: dict, spec_hash: str, boot_id: str):
+        from .worker_bootstrap import _validate_v3_launch
+        _validate_v3_launch(launch_spec)
         self._spec_hash = spec_hash
         self._boot_id = boot_id
         self._resource_envelope = None
@@ -69,7 +71,8 @@ class HostedDataflowWorker:
         from demiflow.execution.storage.objects import RunArtifactStore
         self._mailbox.check_stop = check_stop
         self._mailbox.store = RunArtifactStore(root=Path(config["store_root"]),
-            store_id=config["store_id"], journal=None, bounds=bounds)
+            store_id=config["store_id"], journal=None, bounds=bounds,
+            reclamation_binding=config['reclamation_binding'])
         config["mailbox"] = self._mailbox
         config["transport"] = self._mailbox
         launch_spec = dict(launch_spec)

@@ -314,19 +314,29 @@ class DriverJournalService:
         """
         deadline = time.monotonic() + .05
         with self._queue.not_empty:
-            while not self._stop.is_set():
+            while True:
                 reserved = self._control_budget is not None and worker_index == 0
                 for index, event in enumerate(self._queue.queue):
+                    if self._stop.is_set() and not self._closing_cleanup(event):
+                        continue
                     hold = self._control_holds.get(event.operation_id)
                     if not reserved or hold is not None and hold.lane == 'completion':
                         del self._queue.queue[index]
                         self._queue.not_full.notify()
                         return event
+                if self._stop.is_set():
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 self._queue.not_empty.wait(remaining)
         raise queue.Empty
+
+    @staticmethod
+    def _closing_cleanup(event):
+        """Selection only: original work/owner authentication still runs below."""
+        return (event.kind == 'request_share_return' or event.kind == 'artifact'
+                and isinstance(event.payload, Mapping) and event.payload.get('kind') in ARTIFACT_CLEANUP_KINDS)
 
     def _discard_closed_control_queue_locked(self):
         if not self._closed or not self._physically_stopped_locked():
@@ -719,7 +729,7 @@ class DriverJournalService:
 
         if self._request_shares is None:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'This run has no request share authority')
-        if (self._closed or type(binding) is not RequestSenderBinding or binding.action_id != self._action.action_id
+        if (self._closed and admit or type(binding) is not RequestSenderBinding or binding.action_id != self._action.action_id
                 or binding.work_id is None):
             raise DataflowError('FENCED', 'Request sender has no current action or work binding')
         lease = self._leases.get(binding.holder[0])
@@ -1094,10 +1104,12 @@ class DriverJournalService:
         return stopped
 
     def _serve(self, worker_index=0) -> None:
-        while not self._stop.is_set():
+        while True:
             try:
                 event = self._take_control_event(worker_index)
             except queue.Empty:
+                if self._stop.is_set():
+                    return
                 continue
             operation_id = event.operation_id
             reply = completed = None
@@ -1349,14 +1361,14 @@ class DriverJournalService:
     def dispatch(self, event: WorkerEvent) -> ControlReply:
         if event.kind in EXECUTION_SHARE_EVENTS:
             raise DataflowError('INVALID_CONTRACT', 'Execution shares require the original scheduler control route')
-        if self._closed:
+        if self._closed and not self._closing_cleanup(event):
             raise DataflowError('FENCED', 'Journal service is closed')
         _lease_matches(self._action, event)
         _payload_bytes(event, self._bounds)
         if event.kind not in JOURNAL_EVENT_KINDS:
             raise DataflowError("INVALID_CONTRACT", "event kind is not a journal command")
         with self._lock:
-            if self._closed:
+            if self._closed and not self._closing_cleanup(event):
                 raise DataflowError('FENCED', 'Journal service is closed')
             self._admitted = True
         from demiflow.execution.contracts.dataflow import thaw_record_value

@@ -142,7 +142,8 @@ def project_candidate(coordinator, pending, *, store):
         work, local = cut.work_specs[work_id], pending.local_boundaries[work_id]
         captured = pending.captured_events.get(work_id)
         completed_value = (coordinator._read_completion(cut, value.completion_ref)
-            if pending.completion_contributions.get(value.participant_id) == value else None)
+            if pending.completion_contributions.get(value.participant_id) == value
+            else pending.driver_completed.get(work_id))
         if (value.schema != CONTRIBUTION_SCHEMA or value.local_boundary_ref is None
                 or work_id not in inherited_sources and completed_value is None and (captured is None
                     or pending.boundary_digests.get(work_id) != captured.payload['boundary_digest'])
@@ -216,8 +217,7 @@ def project_candidate(coordinator, pending, *, store):
     completed = dict(inherited)
     completion_refs = {key: cut.handoff_completions[key] for key in inherited}
     for key, ref in completion_refs.items():
-        if ref not in pending.owned_refs:
-            pending.owned_refs[ref] = coordinator._store.retain_closure(ref, owner=cut.cut_id)
+        coordinator._retain_pending_root(pending, ref)
     for work_id, original in cut.handoff_completions.items():
         if work_id in inherited:
             continue
@@ -242,8 +242,7 @@ def project_candidate(coordinator, pending, *, store):
         else:
             raw = encode_wire(value, type_name='WorkCompletion', bounds=bounds)
             ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
-        if ref not in pending.owned_refs:
-            pending.owned_refs[ref] = coordinator._store.retain_closure(ref, owner=cut.cut_id)
+        coordinator._retain_pending_root(pending, ref)
         completed[work_id], completion_refs[work_id] = value, ref
     # Source capture may finish a real ready block or materialize its building
     # tail after begin froze the global context. Those values grant no work:

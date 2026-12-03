@@ -151,11 +151,11 @@ def _validate_peer_locator_document(value, *, row_count=None):
             if value['layout'] is not None or value['bytes'] != value['body_bytes']:
                 _fail('record frame size/layout is inconsistent')
         else:
-            from .buffer_layout import validate_buffer_layout, layout_bytes
+            from .buffer_layout import validate_buffer_layout, _layout_budget
             validate_buffer_layout(value['layout'], row_count=row_count)
             body_size = sum(item['length'] for item in value['layout']['buffers'])
             if (body_size != value['body_bytes']
-                    or len(layout_bytes(value['layout'])) + body_size != value['bytes']):
+                    or _layout_budget(value['layout'], None) + body_size != value['bytes']):
                 _fail('native peer byte sizes differ from its layout')
     for name, keys in (('tcp', {'host', 'port', 'token'}), ('local', {'path', 'token'})):
         address = value[name]

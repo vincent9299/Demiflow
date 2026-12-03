@@ -1037,12 +1037,24 @@ def test_only_owner_can_replace_or_abort_parked_cut(env):
         coordinator.observe_input_satisfied([split.split_id for split in physical.splits])
         assert coordinator.inputs_complete() and not coordinator.sources_exhausted()
         assert coordinator.satisfied_splits() == tuple(sorted(split.split_id for split in physical.splits))
-        cut = coordinator.begin(final=False, residency={'deliveries': {}})
+        from output_v4_fixtures import sealed_whole_works
+        from demiflow.execution.checkpoint.residency import DURABLE_SCHEMA, durable_metadata
+        works = sealed_whole_works(env.action.action_id, physical)
+        residency = durable_metadata(physical, schema=DURABLE_SCHEMA, epoch=0,
+            active_stages=tuple(stage.stage_id for stage in physical.stages),
+            active_partitions=tuple(partition for stage in physical.stages for partition in stage.partitions),
+            visited=set(), completed=set(), phase_done=False, finite_seals={},
+            satisfied_splits=coordinator.satisfied_splits(), deliveries={}, edge_eoi=(),
+            satisfied_inputs=(), bounds=physical.bounds)
+        cut = coordinator.begin(final=False, residency=residency,
+            work_specs={work.work_id: work for work in works},
+            work_assignments={work.work_id: ('allocation-' + work.partition_id, 'boot', 3) for work in works},
+            completed_work={}, chunk_frontiers={}, handoff_completions={})
         same_fields = replace(cut)
         assert same_fields == cut and same_fields is not cut
         coordinator.abort_pending(same_fields, reason='stale owner')
         _code_error(lambda: coordinator.update_residency(same_fields, {}), 'FENCED')
-        snapshot = {'deliveries': {'record': {'consumed': True}}}
+        snapshot = {**residency, 'deliveries': {'record': {'consumed': True}}}
         coordinator.update_residency(cut, snapshot)
         snapshot['deliveries'].clear()
         assert coordinator._pending[cut.cut_id].residency['deliveries'] == {'record': {'consumed': True}}

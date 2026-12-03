@@ -8,6 +8,148 @@ from demiflow.execution.storage.streams import read_kernel_image
 from demiflow.execution.storage.reading import read_sealed_chunks
 
 
+def persist_completed_chunk_boundary(completion, *, cut, work, physical, store, bounds,
+                                     transport, deadline_ms, frame_call, maximum_frame_bytes):
+    """Save the registered original memory output in its existing candidate P.
+
+    13 authenticates capture registration and owns the borrowed store view.
+    03 owns the single saver and its frame allowance until actual thread exit.
+    Only this extra transport reader is ours; saving never ACKs business work
+    or changes the original inline completion whose digest identifies the cut.
+    """
+    from dataclasses import asdict
+    from .dataflow_transport import _deadline, _remaining, read_peer, PeerBuffers
+    from .gap_capture import borrowed_records
+    from .dataflow_channels import _put_verified
+    from demiflow.execution.contracts.dataflow import CutRequest, PartitionWork, TransferBlock, WorkCompletion
+    from demiflow.execution.contracts.chunk_work import validate_chunk_work
+    from demiflow.execution.contracts.chunk_boundary import completed_identity, work_identity, saved_progress
+    from demiflow.execution.contracts.local_boundary import (
+        checkpoint_storage_key, encode_local_boundary, LOCAL_BOUNDARY_MEDIA_V3)
+    from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes
+    from demiflow.execution.contracts.transport import endpoint_from_document
+
+    deadline = _deadline(deadline_ms)
+    check_stop = lambda: _remaining(deadline)
+    if (type(cut) is not CutRequest or type(work) is not PartitionWork
+            or type(completion) is not WorkCompletion or type(transport) is not PeerBuffers
+            or not callable(frame_call) or type(maximum_frame_bytes) is not int
+            or maximum_frame_bytes < 0):
+        raise DataflowError('INVALID_CONTRACT', 'Completed save requires its original typed inputs and frame bound')
+    owner = completion.allocation_id, completion.boot_id, completion.assignment_epoch
+    if (cut.work_specs.get(work.work_id) != work
+            or cut.work_assignments.get(work.work_id) != owner
+            or cut.handoff_completions.get(work.work_id) != completion
+            or (completion.plan_id, completion.plan_revision) != (physical.plan_id, physical.plan_revision)
+            or cut.plan_revision != physical.plan_revision or physical.bounds != bounds
+            or completion.buffers or transport.endpoint.controller_id is None):
+        raise DataflowError('FENCED', 'Completed save differs from its original cut, work or physical owner')
+    policy = validate_chunk_work(work, action_id=completion.action_id, plan_revision=physical.plan_revision,
+        stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies)
+    digest = completed_identity(work, completion, bounds=bounds)
+    context = store.checkpoint_context()
+    if (context['driver_cut_key'] != checkpoint_storage_key(completion.action_id, cut.cut_id)
+            or context['action_id'] != completion.action_id or context['bounds'] != bounds
+            or store.store_id != physical.policy.store_id):
+        raise DataflowError('FENCED', 'Completed save requires the original candidate storage purpose')
+    specs = tuple(spec for spec in physical.exchanges if work.partition_id in spec.producer_partitions)
+    if (policy.handoff_mode != 'memory_incremental' or len(specs) > 1
+            or set(completion.channels) != {spec.channel_id for spec in specs}
+            or any(spec.chunk_domain_id != work.chunk.domain_id or spec.mode != 'memory_incremental'
+                   for spec in specs)):
+        raise DataflowError('FENCED', 'Completed save differs from its sealed memory output channels')
+    output = next(iter(completion.channels.values()), None)
+    hold = None
+    try:
+        saved_output = None
+        if output is not None:
+            root = output['root_ref']
+            if (type(root) is not TransferBlock or root.peer is None or output['kind'] != 'chunk_output'
+                    or (output['domain_id'], output['split_ordinal'], output['chunk_ordinal']) !=
+                       (work.chunk.domain_id, work.chunk.split_ordinal, work.chunk.chunk_ordinal)
+                    or (root.row_count, root.encoded_bytes) != (output['rows'], output['encoded_bytes'])):
+                raise DataflowError('FENCED', 'Completed output changed its original memory range')
+            publisher = endpoint_from_document(root.peer['producer'])
+            if (publisher.allocation_id, publisher.boot_id) != owner[:2]:
+                raise DataflowError('FENCED', 'Completed output belongs to another physical publisher')
+            if output['rows'] > bounds.max_pending_events:
+                raise DataflowError('BUDGET_EXCEEDED', 'Completed output exceeds its original row window')
+            hold = read_peer(root.peer, bounds=bounds, receiver=transport.endpoint, transport=transport,
+                deadline_ms=max(1, int(check_stop() * 1000)), on_released=None, frame_call=frame_call)
+            saved_root, rows, size = _save_completed_records(
+                borrowed_records(hold, row_count=output['rows'], bounds=bounds, frame_call=frame_call),
+                rows=output['rows'], logical_bytes=output['encoded_bytes'], store=store, bounds=bounds,
+                partition=work.partition_id, check_stop=check_stop, frame_call=frame_call,
+                maximum_frame_bytes=maximum_frame_bytes)
+            saved_output = dict(root_ref=asdict(saved_root), rows=rows, encoded_bytes=size)
+        state = dict(completed_digest=digest, work_identity=work_identity(work), input_cursor=None,
+            input_origins=[], processed_input=None, output=saved_output,
+            building_chunks=[], ready_chunks=[], retained_chunks=[])
+        prefix = dict(inputs=[], outputs=[], output_positions=[])
+        local = dict(schema='demiflow.local_boundary.v3', cut_id=cut.cut_id, work_id=work.work_id,
+            plan_revision=cut.plan_revision, inputs=[], outputs=[], pending_inputs=[], gaps=[],
+            state_ids=[], prefix=prefix, chunk_state=state)
+        check_stop()
+        frame_call(admit_workspace, 4 * metadata_bytes(local), bounds)
+        boundary_digest = local_boundary_digest(cut_id=cut.cut_id, work_id=work.work_id,
+            plan_revision=cut.plan_revision, inputs=[], outputs=[], pending_inputs=[],
+            state_digests={}, bounds=bounds, prefix=prefix, chunk_progress=saved_progress(state, bounds=bounds))
+        raw = encode_local_boundary(local, bounds=bounds)
+        check_stop()
+        ref = _put_verified(store, raw, media_type=LOCAL_BOUNDARY_MEDIA_V3)
+        check_stop()
+        return ref, decode_local_boundary(raw, bounds=bounds), boundary_digest
+    finally:
+        if hold is not None:
+            hold.close()
+
+
+def _save_completed_records(records, *, rows, logical_bytes, store, bounds, partition,
+                            check_stop, frame_call, maximum_frame_bytes):
+    """Stream the full original body; reconcile the actual writer on all exits."""
+    from demiflow.execution.contracts.record_codec import frame_parts
+    from demiflow.execution.storage.segments import RecordBlocks
+    blocks = RecordBlocks(store, bounds, partition, check_stop=check_stop, partitioned=False,
+                          frame_call=frame_call, metadata_accounted=False, reconcile_tail=True)
+    count = logical = encoded = 0
+    iterator = iter(records)
+    try:
+        for record in iterator:
+            check_stop()
+            count += 1
+            logical += record.encoded_bytes
+            if count > rows or logical > logical_bytes:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Completed body exceeds its original rows or logical bytes')
+            size, parts = frame_call(frame_parts, record, bounds, retained=blocks.retained_bytes)
+            try:
+                if encoded + size > maximum_frame_bytes:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Completed body exceeds its original reliable frame bound')
+                blocks.append_parts(record, parts, size=size)
+                encoded += size
+            finally:
+                parts.close()
+        record = None
+        if (count, logical) != (rows, logical_bytes):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Completed body omits original rows or logical bytes')
+        check_stop()
+        keys = blocks.prepare_blocks()
+        if len(keys) != 1:
+            raise DataflowError('FENCED', 'Completed body changed its original independent layout')
+        tag, ref, actual_rows, actual_bytes = blocks.seal_block(keys[0])
+        if tag is not None or (actual_rows, actual_bytes) != (count, encoded):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Completed material differs from its actual sealed forest')
+        check_stop()
+        return ref, actual_rows, actual_bytes
+    finally:
+        record = None
+        try:
+            close = getattr(iterator, 'close', None)
+            if close is not None:
+                close()
+        finally:
+            blocks.close()
+
+
 def _read_boundary_material(contribution, *, work, graph, physical, store, bounds):
     """Read the exact saved input/output/state triple, without live Worker state.
 
