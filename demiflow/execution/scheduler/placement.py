@@ -220,7 +220,8 @@ class DataflowScheduler:
         if work.chunk is not None:
             from ..contracts.chunk_work import validate_chunk_work
             validate_chunk_work(work, action_id=self._action_id, plan_revision=self._physical.plan_revision,
-                stages=self._physical.stages, splits=self._physical.splits, policies=self._physical.chunk_policies)
+                stages=self._physical.stages, splits=self._physical.splits,
+                policies=self._physical.chunk_policies, bounds=self._bounds)
             return
         if work.work_id != compute_whole_work_id(
                 self._action_id, self._physical.plan_revision, work.stage_id, work.partition_id):
@@ -1218,7 +1219,8 @@ class DataflowScheduler:
         work = self._work_assignments[allocation][0]
         from ..contracts.chunk_work import validate_chunk_work, validate_work_completion_identity
         policy = (validate_chunk_work(work, action_id=self._action_id, plan_revision=self._physical.plan_revision,
-            stages=self._physical.stages, splits=self._physical.splits, policies=self._physical.chunk_policies)
+            stages=self._physical.stages, splits=self._physical.splits,
+            policies=self._physical.chunk_policies, bounds=self._bounds)
             if work.chunk is not None else None)
         validate_work_completion_identity(completion_ref, chunk_policy=policy)
         maximum = self._bounds.max_pending_events if self._physical.chunk_policies else self._bounds.max_partitions
