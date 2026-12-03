@@ -110,6 +110,32 @@ def test_cancel_passes_exact_original_deadline_and_rejects_coercion():
             executor.cancel('original', deadline_ms=value)
 
 
+@pytest.mark.parametrize('elapsed_ms', [100, 1000])
+def test_physical_activation_uses_one_deadline_and_current_grant_clock(monkeypatch, elapsed_ms):
+    from dataclasses import replace
+    original, _ = assignment()
+    original = replace(original, bounds=replace(original.bounds, timeout_ms=1000))
+    owner = runtime.WorkerRuntime.__new__(runtime.WorkerRuntime)
+    owner.grant = {'grant_id': 'grant', 'scope_id': 'scope'}
+    owner._v3_config = {}
+    now, calls = [0.], []
+    monkeypatch.setattr(runtime.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(runtime.time, 'time', lambda: 1000 + now[0])
+    def command(kind, payload, observed_at):
+        calls.append((kind, payload, observed_at))
+        now[0] += elapsed_ms / 1000
+    owner._local_command = command
+    if elapsed_ms == 1000:
+        with pytest.raises(DataflowError, match='original deadline'):
+            owner.activate_assignment(original)
+        assert [value[0] for value in calls] == ['VerifyArtifactAndCapabilities']
+    else:
+        owner.activate_assignment(original)
+        assert [value[0] for value in calls] == ['VerifyArtifactAndCapabilities', 'Restore', 'Activate', 'Assign']
+        assert [value[2] for value in calls] == [1000000, 1000100, 1000200, 1000300]
+        assert 699 <= calls[-1][1]['assignment']['ready_deadline_ms'] <= 700
+
+
 def test_progress_uses_only_original_enabled_counters():
     from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
     runner = WorkerGraphRunner.__new__(WorkerGraphRunner)

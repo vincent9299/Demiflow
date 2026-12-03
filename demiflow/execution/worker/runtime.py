@@ -322,6 +322,17 @@ class WorkerRuntime:
 
     def activate_assignment(self, assignment: "WorkerAssignment") -> None:
         from demiflow.execution.contracts.worker import make_worker_control_assignment
+        deadline = time.monotonic() + assignment.bounds.timeout_ms / 1000
+        def remaining_ms():
+            remaining = int((deadline - time.monotonic()) * 1000)
+            if remaining <= 0:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Physical activation exceeded its original deadline')
+            return remaining
+        def command(kind, payload):
+            remaining_ms()
+            result = self._local_command(kind, payload, int(time.time() * 1000))
+            remaining_ms()
+            return result
         grant = self.grant
         if grant is None:
             raise DataflowError("INVALID_CONTRACT", "worker has no delivered grant")
@@ -332,16 +343,17 @@ class WorkerRuntime:
             v3_config["assignment"] = assignment
         control = make_worker_control_assignment(
             assignment, grant=grant, manifest_ref=manifest_ref,
-            ready_deadline_ms=int(assignment.bounds.timeout_ms) + 60000)
-        now_ms = int(time.time() * 1000)
-        self._local_command("VerifyArtifactAndCapabilities",
-                      {"artifact_manifest_ref": manifest_ref, "required_capabilities": []}, now_ms)
-        self._local_command("Restore", {"assignment_ref": assignment.action_id,
-                                  "restore_point": control["restore_point"], "state_refs": []}, now_ms)
-        self._local_command("Activate", {"grant_ref": grant["grant_id"],
+            ready_deadline_ms=remaining_ms())
+        command("VerifyArtifactAndCapabilities",
+                      {"artifact_manifest_ref": manifest_ref, "required_capabilities": []})
+        command("Restore", {"assignment_ref": assignment.action_id,
+                                  "restore_point": control["restore_point"], "state_refs": []})
+        command("Activate", {"grant_ref": grant["grant_id"],
                                    "controller_epoch": assignment.attempt,
-                                   "operation_id": uuid.uuid4().hex}, now_ms)
-        self._local_command("Assign", {"assignment": control}, now_ms)
+                                   "operation_id": uuid.uuid4().hex})
+        control = make_worker_control_assignment(assignment, grant=grant, manifest_ref=manifest_ref,
+                                                  ready_deadline_ms=remaining_ms())
+        command("Assign", {"assignment": control})
 
     def _local_command(self, kind: str, payload: dict, now_ms: int) -> dict:
         envelope = {
