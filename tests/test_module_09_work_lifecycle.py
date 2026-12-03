@@ -88,12 +88,17 @@ def test_operation_overflow_fails_before_mutating_original_sequence():
 
 
 def test_notification_byte_limit_is_checked_before_outbox_admission():
-    from test_runtime_v3_control_wakeup import event
+    from demiflow.execution.contracts.dataflow import WorkerEvent
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     bounds = resolve_runtime_policy({}, {}, provider='local')[1]
     mailbox = ControlMailbox(bounds=bounds, check_stop=lambda: None)
     try:
-        oversized = replace(event(1), payload={'padding': 'x' * bounds.max_control_bytes})
+        oversized = WorkerEvent(schema='demiflow.dataflow_event.v4', kind='artifact',
+            operation_id='a' * 64, run_id='run', attempt=1, fence='fence',
+            allocation_id='allocation', boot_id='boot', plan_revision=0,
+            scope_id='scope', controller_epoch=1, work_id='b' * 64,
+            assignment_epoch=1, payload_ref=None,
+            payload={'padding': 'x' * bounds.max_control_bytes})
         with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
             mailbox.send(oversized)
         assert mailbox.drain(max_events=1) == ()

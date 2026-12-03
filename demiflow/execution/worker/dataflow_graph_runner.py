@@ -117,6 +117,7 @@ class WorkerGraphRunner:
         self._completion_owner = None
         self._pending_completion_ref = None
         self._completion_capture = None
+        self._capture_cleanup_roots = []
         self._memory_frontiers = {}
         self._transport_tails = {}
         self._checkpoint_input_blocks = {}
@@ -2057,6 +2058,7 @@ class WorkerGraphRunner:
             completion_capture = getattr(self, '_completion_capture', None)
             if completion_capture is not None:
                 retained += completion_capture.retained
+            retained += sum(root.retained_bytes for root in getattr(self, '_capture_cleanup_roots', ()))
             retained += getattr(self, '_arrow_output_metadata_bytes', 0)
             arrow_records = getattr(self, '_arrow_output_records', ())
             if arrow_records:
@@ -3695,51 +3697,68 @@ class WorkerGraphRunner:
         try:
             if getattr(self, '_closed_locally', False):
                 return
-            for iterator in self._active_finishes.values():
-                iterator.close()
-            self._active_finishes.clear()
-            if self._fixed_key_exclusion is not None:
-                self._fixed_key_exclusion.close()
-            if self._join_probe is not None:
-                self._join_probe[3].close()
-                self._join_probe_values = self._join_probe = None
-            replay = getattr(self, '_checkpoint_replay', None)
-            if replay is not None:
-                replay.close()
-            self._finite_input.close()
-            output = getattr(self, '_chunk_output', None)
-            if output is not None:
-                output.close()
-            blocks = getattr(self, '_delivery_blocks', None)
-            if blocks is not None:
-                blocks.close()
-            with self._condition:
-                ingress = tuple(getattr(self, '_checkpoint_ingress', {}).values())
-            for item in ingress:
-                if item['borrowed'] is not None:
-                    item['borrowed'].close()
-            with self._condition:
-                getattr(self, '_checkpoint_ingress', {}).clear()
-                self._frame_metadata_bytes = None
-                from .receiver_admission import is_reserved
-                queued_bytes = sum(value.queue_bytes for value in self._queue if is_reserved(value))
-                self._queue.clear()
-                self._queue_metadata_bytes = 0
-                self._frame_metadata_bytes = None
-                admission = getattr(self, '_receiver_admission', None)
-                if admission is not None:
-                    admission.blocked.clear()
-                    admission.completed.clear()
-                    admission._retained_bytes = None
-            if queued_bytes:
-                self.e._frame_workspace.release_queue(queued_bytes)
-            self._terminal_blocks.close()
-            for stream in self._finite.values():
-                stream.close()
+            from .snapshot import close_capture_cleanup_roots
+            failures = []
+            for close_roots in (lambda: close_capture_cleanup_roots(self), self._close_business_roots):
+                try:
+                    close_roots()
+                except BaseException as error:
+                    failures.append(error)
+            if len(failures) == 1:
+                raise failures[0]
+            if failures:
+                raise BaseExceptionGroup('Original runner roots have not all closed', failures)
             self._completion_capture = None
             self._closed_locally = True
         finally:
             self._step_lock.release()
+
+    def _close_business_roots(self):
+        """Close the original work roots after its real callback has exited."""
+        if getattr(self, '_business_roots_closed', False):
+            return
+        for iterator in self._active_finishes.values():
+            iterator.close()
+        self._active_finishes.clear()
+        if self._fixed_key_exclusion is not None:
+            self._fixed_key_exclusion.close()
+        if self._join_probe is not None:
+            self._join_probe[3].close()
+            self._join_probe_values = self._join_probe = None
+        replay = getattr(self, '_checkpoint_replay', None)
+        if replay is not None:
+            replay.close()
+        self._finite_input.close()
+        output = getattr(self, '_chunk_output', None)
+        if output is not None:
+            output.close()
+        blocks = getattr(self, '_delivery_blocks', None)
+        if blocks is not None:
+            blocks.close()
+        with self._condition:
+            ingress = tuple(getattr(self, '_checkpoint_ingress', {}).values())
+        for item in ingress:
+            if item['borrowed'] is not None:
+                item['borrowed'].close()
+        with self._condition:
+            getattr(self, '_checkpoint_ingress', {}).clear()
+            self._frame_metadata_bytes = None
+            from .receiver_admission import is_reserved
+            queued_bytes = sum(value.queue_bytes for value in self._queue if is_reserved(value))
+            self._queue.clear()
+            self._queue_metadata_bytes = 0
+            self._frame_metadata_bytes = None
+            admission = getattr(self, '_receiver_admission', None)
+            if admission is not None:
+                admission.blocked.clear()
+                admission.completed.clear()
+                admission._retained_bytes = None
+        if queued_bytes:
+            self.e._frame_workspace.release_queue(queued_bytes)
+        self._terminal_blocks.close()
+        for stream in self._finite.values():
+            stream.close()
+        self._business_roots_closed = True
 
 
 def admit_checkpoint_metadata(size, bounds, **kwargs):
