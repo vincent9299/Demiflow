@@ -38,7 +38,7 @@ def capture_chunk_source(reader, *, bounds):
     """Freeze original owners only; no reader I/O or active-tail flush."""
     from .source_readers import capture_source_state
     from .chunk_reader import _cursor
-    from demiflow.execution.contracts.record_codec import metadata_bytes, retained_record_bytes
+    from demiflow.execution.contracts.record_codec import metadata_bytes, retained_records_bytes
     from demiflow.execution.contracts.dataflow_codec import _project_payload
     base = capture_source_state(reader.reader, bounds=bounds)
     if base.pending_records:
@@ -63,11 +63,11 @@ def capture_chunk_source(reader, *, bounds):
     # All positions belong to the original W; no per-history accumulator.
     if len(ready) + int(building is not None) > reader.policy.max_pending_chunks:
         raise DataflowError('BUDGET_EXCEEDED', 'Source capture exceeds its sealed chunk window')
-    descriptions = tuple(_project_payload(chunk, 'WorkChunk') for chunk, _ in ready)
+    descriptions = tuple(_project_payload(chunk, 'WorkChunk', bounds=bounds) for chunk, _ in ready)
     metadata = metadata_bytes((descriptions, () if building is None else
         (building.ordinal, building.start, building.end, building.rows, building.size,
          building.roots, building.sealed)))
-    retained = base.retained_bytes + metadata + sum(retained_record_bytes(row, bounds) for row in records)
+    retained = base.retained_bytes + metadata + retained_records_bytes(records, bounds)
     if retained > base.resident_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Source chunk capture exceeds its original retained grant')
     state = _ChunkCapture(reader.policy, reader.split_ordinal, building, ready)

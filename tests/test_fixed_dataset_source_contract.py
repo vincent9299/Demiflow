@@ -1,4 +1,5 @@
 """One passive source contract through schema, capture, fixed facts and real training."""
+from test_runtime_v3_s import source_policy
 from training_capacity import managed_training_capacity
 from dataclasses import replace
 import json
@@ -157,7 +158,7 @@ def real_snapshot(tmp_path):
     source = LanceSource(LanceScanSpec(uri))
     graph = capture_graph(request(source), bounds=BOUNDS).graph
     snapshot = snapshot_source(source, action=SimpleNamespace(action_id='fixed-source', declaration={}),
-        source_id=graph.sources[0], store=None, bounds=BOUNDS)
+        source_id=graph.sources[0], store=None, bounds=BOUNDS, policy=source_policy())
     return graph, snapshot
 
 

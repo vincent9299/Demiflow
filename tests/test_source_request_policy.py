@@ -1,4 +1,5 @@
 """A named policy cannot claim control of an opaque connector's IO."""
+from test_runtime_v3_s import source_policy
 from dataclasses import replace
 import sqlite3
 from types import SimpleNamespace
@@ -69,7 +70,7 @@ def test_direct_source_snapshot_and_reader_recheck_original_policy(tmp_path):
     from demiflow.execution.sources.snapshots import snapshot_source, open_source_reader, verify_source_snapshot
     source = data.read_datasource(OpaqueDatasource(), request_policy='limited')._source
     with pytest.raises(DataflowError, match='controlled_attempts'):
-        snapshot_source(source, action=None, store=None, bounds=None)
+        snapshot_source(source, action=None, store=None, bounds=None, policy=source_policy())
     snapshot = SimpleNamespace(source_id='0' * 64, kind='datasource', replay='attempt_only',
                                immutable_identity={'request_policy': 'limited'})
     with pytest.raises(DataflowError, match='controlled_attempts'):
