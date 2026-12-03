@@ -80,6 +80,61 @@ def test_prepare_failure_still_closes_independent_owners(tmp_path, monkeypatch):
     assert any('fit-drain-failed' in note for note in caught.value.__notes__)
 
 
+@pytest.mark.parametrize('reject', [False, True])
+def test_real_write_replay_preflights_before_startup_and_parent_recovery(tmp_path, monkeypatch, reject):
+    from demiflow.data.datasink import FileWriteTarget
+    from demiflow.execution.outputs.write_operator import GraphWriteService
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+
+    target = FileWriteTarget('json', str(tmp_path / 'result.json'))
+    def execute():
+        return data.range(2).write(target, mode='create').run()
+
+    class InterruptedAfterWrite(Exception):
+        pass
+
+    with pytest.raises(InterruptedAfterWrite):
+        with RunContext.start(tmp_path / 'run') as run, local_execution():
+            ref = run.ref
+            execute()
+            original = run.journal.execution_commits('action-1')
+            raise InterruptedAfterWrite()
+    written = (tmp_path / 'result.json').read_bytes()
+    observed = []
+    preflight, start = GraphWriteService.preflight_recovery, GraphWriteService.start
+    recover = DataflowCheckpointCoordinator.recover
+
+    def check(service):
+        assert service.action.replaying
+        observed.append('preflight')
+        preflight(service)
+        if reject:
+            raise DataflowError('UNKNOWN_EFFECT', 'original write still unresolved')
+
+    def startup(service):
+        observed.append('startup')
+        return start(service)
+
+    def parent(coordinator, **kwargs):
+        observed.append('parent-recovery')
+        return recover(coordinator, **kwargs)
+
+    monkeypatch.setattr(GraphWriteService, 'preflight_recovery', check)
+    monkeypatch.setattr(GraphWriteService, 'start', startup)
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', parent)
+    if reject:
+        with pytest.raises(DataflowError, match='original write still unresolved'):
+            with RunContext.resume(ref) as run, local_execution():
+                execute()
+        assert observed == ['preflight']
+    else:
+        with RunContext.resume(ref) as run, local_execution():
+            execute()
+        assert observed == ['preflight', 'startup', 'parent-recovery']
+    assert (tmp_path / 'result.json').read_bytes() == written
+    assert run.journal.execution_commits('action-1') == original
+
+
 def test_control_poll_budget_is_global_and_rotates_between_workers():
     execution = object.__new__(driver.DataflowExecution)
     execution._bounds = SimpleNamespace(max_pending_events=3)

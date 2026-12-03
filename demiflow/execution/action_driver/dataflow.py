@@ -1169,6 +1169,10 @@ class DataflowExecution:
             from demiflow.execution.outputs.write_operator import GraphWriteService
             self._graph_write = GraphWriteService(self, barriers, publication_bytes=publication_reservation.bytes)
             self._services.journal_service.bind_graph_write(self._graph_write)
+            # Original write scopes must settle before parent recovery can
+            # retire their candidate material, including completed-live replay.
+            # An unresolved write also prevents any fresh target startup hook.
+            self._graph_write.preflight_recovery()
             self._graph_write.start()
         if graph.jobs:
             from .fit import FitDependencies
