@@ -488,13 +488,17 @@ class _DataflowArtifactSink(Datasink):
 
     def commit(self, prepared, context: WriteContext):
         existing = self.inspect(prepared, context)
-        if existing is not None:
-            return existing
-        receipt = self._expected_receipt(prepared, context)
-        raw = document(receipt, self._bounds.max_control_bytes)
         marker = self._marker(context)
         run = self._action.context
         staging = marker.with_name(marker.name + '.staging')
+        if existing is not None:
+            # A previous atomic publication may have returned before its
+            # original temporary registration was settled. Retry only that
+            # absence-checked cleanup, never publication or preparation.
+            run.release_temporaries([staging])
+            return existing
+        receipt = self._expected_receipt(prepared, context)
+        raw = document(receipt, self._bounds.max_control_bytes)
         checkpoint = getattr(self, '_checkpoint', None)
         if checkpoint is None:
             # The final file and its atomic staging file are both charged to
@@ -505,12 +509,11 @@ class _DataflowArtifactSink(Datasink):
             run.allocate_artifact(marker, commit_id=context.commit_id, size=len(raw))
         # A checkpoint cut reserved these exact immutable bytes at prepare.
         atomic_bytes(marker, raw)
-        if checkpoint is not None:
-            run.release_temporaries([staging])
-        else:
-            # The rename is confirmed: only the vanished staging file's bytes
-            # are settled; a failed write above keeps both reservations.
-            run.reserve_artifact_bytes(staging, 0)
+        # The original ledger selects ordinary versus checkpoint settlement.
+        # A reopened base sink no longer carries the preparing store's Python
+        # view, but its immutable reservation still belongs to that same cut.
+        # Only actual absence permits release; a failed rename keeps the charge.
+        run.release_temporaries([staging])
         return receipt
 
     def abort(self, prepared, context: WriteContext):
