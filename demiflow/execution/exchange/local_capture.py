@@ -41,7 +41,7 @@ def _completed_boundary_facts(completion, *, work, graph, physical, store, bound
         checkpoint_stream_id, checkpoint_block_matches)
     from demiflow.execution.contracts.checkpoint import cursor_json
     from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
-    from .dataflow_channels import read_completion_frontiers, completion_has_exact_coverage
+    from .dataflow_channels import read_completion_frontiers, completion_has_exact_coverage, _completion_specs
     from .streams import exchange_stream_targets
     if (type(completion) is not WorkCompletion or completion.schema != WORK_COMPLETION_SCHEMA_V2
             or work.chunk is not None or completion.chunk is not None
@@ -52,6 +52,9 @@ def _completed_boundary_facts(completion, *, work, graph, physical, store, bound
             or work.work_id != compute_whole_work_id(graph.action_id, physical.plan_revision,
                                                      work.stage_id, work.partition_id)):
         raise DataflowError('FENCED', 'Natural boundary differs from its original whole work and plan')
+    # The original completion guard allows only intersected, smaller recovery
+    # ceilings. Run it before reading even the first natural boundary byte.
+    _completion_specs(completion, physical, bounds)
     ref = completion.boundary_ref
     limit = min(bounds.max_state_bytes, bounds.max_control_bytes)
     if ref.size_bytes > limit:

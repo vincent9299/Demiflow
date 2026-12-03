@@ -373,8 +373,10 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
                 from .local_capture import _completed_boundary_facts
                 # Read-only projection of the already authenticated completed
                 # logical member. It is never installed as a runnable work.
-                work = PartitionWork('demiflow.partition_work.v1', work_id, completed.stage_id,
-                    completed.partition_id, tuple(item.split_id for item in completed.sources), ())
+                work = cut.work_specs.get(work_id)
+                if work is None:
+                    work = PartitionWork('demiflow.partition_work.v1', work_id, completed.stage_id,
+                        completed.partition_id, tuple(item.split_id for item in completed.sources), ())
                 original, _ = _completed_boundary_facts(completed, work=work, graph=graph,
                     physical=physical, store=store, bounds=bounds)
                 if has_prefix(original['prefix']) and not confirmed and not inherited:

@@ -113,6 +113,19 @@ def test_completed_facts_keep_logical_prefix_positions_and_never_invent_empty_st
     assert not value['state_ids']
 
 
+def test_natural_completion_rejects_enlarged_original_bounds_before_material_read():
+    items = original()
+    done = completion(items, persist_completion_boundary(**items[-1]))
+    class NoReads:
+        def read(self, *args, **kwargs):
+            raise AssertionError('enlarged bounds must fail before reading material')
+    changed = list(items)
+    changed[0] = replace(items[0], max_control_bytes=items[0].max_control_bytes + 1)
+    changed[1] = NoReads()
+    with pytest.raises(DataflowError, match='bounded physical ceilings'):
+        bind(changed, done)
+
+
 def test_actual_state_member_bytes_are_bound_without_fabricating_active_states():
     items = original()
     bounds, store, graph, physical, cut, work, facts = items
@@ -157,6 +170,14 @@ def test_actual_completed_binding_enters_candidate_and_final_recovery_without_wo
     active_only = prove_confirmed_local_boundaries({}, image=image, physical=physical,
         graph=graph, store=store, bounds=bounds, boundary_digests={}, terminal_evidence={})
     assert active_only == checked
+    # A current member still has the original frozen source membership even
+    # when 13 supplies only completed evidence rather than an active capture.
+    changed_work = replace(work, source_split_ids=(sha('omitted-original-split'),))
+    changed_cut = replace(cut, work_specs={work.work_id: changed_work})
+    with pytest.raises(DataflowError, match='original source cursors'):
+        prove_local_boundaries({}, cut=changed_cut, graph=graph, physical=physical,
+            store=store, bounds=bounds, delivery_evidence={}, terminal_evidence={},
+            completed_evidence={work.work_id: done})
     inherited = replace(image, commit_id=sha('inherited-confirmed'), cut=replace(cut,
         cut_id=sha('inherited-cut'), sequence=cut.sequence + 1, participants=(), work_specs={}, work_assignments={}))
     checked = prove_confirmed_local_boundaries({work.work_id: boundary}, image=inherited, physical=physical,
