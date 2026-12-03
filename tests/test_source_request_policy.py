@@ -144,12 +144,12 @@ def test_none_keeps_actual_connector_reads(tmp_path, name):
 
 
 def test_sql_factory_does_not_grant_deployment_access(tmp_path):
-    with RunContext.start(tmp_path / 'run',
-            execution=ExecutionConfig(worker_mode='thread', resource_root=tmp_path)):
-        dataset = data.read_sql('select 1', forbidden_connection, request_policy=None)
-        with pytest.raises(DataflowError, match='deployment access binding') as failure:
+    with pytest.raises(DataflowError, match='deployment access binding') as failure:
+        with RunContext.start(tmp_path / 'run',
+                execution=ExecutionConfig(worker_mode='thread', resource_root=tmp_path)):
+            dataset = data.read_sql('select 1', forbidden_connection, request_policy=None)
             dataset.take_all(max_rows=1, max_bytes=65536)
-        assert failure.value.code == 'UNSUPPORTED_CAPABILITY'
+    assert failure.value.code == 'UNSUPPORTED_CAPABILITY'
 
 
 def test_key_only_lance_projection_keeps_original_request_requirement(tmp_path):
