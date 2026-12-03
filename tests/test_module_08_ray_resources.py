@@ -14,6 +14,55 @@ from _ray_resource_shell import ResourceShellConnector
 from test_u4_resources_ray_device import _plain_request, _immutable
 from demiflow.resources.contracts import ResourceError
 from demiflow.resources.ray import RayResourceProvider
+from demiflow.execution.hosts.ray_endpoints import DataflowRayConnector
+
+
+@ray.remote(max_restarts=0,max_task_retries=0)
+class OriginalUnitShell:
+    def __init__(self,launch,spec,boot):
+        from demiflow.execution.hosts.ray_unit import RayAllocationUnit
+        self.spec,self.boot=spec,boot
+        self.node=ray.get_runtime_context().get_node_id()
+        launch={**launch,'scope_id':'scope','dataflow_v3':dict(cache=launch['cache'],host_id='ray-'+self.node)}
+        self.unit=RayAllocationUnit(launch,spec,boot,deadline=time.monotonic()+5)
+
+    def identity(self):
+        return dict(spec_hash=self.spec,boot_id=self.boot,process_unit=self.unit.fact,node_id=self.node)
+
+    def close(self):
+        self.unit.close()
+
+    def stopped_guardian(self):
+        import os,signal,sys
+        from demiflow.resources.process_observation import allocation_unit,descendants
+        from demiflow.resources.process_group import spawn_command
+        from demiflow.resources.process_unit import process_identity
+        with allocation_unit(self.unit.fd):
+            process=spawn_command([sys.executable,'-B','-c','import time; time.sleep(30)'],
+                cwd='/tmp',env=dict(os.environ),shutdown_timeout_s=1)
+        until=time.monotonic()+3
+        children=descendants(process.pid)
+        while not children and time.monotonic()<until:
+            time.sleep(.02)
+            children=descendants(process.pid)
+        assert children
+        original=process_identity(process.pid)
+        os.kill(process.pid,signal.SIGSTOP)
+        return dict(guardian=original,children=[dict(pid=pid,start=value['start']) for pid,value in children.items()])
+
+
+class OriginalUnitConnector(ResourceShellConnector):
+    def __init__(self):
+        super().__init__()
+        self._physical_probes={}
+        self._unit_root=tempfile.TemporaryDirectory(prefix='m08-ray-unit-')
+    def stage(self,allocation_id,launch):
+        super().stage(allocation_id,launch)
+        self._staged[allocation_id].update(cache=self._unit_root.name,allocation_id=allocation_id)
+    def host_class(self):
+        return OriginalUnitShell
+    _physical_probe=DataflowRayConnector._physical_probe
+    observe_process_unit=DataflowRayConnector.observe_process_unit
 
 pytestmark = pytest.mark.ray
 
@@ -34,7 +83,7 @@ def cluster():
 @pytest.fixture
 def actor():
     allocation, scope, boot = uuid.uuid4().hex, 'scope', uuid.uuid4().hex
-    connector = ResourceShellConnector()
+    connector = OriginalUnitConnector()
     connector.stage(allocation, {'boot_id': boot})
     provider = RayResourceProvider(connector, provision_timeout_s=10)
     immutable = _immutable(provider, scope, allocation, _plain_request(allocation))
@@ -65,6 +114,45 @@ def test_temporary_actor_unavailability_never_forgets_or_refunds(actor, monkeypa
     assert allocation in provider._owned and allocation in provider._validated
     assert allocation not in provider._deaths
     assert ray.get(original[0].identity.remote(), timeout=2)['boot_id'] == exact['boot_id']
+
+
+def test_actor_death_does_not_refund_original_unit_with_live_guardian(actor):
+    import signal
+    from demiflow.resources.process_unit import _signal_birth
+    provider,_,exact=actor
+    allocation=exact['allocation_id']
+    handle=provider._actors[allocation][0]
+    physical=ray.get(handle.stopped_guardian.remote(),timeout=5)
+    guardian=physical['guardian']
+    try:
+        assert provider.ensure_absent(exact,2000)['cleanup']=='UNCONFIRMED'
+        assert allocation in provider._actors and allocation in provider._owned
+        assert not provider._deaths[allocation].get('unit_released',False)
+    finally:
+        _signal_birth(guardian['pid'],guardian['start'],signal.SIGCONT)
+        # Core may kill the actor's guardian before its subreaper can drain.
+        # Cleanup only these actual test births, never a fresh PID snapshot.
+        for child in physical['children']:
+            _signal_birth(child['pid'],child['start'],signal.SIGTERM)
+        until=time.monotonic()+10
+        while provider.ensure_absent(exact,1000)['cleanup']!='CONFIRMED':
+            assert time.monotonic()<until
+            time.sleep(.02)
+
+
+def test_legacy_parent_only_needs_actual_complete_zero_inventory():
+    allocation,boot=uuid.uuid4().hex,uuid.uuid4().hex
+    connector=ResourceShellConnector()
+    connector.stage(allocation,{'boot_id':boot})
+    provider=RayResourceProvider(connector,provision_timeout_s=10)
+    immutable=_immutable(provider,'scope',allocation,_plain_request(allocation))
+    observed=provider.ensure_present(allocation,immutable,deadline=time.monotonic()+10)
+    exact=dict(scope_id='scope',allocation_id=allocation,boot_id=boot,provider_uid=observed['provider_uid'])
+    assert provider.ensure_absent(exact,2000)['cleanup']=='UNCONFIRMED'
+    provider._child_inventory=lambda *_: dict(coverage='legacy_unknown',total_count=0)
+    assert provider.ensure_absent(exact,1000)['cleanup']=='UNCONFIRMED'
+    provider._child_inventory=lambda *_: dict(coverage='complete_v3',total_count=0)
+    assert provider.ensure_absent(exact,1000)['cleanup']=='CONFIRMED'
 
 
 def test_ray_placement_requires_original_birth_capacity_and_k3(actor):
@@ -103,7 +191,7 @@ def test_partial_device_cleanup_retains_exact_death_proof_and_handle(actor, monk
 
 def test_name_lookup_timeout_retains_one_original_operation(monkeypatch):
     allocation, boot = uuid.uuid4().hex, uuid.uuid4().hex
-    connector = ResourceShellConnector()
+    connector = OriginalUnitConnector()
     connector.stage(allocation, {'boot_id': boot})
     provider = RayResourceProvider(connector, provision_timeout_s=10)
     immutable = _immutable(provider, 'scope', allocation, _plain_request(allocation))

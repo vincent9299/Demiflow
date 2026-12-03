@@ -39,6 +39,67 @@ class DataflowRayConnector(_RayControlConnector):
         super().__init__(**kwargs)
         self._environments = {}
         self._device_topology = device_topology
+        self._physical_probes = {}
+
+    def _physical_probe(self, allocation_id, operation, args, kwargs, *, node_id, deadline):
+        """Retain one exact bounded read-only probe per original allocation."""
+        from ..contracts.recovery_contract import identity
+        from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+        from .domain_probe import remaining
+        from ..contracts.recovery_contract import document
+        # Check the original fixed metadata envelope before hashing/copying it
+        # into Ray. This is a wire bound, not a replacement budget account.
+        document([operation,args,kwargs,node_id], maximum=65536)
+        remaining(deadline)
+        key=identity([operation,args,kwargs,node_id])
+        prior=self._physical_probes.get(allocation_id)
+        if prior is None:
+            from .ray_unit import observe_unit,verify_child
+            function={'unit':observe_unit,'child':verify_child}[operation]
+            task=ray.remote(num_cpus=0,max_retries=0)(function).options(
+                scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node_id,soft=False)).remote(
+                    *args,**kwargs,node_id=node_id)
+            self._physical_probes[allocation_id]=prior=(key,task)
+        if prior[0]!=key:
+            # The previous read has no effect but still owns its actual remote
+            # result. Complete it before opening another observation slot.
+            ready,_=ray.wait([prior[1]],timeout=0)
+            if not ready:
+                return None
+            try: ray.get(prior[1],timeout=remaining(deadline) / 1000)
+            except Exception: pass
+            del self._physical_probes[allocation_id]
+            return self._physical_probe(allocation_id,operation,args,kwargs,node_id=node_id,deadline=deadline)
+        try:
+            value=ray.get(prior[1],timeout=remaining(deadline) / 1000)
+        except GetTimeoutError:
+            return None
+        except Exception:
+            del self._physical_probes[allocation_id]
+            return None
+        del self._physical_probes[allocation_id]
+        return value
+
+    def observe_process_unit(self, allocation_id, original, *, deadline):
+        """Require actual original-node unit release, even after the actor died."""
+        value=self._physical_probe(allocation_id,'unit',[original['fact']],
+            dict(spec_hash=original['spec_hash'],boot_id=original['boot_id']),node_id=original['node_id'],deadline=deadline)
+        return value is not None and value.get('released') is True
+
+    def verify_child_process_fact(self, allocation, *, original, intent_id, birth=None, exit_proof=None, bounds, deadline):
+        """Read physical child evidence on the same original Ray node."""
+        from dataclasses import asdict
+        from ..contracts.worker_process import encode_child_process_fact
+        from .domain_probe import remaining
+        body=dict(intent_id=intent_id,birth=encode_child_process_fact(birth,bounds=bounds) if birth is not None else None,
+            exit_proof=encode_child_process_fact(exit_proof,bounds=bounds) if exit_proof is not None else None,
+            remaining_s=remaining(deadline) / 1000)
+        # Only the original allocation identity projection travels to the node.
+        original_allocation={k:allocation[k] for k in ('scope_id','allocation_id','document')}
+        result=self._physical_probe(allocation['allocation_id'],'child',
+            [original['fact'],original_allocation,body,asdict(bounds)],{},node_id=original['node_id'],deadline=deadline)
+        if result!={'verified':True}:
+            raise DataflowError('UNKNOWN_EFFECT','Original Ray child physical evidence is unconfirmed')
 
     def device_host_capacity(self, host_id):
         return 0 if self._device_topology is None else self._device_topology.capacity(host_id)
@@ -320,6 +381,10 @@ class RayHostEndpoint(_EndpointBase):
         _, grant, manifest_ref = self._build_launch(assignment, deadline=deadline)
         self._activate_assignment(assignment, grant, manifest_ref, deadline=deadline)
 
+    def _renewal_roundtrip(self, pending, *, deadline):
+        from .lease_renewal import future_roundtrip
+        return future_roundtrip(self, pending, deadline=deadline, ray_backend=True)
+
     def _send_k3_until(self, kind: str, payload: dict, *, deadline, progress=None) -> dict:
         if self._pending_k3_command is not None:
             raise DataflowError('UNKNOWN_EFFECT', 'Original Ray control operation still owns its receive result')
@@ -561,7 +626,8 @@ class RayHostEndpoint(_EndpointBase):
             events.append(self._events.popleft())
         if len(events) < max_events:
             room = max_events - len(events)
-            batch = self._pull_ready(limit=room, start=start)
+            batch = tuple(event for event in self._pull_ready(limit=room, start=start)
+                          if not self._consume_host_confirmation(event))
             events.extend(batch[:room])
             # The caller can shrink its window while a read is in flight.
             # Retain the bounded remainder in this same endpoint, in order.

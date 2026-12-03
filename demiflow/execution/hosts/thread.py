@@ -260,6 +260,10 @@ class ThreadHostEndpoint(_EndpointBase):
         _, grant, manifest_ref = self._build_launch(assignment, deadline=deadline)
         self._activate_assignment(assignment, grant, manifest_ref, deadline=deadline)
 
+    def _renewal_roundtrip(self, pending, *, deadline):
+        from .lease_renewal import future_roundtrip
+        return future_roundtrip(self, pending, deadline=deadline, ray_backend=False)
+
     def _send_k3_until(self, kind, payload, *, deadline, progress=None):
         _startup_remaining(deadline)
         cleanup = kind in ('Drain', 'Quiesce', 'Cancel')
@@ -384,7 +388,8 @@ class ThreadHostEndpoint(_EndpointBase):
             for event in self._connector.pull(self._allocation_id, limit=max_events-len(events),
                     admission=None if self._control_residency is None else self._control_residency.admit_event):
                 self._check_event_identity(event)
-                events.append(event)
+                if not self._consume_host_confirmation(event):
+                    events.append(event)
         return tuple(events)
 
     def deliver_reply(self, reply):

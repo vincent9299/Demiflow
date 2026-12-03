@@ -214,15 +214,56 @@ class RunResourceState:
                 return None
             return self._scope_row(db, scope_id, bounded=True)
 
-    def unfinished_scopes(self, run_id, *, after=''):
+    def unfinished_scopes(self, run_id, *, after='', include_closed=False):
         """One bounded original-Journal page; never scan deployment-wide pools."""
         identifier(run_id)
+        if type(include_closed) is not bool:
+            raise ResourceError('INVALID_SPEC','Closed-scope observation requires an explicit boolean')
         with self.journal._connection() as db:
             if not self._tables_exist(db):
                 return []
-            rows = db.execute("SELECT scope_id FROM resource_scopes WHERE run_id=? AND state!='CLOSED' "
+            rows = db.execute("SELECT scope_id FROM resource_scopes WHERE run_id=? "+
+                              ("" if include_closed else "AND state!='CLOSED' ")+
                               "AND scope_id>? ORDER BY scope_id LIMIT 64", (run_id, after)).fetchall()
             return [self._scope_row(db, row[0], bounded=True) for row in rows]
+
+    def child_process_page(self, scope_id, allocation_id, *, after=None, limit=32, bounds):
+        """Borrow the journal's original complete-count page after scope checking."""
+        identifier(scope_id);identifier(allocation_id)
+        self._check_cleanup_scope(scope_id)
+        before=self.resource_owner()
+        row=self.read_cleanup_allocation(scope_id,allocation_id)
+        page=self.journal.request_child_process_page(before[2],allocation_id=allocation_id,
+            after=after,limit=limit,bounds=bounds)
+        if before!=self.resource_owner():
+            raise ResourceError('FENCED','Original child inventory owner changed during observation')
+        from .resource_children import validate_page
+        validate_page(page,row,bounds=bounds,limit=limit,run_id=before[0])
+        return page
+
+    def child_process_inventory(self, scope_id, allocation_id, *, bounds):
+        """Validate all bounded original pages before classifying child coverage."""
+        from .resource_children import inventory
+        return inventory(self,scope_id,allocation_id,bounds=bounds)
+
+    def allocation_ids_page(self, scope_id, *, after='', limit=32):
+        """Enumerate original allocation keys including already-confirmed history."""
+        identifier(scope_id)
+        self._check_cleanup_scope(scope_id)
+        if type(limit) is not int or not 1<=limit<=32:
+            raise ResourceError('INVALID_SPEC','Invalid original allocation page limit')
+        if after: identifier(after)
+        with self.journal._connection() as db:
+            rows=db.execute('SELECT typeof(allocation_id),length(CAST(allocation_id AS BLOB)),'
+                'substr(CAST(allocation_id AS BLOB),1,257) FROM resource_allocations '
+                'WHERE scope_id=? AND allocation_id>? ORDER BY allocation_id LIMIT ?',
+                (scope_id,after,limit)).fetchall()
+        result=[]
+        for kind,size,raw in rows:
+            if kind!='text' or size>256:
+                raise ResourceError('ARTIFACT_MISMATCH','Original allocation identity exceeds its bound')
+            result.append(identifier(raw.decode('utf-8')))
+        return tuple(result)
 
     def cleanup_complete(self, scope_id):
         self._check_cleanup_scope(scope_id)

@@ -92,6 +92,8 @@ def driver_resources(action: "RunAction", policy: RuntimePolicy, *, deployment, 
         sessions, hosts, argv = topology
         provider = NativeWorkerProvider(sessions, argv, hosts=hosts, deployment_ref=deployment.reference,
                                         control_timeout_ms=policy.control_timeout_ms)
+        from .child_facts import register_provider
+        register_provider(host,provider)
         return ResourceManager(provider, state, bounds=ManagerBounds()), None, 0
     from demiflow.execution.hosts.devices import device_configuration
     devices, device_topology = device_configuration(policy.provider)
@@ -123,8 +125,12 @@ def driver_resources(action: "RunAction", policy: RuntimePolicy, *, deployment, 
             DataflowRayConnector(command_timeout_s=policy.control_timeout_ms / 1000.0,
                                  device_topology=device_topology), device_pool=devices,
             allocation_reader=state.read_allocation_identity)
+        if bounds is not None:
+            provider._child_inventory=lambda scope,allocation: state.child_process_inventory(scope,allocation,bounds=bounds)
     else:
         raise DataflowError("INVALID_CONTRACT", "unsupported provider: " + str(policy.provider))
+    from .child_facts import register_provider
+    register_provider(host,provider)
     return ResourceManager(provider, state, bounds=ManagerBounds()), job_resources, job_gpu
 
 def original_job_resources(run, scope_id):
@@ -685,6 +691,13 @@ def verify_owned_content_domain(*, resource, store, bounds, deadline, provider=N
     return DomainProof(host_id=host_id, store_id=resource['root_id'],
         challenge_digest=hashlib.sha256(owner_bytes(resource)).hexdigest(),
         namespace_digest=namespace, durable=True)
+
+
+def verify_child_process_fact(*, worker_host, allocation, intent_id, birth=None, exit_proof=None, bounds, deadline):
+    """Verify original child birth/tree exit through the admitted provider connection."""
+    from .child_facts import verify_child_process_fact as verify
+    return verify(worker_host=worker_host,allocation=allocation,intent_id=intent_id,birth=birth,
+                  exit_proof=exit_proof,bounds=bounds,deadline=deadline)
 
 
 def resolve_data_location(ref: "ArtifactRef", *, host: "HostDescriptor", store: "ArtifactStore") -> DataLocation:

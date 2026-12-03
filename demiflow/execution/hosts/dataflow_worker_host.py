@@ -49,6 +49,8 @@ class HostedDataflowWorker:
         self._control_outbox: deque = deque()
         config = dict(launch_spec.get("dataflow_v3") or {})
         self._ray_host = str(config.get('host_id', '')).startswith('ray-')
+        self._ray_unit = None
+        self._unit_files = None
         self._resource_directory = (str(Path(config['cache']) / launch_spec['allocation_id'])
                                     if self._ray_host else None)
         peer_bind_host = "127.0.0.1"
@@ -73,6 +75,21 @@ class HostedDataflowWorker:
         self._mailbox.store = RunArtifactStore(root=Path(config["store_root"]),
             store_id=config["store_id"], journal=None, bounds=bounds,
             reclamation_binding=config['reclamation_binding'])
+        if self._ray_host:
+            import time
+            from .ray_unit import RayAllocationUnit
+            # Charge the original instance file account before opening the
+            # persistent unit FD plus transient evidence/directory descriptors.
+            self._unit_files=self._mailbox.store.file_slots(1)
+            self._unit_files.__enter__()
+            try:
+                with self._mailbox.store.file_slots(2):
+                    self._ray_unit=RayAllocationUnit(launch_spec,spec_hash,boot_id,
+                        deadline=time.monotonic()+max(0,(launch_spec['grant']['expires_at_ms']-int(time.time()*1000))/1000))
+            except BaseException:
+                self._unit_files.__exit__(*__import__('sys').exc_info())
+                self._unit_files=None
+                raise
         config["mailbox"] = self._mailbox
         config["transport"] = self._mailbox
         launch_spec = dict(launch_spec)
@@ -94,6 +111,9 @@ class HostedDataflowWorker:
         if self._ray_host:
             from demiflow.execution.hosts.ray_devices import worker_device_binding
             result['accelerator_binding'] = worker_device_binding()
+            import ray
+            result['process_unit']=dict(self._ray_unit.fact)
+            result['node_id']=ray.get_runtime_context().get_node_id()
         return result
 
     def transport_facts(self, *, encoded=False):
@@ -146,10 +166,19 @@ class HostedDataflowWorker:
             self._resource_envelope = dict(value)
 
     def _allocation_context(self):
-        from contextlib import nullcontext
+        from contextlib import ExitStack
         from demiflow.resources.capacity import allocation_envelope
-        return (allocation_envelope(self._resource_envelope)
-                if self._resource_envelope is not None else nullcontext())
+        from demiflow.resources.process_observation import allocation_unit
+        stack=ExitStack()
+        try:
+            if self._resource_envelope is not None:
+                stack.enter_context(allocation_envelope(self._resource_envelope))
+            if self._ray_unit is not None:
+                stack.enter_context(allocation_unit(self._ray_unit.fd))
+        except BaseException:
+            stack.close()
+            raise
+        return stack
 
     def handle(self, message: dict, *, resource_envelope=None, encoded=False):
         if resource_envelope is not None:
@@ -196,6 +225,13 @@ class HostedDataflowWorker:
                 batch.append(self._control_outbox.popleft())
         return tuple(batch)
 
+
+    def renew_control(self, command):
+        """Use the original instance and bounded application reply for renewal."""
+        from .lease_renewal import application_reply
+        from ..contracts.recovery_contract import document
+        return document(application_reply(self._runtime, command, bounds=self._mailbox._bounds),
+                        maximum=self._mailbox._bounds.max_control_bytes)
 
     def receive(self, command, *, encoded=False):
         if encoded:
@@ -264,3 +300,7 @@ class HostedDataflowWorker:
             self._closed = True
             self._control_outbox.clear()
             self._resource_envelope = None
+            if self._ray_unit is not None:
+                self._ray_unit.close()
+                self._unit_files.__exit__(None,None,None)
+                self._unit_files=None

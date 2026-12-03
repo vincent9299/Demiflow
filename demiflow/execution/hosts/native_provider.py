@@ -76,6 +76,22 @@ class NativeWorkerProvider(WorkerAuthorityFacts):
         observed = self._sessions[host_id].observation
         return observed.deployment_id, observed.host_id, observed.boot_id
 
+    def verify_child_process_fact(self, allocation, *, intent_id, birth=None, exit_proof=None, bounds, deadline):
+        """Use the original authenticated controller, never a driver-local path."""
+        from dataclasses import asdict
+        from ..contracts.worker_process import encode_child_process_fact, child_process_birth_digest
+        prepared,session=self._allocation(allocation['allocation_id'])
+        if prepared.scope_id!=allocation['scope_id']:
+            raise DataflowError('FENCED','Native child probe differs from original allocation scope')
+        result=session.verify_child_process(dict(scope_id=allocation['scope_id'],allocation_id=allocation['allocation_id'],
+            worker_boot_id=prepared.lease.boot_id,provider_uid=allocation['document']['provider_uid'],intent_id=intent_id,
+            birth=encode_child_process_fact(birth,bounds=bounds) if birth is not None else None,
+            exit_proof=encode_child_process_fact(exit_proof,bounds=bounds) if exit_proof is not None else None,
+            bounds=asdict(bounds)),deadline=deadline)
+        expected=dict(verified=True,intent_id=intent_id,birth_digest=child_process_birth_digest(birth) if birth is not None else None)
+        if result!=expected:
+            raise DataflowError('FENCED','Native child verification reply differs from original request')
+
     def probe_domain(self, host_id, request, *, deadline):
         """Use the original authenticated controller; no business Worker launch."""
         if host_id not in self._sessions:

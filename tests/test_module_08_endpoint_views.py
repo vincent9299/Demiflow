@@ -81,3 +81,50 @@ def test_reader_query_preserves_unknown_qualification_and_fences_changed_identit
     with pytest.raises(DataflowError):
         endpoint.reader_relation(replace(reader,host_id='foreign'))
     assert endpoint.reader_relation(replace(reader,process_key='foreign')) is None
+
+def test_receive_retirement_requires_physical_exit_and_keeps_transferred_owner():
+    from collections import deque
+    endpoint=_stop_endpoint(_EndpointBase,'allocation',None)
+    endpoint._receive_buffers_retired=False
+    endpoint._scope_id='scope'
+    endpoint._boot_id='boot'
+    endpoint._cleanup_completed=True
+    observed=dict(cleanup='UNCONFIRMED',boot_id='boot')
+    endpoint._state=SimpleNamespace(read_allocation=lambda *_:observed)
+    queued,transferred=object(),object()
+    held={id(queued),id(transferred)}
+    endpoint._events=deque([queued])
+    endpoint._control_residency=SimpleNamespace(discard_event=lambda event:held.remove(id(event)))
+    raw=[]
+    endpoint._frame_admission=SimpleNamespace(drained=raw.append)
+    endpoint._control_reader=SimpleNamespace(_buffer=bytearray(b'partial'))
+    endpoint._pending_control_bytes=b'pending'
+    with pytest.raises(DataflowError):
+        endpoint.retire_receive_buffers(deadline_ms=100)
+    assert endpoint._events and endpoint._control_reader._buffer and not raw
+    observed['cleanup']='CONFIRMED'
+    endpoint._pending_pull=object()
+    with pytest.raises(DataflowError):
+        endpoint.retire_receive_buffers(deadline_ms=100)
+    endpoint._pending_pull=None
+    endpoint.retire_receive_buffers(deadline_ms=100)
+    assert not endpoint._events and not endpoint._control_reader._buffer
+    assert endpoint._pending_control_bytes is None and raw==[0] and held=={id(transferred)}
+    endpoint.retire_receive_buffers(deadline_ms=100)
+    assert raw==[0]
+
+def test_wait_control_is_passive_and_reads_no_socket_frame():
+    from collections import deque
+    import socket
+    endpoint=_stop_endpoint(_EndpointBase,'allocation',None)
+    endpoint._events=deque()
+    left,right=socket.socketpair()
+    endpoint._sock=left
+    try:
+        assert endpoint.wait_control(deadline_ms=2) is False
+        right.sendall(b'x')
+        assert endpoint.wait_control(deadline_ms=50) is True
+        assert left.recv(1)==b'x'
+    finally:
+        left.close()
+        right.close()

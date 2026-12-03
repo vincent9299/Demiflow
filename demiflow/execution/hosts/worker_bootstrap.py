@@ -304,7 +304,10 @@ def _run_v3_worker(launch_spec, sock):
                 except queue.Empty:
                     continue
                 try:
-                    if runtime.handle_socket_command(message, bounds=bounds, send=send):
+                    if message.get('type') == 'lease_control':
+                        from .lease_renewal import application_reply
+                        send(application_reply(runtime, message['command'], bounds=bounds))
+                    elif runtime.handle_socket_command(message, bounds=bounds, send=send):
                         stop.set()
                 finally:
                     commands.task_done()
