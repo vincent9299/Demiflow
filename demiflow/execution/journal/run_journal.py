@@ -2324,6 +2324,9 @@ class RunJournal:
                 self._check_staging_worker(db, reservation_id, origin)
                 if old != expected:
                     raise RecoveryContractError('Staging ownership changed')
+                if scope_context is not None:
+                    chunk_scopes._physical_proof(self, db, scope_context,
+                        store_id=store_id, reservation_id=reservation_id, inode=inode)
                 if db.execute('SELECT 1 FROM runtime_dataflow_settlements WHERE reservation_id=?',
                               (reservation_id,)).fetchone():
                     raise RecoveryContractError('Settled staging identity cannot be reopened')
@@ -2416,6 +2419,34 @@ class RunJournal:
                      publication=json.loads(p) if p else None,
                      physical_proof=json.loads(proof) if proof else None)
                 for r, s, d, i, p, proof in rows]
+
+    def artifact_staging_scope(self, reservation_id, *, store_id):
+        """Locate an original staging scope for recovery, without granting a claim.
+
+        Return None only for an existing original unscoped reservation. Missing
+        or mismatched identities fail; a scoped row must retain its action.
+        """
+        from demiflow.execution.journal.artifact_domains import scope_action
+        from demiflow.execution.contracts.recovery_contract import identifier
+        from demiflow.execution.contracts.errors import UnprovenGC
+        identifier(reservation_id)
+        identifier(store_id)
+        with self._connection() as db:
+            columns = {row[1] for row in db.execute('PRAGMA table_info(runtime_dataflow_staging)')}
+            if not columns:
+                raise UnprovenGC('No original staging reservation')
+            field = 'allocation_scope_id' if 'allocation_scope_id' in columns else 'NULL'
+            row = db.execute('SELECT ' + field + ' IS NULL, CASE WHEN length(CAST(' + field +
+                ' AS BLOB))<=128 THEN ' + field + ' END FROM runtime_dataflow_staging '
+                'WHERE reservation_id=? AND store_id=?', (reservation_id, store_id)).fetchone()
+            if row is None:
+                raise UnprovenGC('No matching original staging reservation and store')
+            if row[0]:
+                return None
+            if row[1] is None:
+                raise UnprovenGC('Original staging scope exceeds its bounded identity')
+            scope_action(db, row[1])
+            return row[1]
 
     def grow_dataflow_staging(self, fence, reservation_id, size, *, ceiling, binding=None, checkpoint=None,
                              driver_action_id=None, allocation_scope_id=None):

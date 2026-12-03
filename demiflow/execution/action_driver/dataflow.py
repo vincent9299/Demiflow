@@ -292,6 +292,8 @@ class DataflowExecution:
         self._source_done = set()
         self._source_credit_needs_rotation = False
         self._node_metrics = {}
+        self._unavailable_node_metric_bases = set()
+        self._restored_metric_output_baseline = 0
         self._graph_finished = {}
         self._observed_workers = {}
         self._current_worker_observations = {}
@@ -1169,6 +1171,10 @@ class DataflowExecution:
             from demiflow.execution.outputs.write_operator import GraphWriteService
             self._graph_write = GraphWriteService(self, barriers, publication_bytes=publication_reservation.bytes)
             self._services.journal_service.bind_graph_write(self._graph_write)
+            # Original write scopes must settle before parent recovery can
+            # retire their candidate material, including completed-live replay.
+            # An unresolved write also prevents any fresh target startup hook.
+            self._graph_write.preflight_recovery()
             self._graph_write.start()
         if graph.jobs:
             from .fit import FitDependencies
@@ -1892,7 +1898,7 @@ class DataflowExecution:
                 try:
                     self._drain_publication()
                 except BaseException as cleanup:
-                    failure.add_note('Checkpoint publication also failed: ' + str(cleanup))
+                    _retain_cleanup_error(failure, cleanup, 'Checkpoint publication also failed: ')
             raise
 
     def _pump_once(self, *, deadline_ms: int) -> ExecutionStatus:
@@ -2356,7 +2362,10 @@ class DataflowExecution:
             self._failure = restore_failure(payload)
             self._state = "failed"
             # An already-started publisher can still pump controls on unwind.
-            self._services.journal_service.stop_model_admission(COOPERATIVE_FAILURE_STOP_REASON)
+            try:
+                self._services.journal_service.stop_model_admission(COOPERATIVE_FAILURE_STOP_REASON)
+            except BaseException as cleanup:
+                _retain_cleanup_error(self._failure, cleanup, 'Model admission stop also failed: ')
             raise self._failure
         if event.kind == 'closed':
             return  # Closure is a physical observation, never logical completion.
@@ -2418,7 +2427,8 @@ class DataflowExecution:
             key = self._report_keys.get(occ)
             if key is not None:
                 self._checked.progress(key, **{k: metrics[k] - (old[k] or 0)
-                                              for k in metrics if metrics[k] is not None})
+                    for k in metrics if metrics[k] is not None
+                    and (k != 'rows_output' or (occ, partition) not in self._unavailable_node_metric_bases)})
                 self._checked.flush_observations()
             if self._driver_diagnostics is not None:
                 self._driver_diagnostics.submit(event, occurrences=assigned)
@@ -3873,6 +3883,7 @@ class DataflowExecution:
         action = self.request.action
         live_rows = None if action.replaying else {
             key: self._node_metrics[key]['rows_output'] for key in self._graph_finished
+            if key in self._node_metrics and key not in self._unavailable_node_metric_bases
         }
         committed = committed_graph_metrics(self._graph, self._physical, self._restore_image,
             self._store, bounds=self._bounds, live_rows=live_rows)

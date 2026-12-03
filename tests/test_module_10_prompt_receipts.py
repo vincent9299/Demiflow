@@ -40,3 +40,30 @@ def test_unknown_internal_payload_is_not_traversed_and_known_receipt_is_bounded(
     assert _delivery_receipt({'body': NotData()}, max_bytes=128) == {}
     with pytest.raises(DataflowError, match='response window'):
         _delivery_receipt({'offline_metadata': {'declared': 'x' * 1000}}, max_bytes=128)
+
+
+@pytest.mark.parametrize('elapsed', [None, 0.25])
+def test_original_explicit_journals_keep_unmeasured_failure_duration_absent(tmp_path, elapsed):
+    import json
+    from demiflow.operator_llm.journal import PromptJournal, request_key
+    from demiflow.operator_llm.sqlite_journal import SQLitePromptJournal
+    request = {'item': 'original'}
+    plain = PromptJournal(tmp_path / 'plain')
+    sqlite = SQLitePromptJournal(tmp_path / 'history.sqlite')
+    try:
+        for journal in (plain, sqlite):
+            journal.reserve(request)
+            if elapsed is None:
+                journal.failed(request, RuntimeError('original failure'))
+            else:
+                journal.failed(request, RuntimeError('original failure'), elapsed)
+        values = (json.loads(plain.paths(request)['transport_error'].read_text()),
+                  sqlite.read(request_key(request), kind='error'))
+        for value in values:
+            assert value['detail'] == 'original failure'
+            if elapsed is None:
+                assert 'elapsed_s' not in value
+            else:
+                assert value['elapsed_s'] == elapsed
+    finally:
+        sqlite.close()

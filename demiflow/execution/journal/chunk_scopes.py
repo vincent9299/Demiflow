@@ -157,13 +157,9 @@ def prepare(journal, *, allocation_scope_id, scope_proposal, binding, physical_p
     return _Admission(action_id, physical, sealed['facts'], proposal, proof, resume)
 
 
-def _physical_proof(db, context, *, store_id, reservation_id, inode):
-    from demiflow.execution.storage.lease import validate_reclamation_binding
-    key = identity(['artifact-reclamation-binding-v1', store_id])
-    row = db.execute('SELECT document FROM runtime_sources WHERE action_id=?', (key,)).fetchone()
-    if row is None:
-        raise DataflowError('FENCED', 'Chunk staging has no original reclamation capability')
-    binding = validate_reclamation_binding(json.loads(row[0]), store_id=store_id)
+def _physical_proof(journal, db, context, *, store_id, reservation_id, inode):
+    from .artifact_domains import reclamation_binding, require_collector
+    binding = reclamation_binding(db, store_id=store_id)
     proof = context.proof
     if set(proof) != {'schema', 'capability_digest', 'lock_domain', 'owner_inode', 'owner_version', 'creator_host'}:
         raise DataflowError('INVALID_CONTRACT', 'Staging physical proof fields differ')
@@ -178,6 +174,8 @@ def _physical_proof(db, context, *, store_id, reservation_id, inode):
             or proof['owner_version'] != identity(['staging-owner-v1', lock_domain, store_id,
                                                    reservation_id, proof['owner_inode']])):
         raise DataflowError('FENCED', 'Staging physical proof differs from its original capability')
+    require_collector(journal, db, binding=binding, store_id=store_id,
+                      host_id=proof['creator_host'], action_id=context.action_id)
     return binding
 
 
@@ -216,7 +214,7 @@ def begin(journal, db, context, *, allocation_scope_id, reservation_id, store_id
         owned = tuple(item for item in physical.splits if item.source_id == split.source_id)
         if stage.partitions[owned.index(split) % len(stage.partitions)] != actual['partition_id']:
             raise DataflowError('FENCED', 'Source work does not own the original split')
-    capability = _physical_proof(db, context, store_id=store_id, reservation_id=reservation_id, inode=inode)
+    capability = _physical_proof(journal, db, context, store_id=store_id, reservation_id=reservation_id, inode=inode)
     start_raw = document(proposal['start'], physical.bounds.max_control_bytes).decode()
     if proposal['start']['split_id'] != split.split_id or proposal['start']['end_of_input']:
         raise DataflowError('FENCED', 'Chunk source proposal has no live original cursor')

@@ -1134,3 +1134,66 @@ def test_worker_capture_route_waits_only_for_original_active_work_without_rewrit
         checkpoint_bundle_members(replace(command, assignment_epoch=4), bounds=bounds())
     with pytest.raises(d.DataflowError, match='original decoded command'):
         checkpoint_bundle_members(command, bounds=None)
+
+
+@pytest.mark.parametrize('kind', ['effect', 'native_request', 'read_action', 'reserve', 'progress', 'cut', 'terminal'])
+def test_business_event_cannot_drop_its_original_work_binding(kind):
+    payload = {'operation_id': 'request'}
+    if kind == 'terminal':
+        ref = wire.artifact_reference_fields(make('ArtifactRef'))
+        payload = dict(delivery_id='a' * 64, producer_partition='partition',
+                       result_batch=ref, rows=1, sequence=0, schema_ref=ref)
+    value = make('WorkerEvent', schema='demiflow.dataflow_event.v4', kind=kind,
+        work_id='b' * 64, assignment_epoch=1, payload=payload)
+    raw = wire.encode_wire(value, type_name='WorkerEvent', bounds=bounds())
+    assert wire.decode_wire(raw, type_name='WorkerEvent', bounds=bounds()) == value
+    with pytest.raises(d.DataflowError, match='original work'):
+        replace(value, schema='demiflow.dataflow_event.v3', work_id=None,
+                assignment_epoch=None, payload=payload)
+    payload = json.loads(raw)['payload']
+    payload.pop('work_id')
+    payload.pop('assignment_epoch')
+    payload['schema'] = 'demiflow.dataflow_event.v3'
+    with pytest.raises(d.DataflowError, match='original work'):
+        wire.validate_dataflow_record(payload, type_name='WorkerEvent', bounds=bounds())
+
+
+@pytest.mark.parametrize('kind', ['ready', 'idle', 'closed'])
+def test_physical_event_keeps_no_invented_work(kind):
+    value = make('WorkerEvent', kind=kind)
+    assert wire.decode_wire(wire.encode_wire(value, type_name='WorkerEvent', bounds=bounds()),
+        type_name='WorkerEvent', bounds=bounds()) == value
+    with pytest.raises(d.DataflowError, match='Physical WorkerEvent'):
+        replace(value, schema='demiflow.dataflow_event.v4', work_id='b' * 64, assignment_epoch=1)
+
+
+def test_original_physical_journal_subset_and_startup_failure_remain_readable():
+    assert not hasattr(d.WorkerJournalPort, 'read_configuration')
+    assert 'read_configuration' not in d.JOURNAL_EVENT_KINDS
+    for kind in ('check_grant', 'failure'):
+        value = make('WorkerEvent', kind=kind, payload={})
+        for event in (value, replace(value, schema='demiflow.dataflow_event.v4',
+                                    work_id='b' * 64, assignment_epoch=1,
+                                    payload={'operation_id': 'request'})):
+            assert wire.decode_wire(wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds()),
+                type_name='WorkerEvent', bounds=bounds()) == event
+    with pytest.raises(d.DataflowError, match='inner operation ID'):
+        wire.encode_wire(make('WorkerEvent', kind='check_grant',
+            schema='demiflow.dataflow_event.v4', work_id='b' * 64,
+            assignment_epoch=1, payload={}), type_name='WorkerEvent', bounds=bounds())
+    for kind in ('begin_staging', 'grow_staging', 'inspect', 'release_staging'):
+        command = make('ArtifactCommand', kind=kind)
+        payload = {key: value for key, value in
+            wire._project_payload(command, 'ArtifactCommand', bounds=bounds()).items()
+            if key in {'operation_id', 'kind', 'ref', 'owner', 'size_bytes'}}
+        event = make('WorkerEvent', kind='artifact', payload=payload)
+        assert wire.decode_wire(wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds()),
+            type_name='WorkerEvent', bounds=bounds()) == event
+        with pytest.raises(d.DataflowError, match='fields are not closed'):
+            wire.encode_wire(replace(event, payload={**payload, 'allocation_scope_id': 'scope'}),
+                type_name='WorkerEvent', bounds=bounds())
+    for kind in ('prepare_staging', 'settle_staging', 'pin', 'unpin', 'retain_closure', 'retire_scope'):
+        with pytest.raises(d.DataflowError, match='original work'):
+            make('WorkerEvent', kind='artifact', payload={'kind': kind})
+    with pytest.raises(d.DataflowError):
+        make('WorkerEvent', kind='read_configuration')

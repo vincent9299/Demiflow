@@ -25,9 +25,11 @@ from test_host_domain_proofs import declaration
 def original_source(tmp_path, monkeypatch):
     # The finite durable domain needs the provider declaration AND the real
     # bidirectional filesystem/lock probe performed by ordinary preparation.
+    # Two admitted workers let the actual planner prove a chunk pipeline; a
+    # one-worker tie correctly keeps whole and cannot exercise scoped custody.
     with local_capacity_domain(str(tmp_path/'capacity'), store_capabilities=declaration(tmp_path)), \
             prepared(tmp_path, data.range(8).select_columns(['id']), limits=LIMITS,
-                  options={'max_active_workers': 1, 'default_partitions': 1, 'durability': 'durable'}) as execution:
+                  options={'max_active_workers': 2, 'default_partitions': 1, 'durability': 'durable'}) as execution:
         p = execution._physical
         assert execution.services.store.reclamation_binding is not None
         assert all(host.online_reclamation_domains == (p.policy.store_id,)

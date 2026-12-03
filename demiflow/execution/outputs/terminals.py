@@ -397,8 +397,8 @@ def inspect_result(handle: "ActionHandle", *, kind: str) -> object:
     if kind not in _INSPECT_KINDS:
         raise _error("INVALID_CONTRACT", "unsupported inspect kind", context={"kind": kind})
     result = handle.result()
-    from demiflow.execution.contracts.dataflow import thaw_record_value
-    scalar = thaw_record_value(result.scalar)
+    from demiflow.execution.contracts.dataflow import thaw_json
+    scalar = thaw_json(result.scalar)
     if kind in ("schema", "columns"):
         if scalar is None:
             # Unknown schema: fetch_if_missing was applied when the action compiled.

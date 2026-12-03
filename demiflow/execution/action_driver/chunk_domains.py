@@ -140,7 +140,8 @@ def _work(ex, chunk, *, previous_stage, producer_partition, root):
         stage_id, partition, (), (root,), chunk)
     from demiflow.execution.contracts.chunk_work import validate_chunk_work
     validate_chunk_work(work, action_id=ex._action.action_id, plan_revision=ex._physical.plan_revision,
-        stages=ex._physical.stages, splits=ex._physical.splits, policies=ex._physical.chunk_policies)
+        stages=ex._physical.stages, splits=ex._physical.splits, policies=ex._physical.chunk_policies,
+        bounds=ex._physical.bounds)
     return work
 
 

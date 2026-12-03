@@ -8,6 +8,8 @@ from demiflow.data.plan import CallableSpec, LogicalPlan, MapOp, RepartitionOp
 from demiflow.data.sources import RangeSource
 from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
 from demiflow.execution.sources.snapshots import plan_source_splits, snapshot_source
+from demiflow.execution.sources.chunk_metadata import source_inline_payload_bound
+from demiflow.execution.kernels.operator import finite_spool_record_bound
 from demiflow.execution.worker.checkpoint_budget import _closed_row_sizes
 from demiflow.planning.dataflow_budget import complete_input_bounds
 from demiflow.planning.dataflow_compile import lower_action
@@ -38,14 +40,28 @@ def test_complete_input_keeps_full_count_and_original_record_codec_bound():
     values = inputs()
     result = proof(values)
     assert set(result) == {'main'}
-    frame, body, codec, _ = _closed_row_sizes(bounds=values[-2], policy=values[-1], material_refs=0)
-    assert result['main'] == {'rows': 16, 'record_bytes': max(frame, values[-2].max_batch_bytes),
-                              'material_bytes': body + codec}
+    payload = source_inline_payload_bound(values[2][0], bounds=values[-2])
+    _, body, codec, _ = _closed_row_sizes(bounds=replace(values[-2], max_row_bytes=payload),
+                                          policy=values[-1], material_refs=0)
+    record = finite_spool_record_bound(bounds=values[-2], policy=values[-1], payload_bytes=payload)
+    assert result['main'] == {'rows': 16, 'record_bytes': record,
+                              'material_bytes': body + codec, 'payload_bytes': payload}
+    assert payload < body + codec < values[-2].max_row_bytes
+    # The hard range fact changes only this proof, never runtime row bounds.
+    assert values[-2].max_row_bytes == 16 * 1024 * 1024
     # Eight target buckets never imply two rows per resident input.
     assert result['main']['rows'] > 16 // 8
     assert proof((*values[:3], tuple(reversed(values[3])), *values[4:])) == result
     with pytest.raises(TypeError):
         result['main']['rows'] = 2
+
+
+def test_full_fragment_must_fit_the_original_batch_window():
+    values = inputs(count=1)
+    facts = proof(values)['main']
+    assert facts['payload_bytes'] < facts['record_bytes']
+    bounds = replace(values[-2], max_batch_bytes=facts['record_bytes'] - 1)
+    assert proof((*values[:-2], bounds, values[-1])) is None
 
 
 @pytest.mark.parametrize('corruption', ['missing', 'duplicate', 'overlap', 'resume'])

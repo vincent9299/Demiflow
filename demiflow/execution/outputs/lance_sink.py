@@ -585,6 +585,11 @@ class _BatchSink:
     """Native prepared table publication, or verified reference-only receipt."""
     sink_id='lance'
     def __init__(self, scope, declaration, *, store=None, bounds=None, parent_action_id=None):
+        # RunAction seals the original bounded JSON document. In particular a
+        # predecessor pair becomes a JSON list; compare that same representation
+        # on both first dispatch and recovery without weakening the scope check.
+        import json
+        declaration = json.loads(document(declaration))
         self.scope,self.declaration=scope,declaration
         self._material = None
         from demiflow.execution.outputs.write_operator import WRITE_SCHEMA

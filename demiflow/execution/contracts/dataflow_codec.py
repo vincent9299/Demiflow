@@ -78,7 +78,7 @@ _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown
 _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknown", "unsent"})
 _EVENT_KINDS = frozenset({
     "ready", "progress", "cut", "effect", "artifact", "reserve", "read_action",
-    "read_configuration", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "work_started", "work_finished", "work_released",
+    "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "work_started", "work_finished", "work_released",
 }) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS
 from .checkpoint_kinds import CHECKPOINT_EVENTS
 _EVENT_KINDS |= CHECKPOINT_EVENTS
@@ -1272,6 +1272,8 @@ def _cross_sourcepoll(p):
 
 
 def _cross_workerevent(p):
+    from .dataflow import _validate_worker_event_binding
+    _validate_worker_event_binding(p['schema'], p['kind'], p['payload'])
     from .chunk_control import CHUNK_EVENT_SCHEMA, validate_chunk_event_shape
     validate_chunk_event_shape(p['schema'], p['kind'], p['payload'], p['payload_ref'], identity=p)
     if p['schema'] == CHUNK_EVENT_SCHEMA:
@@ -1312,12 +1314,16 @@ def _cross_workerevent(p):
             occurrence = p['payload']['occurrence_id']
             _validate_field(occurrence, _OS if p['kind'] == 'execution_share_return' else _S,
                             'WorkerEvent.control_occurrence')
-    elif p['schema'] == 'demiflow.dataflow_event.v4' and p['kind'] in JOURNAL_EVENT_KINDS:
-        if type(p['payload']) is not dict or 'operation_id' not in p['payload']:
-            raise _err('Worker journal RPC requires an inline inner operation ID')
-        _validate_field(p['payload']['operation_id'], _I, 'WorkerEvent.inner_operation_id')
+    elif p['kind'] in JOURNAL_EVENT_KINDS:
+        if p['schema'] == 'demiflow.dataflow_event.v4':
+            if type(p['payload']) is not dict or 'operation_id' not in p['payload']:
+                raise _err('Worker journal RPC requires an inline inner operation ID')
+            _validate_field(p['payload']['operation_id'], _I, 'WorkerEvent.inner_operation_id')
         if p['kind'] == 'artifact':
-            _validate_payload(p['payload'], 'ArtifactCommand')
+            if p['schema'] == 'demiflow.dataflow_event.v4':
+                _validate_payload(p['payload'], 'ArtifactCommand')
+            else:
+                decode_artifact_command(p['payload'])
     if p["kind"] == "work_started":
         payload = p["payload"]
         if (p["schema"] != "demiflow.dataflow_event.v4" or type(payload) is not dict
