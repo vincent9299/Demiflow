@@ -403,6 +403,37 @@ class GraphWriteBatches:
             raise DataflowError('CORRUPT_ARTIFACT', 'No-effect scope changed the original publication chain')
         return scope, fact['commit_id'], version, has_native
 
+    def preflight_recovery(self):
+        """Reconcile prepared F scopes without treating the E frontier as zero."""
+        from contextlib import closing
+        from .write_operator import WRITE_SCHEMA
+        from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+        from demiflow.execution.journal.dataflow_stage_facts import stream_scopes
+
+        partition, = self.stage.partitions
+        work = compute_whole_work_id(self.action.action_id, self.service.execution._physical.plan_revision,
+                                     self.stage.stage_id, partition)
+        previous = None
+        expected = 0
+        finished = pending = False
+        with closing(stream_scopes(self.run.journal, self.run.fence, self.action.action_id,
+                self.node.occurrence_id, max_commits=self.run.limits['max_commits'],
+                max_control_bytes=self.bounds.max_control_bytes, schema=WRITE_SCHEMA,
+                readonly=True)) as entries:
+            for scope, declaration in entries:
+                self.run.check_stop()
+                body = declaration['request']
+                if (finished or pending or body['scope'] != 'batch'
+                        or type(body['ordinal']) is not int or body['ordinal'] != expected):
+                    raise DataflowError('INCOMPATIBLE_HISTORY', 'Original write preflight lacks an ordered prefix')
+                fact = self.run.journal.latest_execution_commit(scope)
+                unresolved = fact is not None and fact['prepared'] is not None and fact['status'] != 'acked'
+                previous = self._verify_finished_scope(scope, declaration, fact, work_id=work,
+                    partition=partition, previous=previous, recover=True, replay_material=unresolved)
+                pending = previous[1] is None
+                finished = declaration['batch']['finish']
+                expected += 1
+
     def verify_recovery(self, image):
         """Reconcile original writes without advancing the parent recovery cut.
 
