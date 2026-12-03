@@ -446,8 +446,9 @@ def plan_exchanges(
         port = _input_port(consumer_node, edge.input_port)
         if port is None:
             raise _error("INVALID_CONTRACT", "edge targets an unknown input port", edge_id=edge.edge_id)
-        # The model phase consumes ordinary batches incrementally from a sealed
-        # exchange. The transport boundary does not change its kernel's finish().
+        # Keep a complete finite seed while fit dependencies are unresolved.
+        # relax_model_exchanges later proves model readiness independently
+        # from row delivery on the complete stage/job graph.
         model_boundary = (consumer_node.kernel.configuration.get("predict_step") is not None
                           or nodes[edge.producer].kernel.configuration.get("predict_step") is not None)
         if port.requirement == "finite_complete" or model_boundary:
@@ -1061,6 +1062,10 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
             raise _error("INVALID_CONTRACT", "scope membership must equal the finite producer set", scope_id=scope.scope_id)
     if scope_ids != set(sealed_scopes):
         raise _error("INVALID_CONTRACT", "every sealed exchange needs a complete finite scope")
+
+    if graph.jobs:
+        from demiflow.execution.scheduler.residency import finite_phases
+        finite_phases(physical)  # A model cannot wait on its own live row cohort.
 
     if physical.constants_ref is None:
         raise _error("INVALID_CONTRACT", "physical plan lacks constants_ref")
@@ -1960,6 +1965,9 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                                  _measured_relational=_measured_relational, _source_width=_source_width,
                                  _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal,
                                  source_domains=source_domains, _preserve_chunk_sources=_preserve_chunk_sources)
+    from .dataflow_training import relax_model_exchanges
+    stages, exchanges, residency = relax_model_exchanges(graph, stages, exchanges, residency,
+        policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
     from .dataflow_graph_adapter import pack_graph_residency
     exchanges, residency = pack_graph_residency(graph, stages, exchanges, residency,
         requested=graph_requested_exchanges, hosts=hosts, bounds=bounds, policy=policy, source_domains=source_domains)
