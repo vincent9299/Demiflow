@@ -1351,6 +1351,9 @@ class OperatorKernel:
                        if self._spec.kind in {'MapOp', 'BoundMapOp'} else
                        self._spec.configuration.get('execution') != 'thread')
         partial = None
+        def retain_partial(instance):
+            instance._adapter_detached = True
+            self._install_instance(slot, instance)
         if self._shared_actor is None:
             # Retain a real lifecycle owner before resource wiring, the user
             # factory or work binding can fail. Until a target exists there is
@@ -1358,15 +1361,18 @@ class OperatorKernel:
             partial = AsyncInstance(object(), self._services, lifecycle=lifecycle,
                 timeout=self._spec.configuration.get('hard_timeout'),
                 await_calls=await_calls, resident=key is not None)
-            partial._adapter_detached = True
-            self._install_instance(slot, partial)
+            retain_partial(partial)
             if resources is not None:
                 partial.bind_resources(resources)
+        else:
+            partial = self._shared_actor.acquire(self._occurrence, object(), self._services,
+                lifecycle=lifecycle, timeout=self._spec.configuration.get('hard_timeout'),
+                await_calls=await_calls, resources=resources, retain=retain_partial)
         target = _resolve_instance(self._spec, self._services, declaration=declaration)
-        if partial is not None:
-            partial.target = target
+        partial.target = target
+        if self._shared_actor is None:
             partial.owner = self._state_owner(target)
-            partial._adapter_detached = False
+        partial._adapter_detached = False
         instance = bind(target)
         owner = self._state_owner(instance)
         if self._shared_actor is not None:
@@ -1376,12 +1382,8 @@ class OperatorKernel:
                     state_binding=self._operator_state_binding(slot))
             if owner is not self._shared_actor.owner:
                 raise _err('CORRUPT_ARTIFACT', 'Shared actor call resolved to a different owner')
-            instance = self._shared_actor.acquire(self._occurrence, instance, self._services,
-                lifecycle=lifecycle, timeout=self._spec.configuration.get('hard_timeout'),
-                await_calls=await_calls, resources=resources)
-        else:
-            partial.target, partial.owner = instance, owner
-            instance = partial
+        partial.target, partial.owner = instance, owner
+        instance = partial
         self._install_instance(slot, instance)
         if key is not None:
             self._instance_pool.own(key, instance)
