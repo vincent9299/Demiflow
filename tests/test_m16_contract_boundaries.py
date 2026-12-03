@@ -831,3 +831,26 @@ def test_boundary_copy_preflights_total_bytes_and_proxy_backing():
         _Budget(bounds()).copy(MappingProxyType(HookMapping()))
     with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
         _Budget(bounds(max_control_bytes=1024)).copy(['x' * 700, 'y' * 700])
+
+
+def test_execution_slots_shape_never_invokes_dynamic_port_hooks():
+    class Slots:
+        def try_begin(self, occurrence_id):
+            raise AssertionError('shape validation cannot admit work')
+        def finish(self, permit_id):
+            raise AssertionError('shape validation cannot release work')
+        def callbacks_idle(self, occurrence_id):
+            raise AssertionError('shape validation cannot observe execution')
+    slots = Slots()
+    services = make('RuntimeServices', execution_slots=slots)
+    assert services.execution_slots is slots
+    assert services.with_journal(object()).execution_slots is slots
+    class Dynamic:
+        def __getattr__(self, name):
+            raise AssertionError('dynamic lookup executed')
+        @property
+        def try_begin(self):
+            raise AssertionError('property executed')
+    for value in (False, object(), Dynamic()):
+        with pytest.raises(d.DataflowError, match='declared callable ports'):
+            make('RuntimeServices', execution_slots=value)

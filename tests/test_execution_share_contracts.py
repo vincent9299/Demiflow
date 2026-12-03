@@ -76,7 +76,14 @@ def test_live_binding_and_slots_are_not_wire_credentials():
     assert binding.occurrences == (sha('node'),)
     with pytest.raises(DataflowError):
         encode_wire(binding, type_name='WorkerBinding', bounds=bounds())
-    port = object()
+    class Slots:
+        def try_begin(self, occurrence_id):
+            pytest.fail('contract construction must not admit work')
+        def finish(self, permit_id):
+            pytest.fail('contract construction must not return a permit')
+        def callbacks_idle(self, occurrence_id):
+            pytest.fail('contract construction must not inspect worker state')
+    port = Slots()
     services = replace(make('RuntimeServices'), execution_slots=port)
     assert services.with_source_snapshots({}).execution_slots is port
     assert services.with_journal(services.journal).execution_slots is port
