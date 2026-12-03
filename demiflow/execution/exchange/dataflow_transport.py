@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
+from itertools import islice
 import array
 import contextlib
 import ctypes
@@ -320,6 +321,12 @@ class PeerBuffers:
                  admitted_peers=None, shared_min_bytes=1 << 20, serve=True, local_receiver=None):
         if type(shared_min_bytes) is not int or shared_min_bytes <= 0:
             _fail('INVALID_CONTRACT', 'shared threshold must be positive')
+        if admitted_peers is not None:
+            if (not isinstance(admitted_peers, Mapping)
+                    or len(admitted_peers) > bounds.max_pending_events
+                    or any(type(peer) is not TransportEndpoint or key != peer.identity
+                           for key, peer in admitted_peers.items())):
+                _fail('INVALID_CONTRACT', 'admitted peers must map original identities to observed endpoints')
         self._bounds, self._store, self._host = bounds, store, host
         self._shared_min_bytes = shared_min_bytes
         self.endpoint = None
@@ -342,18 +349,22 @@ class PeerBuffers:
         self._directory = None
         self._address = self._unix = None
         self._thread, self._threads = None, ()
-        if endpoint is not None:
-            self.bind_endpoint(endpoint)
-        if admitted_peers:
-            for peer in admitted_peers:
-                self.bind_peer(peer, shared_allowed=False)
-        self.set_local_receiver(local_receiver)
-        if serve:
-            try:
+        try:
+            if endpoint is not None:
+                self.bind_endpoint(endpoint)
+            if admitted_peers:
+                for peer in admitted_peers.values():
+                    self.bind_peer(peer, shared_allowed=False)
+            self.set_local_receiver(local_receiver)
+            if serve:
                 self._listen()
-            except BaseException:
-                self._close_listeners()
-                raise
+        except BaseException:
+            self._close_listeners()
+            if self.endpoint is not None:
+                with _REGISTRY_LOCK:
+                    if _REGISTRY.get(self.endpoint.identity) is self:
+                        _REGISTRY.pop(self.endpoint.identity)
+            raise
 
     def _retained_cost(self, *, extra=None, adopted=None, after_published_release=False):
         # Caller holds _lock. Exact parent unions must be measured before an
@@ -933,16 +944,19 @@ class PeerBuffers:
         self._wake()
 
     def drain_releases(self, *, limit=64):
+        if type(limit) is not int or limit <= 0:
+            _fail('INVALID_CONTRACT', 'release drain limit must be a positive int')
         completed = 0
         with self._lock:
-            outputs = tuple(key for key, state in self._allocations.items() if state.ready)[:limit]
+            outputs = tuple(islice((key for key, state in self._allocations.items() if state.ready), limit))
         for key in outputs:
             try: self._close_output(key)
             except BufferError:
                 continue  # A still exported writable child is actual ownership.
             completed += 1
         with self._lock:
-            ready = tuple((key, entry) for key, entry in self._borrows.items() if entry.ready)[:limit]
+            ready = tuple(islice(((key, entry) for key, entry in self._borrows.items()
+                                  if entry.ready and not entry.draining), limit - len(outputs)))
         for key, entry in ready:
             with self._lock:
                 if self._borrows.get(key) is not entry or entry.draining:
@@ -1353,12 +1367,23 @@ class WritableOutput:
         state = self._state
         if state.sealed:
             _fail('INVALID_CONTRACT', 'output already sealed')
+        if self.buffer is None:
+            _fail('INVALID_CONTRACT', 'output has no writable allocation to seal')
+        # Reject an invalid layout while the caller still owns its original
+        # writable allocation. This temporary readonly view never escapes.
+        with self.buffer.toreadonly() as view:
+            validate_buffer_layout(layout, (view,), bounds=self._transport._bounds, allow_unbound=True)
         if self.buffer is not None:
             self.buffer.release(); self.buffer = None
         if state.fd is not None:
             # Writable child views prevent close/seal and leave the original
             # allocation charged. The caller must actually release them.
-            state.mapping.close(); state.mapping = None
+            try:
+                state.mapping.close()
+            except BufferError:
+                self.buffer = memoryview(state.body)
+                raise
+            state.mapping = None
             state.body = None
             fcntl.fcntl(state.fd, _ADD_SEALS, _SEALS)
             state.mapping = mmap.mmap(state.fd, state.size, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
@@ -1469,9 +1494,11 @@ def read_peer_many(locators, *, bounds, receiver, transport, deadline_ms, releas
         _fail('BUDGET_EXCEEDED', 'peer read window exceeds original bound')
     if len(release_callbacks) != len(locators):
         _fail('INVALID_CONTRACT', 'peer callbacks differ from read window')
+    deadline = _deadline(deadline_ms)
     for locator, callback in zip(locators, release_callbacks):
         yield read_peer(locator, bounds=bounds, receiver=receiver, transport=transport,
-                        deadline_ms=deadline_ms, on_released=callback, requirement=requirement, frame_call=frame_call)
+                        deadline_ms=max(1, int(_remaining(deadline) * 1000)),
+                        on_released=callback, requirement=requirement, frame_call=frame_call)
 
 
 def deliver_local(payload, *, producer, receiver, deadline_ms, direct=True):

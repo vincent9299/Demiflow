@@ -253,8 +253,15 @@ def test_completion_preserves_a_real_finite_seal_but_rejects_foreign_members(tmp
         assert exchange.channel_material_refs(json.loads(_read(store, refs['finite'])),
                                               media_type=exchange.CHANNEL_COMPLETION_MEDIA) == (seal,)
         bad = exchange.seal_scope(finite.scope_id, (replace(producer, partition_id='wrong-member'),), store=store)
-        state.set_seal(finite.channel_id, bad)
-        completion, _ = _snapshot(state, physical, store, _frontier())
+        with pytest.raises(DataflowError, match='cannot replace'):
+            state.set_seal(finite.channel_id, bad)
+        assert state.seal_ref(finite.channel_id) == seal
+        # A fresh channel still must authenticate complete finite membership
+        # when a previously saved artifact is presented for cut adoption.
+        unverified = exchange.open_channels((finite,), services=_services(store))
+        unverified.mark_eoi(finite.channel_id, 'p0')
+        unverified.set_seal(finite.channel_id, bad)
+        completion, _ = _snapshot(unverified, physical, store, _frontier())
         with pytest.raises(DataflowError, match='original finite scope'):
             exchange.bind_completion_channels(completion, cut=_cut(completion), physical=physical,
                                                store=store, bounds=physical.bounds)
@@ -330,8 +337,8 @@ def test_restored_durable_wave_uses_acknowledged_completion_and_stop_before_choo
         image = SimpleNamespace(cut=_cut(value), completed_work={value.work_id: root}, contributions=(typed,))
         prior = {'schema': DURABLE_SCHEMA, 'active_stages': [value.stage_id], 'visited_stages': [],
                  'completed_stages': [], 'phase_complete': False, 'deliveries': {}, 'edge_eoi': [],
-                 'satisfied_inputs': [(spec.edge_id, 'p2')]}
-        ledger = DeliveryExchange()
+                 'satisfied_inputs': [[spec.edge_id, 'p2']]}
+        ledger = DeliveryExchange(bounds=store._bounds, physical=physical, store=store)
         graph = SimpleNamespace(sources=physical.stages[0].occurrences)
 
         def restore_original_output():
