@@ -235,10 +235,6 @@ class WorkerRuntime:
             self.assignment = payload["assignment"]
             self._v3_ensure_executor().start_work_service()
             return {"kind": "Assigned", "plan_revision": self.plan_revision}
-        if kind == "CheckpointRequest":
-            self._v3_ensure_executor().request_cut(payload["cut"])
-            return {"kind": "CheckpointAck", "state_refs": [], "inflight_desc": [],
-                    "channel_cuts": []}
         if kind in ("Quiesce", "Drain"):
             self._drain(payload)
             if self.state == "ACTIVATED":
@@ -412,10 +408,6 @@ class WorkerRuntime:
             self.admit_business_input(now_ms=int(time.time() * 1000))
         return self._v3_ensure_executor().receive(command)
 
-    def request_cut(self, request):
-        if self._v3_executor is None:
-            raise DataflowError("FENCED", "worker executor is not assigned")
-        self._v3_executor.request_cut(request)
 
     def cancel_execution(self, reason, *, deadline_ms):
         if self._v3_executor is not None:
@@ -449,10 +441,6 @@ class WorkerRuntime:
                     send({'response_to': response_to, 'transport_bound': True})
                 elif transport_probe:
                     send({'response_to': response_to, 'transport_probe': value})
-                return False
-            if message.get("type") == "cut_request":
-                request = decode_wire(message["wire"].encode(), type_name="CutRequest", bounds=bounds)
-                self._v3_ensure_executor().request_cut(request)
                 return False
             receipt = self.handle(message, now_ms=int(time.time() * 1000))
             if message["kind"] in ("Drain", "Quiesce", "Cancel"):

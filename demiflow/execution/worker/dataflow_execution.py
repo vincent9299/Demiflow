@@ -1853,21 +1853,6 @@ class DataflowWorkerExecutor:
         with source_run_scope(self._source_run):
             return runner.step(max_records=max_records, deadline_ms=deadline_ms)
 
-    def request_cut(self, request):
-        """Reject the retired cut-only port before admitting a new boundary.
-
-        Current controllers send the original registered checkpoint_capture
-        command, including its coordinator-issued capture identity. A bare
-        CutRequest cannot reconstruct that authority or select another saver.
-        """
-        raise _dataflow_error('FENCED',
-            'A new boundary requires its original registered checkpoint_capture')
-
-    def snapshot(self, request):
-        """Reject synchronous persistence outside the original local saver."""
-        raise _dataflow_error('FENCED',
-            'Snapshot persistence belongs to the original registered capture saver')
-
     # ---- B008 accept_receipt ----
     def accept_receipt(self, commit_id: str, *, cut_id: str) -> None:
         with self._control_lock:
