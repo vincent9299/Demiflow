@@ -3,10 +3,11 @@ from dataclasses import replace
 
 import pytest
 
-from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
+from demiflow.execution.contracts.dataflow_codec import compute_physical_digest, compute_graph_digest
+from demiflow.execution.contracts.dataflow import thaw_json
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
-from demiflow.planning.dataflow_place import validate_physical_dataflow
+from demiflow.planning.dataflow_place import validate_physical_dataflow, compile_physical_dataflow
 from test_module_04_finite_residency import selected, whole
 
 
@@ -68,3 +69,30 @@ def test_source_split_coverage_and_domain_consistency_are_rechecked(plans):
     changed = replace(physical.splits[0], required_domain='different-source-domain')
     with pytest.raises(DataflowError, match='source.*domain'):
         validate(graph, replace(physical, splits=(changed, *physical.splits[1:])))
+
+
+@pytest.mark.parametrize('corruption', ['source', 'transform', 'dangling', 'duplicate', 'internal_terminal'])
+@pytest.mark.parametrize('entry', ['compile', 'validate'])
+def test_execution_requires_real_consumption_terminals(plans, corruption, entry):
+    graph, physical, _ = plans
+    if corruption == 'source':
+        graph = replace(graph, terminals=(graph.sources[0],))
+    elif corruption == 'transform':
+        graph = replace(graph, terminals=(next(n.occurrence_id for n in graph.nodes if n.kind == 'transform'),))
+    elif corruption == 'dangling':
+        graph = replace(graph, terminals=('f' * 64,))
+    elif corruption == 'duplicate':
+        graph = replace(graph, terminals=graph.terminals * 2)
+    else:
+        terminal = next(n for n in graph.nodes if n.occurrence_id == graph.terminals[0])
+        changed = replace(terminal, kernel=replace(terminal.kernel, kind='fixed_dataset',
+                                                  configuration=thaw_json(terminal.kernel.configuration)))
+        graph = replace(graph, nodes=tuple(changed if n is terminal else n for n in graph.nodes))
+    graph = replace(graph, dag_id=compute_graph_digest(graph))
+    with pytest.raises(DataflowError, match='executable terminal'):
+        if entry == 'compile':
+            # Terminal admission precedes all source/host capability queries.
+            compile_physical_dataflow(graph, physical.sources, physical.splits,
+                policy=physical.policy, hosts=(), bounds=physical.bounds, constants_ref=physical.constants_ref)
+        else:
+            validate(graph, replace(physical, dag_id=graph.dag_id))

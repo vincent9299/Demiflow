@@ -65,6 +65,17 @@ def _node_map(graph: DataflowGraph) -> dict[str, object]:
     return nodes
 
 
+def _validate_execution_terminals(graph):
+    from .dataflow_registry import terminal_registry
+    nodes = _node_map(graph)
+    if not graph.terminals or len(set(graph.terminals)) != len(graph.terminals):
+        raise _error('INVALID_CONTRACT', 'An execution graph requires unique executable terminals')
+    for occurrence in graph.terminals:
+        node = nodes.get(occurrence)
+        if node is None or node.kind != 'terminal' or node.kernel.kind not in terminal_registry():
+            raise _error('INVALID_CONTRACT', 'An executable terminal must be a declared consumption action')
+
+
 def _adjacency(graph: DataflowGraph):
     consumers: dict[str, list] = {node.occurrence_id: [] for node in graph.nodes}
     producers: dict[str, list] = {node.occurrence_id: [] for node in graph.nodes}
@@ -926,6 +937,7 @@ def _check_bounds(bounds: Bounds) -> None:
 
 
 def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow, *, progress_bound: bool = True) -> None:
+    _validate_execution_terminals(graph)
     if physical.schema not in ("demiflow.physical_dataflow.v8", "demiflow.physical_dataflow.v7", "demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v5",
                               "demiflow.physical_dataflow.v4" if graph.jobs else "demiflow.physical_dataflow.v3"):
         raise _error("INVALID_CONTRACT", "unexpected physical schema")
@@ -1612,8 +1624,7 @@ def compile_physical_dataflow(
     ``node_groups`` is the frozen run table supplied by the driver. A failed
     execution proof never retries with fewer partitions or a different handoff.
     """
-    if not graph.terminals:
-        raise _error('INVALID_CONTRACT', 'A static schema graph has no executable terminal')
+    _validate_execution_terminals(graph)
     restricted = False
     try:
         # D11: the universal (any) candidate is always proved first.
