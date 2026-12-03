@@ -99,6 +99,56 @@ def collector_host_id(binding, *, deadline):
     return host_id
 
 
+def _driver_provider_identity(provider, *, deadline):
+    """Observe the installed Driver carrier without requiring a GC capability."""
+    from dataclasses import asdict
+    from .domain_probe import remaining
+    from .native_provider import NativeWorkerProvider
+    from demiflow.resources.local import LocalResourceProvider
+    from demiflow.resources.thread import ThreadResourceProvider
+    from demiflow.resources.process_observation import machine_identity, transport_process_key
+    from demiflow.resources.process_unit import process_identity
+    if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= 0:
+        raise DataflowError('INVALID_CONTRACT', 'Driver observation requires its original finite deadline')
+    remaining(deadline)
+    process = transport_process_key(process_identity(os.getpid()))
+    if type(provider) in (LocalResourceProvider, ThreadResourceProvider):
+        result = ('local', 'local', (process, str(provider.pool.root)))
+    elif type(provider) is NativeWorkerProvider:
+        # The current Driver is not necessarily one of the remote workers.
+        # Its existing provider still supplies the original authenticated run.
+        from .remote_session import HostSession
+        sessions = provider._sessions
+        if type(sessions) is not dict or not 1 <= len(sessions) <= 64:
+            raise DataflowError('FENCED', 'Native publication has no original host sessions')
+        origins = []
+        for key, session in sessions.items():
+            if (type(session) is not HostSession or session.closed or session.observation is None
+                    or session.observation.host_id != key
+                    or session.observation.deployment_id != provider.deployment_ref):
+                raise DataflowError('FENCED', 'Native publication lost its original authenticated deployment')
+            origins.append((key, session.observation.boot_id, tuple(sorted(asdict(session._run).items()))))
+        if len({origin[2] for origin in origins}) != 1:
+            raise DataflowError('FENCED', 'Native publication sessions belong to different run owners')
+        result = ('native_remote', identity(['demiflow-native-host-v1', machine_identity()]),
+                  (process, provider.deployment_ref, tuple(sorted(origins))))
+    elif type(provider).__module__ == 'demiflow.resources.ray':
+        from demiflow.resources.ray import RayResourceProvider
+        from .ray_connection import observe_ray_connection, validate_ray_connection
+        if type(provider) is not RayResourceProvider:
+            raise DataflowError('INVALID_CONTRACT', 'Publication requires the original installed provider')
+        connection = observe_ray_connection()
+        import ray
+        host_id = 'ray-' + ray.get_runtime_context().get_node_id()
+        validate_ray_connection(connection)
+        result = ('ray_core', host_id,
+                  (process, connection.node, connection.cluster_id, connection.job_id, connection.namespace))
+    else:
+        raise DataflowError('INVALID_CONTRACT', 'Publication requires the original installed provider')
+    remaining(deadline)
+    return result
+
+
 def owned_content_namespace(resource, *, deadline):
     """Observe one original run object root and its already charged owner marker.
 

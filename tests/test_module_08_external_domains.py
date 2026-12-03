@@ -160,3 +160,48 @@ def test_owned_domain_uses_original_registered_owner_and_detects_changes(tmp_pat
             prior.rename(namespace)
             assert store.open_file_slots == before
         base.close()
+
+
+@pytest.mark.parametrize('worker_mode', [None, 'thread'])
+def test_original_driver_publication_needs_no_artifact_reclamation_capability(tmp_path, worker_mode):
+    from dataclasses import replace
+    from demiflow.execution.hosts.capacity import local_capacity_domain
+    from demiflow.execution.hosts.configuration import (
+        driver_resources, verify_external_publication_domain, verify_owned_content_domain,
+    )
+    from demiflow.execution.storage.object_resources import object_namespace
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    from test_module_08_domain_proofs import _declared_binding
+    from test_runtime_v3_artifact_accounting import store_fixture
+    external, challenge, declaration = _external(tmp_path)
+    with local_capacity_domain(str(tmp_path / 'capacity')):
+        with store_fixture(tmp_path) as (run, store, port):
+            assert store.reclamation_binding is None
+            policy, _ = resolve_runtime_policy({}, run.limits, provider='local')
+            policy = replace(policy, worker_mode=worker_mode)
+            resources, _, _ = driver_resources(port._action, policy,
+                deployment=run.worker_host.control, store=store, bounds=store._bounds,
+                deadline=time.monotonic() + 5)
+            proof = verify_external_publication_domain(declaration=declaration, challenge_ref=challenge,
+                store=store, bounds=store._bounds, deadline=time.monotonic() + 5, provider=resources.provider)
+            assert proof.host_id == 'local' and proof.store_id == 'raw' and not proof.online_reclamation
+            logical = tmp_path / 'output'
+            run.object_namespace(logical)
+            resource = object_namespace(run.ref.run_id, logical)
+            owned = verify_owned_content_domain(resource=resource, store=store, bounds=store._bounds,
+                deadline=time.monotonic() + 5, provider=resources.provider)
+            assert owned.host_id == 'local' and owned.store_id == resource['root_id']
+            assert not owned.online_reclamation
+            with pytest.raises(DataflowError, match='original installed provider'):
+                verify_external_publication_domain(declaration=declaration, challenge_ref=challenge,
+                    store=store, bounds=store._bounds, deadline=time.monotonic() + 5,
+                    provider=SimpleNamespace(provider='local', host_id='local'))
+            # A supplied original GC binding is checked, never silently ignored.
+            binding = _declared_binding(store, 'local', ('foreign-host',))
+            with closing(RunArtifactStore(root=store.root, store_id=store.store_id, journal=port,
+                    bounds=store._bounds, reclamation_binding=binding)) as foreign:
+                with pytest.raises(DataflowError, match='outside the original proved membership'):
+                    verify_external_publication_domain(declaration=declaration, challenge_ref=challenge,
+                        store=foreign, bounds=store._bounds, deadline=time.monotonic() + 5,
+                        provider=resources.provider)
+            store.close()

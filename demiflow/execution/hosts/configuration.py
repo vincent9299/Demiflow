@@ -553,11 +553,16 @@ def verify_external_content_domain(host, *, declaration, challenge_ref, store, b
         challenge_digest=challenge_ref.sha256, namespace_digest=namespace, durable=True)
 
 
-def _publication_observer(store, *, deadline):
+def _publication_observer(store, *, deadline, provider):
     """Identify the current participant without manufacturing an executable host."""
-    from .store_capabilities import collector_host_id
-    from .domain_probe import _OriginalCollectorProbe
+    from .store_capabilities import collector_host_id, _driver_provider_identity
+    from .domain_probe import _OriginalCollectorProbe, _OriginalDriverProbe, _check_driver_probe
     from ..seal.program_identity import platform_identity
+    if provider is not None:
+        kind, host_id, origin = _driver_provider_identity(provider, deadline=deadline)
+        observer = _OriginalDriverProbe(provider, kind, host_id, origin, store.store_id)
+        _check_driver_probe(observer, store, deadline=deadline)
+        return observer
     binding = store.reclamation_binding
     actual = collector_host_id(binding, deadline=deadline)
     descriptor = HostDescriptor(host_id=actual, provider=binding['root_identity']['provider_id'],
@@ -569,10 +574,11 @@ def _publication_observer(store, *, deadline):
 def verify_external_publication_domain(*, declaration, challenge_ref, store, bounds, deadline, provider=None):
     """Prove this actual Driver can read the originally declared persistent root.
 
-    The original artifact binding identifies the participant only. The nonce,
-    full content read and namespace proof belong to the external store itself.
+    The original installed provider identifies the participant. An existing
+    collector binding is additionally checked, but is not a prerequisite for
+    ordinary publication. The nonce and full content proof remain external.
     """
-    observer = _publication_observer(store, deadline=deadline)
+    observer = _publication_observer(store, deadline=deadline, provider=provider)
     return verify_external_content_domain(observer, declaration=declaration,
         challenge_ref=challenge_ref, store=store, bounds=bounds, deadline=deadline, provider=provider)
 
@@ -584,16 +590,17 @@ def verify_owned_content_domain(*, resource, store, bounds, deadline, provider=N
     Registration, typed material ownership and reclamation remain with 14/15.
     """
     import hashlib
-    from .domain_probe import _check_collector_probe, remaining
+    from .domain_probe import _check_collector_probe, _check_driver_probe, _OriginalDriverProbe, remaining
     from .store_capabilities import owned_content_namespace
     from ..storage.object_resources import owner_bytes
     from ..contracts.record_codec import admit_workspace
-    observer = _publication_observer(store, deadline=deadline)
+    observer = _publication_observer(store, deadline=deadline, provider=provider)
     admit_workspace(8192, bounds)
     # Root + marker remain open while a second no-follow walk checks the path.
     with store.file_slots(4):
         namespace = owned_content_namespace(resource, deadline=deadline)
-    _check_collector_probe(observer, store, deadline=deadline)
+    check = _check_driver_probe if type(observer) is _OriginalDriverProbe else _check_collector_probe
+    check(observer, store, deadline=deadline)
     remaining(deadline)
     return DomainProof(host_id=observer.host_id, store_id=resource['root_id'],
         challenge_digest=hashlib.sha256(owner_bytes(resource)).hexdigest(),
