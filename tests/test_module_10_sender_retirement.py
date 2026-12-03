@@ -103,3 +103,61 @@ async def test_cancelled_acquire_keeps_true_late_reply_then_returns_revoked_new_
         finish.set()
         await asyncio.gather(pending, return_exceptions=True)
         await control.detach()
+
+
+@pytest.mark.asyncio
+async def test_early_reclaim_matches_actual_inflight_acquisition_only():
+    from demiflow.execution.contracts.request_shares import RequestShareReclaim
+    state = authority(limit=QuotaLimit(1))
+    control, access, route, original, returned = sender(state)
+    reclaimed = []
+    def acquire(command):
+        reply = state.dispatch_authenticated(original, command)
+        grant, = reply
+        # A real authority notice may precede installation of this RPC reply.
+        if not reclaimed:
+            reclaimed.append(grant.grant_id)
+            control.reclaim(RequestShareReclaim(state.quota_epoch, grant.grant_id, ('concurrency',)))
+        return reply
+    control.attach()
+    access = SenderRequestAccess(access.check_active, acquire, access.release)
+    pending = asyncio.create_task(control.wait_ready(access, route, asyncio.get_running_loop().time()+5))
+    try:
+        await until(lambda: bool(returned))
+        assert returned[0].idle_concurrency == 1
+        await pending
+        assert control._failed is None and not control._early_reclaims
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+        await control.detach()
+
+
+def test_unknown_future_reclaim_without_actual_rpc_is_rejected():
+    from demiflow.execution.contracts.request_shares import RequestShareReclaim
+    state = authority(limit=QuotaLimit(1))
+    control, _, _, _, _ = sender(state)
+    with pytest.raises(DataflowError, match='in-flight acquisition'):
+        control.reclaim(RequestShareReclaim(state.quota_epoch, '100', ('concurrency',)))
+    assert not control._early_reclaims
+
+
+@pytest.mark.asyncio
+async def test_early_reclaim_for_another_grant_fences_after_true_reply():
+    from demiflow.execution.contracts.request_shares import RequestShareReclaim
+    state = authority(limit=QuotaLimit(1))
+    control, access, route, original, returned = sender(state)
+    def acquire(command):
+        reply = state.dispatch_authenticated(original, command)
+        control.reclaim(RequestShareReclaim(state.quota_epoch, '100', ('concurrency',)))
+        return reply
+    control.attach()
+    access = SenderRequestAccess(access.check_active, acquire, access.release)
+    with pytest.raises(DataflowError, match='authority was not confirmed'):
+        await control.wait_ready(access, route, asyncio.get_running_loop().time()+2)
+    assert 'actual acquired grants' in str(control._failed)
+    assert not returned
+    assert state._senders[original.sender_id].grants  # No false release/exit proof.
+    await control.detach()

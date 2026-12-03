@@ -270,6 +270,7 @@ class NativeSearchSession:
         self.inflight = {}
         self.active_calls = set()
         self.closed = False
+        self._session_close_task = None
         self.initialized = False
         self._initialize_lock = asyncio.Lock()
         from ..proxy import ProxyPool
@@ -307,7 +308,14 @@ class NativeSearchSession:
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            await task
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except BaseException:
+                    break
+            task.result()
             raise
 
     def _initialize(self):
@@ -660,10 +668,36 @@ class NativeSearchSession:
 
     async def aclose(self):
         self.closed = True
+        if self._session_close_task is None:
+            self._session_close_task = asyncio.create_task(self._close_session())
+        task, cancelled = self._session_close_task, None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = error
+            except BaseException:
+                break
+        try:
+            task.result()
+        except BaseException:
+            if self._session_close_task is task:
+                self._session_close_task = None
+            raise
+        if cancelled is not None:
+            raise cancelled
+
+    async def _close_session(self):
         tasks = {e['task'] for e in self.inflight.values()} | self.active_calls
         tasks.discard(asyncio.current_task())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await asyncio.gather(*(w.close() for w in self.workers))
-        await self.proxy_pool.aclose()
+        results = await asyncio.gather(*(w.close() for w in self.workers), return_exceptions=True)
+        errors = [error for error in results if isinstance(error, BaseException)]
+        try:
+            await self.proxy_pool.aclose()
+        except BaseException as error:
+            errors.append(error)
+        if errors:
+            raise BaseExceptionGroup('Search session cleanup failed', errors)

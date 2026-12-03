@@ -40,39 +40,10 @@ async def drain_on_service_stop(awaitable, *, enabled):
         raise cancelled
 
 
-class _RequestReservation:
-    """Hold capacity and the start order until the actual request begins."""
-    def __init__(self, gate, started, *, pace_held=True):
-        self.gate, self.started = gate, started
-        self.used = False
-        self.pace_held = pace_held
-
-    def release_pace(self):
-        if self.pace_held:
-            self.pace_held = False
-            self.gate.pace.release()
-
-    async def __aenter__(self):
-        if self.used: raise RuntimeError('Request reservation already consumed')
-        await self.gate.wait_ready()
-        self.used = True
-        gate = self.gate
-        gate.next_start = time.monotonic() + gate.interval_s
-        gate.wait_s += time.monotonic() - self.started
-        gate.active += 1; gate.admitted += 1; gate.peak = max(gate.peak, gate.active)
-        self.release_pace()
-        return self
-
-    async def __aexit__(self, *_):
-        self.gate.active -= 1
-
-
 class RequestGate:
     def __init__(self, concurrency, *, failures=5, interval_s=0):
         if concurrency < 1 or failures < 1 or interval_s < 0: raise ValueError('invalid request gate')
         self.concurrency = concurrency
-        self.sem = asyncio.Semaphore(concurrency)
-        self.pace = asyncio.Lock()
         self.interval_s, self.failures = interval_s, failures
         self.next_start, self.consecutive, self.stopped = 0., 0, ''
         self.active, self.peak, self.admitted, self.wait_s = 0, 0, 0, 0.
@@ -80,8 +51,6 @@ class RequestGate:
     def begin_action(self):
         """Rebind run-scoped primitives/observations to the new event loop."""
         if self.active: raise RuntimeError('RequestGate is still active in another action')
-        self.sem=asyncio.Semaphore(self.concurrency)
-        self.pace=asyncio.Lock()
         self.consecutive,self.stopped=0,''
         self.active,self.peak,self.admitted,self.wait_s=0,0,0,0.
 
@@ -139,38 +108,21 @@ class RequestGate:
         self.check()
 
     @asynccontextmanager
-    async def reserve(self):
-        """Wait before starting a worker deadline; count only actual admission.
+    async def reserve(self, *, identity=None, deadline=None):
+        """Compatibility context for immediate HTTP; never return a deferred permit.
 
-        The consumer enters the returned permit immediately before HTTP. A
-        cancelled reservation releases both locks without spending an attempt.
-        Closing this context releases capacity, even if no HTTP was needed.
+        Preparation uses its own bounded execution window. Enter this context
+        only at the actual send and retain it until the response is closed.
         """
-        started = time.monotonic()
-        self.check()
-        async with self.sem:
-            self.check()
-            # With pacing disabled, independent preparations must not serialize
-            # behind a start-order lock. Capacity still bounds both preparation
-            # and the actual request. Paced gates retain ordered starts.
-            paced = self.interval_s > 0
-            if paced:
-                await self.pace.acquire()
-            permit = _RequestReservation(self, started, pace_held=paced)
-            try:
-                if self.interval_s:
-                    await asyncio.sleep(max(0, self.next_start-time.monotonic()))
-                self.check()
-                yield permit
-            finally:
-                permit.release_pace()
+        async with self.enter(identity=identity, deadline=deadline):
+            yield
 
     @asynccontextmanager
-    async def enter(self):
+    async def enter(self, *, identity=None, deadline=None):
         started = time.monotonic()
         while True:
-            await self.wait_ready()
-            async with self.try_enter() as admitted:
+            await self.wait_ready(identity=identity, deadline=deadline)
+            async with self.try_enter(identity=identity, deadline=deadline) as admitted:
                 if admitted:
                     self.wait_s += time.monotonic()-started
                     yield

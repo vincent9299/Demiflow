@@ -1,12 +1,11 @@
 """Discover original linear regions without claiming cross-owner admission."""
 from dataclasses import replace
-from types import SimpleNamespace
 
 from demiflow.data.dataset import Dataset
 from demiflow.data.plan import LogicalPlan
 from demiflow.data.sources import ItemsSource
-from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
-from demiflow.execution.contracts.dataflow import ActionRequest, DataflowGraph, GraphEdge, SourceSnapshot
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
+from demiflow.execution.contracts.dataflow import DataflowGraph, GraphEdge, SourceSnapshot
 from demiflow.execution.contracts.dataflow_codec import compute_graph_digest
 from demiflow.execution.sources.snapshots import _split
 from demiflow.planning.dataflow_chunks import _domain, _linear_source_domains
@@ -36,8 +35,8 @@ def _two_paths(*, opaque_second=False):
     second = _rows(10, owner)
     second = second.map(lambda row: row) if opaque_second else second.select_columns(['id'])
     policy, bounds = resolve_runtime_policy({}, {}, provider='local')
-    request = ActionRequest('run', first._source, first._plan, {}, None, (), 'local',
-                            SimpleNamespace(action_id='m04-domains'))
+    request = CompileAction(kind='run', source=first._source, plan=first._plan,
+                            arguments={}, action_id='m04-domains')
     capture = _Capture(request, bounds, CompileInputs())
     paths, terminals = [], []
     for index, dataset in enumerate((first, second)):
@@ -50,7 +49,7 @@ def _two_paths(*, opaque_second=False):
     edges = tuple(GraphEdge(_hash(['dataflow-edge-v3', nodes[p].occurrence_id, op,
                                   nodes[c].occurrence_id, ip]), nodes[p].occurrence_id,
                             op, nodes[c].occurrence_id, ip) for p, op, c, ip in capture.edges)
-    graph = DataflowGraph(schema='demiflow.dataflow_graph.v3', action_id=request.action.action_id,
+    graph = DataflowGraph(schema='demiflow.dataflow_graph.v3', action_id=request.action_id,
                           dag_id='0' * 64, nodes=nodes, edges=edges,
                           sources=tuple(node.occurrence_id for node in nodes if node.kind == 'source'),
                           terminals=tuple(terminals))

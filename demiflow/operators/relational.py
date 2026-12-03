@@ -346,10 +346,7 @@ def select_columns(row, columns):
     return {column: row[column] for column in columns}
 
 def drop_columns(row, columns):
-    """Original checked row projection, independent of record identity/schema."""
-    missing = [column for column in columns if column not in row]
-    if missing:
-        raise DataflowError("INVALID_CONTRACT", "drop column missing", context={"fields": missing})
+    """Keep original column order, ignoring absent names and retaining native backing."""
     from demiflow.execution.contracts.buffer_layout import BufferRowRef
     if type(row) is BufferRowRef:
         return row.project(tuple((key, key) for key in row if key not in columns))

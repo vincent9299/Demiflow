@@ -22,10 +22,22 @@ def snapshot_ready(state_owner, *, spec, pending=False):
         return False
     if state_owner is None:
         return True  # An unused slot has no live mutable semantic owner.
-    recovery = getattr(state_owner, '_native_recovery', None)
-    if recovery is None:
-        recovery = getattr(getattr(state_owner, '_runtime', None), 'native_recovery', None)
-    return recovery is not None and recovery.row_local
+    from demiflow.embeddings.runtime import EmbeddingActor
+    from demiflow.operator_llm.runtime import PromptActor, AsyncOperatorLLMRuntime
+    from .dataflow_model_journal import RemoteEmbeddingRecovery, RemotePromptRecovery
+    # Only the exact bound platform adapter can prove an active call is
+    # row-local. An arbitrary owner property is neither a passive query nor a
+    # recovery capability, even if it has a familiar attribute name.
+    if type(state_owner) is EmbeddingActor:
+        recovery = state_owner._native_recovery
+        expected = RemoteEmbeddingRecovery
+    elif type(state_owner) is PromptActor and type(state_owner._runtime) is AsyncOperatorLLMRuntime:
+        recovery = vars(state_owner._runtime).get('native_recovery')
+        expected = RemotePromptRecovery
+    else:
+        return False
+    return (type(recovery) is expected and recovery.actor is state_owner
+            and recovery.row_local is True)
 
 
 def freeze_state(state_owner, *, max_bytes, occurrence, resolve,

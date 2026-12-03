@@ -7,7 +7,7 @@ import pytest
 from demiflow.data.plan import FitDeclaration, LogicalPlan, PredictOp, SelectColumnsOp
 from demiflow.data.sources import ItemsSource
 from demiflow.data.training import ModelSelection
-from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
 from demiflow.execution.contracts.dataflow import ActionRequest, thaw_json
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.planning.dataflow_compile import capture_graph, iter_declared_operations, lower_action, revalidate_action
@@ -16,8 +16,17 @@ from demiflow.planning.dataflow_policy import resolve_runtime_policy
 
 
 def request():
+    return CompileAction(kind='run', source=ItemsSource(({'x': 1},)), plan=LogicalPlan(),
+                         arguments={}, action_id='m04')
+
+
+def history_request():
+    # A typed DTO fixture tests compiler replay only. No Driver authenticates
+    # or uses this token; real host authority belongs to 01/03 integration tests.
+    from demiflow.execution.contracts.dataflow import WorkerHostRef
+    host = WorkerHostRef('local', None, ('history', 1, 'fence', 'a' * 64), object())
     return ActionRequest('run', ItemsSource(({'x': 1},)), LogicalPlan(), {}, None, (),
-                         'local', SimpleNamespace(action_id='m04'))
+                         host, SimpleNamespace(action_id='m04'))
 
 
 @pytest.mark.parametrize('mode', ['unknown', '', None, True, [], {}])
@@ -28,11 +37,11 @@ def test_unknown_worker_mode_is_not_silently_process(mode):
 
 def test_history_requires_explicit_original_replay():
     with pytest.raises(TypeError):
-        revalidate_action(request(), bounds=resolve_runtime_policy({}, {}, provider="local")[1])
+        revalidate_action(history_request(), bounds=resolve_runtime_policy({}, {}, provider="local")[1])
     with pytest.raises(DataflowError, match='original control replay'):
-        revalidate_action(request(), bounds=resolve_runtime_policy({}, {}, provider="local")[1], inputs=CompileInputs())
-    original = lower_action(request(), bounds=resolve_runtime_policy({}, {}, provider="local")[1], inputs=CompileInputs())
-    replay = revalidate_action(request(), bounds=resolve_runtime_policy({}, {}, provider="local")[1], inputs=CompileInputs(control_replay=()))
+        revalidate_action(history_request(), bounds=resolve_runtime_policy({}, {}, provider="local")[1], inputs=CompileInputs())
+    original = lower_action(history_request(), bounds=resolve_runtime_policy({}, {}, provider="local")[1], inputs=CompileInputs())
+    replay = revalidate_action(history_request(), bounds=resolve_runtime_policy({}, {}, provider="local")[1], inputs=CompileInputs(control_replay=()))
     assert replay.graph == original.graph
 
 
@@ -87,7 +96,7 @@ def test_traversal_visits_train_monitor_parent_and_reuses_shared_input():
 
 def test_consumption_terminal_cannot_resurrect_sink_program():
     with pytest.raises(DataflowError, match='sink'):
-        lower_action(replace(request(), sink=object()), bounds=resolve_runtime_policy({}, {}, provider='local')[1],
+        lower_action(replace(history_request(), sink=object()), bounds=resolve_runtime_policy({}, {}, provider='local')[1],
                      inputs=CompileInputs())
 
 
