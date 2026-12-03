@@ -267,6 +267,23 @@ class DataflowWorkerExecutor:
 
     # ---- B002 load ----
     def load(self, assignment: "WorkerAssignment") -> None:
+        """Load a sealed assignment and retire failed physical construction.
+
+        Validation precedes acquisition. Once acquisition begins, a failure
+        closes the original executor outside its control lock; incomplete
+        cleanup retains its actual resources for the host's next close.
+        """
+        try:
+            self._load_assignment(assignment)
+        except BaseException as primary:
+            if self._state == 'load_failed':
+                try:
+                    self.close()
+                except BaseException as cleanup:
+                    primary.add_note(f'Original load cleanup remains pending: {cleanup!r}')
+            raise
+
+    def _load_assignment(self, assignment):
         from demiflow.execution.seal.plan import load_sealed_dataflow
         with self._control_lock:
             if self._state != "constructed":
@@ -284,8 +301,9 @@ class DataflowWorkerExecutor:
                 raise _dataflow_error('FENCED', 'Assignment differs from its original physical services binding')
             if self._services.request_bindings != assignment.request_bindings:
                 raise _dataflow_error('FENCED', 'Assignment request bindings differ from the original physical sender')
-            self._cache = Path(tempfile.mkdtemp(prefix="demiflow-worker-cache-"))
+            self._state = 'loading'
             try:
+                self._cache = Path(tempfile.mkdtemp(prefix="demiflow-worker-cache-"))
                 graph, physical, pin = load_sealed_dataflow(
                     assignment.sealed, action_id=assignment.action_id,
                     store=self._services.store, bounds=self._services.bounds)
@@ -318,7 +336,7 @@ class DataflowWorkerExecutor:
                 self._prepare_execution_slots(assignment, graph)
                 self._prepare_transport(assignment)
             except BaseException:
-                self._cleanup_cache()
+                self._state = 'load_failed'
                 raise
             self.assignment = assignment
             self._graph = graph
