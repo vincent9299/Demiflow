@@ -470,3 +470,50 @@ def test_local_capture_uses_completed_evidence_owner_without_current_assignment(
             assert not coordinator._pending[cut.cut_id].saved_captures
         finally:
             coordinator.close()
+
+
+def test_repeated_registration_finishes_interrupted_completion_adoption(tmp_path, monkeypatch):
+    from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA, CutContribution
+    from demiflow.execution.contracts.dataflow_codec import encode_wire, compute_participant_id
+    from test_work_completion_contract import completion
+    with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
+        coordinator = _coordinator(store, service, work)
+        run = service._action.context
+        try:
+            done = completion(run_id=run.ref.run_id, action_id=service._action.action_id,
+                attempt=run.attempt, fence=run.fence, plan_id=coordinator._physical.plan_id,
+                stage_id=work.stage_id, partition_id=work.partition_id, work_id=work.work_id,
+                participant_id=compute_participant_id(work.stage_id, work.partition_id),
+                allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=3)
+            raw = encode_wire(done, type_name='WorkCompletion', bounds=coordinator._physical.bounds)
+            ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+            cut = coordinator.begin(final=False, checkpoint_storage_bytes=65536)
+            value = CutContribution(schema='demiflow.dataflow_cut_contribution.v4',
+                cut_id=cut.cut_id, participant_id=done.participant_id, boot_id=done.boot_id,
+                sources=(), operator_states={}, channels={}, buffers=(), effects=(), sinks={}, final=False,
+                work_id=work.work_id, allocation_id=done.allocation_id, assignment_epoch=3, completion_ref=ref)
+            attempts = []
+            def adoption(current, cut_id, completion_ref):
+                assert current is coordinator and cut_id == cut.cut_id and completion_ref == ref
+                attempts.append(completion_ref)
+                if len(attempts) == 1:
+                    raise OSError('completion adoption interrupted')
+                return value
+            # Isolate registration's retry contract. Material adoption itself is
+            # separately verified with the real typed provider in integration.
+            monkeypatch.setattr(checkpoint.DataflowCheckpointCoordinator, 'contribute_completion', adoption)
+            def register():
+                return coordinator.register_capture(cut.cut_id,
+                    logical_unit=(work.stage_id, work.partition_id), works={work.work_id: work},
+                    assignments={}, completed={work.work_id: ref})
+            with pytest.raises(OSError, match='adoption interrupted'):
+                register()
+            pending = coordinator._pending[cut.cut_id]
+            original, = pending.captures.values()
+            assert service._journal.source_binding(original.capture_id) is not None
+            assert original.capture_id not in pending.saved_captures
+            assert register() is original
+            assert attempts == [ref, ref]
+            assert pending.saved_captures[original.capture_id] == (value,)
+        finally:
+            coordinator.close()

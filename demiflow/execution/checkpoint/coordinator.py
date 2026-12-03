@@ -782,9 +782,13 @@ class DataflowCheckpointCoordinator:
                 capture_key=capture_id, binding=binding, bounds=bounds)
             registration = CaptureRegistration(capture_id, binding['role'], None if material_only else request,
                 logical_unit, frozenset(works))
-            if capture_id in pending.captures:
-                return pending.captures[capture_id]
-            pending.captures[capture_id] = registration
+            # Registration may have succeeded before adopting a reliable
+            # completion failed. A retry must finish that same adoption, not
+            # return early with a permanently missing saver-end receipt.
+            original = pending.captures.get(capture_id)
+            if original is not None and original != registration:
+                raise DataflowError('FENCED', 'Capture registration changed its original immutable request')
+            registration = pending.captures.setdefault(capture_id, registration)
             if global_context:
                 reliable = tuple(self.contribute_completion(cut_id, ref)
                     for key, ref in sorted(completed.items()) if type(ref) is ArtifactRef)
