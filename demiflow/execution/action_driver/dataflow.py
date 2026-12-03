@@ -691,12 +691,14 @@ class DataflowExecution:
     def _activate(self, lease: WorkerLease, stage, *, deadline_ms) -> None:
         deadline = _startup_deadline(deadline_ms)
         endpoint = self._endpoints[lease.allocation_id]
-        if endpoint.execution_view().activated:
+        view = endpoint.execution_view()
+        if view.activated:
             return
-        assignment = endpoint.execution_view().assignment
+        assignment = view.assignment
         journal = self._services.journal_service
         journal.register_worker(lease, stage.occurrences, business_enabled=False, program_loading=True)
         try:
+            endpoint.validate_execution_view(view)
             endpoint.activate(assignment, deadline_ms=_startup_remaining(deadline))
         finally:
             journal.register_worker(lease, stage.occurrences, business_enabled=False)
@@ -811,20 +813,26 @@ class DataflowExecution:
         consumer = self._endpoints.get(receiver.allocation_id)
         if consumer is None or consumer.transport_endpoint(deadline_ms=_startup_remaining(deadline)) != receiver:
             raise DataflowError('FENCED', 'Transport receiver differs from its original physical endpoint')
-        source_binding, target_binding = sender.logical_worker_identity[1], consumer.logical_worker_identity[1]
+        source_view, target_view = sender.execution_view(), consumer.execution_view()
+        source_binding = None if source_view.binding.work is None else source_view.binding.work[:2]
+        target_binding = None if target_view.binding.work is None else target_view.binding.work[:2]
         if (source_binding is None or target_binding is None
                 or source_binding[0] not in self._started_works or target_binding[0] not in self._started_works):
             raise DataflowError('CAPACITY_PENDING', 'Transport route awaits its original started work', retryable=True)
         source_work, target_work = self._works[source_binding[0]], self._works[target_binding[0]]
         from ..exchange.streams import exchange_stream_targets
-        specs = tuple(spec for spec in sender.execution_view().assignment.outputs
-            if spec.mode != 'finite_sealed' and spec in consumer.execution_view().assignment.inputs
+        specs = tuple(spec for spec in source_view.assignment.outputs
+            if spec.mode != 'finite_sealed' and spec in target_view.assignment.inputs
             and source_work.partition_id in spec.producer_partitions
             and target_work.partition_id in exchange_stream_targets(spec, source_work.partition_id))
         if not specs:
             raise DataflowError('FENCED', 'Transport pair has no sealed boundary between its actual works')
+        sender.validate_execution_view(source_view)
+        consumer.validate_execution_view(target_view)
         shared = sender.bind_transport_reader(receiver, reader_endpoint=consumer,
             deadline_ms=_startup_remaining(deadline))
+        sender.validate_execution_view(source_view)
+        consumer.validate_execution_view(target_view)
         from ..contracts.transport_requirements import validate_transport_pair
         routes = []
         for spec in specs:

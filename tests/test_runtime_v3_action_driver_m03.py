@@ -422,6 +422,26 @@ def test_event_json_arrays_use_public_codec_and_preserve_original_owner(monkeypa
     assert len(calls) == 1 and original['values'] == (('original',),)
 
 
+def test_activation_revalidates_original_endpoint_view_before_loading_programs():
+    ex = object.__new__(driver.DataflowExecution)
+    view = SimpleNamespace(activated=False, assignment=object())
+    changed, registered = [], []
+    def validate(original):
+        assert original is view and changed
+        raise DataflowError('FENCED', 'original endpoint view changed')
+    endpoint = SimpleNamespace(execution_view=lambda: view, validate_execution_view=validate,
+        activate=lambda *args, **kw: pytest.fail('stale endpoint view started program loading'))
+    ex._endpoints = {'original-allocation': endpoint}
+    def register(lease, occurrences, **kwargs):
+        changed.append(True)
+        registered.append(kwargs)
+    ex._services = SimpleNamespace(journal_service=SimpleNamespace(register_worker=register))
+    with pytest.raises(DataflowError, match='original endpoint view changed'):
+        ex._activate(SimpleNamespace(allocation_id='original-allocation'),
+            SimpleNamespace(occurrences=('node',)), deadline_ms=1000)
+    assert registered == [dict(business_enabled=False, program_loading=True), dict(business_enabled=False)]
+
+
 def test_compile_inputs_explicit_none_does_not_consult_ambient_binding(monkeypatch):
     from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
     from demiflow.execution.pipeline import checked
