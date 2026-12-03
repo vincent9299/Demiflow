@@ -121,8 +121,9 @@ def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bou
             except BaseException as cleanup:
                 _retain_cleanup_error(failure, cleanup)
             try:
+                from demiflow.data.stats import observe_execution_metadata
                 from demiflow.execution.journal.run_telemetry import record_execution_metadata
-                record_execution_metadata(request, execution)
+                observe_execution_metadata(request.observe, record_execution_metadata(request, execution))
             except BaseException as observation:
                 _retain_cleanup_error(failure, observation, 'Execution metadata also failed: ')
         raise
@@ -130,6 +131,7 @@ def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bou
 
 def run_graph_action(request, *, control_timeout_s):
     from dataclasses import replace
+    from demiflow.data.stats import observe_execution_metadata
     from demiflow.execution.action_driver.services import resolve_action_runtime
     from demiflow.execution.journal.run_telemetry import record_execution_metadata
     from ...planning.dataflow_graph_adapter import graph_credit
@@ -167,7 +169,8 @@ def run_graph_action(request, *, control_timeout_s):
         failure = primary_failure
         for label, cleanup in (
                 ('Graph cleanup also failed: ', handle.close),
-                ('Execution metadata also failed: ', lambda: record_execution_metadata(request, handle._execution))):
+                ('Execution metadata also failed: ', lambda: observe_execution_metadata(
+                    request.observe, record_execution_metadata(request, handle._execution)))):
             try:
                 cleanup()
             except BaseException as exc:

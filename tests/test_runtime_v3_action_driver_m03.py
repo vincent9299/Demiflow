@@ -135,6 +135,68 @@ def test_real_write_replay_preflights_before_startup_and_parent_recovery(tmp_pat
     assert run.journal.execution_commits('action-1') == original
 
 
+@pytest.mark.parametrize(('entry', 'business_fails'), [
+    ('prepare', True), ('graph', False), ('graph', True), ('stream', False), ('stream', True)])
+def test_driver_metadata_uses_original_sdk_observer_once_after_close(monkeypatch, entry, business_fails):
+    from demiflow.data.stats import ExecutionMetadata
+    from demiflow.execution.action_driver import services, stream
+    from demiflow.execution.journal import run_telemetry
+    from demiflow.execution.seal import plan
+    from demiflow.planning import dataflow_graph_adapter
+    from test_module_15_metadata_projection import inputs
+    from test_runtime_v3_c import make, bounds
+
+    primary = ValueError('original-business') if business_fails else None
+    request, execution, retired = inputs(failure=primary)
+    request.source = SimpleNamespace(declaration={})
+    request.action.context.execution = None
+    request.action.context.check_stop = lambda: None
+    calls, received = [], []
+
+    def observe(value):
+        assert calls == ['close'] and retired == [True]
+        assert type(value) is ExecutionMetadata
+        received.append(value)
+        raise OSError('original-sdk-observer')
+
+    request.observe = observe
+    execution.close = lambda: calls.append('close')
+    execution.graph_result = lambda result: result
+    result = SimpleNamespace(rows=3)
+    def outcome():
+        if primary is not None:
+            raise primary
+        return result
+    handle = SimpleNamespace(_execution=execution, close=execution.close, result=outcome,
+        _pump=lambda deadline: SimpleNamespace(state='succeeded'))
+    policy, limits = make('RuntimePolicy'), bounds()
+    monkeypatch.setattr(services, 'resolve_action_runtime', lambda request: (policy, limits))
+    if entry == 'prepare':
+        execution.prepare = outcome
+        monkeypatch.setattr(services, 'admitted_worker_host', lambda request: None)
+        monkeypatch.setattr(driver, 'make_driver_services', lambda *args, **kwargs: object())
+        monkeypatch.setattr(driver, 'DataflowExecution', lambda *args, **kwargs: execution)
+        invoke = lambda: driver.execute_action(request, policy=policy, bounds=limits)
+    elif entry == 'graph':
+        monkeypatch.setattr(driver, 'execute_action', lambda *args, **kwargs: handle)
+        monkeypatch.setattr(dataflow_graph_adapter, 'graph_credit', lambda *args, **kwargs: object())
+        monkeypatch.setattr(plan, 'validate_graph_replay', lambda *args: None)
+        invoke = lambda: driver.run_graph_action(request, control_timeout_s=1)
+    else:
+        monkeypatch.setattr(stream, 'execute_action', lambda *args, **kwargs: handle)
+        monkeypatch.setattr(run_telemetry, 'observe_stream_progress', lambda *args: 0)
+        invoke = lambda: stream.run_stream_action(request)
+    with pytest.raises(ValueError if business_fails else OSError) as caught:
+        invoke()
+    assert len(received) == 1 and received[0].rows_output == 3
+    assert received[0].run_ref is request.action.context.ref
+    if business_fails:
+        assert caught.value is primary
+        assert any('original-sdk-observer' in note for note in primary.__notes__)
+    else:
+        assert str(caught.value) == 'original-sdk-observer'
+
+
 def test_control_poll_budget_is_global_and_rotates_between_workers():
     execution = object.__new__(driver.DataflowExecution)
     execution._bounds = SimpleNamespace(max_pending_events=3)
