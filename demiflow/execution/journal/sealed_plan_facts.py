@@ -24,8 +24,8 @@ _RECOVERY_RESTRICTION = '-state-recovery-restriction'
 def _journal(directory, journal):
     if journal is not None:
         return journal
-    from demiflow.execution.journal.run_journal import RunJournal
-    return RunJournal(directory)
+    from demiflow.execution.journal.run_reader import _ReadonlyJournal
+    return _ReadonlyJournal(directory)
 
 
 def recovery_restriction(directory, action_id, *, journal=None):

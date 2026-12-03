@@ -157,3 +157,58 @@ def test_writer_action_read_is_bounded_before_fetch(tmp_path, monkeypatch):
         monkeypatch.setattr(journal, '_open_reader', open_reader)
         with pytest.raises(RecoveryContractError):
             journal.execution_action('action')
+
+
+def test_sealed_history_default_never_uses_writer_rollback_recovery(tmp_path, monkeypatch):
+    from demiflow.execution.journal.run_journal import RunJournal
+    from demiflow.execution.journal import sealed_plan_facts
+    journal = RunJournal(tmp_path)
+    journal.initialize({}, attempts=True)
+    before = journal.path.read_bytes()
+    def forbidden(*args, **kwargs):
+        pytest.fail('Historical read borrowed a writer with rollback-recovery authority')
+    monkeypatch.setattr(RunJournal, '_open_reader', forbidden)
+    assert sealed_plan_facts.recovery_restriction(tmp_path, 'action') is None
+    assert sealed_plan_facts.sealed_plan_view(tmp_path, 'action') is None
+    assert sealed_plan_facts.sealed_plan_binding(tmp_path, 'action') is None
+    assert sealed_plan_facts.identity_bridge(tmp_path, 'action', max_bytes=65536) is None
+    from demiflow.execution.journal.dataflow_history import load_execution_version
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with pytest.raises(DataflowError, match='no sealed plan facts'):
+        load_execution_version(tmp_path, 'action', max_bytes=65536)
+    assert journal.path.read_bytes() == before
+
+
+@pytest.mark.parametrize('method', ['latest_execution_commit', 'execution_commits'])
+def test_native_commit_selection_bounds_original_identity_before_fetch(history, tmp_path, method):
+    history.execute('CREATE TABLE runtime_commits(commit_id, action_id, sequence, status, intent, prepared)')
+    history.execute('INSERT INTO runtime_commits VALUES (?,"action",1,"pending","{}",NULL)', ('x' * 2000000,))
+    _bounded_fetches(history, 8193)
+    with pytest.raises(RecoveryContractError):
+        getattr(_ReadonlyJournal(tmp_path, connection=history), method)('action')
+
+
+@pytest.mark.parametrize('method', ['native_stage_commit', 'stream_scope', 'stream_scopes', 'iter_graph_write_facts'])
+def test_write_scope_selection_bounds_original_identity_before_fetch(history, tmp_path, method):
+    from types import SimpleNamespace
+    from demiflow.execution.journal import dataflow_stage_facts as facts
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    history.execute('CREATE TABLE runtime_commit_scopes(scope_id,parent_action_id,declaration)')
+    history.execute('CREATE TABLE runtime_commits(commit_id,action_id,sequence,status)')
+    wide = 'x' * 2000000
+    parent = wide if method in ('native_stage_commit', 'stream_scope') else 'action'
+    key = 'scope' if parent == wide else wide
+    declaration = dict(schema='demiflow.write.v1',node_id='node',request=dict(scope='whole',ordinal=0))
+    history.execute('INSERT INTO runtime_commit_scopes VALUES (?,?,?)', (key,parent,json.dumps(declaration)))
+    reader = _ReadonlyJournal(tmp_path, connection=history)
+    _bounded_fetches(history, 8193)
+    with pytest.raises((RecoveryContractError, DataflowError)):
+        if method == 'native_stage_commit':
+            facts.native_stage_commit(reader, tmp_path, scope_id=key, commit_id='commit', report_digest='report')
+        elif method == 'stream_scope':
+            facts.stream_scope(reader, 'action', key)
+        elif method == 'stream_scopes':
+            list(facts.stream_scopes(reader, None, 'action', 'node', max_commits=64, max_control_bytes=8192, readonly=True))
+        else:
+            list(facts.iter_graph_write_facts(reader, 'action', {'node': 'whole'},
+                                            bounds=SimpleNamespace(max_nodes=64,max_control_bytes=8192)))

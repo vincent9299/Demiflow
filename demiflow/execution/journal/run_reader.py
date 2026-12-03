@@ -1402,14 +1402,14 @@ class _ReadonlyJournal:
         with self._connection() as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commits'").fetchone():
                 return None
-            row = db.execute('SELECT commit_id FROM runtime_commits WHERE action_id=?' + (" AND status!='pending'" if not include_pending else '') + ' ORDER BY sequence DESC LIMIT 1', (action_id,)).fetchone()
+            row = db.execute('SELECT ' + _text_column('commit_id', 128) + ' FROM runtime_commits WHERE action_id=?' + (" AND status!='pending'" if not include_pending else '') + ' ORDER BY sequence DESC LIMIT 1', (action_id,)).fetchone()
             return self._commit(db, row[0]) if row else None
 
     def execution_commits(self, action_id):
         with self._connection() as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commits'").fetchone():
                 return []
-            rows = db.execute('SELECT commit_id FROM runtime_commits WHERE action_id=? ORDER BY sequence LIMIT 16385', (action_id,)).fetchall()
+            rows = db.execute('SELECT ' + _text_column('commit_id', 128) + ' FROM runtime_commits WHERE action_id=? ORDER BY sequence LIMIT 16385', (action_id,)).fetchall()
             if len(rows) > 16384:
                 raise RunReadError('Native commit history exceeds budget', code='resource_limit')
             # All callers currently need the last commit. Bound aggregate bytes
