@@ -675,16 +675,18 @@ def current_program_bounds(action):
 def compile_programs(action, *, specs=None, bounds=None, batch_rows=None):
     from demiflow import data
     from demiflow.data.plan import MapOp, LogicalPlan
-    from demiflow.execution.contracts.dataflow import ActionRequest, ActionExecutionInputs
+    from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileDefaults, CompileInputs
     from demiflow.planning.dataflow_compile import lower_action
     bounds = make_bounds() if bounds is None else bounds
     specs = (CallableSpec.create(_double),) if specs is None else tuple(specs)
     # Current typed task operators go through the real compiler's owner facts;
     # this unit intentionally tests private task programs, not streaming map.
     source = data.from_iter(_fixture_rows)._source
-    request = ActionRequest('take', source, LogicalPlan(tuple(MapOp(spec) for spec in specs)),
-        {'limit': 1}, None, (), 'local', action, ActionExecutionInputs(batch_rows=batch_rows))
-    return lower_action(request, bounds=bounds)
+    request = CompileAction(kind='take', source=source,
+        plan=LogicalPlan(tuple(MapOp(spec) for spec in specs)), arguments={'limit': 1},
+        action_id=action.action_id)
+    return lower_action(request, bounds=bounds,
+                        inputs=CompileInputs(defaults=CompileDefaults(batch_rows=batch_rows)))
 
 
 def _stage_graph(action, compiled, store, *, bounds=None):
