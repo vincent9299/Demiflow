@@ -78,13 +78,14 @@ def capture_source_state(reader, *, bounds) -> SourceCapture:
     return SourceCapture(reader._snapshot.source_id, cursor, pending, resident, retained)
 
 
-def persist_source_state(capture: SourceCapture, *, store, bounds):
+def persist_source_state(capture: SourceCapture, *, store, bounds, maximum_material_bytes=None):
     """Save only a fixed source value through its registered candidate view."""
     if type(capture) is not SourceCapture:
         raise DataflowError('INVALID_CONTRACT', 'Source persistence requires an original capture')
     if capture.chunk_state is not None:
         from .chunk_capture import persist_chunk_source
-        return persist_chunk_source(capture, store=store, bounds=bounds)
+        return persist_chunk_source(capture, store=store, bounds=bounds,
+                                    maximum_material_bytes=maximum_material_bytes)
     from demiflow.execution.contracts.record_codec import frame_parts
     pending = list(capture.cursor.pending_refs)
     for record in capture.pending_records:
@@ -999,10 +1000,12 @@ class FileReader(_BaseReader):
                 self._hold_decode(0)
             return
         if fmt == "parquet":
+            from .arrow_payload import native_source_rows
             rows = file_formats.parquet_rows(
                 path, columns=options.get("columns"), bounds=self._services.bounds, chunk=chunk,
                 open_input=self._take_input,
                 on_schema=lambda schema: setattr(self, '_schema_ref', self._schemas.put(schema)),
+                native_rows=lambda batch: native_source_rows(batch, reader=self),
                 **io_hooks)
             try:
                 yield from rows

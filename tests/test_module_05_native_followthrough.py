@@ -207,9 +207,50 @@ def test_native_memory_chunks_preserve_rows_and_capture(tmp_path):
         before = services.store.puts
         captured = capture_source_state(reader, bounds=bounds)
         assert services.store.puts == before  # native partial + ready fixed without IO
-        cursor, building, ready = persist_source_state(captured, store=services.store, bounds=bounds)
+        for cap in (None, True, 0, -1, bounds.max_spill_bytes + 1):
+            with pytest.raises(DataflowError, match='original candidate budget'):
+                persist_source_state(captured, store=services.store, bounds=bounds,
+                                     maximum_material_bytes=cap)
+            assert services.store.puts == before
+        with pytest.raises(DataflowError, match='original candidate budget'):
+            reader.snapshot()
+        with pytest.raises(DataflowError, match='original capture budget'):
+            persist_source_state(captured, store=services.store, bounds=bounds,
+                                 maximum_material_bytes=1)
+        assert services.store.puts == before  # cap applies before first actual write
+        cursor, building, ready = persist_source_state(captured, store=services.store, bounds=bounds,
+            maximum_material_bytes=bounds.max_spill_bytes)  # component cap, not09 candidate/P acceptance
         assert building.row_count == 1 and len(ready) == 1 and cursor.next_sequence == 3
         assert reader.reader._next_sequence == 3  # saving does not move live input
+        from demiflow.execution.sources.chunk_capture import restore_chunk_records, verify_chunk_source_material
+        def restore(policy):
+            return restore_chunk_records(building, store=services.store, bounds=bounds,
+                resident_bytes=policy.max_chunk_resident_bytes, retained_bytes=0,
+                policy=policy, snapshot=snapshot, split=split)
+        restored, = restore(policy)
+        assert restored.record_id == captured.chunk_state.building.records[0].record_id
+        assert dict(restored.inline) == {'x': 2, 's': 'v2'}
+        with pytest.raises(DataflowError, match='logical bytes'):
+            restore(replace(policy, max_input_bytes=1))
+        verify_chunk_source_material(building, policy=policy, snapshot=snapshot, split=split,
+            store=services.store, bounds=bounds, resident_bytes=policy.max_chunk_resident_bytes)
+        with pytest.raises(DataflowError, match='logical bytes'):
+            verify_chunk_source_material(building, policy=replace(policy, max_input_bytes=1),
+                snapshot=snapshot, split=split, store=services.store, bounds=bounds,
+                resident_bytes=policy.max_chunk_resident_bytes)
+        with pytest.raises(DataflowError):
+            verify_chunk_source_material(building, policy=policy, snapshot=snapshot, split=split,
+                store=services.store, bounds=bounds, resident_bytes=policy.max_chunk_resident_bytes,
+                retained_bytes=policy.max_chunk_resident_bytes)
+        from demiflow.execution.sources.chunk_metadata import validate_source_chunk_record
+        changed = replace(restored, source_position={'file_index': 0, 'record_index': 99},
+                          record_id=identity([snapshot.source_id, split.split_id,
+                                              {'file_index': 0, 'record_index': 99}]))
+        with pytest.raises(DataflowError, match='original ordered range'):
+            validate_source_chunk_record(snapshot, split, building, changed, bounds=bounds)
+        with pytest.raises(DataflowError, match='original range or identity'):
+            validate_source_chunk_record(snapshot, split, building,
+                replace(restored, record_id='e' * 64), bounds=bounds)
         assert reader.retained_bytes > 0
         reader.accept_chunk(first)
         assert first.input_ref.peer['key'] in peer._buffers
@@ -248,5 +289,28 @@ def test_csv_native_batch_changes_preserve_source_positions(tmp_path):
     assert [dict(row.inline) for row in records] == [{'x': i, 's': f'value{i}'} for i in range(250)]
     assert [row.source_position['record_index'] for row in records] == list(range(250))
     assert [row.sequence for row in records] == list(range(250))
+    assert all(row.record_id == identity([snapshot.source_id, split.split_id, thaw_json(row.source_position)])
+               for row in records)
+
+
+def test_parquet_native_source_preserves_projection_and_owner_after_close(tmp_path):
+    import pyarrow.parquet as pq
+    path = tmp_path / 'rows.parquet'
+    table = pa.table({'x': [1, 2, 3], 's': ['a', None, 'c'], 'skip': [10, 20, 30]})
+    pq.write_table(table, path, row_group_size=2)
+    snapshot, split, services = fixture(FileSource('parquet', (str(path),), {'columns': ['x', 's']}))
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    try:
+        first = reader.next_record().record
+        assert type(first.inline) is BufferRowRef
+        assert reader.buffered_bytes > first.inline.block.resident_bytes
+        records = [first, *collect(reader)]
+    finally:
+        reader.close()
+    assert reader.buffered_bytes == 0
+    assert all(type(row.inline) is BufferRowRef for row in records)
+    assert [dict(row.inline) for row in records] == table.select(['x', 's']).to_pylist()
+    assert [row.sequence for row in records] == [0, 1, 2]
+    assert [row.source_position['record_index'] for row in records] == [0, 1, 2]
     assert all(row.record_id == identity([snapshot.source_id, split.split_id, thaw_json(row.source_position)])
                for row in records)

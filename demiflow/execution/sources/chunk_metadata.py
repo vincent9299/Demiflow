@@ -234,3 +234,32 @@ def validate_source_chunk_metadata(snapshot, split, cursor, record, *, bounds):
                 source_control_integer(ref.size_bytes, 'Source reference size')
         if _json_shape(_record_metadata(record), bounds.max_control_bytes)[0] > proof[1]:
             raise DataflowError('BUDGET_EXCEEDED', 'Source Record exceeds its sealed metadata proof')
+
+
+def validate_source_chunk_record(snapshot, split, chunk, record, *, bounds, previous=None):
+    """Authenticate one decoded source member against its original closed range.
+
+    The returned coordinate is only for checking the next decoded member. It
+    neither advances a source nor authorizes a restored chunk or a live peer.
+    Opaque native identifiers retain their sealed source ordering and width.
+    """
+    validate_source_chunk_metadata(snapshot, split, chunk.start_cursor, None, bounds=bounds)
+    validate_source_chunk_metadata(snapshot, split, chunk.end_cursor, record, bounds=bounds)
+    if (not chunk.start_cursor.next_sequence <= record.sequence < chunk.end_cursor.next_sequence
+            or record.record_id != identity([snapshot.source_id, split.split_id,
+                                              thaw_json(record.source_position)])):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Source member differs from its original range or identity')
+
+    def coordinate(position):
+        if snapshot.kind == 'lance':
+            fragments = split.locator.get('fragment_ids') or (0,)
+            return (tuple(fragments).index(position['fragment_id']), position['row_offset'])
+        return tuple(position[name] for name in _CONTROL_FIELDS[snapshot.kind])
+
+    start, end, actual = (coordinate(value) for value in
+        (chunk.start_cursor.offset, chunk.end_cursor.offset, record.source_position))
+    if (not start <= actual < end or previous is not None and not previous < actual
+            or len(actual) == 1 and (actual[0] != start[0] + record.sequence - chunk.start_cursor.next_sequence
+                                    or end[0] - start[0] != chunk.row_count)):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Source position is outside its original ordered range')
+    return actual
