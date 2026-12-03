@@ -594,14 +594,19 @@ class _Trace:
         self.check()
         if depth > min(64, self.bounds.max_depth):
             raise UnprovenGC('Root nesting exceeds trace budget')
-        if type(value) is list and len(value) == 2 and value[0] == 'demiflow.kernel-state.v3':
-            return self._state_value(value[1], depth + 1, store_id=store_id)
+        if carrier == 'application/vnd.demiflow.source-manifest.v3':
+            from demiflow.execution.sources.snapshots import source_manifest_material_refs
+            for ref in source_manifest_material_refs(value, bounds=self.bounds):
+                self.add(ref)
+            return
         if carrier in ('application/x-demiflow-program-v3', 'application/x-demiflow-code-pin-v3',
                        'application/x-demiflow-bridge-v3', 'application/x-demiflow-constants-v3'):
             from demiflow.execution.seal.plan import sealed_material_refs
             for ref in sealed_material_refs(value, media_type=carrier, bounds=self.bounds):
                 self.add(ref)
             return
+        if type(value) is list and len(value) == 2 and value[0] == 'demiflow.kernel-state.v3':
+            return self._state_value(value[1], depth + 1, store_id=store_id)
         if type(value) is not dict:
             if carrier == 'legacy-root' or carrier in _STRUCTURED or carrier in _LINES:
                 return self._legacy_value(value, depth, store_id=store_id)
