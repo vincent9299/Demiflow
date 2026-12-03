@@ -53,10 +53,10 @@ def test_real_host_launch_carries_provider_binding_through_worker_exit(tmp_path,
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.pipeline.local_kernel import local_execution
     from demiflow.execution.hosts.capacity import local_capacity_domain
-    from demiflow.execution.hosts.endpoints import LocalHostEndpoint
+    from demiflow.execution.hosts.endpoints import _EndpointBase
     from test_host_domain_proofs import declaration
     launched = []
-    original = LocalHostEndpoint._build_launch
+    original = _EndpointBase._build_launch
     def launch(endpoint, *args, **kwargs):
         result = original(endpoint, *args, **kwargs)
         config = result[0]['dataflow_v3']
@@ -64,7 +64,7 @@ def test_real_host_launch_carries_provider_binding_through_worker_exit(tmp_path,
         assert binding is not None and config['reclamation_binding']['capability_digest'] == binding['capability_digest']
         launched.append(config['reclamation_binding'])
         return result
-    monkeypatch.setattr(LocalHostEndpoint, '_build_launch', launch)
+    monkeypatch.setattr(_EndpointBase, '_build_launch', launch)
     with local_capacity_domain(str(tmp_path / 'capacity'), store_capabilities=declaration(tmp_path)):
         with RunContext.start(tmp_path / 'run'), local_execution(workers=2, worker_mode=mode):
             result = data.range(3).map(lambda row: {'value': row['id'] + 1}).take_all(max_rows=3, max_bytes=4096)
