@@ -177,14 +177,18 @@ def test_memory_chunk_partial_prefix_and_actual_view_lifetime(format):
         runner.e._transport_inputs[key] = (route, producer.endpoint, True)
         # Full physical validation, including EOF, consumes the same original
         # quantum. No logical progress or callback precedes that validation.
-        for _ in range(block.row_count + 1):
+        for _ in range(block.row_count):
             assert drain.step(max_records=1, deadline_ms=100) == 1
             assert not runner.records and not runner.e.events
             assert drain.chunk_snapshot() == dict(member=0, position=0)
+        assert drain.step(max_records=1, deadline_ms=100) == 1
+        assert not runner.records
+        admitted = runner.e.events[-1].payload
+        assert admitted['consumed_rows'] == 0 and admitted['admitted'] is True and admitted['released'] is False
         drain.step(max_records=1, deadline_ms=100)
         assert len(runner.records) == 1
         first = runner.e.events[-1].payload
-        assert first['consumed_rows'] == 1 and first['admitted'] is False and first['released'] is False
+        assert first['consumed_rows'] == 1 and first['admitted'] is True and first['released'] is False
         drain_all(drain)
         assert [r.inline['id'] for r in runner.records] == [0, 1, 2]
         final = runner.e.events[-1].payload
@@ -287,7 +291,7 @@ def test_foreign_work_and_restored_member_cannot_borrow_or_advance():
         assert not receiver._borrows
 
 
-def test_partial_reader_close_preserves_cursor_and_never_admits_unread_tail():
+def test_partial_reader_close_preserves_cursor_and_never_consumes_unread_tail():
     with actual_peer_input() as (runner, producer, receiver, block, route):
         key = (runner.services.work.work_id, 3, route['edge_id'], producer.endpoint.identity)
         runner.e._transport_inputs[key] = (route, producer.endpoint, True)
@@ -304,11 +308,13 @@ def test_partial_reader_close_preserves_cursor_and_never_admits_unread_tail():
         assert receiver._borrows
         assert drain.chunk_snapshot() == dict(member=0, position=1)
         assert not drain.chunk_eof
-        assert all(not item.payload['admitted'] and not item.payload['released'] for item in runner.e.events)
+        assert all(item.payload['admitted'] and not item.payload['released'] for item in runner.e.events)
+        assert runner.e.events[-1].payload['consumed_rows'] == 1
         del held
         receiver.drain_releases()
         assert not receiver._borrows
-        # A physical reader exit does not claim adoption/disposal of unread
-        # data. The original publisher remains responsible for this tail.
+        # Actual view exit reports release, without advancing consumption or
+        # retiring the original publisher's separate chunk-domain custody.
         assert block.peer['key'] in producer._buffers
-        assert all(not item.payload['admitted'] for item in runner.e.events)
+        assert runner.e.events[-1].payload['released'] is True
+        assert runner.e.events[-1].payload['consumed_rows'] == 1
