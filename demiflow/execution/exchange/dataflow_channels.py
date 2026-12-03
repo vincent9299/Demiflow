@@ -1338,7 +1338,7 @@ def bind_completion_channels(completion, *, cut, physical, store, bounds):
         from ..contracts.chunk_boundary import completed_identity
         from ..storage.segments import block_totals, block_chunks
         policy = validate_chunk_work(work, action_id=completion.action_id, plan_revision=physical.plan_revision,
-            stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies)
+            stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies, bounds=physical.bounds)
         completed_identity(work, completion, bounds=bounds)
         expected = {spec.channel_id: spec for spec in physical.exchanges
                     if work.partition_id in spec.producer_partitions}
