@@ -753,7 +753,7 @@ def test_restored_metric_and_credit_frontiers_stay_on_original_control_hold():
 
     execution = SimpleNamespace(_action=SimpleNamespace(action_id='action'), _polled_events=deque())
     for field in _RETAINED_FIELDS:
-        setattr(execution, field, {})
+        setattr(execution, field, None if field == '_chunk_gc_cursor' else {})
     budget = ControlBudget(capacity_bytes=1 << 20, completion_bytes=1 << 18)
     residency = DriverControlResidency(execution, budget)
     before = residency.retained_bytes()
@@ -1301,7 +1301,7 @@ def test_close_retries_control_hold_after_physical_exit_without_restarting_clean
     execution._action = SimpleNamespace(action_id='original-action')
     execution._polled_events = deque()
     for field in _RETAINED_FIELDS:
-        setattr(execution, field, {})
+        setattr(execution, field, None if field == '_chunk_gc_cursor' else {})
     budget = ControlBudget(capacity_bytes=1 << 20, completion_bytes=1 << 18, optional_bytes=0)
     residency = DriverControlResidency(execution, budget)
     auxiliary = [residency.acquire(size, lane='control') for size in (128, 256)]
@@ -1351,7 +1351,7 @@ def test_received_control_retirement_retains_original_owner_until_release_succee
 
     execution = SimpleNamespace(_action=SimpleNamespace(action_id='action'), _polled_events=deque())
     for field in _RETAINED_FIELDS:
-        setattr(execution, field, {})
+        setattr(execution, field, None if field == '_chunk_gc_cursor' else {})
     budget = ControlBudget(capacity_bytes=1 << 20, completion_bytes=1 << 18, ingress_bytes=1 << 18)
     residency = DriverControlResidency(execution, budget)
     value, hold = object(), residency.acquire(1024)
@@ -1388,7 +1388,7 @@ def test_control_retirement_drops_immutable_gc_cursor_and_returns_original_hold(
 
     ex = SimpleNamespace(_action=SimpleNamespace(action_id='original-action'), _polled_events=deque())
     for field in _RETAINED_FIELDS:
-        setattr(ex, field, {})
+        setattr(ex, field, None if field == '_chunk_gc_cursor' else {})
     original = ChunkGCCursor(after=('store', 'a' * 64), scope_after='scope') if present else None
     ex._chunk_gc_cursor = original
     budget = ControlBudget(capacity_bytes=65536, completion_bytes=8192)
@@ -1407,7 +1407,7 @@ def test_drained_control_reader_releases_siblings_but_keeps_failed_original_hold
 
     execution = SimpleNamespace(_action=SimpleNamespace(action_id='action'), _polled_events=deque())
     for field in _RETAINED_FIELDS:
-        setattr(execution, field, {})
+        setattr(execution, field, None if field == '_chunk_gc_cursor' else {})
     budget = ControlBudget(capacity_bytes=1 << 20, completion_bytes=1 << 18, ingress_bytes=1 << 18)
     residency = DriverControlResidency(execution, budget)
     endpoint = object()
@@ -1531,7 +1531,7 @@ def _source_window_driver(authority, action):
     execution._observation_rows = 0
     execution._track_input_progress = False
     for field in _RETAINED_FIELDS:
-        setattr(execution, field, {})
+        setattr(execution, field, None if field == '_chunk_gc_cursor' else {})
     execution._polled_events = []
     execution._action = SimpleNamespace(action_id=action,
         context=SimpleNamespace(ref=SimpleNamespace(run_id='run'), attempt=1, fence='fence'))
@@ -2952,7 +2952,7 @@ def test_capture_control_budget_refusal_precedes_any_checkpoint_record():
     ex = SimpleNamespace(_action=SimpleNamespace(action_id='action'), _polled_events=deque(),
                          _restore_image=None)
     for field in _RETAINED_FIELDS:
-        setattr(ex, field, {})
+        setattr(ex, field, None if field == '_chunk_gc_cursor' else {})
     budget = ControlBudget(capacity_bytes=1 << 20, completion_bytes=1 << 18)
     ex._control_residency = DriverControlResidency(ex, budget)
     ex._freeze_capture_progress = lambda: pytest.fail('Capture began without control room')
@@ -2976,7 +2976,7 @@ def test_capture_and_storage_round_metadata_remains_charged_until_final_retireme
     from demiflow.execution.scheduler.control_budget import ControlBudget
     ex = SimpleNamespace(_action=SimpleNamespace(action_id='action'), _polled_events=deque())
     for field in _RETAINED_FIELDS:
-        setattr(ex, field, {})
+        setattr(ex, field, None if field == '_chunk_gc_cursor' else {})
     budget = ControlBudget(capacity_bytes=1 << 20, completion_bytes=1 << 18)
     residency = DriverControlResidency(ex, budget)
     before = residency.retained_bytes()
