@@ -178,7 +178,7 @@ class PipelineDriverRequest:
 def execute_driver(request: PipelineDriverRequest) -> None:
     """Validate the bundle and admitted Worker host, then use the original run."""
     from demiflow.execution.hosts.pipeline_deployment import (
-        admitted_pipeline_worker, driver_worker_scope, pipeline_run_directory, validate_pipeline_affinity,
+        admitted_pipeline_worker, pipeline_run_directory, validate_pipeline_affinity,
     )
     from demiflow.execution.pipeline.run_context import RunContext
 
@@ -201,21 +201,22 @@ def execute_driver(request: PipelineDriverRequest) -> None:
         configuration = replace(configuration, worker_host_ref=binding.reference)
     if configuration.resource_root is None:
         configuration = replace(configuration, resource_root=bundle_root / 'pipeline')
-    with driver_worker_scope(request):
-        with RunContext.start(pipeline_run_directory(binding), execution=configuration,
-                entry_identity={'launcher_run_id': request.run_id, 'bundle_digest': bundle.content_digest,
-                    'entrypoint': definition.entrypoint, 'submission_backend': request.submission_backend,
-                    'worker_host_ref': request.worker_host_ref, 'worker_deployment_digest': binding.digest,
-                    'planning_policy_digest': request.planning_policy_digest}) as run:
-            # Limits and deployment have been checked before any business import.
-            for module_name in request.platform_preflight_imports:
-                importlib.import_module(module_name)
-            packages = load_bundle_packages(bundle_root, namespace=request.bundle_namespace or None)
-            required_names = bundle_environment_names(bundle_root)
-            select_pipeline_environment(required_names, required_names=required_names)
-            pipeline = Pipeline.load(bundle_root, packages.pipeline_package)
-            run.default_executor._candidate_execution = definition.execution
-            pipeline.run(dataset_executor=run.default_executor)
+    # The admitted connection belongs to RunContext through actual drain.
+    # An outer submission scope must not disconnect it on an early return.
+    with RunContext.start(pipeline_run_directory(binding), execution=configuration,
+            entry_identity={'launcher_run_id': request.run_id, 'bundle_digest': bundle.content_digest,
+                'entrypoint': definition.entrypoint, 'submission_backend': request.submission_backend,
+                'worker_host_ref': request.worker_host_ref, 'worker_deployment_digest': binding.digest,
+                'planning_policy_digest': request.planning_policy_digest}) as run:
+        # Limits and deployment have been checked before any business import.
+        for module_name in request.platform_preflight_imports:
+            importlib.import_module(module_name)
+        packages = load_bundle_packages(bundle_root, namespace=request.bundle_namespace or None)
+        required_names = bundle_environment_names(bundle_root)
+        select_pipeline_environment(required_names, required_names=required_names)
+        pipeline = Pipeline.load(bundle_root, packages.pipeline_package)
+        run.default_executor._candidate_execution = definition.execution
+        pipeline.run(dataset_executor=run.default_executor)
 
 
 def main(argv=None) -> int:

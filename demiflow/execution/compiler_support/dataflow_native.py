@@ -115,7 +115,7 @@ def native_variant(operation, declaration, *, bounds=None) -> NativeVariant | No
     from sys import modules
     receipts = modules.get('demiflow.collect.document_receipts')
     if receipts is not None and type(actor) is receipts.ReadDocumentReceipt:
-        return NativeVariant('verified_read', {}, 'adapter')
+        return NativeVariant('verified_read', {'material_output': True}, 'adapter')
     reading = modules.get('demiflow.collect.reading')
     if reading is not None and type(actor) is reading.ReadDocuments:
         from demiflow.execution.operator_bindings.predicate_state import predicate_policy
@@ -306,14 +306,27 @@ def graph_write_configuration(operation):
     from demiflow.data.datasink import Datasink, FileWriteTarget
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.contracts.recovery_contract import document
-    from demiflow.execution.outputs.sinks import describe_target
+    from demiflow.execution.outputs.sinks import check_write_declaration, describe_target
     from demiflow.errors import InvalidLanceRequest
     from demiflow.lance.model import LanceWriteSpec
 
     target = operation.target
-    options = {'mode': operation.mode, 'commit_scope': operation.commit_scope,
+    check_write_declaration(target, mode=operation.mode, on=operation.on,
+                            when_not_matched=operation.when_not_matched)
+    capabilities = describe_target(target, mode=operation.mode)
+    scope = capabilities['commit_scope']
+    from dataclasses import fields
+    from demiflow.data.native_options import validate_stream_native_options
+    from demiflow.planning.dataflow_compile import _plain
+    validate_stream_native_options(operation.native_options)
+    native = (None if operation.native_options is None else {
+        field.name: _plain(getattr(operation.native_options, field.name))
+        for field in fields(operation.native_options)})
+    options = {'mode': operation.mode, 'commit_scope': scope, 'on': list(operation.on),
+               'when_not_matched': operation.when_not_matched, 'native_options': native,
                'request_policy': operation.request_policy}
-    capabilities = describe_target(target, mode=operation.mode, commit_scope=operation.commit_scope)
+    if operation.when is not None and not capabilities['selection']:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Write target cannot select input rows')
     if operation.output_ref is not None and not capabilities['output_ref']:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Write target cannot provide a confirmed output reference')
     if operation.request_policy is not None and not capabilities['controlled_attempts']:
@@ -322,7 +335,11 @@ def graph_write_configuration(operation):
         declaration, kind = target.declaration(), 'file'
     elif type(target) is LanceWriteSpec:
         from demiflow.execution.seal.program_identity import describe
-        if operation.commit_scope == 'batch':
+        # Target-specific version/schema facts stay with the target. The
+        # universal options are the same fixed values the target resolver uses.
+        target = replace(target, mode=operation.mode, on=tuple(operation.on),
+                         when_not_matched=operation.when_not_matched if operation.mode == 'merge' else None)
+        if scope == 'batch':
             if (target.mode not in {'create', 'append', 'overwrite'} or target.schema is None
                     or target.storage_options or not target.uri.startswith('/')
                     or target.mode != 'create' and target.expected_version is None):
@@ -431,6 +448,15 @@ def describe_operator(operation, *, bounds=None, projection='execution', describ
     model = model_variant(declaration)
     variant = native_variant(operation, declaration, bounds=bounds)
     callable_spec = getattr(operation, 'callable', None)
+    external_stores = ()
+    if type(callable_spec) is CallableSpec:
+        from demiflow.execution.operator_bindings.passive_facts import external_content_declarations
+        external_stores = external_content_declarations(callable_spec)
+        if external_stores:
+            from demiflow.data.plan import MapOp
+            if type(operation) is not MapOp:
+                raise DataflowError('UNSUPPORTED_CAPABILITY',
+                                   'External reader requires the registered MapOp material adapter')
     state = None
     ownership = 'none'
     if isinstance(callable_spec, CallableSpec):
@@ -469,6 +495,10 @@ def describe_operator(operation, *, bounds=None, projection='execution', describ
         else:
             state = 'adapter' if state != 'nonrecoverable' else state
     from demiflow.execution.operator_bindings.dataflow_model_factory import prompt_residency_declared
+    embedding_residency = False
+    if model == 'embedding':
+        from demiflow.execution.operator_bindings.dataflow_model_factory import embedding_residency_declared
+        embedding_residency = embedding_residency_declared(declaration)
 
     from demiflow.execution.operator_bindings.request_budgets import declaration_budgets
     from demiflow.execution.operator_bindings.driver_model_records import offline_driver_configuration
@@ -482,6 +512,8 @@ def describe_operator(operation, *, bounds=None, projection='execution', describ
                                             row_bytes=bounds.max_row_bytes)
     return dict(declaration=declaration, model=model, variant=variant, state=state, ownership=ownership,
                 prompt_residency=prompt_residency_declared(declaration),
+                embedding_residency=embedding_residency,
+                external_content_stores=external_stores,
                 request_budgets=declaration_budgets(declaration),
                 driver_model_configuration=offline_driver_configuration(declaration),
                 driver_workspace_bytes=declaration_driver_workspace(declaration, bounds),
@@ -557,21 +589,37 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
     kind = spec.kind
     variant = facts.get('variant')
     fetch = variant is not None and variant.name == 'resource_material_output'
+    native_material = (kind == 'MapOp' and variant is not None
+                       and variant.configuration.get('material_output') is True)
+    external_stores = facts.get('external_content_stores', ())
+    if external_stores and kind != 'MapOp':
+        raise DataflowError('UNSUPPORTED_CAPABILITY',
+                           'External reader requires the registered MapOp material adapter')
     from demiflow.execution.contracts.dataflow_kinds import PROMPT_WORK_ADAPTER
 
     resident_prompt = (kind == 'prompt' and spec.state == 'none' and facts.get('prompt_residency')
                        and not spec.configuration.get('catch'))
-    adapter = binding_adapter_for(kind, PROMPT_WORK_ADAPTER if resident_prompt else
-                                  'material_output' if fetch else '')
+    effect = _effect(spec, operation, fetch, bool(external_stores)
+                     or variant is not None and variant.name == 'verified_read')
+    if facts.get('explicit_request_resources'):
+        effect = 'unknown_replay_forbidden'
+    resident_embedding = (kind == 'embedding' and spec.state == 'none'
+                          and facts.get('embedding_residency') is True
+                          and effect in ('pure', 'replayable_external')
+                          and not spec.configuration.get('catch'))
+    if resident_embedding:
+        from demiflow.execution.contracts.dataflow_kinds import EMBEDDING_WORK_ADAPTER
+        adapter_variant = EMBEDDING_WORK_ADAPTER
+    else:
+        adapter_variant = (PROMPT_WORK_ADAPTER if resident_prompt else
+                           'material_output' if native_material or external_stores else '')
+    adapter = binding_adapter_for(kind, adapter_variant)
     if adapter is None:
         raise DataflowError('INVALID_CONTRACT', 'No trusted adapter for kernel ' + kind)
     roles = kind_records()[kind].roles
     fixed = ('batch_instance' in roles or 'batch_membership' in roles
              or kind == 'WriteOp' and spec.configuration.get('commit_scope') == 'batch')
     field_only = kind in {'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp'}
-    effect = _effect(spec, operation, fetch, variant is not None and variant.name == 'verified_read')
-    if facts.get('explicit_request_resources'):
-        effect = 'unknown_replay_forbidden'
     state_owner = 'none'
     if spec.state != 'none':
         state_owner = 'partition' if facts.get('ownership') == 'partitionable' else 'semantic_owner'
@@ -582,10 +630,10 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
     contract = dict(row_local=(fetch or field_only or resident_prompt) and state_owner == 'none' and not fixed,
         batch_membership='fixed' if fixed else 'row',
         state_ownership=state_owner,
-        instance_scope=('instance' if resident_prompt else
+        instance_scope=('instance' if resident_prompt or resident_embedding else
                         'shared_owner' if state_owner == 'semantic_owner' else 'work'),
         input_distribution=_distribution(spec), field_lineage=_field_lineage(spec),
-        output_cardinality='one' if resident_prompt else _cardinality(spec, fetch), snapshot_mode=snapshot,
+        output_cardinality='one' if resident_prompt or resident_embedding else _cardinality(spec, fetch), snapshot_mode=snapshot,
         replay_equivalence='exact' if field_only else 'unproven')
     if 'native_input_view' in roles:
         contract['native_input'] = 'preserve_backing'
@@ -598,6 +646,9 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         contract['business_wait'] = business_wait
     ordered = kind in {'SortOp', 'WriteOp'} or kind == 'union' and spec.configuration.get('ordered', False)
     fields = dict(execution_contract=contract, ordered_output=ordered, binding_adapter=adapter)
+    if external_stores:
+        from demiflow.execution.contracts.dataflow import thaw_json
+        fields.update(external_content_stores=thaw_json(external_stores), material_output=True)
     resources = facts.get('explicit_request_resources')
     if resources is not None:
         from demiflow.execution.contracts.request_shares import request_policy_ref_set

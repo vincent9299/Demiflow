@@ -540,7 +540,7 @@ class FlowChecker:
         from demiflow.execution.outputs.sinks import describe_target
         try:
             spec = LanceWriteSpec(**{name: value for name, value in declaration.items() if name != 'schema'})
-            describe_target(spec, mode=values['mode'], commit_scope=values['commit_scope'])
+            describe_target(spec, mode=values['mode'])
         except DataflowError as exc:
             self.fail('FL-09', str(exc).partition(': ')[2] or str(exc), node, module)
         except (ValueError, TypeError) as exc:
@@ -577,7 +577,8 @@ class FlowChecker:
                 writes.append(identity)
             if source['kind'] != 'materialize':
                 pending.extend(self.parent_index[identity])
-        if len(writes) != 1 or self.node_index[writes[0]]['parameters']['commit_scope'] != 'whole':
+        if (len(writes) != 1 or self.node_index[writes[0]]['normalized_parameters']
+                ['target']['value']['commit_scope'] != 'whole'):
             self.fail('FL-07', 'Receipt value selection requires one original whole WriteOp', node, module)
         return RuntimeValue({'runtime_value': {'node': result.node, 'write_ref': writes[0]}}, scalar('write_receipt'))
 

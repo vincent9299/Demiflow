@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import contextmanager
+from threading import RLock
 from demiflow.data.execution_contract import InputSpec
 from demiflow.execution.sources.materialized_input import build_input_handle
 
@@ -13,6 +15,7 @@ from demiflow.data.stats import ExecutionMetadata
 
 if TYPE_CHECKING:
     from demiflow.data.execution_contract import ActionSpec, InputSpec
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
 
 
 class DatasetExecutor:
@@ -24,6 +27,52 @@ class DatasetExecutor:
         run = current_run()
         self._declaration_run = run.ref if run is not None else None
         self._run_context_binding = getattr(run, 'execution_binding', None)
+        self._scope_lock = RLock()
+        self._borrow_count = 0
+        self._borrow_original = None
+        self._configuration_from_run = run is not None
+        self._execution_config = getattr(run, 'execution', None)
+
+    @property
+    def execution_config(self) -> ExecutionConfig | None:
+        """Original frozen configuration; reading it grants no host authority."""
+        return self._execution_config
+
+    @property
+    def execution_binding(self) -> tuple | None:
+        """Original run/attempt/fence/configuration identity, if bound."""
+        with self._scope_lock:
+            return self._run_context_binding
+
+    @contextmanager
+    def borrow_declaration_scope(self, reference, *, execution_binding, execution):
+        """Borrow an admitted run binding without taking ownership of this port."""
+        from demiflow.execution.contracts.recovery_contract import RecoveryContractError, RunRef
+        from demiflow.execution.pipeline.run_context import current_run
+
+        run = current_run()
+        if (type(reference) is not RunRef or run is None or not run.active
+                or run._closing or run.ref != reference
+                or execution_binding is None or execution_binding != run.execution_binding
+                or execution is not run.execution or execution != self.execution_config):
+            raise RecoveryContractError('Dataset executor borrow requires the original run and configuration')
+        with self._scope_lock:
+            previous = (self._declaration_run, self._run_context_binding)
+            if ((previous[0] is not None and previous[0] != reference)
+                    or (previous[1] is not None and previous[1] != execution_binding)):
+                raise RecoveryContractError('Dataset executor belongs to another run attempt')
+            if self._borrow_count == 0:
+                self._borrow_original = previous
+            self._declaration_run, self._run_context_binding = reference, execution_binding
+            self._borrow_count += 1
+        try:
+            yield
+        finally:
+            with self._scope_lock:
+                self._borrow_count -= 1
+                if self._borrow_count == 0:
+                    self._declaration_run, self._run_context_binding = self._borrow_original
+                    self._borrow_original = None
 
     def bind_declaration_scope(self, reference, *, execution_binding=None):
         """Bind this original host port to its owner's already admitted run.
@@ -34,18 +83,21 @@ class DatasetExecutor:
         from demiflow.execution.contracts.recovery_contract import RunRef
         if type(reference) is not RunRef:
             raise TypeError('Declaration scope needs its original RunRef')
-        previous = getattr(self, '_declaration_run', None)
-        if previous is not None and previous != reference:
-            raise ValueError('Dataset executor is already bound to another declaration scope')
-        previous_binding = getattr(self, '_run_context_binding', None)
-        if previous_binding is not None and previous_binding != execution_binding:
-            raise ValueError('Dataset executor is already bound to another run attempt')
         if execution_binding is not None and (
                 type(execution_binding) is not tuple or len(execution_binding) != 4
                 or execution_binding[0] != reference.run_id):
             raise ValueError('Declaration scope requires its original run binding')
-        self._declaration_run = reference
-        self._run_context_binding = execution_binding
+        with self._scope_lock:
+            if self._borrow_count:
+                raise ValueError('Cannot permanently bind a borrowed Dataset executor')
+            previous = self._declaration_run
+            if previous is not None and previous != reference:
+                raise ValueError('Dataset executor is already bound to another declaration scope')
+            previous_binding = self._run_context_binding
+            if previous_binding is not None and previous_binding != execution_binding:
+                raise ValueError('Dataset executor is already bound to another run attempt')
+            self._declaration_run = reference
+            self._run_context_binding = execution_binding
 
     @property
     def declaration_scope(self):
@@ -97,11 +149,6 @@ class DatasetExecutor:
         compiled = lower_action(None, source=source, plan=plan, bounds=PREFLIGHT_BOUNDS,
                                 inputs=inputs, _configuration_purpose=_SCHEMA_ONLY)
         return node_schemas(compiled.graph, None, bounds=PREFLIGHT_BOUNDS).get(compiled.schema_result_occurrence)
-
-    def columns(
-        self, source: SourcePlan, plan: LogicalPlan, *, fetch_if_missing: bool,
-    ) -> list[str] | None:
-        raise NotImplementedError
 
     def num_blocks(self, source: SourcePlan, plan: LogicalPlan) -> int:
         raise NotImplementedError

@@ -66,20 +66,27 @@ def aref(key: str | None = None) -> d.ArtifactRef:
 
 
 _WIRE_OVERRIDE = {
+    'QuotaLimit': {'concurrency': 1},
+    'QuotaRule': {'selector': {'account': 'account'}},
+    'RequestResourceDeclaration': {'credential_header': 'Authorization', 'credential_prefix': 'Bearer '},
+    'QuotaGrant': {'concurrency': 1},
+    'RequestShareReturn': {'return_rate': True},
+    'ExecutionShareReclaim': {'dimensions': ('concurrency',)},
+    'RequestShareReclaim': {'dimensions': ('concurrency', 'rate')},
     'PhysicalDataflow': {'schema': 'demiflow.physical_dataflow.v5'},
     'ChunkPolicy': {'occurrences': (sha('node'),), 'source_split_ids': (sha('split'),),
                     'handoff_mode': 'memory_incremental'},
     'Distribution': {'kind': 'unknown', 'partitions': ('p0',), 'keys': (),
                      'key_encoding_version': None, 'partition_function': None,
                      'order': 'none', 'boundaries_ref': None},
-    "TerminalResult": {"write_receipts": {}},
+    "TerminalResult": {"kind": "take", "scalar": None, "write_receipts": {}},
     "TransportEndpoint": {"allocation_id": "allocation", "carriers": ("tcp",),
                           "formats": ("record_frames",)},
     "TransferBlock": {"artifact": aref()},
     "Record": {"inline": {}},
     "KernelSpec": {"effect": "pure"},
     "ValueEdge": {"kind": "fixed_dataset", "output_port": "dataset", "input_port": "train"},
-    "WorkerEvent": {"payload": {}},
+    "WorkerEvent": {"kind": "ready", "payload": {}},
     "WorkerLease": {"partition_ids": ("p0",)},
     "ControlReply": {"status": "ok", "error_code": None},
     "ScheduleChoice": {"retry_after_ms": 1},
@@ -89,6 +96,30 @@ _WIRE_OVERRIDE = {
 
 def _min(spec):
     kind = spec[0]
+    if kind in ('share_ident', 'share_target'):
+        return 'id0'
+    if kind == 'rate_period':
+        return 1.0
+    if kind == 'request_scope':
+        return 'run'
+    if kind == 'blank_text':
+        return ''
+    if kind in ('opt_secret', 'request_proxy', 'share_pairs', 'share_adaptive'):
+        return None
+    if kind in ('share_dtomap', 'share_membership', 'share_strmap'):
+        return {}
+    if kind == 'request_origins':
+        return ()
+    if kind == 'share_sequence':
+        return '1'
+    if kind == 'share_holder':
+        return ('allocation', 'boot')
+    if kind == 'share_idents':
+        return ()
+    if kind == 'share_imap':
+        return {}
+    if kind in ('opt_share_ident', 'share_period'):
+        return None
     if kind == 'union':
         return make(spec[1][0])
     if kind in ('unionmap', 'dtomap'):
@@ -157,11 +188,13 @@ def _nonwire(name):
         return dict(graph=make("DataflowGraph"), declarations=(make("ProgramDeclaration"),))
     if name == "ActionRequest":
         return dict(kind=sorted(d._ACTION_KINDS)[0], source=object(), plan=object(),
-                    arguments={}, sink=None, programs=(), provider="local", action=object())
+                    arguments={}, sink=None, programs=(),
+                    worker_host_ref=d.WorkerHostRef("local", None, ("run", 1, "fence", sha("configuration")), object()),
+                    action=object())
     if name == "RuntimeServices":
         return dict(store=object(), journal=object(), bounds=make("Bounds"),
                     assignment=make("WorkerAssignment"), clock_ms=lambda: 0,
-                    check_stop=lambda: None, constants={}, programs={})
+                    check_stop=lambda: None, constants={}, programs={}, host_source_domains=())
     if name == "DriverServices":
         return dict(action=object(), journal_service=object(), store=object(),
                     resources=object(), policy=make("RuntimePolicy"), bounds=make("Bounds"),
@@ -192,7 +225,7 @@ def make(type_name, **overrides):
                 kwargs['action_id'], kwargs['plan_revision'], kwargs['stage_id'], kwargs['partition_id'])
         if 'participant_id' not in overrides:
             kwargs['participant_id'] = c.compute_participant_id(kwargs['stage_id'], kwargs['partition_id'])
-    return getattr(d, type_name)(**kwargs)
+    return (c._WIRE_TYPES[type_name][0] if type_name in c._WIRE_TYPES else getattr(d, type_name))(**kwargs)
 
 
 def _check_dto(name, **overrides):

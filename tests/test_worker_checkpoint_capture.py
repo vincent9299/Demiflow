@@ -102,7 +102,7 @@ def test_spool_capture_keeps_typed_pending_without_flushing_live_port(tmp_path):
     bounds = resolve_runtime_policy({}, {}, provider='local')[1]
     store = Files(tmp_path)
     services = SimpleNamespace(store=store, bounds=bounds, assignment=None, check_stop=lambda: None)
-    port = _SpoolPort('input', services, segment_rows=8)
+    port = _SpoolPort('input', services, segment_rows=8, memory_bytes=services.bounds.max_resident_bytes // 2, allow_spill=False)
     value = {'value': 3}
     record = Record('e' * 64, {'position': 0}, None, value,
                     row_bytes(value, max_bytes=bounds.max_row_bytes), 0)
@@ -113,7 +113,7 @@ def test_spool_capture_keeps_typed_pending_without_flushing_live_port(tmp_path):
     assert captured['pending'][0].record_id == record.record_id
     port.push(record)
     assert len(captured['pending']) == 1 and port.count == 2
-    restored = _SpoolPort('input', services, segment_rows=8)
+    restored = _SpoolPort('input', services, segment_rows=8, memory_bytes=services.bounds.max_resident_bytes // 2, allow_spill=False)
     restored.restore(captured)
     assert [item.record_id for item in restored.records()] == [record.record_id]
 
@@ -125,12 +125,16 @@ def test_pure_kernel_format_bound_and_restored_counter_match_actual_bytes():
     from demiflow.execution.contracts import state_codec
     from demiflow.execution.contracts.dataflow import thaw_json
     from demiflow.execution.kernels.operator import OperatorKernel, kernel_image_bound, PURE_IMAGE_VERSION
-    from test_dataflow_compile_inputs import _request, BOUNDS
+    from test_dataflow_compile_inputs import BOUNDS
+    from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
     from test_runtime_v3_k import services, program, rec
 
     def identity_row(value):
         return value
-    graph = lower_action(_request(data.range(3).map(identity_row)), bounds=BOUNDS).graph
+    dataset = data.range(3).map(identity_row)
+    action = CompileAction(kind='take', source=dataset._source, plan=dataset._plan,
+        arguments={'limit': 2}, action_id='inputs')
+    graph = lower_action(action, bounds=BOUNDS, inputs=CompileInputs()).graph
     node = next(node for node in graph.nodes if node.kind == 'transform')
     svc = services(programs={node.kernel.configuration['program']: program(identity_row)})
     kernel = OperatorKernel(node.kernel, services=svc, partition_id='p0')
@@ -267,6 +271,20 @@ def test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_pa
         if value.kind == 'checkpoint_saved' and 'saved' not in observed:
             assert resume_write.is_set() and observed['rows_while_saving'] >= 2
             observed['saved'] = decode_checkpoint_saved(value, bounds=execution._bounds)
+            from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_captured
+            from demiflow.execution.contracts.worker_frontier import worker_frontier_source_window_usage
+            from demiflow.execution.contracts.recovery_contract import identity
+            import json
+            early = decode_checkpoint_captured(observed['captured'], bounds=execution._bounds)
+            assert early['source_window_usage']
+            contribution = observed['saved']
+            from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+            partition = next(partition for stage in execution._physical.stages for partition in stage.partitions
+                if compute_participant_id(stage.stage_id, partition) == contribution.participant_id)
+            frontier_ref = contribution.operator_states[identity(['worker-frontier', partition])]
+            frontier = json.loads(b''.join(execution._store.read(frontier_ref,
+                max_bytes=execution._bounds.max_state_bytes)))
+            assert worker_frontier_source_window_usage(frontier, bounds=execution._bounds) == early['source_window_usage']
         result = event(execution, value)
         if value.kind == 'checkpoint_released' and 'released' not in observed:
             assert 'saved' in observed

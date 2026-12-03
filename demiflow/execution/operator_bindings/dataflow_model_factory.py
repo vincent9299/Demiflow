@@ -33,8 +33,11 @@ def supports_prompt_residency(operation, settings):
     from demiflow.operator_llm.model import PromptPack, PromptDefinition, PromptModel
 
     if (type(operation) is not PromptCallSpec or type(operation.config) is not PromptPack
-            or any(settings.get(name) is not None for name in ('when', 'environment', 'service'))):
+            or any(settings.get(name) is not None for name in ('when', 'environment'))):
         return False
+    if settings.get('service') is not None:
+        from demiflow.services.http import restore_managed_http
+        restore_managed_http(settings['service'])
     from demiflow.inference import request_policy_reference
     request_policy_reference(settings.get('request_policy'))
     prompt = operation.config.prompt_definitions[operation.prompt_name]
@@ -51,7 +54,41 @@ def supports_prompt_residency(operation, settings):
 def prompt_residency_declared(declaration):
     """Inspect the exact passive platform factory without creating an actor."""
     return (type(declaration) is CallableSpec and declaration.target is PromptFactory
+            and not declaration.constructor_kwargs and not declaration.call_args
+            and not declaration.call_kwargs and len(declaration.constructor_args) == 2
             and supports_prompt_residency(*declaration.constructor_args))
+
+
+def embedding_residency_declared(declaration):
+    """Prove the native, cold fixed-batch factory without constructing an actor."""
+    from dataclasses import asdict
+    from demiflow.embeddings.model import EmbeddingModel
+    from demiflow.embeddings.config import embedding_options
+    from demiflow.execution.contracts.recovery_contract import document
+    from demiflow.inference import request_policy_reference
+
+    if (type(declaration) is not CallableSpec or declaration.target is not EmbeddingFactory
+            or declaration.constructor_kwargs or declaration.call_args or declaration.call_kwargs
+            or len(declaration.constructor_args) != 2):
+        return False
+    settings, policy = declaration.constructor_args
+    fields = {'model', 'inputs', 'output', 'call_output', 'error_output', 'concurrency',
+              'label', 'options', 'max_requests', 'service'}
+    if (type(settings) is not dict or set(settings) != fields
+            or type(settings['model']) is not EmbeddingModel
+            or type(settings['options']) is not dict):
+        return False
+    request_policy_reference(policy)
+    options = embedding_options(settings['options'])
+    if options['sqlite_journal'] is not None:
+        return False
+    document({**settings, 'model': asdict(settings['model'])})
+    if settings['service'] is not None:
+        from demiflow.services.http import restore_managed_http
+        # This validates only the canonical service declaration. No owner,
+        # process, socket, task, or user factory is constructed here.
+        restore_managed_http(settings['service'])
+    return True
 
 
 class PromptFactory:
@@ -74,6 +111,7 @@ class PromptFactory:
         policy = settings.get('request_policy')
         if policy is not None:
             actor._request_policy = policy
+        actor._resident_prompt_declared = supports_prompt_residency(operation, settings)
         return actor
 
 
@@ -85,6 +123,9 @@ class EmbeddingFactory:
             declaration = dict(declaration, service=restore_worker_managed_http(declaration['service']))
         actor = EmbeddingActor(**declaration, request_gate=None)
         actor._request_policy = policy
+        from demiflow.embeddings.flow_contract import actor_declaration
+        from demiflow.execution.contracts.recovery_contract import document
+        actor._resident_declaration = document(actor_declaration(actor))
         return actor
 
 
@@ -271,8 +312,6 @@ def native_model_declaration(operation):
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Native external effects cannot be wrapped in a result cache')
         from demiflow.data.result_cache import cache_constructor_options
         options = cache_constructor_options(actor)
-        for key in ('call_args', 'call_kwargs', 'runtime_contract'):
-            options.pop(key)
         return CallableSpec.create(CacheFactory, fn_constructor_args=(original, str(actor.directory),
             actor.version, options, type(actor) is CachedSyncMap))
     from demiflow.operator_llm.routed import RoutedPromptActor

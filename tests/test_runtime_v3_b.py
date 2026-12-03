@@ -65,7 +65,6 @@ def worker_env(tmp_path, *, rows=None, queue_depth=None):
     ds = data.from_items([{'x': 1}, {'x': 2}] if rows is None else rows).map(_increment, queue_depth=queue_depth)
     workers = []
     from demiflow.execution.exchange.deliveries import DeliveryExchange
-    deliveries = DeliveryExchange()
     acknowledgements = {}
     from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
     original_step_ready = WorkerGraphRunner._step_ready
@@ -77,6 +76,7 @@ def worker_env(tmp_path, *, rows=None, queue_depth=None):
             return 0
         return original_step_ready(runner)
     with patch.object(WorkerGraphRunner, '_step_ready', scheduled_step), prepared(tmp_path, ds) as (execution, driver):
+        deliveries = DeliveryExchange(bounds=driver.bounds, physical=execution._physical, store=driver.store)
         def make(kind='source', *, load=True, _automatic=False):
             nodes = {n.occurrence_id: n for n in execution._graph.nodes}
             stage = next(s for s in execution._physical.stages
@@ -103,7 +103,9 @@ def worker_env(tmp_path, *, rows=None, queue_depth=None):
             driver.journal_service.register_worker(lease, stage.occurrences, business_enabled=False, program_loading=True)
             transport = DirectTransport(driver)
             try:
-                services = make_runtime_services(assignment, transport=transport, cache=tmp_path / 'services-cache')
+                host = next(host for host in execution._services.hosts if host.host_id == lease.host_id)
+                services = make_runtime_services(assignment, transport=transport, cache=tmp_path / 'services-cache',
+                                                 host_source_domains=host.source_domains)
             finally:
                 driver.journal_service.register_worker(lease, stage.occurrences, business_enabled=False)
             mailbox = ControlMailbox(bounds=services.bounds, check_stop=services.check_stop)
@@ -190,7 +192,7 @@ def _start(worker):
             continue
         assignment = other.assignment
         partition = assignment.lease.partition_ids[0]
-        work = execution._initial_work(other.stage, partition).work
+        work = execution._initial_work(other.stage, partition)
         other.work = work
         other.driver.journal_service.register_worker(assignment.lease, other.stage.occurrences,
             work=work, assignment_epoch=other.epoch)
@@ -286,7 +288,12 @@ def _events(item):
 
 
 def _launch(item, tmp_path, *, cache=True):
+    from demiflow.execution.contracts.dataflow import thaw_json
     config = {'assignment': item.assignment, 'transport': item.transport,
+              'host_id': item.assignment.lease.host_id,
+              'source_domains': list(item.services.host_source_domains),
+              'store_id': item.transport.store.store_id,
+              'reclamation_binding': thaw_json(item.transport.store.reclamation_binding),
               'mailbox': ControlMailbox(bounds=item.services.bounds, check_stop=item.services.check_stop),
               'entrypoint': 'dataflow_worker_v3', 'code_pin': item.assignment.sealed.code_pin_ref.digest,
               'limits': {'max_row_bytes': item.services.bounds.max_row_bytes,
@@ -747,6 +754,7 @@ def _bootstrap_launch(tmp_path):
         'allocation_id': 'alloc', 'boot_id': 'boot', 'controller_epoch': 1,
         'capabilities': ['cpu'], 'grant': grant,
         'dataflow_v3': {'assignment': None, 'limits': {'max_row_bytes': 1024},
+            'reclamation_binding': None, 'host_id': 'local', 'source_domains': [],
             'code_pin': 'd' * 64, 'bounds': asdict(bounds), 'store_root': str(tmp_path / 'store'), 'store_id': 'test-store'}}
 
 
@@ -767,13 +775,14 @@ def test_b020(tmp_path):
     thread.start()
     # driver reads the Register envelope then sends Cancel
     from demiflow.execution.hosts.worker_bootstrap import recv_message, send_message
+    from demiflow.execution.contracts.envelope import WORKER_PROTOCOL_VERSION
     register = recv_message(driver_sock)
     assert register["kind"] == "Register"
     cancel = {
-        "protocol_version": {"major": 1, "minor": 0}, "kind": "Cancel",
+        "protocol_version": WORKER_PROTOCOL_VERSION, "kind": "Cancel",
         "scope_id": "action", "run_id": "run", "operation_id": uuid.uuid4().hex,
         "controller_epoch": 1, "authority_ref": "g", "allocation_id": "alloc",
-        "boot_id": "boot", "payload": {"operation_id": uuid.uuid4().hex, "reason": "test"},
+        "boot_id": "boot", "payload": {"operation_id": uuid.uuid4().hex, "reason": "test", "deadline_ms": 1000},
     }
     send_message(driver_sock, cancel)
     reply = recv_message(driver_sock)

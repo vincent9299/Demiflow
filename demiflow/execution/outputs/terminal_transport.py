@@ -36,6 +36,12 @@ class TerminalLiveBlock:
             self.report()
 
     def report(self):
+        # The original exchange returns a whole-block credit at admission.
+        # Keep a partial read prefix local until the block has been admitted
+        # or its unread suffix was actually discarded by close. A partial
+        # decode must never masquerade as admission of the whole body.
+        if not self.admitted:
+            return
         receipt = (self.consumed, self.admitted, self.released)
         if receipt != self._last_receipt:
             self.exchange.acknowledge(self.payload['delivery_id'], self.receiver.identity,
@@ -51,7 +57,7 @@ class TerminalLiveBlock:
         from demiflow.execution.contracts.dataflow import restore_buffer_block
         block = self.block
         if block.peer is not None:
-            from demiflow.execution.exchange.dataflow_transport import read_peer
+            from demiflow.execution.exchange.dataflow_transport import read_peer_many
             remaining = int((deadline - time.monotonic()) * 1000)
             if remaining <= 0:
                 raise DataflowError('DEADLINE_EXCEEDED', 'Terminal block read deadline expired')
@@ -61,9 +67,13 @@ class TerminalLiveBlock:
             def admit_read(function, size, bounds, **kwargs):
                 workspace(size + 1024)
                 return function(size, bounds, **kwargs)
-            self._borrowed = read_peer(block.peer, bounds=self.bounds, receiver=self.receiver,
-                transport=self.transport, deadline_ms=remaining, on_released=self._release,
+            window = read_peer_many((block.peer,), bounds=self.bounds, receiver=self.receiver,
+                transport=self.transport, deadline_ms=remaining, release_callbacks=(self._release,),
                 frame_call=admit_read)
+            try:
+                self._borrowed = next(window)
+            finally:
+                window.close()
             self._borrow_taken = True
             body = self._borrowed.body
             if self._borrowed.format == 'records':

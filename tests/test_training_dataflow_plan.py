@@ -7,8 +7,9 @@ from demiflow.data.dataset import Dataset
 from demiflow.data.plan import LogicalPlan
 from demiflow.data.sources import ItemsSource, LanceSource
 from demiflow.data.training import PredictorSpec, TrainingRecipe
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
 from demiflow.execution.contracts.dataflow import (
-    ActionRequest, ArtifactRef, HostDescriptor, SourceSnapshot,
+    ArtifactRef, HostDescriptor, SourceSnapshot,
 )
 from demiflow.execution.contracts.dataflow_codec import decode_wire, encode_wire
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -45,9 +46,8 @@ def recipe(**kwargs):
 
 
 def capture(ds):
-    request = ActionRequest("run", ds._source, ds._plan, {}, None, (), "local",
-                            type("Action", (), {"action_id": "test"})())
-    return capture_graph(request, bounds=resolve_runtime_policy({}, {}, provider="local")[1])
+    request = CompileAction(kind='run', source=ds._source, plan=ds._plan, arguments={}, action_id='test')
+    return capture_graph(request, bounds=resolve_runtime_policy({}, {}, provider="local")[1], inputs=CompileInputs())
 
 
 def place(graph):
@@ -65,7 +65,7 @@ def place(graph):
 
 
 @pytest.mark.parametrize("direct", [False, True])
-def test_training_ports_and_finite_predict_branches(direct):
+def test_training_ports_and_model_ready_predict_branches(direct):
     owner = object()
     source = LanceSource(LanceScanSpec("/sample", version=2)) if direct else ItemsSource(({"x": "s"},))
     training = Dataset(source, LogicalPlan(), owner)
@@ -93,9 +93,20 @@ def test_training_ports_and_finite_predict_branches(direct):
     assert job.occurrence_id not in occs
     assert (train.producer in occs) is (not direct)
     predictions = {e.consumer for e in selected}
-    for edge in graph.edges:
-        if edge.consumer in predictions or edge.producer in predictions:
-            assert next(e for e in physical.exchanges if e.edge_id == edge.edge_id).mode == "finite_sealed"
+    modes = {edge.edge_id: edge.mode for edge in physical.exchanges}
+    # The independent holdout can stream once the exact fit prerequisite is
+    # ready. The multi-step union still needs each complete prediction input.
+    assert all(modes[edge.edge_id] == "memory_incremental" for edge in graph.edges
+               if edge.consumer in predictions)
+    assert all(modes[edge.edge_id] == "finite_sealed" for edge in graph.edges
+               if edge.producer in predictions)
+    from demiflow.execution.scheduler.residency import value_predecessors
+    from demiflow.planning.dataflow_training import validate_model_delivery
+    phases = validate_model_delivery(physical)
+    phase_of = {stage: index for index, phase in enumerate(phases) for stage in phase}
+    assert all(phase_of[producer] < phase_of[consumer]
+               for consumer, producers in value_predecessors(physical).items()
+               for producer in producers)
     for value, name in [(graph, "DataflowGraph"), (physical, "PhysicalDataflow")]:
         raw = encode_wire(value, type_name=name, bounds=physical.bounds)
         assert json.loads(raw)["schema"] == ("demiflow.runtime_wire.v4" if name == "DataflowGraph"

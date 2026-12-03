@@ -21,7 +21,7 @@ from demiflow.data.sources import FileSource
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.sources import file_formats
 from demiflow.execution.sources import snapshots as source
-from test_runtime_v3_s import FakeStore, make_bounds, make_services, first_split, drain
+from test_runtime_v3_s import FakeStore, make_bounds, make_services, first_split, drain, source_policy
 
 
 def _hooks(peaks=None, holds=None, stop=None):
@@ -34,7 +34,8 @@ def _reader(tmp_path, fmt, paths, options=None, *, bounds=None, check_stop=None)
     plan = FileSource(fmt, tuple(str(p) for p in paths), options or {})
     store = FakeStore()
     bounds = bounds or make_bounds()
-    snapshot = source.snapshot_source(plan, action=NS(action_id='action'), store=store, bounds=bounds)
+    snapshot = source.snapshot_source(plan, action=NS(action_id='action'), store=store, bounds=bounds,
+                                      policy=source_policy())
     split = first_split(snapshot, plan, bounds=bounds)
     services = make_services(store, plan, snapshot.source_id, bounds=bounds)
     if check_stop is not None:
@@ -267,9 +268,15 @@ def test_parquet_reader_publishes_and_releases_actual_holding(tmp_path):
     assert thaw_record_value(first.inline) == table.to_pylist()[0]
     # Suspended inside a row group: its admitted pages and the pending row.
     assert reader.buffered_bytes > 0 and reader.retained_bytes > reader.buffered_bytes
-    assert reader.pending_inline_bytes > 0
+    # The pending shell is distinct; its native body is already in the source
+    # decoder holding and must not be charged as another inline Python copy.
+    from demiflow.execution.contracts.dataflow import BufferRowRef
+    assert type(first.inline) is BufferRowRef
+    assert reader.pending_inline_bytes == 0
+    assert reader.buffered_bytes >= first.inline.block.resident_bytes > 0
     reader.close()
     assert reader.buffered_bytes == 0 and reader.retained_bytes == 0
+    assert thaw_record_value(first.inline) == table.to_pylist()[0]
     reader.close()
 
 

@@ -34,7 +34,7 @@ def chunk_restore_format_bound(contribution, source_frontier, *, work, bounds):
     from .record_codec import _json_shape, metadata_structure_bound
     _validate(contribution, source_frontier, work)
     def frame(value, kind):
-        payload = _project_payload(value, kind)
+        payload = _project_payload(value, kind, bounds=bounds)
         return dict(schema=_frame_schema(kind, payload), type=kind, payload=payload)
     value = dict(schema=SCHEMA, contribution=frame(contribution, 'CutContribution'),
         source_frontier=None if source_frontier is None else frame(source_frontier, 'ChunkFrontier'))

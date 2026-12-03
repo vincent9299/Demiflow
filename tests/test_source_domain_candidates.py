@@ -1,4 +1,5 @@
 """Source access constrains every fresh candidate before final placement."""
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ from demiflow.planning.dataflow_place import compile_physical_dataflow
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 from test_runtime_v3_codec_profile_groups import request
 from test_runtime_v3_p import _constants, _host as original_host
+from test_runtime_v3_e import ResourceObservations
 
 
 def _driver_splits(snapshots):
@@ -30,16 +32,18 @@ def _host(name='host', *, memory=4096 * 2**20):
 def capture(dataset, *, fusion=True):
     policy, bounds = resolve_runtime_policy({'max_active_workers': 1, 'fusion': fusion},
         {'memory_bytes': 2**20, 'max_row_bytes': 8192, 'max_batch_bytes': 24576}, provider='local')
-    graph = lower_action(request(dataset), bounds=bounds).graph
+    graph = lower_action(request(dataset), bounds=bounds, inputs=CompileInputs()).graph
     snapshots = tuple(SourceSnapshot(occ, 'range', {'independent_completion': True}, True, 'seek', None)
                       for occ in graph.sources)
     return graph, snapshots, policy, bounds
 
 
 def compile_and_place(graph, snapshots, policy, bounds, hosts, domains):
-    selected = compile_physical_dataflow(graph, snapshots, _driver_splits(snapshots), policy=policy, bounds=bounds,
+    splits = tuple(replace(split, required_domain=domains.get(split.source_id, split.required_domain))
+                   for split in _driver_splits(snapshots))
+    selected = compile_physical_dataflow(graph, snapshots, splits, policy=policy, bounds=bounds,
         hosts=hosts, constants_ref=_constants(), source_domains=domains)
-    scheduler = DataflowScheduler(selected, resources=SimpleNamespace(), hosts=hosts,
+    scheduler = DataflowScheduler(selected, action_id=graph.action_id, resources=ResourceObservations(), hosts=hosts,
                                   source_domains=domains)
     stages = {stage.stage_id: stage for stage in selected.stages}
     placements = {}

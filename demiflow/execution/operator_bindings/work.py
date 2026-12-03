@@ -22,6 +22,8 @@ class OperatorAdapter:
     detach: Callable | None = None
     rebind: Callable | None = None
     admits: Callable | None = None
+    finish: Callable | None = None
+    restore_finish: Callable | None = None
 
 
 _DEFAULT_ADAPTER = OperatorAdapter()
@@ -40,9 +42,14 @@ def bind_explicit_resources(declaration, *, spec, services, occurrence):
 
 def resolve_operator_adapter(spec: KernelSpec) -> OperatorAdapter:
     """Resolve the trusted lifecycle implementation for this sealed adapter."""
-    from demiflow.execution.contracts.dataflow_kinds import PROMPT_WORK_ADAPTER, binding_adapter_for
+    from demiflow.execution.contracts.dataflow_kinds import (
+        PROMPT_WORK_ADAPTER, binding_adapter_for, permits_execution_adapter,
+    )
 
     adapter = spec.configuration.get('binding_adapter')
+    if not permits_execution_adapter(spec.kind, adapter, row_local=False):
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        raise DataflowError('INVALID_CONTRACT', 'Unknown sealed operator adapter or version')
     prompt = binding_adapter_for('prompt', PROMPT_WORK_ADAPTER)
     if adapter == prompt:
         from demiflow.execution.operator_bindings.dataflow_model_journal import (
@@ -50,6 +57,15 @@ def resolve_operator_adapter(spec: KernelSpec) -> OperatorAdapter:
         )
         from demiflow.execution.operator_bindings.dataflow_model_factory import prompt_residency_declared
         return OperatorAdapter(detach_prompt_work, rebind_prompt_work, prompt_residency_declared)
+    if spec.kind == 'embedding' and adapter == binding_adapter_for('embedding', 'detachable_http'):
+        from demiflow.execution.operator_bindings.dataflow_model_journal import (
+            detach_embedding_work, rebind_embedding_work,
+        )
+        from demiflow.execution.operator_bindings.dataflow_model_factory import embedding_residency_declared
+        return OperatorAdapter(detach_embedding_work, rebind_embedding_work, embedding_residency_declared)
+    if spec.kind == 'WriteOp':
+        from demiflow.execution.kernels.dataflow import finish_kernel, restore_finish_cursor
+        return OperatorAdapter(finish=finish_kernel, restore_finish=restore_finish_cursor)
     return _DEFAULT_ADAPTER
 
 
@@ -81,7 +97,8 @@ def bind_invocation(target, *, record_ids: tuple[str, ...], ordinal: int) -> Non
 
 async def detach_work(target, *, adapter: OperatorAdapter, deadline: float):
     """Run the declared work cleanup on the original actor loop."""
-    await adapter.detach(target, deadline=deadline)
+    if adapter.detach is not None:
+        await adapter.detach(target, deadline=deadline)
 
 
 def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeServices,
@@ -114,6 +131,13 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
     if type(instance) is WriteSelection:
         instance.bind_state(state_binding(), services.bounds.max_state_bytes)
 
+    from demiflow.objects import ReadLocalObject
+    if type(instance) is ReadLocalObject and instance.store is not None:
+        from demiflow.execution.storage.owned_content import bind_external_content
+        instance._external_make_reference = bind_external_content(instance.store,
+            spec=spec, services=services, occurrence=occurrence)
+        instance._external_check_stop = services.check_stop
+
     from demiflow.collect.document_receipts import ReadDocumentReceipt
     if type(instance) is ReadDocumentReceipt:
         instance.bind_materials(store=services.store, bounds=services.bounds,
@@ -134,11 +158,31 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
         instance.bind_checkpoint_cache(record_identity(cache_identity),
             snapshot_function=state.snapshot_function, restore_function=state.restore_function,
             snapshot_instance=state.snapshot_instance, restore_instance=state.restore_instance,
-            program_digest=services.programs[spec.configuration.get('program') or spec.implementation_ref.key].digest)
+            program_digest=services.programs[spec.configuration.get('program') or spec.implementation_ref.key].digest,
+            model_identity=_cache_model_identity(spec, services=services, occurrence=occurrence))
         from demiflow.execution.operator_bindings.dataflow_models import bind_cached_model_services
 
         bind_cached_model_services(instance.fn, services=services, node_id=occurrence)
     return instance
+
+
+
+def _cache_model_identity(spec, *, services, occurrence):
+    """Use the already admitted assignment selector, never a model URI."""
+    if 'predict_step' not in spec.configuration:
+        return None
+    from collections.abc import Mapping
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    bindings = services.assignment.model_bindings
+    model = bindings.get(occurrence) if isinstance(bindings, Mapping) else None
+    program = services.programs[spec.configuration.get('program') or spec.implementation_ref.key]
+    if (not isinstance(model, Mapping) or model.get('step') != spec.configuration['predict_step']
+            or model.get('predictor_digest') != program.digest):
+        raise DataflowError('FENCED', 'Cache model differs from the original sealed predictor selection')
+    required = ('manifest_digest', 'step', 'predictor_digest')
+    if not all(key in model for key in required):
+        raise DataflowError('FENCED', 'Cache model has no original fixed manifest identity')
+    return {key: model[key] for key in required}
 
 
 def bind_driver_services(nodes, *, action_id, limits, bind_request_budgets, request_workspace,

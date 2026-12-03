@@ -59,7 +59,7 @@ class ChunkOutput:
         result = self._held + (self._blocks.retained_bytes if self._blocks is not None else 0)
         if self._sealed is not None:
             root = self._sealed['root_ref']
-            result += metadata_bytes(_project_payload(root, type(root).__name__)) + 256
+            result += metadata_bytes(_project_payload(root, type(root).__name__, bounds=self.runner.bounds)) + 256
         return result
 
     def append(self, record):
@@ -275,14 +275,15 @@ def capture_chunk_completion(runner, *, reason):
     channels = {} if terminal else {output.spec.channel_id: output.seal()}
     sinks = runner._terminal_manifests(final=False, retained=(work.chunk,)) if terminal else {}
     lease = assignment.lease
-    completion = WorkCompletion(schema='demiflow.work_completion.v1', run_id=assignment.run_id,
+    completion = WorkCompletion(schema='demiflow.work_completion.v3', run_id=assignment.run_id,
         action_id=assignment.action_id, attempt=assignment.attempt, fence=assignment.fence,
         plan_id=assignment.plan_id, plan_revision=assignment.plan_revision, stage_id=work.stage_id,
         partition_id=work.partition_id, work_id=work.work_id,
         participant_id=compute_participant_id(work.stage_id, work.partition_id, work_id=work.work_id),
         allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=epoch,
         sources=(), operator_states={}, channels=channels, buffers=(), effects=(),
-        sinks=sinks, completion_reason=reason, chunk=work.chunk)
+        sinks=sinks, completion_reason=reason, chunk=work.chunk,
+        source_window_usage=runner._source_window.freeze())
     raw = encode_wire(completion, type_name='WorkCompletion', bounds=runner.bounds)
     if len(raw) > policy.max_chunk_metadata_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Chunk completion exceeds its original metadata proof')

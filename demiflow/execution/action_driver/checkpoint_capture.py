@@ -1,7 +1,7 @@
 """One driver cut's bounded control routing on the original Worker endpoints."""
 import time
 
-from ..contracts.checkpoint_control import (checkpoint_capture_command, decode_checkpoint_captured,
+from ..contracts.checkpoint_control import (checkpoint_capture_command,
                                           decode_checkpoint_saved, decode_checkpoint_completed)
 from ..contracts.dataflow import ArtifactRef, thaw_json
 from ..contracts.dataflow_codec import artifact_reference_fields, compute_participant_id
@@ -26,16 +26,20 @@ def downstream_stage_order(graph, physical, stage_ids):
 
 class CaptureRound:
     """Only volatile orchestration; 13/15 still own registration and publication."""
-    def __init__(self, execution, works, owners, *, completed=None, residency=None, chunk_frontiers=None):
+    def __init__(self, execution, works, owners, *, completed=None, residency=None, chunk_frontiers=None, final=False):
         self.execution = execution
+        execution._freeze_capture_progress()
         self.chunk = chunk_frontiers is not None
         completed = completed or {}
         self.registrations, self.captured, self.saved, self.released = {}, {}, set(), set()
         self.boundary_digests = {}
         self.completed = {}
+        self.inline_completed = {}
+        self.saver_requests = {}
         self.completion_frontiers = dict(getattr(execution._restore_image, 'completed_work', {}))
         self.completion_frontiers.update(completed)
         self.sent = set()
+        self.registered = set()
         self.anchor_by_work, self.groups = {}, {}
         self.work_order = self._downstream_first(works)
         from ..exchange.streams import exchange_stream_targets
@@ -56,7 +60,7 @@ class CaptureRound:
             inherited = execution._checkpoint.confirmed_chunk_sources(works, chunk_frontiers)
             for work, owner, value in inherited:
                 global_works[work.work_id], global_owners[work.work_id] = work, owner
-        self.cut = execution._checkpoint.begin(final=False, residency=residency,
+        self.cut = execution._checkpoint.begin(final=final, residency=residency,
             participants=tuple(participant(w) for w in global_works.values()),
             work_specs=global_works, work_assignments=global_owners, completed_work={},
             chunk_frontiers=chunk_frontiers or {}, handoff_completions=handoffs if self.chunk else {},
@@ -76,22 +80,67 @@ class CaptureRound:
             if self.chunk and len(active) > 1:
                 raise DataflowError('FENCED', 'One capture unit has multiple active original works')
             anchor = active[0] if active else work_id
-            registration = execution._checkpoint.register_capture(self.cut.cut_id,
-                logical_unit=(work.stage_id, work.partition_id), works=members,
-                assignments={key: owners[key] for key in members},
-                completed={key: completed[key] for key in members if key in completed})
             self.groups[anchor] = tuple(members)
             for key in members:
                 self.anchor_by_work[key] = anchor
-                self.registrations[key] = registration
-            for key in members:
-                if key in completed and type(completed[key]) is ArtifactRef:
-                    value = execution._checkpoint.contribute_completion(self.cut.cut_id, completed[key])
-                    execution._contributions[value.participant_id] = value
-                    # Reliable output already has an actual producer handoff.
-                    # No saver/receipt is invented for this completed member.
-                    self.saved.add(key)
-                    self.released.add(key)
+
+    def _register(self, anchor):
+        """Freeze this unit only when its downstream boundary is available."""
+        if anchor in self.registered:
+            return
+        e = self.execution
+        members = {key: e._works[key] for key in self.groups[anchor]}
+        completed, assignments = {}, {}
+        for key, work in members.items():
+            item = e._pending_completions.get(key)
+            if item is not None:
+                completed[key] = item['ref'] if type(item['ref']) is ArtifactRef else item['completion']
+                continue
+            owner = e._phase_work_assignments.get(key)
+            if owner is None or not e._owns_current_work(e._current_work_endpoints(), key, owner):
+                raise DataflowError('FENCED', 'Local capture lost its actual original work owner')
+            assignments[key] = owner
+        work = members[anchor]
+        context = {}
+        if self.chunk:
+            from .chunk_domains import capture_frontiers
+            domains = {domain for domain, state in e._chunk_domains.items()
+                       if work.stage_id in state['stages']}
+            if len(domains) != 1:
+                raise DataflowError('FENCED', 'Chunk capture unit lacks its unique sealed domain')
+            frontiers = {domain: frontier for domain, frontier in capture_frontiers(e).items()
+                         if domain in domains}
+            domain_works = {key: value for key, value in e._works.items()
+                if key in e._phase_work_assignments and any(
+                    value.stage_id in e._chunk_domains[domain]['stages'] for domain in domains)}
+            handoffs = e._checkpoint.confirmed_chunk_handoffs(domain_works, frontiers)
+            handoffs.update({key: item['ref'] if type(item['ref']) is ArtifactRef else item['completion']
+                for key, item in e._pending_completions.items() if key in domain_works})
+            # The coordinator fixes only the fields owned by this sealed unit.
+            # A later source admission cannot replace an earlier terminal head;
+            # the returned request keeps its original immutable readonly context.
+            context = dict(chunk_frontiers=frontiers, handoff_completions=handoffs)
+        registration = e._checkpoint.register_capture(self.cut.cut_id,
+            logical_unit=(work.stage_id, work.partition_id), works=members,
+            assignments=assignments, completed=completed, **context)
+        # 13 returns the immutable original local request. Its members never
+        # mutate after this admission even if the same physical shell is reused.
+        for key in members:
+            self.registrations[key] = registration
+        self.registered.add(anchor)
+        for key, ref in completed.items():
+            if type(ref) is not ArtifactRef or self.chunk and members[key].chunk is None:
+                # A durable source EOF descriptor does not save its live W
+                # bodies. The same registered driver saver still owns them.
+                self.inline_completed[key] = e._pending_completions[key]['completion']
+                continue
+            value = e._checkpoint.contribute_completion(self.cut.cut_id, ref)
+            e._contributions[value.participant_id] = value
+            self.completion_frontiers[key] = ref
+            self.saved.add(key)
+            self.released.add(key)
+            for receiver in self.captured:
+                self._forward(receiver, key)
 
     def _downstream_first(self, works):
         graph, physical = self.execution._graph, self.execution._physical
@@ -100,8 +149,12 @@ class CaptureRound:
 
     def advance(self):
         e = self.execution
+        if e._cancelled or e._publication_stopping:
+            return  # Late original receipts must not admit another local save.
         for work_id, event in self.completed.items():
             if work_id in self.saved:
+                if work_id not in self.released:
+                    self._release_completed_capture(work_id)
                 continue
             item = e._pending_completions.get(work_id)
             if item is None:
@@ -109,24 +162,38 @@ class CaptureRound:
             ref = decode_checkpoint_completed(event, bounds=e._bounds)
             if item['ref'] != ref:
                 raise DataflowError('FENCED', 'Unused capture differs from original adopted work completion')
+            if type(ref) is str or self.chunk and e._works[work_id].chunk is None:
+                if work_id not in self.saver_requests:
+                    request = e._checkpoint.bind_completed_capture(event, completion=item['completion'])
+                    self.saver_requests[work_id] = request
+                    self.inline_completed[work_id] = item['completion']
+                continue  # The original single driver saver below owns material.
             value = e._checkpoint.contribute_completed_capture(event)
             e._contributions[value.participant_id] = value
-            e._endpoints[event.allocation_id].acknowledge_completed_capture(event, completion_ref=ref)
             self.saved.add(work_id)
-            self.released.add(work_id)
             self.completion_frontiers[work_id] = ref
-            e._send_completion_accepted(work_id)
+            self._release_completed_capture(work_id)
             for receiver_id in self.captured:
                 self._forward(receiver_id, work_id)
         for work_id in self.groups:
             members = self.groups[work_id]
             dependencies = set().union(*(self.downstream[key] for key in members))
-            if (work_id in self.captured or work_id in self.saved or work_id in self.sent
-                    or not dependencies <= self.captured.keys() | self.saved):
+            if not dependencies <= self.captured.keys() | self.saved:
+                continue
+            self._register(work_id)
+            for key in members:
+                if key in self.inline_completed and key not in self.saved:
+                    e._start_completed_save(self.registrations[key], self.inline_completed[key],
+                        saver_request=self.saver_requests.get(key))
+            if any(key in self.inline_completed and key not in self.saved for key in members):
+                continue
+            if set(members) <= self.saved:
+                continue
+            if work_id in self.captured or work_id in self.saved or work_id in self.sent:
                 continue
             if work_id not in self.sent:
                 registration = self.registrations[work_id]
-                allocation, _, epoch = self.cut.work_assignments[work_id]
+                allocation, _, epoch = registration.request.work_assignments[work_id]
                 deadline = max(1, int((e._checkpoint_deadline - time.monotonic()) * 1000))
                 e._endpoints[allocation].request_capture(checkpoint_capture_command(registration.request,
                     capture_id=registration.capture_id, role='business', work_id=work_id,
@@ -136,6 +203,29 @@ class CaptureRound:
             # control turn. Only a real downstream capture blocks its producer;
             # an unrelated slow capture or background save is not a barrier.
 
+    def completed_saved(self, work_id, contribution):
+        """Adopt only the original driver's material save after actual exit."""
+        if (work_id not in self.inline_completed or contribution.work_id != work_id
+                or contribution.cut_id != self.cut.cut_id):
+            raise DataflowError('FENCED', 'Completed material save changed its original local capture')
+        self.execution._contributions[contribution.participant_id] = contribution
+        self.saved.add(work_id)
+        if work_id in self.completed:
+            self._release_completed_capture(work_id)
+        else:
+            self.released.add(work_id)
+
+    def _release_completed_capture(self, work_id):
+        """Retire only the unused original route after 13 adopted its material."""
+        e = self.execution
+        event = self.completed[work_id]
+        ref = decode_checkpoint_completed(event, bounds=e._bounds)
+        if work_id not in self.saved or e._pending_completions[work_id]['ref'] != ref:
+            raise DataflowError('FENCED', 'Capture release lacks its original adopted completion')
+        e._endpoints[event.allocation_id].acknowledge_completed_capture(event, completion_ref=ref)
+        self.released.add(work_id)
+        e._send_completion_accepted(work_id)
+
     def observe(self, event):
         e = self.execution
         registration = self.registrations.get(event.work_id)
@@ -144,14 +234,16 @@ class CaptureRound:
             raise DataflowError('FENCED', 'Checkpoint event differs from the active original capture')
         if event.kind == 'checkpoint_captured':
             if event.work_id in self.captured:
-                facts = decode_checkpoint_captured(event, bounds=e._bounds)
+                facts = e._checkpoint.observe_captured(event)
                 if (facts['output_frontier'] != self.captured[event.work_id]
                         or facts['boundary_digest'] != self.boundary_digests[event.work_id]):
                     raise DataflowError('FENCED', 'Capture changed after its original fixed frontier')
+                e._seal_captured_source_window(event, facts)
                 return
             facts = e._checkpoint.observe_captured(event)
             self.captured[event.work_id] = facts['output_frontier']
             self.boundary_digests[event.work_id] = facts['boundary_digest']
+            e._seal_captured_source_window(event, facts)
             # Both arrival orders are handled. No frontier is inferred from a
             # mutable endpoint, and zero-output producers are sent too.
             for producer_id in self.captured.keys() | self.completion_frontiers.keys():
@@ -235,4 +327,4 @@ class CaptureRound:
 
     @property
     def all_released(self):
-        return self.released == self.registrations.keys()
+        return self.registered == self.groups.keys() and self.released == self.registrations.keys()

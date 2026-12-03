@@ -83,11 +83,11 @@ def test_borrow_original_members_preserves_routes_typed_rows_and_owned_pins(tmp_
         charged=consumed(run)
         objects=set((store.root/store.store_id/'objects').iterdir())
         entries=validate_finite_members(svc,seal,spec,target='c0')
-        port=_SpoolPort('input',svc,4)
+        port=_SpoolPort('input',svc,4, memory_bytes=svc.bounds.max_resident_bytes // 2, allow_spill=False)
         for entry in entries:port.adopt(entry)
         port.finish()
         image=state_codec.dumps(port.snapshot(),max_bytes=svc.bounds.max_state_bytes)
-        restored=_SpoolPort('input',svc,4)
+        restored=_SpoolPort('input',svc,4, memory_bytes=svc.bounds.max_resident_bytes // 2, allow_spill=False)
         restored.restore(state_codec.loads(image,max_bytes=svc.bounds.max_state_bytes))
         result=[dict(r.inline) for r in restored.records()]
         assert result==expected
@@ -110,18 +110,18 @@ def test_old_owned_prefix_and_pending_snapshot_remain_readable_in_order(tmp_path
     with store_fixture(tmp_path) as (_,store,_):
         svc,spec=fixture(store)
         seal,_,expected=make_seal(svc,spec)
-        port=_SpoolPort('input',svc,4)
+        port=_SpoolPort('input',svc,4, memory_bytes=svc.bounds.max_resident_bytes // 2, allow_spill=False)
         old={'refs':[],'pending':[record({'prefix':1})], 'eoi':False,'count':1,'bytes':0}
         port.restore(old)
         for entry in validate_finite_members(svc,seal,spec,target='c0'):port.adopt(entry)
         port.push(record({'suffix':1}));port.finish()
         image=port.snapshot()
-        restored=_SpoolPort('input',svc,4);restored.restore(image)
+        restored=_SpoolPort('input',svc,4, memory_bytes=svc.bounds.max_resident_bytes // 2, allow_spill=False);restored.restore(image)
         assert [dict(r.inline) for r in restored.records()]==[{'prefix':1},*expected,{'suffix':1}]
         assert len(image['refs'])==2 and len(image['borrowed'])==2
         assert all(x['position']==1 for x in image['borrowed'])
         for key,value in [('count',0),('borrowed',image['borrowed']*2)]:
-            with pytest.raises(DataflowError):_SpoolPort('input',svc,4).restore({**image,key:value})
+            with pytest.raises(DataflowError):_SpoolPort('input',svc,4, memory_bytes=svc.bounds.max_resident_bytes // 2, allow_spill=False).restore({**image,key:value})
 
 
 @pytest.mark.parametrize('routing', ['forward', 'rebalance', 'broadcast', 'hash', 'target'])
@@ -229,7 +229,7 @@ def test_external_row_and_empty_member_keep_original_payload_and_bounds(tmp_path
         seal=seal_scope(spec.scope_id,(ProducerCompletion('p0',0,'succeeded',0,ref),
             ProducerCompletion('p1',0,'succeeded',-1,empty)),store=store)
         entries=validate_finite_members(svc,seal,spec,target='c0')
-        port=_SpoolPort('input',svc,4)
+        port=_SpoolPort('input',svc,4, memory_bytes=svc.bounds.max_resident_bytes // 2, allow_spill=False)
         for entry in entries:port.adopt(entry)
         port.finish()
         assert [_materialize_row(r, store=svc.store, bounds=svc.bounds, assignment=getattr(svc, 'assignment', None)) for r in port.records()]==[row]

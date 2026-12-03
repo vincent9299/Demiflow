@@ -352,6 +352,26 @@ def storage_binding():
                 logical_units=[dict(unit_id=unit, stage_id='stage-1', partition_id='partition-1')])
 
 
+def test_ordinary_cut_purpose_does_not_mint_a_planned_reservation():
+    original = storage_binding()
+    ordinary = {**original, 'schema': 'demiflow.checkpoint_storage.v2', 'reserved_bytes': None}
+    frozen = contract.decode_checkpoint_storage_binding(ordinary, bounds=BOUNDS)
+    assert frozen['reserved_bytes'] is None
+    assert frozen['logical_units'][0]['unit_id'] == original['logical_units'][0]['unit_id']
+    assert contract.decode_checkpoint_storage_binding(original, bounds=BOUNDS)['reserved_bytes'] == 1024
+    for invalid in (
+        {**original, 'reserved_bytes': None},
+        {**ordinary, 'reserved_bytes': 0},
+        {**ordinary, 'reserved_bytes': 1024},
+        {**ordinary, 'reserved_bytes': False},
+        {**ordinary, 'logical_units': []},
+        {**ordinary, 'authorization': True},
+        {**ordinary, 'schema': 'demiflow.checkpoint_storage.v3'},
+    ):
+        with pytest.raises(DataflowError):
+            contract.decode_checkpoint_storage_binding(invalid, bounds=BOUNDS)
+
+
 def capture_binding(*, inline=False):
     root = storage_binding()
     done = completion()

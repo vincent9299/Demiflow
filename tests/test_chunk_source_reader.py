@@ -32,7 +32,7 @@ def memory_source(count, *, rows=2, window=2):
         ('local_ref',), ('records',)))
     services = SimpleNamespace(store=None, bounds=bounds, assignment=None, work=None,
         assignment_epoch=1, check_stop=lambda: None, clock_ms=lambda: 0,
-        programs={source: SimpleNamespace(value=RangeSource(count))})
+        programs={source: SimpleNamespace(value=RangeSource(count))}, host_source_domains=('local',))
     def put(data, **kwargs):
         return peer.put(data, carriers=('local_ref',), deadline_ms=1000, **kwargs)
     reader = open_source_reader(snapshot, split, cursor=None, services=services,
@@ -166,7 +166,8 @@ def test_durable_source_first_write_uses_original_scope_and_complete_ready(tmp_p
             stages=(stage,), lease=SimpleNamespace(allocation_id=binding[0], boot_id=binding[1]))
         services = SimpleNamespace(store=store, journal=BoundWork(), bounds=ex._bounds, assignment=assignment, work=work,
             assignment_epoch=1, clock_ms=lambda: 0, check_stop=lambda: None,
-            programs={snapshot.source_id: SimpleNamespace(value=RangeSource(8))})
+            programs={snapshot.source_id: SimpleNamespace(value=RangeSource(8))},
+            host_source_domains=next(host.source_domains for host in ex.services.hosts if host.host_id == 'local'))
         reader = open_source_reader(snapshot, split, cursor=None, services=services, chunk_policy=cp)
         try:
             assert reader.reader._services.store._allocation_scope_id == scope
@@ -233,14 +234,17 @@ def test_nonempty_memory_capture_saves_actual_frames_and_restores_without_old_pe
         assert reader.reader._next_sequence == 4  # The saved boundary must stay at 3.
         reader.close()
         peer.close(cancelled=True)  # No live old-attempt transport survives.
-        cursor, building, ready = persist_source_state(captured, store=store, bounds=reader.services.bounds)
+        cursor, building, ready = persist_source_state(captured, store=store, bounds=reader.services.bounds,
+            maximum_material_bytes=reader.services.bounds.max_spill_bytes)  # Component cap; not an actual13 P grant.
         assert cursor.next_sequence == 3 and building.row_count == 1 and len(ready) == 1
         assert type(ready[0].input_ref) is ArtifactRef and type(building.input_ref) is ArtifactRef
         assert ready[0].encoded_bytes > first.encoded_bytes  # Actual frame representation.
-        assert max(ready[0].encoded_bytes, building.encoded_bytes) <= reader.policy.max_input_bytes
+        assert max(ready[0].encoded_bytes, building.encoded_bytes) <= reader.services.bounds.max_spill_bytes
         rows = restore_chunk_records(ready[0], store=store, bounds=reader.services.bounds,
-                                     resident_bytes=reader.policy.max_chunk_resident_bytes)
+            resident_bytes=reader.policy.max_chunk_resident_bytes, retained_bytes=0,
+            policy=reader.policy, snapshot=reader.reader._snapshot, split=reader.split)
         assert [row.inline['id'] for row in rows] == [0, 1]
+        assert sum(row.encoded_bytes for row in rows) == first.encoded_bytes <= reader.policy.max_input_bytes
         raw = encode_wire(ready[0], type_name='WorkChunk', bounds=reader.services.bounds)
         ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_CHUNK_MEDIA)
         services = copy(reader.services)

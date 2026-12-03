@@ -46,6 +46,7 @@ class SampleExporter:
         self._used = fixed
         self._queue, self._groups = deque(), {}
         self._lock, self._wake, self.exited = Lock(), Event(), Event()
+        self._flush_requested = Event()
         self._closing, self.unavailable = False, False
         self._starting = False
         self.thread = Thread(target=owner._drain_samples, name='demiflow-optional-diagnostics', daemon=True)
@@ -114,6 +115,12 @@ class SampleExporter:
         self._wake.set()
         return True
 
+    def request_flush(self):
+        """Coalesce requests in one bit; the caller never performs SQLite I/O."""
+        if not self._closing and not self.exited.is_set():
+            self._flush_requested.set()
+            self._wake.set()
+
     def _consume(self, raw):
         from .run_telemetry import LatencySummary
         for occurrence, category, duration, size, error, epoch in SAMPLE.iter_unpack(raw):
@@ -181,7 +188,8 @@ class SampleExporter:
                         del raw, item
                         with self._lock:
                             self._used -= cost
-                if time.monotonic() >= next_flush:
+                if self._flush_requested.is_set() or time.monotonic() >= next_flush:
+                    self._flush_requested.clear()
                     self._flush()
                     next_flush = time.monotonic() + 1
         except Exception:

@@ -7,13 +7,13 @@ sources keep a stable seek cursor. Identity formulas follow IDENTITY.md §7.
 """
 from __future__ import annotations
 
-from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 
 import hashlib
 import io
 import json
 import os
 import pickle
+import sys
 import tempfile
 from pathlib import Path
 from types import MappingProxyType
@@ -22,9 +22,9 @@ from typing import Any, Mapping
 from demiflow.data.datasource import Datasource
 from demiflow.data.sources import DatasourceSource, FileSource, ItemsSource, IterableSource, LanceSource, MaterializedSource, RangeSource, SourcePlan, SqlSource
 from demiflow.lance.model import LanceScanSpec
-from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds, Record, RuntimeServices, SourceCursor, SourceReader, SourceSnapshot, SourceSplit
+from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds, Record, RuntimePolicy, RuntimeServices, SourceCursor, SourceReader, SourceSnapshot, SourceSplit
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.dataflow import thaw_record_value
+from demiflow.execution.contracts.dataflow import thaw_record_value, CONTROL_INT_MAX
 from demiflow.execution.contracts.recovery_contract import document, identity
 
 _RECORD_MEDIA_TYPE = "application/vnd.demiflow.record.v3"
@@ -148,14 +148,21 @@ def _options_digest(options: Mapping[str, Any]) -> str:
 
 
 def _factory_identity(factory: Any) -> dict[str, Any]:
-    """Bounded code identity for a callable; never pickle a live closure."""
+    """Factory semantic identity through the 06 program identity authority.
+
+    Reuses program_identity.describe (source/code identity, defaults,
+    kwdefaults and closure contents) and its canonical digest. The factory is
+    never called or pickled. A closure over a live handle 06 cannot describe is
+    rejected rather than given a weaker name-only identity.
+    """
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    from demiflow.execution.seal.program_identity import describe
     name = getattr(factory, "__qualname__", None) or getattr(factory, "__name__", None) or type(factory).__name__
-    code = getattr(factory, "__code__", None)
-    if code is None:
-        return {"callable": name}
-    payload = {"name": name, "bytecode": code.co_code.hex(),
-               "consts": [repr(item) for item in code.co_consts], "names": list(code.co_names)}
-    return {"callable": name, "code_digest": hashlib.sha256(document(payload)).hexdigest()}
+    try:
+        described = describe(factory)
+    except RecoveryContractError as exc:
+        raise DataflowError('INVALID_CONTRACT', 'Iterable factory has no stable program identity: ' + str(exc)) from exc
+    return {"callable": name, "identity": identity(["iterable-factory-v2", described])}
 
 
 def verified_materialized_count(source, *, recheck=None):
@@ -175,7 +182,8 @@ def _source_facts(source: SourcePlan) -> dict[str, Any]:
         return {"kind": "ItemsSource", "count": len(source.items),
                 "items_digest": items_fingerprint(source.items)[0]}
     if isinstance(source, RangeSource):
-        return {"kind": "RangeSource", "count": int(source.count)}
+        from .chunk_metadata import source_control_integer
+        return {"kind": "RangeSource", "count": source_control_integer(source.count, 'Range count')}
     if isinstance(source, FileSource):
         return {"kind": "FileSource", "format": source.format,
                 "paths": list(source.paths), "options_digest": _options_digest(source.options)}
@@ -187,11 +195,16 @@ def _source_facts(source: SourcePlan) -> dict[str, Any]:
     if isinstance(source, MaterializedSource):
         # Arrow/pandas/NumPy constructors carry a bounded handle, but their
         # optional SourcePlan row-count hint may be absent. Absence is not EOF.
-        count = source.row_count
+        # A declaration hint cannot truncate an already materialized input.
+        # Reuse the stored owner's existing proof when present; historical
+        # handles without that optional optimization retain their normal read.
+        count = verified_materialized_count(source)
         if count is None:
             count = getattr(source.handle, 'row_count', None)
         if type(count) is not int or count < 0:
             raise DataflowError('INVALID_CONTRACT', 'Materialized source needs a finite row count')
+        if source.row_count is not None and (type(source.row_count) is not int or source.row_count != count):
+            raise DataflowError('INVALID_CONTRACT', 'Materialized row count differs from its original handle')
         return {"kind": "MaterializedSource", "row_count": count,
                 "handle_digest": (_json_digest(source.handle.recovery_reference)
                                   if getattr(source.handle, "recovery_reference", None) is not None
@@ -236,14 +249,28 @@ def _hash_file(stream, *, chunk_bytes, check_stop):
 
 
 def _file_entry(path: str) -> dict[str, Any]:
+    """Hash one regular file on one descriptor, rejecting change while reading.
+
+    The descriptor's version stamp is taken before and after the hash; the
+    path must still name that same file afterwards. Two checks are not an
+    external write lock, but a change observed during the read is refused.
+    """
     resolved = Path(path)
     if not resolved.is_file():
         raise DataflowError("INVALID_CONTRACT", f"source file is missing: {path}")
     with resolved.open("rb") as stream:
+        before = os.fstat(stream.fileno())
         size, digest = _hash_file(stream, chunk_bytes=1024 * 1024, check_stop=None)
-    stat = resolved.stat()
+        after = os.fstat(stream.fileno())
+    try:
+        current = os.stat(resolved)
+    except FileNotFoundError as exc:
+        raise DataflowError("SOURCE_CHANGED", f"source file changed while hashing: {path}") from exc
+    if (_version_stamp(before) != _version_stamp(after) or _version_stamp(after) != _version_stamp(current)
+            or size != after.st_size):
+        raise DataflowError("SOURCE_CHANGED", f"source file changed while hashing: {path}")
     entry = {"path": str(resolved), "size": size, "sha256": digest,
-             "mtime_ns": stat.st_mtime_ns, "inode": stat.st_ino}
+             "mtime_ns": after.st_mtime_ns, "inode": after.st_ino}
     if not resolved.is_absolute():
         entry['read_path'] = str(resolved.absolute())
     return entry
@@ -256,19 +283,86 @@ def _version_stamp(stat):
 class _FixedCsvFile(io.FileIO):
     """Keep parser reads on the descriptor whose contents were verified."""
 
+    _label = 'CSV source file'
+
     def __init__(self, path):
         super().__init__(path, 'rb')
         self._sealed_stat = os.fstat(self.fileno())
 
     def check_version(self):
         if _version_stamp(os.fstat(self.fileno())) != _version_stamp(self._sealed_stat):
-            raise DataflowError('SOURCE_CHANGED', f'CSV source file changed: {self.name}')
+            raise DataflowError('SOURCE_CHANGED', f'{self._label} changed: {self.name}')
 
     def readinto(self, buffer):
         self.check_version()
         count = super().readinto(buffer)
         self.check_version()
         return count
+
+    def read(self, size=-1):
+        # FileIO implements read/readall in C without routing through readinto.
+        # gzip, image and Arrow readers use these entry points directly.
+        self.check_version()
+        value = super().read(size)
+        self.check_version()
+        return value
+
+    def readall(self):
+        self.check_version()
+        value = super().readall()
+        self.check_version()
+        return value
+
+
+class _FixedSourceFile(_FixedCsvFile):
+    """Same-descriptor input for every non-CSV file format."""
+
+    _label = 'source file'
+
+
+def open_verified_file(path, entry, *, chunk, admit, check_stop):
+    """Open one sealed manifest file and prove its content on that same FD.
+
+    The returned unbuffered stream is positioned at 0 and re-checks its version
+    stamp around every read, so a decoder only ever reads the bytes whose size
+    and sha256 were just proven against the snapshot. A single reusable chunk
+    is the only hashing buffer; it is admitted before allocation.
+    """
+    size, digest = entry.get('size'), entry.get('sha256')
+    if type(size) is not int or size < 0 or type(digest) is not str or len(digest) != 64:
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'File manifest entry lacks its fixed size/content identity')
+    try:
+        stream = _FixedSourceFile(path)
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as exc:
+        raise DataflowError('SOURCE_CHANGED', f'source file is missing: {path}') from exc
+    try:
+        if stream._sealed_stat.st_size != size or not os.path.samestat(stream._sealed_stat, os.stat(path)):
+            raise DataflowError('SOURCE_CHANGED', f'source file changed: {path}')
+        admit(chunk + sys.getsizeof(b''))
+        buffer = bytearray(chunk)
+        view = memoryview(buffer)
+        hasher, total = hashlib.sha256(), 0
+        try:
+            while True:
+                check_stop()
+                count = stream.readinto(view)
+                if not count:
+                    break
+                total += count
+                if total > size:
+                    break
+                hasher.update(view[:count])
+        finally:
+            view.release()
+            del buffer
+        if total != size or hasher.hexdigest() != digest:
+            raise DataflowError('SOURCE_CHANGED', f'source file changed: {path}')
+        stream.seek(0)
+        stream.check_version()
+        return stream
+    except BaseException:
+        stream.close()
+        raise
 
 
 class _AuthenticatedCsvInput(io.RawIOBase):
@@ -407,14 +501,26 @@ def _lance_version(source: LanceSource) -> int:
 
 
 def _datasource_kind(datasource: Datasource) -> str:
+    """Classify a custom Datasource; retired queue/delivery adapters are refused.
+
+    D03/D15 removed business queues from the new engine, which never calls
+    Datasource.acknowledge. An adapter overriding it carries a claim/delivery
+    obligation (queue or its history import) the runtime would silently drop,
+    so it is rejected here instead of being read as an ordinary task source.
+    """
+    if type(datasource).acknowledge is not Datasource.acknowledge:
+        raise DataflowError('UNSUPPORTED_CAPABILITY',
+                            'Queue/delivery Datasource adapters are retired; use an ordinary Pipeline source')
     return "task"
 
 
 def snapshot_source(
     source: SourcePlan, *, action: Any, store: Any, bounds: Bounds,
-    source_id: str | None = None, policy=None,
+    policy: RuntimePolicy, source_id: str | None = None,
 ) -> SourceSnapshot:
     """Freeze version/membership with bounded metadata; never list the whole source."""
+    if type(policy) is not RuntimePolicy:
+        raise DataflowError('INVALID_CONTRACT', 'Source snapshot requires its original runtime policy')
     from demiflow.execution.compiler_support.capabilities import validate_source_request_policy
     validate_source_request_policy(getattr(source, 'request_policy', None))
     action_id = getattr(action, "action_id", None)
@@ -426,8 +532,10 @@ def snapshot_source(
     fixed_dataset = declared_fixed_dataset_source(source, bounds=bounds)
     manifest_ref: ArtifactRef | None = None
 
+    from .chunk_metadata import source_control_integer
     if isinstance(source, ItemsSource):
         kind, replay, finite = "ItemsSource", "seek", True
+        source_control_integer(facts['count'], 'Items count')
         immutable = facts
         from demiflow.execution.sources.literal_source import literal_reference, stage_literal
         reference = literal_reference(source, bounds)
@@ -450,6 +558,7 @@ def snapshot_source(
                 entries.append(entry)
         else:
             entries = [_file_entry(path) for path in source.paths]
+        source_control_integer(len(entries), 'File count')
         manifest_ref = _put_manifest(store, {"files": entries}, bounds)
         immutable = {"kind": "FileSource", "format": source.format,
                      "file_count": len(entries), "manifest_digest": manifest_ref.digest,
@@ -471,11 +580,7 @@ def snapshot_source(
         if snapshot_id is not None or keyset:
             raise DataflowError('UNSUPPORTED_CAPABILITY',
                 'SQL snapshot/keyset recovery needs a proven connector; ordinary DB-API has no seek capability')
-        if policy is not None:
-            from demiflow.execution.contracts.dataflow import RuntimePolicy
-            if type(policy) is not RuntimePolicy:
-                raise DataflowError('INVALID_CONTRACT', 'SQL recovery requires the original runtime policy')
-        replay = 'attempt_only' if policy is not None and policy.required_recovery == 'attempt_only' else 'durable_spool'
+        replay = 'attempt_only' if policy.required_recovery == 'attempt_only' else 'durable_spool'
         immutable = {"kind": "SqlSource", "sql": source.sql,
                      "snapshot_id": snapshot_id if isinstance(snapshot_id, str) else None,
                      "keyset": list(keyset) if isinstance(keyset, (list, tuple)) else None,
@@ -484,6 +589,12 @@ def snapshot_source(
         kind, replay, finite = "LanceSource", "seek", True
         version = _lance_version(source)
         immutable = {"kind": "LanceSource", "version": version, "query": source.query.to_dict()}
+        from .lance_key_source import LanceKeySource
+        if type(source) in (LanceSource, LanceKeySource):
+            # This is the concrete reader's closed source-position grammar,
+            # not an inferred width of arbitrary user cursor values.
+            immutable['position_schema'] = ('lance-key-u64-v1' if type(source) is LanceKeySource
+                                            else 'lance-scan-v1')
         if isinstance(source.query, LanceScanSpec):
             from dataclasses import replace
             from demiflow.lance.read import lance_scan_schema
@@ -491,6 +602,7 @@ def snapshot_source(
             immutable[KEY] = encode(lance_scan_schema(replace(source.query, version=version)), bounds=bounds)
     elif isinstance(source, MaterializedSource):
         kind, replay, finite = "MaterializedSource", "seek", True
+        source_control_integer(facts['row_count'], 'Materialized row count')
         immutable = facts
         from demiflow.execution.sources.literal_source import literal_reference, stage_literal
         reference = literal_reference(source, bounds)
@@ -531,9 +643,25 @@ def snapshot_source(
     return snapshot
 
 
+# Engine-managed integer fields of built-in split locators/start cursors.
+# Opaque connector fields (SQL keys, Lance version/fragment ids) are excluded.
+_LOCATOR_COUNTERS = ('start', 'end', 'file_index', 'partition_index', 'task_index', 'task_count',
+                     'planning_parallelism', 'start_position')
+_CURSOR_COUNTERS = ('next', 'index', 'file_index', 'record_index', 'row_offset')
+
+
 def _split(source_id: str, locator: Mapping[str, Any], start_cursor: Mapping[str, Any],
            *, estimated_bytes: int | None, required_domain: str) -> SourceSplit:
+    from .chunk_metadata import source_control_integer
     locator = dict(locator)
+    for name in _LOCATOR_COUNTERS:
+        if name in locator:
+            source_control_integer(locator[name], 'Split locator ' + name)
+    if type(locator.get('partition')) in (int, bool):
+        source_control_integer(locator['partition'], 'Split locator partition')
+    for name in _CURSOR_COUNTERS:
+        if name in start_cursor:
+            source_control_integer(start_cursor[name], 'Split start ' + name)
     return SourceSplit(
         split_id=identity([source_id, locator]), source_id=source_id, locator=locator,
         start_cursor=dict(start_cursor), estimated_bytes=estimated_bytes,
@@ -542,25 +670,34 @@ def _split(source_id: str, locator: Mapping[str, Any], start_cursor: Mapping[str
 
 
 def _partition_ranges(count: int, target_partitions: int) -> list[tuple[int, int]]:
-    if count <= 0:
+    """Half-open ranges covering [0, count); an empty source keeps one range."""
+    from .chunk_metadata import source_control_integer
+    source_control_integer(count, 'Split row count')
+    source_control_integer(target_partitions, 'Split target partitions')
+    if target_partitions < 1:
+        raise DataflowError('INVALID_CONTRACT', 'Split target partitions must be positive')
+    if count == 0:
         return [(0, 0)]
-    parts = max(1, min(target_partitions, count))
-    step = (count + parts - 1) // parts
+    parts = min(target_partitions, count)
+    # Ceiling by quotient/remainder: never forms count + parts - 1.
+    step, remainder = divmod(count, parts)
+    step += bool(remainder)
     return [(start, min(start + step, count)) for start in range(0, count, step)]
 
 
 def plan_source_splits(
     snapshot: SourceSnapshot, source: SourcePlan, *, target_partitions: int, bounds: Bounds,
-    required_domain: str | None = None,
+    required_domain: str,
 ) -> tuple[SourceSplit, ...]:
     """Build bounded splits with stable start cursors; reads stay on the worker."""
-    if isinstance(target_partitions, bool) or not isinstance(target_partitions, int) or target_partitions <= 0:
-        raise DataflowError("INVALID_CONTRACT", "target_partitions must be a positive integer")
+    if (type(target_partitions) is not int or target_partitions <= 0
+            or target_partitions > CONTROL_INT_MAX):
+        raise DataflowError("INVALID_CONTRACT", "target_partitions must be a positive control integer")
     if target_partitions > bounds.max_partitions:
         raise DataflowError("BUDGET_EXCEEDED", "target_partitions exceeds partition budget")
     source_id = snapshot.source_id
     kind = _canonical_kind(snapshot.kind)
-    domain = "local" if required_domain is None else required_domain
+    domain = required_domain
     from demiflow.execution.contracts.recovery_contract import identifier
     identifier(domain)
 
@@ -568,15 +705,17 @@ def plan_source_splits(
         count = snapshot.immutable_identity.get("count")
         if count is None:
             count = snapshot.immutable_identity.get("row_count")
-        if type(count) is not int or count < 0:
+        if type(count) is not int or not 0 <= count <= CONTROL_INT_MAX:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Sealed materialized source has no finite row count')
         splits = []
-        for index, (start, end) in enumerate(_partition_ranges(int(count), target_partitions)):
+        for index, (start, end) in enumerate(_partition_ranges(count, target_partitions)):
             splits.append(_split(source_id, {"partition": index, "start": start, "end": end},
                                  {"index": start}, estimated_bytes=None, required_domain=domain))
         return tuple(splits)
     if kind == "range":
-        count = int(snapshot.immutable_identity["count"])
+        from .chunk_metadata import source_control_integer
+        count = source_control_integer(snapshot.immutable_identity.get("count"), 'Sealed range count',
+                                       history=True)
         splits = []
         for index, (start, end) in enumerate(_partition_ranges(count, target_partitions)):
             splits.append(_split(source_id, {"partition": index, "start": start, "end": end},
@@ -584,6 +723,9 @@ def plan_source_splits(
         return tuple(splits)
     if kind == "file":
         paths = list(source.paths) if isinstance(source, FileSource) else []
+        if (len(paths) > CONTROL_INT_MAX
+                or len(paths) != snapshot.immutable_identity.get('file_count')):
+            raise DataflowError('SOURCE_CHANGED', 'File declaration differs from its sealed file count')
         if not paths:
             return (_split(source_id, {"file_index": 0, "empty": True},
                            {"file_index": 0, "record_index": 0},
@@ -640,14 +782,55 @@ def plan_source_splits(
     raise DataflowError("INVALID_CONTRACT", f"unknown source kind: {kind}")
 
 
+def _source_file_manifest(value, *, bounds):
+    """Validate the original file manifest; filesystem names are not roots."""
+    from demiflow.execution.contracts.record_codec import _digest, _json_shape
+    fields = {'path', 'size', 'sha256', 'mtime_ns', 'inode'}
+    if (type(bounds) is not Bounds or type(value) is not dict or set(value) != {'files'}
+            or type(value['files']) is not list):
+        raise DataflowError('CORRUPT_ARTIFACT', 'source file manifest has an unknown shape')
+    if len(value['files']) > bounds.max_control_bytes:
+        raise DataflowError('BUDGET_EXCEEDED', 'source file manifest exceeds its control budget')
+    for entry in value['files']:
+        if (type(entry) is not dict or set(entry) not in (fields, fields | {'read_path'})
+                or type(entry['path']) is not str or not entry['path']
+                or 'read_path' in entry and (type(entry['read_path']) is not str or not entry['read_path'])
+                or any(type(entry[key]) is not int for key in ('size', 'mtime_ns', 'inode'))
+                or entry['size'] < 0 or entry['inode'] < 0):
+            raise DataflowError('CORRUPT_ARTIFACT', 'source file entry has an unknown shape')
+        _digest(entry['sha256'], 'Source file digest')
+    _json_shape(value, bounds.max_control_bytes)
+    return value
+
+
+def source_manifest_material_refs(value, *, bounds):
+    """Project only the original source-owned material fields for module 14."""
+    from .literal_source import SCHEMA, literal_manifest_root
+    if type(value) is dict and value.get('schema') == SCHEMA:
+        return (literal_manifest_root(value, bounds=bounds),)
+    _source_file_manifest(value, bounds=bounds)
+    return ()
+
+
 def _read_source_manifest(snapshot, *, store, bounds):
+    """One complete store read; the 14 store verifies size/digest to EOF.
+
+    No separate inspect precedes it and the same bytes are not hashed again.
+    The length is still bound by its reference and the control ceiling.
+    """
     ref = snapshot.manifest_ref
-    if ref is None or not store.inspect(ref):
+    if ref is None:
         raise DataflowError("SOURCE_CHANGED", "source manifest artifact is unavailable")
-    raw = b"".join(store.read(ref, max_bytes=bounds.max_control_bytes))
-    if hashlib.sha256(raw).hexdigest() != ref.digest:
-        raise DataflowError("CORRUPT_ARTIFACT", "source manifest digest mismatch")
-    return json.loads(raw.decode("utf-8"))
+    if ref.size_bytes > bounds.max_control_bytes:
+        raise DataflowError("BUDGET_EXCEEDED", "source manifest exceeds max_control_bytes")
+    try:
+        raw = b"".join(store.read(ref, max_bytes=bounds.max_control_bytes))
+    except (KeyError, FileNotFoundError) as exc:
+        raise DataflowError("SOURCE_CHANGED", "source manifest artifact is unavailable") from exc
+    if len(raw) != ref.size_bytes:
+        raise DataflowError("CORRUPT_ARTIFACT", "source manifest size mismatch")
+    value = json.loads(raw.decode("utf-8"))
+    return _source_file_manifest(value, bounds=bounds) if snapshot.kind == 'file' else value
 
 
 def open_csv_split(snapshot, plan, *, index, empty, services):
@@ -693,8 +876,12 @@ def open_csv_split(snapshot, plan, *, index, empty, services):
         raise
 
 
-def verify_source_snapshot(snapshot: SourceSnapshot, *, store: Any, bounds: Bounds) -> None:
-    """Validate fixed version/membership/config digest and readable domain before recovery."""
+def verify_source_snapshot(snapshot: SourceSnapshot, split: SourceSplit, *, store: Any, bounds: Bounds) -> None:
+    """Validate the fixed version/config and only the given split's read range.
+
+    File content is re-proven only for files inside ``split``; unrelated files
+    of the source are never re-hashed by a worker.
+    """
     if not isinstance(snapshot.source_id, str) or len(snapshot.source_id) != 64:
         raise DataflowError("INVALID_CONTRACT", "snapshot source_id is not a sha256 hex identity")
     if snapshot.replay not in _REPLAY_KINDS:
@@ -718,16 +905,31 @@ def verify_source_snapshot(snapshot: SourceSnapshot, *, store: Any, bounds: Boun
         if snapshot.manifest_ref.media_type != MEDIA:
             raise DataflowError('CORRUPT_ARTIFACT', 'literal source manifest media differs')
         return
+    if type(split) is not SourceSplit or split.source_id != snapshot.source_id:
+        raise DataflowError("INVALID_CONTRACT", "source verification requires this snapshot's split")
     if snapshot.manifest_ref is not None:
         manifest = _read_source_manifest(snapshot, store=store, bounds=bounds)
         if kind == "file":
             expected = snapshot.immutable_identity.get("manifest_digest")
             if expected != snapshot.manifest_ref.digest:
                 raise DataflowError("SOURCE_CHANGED", "source manifest binding changed")
-            for entry in manifest.get("files", []):
-                current = _file_entry(entry.get("read_path", entry["path"]))
-                if current["sha256"] != entry["sha256"] or current["size"] != entry["size"]:
-                    raise DataflowError("SOURCE_CHANGED", f"source file changed: {entry['path']}")
+            files = manifest.get("files")
+            if type(files) is not list or len(files) != snapshot.immutable_identity.get("file_count"):
+                raise DataflowError("SOURCE_CHANGED", "source manifest membership changed")
+            from .chunk_metadata import source_control_integer
+            if split.locator.get('empty', False) is True:
+                selected = ()
+            else:
+                index = source_control_integer(split.locator.get('file_index', 0), 'File split ordinal',
+                                               history=True)
+                if not index < len(files):
+                    raise DataflowError("INCOMPATIBLE_HISTORY", "file split lies outside its sealed manifest")
+                selected = (files[index],)
+            for entry in selected:
+                stream = open_verified_file(entry.get("read_path", entry["path"]), entry,
+                    chunk=max(1, min(1 << 20, bounds.max_row_bytes)), admit=lambda peak: None,
+                    check_stop=lambda: None)
+                stream.close()
     if kind == "lance":
         from demiflow.lance.storage import open_lance_dataset
 
@@ -781,6 +983,16 @@ def open_source_reader(
     program = services.programs.get(snapshot.source_id)
     if program is not None:
         validate_source_request_policy(getattr(program.value, 'request_policy', None))
+    # These are the actual host facts carried from08 through09, independently
+    # of the requested split. Check before verification, chunk restore reads,
+    # decoder construction or any source/store access.
+    if split.source_id != snapshot.source_id:
+        raise DataflowError("INVALID_CONTRACT", "split belongs to another source")
+    if split.split_id != identity([snapshot.source_id, thaw_record_value(split.locator)]):
+        raise DataflowError("INVALID_CONTRACT", "split_id does not match its locator")
+    domains = getattr(services, 'host_source_domains', None)
+    if type(domains) is not tuple or split.required_domain not in domains:
+        raise DataflowError('FENCED', 'Actual worker host lacks the fixed source access domain')
     if chunk_policy is not None:
         from .chunk_reader import validate_chunk_source_open
         validate_chunk_source_open(snapshot, split, chunk_policy, bounds=services.bounds,
@@ -788,15 +1000,12 @@ def open_source_reader(
             restored_window=restored_window, restore_frontier=restore_frontier, building=building,
             cursor=cursor, store=services.store)
 
-    # CSV's FileReader verifies the manifest and its assigned file once. A
-    # worker opening a single split need not hash every file in the source.
+    # Every FileReader verifies the manifest binding and proves its assigned
+    # file's content on the very descriptor it then reads, under this work's
+    # grant; a worker opening one split never re-hashes unrelated files.
     reader_kind = _canonical_kind(snapshot.kind)
-    if reader_kind != 'file' or snapshot.immutable_identity.get('format') != 'csv':
-        verify_source_snapshot(snapshot, store=services.store, bounds=services.bounds)
-    if split.source_id != snapshot.source_id:
-        raise DataflowError("INVALID_CONTRACT", "split belongs to another source")
-    if split.split_id != identity([snapshot.source_id, thaw_record_value(split.locator)]):
-        raise DataflowError("INVALID_CONTRACT", "split_id does not match its locator")
+    if reader_kind != 'file':
+        verify_source_snapshot(snapshot, split, store=services.store, bounds=services.bounds)
     registry = source_registry()
     # Snapshot versions preserve their original class-name kind. The registry
     # names reader capabilities; translate only this closed vocabulary.
@@ -848,17 +1057,3 @@ __all__ = [
     "snapshot_source", "plan_source_splits", "open_source_reader",
     "verify_source_snapshot", "spool_record",
 ]
-
-
-def file_source_contents(source):
-    files = []
-    for raw in source.paths:
-        path = Path(raw)
-        if not path.is_file() or path.is_symlink():
-            raise RecoveryContractError("File source needs a fixed native file manifest")
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
-        files.append({"path": str(path.absolute()), "sha256": digest.hexdigest()})
-    return files

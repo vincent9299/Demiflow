@@ -23,8 +23,9 @@ A key reaches a node from exactly one of these writers, in the order they run:
 
 ``configuration_findings`` and ``report_configuration`` remain report-only
 diagnostic APIs. New compilation also rejects the explicitly qualified rules
-below, through the same scan. Other findings still warn. Budget probes and the
-two historical declaration rechecks only report; sealed graphs are not checked
+below, through the same scan. Static schema compilation enforces these same
+structural rules. Other findings still warn. The two historical declaration
+rechecks only report; sealed graphs are not checked
 retroactively. Purpose is an internal call-site token, never a DTO/config field.
 
 The key names owned by other modules (``publication_workspace``,
@@ -50,9 +51,10 @@ STAGES = ('capture', 'graph', 'budget', 'final')
 # Qualified by fixed compiler corpus and seven read-only real pipeline entry
 # captures. These are specific rules, not a default rejection of every present
 # or future 'invariant' category. The shape predicates remain in COMPILER_KEYS.
-_REJECT_BINDINGS = frozenset({'occurrence_binding', 'program_binding', 'terminal_kind'})
+_REJECT_BINDINGS = frozenset({'occurrence_binding', 'program_binding', 'terminal_kind',
+                              'external_content_binding'})
 _REJECT_SHAPES = frozenset({'actor_binding_version', 'occurrence_id', 'program',
-    'fixed_dataset_source', 'local_read_roots', 'publication_workspace', 'row_result', 'task_batch_rows', 'task_group', 'task_origin', 'terminal_memory'})
+    'fixed_dataset_source', 'local_read_roots', 'external_content_stores', 'publication_workspace', 'row_result', 'task_batch_rows', 'task_group', 'task_origin', 'terminal_memory'})
 _NEW = object()
 _HISTORY_REVALIDATION = object()
 _SCHEMA_ONLY = object()
@@ -165,7 +167,6 @@ PREDICTION_KEYS = {key.name: key for key in (
     _key('predict_parameters', 'lowering', _mapping, 'effective predictor parameters'),
     _key('predict_input_schema', 'lowering', _mapping, 'required holdout columns and types'),
     _key('predict_output_schema', 'lowering', _mapping, 'the columns and types emitted by the predictor'),
-    _key('predict_output_cardinality', 'lowering', lambda v: v in ('one_to_one', 'arbitrary'), 'sealed model row correspondence capability'),
     _key('predict_model_format', 'lowering', _text, 'model format accepted by the predictor'),
 )}
 
@@ -193,6 +194,33 @@ def _explicit_request_resources(value):
             and len(value['policy_refs']) <= value['count'] <= 32)
 
 
+def _external_content_stores(value):
+    # The first actual native adapter owns exactly one closed local store.
+    # Its provider validates identity; paths alone confer no material authority.
+    from demiflow.objects import validate_external_content_declaration
+    if type(value) not in (list, tuple) or len(value) != 1:
+        return False
+    try:
+        validate_external_content_declaration(value[0])
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _write_native_options(value):
+    """Check the original closed resource declaration projected by WriteOp."""
+    if value is None:
+        return True
+    from ..data.native_options import NativeOptions, resource_only_options
+    if not _mapping(value) or set(value) != {field.name for field in fields(NativeOptions)}:
+        return False
+    try:
+        resource_only_options(NativeOptions(**value), family='sink')
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('fixed_dataset_source', 'capture', fixed_dataset_source,
          'passive complete source reference capability; snapshot/version proof is separate'),
@@ -206,6 +234,8 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('explicit_request_resources', 'lowering', _explicit_request_resources,
          'passive original callable HTTP resource declarations, copied and bound per instance'),
     _key('material_output', 'lowering', _true, 'trusted adapter emits the common material sidecar'),
+    _key('external_content_stores', 'lowering', _external_content_stores,
+         'original native reader store declarations; live domain and retention proof is separate'),
     _key('occurrence_id', 'capture', _text, 'the occurrence this kernel was captured as; equals the node identity'),
     _key('execution_contract', 'lowering', _mapping, 'sealed operator execution capabilities'),
     _key('ordered_output', 'lowering', _flag, 'original output ordering commitment'),
@@ -244,8 +274,13 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('completion_barrier', 'lowering', lambda value: value in ('authenticated_finite_input', 'ordered_fixed_write'),
          'the effect requires an authenticated complete finite input'),
     _key('target_kind', 'lowering', _text, 'the passive native target carrier'),
+    _key('commit_scope', 'lowering', lambda value: value in ('whole', 'batch'),
+         'publication scope supplied by the original target capability'),
+    _key('native_options', 'lowering', _write_native_options,
+         'closed native resource declaration explicitly projected for WriteOp'),
     _key('fixed_input_batch_rows', 'lowering', _count, 'approved target membership; run batching cannot regroup it'),
-    _key('reference_kind', 'lowering', lambda value: value in ('material', 'lance'), 'approved confirmed reference shape'),
+    _key('reference_kind', 'lowering', lambda value: value in (None, 'material', 'lance'),
+         'approved confirmed reference shape, or None when the target has no output reference'),
     _key('write_selection', 'lowering', _flag, 'the sealed write predicate uses its ordinary semantic state owner'),
     _key('publication_workspace', 'budget', _publication, 'resident window of a native publication; bytes'),
     _key('input_carrier', 'budget', _text, 'the terminal consumes stored row references from its producer'),
@@ -323,13 +358,9 @@ HISTORICAL_KEYS: Mapping[str, str] = {
     'initial_program': 'program holding the initial accumulator of a reduce sealed in the earlier form',
     'reducer_kwargs': 'inline reducer keyword arguments of a reduce sealed in the earlier form',
 }
-# The declaration of a kernel that exists and has unit tests, but that no compile
-# stage produces. No compiled plan can reach these kernels:
-# - the kernel-level aggregate (kernels/aggregate.py): the aggregate terminal of a
-#   compiled plan is computed in the worker terminal from its action program;
-UNPRODUCED_KEYS: Mapping[str, str] = {
-    'aggregates': 'aggregate declarations of the kernel-level aggregate',
-}
+# The retired kernel-level aggregate has no execution reader. AggregateOp's
+# callable tuple belongs to its sealed program, never an inline configuration.
+UNPRODUCED_KEYS: Mapping[str, str] = {}
 # A newly compiled graph that carried one of either group would be reported.
 READ_WITHOUT_WRITER: Mapping[str, str] = {**HISTORICAL_KEYS, **UNPRODUCED_KEYS}
 
@@ -343,7 +374,7 @@ def declared_fields(kind: str):
         return None
     keys = frozenset(field.name for field in fields(operation)) - NOT_COPIED
     # The callable tuple is sealed as a program. Only aggregate_names is
-    # emitted by the new lowering. The old inline key has reader-only status.
+    # emitted by the lowering; an inline callable tuple is never admitted.
     return keys - {'aggregates'} if kind == 'AggregateOp' else keys
 
 
@@ -381,7 +412,7 @@ def _admitted(node) -> frozenset | None:
     if _has_field(kind, '_execution_token'):
         keys |= CONTROL_KEYS
     if kind == 'MapOp' and node.kernel.configuration.get('material_output') is True:
-        keys |= {'resource_budget', 'material_output', 'request_policy_ref'}
+        keys |= {'resource_budget', 'material_output', 'request_policy_ref', 'external_content_stores'}
     if kind == 'MapBatchesOp':
         keys |= {'default_batch_size', *PREDICTION_KEYS}
     if kind == 'SortOp':
@@ -391,7 +422,7 @@ def _admitted(node) -> frozenset | None:
     if kind == 'WriteOp':
         # The same bounded Arrow codec carries the producer's passive input
         # structure here. It is not the write's output_ref-enriched schema.
-        keys |= {SCHEMA_KEY, 'completion_barrier', 'target_kind', 'publication_workspace', 'publication_min_bytes', 'batch_size', 'write_selection', 'fixed_input_batch_rows', 'reference_kind', 'input_carrier', 'output_carrier'}
+        keys |= {SCHEMA_KEY, 'completion_barrier', 'target_kind', 'publication_workspace', 'publication_min_bytes', 'batch_size', 'write_selection', 'fixed_input_batch_rows', 'reference_kind', 'input_carrier', 'output_carrier', 'commit_scope', 'native_options'}
     if kind == 'RandomShuffleOp':
         keys |= {'shuffle_order_version'}
     if kind in TASK_KINDS:
@@ -483,6 +514,13 @@ def _node_findings(node, by_occurrence, *, stage='final'):
             yield finding(code, name + ' does not name this node', key=name)
     if node.kind == 'terminal' and configuration.get('kind') != kind:
         yield finding('terminal_kind', 'terminal kind differs from its kernel kind', key='kind')
+    if 'external_content_stores' in configuration:
+        from ..execution.contracts.dataflow_kinds import binding_adapter_for
+        if (node.kind != 'transform' or kind != 'MapOp'
+                or configuration.get('material_output') is not True
+                or configuration.get('binding_adapter') != binding_adapter_for('MapOp', 'material_output')):
+            yield finding('external_content_binding', 'external stores require the original material reader binding',
+                          key='external_content_stores')
     if node.kind != 'transform':
         reference = configuration.get('lance_key_source')
         # Hashability is insufficient: [] freezes to a hashable tuple, [{}] to
@@ -623,8 +661,9 @@ def report_configuration_stage(nodes, connections, *, action_id, stage, edge_cou
 
     Connections are occurrence pairs, including at stages with private integer
     edge indices. No intermediate public graph, digest or configuration copy is
-    needed. Probes and historical declaration rechecks retain warning semantics.
+    needed. Only historical declaration rechecks retain warning semantics.
     """
     _check_purpose(_purpose)
     _report(_scan(nodes, connections, stage=stage), action_id=action_id, stage=stage,
-            node_count=len(nodes), edge_count=edge_count, collect_all=False, _reject=_purpose is _NEW)
+            node_count=len(nodes), edge_count=edge_count, collect_all=False,
+            _reject=_purpose is _NEW or _purpose is _SCHEMA_ONLY)

@@ -61,8 +61,12 @@ def test_whole_write_captures_one_effect_and_preserves_zero_limit_barrier(result
         assert write['effect'] == 'committing'
         assert write['inputs'] == [['main', 'finite_complete', 'global']]
     assert [node['kernel_kind'] for node in captured['whole_file_write_take_zero']['nodes']][1:] == ['WriteOp', 'take']
-    refused = result['cases']['whole_file_write_unsupported_batch']
-    assert not refused['ok'] and refused['error'].startswith('DataflowError:UNSUPPORTED_CAPABILITY')
+
+
+def test_sdk_commit_scope_is_refused_at_declaration(result):
+    refused = result['cases']['retired_write_commit_scope']
+    assert not refused['ok']
+    assert refused['error'].startswith('TypeError:') and 'commit_scope' in refused['error']
 
 
 def test_batch_write_captures_one_incremental_ordered_effect(result):
@@ -115,7 +119,7 @@ def test_coverage_is_stated_not_assumed(result):
     reported = [name for name, item in result['cases'].items() if item['ok'] and item['report_bindings']]
     assert reported and all(name.startswith('report/') for name in reported)
     assert {binding['mode'] for name in reported for binding in result['cases'][name]['report_bindings']} == {
-        'execute', 'reuse'}
+        'execute'}
     refused = {item['error'].split(': ', 1)[0] for item in result['cases'].values() if not item['ok']}
     assert {'DataflowError:BUDGET_EXCEEDED', 'DataflowError:INVALID_CONTRACT', 'DataflowError:RESOURCE_INFEASIBLE',
             'DataflowError:UNSUPPORTED_CAPABILITY'} <= refused

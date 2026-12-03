@@ -5,6 +5,7 @@ forge, or business modules; Ray is loaded only inside resources/ray.py.
 """
 from dataclasses import dataclass
 import hashlib
+import gc
 import json
 import math
 import re
@@ -15,6 +16,27 @@ RESOURCE_PROTOCOL_VERSION = {"major": 1, "minor": 1}
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 MAX_DOCUMENT_BYTES = 65536
+
+
+def _plain_mapping(value):
+    """Return only a proven builtin dict backing, without invoking mapping hooks.
+
+    A mappingproxy can wrap an arbitrary user Mapping. GC referents inspect its
+    immediate backing without iteration; an unrecognized runtime shape is
+    rejected. No registry retains caller objects or gives a mapping authority.
+    """
+    if type(value) is dict:
+        return value
+    if type(value) is MappingProxyType:
+        referents = gc.get_referents(value)
+        if len(referents) == 1 and type(referents[0]) is dict:
+            return referents[0]
+    return None
+
+
+def _resource_mapping(value):
+    backing = _plain_mapping(value)
+    return backing is not None and len(backing) <= 256 and all(type(key) is str for key in backing)
 
 
 def decode_allocation_envelope(value, *, allow_legacy=False):
@@ -40,7 +62,7 @@ def decode_allocation_envelope(value, *, allow_legacy=False):
                 raise ValueError('envelope byte bound')
             value = json.loads(value.decode('utf-8'), object_pairs_hook=pairs,
                                parse_constant=lambda _: (_ for _ in ()).throw(ValueError('nonfinite envelope')))
-        if type(value) not in (dict, MappingProxyType):
+        if not _resource_mapping(value):
             raise ValueError('envelope object')
         value = dict(value)
         legacy = {'allocation_id', 'spec_hash', 'cpu_millis', 'memory_bytes', 'resource_directory'}
@@ -62,7 +84,7 @@ def decode_allocation_envelope(value, *, allow_legacy=False):
                 raise ValueError('envelope finite resource')
         reserved = value.get('control_reserved')
         if reserved is not None:
-            if type(reserved) not in (dict, MappingProxyType) or set(reserved) != {'cpu_millis', 'memory_bytes', 'scratch_bytes'}:
+            if not _resource_mapping(reserved) or set(reserved) != {'cpu_millis', 'memory_bytes', 'scratch_bytes'}:
                 raise ValueError('control-family resource shape')
             reserved = dict(reserved)
             for name, amount in reserved.items():
@@ -106,6 +128,8 @@ def accelerator_budget_key(device_type):
 
 
 def _validate_budget_key(key):
+    if type(key) is not str:
+        raise ResourceError("INVALID_SPEC", "budget keys must be strings")
     if key in _BUDGET_KEYS:
         return key
     if key.startswith(ACCELERATOR_BUDGET_PREFIX):
@@ -160,7 +184,7 @@ def _resource_value(value, *, freeze):
         nodes += 1
         if nodes > 8192 or depth > 16:
             raise ResourceError("INVALID_SPEC", "Resource metadata exceeds structural budget")
-        if type(item) in (dict, MappingProxyType):
+        if _resource_mapping(item):
             if len(item) > 256 or any(type(key) is not str for key in item):
                 raise ResourceError("INVALID_SPEC", "Invalid resource metadata keys")
             result = {key: copy(part, depth + 1) for key, part in item.items()}
@@ -177,8 +201,8 @@ def _resource_value(value, *, freeze):
     return copy(value, 0)
 
 
-def document(value, maximum=MAX_DOCUMENT_BYTES):
-    """Admit the complete canonical UTF-8 document before creating its bytes."""
+def _measure_document(value, maximum=MAX_DOCUMENT_BYTES):
+    """Validate and count a resource document without producing a copy or bytes."""
     if type(maximum) is not int or maximum <= 0:
         raise ResourceError("INVALID_SPEC", "Resource document bound must be positive")
     size = nodes = 0
@@ -207,7 +231,7 @@ def document(value, maximum=MAX_DOCUMENT_BYTES):
         if nodes > 8192 or depth > 16:
             raise ResourceError("INVALID_SPEC", "Resource metadata exceeds structural budget")
         kind = type(item)
-        if kind in (dict, MappingProxyType):
+        if _resource_mapping(item):
             if len(item) > 256 or any(type(key) is not str for key in item):
                 raise ResourceError("INVALID_SPEC", "Invalid resource metadata keys")
             add(2 + max(0, len(item) - 1) + len(item))
@@ -238,6 +262,12 @@ def document(value, maximum=MAX_DOCUMENT_BYTES):
         else:
             raise ResourceError("INVALID_SPEC", "Resource metadata must be finite strict JSON")
     walk(value, 0)
+    return size
+
+
+def document(value, maximum=MAX_DOCUMENT_BYTES):
+    """Admit the complete canonical UTF-8 document before creating its bytes."""
+    size = _measure_document(value, maximum)
     raw = json.dumps(_resource_value(value, freeze=False), sort_keys=True, ensure_ascii=False,
                      allow_nan=False, separators=(",", ":")).encode("utf-8")
     if len(raw) != size:
@@ -251,7 +281,7 @@ def spec_hash(value):
 
 def negotiate_version(local, remote):
     for value in (local, remote):
-        if type(value) not in (dict, MappingProxyType) or set(value) != {"major", "minor"}:
+        if not _resource_mapping(value) or set(value) != {"major", "minor"}:
             raise ResourceError("INVALID_SPEC", "protocol_version needs major/minor")
         if any(type(v) is not int or v < 0 for v in value.values()):
             raise ResourceError("INVALID_SPEC", "protocol_version components must be nonnegative ints")
@@ -267,7 +297,7 @@ def _positive_int(value, name):
 
 
 def _validate_requests(requests, name):
-    if type(requests) not in (dict, MappingProxyType) or not {"cpu_millis", "memory_bytes"} <= set(requests):
+    if not _resource_mapping(requests) or not {"cpu_millis", "memory_bytes"} <= set(requests):
         raise ResourceError("INVALID_SPEC", name + " needs cpu_millis and memory_bytes")
     extra = set(requests) - _PROFILE_RESOURCES - {"accelerators", "custom"}
     if extra:
@@ -278,16 +308,16 @@ def _validate_requests(requests, name):
     if type(accelerators) not in (list, tuple) or len(accelerators) > 8:
         raise ResourceError("INVALID_SPEC", name + ".accelerators must be a bounded list")
     for item in accelerators:
-        if type(item) not in (dict, MappingProxyType) or set(item) != {"type", "count"}:
+        if not _resource_mapping(item) or set(item) != {"type", "count"}:
             raise ResourceError("INVALID_SPEC", name + ".accelerators entry needs type/count")
         identifier(item["type"])
         _positive_int(item["count"], name + ".accelerators.count")
     custom = requests.get("custom", {})
-    if type(custom) not in (dict, MappingProxyType) or len(custom) > 16:
+    if not _resource_mapping(custom) or len(custom) > 16:
         raise ResourceError("INVALID_SPEC", name + ".custom must be a bounded map")
     for key, item in custom.items():
         identifier(key)
-        if type(item) not in (dict, MappingProxyType) or set(item) != {"amount", "unit"}:
+        if not _resource_mapping(item) or set(item) != {"amount", "unit"}:
             raise ResourceError("INVALID_SPEC", name + ".custom entry needs amount/unit")
         _positive_int(item["amount"], name + ".custom.amount")
         identifier(item["unit"])
@@ -295,7 +325,7 @@ def _validate_requests(requests, name):
 
 
 def validate_budget(budget):
-    if type(budget) not in (dict, MappingProxyType) or not {"cpu_millis", "memory_bytes"} <= set(budget):
+    if not _resource_mapping(budget) or not {"cpu_millis", "memory_bytes"} <= set(budget):
         raise ResourceError("INVALID_SPEC", "budget needs cpu_millis/memory_bytes within a closed key set")
     for key in set(budget):
         _validate_budget_key(key)
@@ -338,11 +368,11 @@ class WorkerLaunchSpec:
     runtime_protocol_version: dict
 
     def __post_init__(self):
-        if type(self.artifact_refs) not in (dict, MappingProxyType) or not 1 <= len(self.artifact_refs) <= 8:
+        if not _resource_mapping(self.artifact_refs) or not 1 <= len(self.artifact_refs) <= 8:
             raise ResourceError("INVALID_SPEC", "artifact_refs must be a bounded nonempty map")
         for name, ref in self.artifact_refs.items():
             identifier(name)
-            if type(ref) not in (dict, MappingProxyType) or set(ref) != {"digest", "location"}:
+            if not _resource_mapping(ref) or set(ref) != {"digest", "location"}:
                 raise ResourceError("INVALID_SPEC", "artifact ref needs digest/location")
             if type(ref["digest"]) is not str or not re.fullmatch(r"[0-9a-f]{64}", ref["digest"]):
                 raise ResourceError("INVALID_SPEC", "artifact digest must be sha256 hex")
@@ -354,7 +384,7 @@ class WorkerLaunchSpec:
                 type(item) is not str or len(item) > 4096 for item in self.argv):
             raise ResourceError("INVALID_SPEC", "argv must be bounded strings")
         identifier(self.bootstrap_ref)
-        if type(self.access_refs) not in (dict, MappingProxyType) or len(self.access_refs) > 16 or any(
+        if not _resource_mapping(self.access_refs) or len(self.access_refs) > 16 or any(
                 type(k) is not str or type(v) is not str or len(v) > 1024
                 for k, v in self.access_refs.items()):
             raise ResourceError("INVALID_SPEC", "access_refs must be bounded string references")
@@ -391,7 +421,7 @@ class WorkerRequest:
         if type(self.provision_deadline_ms) is not int or self.provision_deadline_ms <= 0:
             raise ResourceError("INVALID_SPEC", "provision_deadline_ms must be a positive int")
         if self.placement is not None:
-            if type(self.placement) not in (dict, MappingProxyType) or set(self.placement) - {"required", "preferred"}:
+            if not _resource_mapping(self.placement) or set(self.placement) - {"required", "preferred"}:
                 raise ResourceError("INVALID_SPEC", "placement supports required/preferred only")
             document(self.placement, 4096)
             object.__setattr__(self, "placement", _resource_value(self.placement, freeze=True))
@@ -421,7 +451,7 @@ class ReleaseSpec:
 
     def __post_init__(self):
         identifier(self.allocation_id)
-        if self.mode not in RELEASE_MODES:
+        if type(self.mode) is not str or self.mode not in RELEASE_MODES:
             raise ResourceError("INVALID_SPEC", "release mode must be DRAINED or ABANDON")
         identifier(self.engine_receipt_ref)
         if type(self.terminate_deadline_ms) is not int or self.terminate_deadline_ms <= 0:
@@ -477,7 +507,7 @@ class ResourceScope:
     def __post_init__(self):
         identifier(self.scope_id)
         identifier(self.run_id)
-        if type(self.provider_binding) not in (dict, MappingProxyType) or not 1 <= len(self.provider_binding) <= 16:
+        if not _resource_mapping(self.provider_binding) or not 1 <= len(self.provider_binding) <= 16:
             raise ResourceError("INVALID_SPEC", "provider_binding must be a bounded map")
         document(self.provider_binding, 4096)
         identifier(self.authority_ref)
@@ -545,7 +575,7 @@ def _launch(value):
             "access_refs", "runtime_protocol_version"}:
         raise ResourceError("INVALID_SPEC", "launch spec key set is unsupported")
     return WorkerLaunchSpec(
-        value["artifact_refs"], value["entrypoint"], tuple(value["argv"]),
+        value["artifact_refs"], value["entrypoint"], value["argv"],
         value["bootstrap_ref"], value["access_refs"], value["runtime_protocol_version"],
     )
 
@@ -558,6 +588,15 @@ def parse_plan(value, *, max_workers=64, max_retirements=64):
         raise ResourceError("INVALID_SPEC", "plan key set is unsupported")
     if "scope_id" not in value or "desired_workers" not in value:
         raise ResourceError("INVALID_SPEC", "plan needs scope_id and desired_workers")
+    for name, limit in (("max_workers", max_workers), ("max_retirements", max_retirements)):
+        _positive_int(limit, name)
+    groups = value.get("reservation_groups")
+    if groups is not None and (type(groups) is not list or len(groups) > 16):
+        raise ResourceError("INVALID_SPEC", "reservation_groups must be a bounded list")
+    if groups:
+        raise ResourceError("UNSUPPORTED_CAPABILITY", "Reservation groups are not supported")
+    if "note" in value:
+        document(value["note"])
     profiles = value.get("profiles", {})
     launches = value.get("launches", {})
     if type(profiles) is not dict or type(launches) is not dict or len(profiles) > 64 or len(launches) > 64:
@@ -571,17 +610,22 @@ def parse_plan(value, *, max_workers=64, max_retirements=64):
                 "worker_id", "allocation_id", "profile", "profile_ref", "launch", "launch_ref",
                 "placement", "provision_deadline_ms", "reservation_group"}:
             raise ResourceError("INVALID_SPEC", "worker request key set is unsupported")
-        profile = item.get("profile")
-        if profile is None:
-            ref = item.get("profile_ref")
-            if ref not in profiles:
-                raise ResourceError("INVALID_SPEC", "unknown profile_ref: " + str(ref))
+        for inline, reference in (("profile", "profile_ref"), ("launch", "launch_ref")):
+            if (inline in item) == (reference in item):
+                raise ResourceError("INVALID_SPEC", inline + " and " + reference + " require exactly one")
+        if "profile" in item:
+            profile = item["profile"]
+        else:
+            ref = item["profile_ref"]
+            if type(ref) is not str or ref not in profiles:
+                raise ResourceError("INVALID_SPEC", "unknown profile_ref")
             profile = profiles[ref]
-        launch = item.get("launch")
-        if launch is None:
-            ref = item.get("launch_ref")
-            if ref not in launches:
-                raise ResourceError("INVALID_SPEC", "unknown launch_ref: " + str(ref))
+        if "launch" in item:
+            launch = item["launch"]
+        else:
+            ref = item["launch_ref"]
+            if type(ref) is not str or ref not in launches:
+                raise ResourceError("INVALID_SPEC", "unknown launch_ref")
             launch = launches[ref]
         deadline = item.get("provision_deadline_ms")
         if deadline is None:
@@ -599,9 +643,6 @@ def parse_plan(value, *, max_workers=64, max_retirements=64):
                 "allocation_id", "mode", "engine_receipt_ref", "terminate_deadline_ms", "reason"}:
             raise ResourceError("INVALID_SPEC", "release spec key set is unsupported")
         releases.append(ReleaseSpec(**item))
-    groups = value.get("reservation_groups")
-    if groups is not None and (type(groups) is not list or len(groups) > 16):
-        raise ResourceError("INVALID_SPEC", "reservation_groups must be a bounded list")
     return ResourcePlan(value["scope_id"], tuple(parsed), tuple(releases), value.get("budgets"))
 
 
@@ -618,11 +659,11 @@ def validate_observation(value):
             "cleanup", "observation_revision"} <= set(value):
         raise ResourceError("INVALID_SPEC", "allocation observation key set is unsupported")
     identifier(value["allocation_id"])
-    if value["phase"] not in HOST_PHASES:
+    if type(value["phase"]) is not str or value["phase"] not in HOST_PHASES:
         raise ResourceError("INVALID_SPEC", "unknown host phase")
-    if value["observation"] not in FRESHNESS:
+    if type(value["observation"]) is not str or value["observation"] not in FRESHNESS:
         raise ResourceError("INVALID_SPEC", "observation must be FRESH or STALE_UNKNOWN")
-    if value["cleanup"] not in CLEANUP_STATES:
+    if type(value["cleanup"]) is not str or value["cleanup"] not in CLEANUP_STATES:
         raise ResourceError("INVALID_SPEC", "unknown cleanup state")
     if type(value["observed_at_ms"]) is not int or value["observed_at_ms"] < 0:
         raise ResourceError("INVALID_SPEC", "observed_at_ms must be a nonnegative int")
@@ -648,9 +689,13 @@ def validate_observation(value):
 class ResourceProvider(Protocol):
     def describe_and_normalize(self, binding, requirements, spec): ...
 
-    def ensure_present(self, allocation_id, immutable_spec): ...
+    def ensure_present(self, allocation_id, immutable_spec, *, deadline: float):
+        """Ensure the same immutable allocation by the caller's monotonic deadline."""
+        ...
 
-    def inspect(self, scope_id, page_token): ...
+    def inspect(self, scope_id, page_token, *, deadline: float):
+        """Return a bounded observation page within the same monotonic deadline."""
+        ...
 
     def ensure_absent(self, exact_identity, terminate_deadline_ms): ...
 

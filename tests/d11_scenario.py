@@ -11,6 +11,7 @@ nonrecoverable stage: compile_limit_private_prompt adds a legal private-journal
 prompt downstream. compile_range_unparkable is a component case whose
 non-replayable source bound is a stand-in (05 certifies only seek file sources).
 """
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
 from dataclasses import replace
 from types import SimpleNamespace as NS
 from demiflow import data
@@ -36,7 +37,7 @@ def compile_limit(tmp_path, memory, *, shared, consumer='limit', size=4096, pend
         {'memory_bytes': memory, 'max_row_bytes': row, 'max_batch_bytes': batch}, provider='local')
     dataset = data.read_binary_files(str(path))
     dataset = dataset.limit(1) if consumer == 'limit' else dataset.select_columns(['bytes'])
-    graph = lower_action(request(dataset, pending), bounds=bounds).graph
+    graph = lower_action(request(dataset, pending), bounds=bounds, inputs=CompileInputs()).graph
     plan = FileSource('binary_files', (str(path),), {})
     snapshot = snapshots.snapshot_source(plan, action=NS(action_id='action'), store=_Store(),
                                          bounds=bounds, source_id=graph.sources[0])
@@ -64,7 +65,7 @@ def compile_range_unparkable(memory, *, shared, monkeypatch, bound, pending=2, b
         {'memory_bytes': memory, 'max_row_bytes': row, 'max_batch_bytes': batch}, provider='local')
     dataset = data.range(8)
     dataset = dataset.limit(4) if consumer == 'limit' else dataset.select_columns(['id'])
-    graph = lower_action(request(dataset, pending), bounds=bounds).graph
+    graph = lower_action(request(dataset, pending), bounds=bounds, inputs=CompileInputs()).graph
     snapshot = SourceSnapshot(graph.sources[0], 'range', {}, True, 'attempt_only', None)
     locator = {'start': 0, 'end': 8}
     splits = (SourceSplit(identity([graph.sources[0], locator]), graph.sources[0], locator, {'next': 0}, None, 'range'),)
@@ -91,7 +92,7 @@ def compile_limit_private_prompt(tmp_path, memory, *, shared, pending=2, row=1 <
     dataset = data.read_binary_files(str(path)).limit(1).map_prompt(
         'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'path'}, output='answer',
         options={'sqlite_journal': {'path': str(tmp_path / 'private.sqlite')}}, concurrency=1)
-    graph = lower_action(request(dataset, pending), bounds=bounds).graph
+    graph = lower_action(request(dataset, pending), bounds=bounds, inputs=CompileInputs()).graph
     plan = FileSource('binary_files', (str(path),), {})
     snapshot = snapshots.snapshot_source(plan, action=NS(action_id='action'), store=_Store(),
                                          bounds=bounds, source_id=graph.sources[0])

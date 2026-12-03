@@ -263,11 +263,12 @@ def test_local_provider_never_revives_exited_allocation(local_env):
     process = provider._spawned.get("alloc-a")
     if process is not None:
         process.wait(timeout=5)
-    assert wait_until(lambda: provider.inspect("scope-1", None)["allocations"][0]["phase"] == "TERMINATED")
+    deadline = time.monotonic() + 5
+    assert wait_until(lambda: provider.inspect("scope-1", None, deadline=deadline)["allocations"][0]["phase"] == "TERMINATED")
     # Re-ensure on a terminated allocation reports TERMINATED; it never respawns.
     with run.journal._connection() as db:
         immutable = state._allocation_row(db, "alloc-a")["spec"]
-    obs = provider.ensure_present("alloc-a", immutable)
+    obs = provider.ensure_present("alloc-a", immutable, deadline=time.monotonic() + 5)
     assert obs["phase"] == "TERMINATED"
     assert "exited_before_present" in obs["conditions"]
 

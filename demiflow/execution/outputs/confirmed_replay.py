@@ -52,7 +52,7 @@ def prepare(subscription, publication, facts, *, store):
         if previous is not None:
             from .combine import _successor
             _successor(previous, dict(work_id=work.work_id, stage_id=work.stage_id,
-                                      chunk=_project_payload(work.chunk, 'WorkChunk')))
+                                      chunk=_project_payload(work.chunk, 'WorkChunk', bounds=bounds)))
             if not entries[-1]['complete']:
                 raise DataflowError('FENCED', 'An unfinished terminal work cannot precede another output work')
         if ref.size_bytes > bounds.max_control_bytes:

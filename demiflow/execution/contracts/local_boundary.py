@@ -22,6 +22,12 @@ LOCAL_BOUNDARY_SCHEMA_V2 = 'demiflow.local_boundary.v2'
 LOCAL_BOUNDARY_MEDIA_V2 = 'application/x-demiflow-local-boundary-v2'
 LOCAL_BOUNDARY_SCHEMA_V3 = 'demiflow.local_boundary.v3'
 LOCAL_BOUNDARY_MEDIA_V3 = 'application/x-demiflow-local-boundary-v3'
+LOCAL_BOUNDARY_SCHEMA_V4 = 'demiflow.local_boundary.v4'
+LOCAL_BOUNDARY_MEDIA_V4 = 'application/x-demiflow-local-boundary-v4'
+COMPLETED_BOUNDARY_SCHEMA = 'demiflow.completed_boundary.v1'
+COMPLETED_BOUNDARY_MEDIA = 'application/vnd.demiflow.completed_boundary.v1'
+COMPLETED_SOURCE_BOUNDARY_SCHEMA = 'demiflow.completed_source_boundary.v1'
+COMPLETED_SOURCE_BOUNDARY_MEDIA = 'application/vnd.demiflow.completed_source_boundary.v1'
 LOGICAL_FRONTIER_SCHEMA_V2 = 'demiflow.logical_output_frontier.v2'
 _MAX_INT = 2**63 - 1
 _REF_KEYS = {'store_id', 'key', 'digest', 'size_bytes', 'media_type'}
@@ -88,6 +94,33 @@ class _Budget:
                                    parse_constant=_reject_constant)
             except (ValueError, UnicodeError, RecursionError) as error:
                 _fail('invalid JSON: ' + str(error))
+        # Admit the entire original graph before allocating its copied tree.
+        # Exact encoded size preserves the original local-document ceiling;
+        # the wire DTO's separate conservative estimate is not this format.
+        from dataclasses import replace
+        from .dataflow_codec import _Projection
+        projection = _Projection(replace(self.bounds, max_control_bytes=self.limit),
+                                 emit=False, exact_only=True)
+        measuring = set()
+
+        def measure(item, depth):
+            if type(item) not in (dict, MappingProxyType, list, tuple):
+                return projection.json(item, depth)
+            if id(item) in measuring:
+                _fail('cyclic document')
+            measuring.add(id(item))
+            try:
+                if type(item) in (dict, MappingProxyType):
+                    return projection.plain_map(item, measure, depth)
+                return projection.sequence(item, measure, depth)
+            finally:
+                measuring.remove(id(item))
+
+        try:
+            measure(value, 0)
+        finally:
+            measuring.clear()
+            measure = None
         nodes, active = 0, set()
 
         def visit(item, depth):
@@ -119,7 +152,11 @@ class _Budget:
                 _fail('only immutable JSON descriptions are accepted')
             return item
 
-        result = visit(value, 0)
+        try:
+            result = visit(value, 0)
+        finally:
+            active.clear()
+            visit = None
         self.raw(result)
         return result
 
@@ -826,6 +863,15 @@ def _gap(value, budget):
 
 
 def _boundary(value, budget):
+    if value.get('schema') == LOCAL_BOUNDARY_SCHEMA_V4:
+        _fields(value, _BOUNDARY_KEYS | {'prefix', 'completed_digest'})
+        _digest(value['cut_id'])
+        _digest(value['completed_digest'])
+        _uint(value['plan_revision'])
+        parsed = _boundary_facts(value, budget, versioned=True)
+        if parsed['pending_inputs'] or parsed['gaps']:
+            _fail('completed whole boundary still has pending input or gaps')
+        return parsed
     if value.get('schema') == LOCAL_BOUNDARY_SCHEMA_V3:
         from .chunk_boundary import parse
         _fields(value, _BOUNDARY_KEYS | {'prefix', 'chunk_state'})
@@ -844,6 +890,13 @@ def _boundary(value, budget):
     _fields(value, _BOUNDARY_KEYS | ({'prefix'} if versioned else set()))
     if value['schema'] not in (LOCAL_BOUNDARY_SCHEMA, LOCAL_BOUNDARY_SCHEMA_V2):
         _fail('unsupported boundary schema')
+    _digest(value['cut_id'])
+    _uint(value['plan_revision'])
+    return _boundary_facts(value, budget, versioned=versioned)
+
+
+def _boundary_facts(value, budget, *, versioned):
+    """Original input/output grammar, independent of a capture's cut identity."""
     prefix = _prefix(value['prefix'], budget) if versioned else None
     if not versioned:
         def has_finite(item):
@@ -852,9 +905,7 @@ def _boundary(value, budget):
             return type(item) is list and any(has_finite(child) for child in item)
         if has_finite(value):
             _fail('finite manifest ranges require explicit local boundary v2')
-    _digest(value['cut_id'])
     work_id = _digest(value['work_id'])
-    _uint(value['plan_revision'])
     states = _ids(value['state_ids'], budget)
     inputs = _sorted_unique([_input(item, budget, work_id) for item in budget.items(value['inputs'])], lambda item: item['input_id'])
     pending = _sorted_unique([_input(item, budget, work_id, pending=True) for item in budget.items(value['pending_inputs'])], lambda item: item['input_id'])
@@ -933,6 +984,61 @@ def decode_local_boundary(value, *, bounds):
     return _freeze(result)
 
 
+def decode_completed_boundary(value, *, bounds):
+    """Read natural whole-work facts without inventing a cut or plan revision."""
+    budget = _Budget(bounds)
+    original = budget.copy(value)
+    _fields(original, {'schema', 'work_id', 'inputs', 'outputs', 'pending_inputs',
+                       'gaps', 'prefix', 'state_ids'})
+    if original['schema'] != COMPLETED_BOUNDARY_SCHEMA:
+        _fail('unsupported completed boundary schema')
+    result = _boundary_facts(original, budget, versioned=True)
+    if result['pending_inputs'] or result['gaps']:
+        _fail('natural completion still has pending input or gaps')
+    if result != original:
+        _fail('completed boundary is not in its unique canonical order/range form')
+    return _freeze(result)
+
+
+def completed_boundary_roots(value, *, bounds):
+    """Project only declared container field roles; this grants no authenticity."""
+    return _boundary_material_roots(decode_completed_boundary(value, bounds=bounds), bounds=bounds)
+
+
+def decode_completed_source_boundary(value, *, bounds):
+    """Freeze independently emitted source progress, not ordinary input coverage.
+
+    The original 09/11/13 owners must authenticate the sealed source-only stage,
+    domain, split and complete chunk custody. Neither EOF nor this value proves
+    that its already emitted chunks were saved, consumed or released.
+    """
+    budget = _Budget(bounds)
+    original = budget.copy(value)
+    _fields(original, {'schema', 'work_id', 'domain_id', 'source_cursor'})
+    if original['schema'] != COMPLETED_SOURCE_BOUNDARY_SCHEMA:
+        _fail('unsupported completed source boundary schema')
+    _digest(original['work_id'])
+    _digest(original['domain_id'])
+    cursor = _cursor(original['source_cursor'], budget)
+    if not cursor['end_of_input']:
+        _fail('completed source boundary requires its actual EOF cursor')
+    result = dict(original, source_cursor=cursor)
+    if result != original:
+        _fail('completed source boundary is not in its unique canonical form')
+    return _freeze(result)
+
+
+def completed_source_boundary_roots(value, *, bounds):
+    """Project only the original source cursor's declared material roots."""
+    from .dataflow import ArtifactRef
+    cursor = decode_completed_source_boundary(value, bounds=bounds)['source_cursor']
+    roots = {ArtifactRef(**ref) for ref in cursor['pending_refs']}
+    if cursor['lease_ref'] is not None:
+        roots.add(ArtifactRef(**cursor['lease_ref']))
+    return tuple(sorted(roots, key=lambda ref: (ref.store_id, ref.key, ref.digest,
+                                             ref.size_bytes, ref.media_type)))
+
+
 def encode_local_boundary(value, *, bounds) -> bytes:
     """Encode a bounded constructed boundary, sorting and merging adjacent ranges.
 
@@ -945,8 +1051,11 @@ def encode_local_boundary(value, *, bounds) -> bytes:
 
 def local_boundary_roots(value, *, bounds):
     """Return only declared durable material edges; never inspect a store or JSON-looking business value."""
+    return _boundary_material_roots(decode_local_boundary(value, bounds=bounds), bounds=bounds)
+
+
+def _boundary_material_roots(boundary, *, bounds):
     from .dataflow_codec import artifact_reference_from_fields
-    boundary = decode_local_boundary(value, bounds=bounds)
     found, physical = {}, {}
 
     def add(ref):
@@ -1002,7 +1111,7 @@ def local_boundary_roots(value, *, bounds):
     return tuple(found[key] for key in sorted(found))
 
 
-def local_boundary_digest(*, cut_id, work_id, plan_revision, inputs, outputs, pending_inputs, state_digests, bounds, prefix=None, chunk_progress=None):
+def local_boundary_digest(*, cut_id, work_id, plan_revision, inputs, outputs, pending_inputs, state_digests, bounds, prefix=None, chunk_progress=None, completed_digest=None):
     """Correlate the fixed logical input/output/state triple, excluding saved locations and later gaps.
 
     State digests name original member bytes, not a whole pack. The digest is
@@ -1059,6 +1168,11 @@ def local_boundary_digest(*, cut_id, work_id, plan_revision, inputs, outputs, pe
             _fail('chunk digest requires its original work and explicit prefix')
         value[0] = 'checkpoint-local-boundary-v3'
         value.append(progress)
+    if completed_digest is not None:
+        if prefix is None or chunk_progress is not None or fixed_pending:
+            _fail('completed whole digest requires explicit prefix and no pending/chunk state')
+        value[0] = 'checkpoint-local-boundary-v4'
+        value.append(_digest(completed_digest))
     budget.raw(value)
     return identity(value)
 
@@ -1101,7 +1215,7 @@ def decode_checkpoint_storage_binding(value, *, bounds):
     original = budget.copy(value)
     _fields(original, ('schema', 'run_id', 'action_id', 'attempt', 'fence', 'cut_id', 'plan_id',
                        'plan_revision', 'physical_digest', 'reserved_bytes', 'logical_units'))
-    if original['schema'] != 'demiflow.checkpoint_storage.v1':
+    if original['schema'] not in ('demiflow.checkpoint_storage.v1', 'demiflow.checkpoint_storage.v2'):
         _fail('unsupported cut storage binding schema')
     for key in ('run_id', 'action_id', 'fence'):
         _id(original[key])
@@ -1109,7 +1223,10 @@ def decode_checkpoint_storage_binding(value, *, bounds):
         _digest(original[key])
     _uint(original['attempt'], positive=True)
     _uint(original['plan_revision'])
-    _uint(original['reserved_bytes'])
+    if original['schema'] == 'demiflow.checkpoint_storage.v1':
+        _uint(original['reserved_bytes'])
+    elif original['reserved_bytes'] is not None:
+        _fail('ordinary cut storage requires an explicit absent planned reservation')
     units = []
     for item in budget.items(original['logical_units']):
         _fields(item, ('unit_id', 'stage_id', 'partition_id'))

@@ -22,12 +22,16 @@ def initialize(ex):
         stages = tuple(sorted((stage for stage in ex._physical.stages
             if set(stage.occurrences).intersection(policy.occurrences)),
             key=lambda stage: policy.occurrences.index(stage.occurrences[0])))
-        if (not stages or stages[0].occurrences != (ex._graph.sources[0],)
-                or len(policy.source_split_ids) != 1):
+        source = policy.occurrences[0]
+        if not stages or source not in ex._graph.sources or stages[0].occurrences != (source,):
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk launch needs its proved independent source work')
-        split = next(split for split in ex._physical.splits if split.split_id == policy.source_split_ids[0])
+        available = {split.split_id: split for split in ex._physical.splits if split.source_id == source}
+        if not policy.source_split_ids or any(key not in available for key in policy.source_split_ids):
+            raise DataflowError('FENCED', 'Chunk domain lost its original source split membership')
+        cursors = {key: SourceCursor(key, available[key].start_cursor, 0, False, None, ())
+                   for key in policy.source_split_ids}
         ex._chunk_domains[policy.domain_id] = dict(stages=tuple(s.stage_id for s in stages),
-            next_source=(0, 0), source_cursors={split.split_id: SourceCursor(split.split_id, split.start_cursor, 0, False, None, ())},
+            next_source=(0, 0), source_cursors=cursors,
             next_delivery=(0, 0), released_position=(0, 0), ready={}, active={}, completed={},
             retained={}, source_closed=False, head_output_rows=0, finished=False, last_ready=None)
     image = ex._restore_image
@@ -136,7 +140,8 @@ def _work(ex, chunk, *, previous_stage, producer_partition, root):
         stage_id, partition, (), (root,), chunk)
     from demiflow.execution.contracts.chunk_work import validate_chunk_work
     validate_chunk_work(work, action_id=ex._action.action_id, plan_revision=ex._physical.plan_revision,
-        stages=ex._physical.stages, splits=ex._physical.splits, policies=ex._physical.chunk_policies)
+        stages=ex._physical.stages, splits=ex._physical.splits, policies=ex._physical.chunk_policies,
+        bounds=ex._physical.bounds)
     return work
 
 
@@ -152,7 +157,7 @@ def _source_accept(ex, entry):
         work_id=work_id, assignment_epoch=epoch,
         chunk_ref=asdict(ref) if type(ref) is ArtifactRef else None,
         chunk_wire=(None if type(ref) is ArtifactRef else dict(schema='demiflow.runtime_wire.v6',
-                    type='WorkChunk', payload=_project_payload(chunk, 'WorkChunk'))),
+                    type='WorkChunk', payload=_project_payload(chunk, 'WorkChunk', bounds=ex._bounds))),
         transfer_operation_id=entry['source_transfer'])
     endpoint.send_business(command)
     endpoint.flush_business()
@@ -244,7 +249,7 @@ def register_input(ex, work, lease, epoch):
     block, = work.input_refs
     spec, = (spec for spec in receiver._assignment.inputs if spec.chunk_domain_id == work.chunk.domain_id)
     payload = dict(delivery_id=block.block_id, producer_partition=partition, target_partition=work.partition_id,
-        edge_id=spec.edge_id, route_epoch=spec.route_epoch, block=transfer_document(block),
+        edge_id=spec.edge_id, route_epoch=spec.route_epoch, block=transfer_document(block, bounds=ex._bounds),
         first_route_sequence=0 if block.row_count else None, last_route_sequence=block.row_count - 1 if block.row_count else None)
     ex._exchange.route(payload, spec, producer, {work.partition_id: receiver}, parking=False,
         bounds=ex._bounds, dispatch=False, producer_work=(producer_work, producer_epoch),
@@ -317,6 +322,52 @@ def observe_completion(ex, item):
     del state['active'][position]
 
 
+def _publication_owner(ex, work_id):
+    matches = [(state, entry) for state in ex._chunk_domains.values()
+               for entry in state['completed'].values()
+               if entry['completion'].work_id == work_id]
+    if len(matches) != 1:
+        raise DataflowError('FENCED', 'Terminal consumption lacks one original domain work')
+    return matches[0]
+
+
+def dispatch_ready(ex, ready, *, frontiers, startup_deadline):
+    """Dispatch the original chunk chosen by the shared scheduler queue."""
+    work = ready.work
+    if work is None or work.chunk is None:
+        raise DataflowError('FENCED', 'Chunk dispatch requires its exact logical work')
+    selected_state = ex._chunk_domains[work.chunk.domain_id]
+    position = work.chunk.split_ordinal, work.chunk.chunk_ordinal
+    entry = selected_state['ready'].get(position)
+    if entry is None or entry['work'] != work:
+        raise DataflowError('FENCED', 'Chosen chunk differs from its original ready owner')
+    stage = next(stage for stage in ex._physical.stages if stage.stage_id == work.stage_id)
+    from demiflow.execution.hosts.endpoints import _startup_remaining
+    try:
+        host = ex._scheduler.place_hosts([(stage, ready)])[ready.operation_id]
+        lease = ex._scheduler.place(ready, prepare=ex._prepare_launch, host_id=host,
+                                    deadline_ms=_startup_remaining(startup_deadline))
+    except DataflowError as error:
+        if not error.retryable:
+            raise
+        ex._scheduler.enqueue(ready)
+        # The original phase election may retire an idle incompatible stage.
+        # An occupied instance is never rebound to another stage here.
+        return False
+    ex._activate(lease, stage, deadline_ms=_startup_remaining(startup_deadline))
+    endpoint = ex._endpoints[lease.allocation_id]
+    ex._dispatch_work(lease, stage, work, chunk_frontiers=frontiers, startup_deadline=startup_deadline)
+    selected_state['active'][position] = entry
+    del selected_state['ready'][position]
+    ex._await_work_starts((work.work_id,), deadline=startup_deadline)
+    epoch = ex._phase_work_assignments[work.work_id][2]
+    bind_input(ex, work, lease, epoch)
+    endpoint.send_business(dict(kind='resume', publishing=False, observation_rows=0,
+                               source_credit=None))
+    endpoint.flush_business()
+    return True
+
+
 def advance(ex, domain_id):
     """Advance only original vacant slots and the true terminal consumed prefix."""
     state = ex._chunk_domains[domain_id]
@@ -345,53 +396,35 @@ def advance(ex, domain_id):
         if ex._cut is not None or ex._checkpoint_requested or ex._stopping:
             break
         frontiers = capture_frontiers(ex)
-        choice = ex._scheduler.choose(now_ms=int(time.monotonic() * 1000), chunk_frontiers=frontiers)
+        choice = ex._scheduler.choose(now_ms=ex._services.clock_ms(), chunk_frontiers=frontiers)
         if choice.work is None:
             break
         ready, work = choice.work, choice.work.work
-        selected_state = ex._chunk_domains[work.chunk.domain_id]
-        position = work.chunk.split_ordinal, work.chunk.chunk_ordinal
-        entry = selected_state['ready'][position]
-        stage = next(stage for stage in ex._physical.stages if stage.stage_id == work.stage_id)
-        from demiflow.execution.hosts.endpoints import _startup_deadline, _startup_remaining
-        startup_deadline = _startup_deadline(ex._policy.control_timeout_ms)
-        try:
-            host = ex._scheduler.place_hosts([(stage, ready)])[ready.operation_id]
-            lease = ex._scheduler.place(ready, prepare=ex._prepare_launch, host_id=host,
-                                        deadline_ms=_startup_remaining(startup_deadline))
-        except DataflowError as error:
-            if not error.retryable and error.code != 'RESOURCE_INFEASIBLE':
-                raise
+        if work is None or work.chunk is None:
+            # Whole/source admission owns its complete memory cohort. Preserve
+            # the selected demand for that same pump path, never reinterpret it.
             ex._scheduler.enqueue(ready)
-            # The original phase election may retire an idle incompatible stage.
-            # An occupied instance is never rebound to another stage here.
             break
-        ex._activate(lease, stage, deadline_ms=_startup_remaining(startup_deadline))
-        endpoint = ex._endpoints[lease.allocation_id]
-        ex._dispatch_work(lease, stage, work, chunk_frontiers=frontiers, startup_deadline=startup_deadline)
-        selected_state['active'][position] = entry
-        del selected_state['ready'][position]
-        ex._await_work_starts((work.work_id,), deadline=startup_deadline)
-        epoch = ex._phase_work_assignments[work.work_id][2]
-        bind_input(ex, work, lease, epoch)
-        endpoint.send_business(dict(kind='resume', publishing=False, observation_rows=0,
-                                   source_credit={'rows': 0, 'bytes': 0}))
-        endpoint.flush_business()
+        from demiflow.execution.hosts.endpoints import _startup_deadline
+        if not dispatch_ready(ex, ready, frontiers=frontiers,
+                startup_deadline=_startup_deadline(ex._policy.control_timeout_ms)):
+            break
     progress = ex._terminal.publication_progress()
     if progress is not None:
-        state['head_output_rows'] = progress[1]
+        publication_state, _ = _publication_owner(ex, progress[0])
+        publication_state['head_output_rows'] = progress[1]
     drained = ex._terminal.poll_drained_work()
     if drained is not None:
-        position = state['next_delivery']
-        entry = state['completed'].get(position)
-        if entry is None or entry['completion'].work_id != drained:
+        publication_state, entry = _publication_owner(ex, drained)
+        position = publication_state['next_delivery']
+        if publication_state['completed'].get(position) is not entry:
             raise DataflowError('FENCED', 'Terminal consumption crossed an original source hole')
-        entry['terminal_rows'] = state['head_output_rows']
-        state['retained'][position] = state['completed'].pop(position)
+        entry['terminal_rows'] = publication_state['head_output_rows']
+        publication_state['retained'][position] = publication_state['completed'].pop(position)
         chunk = entry['chunk']
-        state['next_delivery'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split
+        publication_state['next_delivery'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split
                                   else (chunk.split_ordinal, chunk.chunk_ordinal + 1))
-        state['head_output_rows'] = 0
+        publication_state['head_output_rows'] = 0
     if (ex._terminal.publication_progress() is None or ex._terminal.continuation_pending()) and not ex._terminal.replay_pending:
         entry = state['completed'].get(state['next_delivery'])
         if entry is not None:
@@ -403,7 +436,7 @@ def advance(ex, domain_id):
             raw = b''.join(ex._store.read(ref, max_bytes=ex._bounds.max_control_bytes))
             manifest = json.loads(raw) if port is None else port.decode(raw)
             ex._terminal.append_publication(dict(work_id=value.work_id,
-                chunk=_project_payload(value.chunk, 'WorkChunk'), manifest=manifest),
+                chunk=_project_payload(value.chunk, 'WorkChunk', bounds=ex._bounds), manifest=manifest),
                 work=entry['work'], action_id=ex._action.action_id, sink_id=sink_id,
                 start_row=state['head_output_rows'])
     state['finished'] = (state['source_closed'] and state['next_delivery'][0] == len(
@@ -550,7 +583,8 @@ def _retire_confirmed_durable(ex, domain_id):
             return
         entry = state['retained'][position]
         _, members = wanted[scope]
-        ex._scheduler.complete_phase(commit_id=image.commit_id, completed_work_ids=members)
+        released = tuple(key for key in members if key in ex._scheduler.released_work_ids)
+        ex._scheduler.complete_phase(commit_id=image.commit_id, completed_work_ids=released)
         for key in members:
             work = ex._works.pop(key)
             ex._pending_completions.pop(key, None)
@@ -656,7 +690,9 @@ def _retire_confirmed_memory(ex, domain_id):
 
 def release_source_custody(ex):
     """After real physical exit/unconfirmed cut cleanup, drop driver roots only."""
+    from .dataflow import _retain_cleanup_error
     seen = set()
+    failure = None
     for state in ex._chunk_domains.values():
         entries = [entry for name in ('ready', 'active', 'completed', 'retained')
                    for entry in state[name].values()]
@@ -664,12 +700,19 @@ def release_source_custody(ex):
             entries.append(state['last_ready'])
         for entry in entries:
             ref, owner = entry['source_ref'], entry['source_hold']
-            if type(ref) is not ArtifactRef or (ref, owner) in seen:
+            if (type(ref) is not ArtifactRef or (ref, owner) in seen
+                    or entry.get('source_hold_released', False)):
                 continue
-            reply = _scope_store(ex, entry['chunk']).release_closure(ref, owner=owner)
-            if reply.present is not None or reply.charged_bytes:
-                raise DataflowError('UNKNOWN_EFFECT', 'Driver source root cleanup is not confirmed')
             seen.add((ref, owner))
+            try:
+                reply = _scope_store(ex, entry['chunk']).release_closure(ref, owner=owner)
+                if reply.present is not None or reply.charged_bytes:
+                    raise DataflowError('UNKNOWN_EFFECT', 'Driver source root cleanup is not confirmed')
+                entry['source_hold_released'] = True
+            except BaseException as exc:
+                failure = _retain_cleanup_error(failure, exc, 'Source root cleanup also failed: ')
+    if failure is not None:
+        raise failure
 
 
 def accept_completion(ex, event):
@@ -700,9 +743,12 @@ def accept_completion(ex, event):
         raise DataflowError('FENCED', 'Chunk completion differs from its original independent work')
     policy, state = ex._physical.chunk_policies[domain], ex._chunk_domains[domain]
     if work.chunk is None:
+        split_ordinals = {policy.source_split_ids.index(key) for key in work.source_split_ids
+                          if key in policy.source_split_ids}
         if (value.completion_reason != 'source_exhausted' or value.channels or value.sinks
                 or {c.split_id for c in value.sources} != set(work.source_split_ids)
-                or state['next_source'][0] != len(policy.source_split_ids)):
+                or len(work.source_split_ids) != 1 or len(split_ordinals) != 1
+                or state['next_source'] < (next(iter(split_ordinals)) + 1, 0)):
             raise DataflowError('FENCED', 'Source completion lacks its exact accepted end of input')
         for cursor in value.sources:
             end = state['source_cursors'][cursor.split_id]
@@ -734,7 +780,7 @@ def accept_completion(ex, event):
             item['transfer_operation_id'] = reply.operation_id
     ex._pending_completions[work.work_id] = item
     if work.chunk is None:
-        state['source_closed'] = True
+        state['source_closed'] = all(cursor.end_of_input for cursor in state['source_cursors'].values())
         ex._checkpoint.observe_source_eoi(value.sources)
     elif ex._cut is None:
         observe_completion(ex, item)

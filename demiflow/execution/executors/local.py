@@ -85,8 +85,11 @@ class LocalDatasetExecutor(DatasetExecutor):
         candidate_execution=None,
         local_kernel=None,
     ) -> None:
+        for name, value in (("workers", workers), ("block_size", block_size)):
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
         super().__init__()
-        self._workers = max(1, int(workers))
+        self._workers = workers
         from ...planning.policy import parse_platform_planning_policy
         self._planning_policy = planning_policy or parse_platform_planning_policy(None)
         self._candidate_execution = candidate_execution
@@ -95,11 +98,24 @@ class LocalDatasetExecutor(DatasetExecutor):
         self._local_kernel_stats = {}
         if local_kernel is not None and local_kernel.workers > self._planning_policy.max_parallelism:
             raise ValueError('local kernel workers exceed the platform max_parallelism')
-        self._block_size = max(1, int(block_size))
+        self._block_size = block_size
         self._last_metadata: ExecutionMetadata | None = None
         self._run_ref = None
         self.resource_root = Path(resource_root or '.').resolve()
         self.diagnostics_root = Path(diagnostics_root).resolve() if diagnostics_root is not None else None
+        if not self._configuration_from_run:
+            from demiflow.execution.pipeline.execution_config import ExecutionConfig
+            self._execution_config = ExecutionConfig(
+                workers=self._workers, block_size=self._block_size,
+                resource_root=self.resource_root, diagnostics_root=self.diagnostics_root,
+                planning=self._planning_policy.to_dict(),
+                worker_mode=(local_kernel.worker_mode if local_kernel is not None
+                             and local_kernel.worker_mode_explicit else None),
+                partitions=local_kernel.partitions if local_kernel is not None else None,
+                batch_rows=local_kernel.batch_rows if local_kernel is not None else None,
+                memory_bytes=local_kernel.memory_bytes if local_kernel is not None else None,
+                native_resources=local_kernel.native_resources if local_kernel is not None else None,
+            )
 
     def plan(
         self, source, plan, action_kind, *, terminal_category="action",
@@ -128,16 +144,6 @@ class LocalDatasetExecutor(DatasetExecutor):
     def schema(self, source: SourcePlan, plan: LogicalPlan) -> Any | None:
         """Read declared schema through the common compiler without execution."""
         return super().schema(source, plan)
-
-    def columns(
-        self, source: SourcePlan, plan: LogicalPlan, *, fetch_if_missing: bool,
-    ) -> list[str] | None:
-        if not fetch_if_missing:
-            return None
-        from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
-        request = make_action_request(self, source, plan, kind='columns',
-            arguments={'fetch_if_missing': fetch_if_missing})
-        return run_dataset_action(request)
 
     def num_blocks(self, source: SourcePlan, plan: LogicalPlan) -> int:
         if not isinstance(source, MaterializedSource) or not plan.is_empty:

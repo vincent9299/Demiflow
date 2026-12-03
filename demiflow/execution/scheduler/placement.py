@@ -43,13 +43,17 @@ def _grant_bytes(document_value: dict) -> bytes:
 
 
 class DataflowScheduler:
-    def __init__(self, physical: PhysicalDataflow, *, resources: ResourceManager, sealed=None, placements=None,
+    def __init__(self, physical: PhysicalDataflow, *, action_id: str, resources: ResourceManager, sealed=None, placements=None,
                  publication_reservation=None, hosts=(), bounds=None, policy=None, scope_id=None,
-                 action_id=None, execution_shares=None, source_domains=None) -> None:
+                 execution_shares=None, source_domains=None) -> None:
         if not isinstance(physical, PhysicalDataflow):
             raise DataflowError("INVALID_CONTRACT", "scheduler requires a sealed PhysicalDataflow")
         if resources is None:
             raise DataflowError("INVALID_CONTRACT", "scheduler requires the driver ResourceManager")
+        try:
+            identifier(action_id)
+        except ResourceError as error:
+            raise DataflowError('INVALID_CONTRACT', 'Scheduler requires its original action identity') from error
         if sealed is not None:
             from ..contracts.dataflow import SealedExecution
             if not isinstance(sealed, SealedExecution):
@@ -117,7 +121,7 @@ class DataflowScheduler:
         self._allocation_by_work = {}
         self._released_works = {}
         self._released_work_specs = {}
-        self._released_for_phase = set()
+        self._released_for_phase = {}
         self._assignment_epoch = 0
         self._resident_used = 0
         self._resident_by_allocation = {}
@@ -127,6 +131,7 @@ class DataflowScheduler:
         self._desired_revision = 0
         self._closed = False
         self._closing = False
+        self._draining_stages = set()
         self._close_mutation = None
         self._close_accepted = False
         self._close_fallback = None
@@ -176,10 +181,12 @@ class DataflowScheduler:
             raise DataflowError('INVALID_CONTRACT', 'Work understates its sealed instance requirement')
         if work.resident_bytes > self._bounds.max_resident_bytes:
             raise DataflowError("BUDGET_EXCEEDED", "work exceeds resident budget")
-        if work.work is not None and work.work.chunk is not None:
-            from ..contracts.chunk_work import validate_chunk_work
-            validate_chunk_work(work.work, action_id=self._action_id, plan_revision=self._physical.plan_revision,
-                stages=self._physical.stages, splits=self._physical.splits, policies=self._physical.chunk_policies)
+        if work.stage_id in self._draining_stages:
+            raise DataflowError('CAPACITY_PENDING', 'Stage is draining its original allocations', retryable=True)
+        if work.work is not None:
+            self._validate_work(work.work)
+        from ..contracts.dataflow_codec import encode_wire
+        encode_wire(work, type_name='ReadyWork', bounds=self._bounds)
         # Input refs describe bounded reliable roots, not one in-memory batch.
         # Their data extent is admitted by the existing material/work owners.
         existing = self._ready_index.get(work.operation_id)
@@ -204,16 +211,76 @@ class DataflowScheduler:
         self._ready.append(work)
         self._ready_index[work.operation_id] = work
 
+    def _validate_work(self, work):
+        """Check the sealed logical identity before keeping any scheduling state."""
+        from ..contracts.dataflow_codec import compute_whole_work_id
+        stage = self._stages.get(work.stage_id)
+        if stage is None or work.partition_id not in stage.partitions:
+            raise DataflowError('FENCED', 'Work is outside its sealed stage partition')
+        if work.chunk is not None:
+            from ..contracts.chunk_work import validate_chunk_work
+            validate_chunk_work(work, action_id=self._action_id, plan_revision=self._physical.plan_revision,
+                stages=self._physical.stages, splits=self._physical.splits,
+                policies=self._physical.chunk_policies, bounds=self._bounds)
+            return
+        if work.work_id != compute_whole_work_id(
+                self._action_id, self._physical.plan_revision, work.stage_id, work.partition_id):
+            raise DataflowError('FENCED', 'Work identity differs from the sealed partition')
+        expected = tuple(split.split_id for source in stage.occurrences
+            for index, split in enumerate(s for s in self._physical.splits if s.source_id == source)
+            if stage.partitions[index % len(stage.partitions)] == work.partition_id)
+        if work.source_split_ids != expected:
+            raise DataflowError('FENCED', 'Work source splits differ from the sealed partition')
+
     # -- E011 choose ------------------------------------------------------
     def _source_host_allowed(self, stage_id, host_id):
         stage = self._stages.get(stage_id)
         if stage is None:
             return True  # FitJob placement retains its separate original contract.
         required = {self._source_domains[occ] for occ in stage.occurrences if occ in self._source_domains}
+        required.update(split.required_domain for split in self._physical.splits
+                        if split.source_id in stage.occurrences)
         if not required:
             return True
         host = next((host for host in self._hosts if host.host_id == host_id), None)
         return host is not None and required <= set(host.source_domains)
+
+    def _host_allowed(self, stage_id, profile, host, *, input_refs=()):
+        from ...planning.dataflow_place import _isolation_tokens
+        if host.provider != ('local' if stage_id not in self._stages else self._policy.provider):
+            return False
+        journal = getattr(self._resources.state, 'journal', None)
+        revisions = {item.runtime_revision for item in self._hosts}
+        revision = (journal.recovery_identity()['platform_revision'] if journal is not None
+                    else next(iter(revisions)) if len(revisions) == 1 else None)
+        if revision is None or host.runtime_revision != revision:
+            return False
+        roots = [self._physical.constants_ref]
+        if self._sealed is not None:
+            roots.extend((self._sealed.physical_ref, self._sealed.logical_ref,
+                          self._sealed.code_pin_ref, self._sealed.identity_bridge_ref))
+        stage = self._stages.get(stage_id)
+        if stage is not None:
+            roots.extend(stage.kernel_refs)
+        roots.extend(ref for ref in input_refs if isinstance(ref, ArtifactRef))
+        stores = {self._policy.store_id, *(ref.store_id for ref in roots)}
+        return (stores <= set(host.store_domains)
+                and set(_isolation_tokens(profile)) <= set(host.isolation_capabilities)
+                and self._source_host_allowed(stage_id, host.host_id)
+                and (not gpu_count(profile) or not hasattr(self._resources.provider, 'device_host_feasible')
+                     or self._resources.provider.device_host_feasible(host.host_id, profile)))
+
+    def _lease_host_allowed(self, lease, *, input_refs=()):
+        host = next((host for host in self._hosts if host.host_id == lease.host_id), None)
+        return (host is not None and self._host_allowed(lease.stage_id, self._stages[lease.stage_id].profile,
+                                                      host, input_refs=input_refs)
+                and self._transport_host_allowed(lease.stage_id, lease.host_id))
+
+    def _producer_hosts(self, stage_ids):
+        from .residency import exchange_stage_owners
+        upstream = {producer for _, producer, consumer in exchange_stage_owners(self._physical)
+                    if consumer in stage_ids}
+        return upstream, {lease.host_id for lease in self.leases.values() if lease.stage_id in upstream}
 
     def _transport_host_allowed(self, stage_id, host_id):
         group = self._transport_groups.get(stage_id, frozenset((stage_id,)))
@@ -230,12 +297,19 @@ class DataflowScheduler:
         Summing cluster capacity cannot prove that any individual worker fits.
         Bind each partition to a host whose runtime/store were actually probed.
         """
-        assigned, selected, remaining = {}, set(), []
+        assigned, selected, remaining, inputs = {}, set(), [], {}
+        seen = set()
         for stage, work in pending:
             if (self._stages.get(stage.stage_id) != stage or work.stage_id != stage.stage_id
                     or work.partition_id not in stage.partitions
                     or work.resident_bytes < max(stage.resident_bytes, stage.profile.requests['memory_bytes'])):
                 raise DataflowError('INVALID_CONTRACT', 'Placement demand differs from its sealed stage')
+            if work.operation_id in seen:
+                raise DataflowError('INVALID_CONTRACT', 'Placement repeats a work operation')
+            seen.add(work.operation_id)
+            inputs[work.operation_id] = work.input_refs
+            if work.work is not None:
+                self._validate_work(work.work)
             original = self._allocation_by_operation.get(work.operation_id)
             if original is not None:
                 if original[0] != work or original[1] in selected:
@@ -248,12 +322,11 @@ class DataflowScheduler:
             if lease is None:
                 remaining.append((stage.stage_id, stage.profile, work.operation_id, work.resident_bytes))
             else:
-                if (not self._source_host_allowed(stage.stage_id, lease.host_id)
-                        or not self._transport_host_allowed(stage.stage_id, lease.host_id)):
+                if not self._lease_host_allowed(lease, input_refs=work.input_refs):
                     raise DataflowError('FENCED', 'Original placement lost its source access proof')
                 assigned[work.operation_id] = lease.host_id
                 selected.add(lease.allocation_id)
-        return {**assigned, **self._place_demands(remaining, include_live=True)}
+        return {**assigned, **self._place_demands(remaining, include_live=True, work_inputs=inputs)}
 
     def bind_job_capacity(self, budget, gpu):
         if self._job_budget is not None:
@@ -299,7 +372,13 @@ class DataflowScheduler:
             live.append((stage.stage_id, lease.host_id, capacity))
         return live
 
-    def _place_demands(self, pending, *, hosts=None, include_live=False):
+    def _place_demands(self, pending, *, hosts=None, include_live=False, work_inputs=None):
+        pending = tuple(pending)
+        work_inputs = {} if work_inputs is None else work_inputs
+        # Prove the demand can fit an empty envelope before classifying a
+        # failure caused by current occupation as retryable backpressure.
+        if include_live and pending and (self.leases or self._pending_apply is not None):
+            self._place_demands(pending, hosts=hosts, work_inputs=work_inputs)
         live = self._live_demands() if include_live else []
         if include_live and self._pending_apply is not None:
             work, lease, *_ = self._pending_apply
@@ -308,6 +387,10 @@ class DataflowScheduler:
                 'cpu_millis': profile.requests['cpu_millis'],
                 'memory_bytes': max(work.resident_bytes, profile.requests['memory_bytes']),
                 'gpu': gpu_count(profile)}))
+        def reject(reason):
+            occupied = bool(pending and live)
+            raise DataflowError('CAPACITY_PENDING' if occupied else 'RESOURCE_INFEASIBLE', reason,
+                                retryable=occupied)
         count = len(pending) + len(live)
         jobs = {stage.stage_id for stage in self._physical.jobs}
         is_job = bool(pending) and all(stage_id in jobs for stage_id, _, _, _ in pending)
@@ -317,16 +400,16 @@ class DataflowScheduler:
         workers = (budget.get('max_workers', 1) if is_job else
                    min(self._worker_limit, budget.get('max_workers', self._worker_limit)))
         if count > workers:
-            raise DataflowError('RESOURCE_INFEASIBLE', 'resident group exceeds active worker budget')
+            reject('resident group exceeds active worker budget')
         for stage_id in {sid for sid, _, _, _ in pending}:
             if stage_id in self._stages and (sum(sid == stage_id for sid, _, _, _ in pending)
                     + sum(sid == stage_id for sid, _, _ in live)) > self._stages[stage_id].replica_max:
-                raise DataflowError('RESOURCE_INFEASIBLE', 'Resident group exceeds sealed stage replica range')
+                reject('Resident group exceeds sealed stage replica range')
         resident = sum(max(amount, profile.requests['memory_bytes']) for _, profile, _, amount in pending)
         resident += sum(capacity['memory_bytes'] for _, _, capacity in live)
         stages = {stage_id for stage_id, _, _, _ in pending} | {stage_id for stage_id, _, _ in live}
         if not self._fits_resident(resident, stages):
-            raise DataflowError('RESOURCE_INFEASIBLE', 'resident group exceeds admitted memory budget')
+            reject('resident group exceeds admitted memory budget')
         requested = {
             'cpu_millis': sum(profile.requests['cpu_millis'] for _, profile, _, _ in pending)
                          + sum(capacity['cpu_millis'] for _, _, capacity in live),
@@ -335,8 +418,9 @@ class DataflowScheduler:
             'accelerator_gpu': sum(gpu_count(profile) for _, profile, _, _ in pending)
                                + sum(capacity['gpu'] for _, _, capacity in live)}
         if any(key in budget and amount > budget[key] for key, amount in requested.items()):
-            raise DataflowError('RESOURCE_INFEASIBLE', 'Resident group exceeds original allocator scope budget')
-        remaining = {h.host_id: dict(h.logical_resources) for h in (self._hosts if hosts is None else hosts)}
+            reject('Resident group exceeds original allocator scope budget')
+        descriptors = {h.host_id: h for h in (self._hosts if hosts is None else hosts)}
+        remaining = {key: dict(host.logical_resources) for key, host in descriptors.items()}
         for stage_id, host, capacity in live:
             if host not in remaining:
                 raise DataflowError('CAPACITY_PENDING', 'Original live allocation has no current verified host', retryable=True)
@@ -361,14 +445,15 @@ class DataflowScheduler:
             feasible = [host for host, capacity in remaining.items()
                         if (not pinned or pinned == {host})
                         and all(need[key] <= capacity.get(key, 0) for key in need)
-                        and all(self._source_host_allowed(stage, host)
-                            and (not gpu_count(profile) or not hasattr(self._resources.provider, 'device_host_feasible')
-                                 or self._resources.provider.device_host_feasible(host, profile))
-                            for stage, profile, _, _ in demands)]
+                        and all(self._host_allowed(stage, profile, descriptors[host],
+                                                  input_refs=work_inputs.get(operation, ()))
+                            for stage, profile, operation, _ in demands)]
             if not feasible:
-                raise DataflowError('RESOURCE_INFEASIBLE',
-                    'No verified host satisfies worker capacity and sealed transport placement')
-            host = max(feasible, key=lambda key: remaining[key]['cpu_millis'])
+                reject('No verified host satisfies worker capacity and sealed transport placement')
+            upstream, nearby = self._producer_hosts({stage for stage, _, _, _ in demands})
+            nearby.update(assigned[operation] for stage, _, operation, _ in pending
+                          if stage in upstream and operation in assigned)
+            host = min(feasible, key=lambda key: (key not in nearby, -remaining[key]['cpu_millis'], key))
             for _, _, operation_id, _ in demands:
                 assigned[operation_id] = host
             for key, amount in need.items():
@@ -381,6 +466,8 @@ class DataflowScheduler:
         return resident + reserved <= self._resident_budget
 
     def _feasible(self, work: ReadyWork) -> bool:
+        if work.stage_id in self._draining_stages:
+            return False
         if (self._execution_shares is not None and not self._execution_shares.can_reserve_progress(
                 self._action_id, self._execution_cohorts((work.stage_id,)))):
             return False
@@ -443,11 +530,14 @@ class DataflowScheduler:
                 raise DataflowError('FENCED', 'Work already owns a different physical placement')
             if lease.expires_at_ms <= _now_ms() or original in self._retirements:
                 raise DataflowError('FENCED', 'Work already owns an expired or retiring physical lease')
-            if (not self._source_host_allowed(work.stage_id, lease.host_id)
-                    or not self._transport_host_allowed(work.stage_id, lease.host_id)):
+            if not self._lease_host_allowed(lease, input_refs=work.input_refs):
                 raise DataflowError('FENCED', 'Work original placement lost its source access proof')
+            if not self._matches_running_worker(lease, self._observation(original), work_authority=True):
+                raise DataflowError('CAPACITY_PENDING', 'Original work has no current running capacity', retryable=True)
             return lease
-        for lease in sorted(self.leases.values(), key=lambda item: (item.host_id, item.allocation_id)):
+        _, nearby = self._producer_hosts((work.stage_id,))
+        for lease in sorted(self.leases.values(),
+                            key=lambda item: (item.host_id not in nearby, item.host_id, item.allocation_id)):
             allocation = lease.allocation_id
             if not self._transport_host_allowed(work.stage_id, lease.host_id):
                 continue
@@ -456,7 +546,7 @@ class DataflowScheduler:
                     or host_id is not None and lease.host_id != host_id or lease.expires_at_ms <= _now_ms()
                     or work.resident_bytes > self._resident_by_allocation[allocation]):
                 continue
-            if not self._source_host_allowed(work.stage_id, lease.host_id):
+            if not self._lease_host_allowed(lease, input_refs=work.input_refs):
                 continue
             if self._matches_running_worker(lease, self._observation(allocation), work_authority=True):
                 return lease
@@ -635,6 +725,9 @@ class DataflowScheduler:
 
     def _grant(self, allocation_id: str, boot_id: str, stage, partitions,
                run_id: str, attempt: int, fence: str) -> ArtifactRef:
+        from ..contracts.dataflow_codec import artifact_reference_fields
+        if self._sealed is None:
+            raise DataflowError('INVALID_CONTRACT', 'Worker grant requires its original sealed program root')
         expires_at_ms = _now_ms() + lease_ttl_ms(self._policy)
         document_value = {
             "grant_id": uuid.uuid4().hex, "run_id": run_id, "attempt": attempt,
@@ -642,6 +735,8 @@ class DataflowScheduler:
             "boot_id": boot_id, "controller_epoch": attempt, "stage_id": stage.stage_id,
             "partition_ids": list(partitions), "action_id": self._action_id,
             "plan_id": self._physical.plan_id, "plan_revision": self._physical.plan_revision,
+            "physical_ref": artifact_reference_fields(self._sealed.physical_ref),
+            "resource_profile": stage.profile.to_dict(),
             "expires_at_ms": expires_at_ms,
         }
         raw = _grant_bytes(document_value)
@@ -690,6 +785,29 @@ class DataflowScheduler:
         if (not observation or observation.get('allocation_id') != lease.allocation_id
                 or observation.get('phase') != 'RUNNING' or observation.get('cleanup') == 'CONFIRMED'):
             return False
+        effective = observation.get('effective_resources')
+        if effective is None:
+            return False
+        try:
+            ResourceProfile(requests=effective)
+        except ResourceError as error:
+            raise DataflowError('INVALID_CONTRACT', 'Original allocation has invalid effective resources') from error
+        required = self._stages[lease.stage_id].profile.requests
+        if any(effective.get(key, 0) < value for key, value in required.items()
+               if type(value) is int):
+            return False
+        if effective['memory_bytes'] < self._resident_by_allocation[lease.allocation_id]:
+            return False
+        requested_devices, observed_devices = {}, {}
+        for source, target in ((required, requested_devices), (effective, observed_devices)):
+            for device in source.get('accelerators', ()):
+                target[device['type']] = target.get(device['type'], 0) + device['count']
+        if any(observed_devices.get(kind, 0) < count for kind, count in requested_devices.items()):
+            return False
+        for key, value in required.get('custom', {}).items():
+            actual = effective.get('custom', {}).get(key)
+            if actual is None or actual['unit'] != value['unit'] or actual['amount'] < value['amount']:
+                return False
         boot = observation.get('boot_id')
         if boot is not None:
             return boot == lease.boot_id
@@ -727,7 +845,7 @@ class DataflowScheduler:
         self._cumulative_cost += work.resident_bytes
         self._pending_apply = None
 
-    def place(self, work: ReadyWork, *, prepare=None, host_id: str | None = None, deadline_ms=None,
+    def place(self, work: ReadyWork, *, prepare=None, host_id: str | None = None, deadline_ms: int,
               excluded_allocations=()) -> WorkerLease:
         """Stage the immutable launch before asking the sole allocator to spawn.
 
@@ -739,25 +857,25 @@ class DataflowScheduler:
             raise DataflowError("CANCELLED", "scheduler is closed")
         if self._sealed is None:
             raise DataflowError('INVALID_CONTRACT', 'Physical placement requires the original sealed launch roots')
-        from demiflow.execution.scheduler.native_limits import admission_timeout_ms
-
-        if deadline_ms is None:
-            deadline_ms = admission_timeout_ms(self._policy)
         if type(deadline_ms) is not int or deadline_ms <= 0:
             raise DataflowError('INVALID_CONTRACT', 'Worker placement requires a positive remaining deadline')
         deadline = time.monotonic() + deadline_ms / 1000
         stage = self._stages.get(work.stage_id)
         if stage is None or work.partition_id not in stage.partitions:
             raise DataflowError("INVALID_CONTRACT", "unknown stage/partition")
+        if work.stage_id in self._draining_stages:
+            raise DataflowError('CAPACITY_PENDING', 'Stage is draining its original allocations', retryable=True)
+        if work.work is not None:
+            self._validate_work(work.work)
         if (type(work.resident_bytes) is not int or work.resident_bytes <
                 max(stage.resident_bytes, stage.profile.requests['memory_bytes'])):
             raise DataflowError('INVALID_CONTRACT', 'Work understates its sealed instance requirement')
         if host_id is not None and not self._transport_host_allowed(work.stage_id, host_id):
             raise DataflowError('RESOURCE_INFEASIBLE', 'Worker placement violates its sealed transport group')
-        if host_id is None and len(self._transport_groups.get(work.stage_id, ())) > 1:
-            host_id = self._place_demands([(stage.stage_id, stage.profile, work.operation_id,
-                                           work.resident_bytes)], include_live=True)[work.operation_id]
-        self._reserve_execution_progress((work.stage_id,))
+        if host_id is not None:
+            host = next((host for host in self._hosts if host.host_id == host_id), None)
+            if host is None or not self._host_allowed(stage.stage_id, stage.profile, host, input_refs=work.input_refs):
+                raise DataflowError('RESOURCE_INFEASIBLE', 'No verified host satisfies the sealed worker requirements')
         run_id, attempt, fence = self._owner_binding()
         placement = self._allocation_by_operation.get(work.operation_id)
         allocation_id = None
@@ -772,6 +890,7 @@ class DataflowScheduler:
             if reused is not None:
                 if time.monotonic() >= deadline:
                     raise DataflowError('CAPACITY_PENDING', 'Worker reuse exhausted its deadline', retryable=True)
+                self._reserve_execution_progress((work.stage_id,))
                 return reused
         if allocation_id is None and self._pending_retirement is not None:
             raise DataflowError('CAPACITY_PENDING', 'Original worker retirement remains unconfirmed',
@@ -784,16 +903,23 @@ class DataflowScheduler:
                 raise DataflowError("CAPACITY_PENDING", "another worker acceptance remains unconfirmed", retryable=True)
             if pending_work != work or (host_id is not None and lease.host_id != host_id):
                 raise DataflowError("INVALID_CONTRACT", "pending worker launch changed")
+            if not self._lease_host_allowed(lease, input_refs=work.input_refs):
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Pending worker no longer satisfies its sealed host requirements')
             allocation_id = lease.allocation_id
             if time.monotonic() >= deadline:
                 raise DataflowError('CAPACITY_PENDING', 'Pending placement exhausted its deadline', retryable=True,
                                     context={'allocation_id': allocation_id})
+            self._reserve_execution_progress((work.stage_id,))
             self._apply_launch()
         if allocation_id is None:
             if len(self.leases) >= self._lease_limit or not self._can_allocate(work):
                 raise DataflowError("CAPACITY_PENDING", "worker/resident admission pending", retryable=True)
             if prepare is None:
                 raise DataflowError("INVALID_CONTRACT", "placement requires a staged worker launch")
+            if host_id is None:
+                host_id = self._place_demands(((stage.stage_id, stage.profile, work.operation_id,
+                                               work.resident_bytes),), include_live=True,
+                                               work_inputs={work.operation_id: work.input_refs})[work.operation_id]
             if time.monotonic() >= deadline:
                 raise DataflowError('CAPACITY_PENDING', 'Worker placement exhausted its deadline', retryable=True)
             allocation_id, boot_id = uuid.uuid4().hex, uuid.uuid4().hex
@@ -810,12 +936,14 @@ class DataflowScheduler:
                 remaining_ms = int((deadline - time.monotonic()) * 1000)
                 if remaining_ms <= 0:
                     raise DataflowError('CAPACITY_PENDING', 'Worker preparation exhausted its deadline', retryable=True)
+                self._reserve_execution_progress((work.stage_id,))
                 prepared = prepare(lease, stage, deadline_ms=remaining_ms)
                 if not isinstance(prepared, WorkerLease) or replace(prepared, grant_ref=grant_ref) != lease:
                     raise DataflowError("INVALID_CONTRACT", "launch preparation changed allocation identity")
             except BaseException:
                 self.grants.pop(allocation_id, None)
                 self.grant_refs.pop(allocation_id, None)
+                self._release_inactive_execution_progress()
                 raise
             self._pending_apply = (work, prepared, context, plan)
             if time.monotonic() >= deadline:
@@ -829,6 +957,7 @@ class DataflowScheduler:
         if time.monotonic() >= deadline:
             raise DataflowError('CAPACITY_PENDING', 'Worker placement exhausted its deadline', retryable=True,
                                 context={'allocation_id': allocation_id})
+        self._reserve_execution_progress((work.stage_id,))
         self._resources.reconcile_once(fence, deadline, 16)
         observed = self._observation(allocation_id, deadline=deadline)
         phase = observed["phase"] if observed else "absent"
@@ -838,6 +967,11 @@ class DataflowScheduler:
                                 "worker did not reach RUNNING: " + phase,
                                 retryable=pending, context={"allocation_id": allocation_id,
                                 "conditions": list((observed or {}).get("conditions") or ())})
+        if not self._lease_host_allowed(lease, input_refs=work.input_refs):
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Worker no longer satisfies its sealed host requirements')
+        if observed.get('effective_resources') is None:
+            raise DataflowError('CAPACITY_PENDING', 'Original allocation capacity is not observed', retryable=True,
+                                context={'allocation_id': allocation_id})
         if not self._matches_running_worker(lease, observed, work_authority=False):
             raise DataflowError('FENCED', 'Provider has no matching original physical worker evidence')
         if self._hosts:
@@ -861,21 +995,15 @@ class DataflowScheduler:
                 or work.partition_id not in lease.partition_ids
                 or restore_ref is not None and type(restore_ref) is not ArtifactRef):
             raise DataflowError('FENCED', 'Work is outside its physically admitted lease')
-        if not self._transport_host_allowed(work.stage_id, lease.host_id):
-            raise DataflowError('RESOURCE_INFEASIBLE', 'Reused Worker violates its sealed transport group')
+        inputs = work.input_refs + ((restore_ref,) if restore_ref is not None else ())
+        if not self._lease_host_allowed(lease, input_refs=inputs):
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Reused Worker no longer satisfies its sealed host requirements')
         original_grant = json.loads(self.grants[lease.allocation_id])
         if (original_grant['run_id'], original_grant['attempt'], original_grant['fence']) != (run_id, attempt, fence):
             raise DataflowError('FENCED', 'Work grant belongs to a different execution owner')
-        if self._action_id is not None:
-            from ..contracts.dataflow_codec import compute_whole_work_id
-
-            if work.chunk is not None:
-                from ..contracts.chunk_work import validate_chunk_work
-                validate_chunk_work(work, action_id=self._action_id, plan_revision=self._physical.plan_revision,
-                    stages=self._physical.stages, splits=self._physical.splits, policies=self._physical.chunk_policies)
-            elif work.work_id != compute_whole_work_id(self._action_id, self._physical.plan_revision,
-                                                       lease.stage_id, work.partition_id):
-                raise DataflowError('FENCED', 'Work identity differs from the sealed partition')
+        self._validate_work(work)
+        if not self._matches_running_worker(current, self._observation(lease.allocation_id), work_authority=True):
+            raise DataflowError('FENCED', 'Work has no current running physical allocation')
         previous = self._work_assignments.get(lease.allocation_id)
         if previous is not None:
             old_work, epoch, old_restore = previous
@@ -885,21 +1013,32 @@ class DataflowScheduler:
                 return epoch
             raise DataflowError('CAPACITY_PENDING', 'Work assignment would replace an occupied logical slot',
                                 retryable=True)
+        if work.stage_id in self._draining_stages:
+            raise DataflowError('CAPACITY_PENDING', 'Stage is draining its original allocations', retryable=True)
         if work.chunk is not None and not self._chunk_admissible(
                 ReadyWork(work=work, resident_bytes=self._resident_by_allocation[lease.allocation_id]), chunk_frontiers):
             raise DataflowError('CAPACITY_PENDING', 'Original ordered head retains its scheduling capacity', retryable=True)
         if (work.work_id in self._allocation_by_work or work.work_id in self._released_for_phase
                 or any(previous[0] == work.work_id for previous in self._released_works.values())):
             raise DataflowError('FENCED', 'Work already has an assignment or release')
-        if not self._matches_running_worker(current, self._observation(lease.allocation_id), work_authority=True):
-            raise DataflowError('FENCED', 'Work has no current running physical allocation')
-        self._reserve_execution_progress((work.stage_id,))
-        if self._execution_shares is not None:
-            self._execution_shares.admit_holder(self._action_id, lease.allocation_id, lease.boot_id)
-        self._assignment_epoch += 1
-        if self._assignment_epoch >= 2**63:
+        epoch = self._assignment_epoch + 1
+        if epoch >= 2**63:
             raise DataflowError('BUDGET_EXCEEDED', 'Work assignment epoch exhausted')
-        self._work_assignments[lease.allocation_id] = (work, self._assignment_epoch, restore_ref)
+        if (len(self._work_assignments) >= min(self._lease_limit, self._bounds.max_partitions)
+                or len(self._allocation_by_work) >= min(self._lease_limit, self._bounds.max_partitions)):
+            raise DataflowError('BUDGET_EXCEEDED', 'Work assignment table exceeds its original bound')
+        from ..contracts.dataflow_codec import encode_wire
+        encoded_bytes = len(encode_wire(work, type_name='PartitionWork', bounds=self._bounds))
+        if restore_ref is not None:
+            encoded_bytes += len(encode_wire(restore_ref, type_name='ArtifactRef', bounds=self._bounds))
+        if encoded_bytes > self._bounds.max_control_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Work and restore references exceed the control byte bound')
+        if self._execution_shares is not None:
+            self._execution_shares._admit_work(self._action_id, lease.allocation_id, lease.boot_id,
+                                              self._execution_cohorts((work.stage_id,)),
+                                              work=work, assignment_epoch=epoch)
+        self._assignment_epoch = epoch
+        self._work_assignments[lease.allocation_id] = (work, epoch, restore_ref)
         self._allocation_by_work[work.work_id] = lease.allocation_id
         return self._assignment_epoch
 
@@ -1066,7 +1205,7 @@ class DataflowScheduler:
 
 
     # -- E013 complete ----------------------------------------------------
-    def complete(self, work_id: str, *, assignment_epoch: int, completion_ref: ArtifactRef) -> None:
+    def complete(self, work_id: str, *, assignment_epoch: int, completion_ref: ArtifactRef | str) -> None:
         """Release a logical work slot only for its exact cleanup confirmation."""
         if type(assignment_epoch) is not int or not 0 < assignment_epoch < 2**63:
             raise DataflowError('INVALID_CONTRACT', 'Logical completion requires epoch and original work evidence')
@@ -1081,7 +1220,8 @@ class DataflowScheduler:
         work = self._work_assignments[allocation][0]
         from ..contracts.chunk_work import validate_chunk_work, validate_work_completion_identity
         policy = (validate_chunk_work(work, action_id=self._action_id, plan_revision=self._physical.plan_revision,
-            stages=self._physical.stages, splits=self._physical.splits, policies=self._physical.chunk_policies)
+            stages=self._physical.stages, splits=self._physical.splits,
+            policies=self._physical.chunk_policies, bounds=self._bounds)
             if work.chunk is not None else None)
         validate_work_completion_identity(completion_ref, chunk_policy=policy)
         maximum = self._bounds.max_pending_events if self._physical.chunk_policies else self._bounds.max_partitions
@@ -1093,19 +1233,46 @@ class DataflowScheduler:
                 work_id=work_id, assignment_epoch=assignment_epoch)
         self._released_works[allocation] = released
         self._released_work_specs[allocation] = work
-        self._released_for_phase.add(work_id)
+        self._released_for_phase[work_id] = 'whole' if policy is None else policy.handoff_mode
         del self._work_assignments[allocation]
         del self._allocation_by_work[work_id]
 
+    @property
+    def released_work_ids(self) -> tuple[str, ...]:
+        """Current bounded release evidence, awaiting a covering phase ACK."""
+        return tuple(sorted(self._released_for_phase))
+
     def complete_phase(self, *, commit_id: str, completed_work_ids) -> None:
         """Compress released logical work covered by the original phase ACK."""
-        members = tuple(completed_work_ids)
-        maximum = self._bounds.max_pending_events if self._physical.chunk_policies else self._bounds.max_partitions
         if (type(commit_id) is not str or len(commit_id) != 64
-                or set(commit_id) - set('0123456789abcdef') or len(members) > maximum
-                or len(set(members)) != len(members) or self._allocation_by_work.keys() & set(members)):
-            raise DataflowError('INVALID_CONTRACT', 'Phase ACK does not match released logical work')
-        self._released_for_phase.difference_update(members)
+                or set(commit_id) - set('0123456789abcdef')):
+            raise DataflowError('INVALID_CONTRACT', 'Phase ACK requires its original commit identity')
+        members = self._released_members(completed_work_ids)
+        for member in members:
+            del self._released_for_phase[member]
+        self._release_inactive_execution_progress()
+
+    def _released_members(self, work_ids, *, memory_only=False):
+        maximum = self._bounds.max_pending_events if self._physical.chunk_policies else self._bounds.max_partitions
+        if (type(work_ids) not in (tuple, list) or len(work_ids) > maximum
+                or any(type(member) is not str for member in work_ids)
+                or len(set(work_ids)) != len(work_ids) or self._allocation_by_work.keys() & set(work_ids)
+                or not set(work_ids) <= self._released_for_phase.keys()
+                or memory_only and any(self._released_for_phase[key] != 'memory_incremental' for key in work_ids)):
+            raise DataflowError('INVALID_CONTRACT', 'Compaction does not match original released logical work')
+        return work_ids
+
+    def retire_memory_releases(self, *, work_ids: tuple[str, ...]) -> None:
+        """Compact memory releases after 03 verifies complete downstream custody.
+
+        The caller proves real peer release and every original work release.
+        This removes only bounded deduplication summaries, preserving the last
+        release per allocation. It neither creates a cut ACK nor returns any
+        physical or storage capacity or advances the source/domain frontier.
+        """
+        members = self._released_members(work_ids, memory_only=True)
+        for member in members:
+            del self._released_for_phase[member]
         self._release_inactive_execution_progress()
 
     @property
@@ -1114,8 +1281,18 @@ class DataflowScheduler:
 
     # -- E014 drain -------------------------------------------------------
     def _release_lease(self, allocation_id: str, *, deadline_ms: int, reason: str) -> bool:
-        _, attempt, fence = self._owner_binding()
+        if type(deadline_ms) is not int or deadline_ms <= 0:
+            raise DataflowError('INVALID_CONTRACT', 'Worker exit requires a positive remaining deadline')
         deadline = time.monotonic() + deadline_ms / 1000.0
+        lease = self.leases.get(allocation_id)
+        if lease is None or allocation_id not in self._lease_stage:
+            raise DataflowError('FENCED', 'Worker exit is outside the original scheduler scope')
+        grant = json.loads(self.grants[allocation_id])
+        if grant['scope_id'] != self.scope_id or grant['boot_id'] != lease.boot_id:
+            raise DataflowError('FENCED', 'Worker exit differs from its original physical grant')
+        run_id, attempt, fence = self._owner_binding()
+        if (grant['run_id'], grant['attempt'], grant['fence']) != (run_id, attempt, fence):
+            raise DataflowError('FENCED', 'Worker exit belongs to another execution owner')
         if self._pending_apply is not None:
             raise DataflowError('CAPACITY_PENDING', 'Original worker launch remains unconfirmed',
                                 retryable=True)
@@ -1123,6 +1300,8 @@ class DataflowScheduler:
             raise DataflowError('CAPACITY_PENDING', 'Another original worker retirement remains unconfirmed',
                                 retryable=True)
         if allocation_id not in self._retirements:
+            if time.monotonic() >= deadline:
+                return False
             context = self._context(uuid.uuid4().hex)
             release = ReleaseSpec(allocation_id, 'DRAINED', 'drain-' + allocation_id, deadline_ms, reason)
             desired = tuple(request for key, request in self._requests.items() if key != allocation_id)
@@ -1133,6 +1312,8 @@ class DataflowScheduler:
             _, context, plan = self._pending_retirement
             if context.controller_epoch != attempt or context.authority_token != fence:
                 raise DataflowError('FENCED', 'Worker retirement belongs to a different owner')
+            if time.monotonic() >= deadline:
+                return False
             try:
                 accepted = self._resources.apply(context, plan)
             except ResourceError as error:
@@ -1147,6 +1328,8 @@ class DataflowScheduler:
             self._desired_revision = accepted['desired_revision']
             self._pending_retirement = None
         while True:
+            if time.monotonic() >= deadline:
+                return False
             self._resources.reconcile_once(fence, deadline, 16)
             try:
                 observation = self._observation(allocation_id, deadline=deadline)
@@ -1178,15 +1361,40 @@ class DataflowScheduler:
         if type(deadline_ms) is not int or deadline_ms <= 0:
             raise DataflowError("INVALID_CONTRACT", "drain deadline_ms must be a positive int")
         deadline = time.monotonic() + deadline_ms / 1000.0
+        self._draining_stages.add(stage_id)
         pending = [work.work_id for work, _, _ in self._work_assignments.values() if work.stage_id == stage_id]
         if pending:
             # Non-migratable state: never preempt a model whose work is unfinished.
             raise DataflowError("DEADLINE_EXCEEDED", "stage has unfinished work: " + stage_id,
                                 context={"stage_id": stage_id, "pending": len(pending)})
+        while self._pending_apply is not None and self._pending_apply[0].stage_id == stage_id:
+            work, lease, context, _ = self._pending_apply
+            _, attempt, fence = self._owner_binding()
+            if (context.controller_epoch, context.authority_token) != (attempt, fence):
+                raise DataflowError('FENCED', 'Pending launch belongs to another execution owner')
+            if int((deadline - time.monotonic()) * 1000) <= 0:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Stage launch acceptance remains unconfirmed',
+                                    context={'stage_id': stage_id, 'allocation_id': lease.allocation_id})
+            try:
+                self._apply_launch()
+            except DataflowError as error:
+                if error.code != 'CAPACITY_PENDING':
+                    raise
+                time.sleep(min(.01, max(0, deadline - time.monotonic())))
         leases = [alloc for alloc, sid in self._lease_stage.items() if sid == stage_id]
         for allocation_id in leases:
-            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
-            self.retire_worker(self.leases[allocation_id], deadline_ms=remaining_ms)
+            while allocation_id in self.leases:
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                if remaining_ms <= 0:
+                    raise DataflowError('DEADLINE_EXCEEDED', 'Stage physical exit remains unconfirmed',
+                                        context={'stage_id': stage_id, 'allocation_id': allocation_id})
+                try:
+                    self.retire_worker(self.leases[allocation_id], deadline_ms=remaining_ms)
+                except DataflowError as error:
+                    if error.code != 'CAPACITY_PENDING':
+                        raise
+                    time.sleep(min(.01, max(0, deadline - time.monotonic())))
+        self._draining_stages.discard(stage_id)
 
     def retire_worker(self, lease: WorkerLease, *, deadline_ms: int) -> None:
         """Retire one exact allocation after the driver drains its original work."""

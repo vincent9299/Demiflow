@@ -112,10 +112,9 @@ def _maintenance_owner(journal, configuration, *, recover_resources=False, prese
     claimed = False
     failure = None
     try:
-        if recover_resources:
-            journal.claim_execution(configuration, fence, recover_resources=True, preserve_jobs=preserve_jobs)
-        else:
-            journal.claim_execution(configuration, fence)
+        deadline = _recovery_deadline(configuration, deadline=journal._maintenance_deadline)
+        _claim_and_recover(journal, configuration, fence, recover_resources=recover_resources,
+                           preserve_jobs=preserve_jobs, deadline=deadline)
         claimed = True
         yield fence
     except BaseException as exc:
@@ -141,6 +140,39 @@ def _maintenance_owner(journal, configuration, *, recover_resources=False, prese
                 if failure is None:
                     raise
                 failure.add_note('Maintenance owner release also failed: ' + str(cleanup))
+
+
+def _recovery_deadline(configuration, *, deadline):
+    """One original cleanup budget, shared by claim, physical proof and GC."""
+    return min(time.monotonic() + configuration['limits']['cancel_grace_s'], deadline)
+
+
+def _claim_and_recover(journal, configuration, fence, *, recover_resources, preserve_jobs, deadline,
+                       after_claim=None):
+    """The original runtime lease owner alone sequences recovery participants."""
+    from demiflow.errors import ExecutionConflict
+    if time.monotonic() >= deadline:
+        raise ExecutionConflict('Original execution recovery deadline expired')
+    attempt = journal.claim_execution(configuration, fence, handoff_cleanup=recover_resources)
+    if after_claim is not None:
+        if time.monotonic() >= deadline:
+            raise ExecutionConflict('Original execution recovery deadline expired')
+        after_claim(attempt)
+    if recover_resources:
+        from demiflow.execution.hosts.execution_recovery import recover_execution_resources
+        recover_execution_resources(journal, configuration, fence,
+                                    preserve_jobs=preserve_jobs, deadline=deadline)
+    # Preserve the original publication exclusion and recursive-lease rule.
+    # No artifact reconciliation can precede physical owner verification.
+    from demiflow.execution.storage.lease import exclusive_here
+    if not exclusive_here(journal.directory / '.dataflow-store') and journal.pending_dataflow_gc(mode='run_exclusive'):
+        from demiflow.execution.storage.gc import recover_published_gc
+        result = recover_published_gc(journal, fence, deadline=deadline)
+        if result.get('blocked'):
+            raise ExecutionConflict('Published artifact reconciliation is still owned or unknown: ' + result['blocked'])
+    if time.monotonic() >= deadline:
+        raise ExecutionConflict('Original execution recovery deadline expired')
+    return attempt
 
 
 @contextmanager
@@ -247,7 +279,7 @@ class RunContext:
 
     def __init__(self, directory, *, entry_identity=None, limits=None, resume=False,
                  journal=None, check_stop=None, training=None, explicit_limits=None,
-                 worker_host_ref=None, execution: ExecutionConfig | None = None):
+                 execution: ExecutionConfig | None = None):
         from demiflow.execution.executors.plan_capture import current_capture
         if current_capture() is not None:
             from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -261,16 +293,21 @@ class RunContext:
         self.requested_limits = limits
         if execution is not None and type(execution) is not ExecutionConfig:
             raise TypeError('execution must be an ExecutionConfig')
-        if execution is not None and execution.worker_host_ref is not None:
-            if worker_host_ref is not None and worker_host_ref != execution.worker_host_ref:
-                raise RecoveryContractError('Execution configuration and Worker deployment differ')
-            worker_host_ref = execution.worker_host_ref
+        worker_host_ref = None if execution is None else execution.worker_host_ref
         self.requested_execution = execution
         self.execution = None
         self.execution_binding = None
-        self.request_shares = None
+        self._worker_host = None
+        self._worker_host_scope = None
+        self._entry_host_cleanup_confirmed = False
+        self.resource_envelope = None
+        self._native_resources_inherited = False
+        self._request_shares = None
         self.default_executor = None
+        self._owns_executor = False
         self._sdk_executor_scope = None
+        self._executor_borrows = {}
+        self._token = None
         self.explicit_limits = declared_limit_keys(limits, explicit_limits)
         self.unconfirmed_window = 'hard'
         self.resuming = resume
@@ -295,12 +332,14 @@ class RunContext:
         self._control_declarations = {}
         self._execution_shares = None
         self._run_control_bounds = None
+        self._source_window_limits = None
         self._execution_control_ready = False
         self._execution_control_admitted = False
         self._execution_control_retired = False
         self.started = None
         self._draining = False
         self._quarantined_workers = []
+        self._quarantined_checks = {}
         self._diagnostic_owner = None
         self._driver_control_budget = None
 
@@ -312,6 +351,20 @@ class RunContext:
     @limits.setter
     def limits(self, value):
         self._limits = value
+
+    @property
+    def native_resources_inherited(self):
+        """Whether attach verified this exact native slice of a sealed host budget."""
+        return self._native_resources_inherited
+
+    @property
+    def worker_host(self):
+        """Lend this run's original admitted host, never a reconstructed copy."""
+        with self._lifecycle_lock:
+            self.assert_execution_control_ready()
+            if self._closing or self._worker_host is None:
+                raise RecoveryContractError('Run has no active admitted Worker host')
+            return self._worker_host
 
     def report(self, *, attempt: int | None = None,
                action_ids: Sequence[str] | None = None,
@@ -371,14 +424,24 @@ class RunContext:
 
     @classmethod
     def start(cls, directory=None, *, entry_identity=None, limits=None, training=None,
-              worker_host_ref=None, execution=None):
+              execution=None):
+        """Declare a new run with optional frozen execution settings.
+
+        Identity, the runtime lease and effective limits are established when
+        entering the returned context; construction starts no business work.
+        """
         directory = directory or Path(tempfile.gettempdir()) / "demiflow-runs" / uuid.uuid4().hex
         return cls(directory, entry_identity=entry_identity, limits=limits, training=training,
-                   worker_host_ref=worker_host_ref, execution=execution)
+                   execution=execution)
 
     @classmethod
     def resume(cls, reference, *, entry_identity=None, limits=None, training=None,
-               worker_host_ref=None, execution=None):
+               execution=None):
+        """Continue an original RunRef under its saved identity and total limits.
+
+        The returned context checks physical cleanup on entry. Actions still
+        validate their original code, state and confirmed results separately.
+        """
         if not isinstance(reference, RunRef):
             raise TypeError("Resume requires the original platform RunRef")
         # Unified history admission before any business start: the run must carry a
@@ -395,13 +458,15 @@ class RunContext:
         if binding.get("run_id") != reference.run_id:
             raise RecoveryContractError("RunRef identity does not match its directory")
         context = cls(reference.directory, entry_identity=entry_identity, limits=limits, resume=True,
-                      training=training, worker_host_ref=worker_host_ref, execution=execution)
+                      training=training, execution=execution)
         context.expected_run_id = reference.run_id
         return context
 
     @staticmethod
     def cancel(reference):
         """Request cancellation through the existing lifecycle control record."""
+        if type(reference) is not RunRef:
+            raise TypeError('Cancellation requires the original platform RunRef')
         journal = RunJournal(reference.directory)
         binding = journal.recovery_identity()
         if binding is None or binding['run_id'] != reference.run_id:
@@ -412,19 +477,33 @@ class RunContext:
     def attach(cls, journal, *, entry_identity=None, limits=None, explicit_limits=None, check_stop=None,
                training_project_root=None, execution=None):
         """Adopt a supervisor's existing run/attempt; do not invent another run."""
-        if execution is not None and not journal.path.is_file():
-            raise RecoveryContractError('Execution configuration requires an admitted host run')
+        if not journal.path.is_file():
+            raise RecoveryContractError('Attach requires an admitted host run')
         state = journal.execution_status()
-        if execution is not None and state is None:
-            raise RecoveryContractError('Execution configuration requires an admitted host run')
-        resuming = state is not None and state['attempt'] > 1
+        if state is None or type(state.get('attempt')) is not int or not 1 <= state['attempt'] <= 32:
+            raise RecoveryContractError('Attach requires an admitted host attempt')
+        resuming = state['attempt'] > 1
         binding = journal.recovery_identity() if resuming else None
+        if resuming and binding is None:
+            raise RecoveryContractError('Attached recovery requires its original run identity')
         if binding is not None and limits is not None and explicit_limits is None:
             # Older manifests recorded provenance only in the original run identity.
             explicit_limits = binding.get('limits_explicit', ())
         context = cls(journal.directory, journal=journal, entry_identity=entry_identity, limits=limits,
                       explicit_limits=explicit_limits, check_stop=check_stop, resume=resuming, execution=execution)
         context.training_project_root = training_project_root
+        if execution is not None and execution.native_resources is not None:
+            # This host adapter recognizes the original managed manifest only.
+            # The caller's ExecutionConfig cannot self-declare inherited limits;
+            # the complete immutable host limits must match first. Keep Forge's
+            # existing native-limit projection as the sole producer of its slice.
+            from demiflow.execution.journal.run_reader import read_run
+            with read_run(journal.directory, deadline=time.monotonic() + 1.) as reader:
+                admitted = reader.execution_view(detail='identity', attempt=state['attempt'])['manifest']
+            if (admitted.get('runtime_contract') == 'demiflow_forge_runtime_v1'
+                    and admitted.get('limits') == limits):
+                from demiflow.execution.pipeline.execution_config import host_native_limits
+                context._native_resources_inherited = dict(execution.native_resources) == host_native_limits(limits)
         if resuming:
             context.expected_run_id = binding['run_id'] if binding is not None else None
         return context
@@ -455,18 +534,56 @@ class RunContext:
         self.execution.validate_run_ceiling(configuration['limits'], bounds)
         return bounds
 
+    def _bind_worker_host(self):
+        from demiflow.execution.hosts.pipeline_deployment import admitted_worker_host
+        from demiflow.execution.pipeline.local_kernel import current_dataset_executor
+
+        selected = current_dataset_executor()
+        hint = None
+        if self.worker_host_ref is None and selected is not None:
+            # This names the original adapter's intent only. The host owner
+            # must prove the actual local/connected-Ray carrier independently.
+            hint = {'local': 'local', 'ray': 'ray_core'}.get(selected.NAME)
+            if hint is None:
+                raise RecoveryContractError('Dataset executor has no supported Worker host intent')
+        with self._lifecycle_lock:
+            if self._worker_host is not None:
+                raise RecoveryContractError('Run Worker host was already admitted')
+            # This owner must not live in the unconditional journal stack:
+            # unknown physical/GC results retain its original connection.
+            scope = admitted_worker_host(
+                execution_binding=self.execution_binding, deployment_ref=self.worker_host_ref,
+                provider_hint=hint)
+            self._worker_host_scope = scope
+            self._worker_host = scope.__enter__()
+
+    def _exit_worker_host_scope(self, *, confirmed, error=None):
+        scope = self._worker_host_scope
+        if scope is None:
+            return
+        if confirmed:
+            scope.__exit__(None, None, None)
+            self._worker_host_scope = None
+        else:
+            # 08's explicit context has no destructor cleanup. Keep the exact
+            # original owner even after closing this run's entry/journal FDs.
+            pending = error or RecoveryContractError('Original host owners or material GC remain unconfirmed')
+            scope.__exit__(type(pending), pending, pending.__traceback__)
+
     def _bind_execution_executor(self):
         execution = self.execution
-        if execution is None or all(value is None for value in (
-                execution.resource_root, execution.diagnostics_root, execution.planning)):
+        from demiflow.execution.pipeline.local_kernel import current_dataset_executor, dataset_executor_scope
+        selected = current_dataset_executor()
+        if selected is not None:
+            self._borrow_execution_executor(selected)
+            self.default_executor = selected
+            return
+        if execution is None:
             return
         from demiflow.execution.executors.local import LocalDatasetExecutor
-        from demiflow.execution.pipeline.local_kernel import current_dataset_executor, dataset_executor_scope
         from demiflow.planning.policy import parse_platform_planning_policy
-        if current_dataset_executor() is not None:
-            raise RecoveryContractError('Execution configuration cannot replace an already-bound Dataset executor')
         planning = parse_platform_planning_policy(execution.planning)
-        if getattr(self, '_worker_host_provider', None) == 'ray_core':
+        if self._worker_host.provider == 'ray_core':
             from demiflow.execution.executors.ray import RayDatasetExecutor
             self.default_executor = RayDatasetExecutor(
                 workers=execution.workers or min(4, planning.max_parallelism),
@@ -477,10 +594,43 @@ class RunContext:
                 resource_root=execution.resource_root, diagnostics_root=execution.diagnostics_root,
                 planning_policy=planning)
         self.default_executor.bind_declaration_scope(self.ref, execution_binding=self.execution_binding)
-        self._journal_connections.callback(self.default_executor.close)
+        self._owns_executor = True
+        self._journal_connections.callback(self._close_owned_executor)
         scope = dataset_executor_scope(self.default_executor)
         scope.__enter__()
         self._sdk_executor_scope = scope
+
+    def _close_owned_executor(self):
+        if self._owns_executor:
+            self._owns_executor = False
+            self.default_executor.close()
+
+    def _borrow_execution_executor(self, executor):
+        """Keep each borrowed port bound until this run's real owners finish."""
+        with self._lifecycle_lock:
+            if not self.active or self._closing:
+                raise RecoveryContractError('Closed run cannot borrow an executor')
+            if executor in self._executor_borrows:
+                if executor.execution_binding != self.execution_binding:
+                    raise RecoveryContractError('Borrowed executor binding changed')
+                return
+            if len(self._executor_borrows) >= self._run_control_bounds.max_nodes:
+                raise RecoveryContractError('Run executor borrows exceed its bounded metadata')
+            borrow = executor.borrow_declaration_scope(self.ref,
+                execution_binding=self.execution_binding, execution=self.execution)
+            borrow.__enter__()
+            self._executor_borrows[executor] = borrow
+            self._journal_connections.callback(self._return_borrowed_executor, executor)
+
+    def _return_borrowed_executor(self, executor):
+        borrow = self._executor_borrows.pop(executor, None)
+        if borrow is not None:
+            borrow.__exit__(None, None, None)
+
+    def _restore_current(self):
+        if self._token is not None:
+            token, self._token = self._token, None
+            _CURRENT.reset(token)
 
     def _unbind_execution_executor(self):
         # ContextVar tokens belong to this Driver thread. The object itself
@@ -492,22 +642,32 @@ class RunContext:
     def _bind_request_share_authority(self, bounds):
         self.execution_binding = (self.ref.run_id, self.attempt, self.fence,
                                   identity(self.execution.durable_value() if self.execution else None))
-        if self.execution is None:
-            return
-        if not self.execution.has_request_quotas:
-            return
-        from demiflow.execution.journal.request_shares import RequestShareState
-        prior = self.attempt - 1 if self.attempt > 1 else None
-        self.request_shares = RequestShareState(run_id=self.ref.run_id, quota_epoch=self.attempt, fence=self.fence,
-            policies=self.execution.request_policies, resources=self.execution.request_resources,
-            bounds=bounds, prior_quota_epoch=prior)
-        origin = self.journal.source_binding(_REQUEST_SENDER_ORIGIN)
-        self._request_sender_admitted = origin is not None
-        # All grants under the stored configuration protocol require a durable
-        # admission first. Absence proves no earlier attempt could use this port.
-        if prior is not None and (origin is None or self.journal.request_senders_exited(
-                run_id=self.ref.run_id, prior_attempt=prior)):
-            self.request_shares.confirm_prior_sender_exit(prior_quota_epoch=prior)
+        self._request_sender_admitted = self.journal.source_binding(_REQUEST_SENDER_ORIGIN) is not None
+
+    def get_request_shares(self, *, bounds):
+        """Lazily lend the one run authority after original resource recovery."""
+        from demiflow.execution.contracts.dataflow import Bounds
+        if type(bounds) is not Bounds:
+            raise TypeError('Request shares require the original action Bounds')
+        with self._lifecycle_lock:
+            self.assert_execution_control_ready()
+            if self._closing:
+                raise RecoveryContractError('Closing run cannot lend request state')
+            if self.execution is None or not self.execution.has_request_quotas:
+                return None
+            if self._request_shares is None:
+                from demiflow.execution.journal.request_shares import RequestShareState
+                prior = self.attempt - 1 if self.attempt > 1 else None
+                state = RequestShareState(run_id=self.ref.run_id, quota_epoch=self.attempt, fence=self.fence,
+                    policies=self.execution.request_policies, resources=self.execution.request_resources,
+                    bounds=self._run_control_bounds, prior_quota_epoch=prior)
+                # Absence proves no previous attempt used the original sender
+                # port; otherwise only its durable actual exit opens recovery.
+                if prior is not None and (not self._request_sender_admitted or self.journal.request_senders_exited(
+                        run_id=self.ref.run_id, prior_attempt=prior)):
+                    state.confirm_prior_sender_exit(prior_quota_epoch=prior)
+                self._request_shares = state
+            return self._request_shares
 
     def record_request_sender_admission(self, binding, *, provider_uid=None):
         """Pin the original grant authority before the first trusted sender can use it."""
@@ -599,7 +759,8 @@ class RunContext:
             if self._execution_shares is None:
                 groups = {} if self.execution is None else self.execution.node_groups
                 state = ExecutionShareState(run_id=self.ref.run_id, fence=self.fence,
-                    quota_epoch=self.attempt, node_groups=groups, bounds=self._run_control_bounds)
+                    quota_epoch=self.attempt, node_groups=groups, bounds=self._run_control_bounds,
+                    source_window=self._source_window_limits)
                 self._execution_shares = state
             return self._execution_shares
 
@@ -644,7 +805,9 @@ class RunContext:
                     configuration['native_host_admission'] = 'journal-origin-v1'
             if self.worker_host_ref is not None:
                 from demiflow.execution.hosts.pipeline_deployment import resolve_run_worker
-                self._worker_host_provider, self._native_worker_deployment = resolve_run_worker(self.worker_host_ref)
+                # Refuse unknown named deployments before initializing a run.
+                # This pure lookup grants no connection or resource ownership.
+                resolve_run_worker(self.worker_host_ref)
                 self._native_host_admission = configuration.get('native_host_admission')
             self.ref = RunRef(str(self.directory), configuration["run_id"])
             if self.resuming and self.ref.run_id != self.expected_run_id:
@@ -652,12 +815,27 @@ class RunContext:
             self.limits = configuration["limits"]
             self.explicit_limits = frozenset(configuration.get("limits_explicit", ()))
             self.unconfirmed_window = configuration.get('unconfirmed_window', 'hard')
+            from types import MappingProxyType
+            self._source_window_limits = MappingProxyType({
+                'rows': configuration['limits']['checkpoint_unconfirmed_rows'],
+                'bytes': configuration['limits']['checkpoint_unconfirmed_bytes'],
+                'byte_mode': ('target' if self.unconfirmed_window == 'target'
+                              and 'checkpoint_unconfirmed_bytes' not in self.explicit_limits else 'hard'),
+                # No additional run-wide source allowance has been proven by
+                # the original physical admission. Per-worker row sizes and
+                # RSS grants cannot enlarge this shared unconfirmed window.
+                'headroom_bytes': 0,
+            })
             bounds = self._bind_execution_configuration(configuration, existing=old is not None)
             if bounds is None:
                 from demiflow.planning.dataflow_policy import resolve_runtime_policy
                 _, bounds = resolve_runtime_policy({}, configuration['limits'], provider='local')
             self._run_control_bounds = bounds
             self.deadline = configuration["started_at"] + self.limits["timeout_s"]
+            # This is the parent's actual frozen grant, not another grant or
+            # a reconstruction from the run's requested resource ceilings.
+            from demiflow.resources.capacity import inherited_envelope
+            self.resource_envelope = inherited_envelope()
             if not self.external_control:
                 if not self.resuming:
                     self.journal.initialize(configuration, attempts=True)
@@ -672,13 +850,27 @@ class RunContext:
                     self.journal.begin_attempt(expected_attempt=state["attempt"],
                                                expected_revision=state["revision"])
                 self.journal.transition({"prepared"}, "running")
-            self.attempt = self.journal.claim_execution(configuration, self.fence, recover_resources=True,
-                                                        preserve_jobs=True)
+            recovery_deadline = _recovery_deadline(configuration,
+                deadline=time.monotonic() + self.deadline - time.time())
+            recovery = RunJournal(self.directory, attempt=self.journal.attempt,
+                                  _maintenance_deadline=recovery_deadline)
+            def admit_original_host(attempt):
+                self.attempt = attempt
+                self.execution_binding = (self.ref.run_id, attempt, self.fence,
+                    identity(self.execution.durable_value() if self.execution else None))
+                # Ray recovery must inspect the original connected cluster.
+                # This admits only that carrier; the action gate remains shut
+                # until its original resources and artifacts are reconciled.
+                self._bind_worker_host()
+            with recovery.connection_scope():
+                self.attempt = _claim_and_recover(recovery, configuration, self.fence,
+                    recover_resources=True, preserve_jobs=True, deadline=recovery_deadline,
+                    after_claim=admit_original_host)
+            self._entry_host_cleanup_confirmed = True
             self.journal = RunJournal(self.directory, attempt=self.attempt)
             self._journal_connections.enter_context(self.journal.connection_scope())
             self.journal.clean_orphans(self.fence)
             self._bind_request_share_authority(bounds)
-            self._bind_execution_executor()
             origin = self.journal.source_binding(_EXECUTION_CONTROL_ORIGIN)
             if origin is not None and origin != {
                     'schema': 'demiflow.execution-control-origin.v1', 'run_id': self.ref.run_id}:
@@ -686,21 +878,26 @@ class RunContext:
             self._execution_control_admitted = origin is not None
             self.active = True
             self.started = time.monotonic()
-            # claim_execution above synchronously retired original row-worker
-            # scopes through 08; preserved training jobs are separate owners.
-            self._execution_control_ready = True
             self._token = _CURRENT.set(self)
+            self._bind_execution_executor()
+            # The explicit 08 recovery above retired original row-worker
+            # scopes; preserved training jobs remain separate original owners.
+            self._execution_control_ready = True
             return self
         except BaseException as failure:
             self._execution_control_ready = False
             self._execution_control_retired = True
-            for cleanup in (self._unbind_execution_executor, self._journal_connections.close,
+            for cleanup in (self._unbind_execution_executor, self._restore_current,
+                            lambda: self._exit_worker_host_scope(
+                                confirmed=self._entry_host_cleanup_confirmed, error=failure),
+                            self._journal_connections.close,
                             self._close_runtime_lease):
                 try:
                     cleanup()
                 except BaseException as cleanup_error:
                     if cleanup_error is not failure:
                         failure.add_note('Run entry cleanup also failed: ' + str(cleanup_error))
+            self.active = False
             raise
 
     def _close_runtime_lease(self):
@@ -710,103 +907,187 @@ class RunContext:
 
     def __exit__(self, exc_type, exc, tb):
         with self._lifecycle_lock:
+            if not self.active or self._closing:
+                raise RecoveryContractError('Only an entered RunContext can exit once')
             self._closing = True
             iterators = tuple(self._bound_iterators)
             self._execution_control_ready = False
             self._execution_control_retired = True
         failure = exc
-        def cleanup(label, callback):
+
+        def remember(label, error):
             nonlocal failure
+            if failure is None:
+                failure = error
+            elif error is not failure:
+                failure.add_note(label + ': ' + str(error))
+
+        def cleanup(label, callback):
             try:
                 callback()
-            except BaseException as cleanup_error:
-                if failure is None:
-                    failure = cleanup_error
-                elif cleanup_error is not failure:
-                    failure.add_note(label + ': ' + str(cleanup_error))
+            except BaseException as error:
+                remember(label, error)
+                return False
+            return True
 
+        if self._request_shares is not None:
+            cleanup('Request admission closure also failed', self._request_shares.begin_close)
         for iterator in iterators:
+            cleanup('Dataset iterator closure also failed', iterator.close)
+        cleanup('Dataset executor unbinding also failed', self._unbind_execution_executor)
+        cleanup('Run context restoration also failed', self._restore_current)
+        cleanup('Dataset executor closure also failed', self._close_owned_executor)
+
+        def finish_owned_resources():
+            """Apply the same completion gates after synchronous or deferred exit."""
+            def check_owned_exit():
+                from demiflow.execution.hosts.run_state import RunResourceState
+                if getattr(self, '_published_gc_guard_failed', False):
+                    raise RecoveryContractError('Original action cleanup remains unconfirmed')
+                if RunResourceState(self.journal).unfinished_scopes(self.ref.run_id):
+                    raise RecoveryContractError('Original physical resource scopes remain unconfirmed')
+
+            def check_complete():
+                if self.journal.incomplete_execution():
+                    raise RecoveryContractError('Run has unconfirmed actions, outputs, state or source ACKs')
+
+            def check_final_state():
+                # Unknown or deferred optional collection does not replace
+                # either mandatory gate, including in an asynchronous drain.
+                cleanup('Run stop check also failed', self.check_stop)
+                cleanup('Run completion check also failed', check_complete)
+
+            def finish_material_gc():
+                from demiflow.execution.storage.gc import finish_run_gc
+                finish_run_gc(self)
+
             try:
-                iterator.close()
-            except BaseException as cleanup_error:
-                if failure is None:
-                    failure = cleanup_error
-                elif cleanup_error is not failure:
-                    failure.add_note('Dataset iterator closure also failed: ' + str(cleanup_error))
-        try:
-            self._unbind_execution_executor()
-        except BaseException as cleanup_error:
-            if failure is None:
-                failure = cleanup_error
-            elif cleanup_error is not failure:
-                failure.add_note('Dataset executor unbinding also failed: ' + str(cleanup_error))
-        finish_worker_hosts = getattr(self, '_finish_worker_hosts', None)
-        def finish_owned_state():
-            from demiflow.execution.storage.gc import finish_run_gc
-            cleanup('Run GC also failed', lambda: finish_run_gc(self))
-            cleanup('Run orphan cleanup also failed', lambda: self.journal.clean_orphans(self.fence))
-            if finish_worker_hosts is not None:
-                cleanup('Native Worker host closure also failed', finish_worker_hosts)
+                owners_exited = True
+                with self._lifecycle_lock:
+                    checks = tuple(self._quarantined_checks.values())
+                for check_owner_result in checks:
+                    if not cleanup('Original action cleanup result also failed', check_owner_result):
+                        owners_exited = False
+                finish_hosts = getattr(self, '_finish_worker_hosts', None)
+                if finish_hosts is not None and not cleanup('Native Worker host closure also failed', finish_hosts):
+                    owners_exited = False
+                # A terminated cleanup thread may have failed. Its termination
+                # alone never proves that resources or material owners exited.
+                if not cleanup('Run owner verification also failed', check_owned_exit):
+                    owners_exited = False
+                if not owners_exited:
+                    return  # Original recovery retains the durable owner/scope facts.
+                if self._execution_shares is not None and not cleanup(
+                        'Execution share retirement also failed', self._execution_shares.retire):
+                    return  # Unreturned holders are not refunded by run shutdown.
+                if self._request_shares is not None:
+                    def close_request_shares():
+                        if self._request_shares.close() is not True:
+                            raise RecoveryContractError('Original request senders or recovery gate remain unconfirmed')
+                    if not cleanup('Request share retirement also failed', close_request_shares):
+                        return
+                gc_finished = cleanup('Run GC also failed', finish_material_gc)
+                if not gc_finished:
+                    check_final_state()
+                    return
+                result = getattr(self, '_published_gc_result', None)
+                if result and result.get('blocked'):
+                    try:
+                        deferred = (result.get('deferred') is True
+                                    and not self.journal.pending_dataflow_gc())
+                    except BaseException as error:
+                        remember('Run GC deferral verification also failed', error)
+                        check_final_state()
+                        return
+                    if not deferred:
+                        check_final_state()
+                        remember('Run GC remains pending', RecoveryContractError(
+                            'Run GC remains pending: ' + str(result['blocked'])))
+                        return
+                if not cleanup('Run orphan cleanup also failed',
+                               lambda: self.journal.clean_orphans(self.fence)):
+                    check_final_state()
+                    return
+                check_final_state()
+                if not cleanup('Run host connection closure also failed',
+                        lambda: self._exit_worker_host_scope(confirmed=True)):
+                    return
+                if not self.external_control:
+                    cleanup('Run final confirmation also failed', lambda: self.journal.finish_execution(
+                        self.fence, 'succeeded' if failure is None else 'failed'))
+                else:
+                    cleanup('Run final confirmation also failed', lambda: self.journal.release_execution(self.fence))
+            finally:
+                self.active = False
+                if self._worker_host_scope is not None:
+                    cleanup('Run host connection retention also failed',
+                            lambda: self._exit_worker_host_scope(confirmed=False, error=failure))
+                cleanup('Run journal closure also failed', self._journal_connections.close)
+                cleanup('Run lease closure also failed', self._close_runtime_lease)
 
-        def finish_journal():
-            if not self.external_control:
-                self.journal.finish_execution(self.fence, 'succeeded' if failure is None else 'failed')
-            else:
-                self.journal.release_execution(self.fence)
-
-        workers = [worker for worker in self._quarantined_workers if worker.is_alive()]
+        with self._lifecycle_lock:
+            workers = [worker for worker in self._quarantined_workers if worker.is_alive()]
         if workers:
-            # A blocked native writer cannot be killed safely. Keep its handles
-            # and exclusive run lease isolated until its producer exits. This
-            # finalizer schedules no graph work and permits no replacement owner.
+            # Keep the original journal and lease with actual live cleanup.
+            # Entry locks are distinct from persistent physical allocations.
             self._draining = True
-            _CURRENT.reset(self._token)
-            def finish_owned_resources():
-                nonlocal failure
+            pending_error = RecoveryContractError('Native writer is isolated while draining; run lease is retained')
+            remember('Run has live owned cleanup', pending_error)
+
+            def drain_owned_resources():
+                join_failed = set()
                 try:
-                    for worker in workers:
-                        worker.join()
-                    if failure is None:
-                        failure = RecoveryContractError('Run exited while owned work was still draining')
-                    finish_owned_state()
-                    cleanup('Run final confirmation also failed', finish_journal)
+                    pending = workers
+                    while pending:
+                        for worker in pending:
+                            try:
+                                worker.join()
+                            except BaseException as error:
+                                if worker not in join_failed:
+                                    remember('Run drain also failed', error)
+                                    join_failed.add(worker)
+                                # A failed wait does not stop its real owner.
+                                # Keep this finalizer following it, with bounded
+                                # error notes and without a busy retry loop.
+                                if worker.is_alive():
+                                    threading.Event().wait(0.05)
+                        with self._lifecycle_lock:
+                            pending = [worker for worker in self._quarantined_workers if worker.is_alive()]
+                    finish_owned_resources()
                 finally:
-                    self.active = False
-                    cleanup('Run journal closure also failed', self._journal_connections.close)
-                    cleanup('Run lease closure also failed', self._close_runtime_lease)
                     self._drain_failure = failure
-            self._drain_finalizer = threading.Thread(target=finish_owned_resources,
+
+            self._drain_finalizer = threading.Thread(target=drain_owned_resources,
                 name='demiflow-owned-writer-drain', daemon=True)
-            self._drain_finalizer.start()
+            try:
+                self._drain_finalizer.start()
+            except BaseException as error:
+                remember('Run drain thread could not start', error)
+                # If a new follower cannot be started, this exiting controller
+                # remains the real follower until the registered owners stop.
+                # Never leave their lease with an unstarted finalizer.
+                drain_owned_resources()
             if exc is None:
-                if failure is not None:
-                    failure.add_note('Native writer is isolated while draining; run lease is retained')
-                    raise failure
-                raise RecoveryContractError('Native writer is isolated while draining; run lease is retained')
+                raise failure
             return False
-        try:
-            if self.active:
-                finish_owned_state()
-                if failure is None:
-                    cleanup('Run stop check also failed', self.check_stop)
-                if failure is None:
-                    def check_complete():
-                        if self.journal.incomplete_execution():
-                            raise RecoveryContractError("Run has unconfirmed actions, outputs, state or source ACKs")
-                    cleanup('Run completion check also failed', check_complete)
-                cleanup('Run final confirmation also failed', finish_journal)
-        finally:
-            self.active = False
-            cleanup('Run journal closure also failed', self._journal_connections.close)
-            cleanup('Run context restoration also failed', lambda: _CURRENT.reset(self._token))
-            cleanup('Run lease closure also failed', self._close_runtime_lease)
+        finish_owned_resources()
         if exc is None and failure is not None:
             raise failure
         return False
 
-    def quarantine_worker(self, worker):
-        if worker not in self._quarantined_workers:
-            self._quarantined_workers.append(worker)
+    def quarantine_worker(self, worker, *, check_complete=None):
+        if not isinstance(worker, threading.Thread) or check_complete is not None and not callable(check_complete):
+            raise TypeError('Quarantine requires the original cleanup thread and an optional result checker')
+        with self._lifecycle_lock:
+            if not self.active:
+                raise RecoveryContractError('Closed run cannot adopt another cleanup owner')
+            if worker not in self._quarantined_workers:
+                self._quarantined_workers.append(worker)
+            if check_complete is not None:
+                existing = self._quarantined_checks.get(worker)
+                if existing is not None and existing != check_complete:
+                    raise RecoveryContractError('Original cleanup result checker changed')
+                self._quarantined_checks[worker] = check_complete
 
     def check_stop(self):
         if not self.active:
@@ -822,6 +1103,24 @@ class RunContext:
         state = self.journal.execution_status()
         if state["status"] in {"stopping", "cancelled"}:
             raise RecoveryContractError("Execution cancellation requested")
+
+    def _create_target_was_absent(self, action_id, declaration):
+        """Read an original create admission; never infer current target absence."""
+        from demiflow.execution.contracts.recovery_contract import identifier
+        from demiflow.execution.journal.run_reader import read_run
+        from demiflow.execution.outputs.lance_sink import create_target_absent_binding
+        identifier(action_id)
+        binding = self.journal.source_binding(action_id + '-create-target-absent')
+        if binding is None:
+            return False
+        with read_run(self.directory, deadline=time.monotonic() + 1.) as reader:
+            summary = reader.execution_view(detail='summary', action_ids=[action_id], attempt=self.attempt)
+        intent = summary['actions'].get(action_id, {}).get('intent')
+        if intent is None and self.attempt > 1:
+            prior = self.journal.action_history([action_id], before_attempt=self.attempt, kinds=['intent'])
+            intent = prior[-1]['value'] if prior else None
+        expected = create_target_absent_binding(self.ref.run_id, action_id, declaration, intent)
+        return expected is not None and expected == binding
 
     @contextmanager
     def persist_admitted_effect(self):
@@ -964,11 +1263,16 @@ def execution_scope():
         yield capture.context
         return
     context = current_run()
+    from demiflow.execution.pipeline.local_kernel import current_dataset_executor
+    selected = current_dataset_executor()
     if context is not None:
         context.check_stop()
+        if selected is not None:
+            context._borrow_execution_executor(selected)
         yield context
     else:
-        with RunContext.start() as context:
+        execution = selected.execution_config if selected is not None else None
+        with RunContext.start(execution=execution) as context:
             yield context
 
 

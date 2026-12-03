@@ -1,4 +1,4 @@
-"""Pure maxima of the closed v6 chunk grammar, without live owners or grants."""
+"""Pure maxima of the closed chunk grammar, without live owners or grants."""
 from types import MappingProxyType
 
 from .dataflow import ChunkPolicy, CONTROL_INT_MAX
@@ -8,7 +8,8 @@ from .record_codec import _json_shape, json_metadata_memory_bound, metadata_stru
 
 def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
                           input_refs, channels, buffers, effects, sinks, bounds,
-                          source_cursor_memory=None, transfer_memory=None):
+                          source_cursor_memory=None, transfer_memory=None,
+                          source_window_grants=0):
     """Bound all five W roles using source/transport owner-proved field widths.
 
     Returns encoded maxima for WorkChunk, PartitionWork, WorkCompletion and
@@ -16,6 +17,8 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
     Active PartitionWork occupies W even though its carrier is CutRequest.
     Counts are sealed cardinalities, never live credit or sampled observations.
     No reference is synthesized as available runtime material here.
+    Original downstream chunk work has no source grants. Any other caller must
+    supply its proved maximum retained grant count, independently of W.
     """
     if type(policy) is not ChunkPolicy:
         raise DataflowError('INVALID_CONTRACT', 'Chunk metadata needs a typed candidate policy')
@@ -30,6 +33,10 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
     for value in (source_cursor_memory, transfer_memory):
         if value is not None and (type(value) is not int or not 0 < value <= CONTROL_INT_MAX):
             raise DataflowError('INVALID_CONTRACT', 'Chunk metadata resident proof must be positive and bounded')
+    from .execution_shares import source_window_usage_bounds
+    usage = source_window_usage_bounds(source_window_grants, bounds=bounds)
+    if usage is None:
+        return None
     source_memory = source_cursor_memory if source_cursor_memory is not None else json_metadata_memory_bound(source_cursor_bytes)
     transfer_memory = transfer_memory if transfer_memory is not None else json_metadata_memory_bound(transfer_bytes)
     maximum = CONTROL_INT_MAX
@@ -56,7 +63,7 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
         output = dict(kind='chunk_output', root_ref=None, rows=maximum,
             encoded_bytes=maximum, domain_id='f' * 64, split_ordinal=maximum, chunk_ordinal=maximum)
         output_bytes = size(output) - 4 + material
-        completion = dict(schema='demiflow.work_completion.v1',
+        completion = dict(schema='demiflow.work_completion.v3',
             run_id='r' * 128, action_id='a' * 128, attempt=maximum, fence='f' * 128,
             plan_id='f' * 64, plan_revision=maximum, stage_id='s' * 128,
             partition_id='p' * 128, work_id='f' * 64, participant_id='f' * 64,
@@ -65,10 +72,12 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
             channels={('c' * 108 + f'{i:020d}'): None for i in range(channels)},
             buffers=[None] * buffers, effects=[None] * effects,
             sinks={('s' * 108 + f'{i:020d}'): None for i in range(sinks)},
-            completion_reason='terminal_satisfied', chunk=None)
+            completion_reason='terminal_satisfied', chunk=None,
+            boundary_ref=None, source_window_usage=[])
         completion_bytes = (size(completion) + chunk_bytes - 4
             + len(policy.source_split_ids) * (source_cursor_bytes - 4)
-            + channels * (output_bytes - 4) + (buffers + effects + sinks) * (reference - 4))
+            + channels * (output_bytes - 4) + (buffers + effects + sinks) * (reference - 4)
+            + usage['encoded_bytes'] - size([]))
         frontier = dict(schema='demiflow.chunk_frontier.v1', domain_id='f' * 64,
             next_split_ordinal=maximum, next_chunk_ordinal=maximum,
             source_cursors=[None] * len(policy.source_split_ids), ready_work=[], completed={},
@@ -83,9 +92,11 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
         slot = max(chunk_bytes + 1, work_bytes + 1, evidence + 68, active)
         frontier_bytes = (size(frontier) + len(policy.source_split_ids) * (source_cursor_bytes - 4)
                           + policy.max_pending_chunks * slot)
-        # Every independently framed DTO includes its original v6 envelope.
+        # Current completion and containing frontier use v9; WorkChunk and
+        # PartitionWork retain v6. These shells have identical encoded widths.
         def framed(name, count):
-            return size(dict(schema='demiflow.runtime_wire.v6', type=name, payload=None)) - 4 + count
+            version = 9 if name in ('WorkCompletion', 'ChunkFrontier') else 6
+            return size(dict(schema=f'demiflow.runtime_wire.v{version}', type=name, payload=None)) - 4 + count
         result = dict(work_chunk=framed('WorkChunk', chunk_bytes),
                       partition_work=framed('PartitionWork', work_bytes),
                       work_completion=framed('WorkCompletion', completion_bytes),
@@ -108,7 +119,8 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
     output_memory = mem(output) - none + material_memory
     completion_memory = (mem(completion) - (1 + len(policy.source_split_ids) + channels + buffers + effects + sinks) * none
         + chunk_memory + len(policy.source_split_ids) * source_memory + channels * output_memory
-        + (buffers + effects + sinks) * reference_memory)
+        + (buffers + effects + sinks) * reference_memory
+        + usage['resident_bytes'] - mem([]))
     # Mapping and sequence entries include their real bounded key/pointer
     # envelopes; all leaves are charged independently without alias discount.
     evidence_memory = max(reference_memory + mem(typed('ArtifactRef')) - none,

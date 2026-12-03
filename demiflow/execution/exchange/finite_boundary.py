@@ -316,7 +316,8 @@ def project_completed_streams(completion, *, physical, store, bounds, frame_call
         if selected is not None and not any(stream['edge_id'] == spec.edge_id for stream in selected):
             continue
         if spec.mode != 'finite_sealed':
-            if doc['schema'] != 'demiflow.channel_completion.v3':
+            from .dataflow_channels import completion_has_exact_coverage
+            if not completion_has_exact_coverage(doc):
                 _fail('older completion lacks exact stream ranges','UNSUPPORTED_CAPABILITY')
             for direction in (('inputs','outputs') if selected is None else ('outputs',)):
                 result[direction].extend(item for item in doc['exact_coverage'][direction]
@@ -384,6 +385,17 @@ class FiniteBoundaryVerifier:
         if metadata_bytes(closed) > min(self.bounds.max_control_bytes,self.bounds.max_resident_bytes):
             _fail('finite proof metadata exceeds original byte budget', 'BUDGET_EXCEEDED')
 
+    def producer(self, spec, member):
+        """Adopt an already authenticated successful seal, without work EOF."""
+        if (self.specs.get(spec.edge_id) != spec or member.partition_id not in spec.producer_partitions
+                or member.generation != spec.route_epoch or member.status != 'succeeded'):
+            _fail('finite producer differs from its original sealed scope', 'FENCED')
+        key = spec.edge_id, member.partition_id
+        if key in self.producers and self.producers[key] != member:
+            _fail('one producer changes its original manifest', 'FENCED')
+        self.producers[key] = member
+        self._admit_metadata()
+
     def completion(self, completed, doc):
         """Adopt only a channel document already verified from WorkCompletion."""
         from .dataflow_channels import channel_producer_completions
@@ -392,10 +404,7 @@ class FiniteBoundaryVerifier:
             members = channel_producer_completions(state)
             if len(members) != 1 or members[0].partition_id != completed.partition_id:
                 _fail('finite output lacks its original successful producer')
-            key = spec.edge_id, completed.partition_id
-            if key in self.producers and self.producers[key] != members[0]:
-                _fail('one producer changes its original manifest', 'FENCED')
-            self.producers[key] = members[0]
+            self.producer(spec, members[0])
         if completed.partition_id in spec.consumer_partitions:
             from .dataflow_channels import read_finite_seal_members
             if state['seal_ref'] is None:
@@ -404,7 +413,8 @@ class FiniteBoundaryVerifier:
                 store=self.store, bounds=self.bounds)
             self.finished_consumers[spec.edge_id, completed.partition_id] = {
                 member.partition_id: member for member in members}
-            if 'exact_coverage' in doc:
+            from .dataflow_channels import completion_has_exact_coverage
+            if completion_has_exact_coverage(doc):
                 for item in doc['exact_coverage']['inputs']:
                     member = self.finished_consumers[spec.edge_id, completed.partition_id][item['stream']['producer_partition']]
                     full = [[0, member.last_sequence + 1]] if member.last_sequence >= 0 else []
@@ -433,20 +443,45 @@ class FiniteBoundaryVerifier:
         self.coverages[key] = ref, contract.merge_checkpoint_ranges([*ranges, *coverage['ranges']])
         self._admit_metadata()
 
-    def prove(self):
-        """Verify all producers and exact range conservation for every real target."""
+    def prove(self, *, participating_partitions=None, final=True):
+        """Verify actual manifests and the consumers in the original cut.
+
+        A nonfinal producer wave may precede other producers and consumers.
+        Its existing completion closure retains the unconsumed manifest; an
+        absent member supplies neither a success fact nor consumed ranges.
+        Once a consumer participates, its seal still needs every producer.
+        """
         edges = self.specs  # An absent/unsealed producer is not a proven empty stream.
+        if type(final) is not bool or (participating_partitions is not None
+                and (type(participating_partitions) is not frozenset
+                     or any(type(value) is not str for value in participating_partitions))):
+            _fail('finite wave requires its original frozen work membership', 'INVALID_CONTRACT')
+        if participating_partitions is None:
+            participating_partitions = frozenset(part for spec in edges.values()
+                for part in (*spec.producer_partitions, *spec.consumer_partitions))
         results = {}
         for edge in edges:
             spec = self.specs[edge]
-            if {producer for eid, producer in self.producers if eid == edge} != set(spec.producer_partitions):
+            actual = {producer for eid, producer in self.producers if eid == edge}
+            consumers = set(spec.consumer_partitions) & participating_partitions
+            required = (set(spec.producer_partitions) if final or consumers
+                        else set(spec.producer_partitions) & participating_partitions)
+            if not required <= actual or not actual <= set(spec.producer_partitions):
                 _fail('finite scope lacks an original successful producer', 'CAPACITY_PENDING')
             for producer in spec.producer_partitions:
+                if producer not in actual:
+                    continue  # Future work is not an empty/succeeded producer.
                 original = self.producers[edge, producer]
                 total = original.last_sequence + 1
                 full = [[0, total]] if total else []
                 selections = {}
                 for target in exchange_stream_targets(spec, producer):
+                    if not final and target not in participating_partitions:
+                        if ((edge, target) in self.finished_consumers
+                                or (edge, producer, target) in self.coverages):
+                            _fail('finite coverage names a consumer outside its original cut', 'FENCED')
+                        selections[target] = []
+                        continue  # Verify the body, without claiming adoption.
                     if (edge, target) in self.finished_consumers:
                         if self.finished_consumers[edge, target][producer] != original:
                             _fail('completed consumer seal differs from this original producer', 'FENCED')

@@ -1,4 +1,5 @@
 """Sealed whole targets match real simultaneous instances and original ceilings."""
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -22,7 +23,7 @@ from test_source_domain_candidates import _host
 def original_source(max_replicas):
     policy, bounds = resolve_runtime_policy({'max_active_workers': 8, 'max_replicas': max_replicas,
         'fusion': False}, {'memory_bytes': 2**20, 'max_row_bytes': 128, 'max_batch_bytes': 512}, provider='local')
-    graph = lower_action(request(data.range(8).select_columns(['id'])), bounds=bounds).graph
+    graph = lower_action(request(data.range(8).select_columns(['id'])), bounds=bounds, inputs=CompileInputs()).graph
     snapshot = SourceSnapshot(graph.sources[0], 'range', {'count': 8, 'independent_completion': True},
                               True, 'seek', None)
     locators = tuple({'start': 2*index, 'end': 2*(index+1)} for index in range(4))

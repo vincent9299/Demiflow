@@ -92,6 +92,10 @@ class FiniteInputDrain:
         self._index_bytes = size
 
     def _frame_call(self, function, *args, retained=0, **kwargs):
+        # A restore candidate is not installed in runner._finite_input yet.
+        # Its validated descriptions coexist with the original live owner.
+        if getattr(self, '_restore_candidate', False):
+            retained += self.retained_bytes
         return self.runner._frame_call(function, *args,
                                        _frame_retained=retained + kwargs.pop('_frame_retained', 0),
                                        _frame_check_stop=self._services.check_stop, **kwargs)
@@ -153,8 +157,13 @@ class FiniteInputDrain:
         self._states, self._entries, self._metadata_bytes = states, members, ceiling
 
     def restore(self, value):
+        if (self._chunk is not None or self._states or self._entries or self._stream is not None
+                or self._active is not None or self._active_entry is not None):
+            raise DataflowError('FENCED', 'Finite restore cannot replace a live input owner')
         if type(value) is not dict or len(value) > self.runner.bounds.max_edges:
             raise DataflowError('FENCED', 'invalid finite read frontier')
+        candidate = FiniteInputDrain(self.runner, services=self._services)
+        candidate._restore_candidate = True
         for edge_id, state in value.items():
             if (type(edge_id) is not str or type(state) is not dict
                     or set(state) != {'seal_ref', 'positions'}):
@@ -163,7 +172,9 @@ class FiniteInputDrain:
                 ref = ArtifactRef(**state['seal_ref'])
             except (TypeError, ValueError) as exc:
                 raise DataflowError('FENCED', 'invalid finite read seal reference') from exc
-            self.adopt(edge_id, ref, restored=state['positions'])
+            candidate.adopt(edge_id, ref, restored=state['positions'])
+        self._states, self._entries, self._metadata_bytes = (candidate._states,
+            candidate._entries, candidate._metadata_bytes)
 
     def snapshot(self):
         if self._chunk is not None:
@@ -171,17 +182,65 @@ class FiniteInputDrain:
         return {edge: {'seal_ref': dict(state['seal_ref']), 'positions': dict(state['positions'])}
                 for edge, state in self._states.items()}
 
+    def _completed_borrowed_entries(self, spec):
+        """Authenticate the original kernel-owned finite input after real finish.
+
+        A reference handoff ends the transport input but does not process its
+        rows. Only the original semantic owner completing its business work,
+        with no early input satisfaction, permits a complete finite boundary.
+        """
+        runner = self.runner
+        edge, actual = self._edge(spec.edge_id)
+        kernel = runner.e._kernels.get((edge.consumer, runner.partition))
+        if (actual != spec or kernel is None or not kernel.accepts_finite_reference(edge.input_port)
+                or edge.consumer not in runner._finished or edge.edge_id not in runner._finished_ports
+                or edge.edge_id in runner._closed_inputs):
+            raise DataflowError('CAPACITY_PENDING', 'Borrowed finite input awaits its original business finish')
+        port = kernel._ports[edge.input_port]
+        if not port.eoi or kernel._finish_cursor is not None:
+            raise DataflowError('CAPACITY_PENDING', 'Borrowed finite input still has an original live owner')
+        seal = runner.e._channels.seal_ref(spec.channel_id)
+        if seal is None:
+            raise DataflowError('CAPACITY_PENDING', 'Borrowed finite input lacks its original adopted seal')
+        entries = validate_finite_members(self._services, seal, spec, target=runner.partition,
+                                         frame_call=self._frame_call)
+        held = tuple(item['input'] for item in port._borrowed if item['input']['edge_id'] == spec.edge_id)
+        by_producer = {entry['producer']: entry for entry in entries}
+        if (len(held) != len(entries) or len({entry['producer'] for entry in held}) != len(held)
+                or any(by_producer.get(entry['producer']) != entry for entry in held)):
+            raise DataflowError('FENCED', 'Finished finite boundary differs from the original borrowed port')
+        return entries
+
+    def checkpoint_positions(self, spec):
+        """One original reader/finished borrower projection for all boundaries."""
+        state = self._states.get(spec.edge_id)
+        if state is not None:
+            return dict(state['positions'])
+        return {entry['producer']: entry['total_rows']
+                for entry in self._completed_borrowed_entries(spec)}
+
     def checkpoint_inputs(self):
         """Read only this drain's adopted manifests and actual consumed cursors."""
         from demiflow.execution.exchange.finite_boundary import project_finite_input_boundary
         values = []
-        for edge_id, entries in self._entries.items():
+        # Ordinary drains retain consumed cursors. Reference-borrowing kernels
+        # retain the same authenticated seal in their own spool; they never
+        # install or advance a second drain merely to construct a snapshot.
+        states = [(edge_id, entries, self._states[edge_id]['positions'])
+                  for edge_id, entries in self._entries.items()]
+        if self._chunk is None:
+            for spec in self.runner.e._input_specs:
+                if spec.mode == 'finite_sealed' and spec.edge_id not in self._states:
+                    entries = self._completed_borrowed_entries(spec)
+                    states.append((spec.edge_id, entries,
+                                   {entry['producer']: entry['total_rows'] for entry in entries}))
+        for edge_id, entries, positions in states:
             edge, spec = self._edge(edge_id)
             for entry in entries:
                 stream, coverage, gap = project_finite_input_boundary(spec=spec,
                     producer_partition=entry['producer'], target_partition=self.runner.partition,
                     manifest_ref=entry['manifest_ref'], total_frames=entry['total_rows'],
-                    position=self._states[edge_id]['positions'][entry['producer']], bounds=self.runner.bounds)
+                    position=positions[entry['producer']], bounds=self.runner.bounds)
                 values.append((dict(occurrence_id=edge.consumer, input_port=edge.input_port),
                                stream, coverage, gap))
         return tuple(values)
@@ -231,6 +290,9 @@ class FiniteInputDrain:
         return None
 
     def step(self, *, max_records, deadline_ms):
+        if (type(max_records) is not int or not 0 < max_records < 2**63
+                or type(deadline_ms) is not int or not 0 < deadline_ms < 2**63):
+            raise DataflowError('INVALID_CONTRACT', 'Finite input step requires positive bounded records and deadline')
         if self._chunk is not None:
             return self._chunk.step(max_records=max_records, deadline_ms=deadline_ms)
         runner = self.runner
@@ -360,12 +422,16 @@ class _ValidatedFiniteEntry(dict):
         # Bound to the sealed decoding bounds: a measured kernel view of the same
         # assignment narrows only its resident grant, not what the scan proved.
         self._proof = (services.store, services.assignment, _sealed_bounds(services), spec,
+                       getattr(getattr(services, 'work', None), 'work_id', None),
+                       getattr(services, 'assignment_epoch', None),
                        tuple(entry[key] for key in _FIELD_ORDER))
 
     def permits(self, services, entry, spec):
-        store, assignment, bounds, original_spec, original_entry = self._proof
+        store, assignment, bounds, original_spec, work_id, epoch, original_entry = self._proof
         return (set(self) == _FIELDS and services.store is store
                 and services.assignment is assignment and _sealed_bounds(services) == bounds
+                and getattr(getattr(services, 'work', None), 'work_id', None) == work_id
+                and getattr(services, 'assignment_epoch', None) == epoch
                 and spec == original_spec and tuple(self[key] for key in _FIELD_ORDER) == original_entry
                 and tuple(entry[key] for key in _FIELD_ORDER) == original_entry)
 
@@ -388,6 +454,8 @@ def _fail(message):
 
 def _records(services, ref, spec, *, target, producer_partition, total_rows, total_bytes, project=None, frame_call=None):
     """Yield selected rows only; still validate every producer frame and route."""
+    if any(type(value) is not int or not 0 <= value < 2**63 for value in (total_rows, total_bytes)):
+        _fail('finite producer counts exceed their bounded integer contract')
     declared, size = block_totals(services.store, ref, services.bounds, frame_call=frame_call)
     if size > spec.storage_bytes or size > services.bounds.max_spill_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'finite input exceeds original storage bound')
@@ -420,6 +488,8 @@ def _records(services, ref, spec, *, target, producer_partition, total_rows, tot
             line = stream.readline(line_limit(services.bounds))
             if not line:
                 break
+            if count == 2**63 - 1 or len(line) > 2**63 - 1 - byte_count:
+                _fail('finite producer row or byte counter exceeds its bounded range')
             byte_count += len(line)
             if spec.routing == 'broadcast' and count % len(consumers) == 0:
                 broadcast = None
@@ -454,26 +524,25 @@ def _records(services, ref, spec, *, target, producer_partition, total_rows, tot
                 for _ in services.store.read(record.payload_ref, max_bytes=services.bounds.max_row_bytes,
                                               **options):
                     services.check_stop()
-            if spec.routing == 'forward':
-                from demiflow.execution.exchange.streams import exchange_stream_targets
-                expected, = exchange_stream_targets(spec, producer_partition)
-            elif spec.routing == 'rebalance':
-                expected = consumers[count % len(consumers)]
-            elif spec.routing == 'broadcast':
+            # Validate every mode through the original routing owner. The
+            # broadcast stream stores one frame per target for each input.
+            from demiflow.execution.exchange.dataflow_channels import _route_targets
+            routes = _route_targets(record, spec=spec,
+                ordinal=count // len(consumers) if spec.routing == 'broadcast' else count,
+                window=spec.storage_bytes, producer_partition=producer_partition)
+            if spec.routing == 'broadcast':
                 index = count % len(consumers)
                 current = (item['record_id'], item['sequence'], raw)
                 if index == 0:
                     broadcast = current
                 elif current != broadcast:
                     _fail('finite broadcast does not contain identical records for each reader')
-                expected = consumers[index]
+                if len(routes) != len(consumers):
+                    _fail('finite broadcast differs from its original readers')
+                expected = routes[index]
             else:
-                # Reuse the versioned typed hash/target rule. This is only
-                # validation of immutable evidence, not execution of a route.
-                from demiflow.execution.exchange.dataflow_channels import _route_targets
-                routes = _route_targets(record, spec=spec, ordinal=count, window=spec.storage_bytes)
                 if len(routes) != 1:
-                    _fail('finite keyed route has multiple unexpected readers')
+                    _fail('finite route has multiple unexpected readers')
                 expected = routes[0]
             if item['target'] != expected:
                 _fail('finite record target does not match original routing')
@@ -507,12 +576,16 @@ def validate_finite_members(services, seal_ref, spec, *, target, frame_call=None
     if len(members) > services.bounds.max_partitions:
         raise DataflowError('BUDGET_EXCEEDED', 'finite producer membership exceeds max_partitions')
     for member in members:
+        if type(member['last_sequence']) is not int or not -1 <= member['last_sequence'] < 2**63 - 1:
+            _fail('finite producer frontier exceeds its bounded range')
         ref = ArtifactRef(**member['manifest_ref'])
         total_rows = member['last_sequence'] + 1
         _, total_bytes = block_totals(services.store, ref, services.bounds, frame_call=scoped_call)
         rows = size = 0
         for record in _records(services, ref, spec, target=target, producer_partition=member['partition_id'],
                                total_rows=total_rows, total_bytes=total_bytes, frame_call=scoped_call):
+            if rows == 2**63 - 1 or record.encoded_bytes > 2**63 - 1 - size:
+                _fail('finite input totals exceed their bounded range')
             rows += 1
             size += record.encoded_bytes
             del record  # Do not retain the previous decoded row into next().
@@ -542,7 +615,7 @@ def validate_borrowed_entry(services, entry):
             or not isinstance(entry['seal_ref'], ArtifactRef)
             or not isinstance(entry['manifest_ref'], ArtifactRef)
             or any(type(entry[k]) is not str for k in ('edge_id','producer','target'))
-            or any(type(entry[k]) is not int or entry[k] < 0
+            or any(type(entry[k]) is not int or not 0 <= entry[k] < 2**63
                    for k in ('rows','bytes','total_rows','total_bytes'))
             or entry['rows'] > entry['total_rows']):
         _fail('invalid borrowed finite input descriptor')

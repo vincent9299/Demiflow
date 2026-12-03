@@ -6,6 +6,159 @@ from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.sources.source_readers import SourceChunkReader
 
 
+class SourceWindowUse:
+    """Actual use of the original run's grants by one business runner.
+
+    The original step lock serializes install, accept, freeze and acknowledge.
+    This owner never leases or refunds capacity. A receipt only retires its
+    local copy of already frozen facts; the original run authority owns the
+    refund. ``admit`` reserves metadata construction in the same worker frame.
+    """
+
+    def __init__(self, *, bounds, admit):
+        self.bounds, self._admit = bounds, admit
+        self._uses = {}
+        self._cuts = {}
+        self._current = None
+        self._last = 0
+
+    def _memory(self, uses, cuts, *, current=None, last=None):
+        import sys
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        current = self._current if current is None else current
+        last = self._last if last is None else last
+        # Bounds and the callback's runner are borrowed original owners. The
+        # new instance/dict/bound-method shells and all retained facts are ours.
+        return (sys.getsizeof(self) + sys.getsizeof(vars(self)) + sys.getsizeof(self._admit)
+                + owned_control_memory((uses, cuts, current, last),
+                    maximum=self.bounds.max_resident_bytes, unique=True, retained_only=True))
+
+    @property
+    def retained_bytes(self):
+        """Actual closed metadata, including aliased overlapping cut facts."""
+        return self._memory(self._uses, self._cuts)
+
+    def install(self, grant):
+        """Adopt a validated original grant without reopening any old use."""
+        from demiflow.execution.contracts.execution_shares import (
+            SourceWindowGrant, SourceWindowUsage, encode_source_window_grant,
+        )
+        if grant is None:
+            return  # No new permission; an existing unsealed grant is unchanged.
+        if type(grant) is not SourceWindowGrant:
+            raise DataflowError('INVALID_CONTRACT', 'Source admission needs its original typed grant')
+        encode_source_window_grant(grant, bounds=self.bounds)
+        previous = self._uses.get(grant.grant_id)
+        if previous is not None:
+            if previous.grant != grant:
+                raise DataflowError('FENCED', 'Repeated source grant changed its original limits')
+            return
+        if int(grant.grant_id) <= self._last:
+            raise DataflowError('FENCED', 'Source grant belongs to an already retired prefix')
+        if self._current is not None:
+            raise DataflowError('FENCED', 'A new source grant precedes stopping the original grant')
+        # 07's original lease authority enforces one pending cut plus its
+        # next reading generation, at most two unacknowledged grants/work.
+        if len(self._uses) >= min(2, self.bounds.max_pending_events):
+            raise DataflowError('BUDGET_EXCEEDED', 'Source grant facts exceed their original metadata bound')
+        uses = dict(self._uses, **{grant.grant_id: SourceWindowUsage(grant, 0, 0)})
+        self._admit(self._memory(uses, self._cuts, current=grant.grant_id, last=int(grant.grant_id)))
+        self._uses = uses
+        self._current, self._last = grant.grant_id, int(grant.grant_id)
+
+    def available(self):
+        """Return remaining original row/byte amounts; absence grants nothing."""
+        use = self._uses.get(self._current)
+        if use is None:
+            return 0, 0
+        return use.grant.rows - use.consumed_rows, use.grant.bytes - use.consumed_bytes
+
+    def can_read(self):
+        """Require one original row admission before asking a source for data."""
+        use = self._uses.get(self._current)
+        if use is None:
+            return False
+        rows, size = self.available()
+        return rows > 0 and size >= min(self.bounds.max_row_bytes, use.grant.bytes)
+
+    def accept(self, record):
+        """Charge the actual accepted Record before output or source ACK.
+
+        If its actual size exceeds a smaller hard window, the caller keeps
+        the original pending record and fails; no output or frozen usage may
+        claim that this unadmitted record was successfully processed.
+        """
+        from demiflow.execution.contracts.dataflow import Record
+        if type(record) is not Record:
+            raise DataflowError('INVALID_CONTRACT', 'Source usage requires the actual accepted Record')
+        self.accept_slice(1, record.encoded_bytes)
+
+    def accept_slice(self, rows, encoded_bytes):
+        """Charge 05's exact accepted source slice, including probe negatives.
+
+        The original PinnedKeyScan port supplies count and the exact sum of
+        original Record.encoded_bytes. Native backing size and proportional
+        estimates are not permitted. A replay slice supplies exactly (0, 0).
+        """
+        from demiflow.execution.contracts.execution_shares import SourceWindowUsage
+        if (type(rows) is not int or not 0 <= rows < 2**63
+                or type(encoded_bytes) is not int or not 0 <= encoded_bytes < 2**63
+                or not rows and encoded_bytes):
+            raise DataflowError('INVALID_CONTRACT', 'Source slice needs original finite row and byte facts')
+        if not rows:
+            return
+        use = self._uses.get(self._current)
+        if use is None:
+            raise DataflowError('FENCED', 'Source acceptance has no current original grant')
+        remaining_rows, size = self.available()
+        if rows > remaining_rows or encoded_bytes > size:
+            raise DataflowError('BUDGET_EXCEEDED', 'Actual source record exceeds its original run window')
+        updated = SourceWindowUsage(use.grant, use.consumed_rows + rows,
+                                    use.consumed_bytes + encoded_bytes)
+        self._uses[self._current] = updated
+
+    def snapshot(self):
+        """Borrow current immutable facts while the original step lock is held."""
+        from demiflow.execution.contracts.execution_shares import encode_source_window_usage
+        uses = tuple(self._uses[key] for key in sorted(self._uses, key=int))
+        encode_source_window_usage(uses, bounds=self.bounds)
+        return uses
+
+    def freeze(self, *, cut_id=None, expected=None):
+        """Stop use and retain one immutable tuple for this actual boundary."""
+        from demiflow.execution.contracts.execution_shares import encode_source_window_usage
+        if cut_id is not None:
+            if type(cut_id) is not str or not cut_id:
+                raise DataflowError('INVALID_CONTRACT', 'Source capture needs its original cut identity')
+            if cut_id in self._cuts:
+                if expected is not None and self._cuts[cut_id] != expected:
+                    raise DataflowError('FENCED', 'Repeated source boundary changed its stopped usage')
+                return self._cuts[cut_id]
+            if len(self._cuts) >= min(2, self.bounds.max_pending_events):
+                raise DataflowError('BUDGET_EXCEEDED', 'Source cut facts exceed the original metadata bound')
+        uses = self.snapshot()
+        if expected is not None and uses != expected:
+            raise DataflowError('FENCED', 'Source use changed inside its original frozen boundary')
+        cuts = self._cuts if cut_id is None else dict(self._cuts, **{cut_id: uses})
+        self._admit(self._memory(self._uses, cuts))
+        self._cuts = cuts
+        self._current = None
+        return uses
+
+    def acknowledge(self, cut_id):
+        """Retire only the exact frozen local facts in an actual cut receipt."""
+        uses = self._cuts.get(cut_id)
+        if uses is None:
+            return
+        for value in uses:
+            current = self._uses.get(value.grant.grant_id)
+            if current is not None and (current != value or value.grant.grant_id == self._current):
+                raise DataflowError('FENCED', 'Source receipt differs from its original stopped use')
+        for value in uses:
+            self._uses.pop(value.grant.grant_id, None)
+        del self._cuts[cut_id]
+
+
 def source_chunk_options(executor, source, split):
     """Project only the exact loaded policy for one independent source work."""
     policies = tuple(policy for policy in executor._physical.chunk_policies.values()
@@ -14,8 +167,9 @@ def source_chunk_options(executor, source, split):
         return {}
     policy, = policies
     work = executor._services.work
+    binding = (work, getattr(executor._services, 'assignment_epoch', None))
     stage = next(stage for stage in executor.assignment.stages if stage.stage_id == work.stage_id)
-    if (executor.assignment.schema != 'demiflow.dataflow_assignment.v9'
+    if (executor.assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')
             or executor.assignment.chunk_policies.get(policy.domain_id) != policy
             or work.chunk is not None or stage.occurrences != (source,)
             or work.source_split_ids != (split.split_id,) or split.split_id not in policy.source_split_ids):
@@ -24,8 +178,10 @@ def source_chunk_options(executor, source, split):
     # _setup is still opened under 05's durable scope before any read.
     def put(records, **kwargs):
         from .chunk_output import put_chunk_records
-        runner = executor._runner
-        if runner is None or runner._work_binding != executor._work_binding:
+        runner = getattr(executor, '_runner', None)
+        if (type(binding[1]) is not int or not 0 < binding[1] < 2**63
+                or runner is None or runner._work_binding != binding
+                or executor._work_binding != binding):
             raise DataflowError('FENCED', 'Source publication lacks its original active runner')
         return put_chunk_records(runner, records, **kwargs)
     options = dict(chunk_policy=policy,
@@ -132,21 +288,23 @@ def source_chunk_ready(runner, reader, chunk):
         register_chunk_body(runner, chunk.input_ref)
         from demiflow.execution.contracts.dataflow_codec import _project_payload
         runner._send('chunk_ready', {'chunk_wire': dict(schema='demiflow.runtime_wire.v6',
-            type='WorkChunk', payload=_project_payload(reference, 'WorkChunk'))})
+            type='WorkChunk', payload=_project_payload(reference, 'WorkChunk', bounds=runner.bounds))})
 
 
 def advance_source_chunk(runner, source, split_id, reader, *, max_records, deadline_ms):
-    """Advance the original reader under W, without row credit or whole EOI."""
+    """Advance under original W and run source permission, without whole EOI."""
     if type(reader) is not SourceChunkReader:
         raise DataflowError('INVALID_CONTRACT', 'Chunk source requires its original source reader')
     from demiflow.execution.pipeline.run_context import source_run_scope
     before = reader.reader._next_sequence
     with source_run_scope(runner.e._source_run):
         status, chunk, _ = reader.next_chunk(max_records=max_records,
-            deadline_ms=reader.services.clock_ms() + deadline_ms)
+            deadline_ms=reader.services.clock_ms() + deadline_ms,
+            before_source_read=runner._before_source_read,
+            after_source_accept=runner._after_source_accept)
     count = reader.reader._next_sequence - before
     if count:
-        runner._metrics[source]['rows_output'] += count
+        runner._metrics[source]['rows_output'] = runner._next_metric(source, 'rows_output', count)
         runner._dirty_metrics.add(source)
     if status == 'chunk':
         source_chunk_ready(runner, reader, chunk)
@@ -164,8 +322,6 @@ def advance_source_chunk(runner, source, split_id, reader, *, max_records, deadl
 def capture_source_completion(runner, *, reason):
     """Record actual reader EOF without closing its domain's future work ports."""
     import threading
-    from demiflow.execution.contracts.dataflow import WorkCompletion, WORK_COMPLETION_MEDIA
-    from demiflow.execution.contracts.dataflow_codec import compute_participant_id, encode_wire
     work, epoch = runner._work_binding
     if (work.chunk is not None or runner._thread is not threading.current_thread()
             or reason != 'source_exhausted' or reason != runner._drained_reason
@@ -177,23 +333,7 @@ def capture_source_completion(runner, *, reason):
     if (len(readers) != 1 or type(readers[0]) is not SourceChunkReader
             or readers[0]._ready or readers[0]._rows or not readers[0]._source_eof):
         raise DataflowError('CAPACITY_PENDING', 'Original source still owns building or unaccepted ready material')
-    from demiflow.execution.sources.source_readers import capture_source_state, persist_source_state
-    sources = tuple(persist_source_state(capture_source_state(reader.reader, bounds=runner.bounds),
-        store=runner.services.store, bounds=runner.bounds)[0] for reader in readers)
-    if any(not cursor.end_of_input for cursor in sources):
-        raise DataflowError('FENCED', 'Original source has not actually reached EOF')
-    assignment, store = runner.e.assignment, runner.services.store
-    lease = assignment.lease
-    value = WorkCompletion('demiflow.work_completion.v1', assignment.run_id, assignment.action_id,
-        assignment.attempt, assignment.fence, assignment.plan_id, assignment.plan_revision, work.stage_id,
-        work.partition_id, work.work_id, compute_participant_id(work.stage_id, work.partition_id),
-        lease.allocation_id, lease.boot_id, epoch, sources, {}, {}, (), (), {}, reason)
-    raw = encode_wire(value, type_name='WorkCompletion', bounds=runner.bounds)
-    owner = identity(['work-completion-owner-v1', assignment.run_id, assignment.action_id,
-                      lease.allocation_id, lease.boot_id, work.work_id, epoch])
-    ref = store.put(iter((raw,)), max_bytes=runner.bounds.max_control_bytes, media_type=WORK_COMPLETION_MEDIA)
-    if store.retain_closure(ref, owner=owner).present is not True:
-        raise DataflowError('UNKNOWN_EFFECT', 'Original source completion custody is incomplete')
-    runner._inputs_sealed = True
-    runner._completion_owner, runner._pending_completion_ref = owner, ref
-    return ref
+    # This is the same natural capture/completion writer as an ordinary whole
+    # work. Domain chunks carry their output custody separately; they are not
+    # ordinary transport streams and cannot be given a synthetic whole EOI.
+    return runner._capture_natural_completion(reason=reason, source_chunk=True)
