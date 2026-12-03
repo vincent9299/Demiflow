@@ -289,6 +289,7 @@ def _whole_driver(stages, exchanges=()):
     execution._works = {}
     execution._endpoints = {}
     execution._stopping = False
+    execution._cancelled = execution._publication_stopping = False
     execution._phase_work_assignments = {}
     execution._pending_completions = {}
     for stage in stages:
@@ -856,3 +857,49 @@ def test_assignment_projects_canonical_policy_union_without_outside_occurrences(
     assignment = execution._assignment(SimpleNamespace(partition_ids=stage.partitions), stage)
     assert calls == [expected] and assignment.request_bindings is bindings
     assert assignment.schema == 'demiflow.dataflow_assignment.v10' and assignment.chunk_policies == {}
+
+
+@pytest.mark.parametrize('writer_still_running', [False, True])
+def test_cancel_reconciles_only_exited_driver_cut_and_stops_remaining_owners(writer_still_running):
+    execution = object.__new__(driver.DataflowExecution)
+    execution._cancelled = execution._closed = False
+    execution._state = 'running'
+    execution._cut = object()
+    execution._publication_future = None
+    execution._completed_save = object()
+    calls = []
+    first = OSError('fit-cancel')
+
+    def fit_cancel():
+        calls.append('fit')
+        raise first
+
+    def drain():
+        calls.append('drain')
+        if not writer_still_running:
+            execution._completed_save = None
+        raise RuntimeError('drain-notification')
+
+    def abort(cut, *, reason):
+        assert cut is execution._cut and reason == 'test-cancel'
+        assert execution._completed_save is None
+        calls.append('abort')
+        raise RuntimeError('pending-cut-retained')
+
+    execution._fit = SimpleNamespace(cancel=fit_cancel)
+    execution._services = SimpleNamespace(execution_shares=None,
+        journal_service=SimpleNamespace(stop_model_admission=lambda reason: calls.append('model')))
+    execution._checkpoint = SimpleNamespace(abort_pending=abort)
+    execution._settle_polled_controls = lambda: calls.append('settle')
+    execution._drain_publication = drain
+    execution._endpoint_drain_order = lambda: ('first-endpoint', 'second-endpoint')
+    execution._cleanup_grace_ms = lambda: 100
+    execution._stop_endpoints = lambda endpoints, **kwargs: calls.extend(endpoints)
+    with pytest.raises(OSError) as caught:
+        execution.cancel('test-cancel')
+    assert caught.value is first
+    assert calls == ['fit', 'model', 'settle', 'drain',
+                     *([] if writer_still_running else ['abort']), 'first-endpoint', 'second-endpoint']
+    assert any('drain-notification' in note for note in first.__notes__)
+    assert any(('original driver writer' if writer_still_running else 'pending-cut-retained') in note
+               for note in first.__notes__)

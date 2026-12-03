@@ -145,6 +145,8 @@ class CaptureRound:
 
     def advance(self):
         e = self.execution
+        if e._cancelled or e._publication_stopping:
+            return  # Late original receipts must not admit another local save.
         for work_id, event in self.completed.items():
             if work_id in self.saved:
                 continue

@@ -3906,8 +3906,16 @@ class DataflowExecution:
             self._drain_publication()
         except BaseException as exc:
             pending_error = _retain_cleanup_error(pending_error, exc)
-        # Close reconciles the unpublished cut after its actual saves have
-        # stopped. Cancellation alone gives no permission to drop a hold.
+        try:
+            if self._cut is not None and self._checkpoint is not None:
+                if self._publication_future is not None or self._completed_save is not None:
+                    raise DataflowError('UNKNOWN_EFFECT', 'Pending cut still has an original driver writer')
+                # 13 closes new cut writes and releases only its own unprepared
+                # holds. Active worker/physical/P obligations stay with their
+                # original owners; prepared or uncertain publication is retained.
+                self._checkpoint.abort_pending(self._cut, reason=reason)
+        except BaseException as exc:
+            pending_error = _retain_cleanup_error(pending_error, exc)
         try:
             self._stop_endpoints(self._endpoint_drain_order(), reason=reason, cancel=True,
                 deadline=time.monotonic() + self._cleanup_grace_ms() / 1000)
