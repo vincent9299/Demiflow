@@ -661,7 +661,8 @@ class CachedFixedBatch(CachedMap):
         if payload['kind'] == 'pandas':
             return table.to_pandas()
         if payload['kind'] == 'arrow_batch':
-            return table.combine_chunks().to_batches()[0]
+            return pa.RecordBatch.from_arrays(
+                [column.combine_chunks() for column in table.columns], schema=table.schema)
         if payload['kind'] != 'arrow':
             raise ValueError('Unknown fixed batch cache encoding')
         return table

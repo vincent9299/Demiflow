@@ -183,3 +183,23 @@ def test_actual_worker_loop_verifies_deferred_cache_lifecycle_once(tmp_path):
     finally:
         worker.close()
     assert call.fn.closed == 1 and not worker.thread.is_alive()
+
+
+@pytest.mark.asyncio
+async def test_empty_record_batch_chunk_keeps_type_and_schema_on_cache_hit(tmp_path):
+    import pyarrow as pa
+    call = adapter(tmp_path)
+    call.batch_format = 'pyarrow'
+    calls = []
+    class PredictorChunks:
+        def __call__(self, batch):
+            calls.append(1)
+            yield pa.record_batch({'y': pa.array([], type=pa.int64())})
+            yield pa.record_batch({'y': pa.array([1, 2, 3], type=pa.int64())})
+    call.fn = PredictorChunks()
+    for _ in range(2):
+        chunks = list(await call(pa.table({'x': [1, 2, 3]})))
+        assert [chunk.num_rows for chunk in chunks] == [0, 3]
+        assert all(type(chunk) is pa.RecordBatch and chunk.schema == pa.schema([('y', pa.int64())])
+                   for chunk in chunks)
+    assert calls == [1]

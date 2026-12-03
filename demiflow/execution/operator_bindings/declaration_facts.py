@@ -13,6 +13,7 @@ TYPED_ROW_EXPANSION, OUTPUT_FIELD_BYTES = 10, 4096
 
 @dataclass(frozen=True)
 class DomainVariant:
+    """Passive domain tag, sealed configuration additions and optional state policy."""
     name: str
     configuration: Mapping[str, Any]
     state: str | None = None

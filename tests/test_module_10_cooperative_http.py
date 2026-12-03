@@ -11,7 +11,7 @@ from demiflow.operator_llm.model import OperatorLLMRequest, PromptModel, TextPar
 from demiflow.services.request_limits import ServiceStopped
 from test_module_10_embedding_http import server
 from test_module_10_embedding_deadline import actor
-from test_prompt_http_stream import sse_server
+from test_module_10_sse_http import sse_server
 
 
 async def cancel_after_admission(task, admitted):
