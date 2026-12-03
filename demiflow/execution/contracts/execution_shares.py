@@ -131,6 +131,67 @@ class SourceWindowUsage:
             raise _invalid('source usage exceeds its original grant')
 
 
+def freeze_source_window_usage(values):
+    """Freeze original stopped grants without interpreting missing history."""
+    if type(values) not in (tuple, list) or len(values) > _MAX_MEMBERS:
+        raise _invalid('source usage requires an explicit bounded sequence')
+    seen = set()
+    for value in values:
+        if type(value) is not SourceWindowUsage or value.grant.grant_id in seen:
+            raise _invalid('source usage repeats a grant or has an unknown value')
+        seen.add(value.grant.grant_id)
+    return tuple(values)
+
+
+def _validate_source_window_usage(values, *, frozen=False):
+    """Pure closed durable grammar, shared by the frontier and wire codec."""
+    from demiflow.resources.contracts import _plain_mapping
+    if type(values) not in ((list, tuple) if frozen else (list,)) or len(values) > _MAX_MEMBERS:
+        raise _invalid('source usage requires an explicit bounded array')
+    seen = set()
+    for value in values:
+        value = _plain_mapping(value) if frozen else value
+        if type(value) is not dict or set(value) != {'grant', 'consumed_rows', 'consumed_bytes'}:
+            raise _invalid('source usage fields are not closed')
+        grant = _plain_mapping(value['grant']) if frozen else value['grant']
+        if type(grant) is not dict or set(grant) != {'grant_id', 'rows', 'bytes'}:
+            raise _invalid('source usage requires the original grant fields')
+        _sequence(grant['grant_id'])
+        if grant['grant_id'] in seen:
+            raise _invalid('source usage repeats a grant')
+        seen.add(grant['grant_id'])
+        for field in ('rows', 'bytes'):
+            _integer(grant[field])
+            used = _integer(value['consumed_' + field], minimum=0)
+            if used > grant[field]:
+                raise _invalid('source usage exceeds its original grant')
+
+
+def encode_source_window_usage(values, *, bounds):
+    """Encode stopped usage inside an explicitly versioned durable carrier."""
+    if type(values) not in (tuple, list) or len(values) > bounds.max_pending_events:
+        raise DataflowError('BUDGET_EXCEEDED', 'Source usage exceeds original pending-event bound')
+    values = freeze_source_window_usage(values)
+    from .dataflow_codec import _project_field
+    payload = _project_field(values, ('source_usage',), bounds=bounds)
+    _validate_source_window_usage(payload)
+    return payload
+
+
+def decode_source_window_usage(payload, *, bounds):
+    """Read original frozen facts; this creates no grant or refund authority."""
+    if type(payload) is not list or len(payload) > bounds.max_pending_events:
+        raise DataflowError('BUDGET_EXCEEDED', 'Source usage exceeds original pending-event bound')
+    _validate_source_window_usage(payload)
+    _bounded(payload, bounds)
+    return _construct_source_window_usage(payload)
+
+
+def _construct_source_window_usage(payload):
+    return tuple(SourceWindowUsage(SourceWindowGrant(**item['grant']),
+                 item['consumed_rows'], item['consumed_bytes']) for item in payload)
+
+
 @dataclass(frozen=True)
 class WorkerBinding:
     """Original authority's current-work identity projection, not a credential.
