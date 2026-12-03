@@ -124,3 +124,29 @@ def test_public_holding_projection_counts_distinct_layouts_same_parent_once():
     expected = sum(record_codec.retained_record_bytes(item,bounds()) for item in (a,b)) - parent_once + sys.getsizeof((a,b))
     assert record_codec.retained_records_bytes((a,b),bounds()) == expected
     assert one.layout_bytes > 0 and two.layout_bytes > 0
+
+
+def test_write_material_accepts_registered_leaf_and_preserves_original_row_rules():
+    from dataclasses import asdict
+    from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA, RECORDS_MEDIA
+    from demiflow.execution.contracts.write_material import material_reference, selected_material_reference
+    original = ArtifactRef('a'*64,20,'run','a'*64,MATERIAL_RECORDS_MEDIA)
+    value = dict(schema='demiflow.write-material.v1',material_ref=asdict(original),rows=2,
+        origin='receipt',run_id='run',action_id='action',sink_id='sink')
+    assert material_reference(value) == original
+    assert material_reference(selected_material_reference(value,1),row=True) == original
+    old = dict(value,material_ref=asdict(replace(original,media_type=RECORDS_MEDIA)))
+    assert material_reference(old).media_type == RECORDS_MEDIA
+    for index in (True,-1,2):
+        with pytest.raises(DataflowError): selected_material_reference(value,index)
+    for media in ('application/json',state_codec.PACK_MEDIA):
+        with pytest.raises(DataflowError): material_reference(dict(value,material_ref=asdict(replace(original,media_type=media))))
+
+
+def test_repartition_registered_symbol_resolves_actual_kernel_owner():
+    import importlib
+    from demiflow.execution.contracts.dataflow_kinds import _REPARTITION
+    module,name = _REPARTITION.split(':')
+    function = getattr(importlib.import_module(module),name)
+    assert callable(function)
+    assert function.__module__ == 'demiflow.execution.kernels.block_partition'
