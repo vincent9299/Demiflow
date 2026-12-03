@@ -335,9 +335,14 @@ class FiniteInputDrain:
                 or type(deadline_ms) is not int or not 0 < deadline_ms < 2**63):
             raise DataflowError('INVALID_CONTRACT', 'Finite input step requires positive bounded records and deadline')
         deadline = time.monotonic() + deadline_ms / 1000 if _deadline is None else _deadline
+        runner = self.runner
+        active = getattr(runner, '_active_input_handoff', None)
+        if active is not None:
+            if active.reader is not self and active.reader is not self._chunk:
+                raise DataflowError('CAPACITY_PENDING', 'Another original input still owns its handoff')
+            return runner._advance_input_handoff(max_records=max_records, deadline=deadline)
         if self._chunk is not None:
             return self._chunk.step(max_records=max_records, deadline_ms=deadline_ms, _deadline=deadline)
-        runner = self.runner
         processed = 0
         while processed < max_records and time.monotonic() < deadline:
             if runner._cut is not None or runner._paused and not runner._park_requested:
@@ -371,9 +376,12 @@ class FiniteInputDrain:
                     runner.bounds, resident_bytes=stage_resident_bytes(getattr(runner.services, 'assignment', None)),
                     check_workspace=lambda size: self._frame_call(admit_workspace, size,
                         runner.bounds, _frame_reader_growth=True))
-            if not self._step_frame(edge, entry, position):
+            runner._start_input_handoff(self, edge.consumer,
+                lambda owner: self._step_frame(owner, edge, entry, position))
+            count = runner._advance_input_handoff(max_records=max_records-processed, deadline=deadline)
+            processed += count
+            if runner._active_input_handoff is not None or not count:
                 break
-            processed += 1
             if runner._park_requested:
                 pending = self._next_member()
                 if pending is not None:
@@ -381,56 +389,49 @@ class FiniteInputDrain:
                     runner._park_finish_pending = runner._park_can_output(following.consumer)
         return processed
 
-    def _step_frame(self, edge, entry, position):
+    def _step_frame(self, owner, edge, entry, position):
         runner = self.runner
         window = getattr(runner, '_checkpoint_window', None)
-        reservation = (runner._reserve_checkpoint_entry((edge.consumer, edge.input_port))
+        reservation = owner.reservation = (runner._reserve_checkpoint_entry((edge.consumer, edge.input_port))
                        if window is not None else None)
         if window is not None and reservation is None:
-            return False
-        used = False
-        try:
-            # Reserve before reading/decoding the next possible business row.
-            # Foreign frames and a restored prefix consume no business unit.
-            line = self._stream.readline(line_limit(runner.bounds))
-            if not line:
-                if self._scanned != entry['total_rows']:
-                    raise DataflowError('CORRUPT_ARTIFACT', 'finite producer row count differs from seal')
-                self.close()
-                runner._edge_eoi(edge.edge_id, entry['producer'])
-                return True
-            raw, item = self._frame_call(decode_frame, line, runner.bounds, finite=True)
-            del line
-            self._scanned += 1
-            if self._scanned > entry['total_rows']:
+            return 0
+        # Reserve before reading/decoding the next possible business row.
+        # Foreign frames and a restored prefix consume no business unit.
+        line = self._stream.readline(line_limit(runner.bounds))
+        if not line:
+            if self._scanned != entry['total_rows']:
+                raise DataflowError('CORRUPT_ARTIFACT', 'finite producer row count differs from seal')
+            self.close()
+            runner._edge_eoi(edge.edge_id, entry['producer'])
+            return 1
+        raw, item = self._frame_call(decode_frame, line, runner.bounds, finite=True)
+        del line
+        self._scanned += 1
+        if self._scanned > entry['total_rows']:
+            raise DataflowError('CORRUPT_ARTIFACT', 'finite producer exceeds sealed row count')
+        advancing = self._scanned > position[entry['producer']]
+        record = None
+        if advancing and item['target'] == runner.partition:
+            record = self._frame_call(decode_document, raw,
+                record_id=item['record_id'], sequence=item['sequence'], bounds=runner.bounds)
+        del raw, item
+        if record is not None:
+            from demiflow.execution.worker.checkpoint_window import growth_scope
+            self._services.check_stop()
+            owner.retain(record)
+            owner.empty = False
+            with growth_scope(reservation):
+                yield from runner._push_steps(edge.consumer, edge.input_port, record)
+            del record
+        if advancing:
+            position[entry['producer']] = self._scanned
+        if self._scanned == entry['total_rows']:
+            if self._stream.readline(line_limit(runner.bounds)):
                 raise DataflowError('CORRUPT_ARTIFACT', 'finite producer exceeds sealed row count')
-            advancing = self._scanned > position[entry['producer']]
-            record = None
-            if advancing and item['target'] == runner.partition:
-                record = self._frame_call(decode_document, raw,
-                    record_id=item['record_id'], sequence=item['sequence'], bounds=runner.bounds)
-            del raw, item
-            if record is not None:
-                from demiflow.execution.worker.checkpoint_window import growth_scope
-                self._services.check_stop()
-                used = True
-                with growth_scope(reservation):
-                    runner._push(edge.consumer, edge.input_port, record)
-                del record
-            if advancing:
-                position[entry['producer']] = self._scanned
-            if self._scanned == entry['total_rows']:
-                if self._stream.readline(line_limit(runner.bounds)):
-                    raise DataflowError('CORRUPT_ARTIFACT', 'finite producer exceeds sealed row count')
-                self.close()
-                runner._edge_eoi(edge.edge_id, entry['producer'])
-            return True
-        finally:
-            if reservation is not None:
-                if used:
-                    reservation.release()
-                else:
-                    window.undo_empty(reservation)
+            self.close()
+            runner._edge_eoi(edge.edge_id, entry['producer'])
+        return 1
 
     def close(self):
         if self._chunk is not None:

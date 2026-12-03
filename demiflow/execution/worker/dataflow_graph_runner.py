@@ -234,7 +234,8 @@ class _GraphContinuation:
         parent = getattr(self.runner, '_active_kernel', None)
         delivery = getattr(self.runner, '_active_delivery', None)
         excluded = {id(value) for value in codec_args}
-        for owner in (parent, delivery, getattr(self.runner, '_active_source', None)):
+        for owner in (parent, delivery, getattr(self.runner, '_active_source', None),
+                      getattr(self.runner, '_active_input_handoff', None)):
             if owner is not None and owner.record is not None:
                 excluded.add(id(owner.record))
         if self.record is not None and id(self.record) not in excluded:
@@ -411,6 +412,48 @@ class _SourceContinuation:
             else:
                 self.reservation.release()
         self.reservation = self.context = self.runner = self.reader = self.poll = self.record = None
+        self.record_bytes = 0
+        self.closed = True
+
+
+class _InputHandoff:
+    """One original finite/replay reader transaction, without a new queue."""
+    def __init__(self, runner, reader, occurrence, factory):
+        self.runner, self.reader, self.occurrence = runner, reader, occurrence
+        self.binding, self.context = runner._work_binding, copy_context()
+        self.reservation = self.record = None
+        self.record_bytes = 0
+        self.empty = True
+        self.done = self.closed = False
+        self.iterator = factory(self)
+
+    def retain(self, record):
+        self.record = record
+        self.record_bytes = self.runner._peer.pending_record_bytes((record,))
+
+    @property
+    def extra_record_bytes(self):
+        return (0 if self.record is getattr(self.reader, '_yielded_record', None)
+                else self.record_bytes)
+
+    @property
+    def retained_bytes(self):
+        return 0 if self.closed else 4096 + self.extra_record_bytes
+
+    def close(self):
+        if self.closed:
+            return
+        if self.iterator is not None:
+            self.context.run(self.iterator.close)
+            self.iterator = None
+        if getattr(self.runner, '_active_graph', None) is not None:
+            raise DataflowError('CAPACITY_PENDING', 'Original graph still owns this input reservation')
+        if self.reservation is not None:
+            if self.empty:
+                self.runner._checkpoint_window.undo_empty(self.reservation)
+            else:
+                self.reservation.release()
+        self.reservation = self.context = self.runner = self.reader = self.record = None
         self.record_bytes = 0
         self.closed = True
 
@@ -622,6 +665,7 @@ class WorkerGraphRunner:
         self._active_kernel = None
         self._active_graph = None
         self._active_source = None
+        self._active_input_handoff = None
         self._frame_metadata_bytes = None
         self._terminal_rows = 0
         self._terminal_bytes = 0
@@ -1213,6 +1257,7 @@ class WorkerGraphRunner:
                     or self._sealed_cut is not None or self._inputs_sealed or self._cut_controls
                     or self.e._cancel_event.is_set() or self._queue or self._replaying_checkpoint
                     or getattr(self, '_active_graph', None) is not None
+                    or getattr(self, '_active_input_handoff', None) is not None
                     or getattr(self, '_active_source', None) is not None
                     or getattr(self, '_active_delivery', None) is not None
                     or getattr(self, '_active_kernel', None) is not None
@@ -1692,6 +1737,7 @@ class WorkerGraphRunner:
         try:
             if (self._active_finishes or getattr(self, '_delivery_blocks', None)
                     or getattr(self, '_active_graph', None) is not None
+                    or getattr(self, '_active_input_handoff', None) is not None
                     or getattr(self, '_active_source', None) is not None
                     or getattr(self, '_active_delivery', None) is not None
                     or getattr(self, '_active_kernel', None) is not None
@@ -1731,6 +1777,7 @@ class WorkerGraphRunner:
         self._flush_delivery_blocks(reason='pause')
         if (not self._active_finishes and self._read_batch is None
                 and getattr(self, '_active_graph', None) is None
+                and getattr(self, '_active_input_handoff', None) is None
                 and getattr(self, '_active_source', None) is None
                 and getattr(self, '_active_delivery', None) is None
                 and getattr(self, '_active_kernel', None) is None
@@ -1807,6 +1854,7 @@ class WorkerGraphRunner:
     def _step_ready(self):
         if (getattr(self, '_active_delivery', None) is not None
                 or getattr(self, '_active_kernel', None) is not None
+                or getattr(self, '_active_input_handoff', None) is not None
                 or getattr(self, '_active_source', None) is not None):
             return self.step(max_records=1, deadline_ms=50).processed
         commands = self._ready_peer_commands()
@@ -1836,6 +1884,7 @@ class WorkerGraphRunner:
                 processed += self.step(max_records=1, deadline_ms=remaining_ms).processed
                 if (getattr(self, '_active_delivery', None) is not None
                         or getattr(self, '_active_kernel', None) is not None
+                        or getattr(self, '_active_input_handoff', None) is not None
                         or getattr(self, '_active_source', None) is not None):
                     break
                 if self._read_batch is None or self._read_batch[2] == before:
@@ -2042,6 +2091,7 @@ class WorkerGraphRunner:
         processed = 0
         if (getattr(self, '_active_kernel', None) is not None
                 or getattr(self, '_active_delivery', None) is not None
+                or getattr(self, '_active_input_handoff', None) is not None
                 or getattr(self, '_active_source', None) is not None):
             # These commands already occupy the original priority head. A
             # suspended multi-output iterator must not hide downstream stop
@@ -2064,6 +2114,9 @@ class WorkerGraphRunner:
             return WorkerStep(processed, not bool(processed), False, ())
         if getattr(self, '_active_source', None) is not None:
             processed = self._advance_source(max_records=max_records, deadline=deadline)
+            return WorkerStep(processed, not bool(processed), False, ())
+        if getattr(self, '_active_input_handoff', None) is not None:
+            processed = self._advance_input_handoff(max_records=max_records, deadline=deadline)
             return WorkerStep(processed, not bool(processed), False, ())
         if getattr(self, '_active_graph', None) is not None:
             raise DataflowError('CAPACITY_PENDING', 'Failed original graph still requires cleanup')
@@ -2207,9 +2260,11 @@ class WorkerGraphRunner:
             processed += 1
         replayed = False
         if remaining() and self._sealed_cut is None and not self._paused and not self._cut and self._replaying_checkpoint:
-            count = self._checkpoint_replay.step(self)
+            count = self._checkpoint_replay.step(self, max_records=max_records-processed, _deadline=deadline)
             processed += count
             replayed = bool(count)
+            if self._active_input_handoff is not None:
+                return WorkerStep(processed, not bool(processed), False, ())
         # Complete already admitted finite work before reading another source
         # row, with the same remaining quantum and absolute deadline.
         if (remaining() and self._sealed_cut is None and not (self._paused and self._idle_sent)
@@ -2217,6 +2272,8 @@ class WorkerGraphRunner:
                 and self._fixed_key_exclusion is None):
             processed += self._advance_input_completions(max_records=max_records-processed,
                 deadline_ms=deadline_ms, _deadline=deadline)
+            if self._active_input_handoff is not None:
+                return WorkerStep(processed, not bool(processed), False, ())
         if remaining() and self._sealed_cut is None and not self._paused and not self._cut and not replayed:
             if self._fixed_key_exclusion is not None:
                 processed += self._fixed_key_exclusion.step(self)
@@ -2326,6 +2383,7 @@ class WorkerGraphRunner:
         if (getattr(self, '_delivery_blocks', None) or getattr(self, '_active_delivery', None) is not None
                 or getattr(self, '_active_kernel', None) is not None
                 or getattr(self, '_active_graph', None) is not None
+                or getattr(self, '_active_input_handoff', None) is not None
                 or getattr(self, '_active_source', None) is not None):
             return False
         if self._work_binding is not None and self._work_binding[0].chunk is not None:
@@ -2697,6 +2755,11 @@ class WorkerGraphRunner:
                 if (source.record is not None and any(value is source.record for value in args)
                         and source.record is not getattr(source.reader, '_pending_record', None)):
                     retained -= source.record_bytes
+            handoff = getattr(self, '_active_input_handoff', None)
+            if handoff is not None:
+                retained += handoff.retained_bytes
+                if handoff.record is not None and any(value is handoff.record for value in args):
+                    retained -= handoff.extra_record_bytes
             retained += getattr(self, '_arrow_output_metadata_bytes', 0)
             arrow_records = getattr(self, '_arrow_output_records', ())
             if arrow_records:
@@ -3321,6 +3384,42 @@ class WorkerGraphRunner:
             if reservation is not None:
                 self._checkpoint_window.undo_empty(reservation)
             raise
+
+    def _start_input_handoff(self, reader, occurrence, factory):
+        if getattr(self, '_active_input_handoff', None) is not None:
+            raise DataflowError('CAPACITY_PENDING', 'Original input handoff is still active')
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        self._frame_call(admit_workspace, 4096, self.bounds)
+        self._active_input_handoff = _InputHandoff(self, reader, occurrence, factory)
+
+    def _advance_input_handoff(self, *, max_records, deadline):
+        owner = self._active_input_handoff
+        if self._work_binding != owner.binding or self.e._work_binding != owner.binding:
+            raise DataflowError('FENCED', 'Input handoff lost its original work binding')
+        previous = self._enter_node(owner.occurrence)
+        processed = 0
+        try:
+            while not owner.done and processed < max_records and time.monotonic() < deadline:
+                self.services.check_stop()
+                try:
+                    processed += owner.context.run(next, owner.iterator)
+                except StopIteration as result:
+                    processed += result.value or 0
+                    owner.done = True
+            if owner.done:
+                owner.close()
+                self._active_input_handoff = None
+            return processed
+        except BaseException as primary:
+            try:
+                owner.close()
+            except BaseException as cleanup:
+                primary.add_note(f'Original input handoff cleanup remains pending: {cleanup!r}')
+            else:
+                self._active_input_handoff = None
+            raise
+        finally:
+            self._leave_node(previous)
 
     def _advance_source(self, *, max_records, deadline):
         owner = self._active_source
@@ -4146,6 +4245,8 @@ class WorkerGraphRunner:
         self._park_finish_pending = False
         processed = 0 if drain_only else self._finite_input.step(max_records=max_records,
             deadline_ms=deadline_ms, _deadline=deadline)
+        if getattr(self, '_active_input_handoff', None) is not None:
+            return processed
         if self._work_binding is not None and self._work_binding[0].chunk is not None and self._finite_input.chunk_eof:
             self._chunk_closed_ports.add(self._finite_input._chunk.edge.edge_id)
         if processed >= max_records or time.monotonic() >= deadline:
@@ -4623,6 +4724,10 @@ class WorkerGraphRunner:
         if graph is not None and close(graph):
             self._active_graph = None
 
+        handoff = getattr(self, '_active_input_handoff', None)
+        if handoff is not None and close(handoff):
+            self._active_input_handoff = None
+
         source = getattr(self, '_active_source', None)
         if source is not None and close(source):
             self._active_source = None
@@ -4644,7 +4749,7 @@ class WorkerGraphRunner:
         for key, iterator in tuple(self._active_finishes.items()):
             if close(iterator):
                 del self._active_finishes[key]
-        for name in ('_fixed_key_exclusion', '_checkpoint_replay'):
+        for name in ('_fixed_key_exclusion',):
             owner = getattr(self, name, None)
             if owner is not None and close(owner):
                 setattr(self, name, None)
@@ -4653,8 +4758,9 @@ class WorkerGraphRunner:
         if (not self._active_finishes and getattr(self, '_active_delivery', None) is None
                 and getattr(self, '_active_kernel', None) is None
                 and getattr(self, '_active_graph', None) is None
+                and getattr(self, '_active_input_handoff', None) is None
                 and getattr(self, '_active_source', None) is None):
-            for name in ('_chunk_output', '_delivery_blocks'):
+            for name in ('_checkpoint_replay', '_chunk_output', '_delivery_blocks'):
                 owner = getattr(self, name, None)
                 if owner is not None and close(owner):
                     setattr(self, name, None)
@@ -4678,6 +4784,7 @@ class WorkerGraphRunner:
         if (not self._active_finishes and getattr(self, '_active_delivery', None) is None
                 and getattr(self, '_active_kernel', None) is None
                 and getattr(self, '_active_graph', None) is None
+                and getattr(self, '_active_input_handoff', None) is None
                 and getattr(self, '_active_source', None) is None
                 and not getattr(self, '_terminal_cleanup_closed', False)
                 and terminal is not None and close(terminal)):

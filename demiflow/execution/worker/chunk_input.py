@@ -170,6 +170,11 @@ class ChunkInput:
     def step(self, *, max_records, deadline_ms, _deadline=None):
         runner, services = self.drain.runner, self.drain._services
         deadline = time.monotonic() + deadline_ms / 1000 if _deadline is None else _deadline
+        active = getattr(runner, '_active_input_handoff', None)
+        if active is not None:
+            if active.reader is not self:
+                raise DataflowError('CAPACITY_PENDING', 'Another original input still owns its handoff')
+            return runner._advance_input_handoff(max_records=max_records, deadline=deadline)
         processed = 0
         while not self.eof and processed < max_records and time.monotonic() < deadline:
             services.check_stop()
@@ -180,61 +185,62 @@ class ChunkInput:
                 break
             if self._stream is None and self._records is None and not self._open():
                 break
-            window = runner._checkpoint_window
-            reservation = runner._reserve_checkpoint_entry((self.edge.consumer, self.edge.input_port)) if window is not None else None
-            if window is not None and reservation is None:
+            runner._start_input_handoff(self, self.edge.consumer, self._step_row)
+            count = runner._advance_input_handoff(max_records=max_records-processed, deadline=deadline)
+            processed += count
+            if runner._active_input_handoff is not None or not count:
                 break
-            used = False
-            try:
-                record = self._next()
-                if not self._verified:
-                    # Verify the complete original peer count/bytes or store
-                    # digest before invoking business. Physical validation and
-                    # restored-prefix skips consume the same finite quantum.
-                    if record is None:
-                        if self._borrowed is None:
-                            self.close()
-                        else:
-                            self._records.close()
-                            self._records = None
-                            self._scanned = self._logical = self._encoded = 0
-                            self._records = runner._transfer_records(self._borrowed.body, self._borrowed.format)
-                            # The complete original body is now verified and
-                            # retained by this reader. Admission is distinct
-                            # from its later business consumption and from
-                            # physical release of every derived native view.
-                            self._release.admit(0)
-                        self._verified = True
-                    else:
-                        del record
-                    processed += 1
-                    continue
-                if record is None:
-                    if self._release is not None:
-                        self._release.admit(self.position)
-                    self.close()
-                    self.member += 1
-                    self.position = 0
-                    self._verified = False
-                    processed += 1
-                    continue
-                if self._scanned <= self.position:
-                    del record  # Real restored prefix, never re-run its callback.
-                    processed += 1
-                    continue
-                from .checkpoint_window import growth_scope
-                used = True
-                with growth_scope(reservation):
-                    runner._push(self.edge.consumer, self.edge.input_port, record)
-                del record
-                self.position = self._scanned
-                if self._release is not None:
-                    self._release.progress(self.position, admitted=True)
-                processed += 1
-            finally:
-                if reservation is not None:
-                    reservation.release() if used else window.undo_empty(reservation)
         return processed
+
+    def _step_row(self, owner):
+        runner = self.drain.runner
+        window = runner._checkpoint_window
+        reservation = owner.reservation = runner._reserve_checkpoint_entry((self.edge.consumer, self.edge.input_port)) if window is not None else None
+        if window is not None and reservation is None:
+            return 0
+        record = self._next()
+        if not self._verified:
+            # Verify the complete original peer count/bytes or store
+            # digest before invoking business. Physical validation and
+            # restored-prefix skips consume the same finite quantum.
+            if record is None:
+                if self._borrowed is None:
+                    self.close()
+                else:
+                    self._records.close()
+                    self._records = None
+                    self._scanned = self._logical = self._encoded = 0
+                    self._records = runner._transfer_records(self._borrowed.body, self._borrowed.format)
+                    # The complete original body is now verified and
+                    # retained by this reader. Admission is distinct
+                    # from its later business consumption and from
+                    # physical release of every derived native view.
+                    self._release.admit(0)
+                self._verified = True
+            else:
+                del record
+            return 1
+        if record is None:
+            if self._release is not None:
+                self._release.admit(self.position)
+            self.close()
+            self.member += 1
+            self.position = 0
+            self._verified = False
+            return 1
+        if self._scanned <= self.position:
+            del record  # Real restored prefix, never re-run its callback.
+            return 1
+        from .checkpoint_window import growth_scope
+        owner.retain(record)
+        owner.empty = False
+        with growth_scope(reservation):
+            yield from runner._push_steps(self.edge.consumer, self.edge.input_port, record)
+        del record
+        self.position = self._scanned
+        if self._release is not None:
+            self._release.progress(self.position, admitted=True)
+        return 1
 
     def close(self):
         """Drop only this reader's roots; derived users still own physical exit."""

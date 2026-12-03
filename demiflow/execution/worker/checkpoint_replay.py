@@ -125,73 +125,78 @@ class CheckpointInputReplay:
                    and any(block['rows'] for block in entry['blocks'].values())
                    for entry in self._entries)
 
-    def step(self, runner):
-        """Push at most one actual original row, then acknowledge its index."""
+    def step(self, runner, *, max_records=1, _deadline=None):
+        """Resume one original row without acknowledging a suspended handoff."""
+        import time
+        deadline = time.monotonic() + 0.05 if _deadline is None else _deadline
+        active = getattr(runner, '_active_input_handoff', None)
+        if active is not None:
+            if active.reader is not self:
+                raise DataflowError('CAPACITY_PENDING', 'Another original input still owns its handoff')
+            return runner._advance_input_handoff(max_records=max_records, deadline=deadline)
+        if not self.pending:
+            self.close()
+            return 0
+        selected = next((index for index in range(self._position, len(self._tasks))
+            if runner.input_ready(self._tasks[index][0]['edge'].consumer,
+                                  self._tasks[index][0]['edge'].input_port)), None)
+        if selected is None:
+            return 0
+        edge = self._tasks[selected][0]['edge']
+        runner._start_input_handoff(self, edge.consumer,
+            lambda owner: self._step_owned(runner, owner, selected))
+        return runner._advance_input_handoff(max_records=max_records, deadline=deadline)
+
+    def _step_owned(self, runner, owner, selected):
         from demiflow.execution.exchange.material_replay import iter_material_records
-        while self.pending:
-            selected = next((index for index in range(self._position, len(self._tasks))
-                if runner.input_ready(self._tasks[index][0]['edge'].consumer,
-                                      self._tasks[index][0]['edge'].input_port)), None)
-            if selected is None:
-                return 0
-            if selected != self._position:
-                self.suspend_storage()
-                task = self._tasks.pop(selected)
-                self._tasks.insert(self._position, task)
-            entry, material, block = self._tasks[self._position]
-            from demiflow.execution.worker.checkpoint_window import growth_scope
-            window = getattr(runner, '_checkpoint_window', None)
-            edge = entry['edge']
-            reservation = runner._reserve_checkpoint_entry((edge.consumer, edge.input_port))
-            if window is not None and reservation is None:
-                return 0
-            empty = False
-            try:
-                if self._iterator is None:
-                    self._iterator = iter_material_records(material, stream=entry['value']['stream'],
-                        spec=entry['spec'], store=runner.services.store, bounds=self._bounds,
-                        frame_call=lambda function, *args, retained=0, **kwargs:
-                            runner._frame_call(function, *args, _frame_retained=retained,
-                                _frame_checkpoint_reader=self, **kwargs))
-                self._yielded_record, self._yielded_bytes = None, 0
-                try:
-                    record, original_index = next(self._iterator)
-                except StopIteration:
-                    self._iterator.close()
-                    self._iterator = None
-                    self._position += 1
-                    empty = True
-                    continue
-                if not any(start <= original_index < end for start, end in block['rows']):
-                    # A storage pause closed the actual reader. Reopening verifies
-                    # the same immutable material; already consumed rows never
-                    # enter the kernel again. Each skipped row uses one step.
-                    del record
-                    empty = True
-                    return 1
-                self._yielded_record = record
-                self._yielded_bytes = retained_record_bytes(record, self._bounds)
-                from demiflow.execution.contracts.record_codec import admit_workspace
-                runner._frame_call(admit_workspace, 2 * metadata_bytes(block) + 256, self._bounds)
-                remaining = _subtract_one(block['rows'], original_index)
-                update = runner._prepare_recovered_input(entry['value']['stream'], block, original_index, entry['spec'])
-                # Never change processed state before the original kernel handoff
-                # actually returns. An exception ends this attempt; it is not a
-                # license to retry a possibly stateful callback in place.
-                with growth_scope(reservation):
-                    runner._push(edge.consumer, edge.input_port, record)
-                del record
-                block['rows'] = remaining
-                runner._record_recovered_input(*update)
-                return 1
-            finally:
-                if reservation is not None:
-                    if empty:
-                        window.undo_empty(reservation)
-                    else:
-                        reservation.release()
-        self.close()
-        return 0
+        if selected != self._position:
+            self.suspend_storage()
+            task = self._tasks.pop(selected)
+            self._tasks.insert(self._position, task)
+        entry, material, block = self._tasks[self._position]
+        from demiflow.execution.worker.checkpoint_window import growth_scope
+        window = runner._checkpoint_window
+        edge = entry['edge']
+        reservation = owner.reservation = runner._reserve_checkpoint_entry((edge.consumer, edge.input_port))
+        if window is not None and reservation is None:
+            return 0
+        if self._iterator is None:
+            self._iterator = iter_material_records(material, stream=entry['value']['stream'],
+                spec=entry['spec'], store=runner.services.store, bounds=self._bounds,
+                frame_call=lambda function, *args, retained=0, **kwargs:
+                    runner._frame_call(function, *args, _frame_retained=retained,
+                        _frame_checkpoint_reader=self, **kwargs))
+        self._yielded_record, self._yielded_bytes = None, 0
+        try:
+            record, original_index = next(self._iterator)
+        except StopIteration:
+            self._iterator.close()
+            self._iterator = None
+            self._position += 1
+            return 1
+        if not any(start <= original_index < end for start, end in block['rows']):
+            # A storage pause closed the actual reader. Reopening verifies
+            # the same immutable material; already consumed rows never
+            # enter the kernel again. Each skipped row uses one step.
+            del record
+            return 1
+        self._yielded_record = record
+        self._yielded_bytes = retained_record_bytes(record, self._bounds)
+        owner.retain(record)
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        runner._frame_call(admit_workspace, 2 * metadata_bytes(block) + 256, self._bounds)
+        remaining = _subtract_one(block['rows'], original_index)
+        update = runner._prepare_recovered_input(entry['value']['stream'], block, original_index, entry['spec'])
+        # Never change processed state before the original kernel handoff
+        # actually returns. An exception ends this attempt; it is not a
+        # license to retry a possibly stateful callback in place.
+        owner.empty = False
+        with growth_scope(reservation):
+            yield from runner._push_steps(edge.consumer, edge.input_port, record)
+        del record
+        block['rows'] = remaining
+        runner._record_recovered_input(*update)
+        return 1
 
     def suspend_storage(self):
         """Exit the actual material read while preserving original consumed ranges."""

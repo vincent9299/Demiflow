@@ -17,6 +17,8 @@ def test_real_input_read_cannot_grant_another_deadline_to_regions(monkeypatch):
     from test_chunk_input import actual_peer_input
     now = clock(monkeypatch)
     with actual_peer_input(count=3) as (runner, producer, _, _, route):
+        from test_module_09_input_quantum import bind_original_handoff
+        bind_original_handoff(runner)
         work, epoch = runner._work_binding
         runner.e._transport_inputs[(work.work_id, epoch, route['edge_id'], producer.endpoint.identity)] = (
             route, producer.endpoint, True)
