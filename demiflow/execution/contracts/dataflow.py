@@ -2606,6 +2606,9 @@ class RuntimeServices:
     check_stop: Callable[[], None]
     constants: Mapping[str, Json]
     programs: Mapping[str, LoadedProgram]
+    # Original admitted host facts, supplied by the host through the worker.
+    # An explicit empty tuple grants no source access; there is no local default.
+    host_source_domains: tuple[str, ...]
 
     # Installed by the worker host. SQL and all relational semantics belong
     # to the operator; this one port supervises the process under the grant.
@@ -2640,6 +2643,13 @@ class RuntimeServices:
     def __post_init__(self):
         if not isinstance(self.bounds, Bounds):
             raise _err("RuntimeServices.bounds must be a Bounds")
+        domains = self.host_source_domains
+        if type(domains) is not tuple or len(domains) > self.bounds.max_nodes:
+            raise _err('RuntimeServices.host_source_domains requires a bounded tuple')
+        for domain in domains:
+            _ident(domain, 'RuntimeServices.host_source_domains member')
+        if domains != tuple(sorted(set(domains))):
+            raise _err('RuntimeServices.host_source_domains must be unique and sorted')
         if type(self.peer_bind_host) is not str:
             raise _err("RuntimeServices.peer_bind_host must be an IPv4 address")
         try:
@@ -3424,6 +3434,12 @@ class HostEndpoint(Protocol):
     def acknowledge_completed_capture(self, event: WorkerEvent, *, completion_ref: ArtifactRef) -> None: ...
     def request_checkpoint_storage(self, command: Mapping[str, Json]) -> None: ...
     def acknowledge_checkpoint_storage_resumed(self, event: WorkerEvent) -> None: ...
+    def begin_stop(self, *, reason: str, cancel: bool, deadline: float) -> None:
+        """Send once under the original monotonic deadline, without awaiting receipt."""
+        ...
+    def finish_stop(self, *, deadline: float, progress=None) -> None:
+        """Consume that stop receipt; timeout retains its owner and original budget."""
+        ...
     def cancel(self, reason: str, *, deadline_ms: int) -> None: ...
     def closed(self) -> bool: ...
 

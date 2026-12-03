@@ -194,7 +194,7 @@ def _nonwire(name):
     if name == "RuntimeServices":
         return dict(store=object(), journal=object(), bounds=make("Bounds"),
                     assignment=make("WorkerAssignment"), clock_ms=lambda: 0,
-                    check_stop=lambda: None, constants={}, programs={})
+                    check_stop=lambda: None, constants={}, programs={}, host_source_domains=())
     if name == "DriverServices":
         return dict(action=object(), journal_service=object(), store=object(),
                     resources=object(), policy=make("RuntimePolicy"), bounds=make("Bounds"),

@@ -54,6 +54,7 @@ from .request_shares import (QuotaGrant, ShareWait, RequestIdentity, RequestShar
     RequestResourceDeclaration, RequestPolicyDeclaration, RequestBindings)
 
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
+_WIRE_VERSIONS = {f"demiflow.runtime_wire.v{version}": version for version in range(3, 8)}
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _IDENT = re.compile(r"[A-Za-z0-9_.:\-]{1,128}\Z")
@@ -549,19 +550,19 @@ def _check_int(value, label, minimum, maximum=CONTROL_INT_MAX):
         raise _err(label + " must be an integer >= " + str(minimum))
 
 
-def _validate_field(value, spec, label, *, wire_schema=None):
+def _validate_field(value, spec, label, *, wire_schema=None, _history=False):
     kind = spec[0]
     if kind == 'union':
         if (type(value) is not dict or set(value) != {'type', 'payload'}
                 or type(value['type']) is not str or value['type'] not in spec[1]):
             raise _err(label + ' requires a closed tagged DTO union')
-        _validate_payload(value['payload'], value['type'], wire_schema=wire_schema)
+        _validate_payload(value['payload'], value['type'], wire_schema=wire_schema, _history=_history)
         return
     if kind == 'unions':
-        _validate_list(value, label, lambda v, l: _validate_field(v, ('union', spec[1]), l))
+        _validate_list(value, label, lambda v, l: _validate_field(v, ('union', spec[1]), l, wire_schema=wire_schema, _history=_history))
         return
     if kind == 'unionmap':
-        _validate_map(value, label, lambda v, l: _validate_field(v, ('union', spec[1]), l))
+        _validate_map(value, label, lambda v, l: _validate_field(v, ('union', spec[1]), l, wire_schema=wire_schema, _history=_history))
         return
     if kind == 'position':
         if type(value) is not list or len(value) != 2:
@@ -574,18 +575,18 @@ def _validate_field(value, spec, label, *, wire_schema=None):
             raise _err(label + ' requires typed chunk output channels')
         for key, item in value.items():
             _check_ident(key, label + ' key')
-            _validate_closed_fields(item, _CHUNK_CHANNEL_FIELDS, label)
+            _validate_closed_fields(item, _CHUNK_CHANNEL_FIELDS, label, wire_schema=wire_schema, _history=_history)
         return
     if kind == 'dtomap':
         if type(value) is not dict:
             raise _err(label + ' must be a typed mapping')
         for key, item in value.items():
             _check_ident(key, label + ' key')
-            _validate_payload(item, spec[1], wire_schema=wire_schema)
+            _validate_payload(item, spec[1], wire_schema=wire_schema, _history=_history)
         return
     if kind in ('rate_period', 'opt_secret', 'blank_text', 'request_proxy', 'request_origins',
                 'share_pairs', 'share_adaptive', 'request_scope', 'share_strmap', 'share_dtomap', 'share_membership'):
-        _validate_request_field(value, spec, label, wire_schema=wire_schema)
+        _validate_request_field(value, spec, label, wire_schema=wire_schema, _history=_history)
         return
     if kind in ('share_ident', 'opt_share_ident', 'share_sequence', 'share_holder',
                 'share_period', 'share_target', 'share_idents', 'share_imap'):
@@ -668,16 +669,16 @@ def _validate_field(value, spec, label, *, wire_schema=None):
     elif kind in ("ref", "opt_ref"):
         if value is None and kind == "opt_ref":
             return
-        _validate_payload(value, "ArtifactRef", wire_schema=wire_schema)
+        _validate_payload(value, "ArtifactRef", wire_schema=wire_schema, _history=_history)
     elif kind == "refs":
-        _validate_list(value, label, lambda v, l: _validate_payload(v, "ArtifactRef", wire_schema=wire_schema))
+        _validate_list(value, label, lambda v, l: _validate_payload(v, "ArtifactRef", wire_schema=wire_schema, _history=_history))
     elif kind == "dto":
-        _validate_payload(value, spec[1], wire_schema=wire_schema)
+        _validate_payload(value, spec[1], wire_schema=wire_schema, _history=_history)
     elif kind == "opt_dto":
         if value is not None:
-            _validate_payload(value, spec[1], wire_schema=wire_schema)
+            _validate_payload(value, spec[1], wire_schema=wire_schema, _history=_history)
     elif kind == "dtos":
-        _validate_list(value, label, lambda v, l: _validate_payload(v, spec[1], wire_schema=wire_schema))
+        _validate_list(value, label, lambda v, l: _validate_payload(v, spec[1], wire_schema=wire_schema, _history=_history))
     elif kind == "strs":
         _validate_list(value, label, lambda v, l: _check_ident(v, l))
     elif kind == "strs_nested":
@@ -689,7 +690,7 @@ def _validate_field(value, spec, label, *, wire_schema=None):
     elif kind == "fmap":
         _validate_map(value, label, _check_finite_nonneg)
     elif kind == "refmap":
-        _validate_map(value, label, lambda v, l: _validate_payload(v, "ArtifactRef", wire_schema=wire_schema))
+        _validate_map(value, label, lambda v, l: _validate_payload(v, "ArtifactRef", wire_schema=wire_schema, _history=_history))
     elif kind == "jmapmap":
         _validate_map(value, label, _validate_jmap)
     elif kind == "runref":
@@ -714,7 +715,7 @@ def _validate_field(value, spec, label, *, wire_schema=None):
         raise _err("unknown wire field kind " + kind)
 
 
-def _validate_request_field(value, spec, label, *, wire_schema=None):
+def _validate_request_field(value, spec, label, *, wire_schema=None, _history=False):
     from .request_shares import _identifier, _period, _finite_number, _validate_proxy, request_origin
     kind = spec[0]
     if kind == 'rate_period':
@@ -762,7 +763,7 @@ def _validate_request_field(value, spec, label, *, wire_schema=None):
             elif kind == 'share_membership':
                 _validate_field(item, ('share_idents',), label)
             else:
-                _validate_payload(item, spec[1], wire_schema=wire_schema)
+                _validate_payload(item, spec[1], wire_schema=wire_schema, _history=_history)
 
 
 def _validate_list(value, label, check):
@@ -854,11 +855,11 @@ _CHUNK_CHANNEL_FIELDS = (
 )
 
 
-def _validate_closed_fields(payload, fields, label):
+def _validate_closed_fields(payload, fields, label, *, wire_schema=None, _history=False):
     if type(payload) is not dict or set(payload) != {name for name, _ in fields}:
         raise _err(label + ' key set is not closed')
     for name, spec in fields:
-        _validate_field(payload[name], spec, label + '.' + name)
+        _validate_field(payload[name], spec, label + '.' + name, wire_schema=wire_schema, _history=_history)
 
 
 _HISTORY_PHYSICAL_TYPES = frozenset({
@@ -868,9 +869,11 @@ _HISTORY_PHYSICAL_TYPES = frozenset({
 })
 
 
-def _wire_fields(type_name, payload, *, wire_schema=None):
+def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
     original = _WIRE_TYPES[type_name][1]
-    if wire_schema is not None:
+    if wire_schema is not None and (type(wire_schema) is not str or wire_schema not in _WIRE_VERSIONS):
+        raise _err("Unsupported runtime wire version")
+    if _history:
         if wire_schema not in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4') or type_name not in _HISTORY_PHYSICAL_TYPES:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Unsupported physical history type/version')
         if type_name == 'PhysicalDataflow' and wire_schema == 'demiflow.runtime_wire.v4':
@@ -1040,13 +1043,13 @@ def _frame_schema(type_name, payload):
     return WIRE_SCHEMA
 
 
-def _validate_payload(payload, type_name, *, wire_schema=None):
+def _validate_payload(payload, type_name, *, wire_schema=None, _history=False):
     entry = _WIRE_TYPES.get(type_name)
     if entry is None:
         raise _err("unknown wire type " + str(type_name))
     if type(payload) is not dict:
         raise _err(type_name + " payload must be an object")
-    fields = _wire_fields(type_name, payload, wire_schema=wire_schema)
+    fields = _wire_fields(type_name, payload, wire_schema=wire_schema, _history=_history)
     expected = {name for name, _ in fields}
     if type_name == "Record" and "schema_ref" not in payload:
         # The optional typed-row sidecar does not rewrite legacy row frames.
@@ -1064,10 +1067,12 @@ def _validate_payload(payload, type_name, *, wire_schema=None):
     if set(payload) != expected:
         raise _err(type_name + " payload key set is not closed: " + str(sorted(set(payload) ^ expected)))
     for name, spec in fields:
-        _validate_field(payload[name], spec, type_name + "." + name, wire_schema=wire_schema)
-    if wire_schema is not None:
+        _validate_field(payload[name], spec, type_name + "." + name, wire_schema=wire_schema, _history=_history)
+    if _history:
         _validate_physical_history_rules(payload, type_name)
         return
+    if wire_schema is not None and _WIRE_VERSIONS[_frame_schema(type_name, payload)] > _WIRE_VERSIONS[wire_schema]:
+        raise _err('Nested value requires a newer explicit runtime wire version')
     cross = _CROSS_VALIDATORS.get(type_name)
     if cross is not None:
         cross(payload)
@@ -2053,7 +2058,7 @@ _CROSS_VALIDATORS = {
 }
 
 
-def _construct_field(value, spec, label):
+def _construct_field(value, spec, label, *, wire_schema=None):
     kind = spec[0]
     if kind in ('opt_secret', 'request_proxy'):
         if type(value) is dict:
@@ -2061,40 +2066,40 @@ def _construct_field(value, spec, label):
             return Secret(value['secret_env'])
         return value
     if kind == 'share_dtomap':
-        return {key: _construct_payload(item, spec[1]) for key, item in value.items()}
+        return {key: _construct_payload(item, spec[1], wire_schema=wire_schema) for key, item in value.items()}
     if kind == 'share_pairs':
         return None if value is None else tuple(tuple(item) for item in value)
     if kind == 'request_origins':
         return tuple(value)
     if kind == 'union':
-        return _construct_payload(value['payload'], value['type'])
+        return _construct_payload(value['payload'], value['type'], wire_schema=wire_schema)
     if kind == 'unions':
-        return tuple(_construct_field(item, ('union', spec[1]), label) for item in value)
+        return tuple(_construct_field(item, ('union', spec[1]), label, wire_schema=wire_schema) for item in value)
     if kind == 'unionmap':
-        return {key: _construct_field(item, ('union', spec[1]), label) for key, item in value.items()}
+        return {key: _construct_field(item, ('union', spec[1]), label, wire_schema=wire_schema) for key, item in value.items()}
     if kind in ('position', 'share_holder', 'share_idents'):
         return tuple(value)
     if kind == 'chunkchannels':
-        return {key: {name: _construct_field(item[name], field, label + '.' + name)
+        return {key: {name: _construct_field(item[name], field, label + '.' + name, wire_schema=wire_schema)
                       for name, field in _CHUNK_CHANNEL_FIELDS} for key, item in value.items()}
     if kind == "runref":
         return RunRef(**value)
     if kind == 'dtomap':
-        return {key: _construct_payload(item, spec[1]) for key, item in value.items()}
+        return {key: _construct_payload(item, spec[1], wire_schema=wire_schema) for key, item in value.items()}
     if kind in ("ref",):
-        return _construct_payload(value, "ArtifactRef")
+        return _construct_payload(value, "ArtifactRef", wire_schema=wire_schema)
     if kind == "opt_ref":
-        return None if value is None else _construct_payload(value, "ArtifactRef")
+        return None if value is None else _construct_payload(value, "ArtifactRef", wire_schema=wire_schema)
     if kind == "refs":
-        return tuple(_construct_payload(v, "ArtifactRef") for v in value)
+        return tuple(_construct_payload(v, "ArtifactRef", wire_schema=wire_schema) for v in value)
     if kind == "refmap":
-        return {k: _construct_payload(v, "ArtifactRef") for k, v in value.items()}
+        return {k: _construct_payload(v, "ArtifactRef", wire_schema=wire_schema) for k, v in value.items()}
     if kind == "dto":
-        return _construct_payload(value, spec[1])
+        return _construct_payload(value, spec[1], wire_schema=wire_schema)
     if kind == "opt_dto":
-        return None if value is None else _construct_payload(value, spec[1])
+        return None if value is None else _construct_payload(value, spec[1], wire_schema=wire_schema)
     if kind == "dtos":
-        return tuple(_construct_payload(v, spec[1]) for v in value)
+        return tuple(_construct_payload(v, spec[1], wire_schema=wire_schema) for v in value)
     if kind == "profile":
         return _construct_profile(value, label)
     if kind == "profiles":
@@ -2118,15 +2123,15 @@ def _construct_profile(value, label):
     )
 
 
-def _construct_payload(payload, type_name):
+def _construct_payload(payload, type_name, *, wire_schema=None):
     entry = _WIRE_TYPES[type_name]
     cls = entry[0]
-    fields = _wire_fields(type_name, payload)
+    fields = _wire_fields(type_name, payload, wire_schema=wire_schema)
     kwargs = {}
     for name, spec in fields:
         optional = (type_name, name) in {("StageSpec", "kernel_memory_bytes"), ("Record", "schema_ref"), ("Record", "block_partition"), ("RuntimePolicy", "max_active_workers"), ("RuntimePolicy", "native_limits"), ("RuntimePolicy", "worker_mode"), ("WorkerAssignment", "native_limits")}
         value = payload.get(name) if optional else payload[name]
-        kwargs[name] = _construct_field(value, spec, type_name + "." + name)
+        kwargs[name] = _construct_field(value, spec, type_name + "." + name, wire_schema=wire_schema)
     if type_name == 'WorkerAssignment' and 'diagnostics' in kwargs:
         kwargs['diagnostics'] = tuple(tuple(item) for item in kwargs['diagnostics'])
     if type_name == "TerminalResult" and "write_receipts" not in kwargs:
@@ -2442,7 +2447,7 @@ def validate_dataflow_record(value, *, type_name: str, bounds: Bounds) -> None:
         raise _err(type_name + " must be a frozen DTO or a closed payload object")
     frame = {"schema": _frame_schema(type_name, payload), "type": type_name, "payload": payload}
     _measure_document(frame, bounds)
-    _validate_payload(payload, type_name)
+    _validate_payload(payload, type_name, wire_schema=frame['schema'])
     if type_name == 'RequestBindings':
         _check_request_declaration_budget(payload, bounds)
 
@@ -2456,7 +2461,7 @@ def encode_wire(value: object, *, type_name: str, bounds: Bounds) -> bytes:
     payload = _project_payload(value, type_name, bounds=bounds)
     frame = {"schema": _frame_schema(type_name, payload), "type": type_name, "payload": payload}
     size = _measure_document(frame, bounds)
-    _validate_payload(payload, type_name)
+    _validate_payload(payload, type_name, wire_schema=frame['schema'])
     if type_name == 'RequestBindings':
         _check_request_declaration_budget(payload, bounds)
     raw = json.dumps(
@@ -2597,30 +2602,35 @@ def decode_wire_document(frame: dict, *, type_name: str, bounds: Bounds) -> obje
     if type_name == 'PhysicalDataflow' and frame['schema'] in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4'):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Historical physical plans are read-only projections')
     _measure_document(frame, bounds)
-    _validate_payload(payload, type_name)
+    _validate_payload(payload, type_name, wire_schema=frame['schema'])
     if type_name == 'RequestBindings':
         _check_request_declaration_budget(payload, bounds)
-    return _construct_payload(payload, type_name)
+    return _construct_payload(payload, type_name, wire_schema=frame['schema'])
 
 
 def recovery_image_roots(image, *, bounds: Bounds) -> tuple[tuple[ArtifactRef, ...], tuple[ArtifactRef, ...]]:
     """Read material/evidence roles from the explicit reliable v5/v6 shapes."""
     from .chunk_checkpoint import IMAGE_SCHEMA
+    from types import MappingProxyType
     _check_bounds(bounds)
     if type(image) is RecoveryImage:
         payload = _project_payload(image, 'RecoveryImage', bounds=bounds)
     elif type(image) is dict:
         payload = image
+    elif type(image) is MappingProxyType:
+        _Projection(bounds, emit=False).json(image, 1)
+        payload = _Projection(bounds, emit=True).json(image, 1)
     else:
         raise _err('RecoveryImage root extraction requires a DTO or its closed payload')
     if payload.get('schema') not in (RECOVERY_IMAGE_SCHEMA, IMAGE_SCHEMA):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Recovery image has no v5 artifact roles')
     frame = dict(schema=_frame_schema('RecoveryImage', payload), type='RecoveryImage', payload=payload)
     _measure_document(frame, bounds)
-    _validate_payload(payload, 'RecoveryImage')
-    if type(image) is not RecoveryImage:
-        image = _construct_payload(payload, 'RecoveryImage')
-    return image.material_roots, image.evidence_refs
+    _validate_payload(payload, 'RecoveryImage', wire_schema=frame['schema'])
+    if type(image) is RecoveryImage:
+        return image.material_roots, image.evidence_refs
+    return (tuple(ArtifactRef(**ref) for ref in payload['material_roots']),
+            tuple(ArtifactRef(**ref) for ref in payload['evidence_refs']))
 
 
 def decode_wire(raw: bytes, *, type_name: str, bounds: Bounds, resident_bytes=None, retained=0) -> object:
@@ -2658,16 +2668,14 @@ def decode_wire(raw: bytes, *, type_name: str, bounds: Bounds, resident_bytes=No
     payload = _frame_payload(frame, type_name)
     if type_name == 'PhysicalDataflow' and frame['schema'] in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4'):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Historical physical plans are read-only projections')
-    state = _walk_budget(payload, bounds.max_depth)
-    if state[1] > bounds.max_control_bytes:
-        raise _budget_err("wire frame exceeds control byte budget")
-    _validate_payload(payload, type_name)
+    _measure_document(frame, bounds)
+    _validate_payload(payload, type_name, wire_schema=frame['schema'])
     if type_name == 'RequestBindings':
         _check_request_declaration_budget(payload, bounds)
     # Every field/cross-field rule has already run on the closed payload;
     # constructors retain all DTO invariants and freeze nested values. Projecting
     # this new DTO merely rebuilds the same validated document a second time.
-    return _construct_payload(payload, type_name)
+    return _construct_payload(payload, type_name, wire_schema=frame['schema'])
 
 
 def _canonical_bytes(document):
@@ -2729,7 +2737,7 @@ def _physical_history_identity(payload, type_name, wire_schema):
     omitted = {'RuntimePolicy': {'max_active_workers', 'native_limits', 'worker_mode'},
                'StageSpec': {'kernel_memory_bytes'}}.get(type_name, ())
     return {name: field_value(payload.get(name), spec)
-            for name, spec in _wire_fields(type_name, payload, wire_schema=wire_schema)
+            for name, spec in _wire_fields(type_name, payload, wire_schema=wire_schema, _history=True)
             if not (name in omitted and payload.get(name) is None)
             and not (type_name == 'PhysicalDataflow' and not payload.get('jobs')
                      and name in {'jobs', 'value_edges'})}
@@ -2745,7 +2753,7 @@ def _physical_history_frame(frame, *, bounds):
         raise _err('Physical history type differs')
     _measure_document(frame, bounds)
     payload = frame['payload']
-    _validate_payload(payload, 'PhysicalDataflow', wire_schema=frame['schema'])
+    _validate_payload(payload, 'PhysicalDataflow', wire_schema=frame['schema'], _history=True)
     projection = _physical_history_identity(payload, 'PhysicalDataflow', frame['schema'])
     del projection['plan_id']
     digest = _canonical_sha(['dataflow-physical-v4' if payload.get('jobs') else
@@ -2806,7 +2814,7 @@ def wire_artifact_roots(frame: dict, *, type_name: str, bounds: Bounds) -> tuple
     else:
         payload = _frame_payload(frame, type_name)
         _measure_document(frame, bounds)
-        _validate_payload(payload, type_name)
+        _validate_payload(payload, type_name, wire_schema=frame['schema'])
     roots = {}
 
     def record(ref):
@@ -2819,7 +2827,7 @@ def wire_artifact_roots(frame: dict, *, type_name: str, bounds: Bounds) -> tuple
         if name == 'ArtifactRef':
             record(value)
             return
-        for field, spec in _wire_fields(name, value, wire_schema=wire_schema):
+        for field, spec in _wire_fields(name, value, wire_schema=wire_schema, _history=historical):
             walk(value.get(field), spec)
 
     def walk(value, spec):
