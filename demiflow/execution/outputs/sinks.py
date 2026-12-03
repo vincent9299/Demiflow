@@ -134,6 +134,60 @@ class _CallbackSink(Datasink):
         return None
 
 
+def _staging_participants(sink):
+    """Platform sinks under ``sink`` that own a receipt marker with atomic staging."""
+    from .target_residency import OwnedTarget
+    from .object_sink import ObjectRowsSink, ObjectSink
+    from .block_sink import BlockSink
+    from .lance_sink import LanceSink, _BatchSink
+    from .material_batches import MaterialBatchSink
+    if type(sink) is OwnedTarget:
+        return _staging_participants(sink.native)
+    if type(sink) is ObjectRowsSink:
+        found = _staging_participants(sink.rows)
+        for child in sink.object_sinks.values():
+            found += _staging_participants(child)
+        return found
+    if type(sink) in (_BatchSink, MaterialBatchSink):
+        native = getattr(sink, 'native', None)
+        return _staging_participants(native) if native is not None else []
+    # Only these platform adapters have a managed marker; a custom sink's own
+    # ``_marker`` attribute is never executed.
+    return [sink] if type(sink) in (BlockSink, LanceSink, ObjectSink, _DataflowArtifactSink) else []
+
+
+def settle_publication_staging(sink, prepared, receipt, context) -> None:
+    """Settle this sink's own removed atomic staging after a confirmed publication.
+
+    The same original prepared descriptor, receipt and context are checked
+    first. Then only a staging file of this publication that really no longer
+    exists has its registration released through the original run ledger. A
+    staging file that still exists, or a release that fails, keeps its
+    registration and the failure is raised for the caller's retry. Nothing is
+    published or aborted, and no durable receipt or material is removed. A sink
+    without managed temporaries is a no-op. Composite and owned targets are
+    resolved here.
+    """
+    from demiflow.execution.contracts.recovery_contract import validate_receipt
+    if not isinstance(prepared, Mapping):
+        raise DataflowError('INVALID_CONTRACT', 'Staging settlement requires the original prepared descriptor')
+    sink_id = receipt.get('sink_id') if isinstance(receipt, Mapping) else None
+    validate_receipt(dict(receipt) if isinstance(receipt, Mapping) else receipt, context, sink_id)
+    declared = getattr(sink, 'sink_id', None) or getattr(sink, '_sink_id', None)
+    if declared is not None and declared != sink_id:
+        raise DataflowError('INVALID_CONTRACT', 'Staging settlement receipt belongs to another sink')
+    for participant in _staging_participants(sink):
+        marker = participant._marker(context)
+        staging = marker.with_name(marker.name + '.staging')
+        if any(part.is_symlink() for part in (staging, *staging.parents)) or staging.exists():
+            # Not proven removed: the registration and its charge stay.
+            continue
+        run = getattr(participant, 'run', None)
+        if run is None:
+            run = participant._action.context
+        run.release_temporaries([staging])
+
+
 def publication_has_no_lookup(sink, prepared):
     """Trusted adapter fact used by 13, never a user-provided capability flag."""
     from .target_residency import OwnedTarget

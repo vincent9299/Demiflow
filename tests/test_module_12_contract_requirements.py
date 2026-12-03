@@ -190,3 +190,164 @@ def test_publication_bound_covers_every_legal_terminal_without_multiplying_share
     assert publication_storage_bound(_graph(double.nodes, [], jobs=('j',)), stages, bounds=bounds) is None
     assert publication_storage_bound(double, (stages[0], stages[0], stages[1]), bounds=bounds) is None
     assert publication_storage_bound(one, (stage(['s'], 1),), bounds=bounds) is None
+
+
+# -- M13-DEPENDENCY-D16-PUBLIC-CONTRACTS-1 -------------------------------------------------
+
+class _Run:
+    def __init__(self, fail=False):
+        self.released, self.fail = [], fail
+
+    def release_temporaries(self, paths):
+        if self.fail:
+            raise RuntimeError('ledger release failed')
+        self.released.extend(path.name for path in paths)
+
+
+def _settle_fixture(tmp_path, run):
+    from demiflow.execution.outputs.block_sink import BlockSink
+    from demiflow.execution.outputs.lance_sink import LanceSink
+    from demiflow.execution.outputs.object_sink import ObjectRowsSink, ObjectSink
+    from demiflow.execution.outputs.sinks import _DataflowArtifactSink
+    context = SimpleNamespace(commit_id='commit-1', action_id='action')
+    artifact = object.__new__(_DataflowArtifactSink)
+    artifact._sink_id, artifact._root = 'take', tmp_path / 'artifact'
+    artifact._action = SimpleNamespace(context=run)
+    lance_sink = object.__new__(LanceSink)
+    lance_sink.sink_id, lance_sink.root, lance_sink.run = 'lance', tmp_path / 'lance', run
+    receipt = lambda sink_id: dict(commit_id='commit-1', sink_id=sink_id, status='committed', data={})
+    return context, artifact, lance_sink, receipt
+
+
+def test_settlement_releases_only_removed_staging_of_the_same_publication(tmp_path):
+    from demiflow.execution.outputs.sinks import settle_publication_staging
+    run = _Run()
+    context, artifact, lance_sink, receipt = _settle_fixture(tmp_path, run)
+    settle_publication_staging(artifact, {'ref': {}}, receipt('take'), context)
+    assert run.released == ['commit-1.json.staging']
+    # A staging file that still exists is not proven removed: nothing is released.
+    marker = lance_sink._marker(context)
+    marker.parent.mkdir(parents=True)
+    staging = marker.with_name(marker.name + '.staging')
+    staging.write_bytes(b'x')
+    settle_publication_staging(lance_sink, {'path': 'p'}, receipt('lance'), context)
+    assert run.released == ['commit-1.json.staging'] and staging.exists()
+    staging.unlink()
+    settle_publication_staging(lance_sink, {'path': 'p'}, receipt('lance'), context)
+    assert run.released[-1] == 'commit-1.receipt.json.staging' and not marker.exists()
+
+
+def test_settlement_checks_identity_keeps_failed_release_and_ignores_custom_markers(tmp_path):
+    from demiflow.data.datasink import Datasink
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    from demiflow.execution.outputs.sinks import settle_publication_staging
+    run = _Run()
+    context, artifact, _, receipt = _settle_fixture(tmp_path, run)
+    other = SimpleNamespace(commit_id='commit-2', action_id='action')
+    for arguments in (({'ref': {}}, receipt('take'), other), ({'ref': {}}, dict(receipt('take'), status='prepared'), context),
+                      ('prepared', receipt('take'), context), ({'ref': {}}, receipt('other'), context),
+                      ({'ref': {}}, None, context)):
+        with pytest.raises((RecoveryContractError, DataflowError)):
+            settle_publication_staging(artifact, *arguments)
+    assert run.released == []
+    failing = _Run(fail=True)
+    context, artifact, _, receipt = _settle_fixture(tmp_path / 'again', failing)
+    with pytest.raises(RuntimeError, match='ledger release failed'):
+        settle_publication_staging(artifact, {'ref': {}}, receipt('take'), context)
+
+    class Custom(Datasink):
+        sink_id = 'custom'
+
+        def _marker(self, context):
+            raise AssertionError('a custom sink marker must never be executed')
+    settle_publication_staging(Custom(), {'any': 1}, receipt('custom'), context)
+
+
+def test_settlement_resolves_owned_and_composite_targets(tmp_path):
+    from demiflow.execution.outputs.object_sink import ObjectRowsSink, ObjectSink
+    from demiflow.execution.outputs.block_sink import BlockSink
+    from demiflow.execution.outputs.sinks import settle_publication_staging
+    from demiflow.execution.outputs.target_residency import OwnedTarget
+    run = _Run()
+    context, artifact, lance_sink, receipt = _settle_fixture(tmp_path, run)
+    owned = object.__new__(OwnedTarget)
+    owned.native = lance_sink
+    settle_publication_staging(owned, {'path': 'p'}, receipt('lance'), context)
+    assert run.released == ['commit-1.receipt.json.staging']
+    composite = object.__new__(ObjectRowsSink)
+    composite.sink_id = 'rows'
+    composite.rows = lance_sink
+    child = object.__new__(ObjectSink)
+    child.run = run
+    child._marker = lambda context: tmp_path / 'objects' / 'commit-1.objects.json'
+    composite.object_sinks = {'root': child}
+    settle_publication_staging(composite, {'rows': {}, 'objects': {}}, receipt('rows'), context)
+    assert run.released[1:] == ['commit-1.receipt.json.staging', 'commit-1.objects.json.staging']
+
+
+# -- M13-INTEGRATION-NATURAL-OUTPUT-PORTS-2 --------------------------------------------------
+
+def _evidence_graph():
+    user = _node('user', 'terminal', 'take', sink_id='take')
+    internal = _node('fit', 'terminal', 'materialize', sink_id='fit-material')
+    plain = _node('map', 'transform', 'MapOp')
+    graph = SimpleNamespace(nodes=(plain, user, internal), terminals=('user',), action_id='action')
+    return graph
+
+
+def test_completed_evidence_expects_every_sealed_terminal_of_the_stage(monkeypatch):
+    from demiflow.execution.outputs import checkpoint_evidence
+    graph = _evidence_graph()
+    physical = SimpleNamespace(stages=(SimpleNamespace(stage_id='s1', occurrences=('map', 'fit')),
+                                       SimpleNamespace(stage_id='s2', occurrences=('user',))))
+    read = []
+    monkeypatch.setattr(checkpoint_evidence, 'read_sink_json', lambda store, ref, **options: read.append(ref) or dict(
+        action_id='action', sink_id=ref, work_id='w', stage_id='s1', partition_id='p', chunk=None, rows=3))
+    monkeypatch.setattr(checkpoint_evidence, 'validate_work_shape', lambda manifest, bounds: None)
+    monkeypatch.setattr(checkpoint_evidence, 'chunk_coordinates', lambda chunk: None)
+
+    def completion(sinks):
+        return SimpleNamespace(stage_id='s1', work_id='w', partition_id='p', chunk=None, sinks=sinks)
+    # The internal material terminal of this stage is the expected sink although it is no user output.
+    result = checkpoint_evidence.completed_terminal_evidence(completion({'fit-material': 'fit-material'}),
+        graph=graph, physical=physical, store=None, bounds=_bounds())
+    assert result == {('w', 'fit-material'): ('fit-material', 0, 3)}
+    for wrong in ({}, {'take': 'take'}, {'fit-material': 'fit-material', 'take': 'take'}, {'unknown': 'unknown'}):
+        with pytest.raises(DataflowError) as error:
+            checkpoint_evidence.completed_terminal_evidence(completion(wrong), graph=graph, physical=physical,
+                                                            store=None, bounds=_bounds())
+        assert error.value.code == 'FENCED'
+
+
+def test_boundary_evidence_covers_internal_terminals_and_refuses_unknown_nodes(monkeypatch):
+    from demiflow.execution.outputs import checkpoint_evidence
+    graph = _evidence_graph()
+    work = SimpleNamespace(partition_id='p', work_id='w')
+    monkeypatch.setattr(checkpoint_evidence, 'read_sink_json',
+                        lambda store, ref, **options: dict(rows=2, partition_id='p'))
+    monkeypatch.setattr(checkpoint_evidence, 'validate_work_manifest', lambda manifest, **options: None)
+    monkeypatch.setattr(checkpoint_evidence, 'artifact_reference_fields', lambda ref: {'ref': ref})
+
+    def output(occurrence, **changes):
+        value = dict(occurrence_id=occurrence, partition_id='p', start_output=0, end_output=2, rows=2,
+                     data_ref={'ref': 'fit-ref'}, output_id=occurrence + '-out')
+        value.update(changes)
+        return value
+    contribution = SimpleNamespace(sinks={'fit-material': 'fit-ref'})
+    boundary = {'outputs': [output('map', rows=0), output('fit')]}
+    result = checkpoint_evidence.terminal_boundary_evidence(boundary, contribution, work=work, graph=graph,
+                                                            store=None, bounds=_bounds())
+    assert result == {('w', 'fit-out'): ('fit-ref', 0, 2)}
+    # The saved sinks must be exactly the captured terminal occurrences.
+    with pytest.raises(DataflowError) as error:
+        checkpoint_evidence.terminal_boundary_evidence({'outputs': [output('map', rows=0)]}, contribution,
+                                                       work=work, graph=graph, store=None, bounds=_bounds())
+    assert error.value.code == 'FENCED'
+    with pytest.raises(DataflowError) as error:
+        checkpoint_evidence.terminal_boundary_evidence({'outputs': [output('ghost')]}, contribution,
+                                                       work=work, graph=graph, store=None, bounds=_bounds())
+    assert error.value.code == 'FENCED'
+    with pytest.raises(DataflowError) as error:
+        checkpoint_evidence.terminal_boundary_evidence({'outputs': [output('fit', partition_id='other')]}, contribution,
+                                                       work=work, graph=graph, store=None, bounds=_bounds())
+    assert error.value.code == 'FENCED'
