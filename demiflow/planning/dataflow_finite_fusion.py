@@ -7,10 +7,10 @@ it never moves sources, asynchronous actors, devices or user isolation grants.
 from dataclasses import replace
 
 from ..resources.contracts import ResourceProfile
+from .dataflow_registry import terminal_registry
 
 _FINITE = frozenset({'join', 'exclude_keys', 'SortOp', 'RandomShuffleOp'})
-_TERMINALS = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches',
-    'count', 'columns', 'schema', 'size_bytes', 'materialize'})
+_TERMINALS = frozenset(terminal_registry())
 
 
 def fuse_finite_suffix(graph, stages, *, policy, bounds, hosts, source_domains=None):
