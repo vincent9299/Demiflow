@@ -240,6 +240,36 @@ def _compile_chunk_candidate(graph, whole, *, hosts, source_domains):
     return candidate
 
 
+def prefer_chunk_candidate(graph, whole, candidate):
+    """Keep whole on a tie; compare only already proved physical facts.
+
+    This is a bounded local choice, not a latency estimate or an alternate
+    placement authority. Extra parallel work is useful only if it does not
+    add another sequential residency phase or lose other row-work slots.
+    """
+    if candidate is whole or not candidate.chunk_policies:
+        return False
+    from .dataflow_place import _parked_edges
+    if _parked_edges(candidate) < _parked_edges(whole):
+        return True
+    if len(candidate.residency.simultaneous_groups) > len(whole.residency.simultaneous_groups):
+        return False
+    if len(candidate.residency.simultaneous_groups) < len(whole.residency.simultaneous_groups):
+        return True
+    from .dataflow_place import _independent_row_work
+    def capacity(physical):
+        owners = {occ: stage for stage in physical.stages for occ in stage.occurrences}
+        windows = {occ: chunk.max_pending_chunks for chunk in physical.chunk_policies.values()
+                   for occ in chunk.occurrences}
+        return {node.occurrence_id: min(owners[node.occurrence_id].replica_max,
+                    windows[node.occurrence_id]) if node.occurrence_id in windows else
+                min(len(owners[node.occurrence_id].partitions), owners[node.occurrence_id].replica_target)
+                for node in graph.nodes if _independent_row_work(node)}
+    before, after = capacity(whole), capacity(candidate)
+    return (any(after[occ] > value for occ, value in before.items())
+            and all(after[occ] >= value for occ, value in before.items()))
+
+
 def validate_chunk_candidate(graph, physical):
     """Recheck frozen topology, identity and owner budgets without live grants."""
     policies = tuple(physical.chunk_policies.values())

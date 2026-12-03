@@ -1375,7 +1375,8 @@ _PARKED_TAG = "_requires_"
 def _parked_edges(physical):
     """Edges the selection parked because their memory group did not fit."""
     return sum(1 for edge in physical.exchanges
-               if edge.reason.split(':', 1)[-1].startswith(('resident_budget' + _PARKED_TAG,
+               if edge.chunk_domain_id is None
+               and edge.reason.split(':', 1)[-1].startswith(('resident_budget' + _PARKED_TAG,
                                                             'active_worker_budget' + _PARKED_TAG)))
 
 
@@ -1489,12 +1490,6 @@ def compile_physical_dataflow(
             bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
             source_domains=source_domains, error=error)
         restricted = True
-    if not restricted and source_domains is not None and len(physical.residency.simultaneous_groups) > 1:
-        # A proved finite window lets originally parked stages hand off before
-        # the full source finishes. Co-resident whole execution already has a
-        # complete progress proof and retains its original resource layout.
-        from .dataflow_chunks import _compile_chunk_candidate
-        physical = _compile_chunk_candidate(graph, physical, hosts=hosts, source_domains=source_domains)
     if source_domains is not None or restricted:
         # Source access is a current deployment proof. Recheck the actual
         # final groups after every optional fusion/parking choice; no fallback
@@ -1505,7 +1500,10 @@ def compile_physical_dataflow(
         _prove_host_groups(tuple(tuple(stage_by_id[key] for key in group)
                                 for group in physical.residency.simultaneous_groups),
                            hosts=hosts, source_domains=source_domains, transport_groups=transport_stage_groups(physical.stages, physical.exchanges),
-                           shared_stages=shared_stage_ids(physical.stages, physical.exchanges))
+                           shared_stages=shared_stage_ids(physical.stages, physical.exchanges),
+                           chunk_stages={stage.stage_id for stage in physical.stages
+                               if any(set(stage.occurrences).intersection(chunk.occurrences)
+                                      for chunk in physical.chunk_policies.values())})
     return _bind_execution_progress(graph, physical, node_groups={} if node_groups is None else node_groups)
 
 
@@ -1714,7 +1712,7 @@ def _select_physical_dataflow(
 
     Join and reducer kernels first get their maximum-row windows. When that
     selection must park an edge (or finds no layout), sources are first read
-    with fewer partitions if that lets more stages stream together. Only when
+    with fewer simultaneous readers if that lets more stages stream together. Only when
     no layout fits at all does a second selection give the kernels that
     declared a floor that floor (and then any slack); their grant then counts
     actual bytes. If that also cannot fit, the original refusal stands.
@@ -1827,6 +1825,48 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
                       finite_spool_bound=None,
                       _allow_specialized_relations=True, _measured_relational=False,
                       _source_width=None, _ordered_finite=False, _measured_terminal=False, source_domains=None) -> PhysicalDataflow:
+    """Compare complete whole/chunk layouts for this bounded search point.
+
+    Whole keeps precedence on a tie. A chunk may remove a parked handoff or
+    expose more independently executable row work. Its original owner proofs
+    and solver must cover the full candidate before that comparison.
+    """
+    arguments = dict(policy=policy, hosts=hosts, bounds=bounds, constants_ref=constants_ref,
+        finite_spool_bound=finite_spool_bound, _allow_specialized_relations=_allow_specialized_relations,
+        _measured_relational=_measured_relational, _source_width=_source_width,
+        _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal, source_domains=source_domains)
+    whole = _compile_whole_physical(graph, snapshots, splits, **arguments)
+    if source_domains is None:
+        return whole
+    from .dataflow_chunks import _compile_chunk_candidate, prefer_chunk_candidate, _domain
+    candidate = _compile_chunk_candidate(graph, whole, hosts=hosts, source_domains=source_domains)
+    selected = candidate if prefer_chunk_candidate(graph, whole, candidate) else whole
+    # The optional one-worker shortcuts can consume the only reader boundary
+    # before chunk evaluation. Preserve a second complete layout at this same
+    # search point; never mutate the fused candidate or its partition IDs.
+    if any(len(stage.occurrences) > 1 and set(stage.occurrences).intersection(graph.sources)
+           for stage in whole.stages):
+        unfused = partition_stages(graph, policy=policy, bounds=bounds)
+        if _domain(graph, unfused, snapshots, splits, source_domains) is not None:
+            try:
+                original_sources = _compile_whole_physical(graph, snapshots, splits, **arguments,
+                                                          _preserve_chunk_sources=True)
+                candidate = _compile_chunk_candidate(graph, original_sources, hosts=hosts,
+                                                     source_domains=source_domains)
+            except DataflowError as error:
+                if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+                    raise
+            else:
+                if prefer_chunk_candidate(graph, selected, candidate):
+                    selected = candidate
+    return selected
+
+
+def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
+                      finite_spool_bound=None,
+                      _allow_specialized_relations=True, _measured_relational=False,
+                      _source_width=None, _ordered_finite=False, _measured_terminal=False,
+                      source_domains=None, _preserve_chunk_sources=False) -> PhysicalDataflow:
     _check_bounds(bounds)
     snapshot_ids = {snapshot.source_id for snapshot in snapshots}
     if snapshot_ids != set(graph.sources):
@@ -1863,10 +1903,11 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     # Whole-row-region shortcuts assume a single action sink. A v4 job or
     # materialization boundary may not be swallowed by one such region.
     if not graph.jobs:
-        from .dataflow_single_worker import fuse_single_worker_dag
-        stages = fuse_single_worker_dag(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
-        from .dataflow_fusion import fuse_single_worker_pipeline
-        stages = fuse_single_worker_pipeline(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
+        if not _preserve_chunk_sources:
+            from .dataflow_single_worker import fuse_single_worker_dag
+            stages = fuse_single_worker_dag(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
+            from .dataflow_fusion import fuse_single_worker_pipeline
+            stages = fuse_single_worker_pipeline(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
         from .dataflow_thread_fusion import fuse_thread_suffix
         stages = fuse_thread_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
         from .dataflow_relational_regions import fuse_relational_regions
@@ -1913,11 +1954,12 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
             raise
         # A larger optional stage may not coexist with other mandatory
         # reservations. Retry only this fresh physical choice, before sealing.
-        return _compile_physical(graph, snapshots, splits, policy=policy, hosts=hosts, bounds=bounds,
+        return _compile_whole_physical(graph, snapshots, splits, policy=policy, hosts=hosts, bounds=bounds,
                                  constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
                                  _allow_specialized_relations=False,
                                  _measured_relational=_measured_relational, _source_width=_source_width,
-                                 _ordered_finite=_ordered_finite, source_domains=source_domains)
+                                 _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal,
+                                 source_domains=source_domains, _preserve_chunk_sources=_preserve_chunk_sources)
     from .dataflow_graph_adapter import pack_graph_residency
     exchanges, residency = pack_graph_residency(graph, stages, exchanges, residency,
         requested=graph_requested_exchanges, hosts=hosts, bounds=bounds, policy=policy, source_domains=source_domains)
