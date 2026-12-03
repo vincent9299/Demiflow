@@ -114,7 +114,7 @@ def test_wait_table_is_bounded_and_work_release_requires_confirmed_cancellation(
     view.request_quota_shares('occurrence', original)
     with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
         view.request_quota_shares('occurrence', command(view, 2, target='B'))
-    assert len(root._share_waits) == 1 and root._share_sequence == 1
+    assert len(root._share_waits) == 1 and root._share_controls[original.sender_id][0] == 1
     with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
         view.close_work()
     view.cancel_quota_wait(RequestShareCancel(original.sender_id, 1, '2', '1'))

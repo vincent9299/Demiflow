@@ -715,8 +715,9 @@ class WorkerJournalClient:
         self._request_share_receiver = None
         self._request_share_wakeup = None
         self._share_waits = {}
-        self._share_sequence = 0
-        self._share_operation = None
+        self._share_controls = {}
+        self._share_inflight_sender = None
+        self._child_share_receivers = {}
         self._child_controls = {}
         self._child_lifecycle_lock = threading.Lock()
         self._sender_control_setup = threading.Lock()
@@ -984,13 +985,40 @@ class WorkerJournalClient:
                 + repr(tuple(reply)[:8] if isinstance(reply, Mapping) else None))
         return None
 
-    def request_share_sender(self):
+    def request_share_sender(self, *, child_intent_id=None):
         """Project the original physical sender from an authorized work view."""
         if self._work_binding is None:
             self._check_sender_binding()
         # A retired work may still return its original grant after the real
         # transport closes. Identity projection grants no new request access.
+        if child_intent_id is not None:
+            epoch = self._grant()['attempt']
+            with self._root._lock:
+                child = self._root._child_controls.get(child_intent_id)
+                if child is None or child['reply'] is None:
+                    raise DataflowError('FENCED', 'Child sender has no confirmed original birth')
+                return child['reply']['sender_id'], epoch
         return self._physical_request_sender()
+
+    def _child_share_binding(self, intent_id, *, current=False, occurrence_id=None):
+        """Read only the ACK installed from the original authenticated birth."""
+        root = self._root
+        child = root._child_controls.get(intent_id)
+        reply = None if child is None else child['reply']
+        binding = None if reply is None else reply['request_binding']
+        if binding is None:
+            raise DataflowError('FENCED', 'Child has no confirmed original request sender scope')
+        if current:
+            self._check_sender_binding()
+            if (child.get('retiring', False) or child['work'] != self._work_binding
+                    or occurrence_id is not None and child['occurrence'] != occurrence_id):
+                raise DataflowError('FENCED', 'Child sender differs from its current original work occurrence')
+        return binding
+
+    def _share_receivers(self, child_intent_id):
+        root = self._root
+        return ((root._request_share_receiver, root._request_share_wakeup)
+                if child_intent_id is None else root._child_share_receivers.get(child_intent_id, (None, None)))
 
     def _check_sender_binding(self):
         root = self._root
@@ -1014,51 +1042,67 @@ class WorkerJournalClient:
                                            boot_id=self._lease.boot_id)
         return sender, grant['attempt']
 
-    def bind_request_share_receiver(self, receiver):
-        """The original sender installs one nonblocking stop-notification handler."""
-        self.request_share_sender()
+    def bind_request_share_receiver(self, receiver, *, child_intent_id=None):
+        """Bind the actual sender's one physical, nonblocking reclaim handler."""
+        self._bind_share_receiver(receiver, child_intent_id, wakeup=False)
+
+    def bind_request_share_wakeup(self, receiver, *, child_intent_id=None):
+        """Bind the actual sender's one physical, nonblocking wait handler."""
+        self._bind_share_receiver(receiver, child_intent_id, wakeup=True)
+
+    def _bind_share_receiver(self, receiver, child_intent_id, *, wakeup):
+        self.request_share_sender(child_intent_id=child_intent_id)
         if not callable(receiver):
             raise DataflowError('INVALID_CONTRACT', 'Worker request share receiver must be callable')
         root = self._root
         with root._lock:
             self._check_sender_binding()
-            if root._request_share_receiver is not None:
-                raise DataflowError('FENCED', 'Worker request share receiver cannot be replaced')
-            root._request_share_receiver = receiver
+            if child_intent_id is not None:
+                self._child_share_binding(child_intent_id, current=True)
+            pair = self._share_receivers(child_intent_id)
+            index = int(wakeup)
+            if pair[index] is not None:
+                raise DataflowError('FENCED', 'Original request share receiver cannot be replaced')
+            if child_intent_id is None:
+                if wakeup:
+                    root._request_share_wakeup = receiver
+                else:
+                    root._request_share_receiver = receiver
+            else:
+                candidate = {**root._child_share_receivers,
+                    child_intent_id: (pair[0], receiver) if wakeup else (receiver, pair[1])}
+                self._admit_share_controls(receivers=candidate)
+                root._child_share_receivers = candidate
 
-    def bind_request_share_wakeup(self, receiver):
-        """Install the sender's nonblocking signal for a waiting control operation."""
-        self.request_share_sender()
-        if not callable(receiver):
-            raise DataflowError('INVALID_CONTRACT', 'Worker request share wakeup receiver must be callable')
-        root = self._root
-        with root._lock:
-            self._check_sender_binding()
-            if root._request_share_wakeup is not None:
-                raise DataflowError('FENCED', 'Worker request share wakeup receiver cannot be replaced')
-            root._request_share_wakeup = receiver
-
-    def _request_share(self, kind, command, *, occurrence_id=None):
+    def _request_share(self, kind, command, *, occurrence_id=None, child_intent_id=None):
         from demiflow.execution.contracts.request_shares import (
             encode_worker_request_share, request_operation_sequence,
         )
 
         root = self._root
-        sender, epoch = self.request_share_sender()
-        if root._request_share_receiver is None or (command.sender_id, command.quota_epoch) != (sender, epoch):
+        sender, epoch = self.request_share_sender(child_intent_id=child_intent_id)
+        if self._share_receivers(child_intent_id)[0] is None or (command.sender_id, command.quota_epoch) != (sender, epoch):
             raise DataflowError('FENCED', 'Request share command has no original sender receiver')
-        payload = encode_worker_request_share(command, occurrence_id=occurrence_id, bounds=self._bounds)
+        payload = encode_worker_request_share(command, occurrence_id=occurrence_id, bounds=self._bounds,
+                                               child_intent_id=child_intent_id)
         if not root._request_share_control.acquire(blocking=False):
             raise DataflowError('BUDGET_EXCEEDED', 'Worker request sender already has a pending control')
         try:
             sequence = request_operation_sequence(command.operation_id)
             with root._lock:
                 operation = (kind, self._work_binding, payload)
-                if sequence < root._share_sequence:
+                if child_intent_id is not None:
+                    self._child_share_binding(child_intent_id,
+                        current=kind != 'request_share_return', occurrence_id=occurrence_id)
+                    if root._child_controls[child_intent_id].get('retiring', False):
+                        raise DataflowError('FENCED', 'Actual child exit is awaiting its original retirement ACK')
+                prior_sequence, prior_operation = root._share_controls.get(sender, (0, None))
+                if sequence < prior_sequence:
                     raise DataflowError('FENCED', 'Request control precedes the original sender sequence')
-                if sequence == root._share_sequence and operation != root._share_operation:
+                if sequence == prior_sequence and operation != prior_operation:
                     raise DataflowError('INVALID_CONTRACT', 'Request control sequence changed its original payload')
-                replay = sequence == root._share_sequence
+                replay = sequence == prior_sequence
+                controls = {**root._share_controls, sender: (sequence, operation)}
                 if kind in ('request_share_request', 'request_share_cancel'):
                     if self._work_closed or self._work_binding != root._active_work:
                         raise DataflowError('FENCED', 'Request wait belongs to a retired Worker work')
@@ -1074,23 +1118,33 @@ class WorkerJournalClient:
                     candidate = dict(root._share_waits)
                     if previous is not None or not replay:
                         candidate[key] = (command, occurrence_id, previous[2] if previous else 0)
-                    self._admit_share_waits(candidate, operation=operation)
+                    self._admit_share_controls(waits=candidate, controls=controls)
                     root._share_waits = candidate
-                root._share_sequence, root._share_operation = sequence, operation
-            response = self._request(kind, command.operation_id, payload)
+                else:
+                    self._admit_share_controls(controls=controls)
+                root._share_controls = controls
+                root._share_inflight_sender = sender
+            # Children can issue the same numeric sequence independently. Their
+            # outer parent-authenticated journal operations must not collide.
+            wire_operation = (command.operation_id if child_intent_id is None else
+                identity(['worker-child-request-share-v1', sender, command.operation_id]))
+            response = self._request(kind, wire_operation, payload)
         finally:
+            with root._lock:
+                root._share_inflight_sender = None
             root._request_share_control.release()
         if not isinstance(response, Mapping) or response.keys() != {'result'}:
             raise DataflowError('INVALID_CONTRACT', 'Worker request share reply has an unexpected shape')
         return response['result']
 
-    def request_quota_shares(self, occurrence_id, command):
+    def request_quota_shares(self, occurrence_id, command, *, child_intent_id=None):
         from demiflow.execution.contracts.request_shares import RequestShareRequest, decode_request_share_reply
 
         if type(command) is not RequestShareRequest:
             raise DataflowError('INVALID_CONTRACT', 'Expected a Worker request share request')
         self.check_request_share_work(occurrence_id, command.identity.policy_ref)
-        reply = self._request_share('request_share_request', command, occurrence_id=occurrence_id)
+        reply = self._request_share('request_share_request', command, occurrence_id=occurrence_id,
+                                    child_intent_id=child_intent_id)
         result = decode_request_share_reply(reply, bounds=self._bounds)
         holder = (self._lease.allocation_id, self._lease.boot_id)
         if type(result) is tuple and any((grant.sender_id, grant.quota_epoch, grant.holder)
@@ -1108,20 +1162,30 @@ class WorkerJournalClient:
     def _share_wait_key(self, command):
         return (command.sender_id, self._work_binding, command.quota_epoch, command.wait_id)
 
-    def _admit_share_waits(self, waits, *, operation):
+    def _admit_share_controls(self, *, waits=None, controls=None, children=None, receivers=None):
         from demiflow.execution.contracts.control_memory import owned_control_memory
-        if len(waits) > self._bounds.max_pending_events:
-            raise DataflowError('BUDGET_EXCEEDED', 'Request waits exceed the original pending control bound')
-        size = owned_control_memory((waits, operation, self._root._child_controls), maximum=self._bounds.max_control_bytes,
-                                    unique=True, retained_only=True)
+        root = self._root
+        waits = root._share_waits if waits is None else waits
+        controls = root._share_controls if controls is None else controls
+        children = root._child_controls if children is None else children
+        receivers = root._child_share_receivers if receivers is None else receivers
+        if (len(waits) > self._bounds.max_pending_events
+                or len(children) > self._bounds.max_pending_events
+                or len(controls) > len(children) + 1 or not receivers.keys() <= children.keys()):
+            raise DataflowError('BUDGET_EXCEEDED', 'Request senders exceed the original pending control bound')
+        # Callback objects are borrowed from the physical sender owner. Count
+        # the new routing table and two pointer slots, never traverse its actor.
+        routes = tuple((key, pair[0] is not None, pair[1] is not None) for key, pair in receivers.items())
+        size = owned_control_memory((waits, controls, children, routes), maximum=self._bounds.max_control_bytes,
+                                    unique=True, retained_only=True) + 256 * len(routes)
         if size > self._bounds.max_control_bytes:
-            raise DataflowError('BUDGET_EXCEEDED', 'Request waits exceed the original control memory bound')
+            raise DataflowError('BUDGET_EXCEEDED', 'Request senders exceed the original control memory bound')
 
-    def cancel_quota_wait(self, command):
+    def cancel_quota_wait(self, command, *, child_intent_id=None):
         from demiflow.execution.contracts.request_shares import RequestShareCancel
         if type(command) is not RequestShareCancel:
             raise DataflowError('INVALID_CONTRACT', 'Expected one original request wait cancellation')
-        if self._request_share('request_share_cancel', command) is not None:
+        if self._request_share('request_share_cancel', command, child_intent_id=child_intent_id) is not None:
             raise DataflowError('INVALID_CONTRACT', 'Request wait cancellation carried an unexpected result')
         with self._root._lock:
             self._root._share_waits.pop(self._share_wait_key(command), None)
@@ -1136,29 +1200,43 @@ class WorkerJournalClient:
                 raise DataflowError('FENCED', 'Worker request policy differs from its sealed occurrence')
             self.check_lease()
 
-    def return_quota_shares(self, command):
+    def return_quota_shares(self, command, *, child_intent_id=None):
         from demiflow.execution.contracts.request_shares import RequestShareReturn
 
         if type(command) is not RequestShareReturn:
             raise DataflowError('INVALID_CONTRACT', 'Expected a Worker request share return')
-        if self._request_share('request_share_return', command) is not None:
+        if self._request_share('request_share_return', command, child_intent_id=child_intent_id) is not None:
             raise DataflowError('INVALID_CONTRACT', 'Worker request share return carried an unexpected result')
 
     def _verify_request_share_notice(self, message, quota_epoch):
         grant = self._grant()
         sender, epoch = self._physical_request_sender()
-        if (message['sender_id'] != sender or quota_epoch != epoch
+        if (quota_epoch != epoch
                 or any(message[name] != grant[name] for name in ('run_id', 'fence', 'scope_id'))
                 or (message['allocation_id'], message['boot_id']) != (self._lease.allocation_id, self._lease.boot_id)):
             raise DataflowError('FENCED', 'Worker request share notice differs from its original allocation or scope')
+        if message['sender_id'] == sender:
+            return None
+        root = self._root
+        with root._lock:
+            for intent, child in root._child_controls.items():
+                reply = child['reply']
+                if reply is not None and reply['sender_id'] == message['sender_id']:
+                    self._child_share_binding(intent)
+                    epoch = message['assignment_epoch']
+                    if epoch > child['work'][1] or (epoch == child['work'][1]
+                            and message['work_id'] != child['work'][0]):
+                        raise DataflowError('FENCED', 'Child notice names an unbound future work')
+                    return intent
+        raise DataflowError('FENCED', 'Notice has no original actual sender')
 
     def receive_request_share_reclaim(self, message):
         from demiflow.execution.contracts.request_shares import decode_worker_request_share_reclaim
 
         reclaim = decode_worker_request_share_reclaim(message, bounds=self._bounds)
-        self._verify_request_share_notice(message, reclaim.quota_epoch)
+        child_intent = self._verify_request_share_notice(message, reclaim.quota_epoch)
         with self._root._lock:
-            receiver = self._root._request_share_receiver
+            receiver = self._share_receivers(child_intent)[0]
         if receiver is None:
             raise DataflowError('FENCED', 'Worker request share reclaim has no original sender receiver')
         receiver(reclaim)
@@ -1169,17 +1247,19 @@ class WorkerJournalClient:
         )
 
         wakeup = decode_worker_request_share_wakeup(message, bounds=self._bounds)
-        self._verify_request_share_notice(message, wakeup.quota_epoch)
+        child_intent = self._verify_request_share_notice(message, wakeup.quota_epoch)
         sequence = request_operation_sequence(wakeup.operation_id)
         root = self._root
         work = (message['work_id'], message['assignment_epoch'])
         with root._lock:
             if work != root._active_work:
                 raise DataflowError('FENCED', 'Request wakeup belongs to a retired Worker work')
+            if child_intent is not None and root._child_controls[child_intent]['work'] != work:
+                raise DataflowError('FENCED', 'Child wakeup differs from its currently bound work')
             key = (message['sender_id'], work, wakeup.quota_epoch, wakeup.wait_id)
             pending = root._share_waits.get(key)
             if pending is None:
-                if sequence > root._share_sequence:
+                if sequence > root._share_controls.get(message['sender_id'], (0, None))[0]:
                     raise DataflowError('FENCED', 'Worker request wakeup has no original request')
                 return  # Already confirmed, cancelled or retired; never another wait.
             command, occurrence, seen = pending
@@ -1189,7 +1269,7 @@ class WorkerJournalClient:
             if sequence < original or sequence <= seen:
                 return
             root._share_waits[key] = (command, occurrence, sequence)
-            receiver = root._request_share_wakeup
+            receiver = self._share_receivers(child_intent)[1]
         if receiver is not None:
             receiver(wakeup if wakeup.schema is not None else wakeup.operation_id)
 
@@ -1232,14 +1312,7 @@ class WorkerJournalClient:
         return self._request(kind, operation, payload)
 
     def _admit_child_controls(self, children):
-        from demiflow.execution.contracts.control_memory import owned_control_memory
-        if len(children) > self._bounds.max_pending_events:
-            raise DataflowError('BUDGET_EXCEEDED', 'Child owners exceed the original control member bound')
-        root = self._root
-        amount = owned_control_memory((children, root._share_waits, root._share_operation),
-            maximum=self._bounds.max_control_bytes, unique=True, retained_only=True)
-        if amount > self._bounds.max_control_bytes:
-            raise DataflowError('BUDGET_EXCEEDED', 'Child owners exceed the original control memory')
+        self._admit_share_controls(children=children)
 
     def child_process_intent(self, *, intent_id, occurrence_id):
         """Record one actual creation intent before 08 opens any physical tree."""
@@ -1309,7 +1382,7 @@ class WorkerJournalClient:
         with self._child_serial():
             with root._lock:
                 prior = root._child_controls.get(intent_id)
-                if (prior is None or not prior['intent_ack'] or prior['origin'] != self._work_binding
+                if (prior is None or prior.get('retiring', False) or not prior['intent_ack'] or prior['origin'] != self._work_binding
                         or prior['birth'] is not None and prior['birth'] != fact):
                     raise DataflowError('FENCED', 'Child birth lacks its original confirmed creation intent')
                 occurrence = prior['occurrence']
@@ -1328,11 +1401,12 @@ class WorkerJournalClient:
         with self._child_serial():
             with root._lock:
                 prior = root._child_controls.get(intent_id)
-                if prior is None or prior['birth'] is None or prior['reply'] is None:
+                if prior is None or prior.get('retiring', False) or prior['birth'] is None or prior['reply'] is None:
                     raise DataflowError('FENCED', 'Child rebind lacks its original physical birth')
                 if prior['work'] != self._work_binding and prior['work'][1] >= self._work_binding[1]:
                     raise DataflowError('FENCED', 'Child rebind cannot reopen an earlier work')
-                if any(key[0] == prior['reply']['sender_id'] for key in root._share_waits):
+                if (root._share_inflight_sender == prior['reply']['sender_id']
+                        or any(key[0] == prior['reply']['sender_id'] for key in root._share_waits)):
                     raise DataflowError('CAPACITY_PENDING', 'Original child request waits have not drained')
             # 15 verifies actual old-request drain before issuing this new binding.
             reply = self._child_request('bind_child_request_scope', intent_id, occurrence_id=occurrence_id)
@@ -1354,11 +1428,20 @@ class WorkerJournalClient:
                         or prior['birth'] is not None and exit_proof.birth_digest !=
                            child_process_birth_digest(decode_child_process_fact(prior['birth'], bounds=self._bounds))):
                     raise DataflowError('FENCED', 'Child retirement differs from its original owner')
+                sender = None if prior['reply'] is None else prior['reply']['sender_id']
+                if sender is not None and root._share_inflight_sender == sender:
+                    raise DataflowError('CAPACITY_PENDING', 'Original child request control has not returned')
+                candidate = {**root._child_controls, intent_id: {**prior, 'retiring': True}}
+                self._admit_child_controls(candidate)
+                root._child_controls = candidate
             result = self._child_request('child_process_retired', intent_id, exit_proof=exit_proof)
             if result is not None:
                 raise DataflowError('UNKNOWN_EFFECT', 'Child retirement has no matching empty receipt')
             with root._lock:
                 root._child_controls.pop(intent_id)
+                root._child_share_receivers.pop(intent_id, None)
+                root._share_controls.pop(sender, None)
+                root._share_waits = {key: value for key, value in root._share_waits.items() if key[0] != sender}
 
     def read_action(self, action_id: str) -> Mapping[str, object]:
         identifier(action_id)
