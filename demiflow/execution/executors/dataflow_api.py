@@ -10,16 +10,15 @@ worker, never here.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
 from demiflow.data.dataflow_operation import NativeOperation
-from demiflow.execution.contracts.dataflow import ActionExecutionInputs, ActionProgram, ActionRequest, ArtifactRef, Bounds, CapabilityReport, RuntimePolicy
+from demiflow.execution.contracts.dataflow import ActionExecutionInputs, ActionProgram, ActionRequest, CapabilityReport
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.action_driver.dataflow import execute_action
 from demiflow.execution.seal.program_identity import describe, operation_identity, plan_identity, source_identity
-from demiflow.execution.pipeline.run_context import RunAction, current_action, current_run
+from demiflow.execution.pipeline.run_context import current_action, current_run
 from demiflow.data.plan import CallableSpec, LogicalOp, LogicalPlan
 from demiflow.data.sources import SourcePlan
 from demiflow.planning.dataflow_declaration import normalize_json_mapping as _json_mapping, normalize_native_fields, validate_native_kind
@@ -125,7 +124,6 @@ def action_execution_inputs(executor, run=None) -> ActionExecutionInputs:
         native_resources_inherited=inherited,
         limits=limits,
         explicit_limits=explicit,
-        worker_host_ref=getattr(run, 'worker_host_ref', None),
     )
 
 
@@ -160,13 +158,19 @@ def make_action_request(executor: "DatasetExecutor", source: SourcePlan, plan: L
     for op in (tuple(plan.operations) if plan is not None else ()):
         if isinstance(op, NativeOperation):
             make_native_operation(op.kind, op.configuration, bindings=op.bindings)
-    declaration = declare_action_v3(source, plan, kind=kind, arguments=args,
-                                    sink_declaration=None)
-    action = current_action()
     from demiflow.execution.executors.plan_capture import current_capture
     capture = current_capture()
     if capture is not None:
-        action = RunAction(capture.context, capture.action_id, declaration)
+        from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction
+        if sink is not None or programs:
+            raise DataflowError('INVALID_CONTRACT',
+                                'Consumer actions cannot carry terminal sink or aggregate programs; declare operators')
+        capture.intercept(CompileAction(kind=kind, source=source, plan=plan,
+            arguments=args, action_id=capture.action_id),
+            execution=action_execution_inputs(executor, capture.context), provider=provider)
+    declaration = declare_action_v3(source, plan, kind=kind, arguments=args,
+                                    sink_declaration=None)
+    action = current_action()
     if action is None:
         run = current_run()
         if run is None:
@@ -176,14 +180,12 @@ def make_action_request(executor: "DatasetExecutor", source: SourcePlan, plan: L
         with run.action(declaration) as created:
             action = created
     execution = action_execution_inputs(executor, action.context)
-    if execution.worker_host_ref is not None:
-        admitted = getattr(action.context, '_worker_host_provider', 'native_remote')
-        expected = 'ray_core' if admitted == 'ray_core' else 'local'
-        if provider != expected or admitted not in {'local', 'native_remote', 'ray_core'}:
-            raise DataflowError('INVALID_CONTRACT', 'executor conflicts with the run Worker deployment')
-        provider = admitted
+    host = action.context.worker_host
+    expected = 'ray_core' if host.provider == 'ray_core' else 'local'
+    if provider != expected:
+        raise DataflowError('INVALID_CONTRACT', 'executor conflicts with the run Worker deployment')
     return ActionRequest(kind=kind, source=source, plan=plan, arguments=args, sink=sink,
-                         programs=tuple(programs), provider=provider, action=action,
+                         programs=tuple(programs), worker_host_ref=host, action=action,
                          execution=execution,
                          observe=partial(_retain_observation, executor))
 
@@ -196,13 +198,9 @@ def make_action_request(executor: "DatasetExecutor", source: SourcePlan, plan: L
 
 # -- E016 run_dataset_action ----------------------------------------------
 def run_dataset_action(request: ActionRequest) -> object:
-    from demiflow.execution.action_driver.services import resolve_action_runtime
     from demiflow.execution.executors.plan_capture import current_capture
-    capture = current_capture()
-    if capture is not None:
-        # Sink lifecycle hooks are execution, even before driver services exist.
-        policy, bounds = resolve_action_runtime(request)
-        capture.intercept(request, policy=policy, bounds=bounds)
+    if current_capture() is not None:
+        raise DataflowError('INVALID_CONTRACT', 'A runtime request cannot execute inside passive capture')
     return _run_dataset_action(request)
 
 
@@ -299,25 +297,6 @@ class _ActionDeliveryIterator:
                                completed=self._cleanup_completed)
 
 
-class _CompileContext:
-    """Pure compile-only context for explain: no journal, admission or worker."""
-    fence = None
-    attempt = 0
-
-    def __init__(self):
-        from demiflow.planning.dataflow_policy import execution_limits
-
-        self.limits = execution_limits({})
-
-
-@dataclass(frozen=True)
-class _ExplainRequest:
-    source: SourcePlan
-    plan: LogicalPlan
-    action: RunAction
-    execution: ActionExecutionInputs = ActionExecutionInputs()
-
-
 # -- E018 explain_dataset -------------------------------------------------
 def explain_dataset(source: SourcePlan, plan: LogicalPlan, *, provider: str,
                     options: Mapping[str, object]) -> CapabilityReport:
@@ -325,11 +304,11 @@ def explain_dataset(source: SourcePlan, plan: LogicalPlan, *, provider: str,
     policy, bounds = explain_policy(provider, options, action_kinds=_ACTION_KINDS)
     # A capability report does not place source tasks/sink writers. Their caps
     # are validated declarations; actual feasibility remains a run-time check.
-    action = RunAction(_CompileContext(), "explain", {})
-    request = _ExplainRequest(source, plan, action)
-    from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
+    from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
+    from demiflow.planning.dataflow_policy import DEFAULT_LIMITS
+    request = CompileAction(kind='run', source=source, plan=plan, arguments={}, action_id='explain')
     from demiflow.planning.dataflow_compile import explain_action
-    inputs = compile_inputs(request)
+    inputs = CompileInputs(aggregate_batch_rows=DEFAULT_LIMITS['batch_rows'])
     # No snapshots are taken here: read domains remain pending run-time
     # resolution rather than being claimed verified.
     return explain_action(request, inputs=inputs, bounds=bounds, policy=policy)

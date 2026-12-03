@@ -330,6 +330,43 @@ def _publication_owner(ex, work_id):
     return matches[0]
 
 
+def dispatch_ready(ex, ready, *, frontiers, startup_deadline):
+    """Dispatch the original chunk chosen by the shared scheduler queue."""
+    work = ready.work
+    if work is None or work.chunk is None:
+        raise DataflowError('FENCED', 'Chunk dispatch requires its exact logical work')
+    selected_state = ex._chunk_domains[work.chunk.domain_id]
+    position = work.chunk.split_ordinal, work.chunk.chunk_ordinal
+    entry = selected_state['ready'].get(position)
+    if entry is None or entry['work'] != work:
+        raise DataflowError('FENCED', 'Chosen chunk differs from its original ready owner')
+    stage = next(stage for stage in ex._physical.stages if stage.stage_id == work.stage_id)
+    from demiflow.execution.hosts.endpoints import _startup_remaining
+    try:
+        host = ex._scheduler.place_hosts([(stage, ready)])[ready.operation_id]
+        lease = ex._scheduler.place(ready, prepare=ex._prepare_launch, host_id=host,
+                                    deadline_ms=_startup_remaining(startup_deadline))
+    except DataflowError as error:
+        if not error.retryable:
+            raise
+        ex._scheduler.enqueue(ready)
+        # The original phase election may retire an idle incompatible stage.
+        # An occupied instance is never rebound to another stage here.
+        return False
+    ex._activate(lease, stage, deadline_ms=_startup_remaining(startup_deadline))
+    endpoint = ex._endpoints[lease.allocation_id]
+    ex._dispatch_work(lease, stage, work, chunk_frontiers=frontiers, startup_deadline=startup_deadline)
+    selected_state['active'][position] = entry
+    del selected_state['ready'][position]
+    ex._await_work_starts((work.work_id,), deadline=startup_deadline)
+    epoch = ex._phase_work_assignments[work.work_id][2]
+    bind_input(ex, work, lease, epoch)
+    endpoint.send_business(dict(kind='resume', publishing=False, observation_rows=0,
+                               source_credit={'rows': 0, 'bytes': 0}))
+    endpoint.flush_business()
+    return True
+
+
 def advance(ex, domain_id):
     """Advance only original vacant slots and the true terminal consumed prefix."""
     state = ex._chunk_domains[domain_id]
@@ -362,34 +399,15 @@ def advance(ex, domain_id):
         if choice.work is None:
             break
         ready, work = choice.work, choice.work.work
-        selected_state = ex._chunk_domains[work.chunk.domain_id]
-        position = work.chunk.split_ordinal, work.chunk.chunk_ordinal
-        entry = selected_state['ready'][position]
-        stage = next(stage for stage in ex._physical.stages if stage.stage_id == work.stage_id)
-        from demiflow.execution.hosts.endpoints import _startup_deadline, _startup_remaining
-        startup_deadline = _startup_deadline(ex._policy.control_timeout_ms)
-        try:
-            host = ex._scheduler.place_hosts([(stage, ready)])[ready.operation_id]
-            lease = ex._scheduler.place(ready, prepare=ex._prepare_launch, host_id=host,
-                                        deadline_ms=_startup_remaining(startup_deadline))
-        except DataflowError as error:
-            if not error.retryable and error.code != 'RESOURCE_INFEASIBLE':
-                raise
+        if work is None or work.chunk is None:
+            # Whole/source admission owns its complete memory cohort. Preserve
+            # the selected demand for that same pump path, never reinterpret it.
             ex._scheduler.enqueue(ready)
-            # The original phase election may retire an idle incompatible stage.
-            # An occupied instance is never rebound to another stage here.
             break
-        ex._activate(lease, stage, deadline_ms=_startup_remaining(startup_deadline))
-        endpoint = ex._endpoints[lease.allocation_id]
-        ex._dispatch_work(lease, stage, work, chunk_frontiers=frontiers, startup_deadline=startup_deadline)
-        selected_state['active'][position] = entry
-        del selected_state['ready'][position]
-        ex._await_work_starts((work.work_id,), deadline=startup_deadline)
-        epoch = ex._phase_work_assignments[work.work_id][2]
-        bind_input(ex, work, lease, epoch)
-        endpoint.send_business(dict(kind='resume', publishing=False, observation_rows=0,
-                                   source_credit={'rows': 0, 'bytes': 0}))
-        endpoint.flush_business()
+        from demiflow.execution.hosts.endpoints import _startup_deadline
+        if not dispatch_ready(ex, ready, frontiers=frontiers,
+                startup_deadline=_startup_deadline(ex._policy.control_timeout_ms)):
+            break
     progress = ex._terminal.publication_progress()
     if progress is not None:
         publication_state, _ = _publication_owner(ex, progress[0])

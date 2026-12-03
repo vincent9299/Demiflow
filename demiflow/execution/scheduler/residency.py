@@ -1,7 +1,40 @@
 """Place sealed resident groups using current completion and channel readiness facts."""
 from __future__ import annotations
 
+from types import MappingProxyType
+
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+
+
+def whole_source_wave_widths(stages, sources):
+    """Project finite source instance widths without changing logical work.
+
+    Only a source-only stage with an original finite, seekable or durably
+    spooled snapshot qualifies. Other stages retain their original residency
+    requirements. Callers exclude chunk stages using the sealed mode; this
+    passive query neither grants resources nor proves downstream progress.
+    """
+    from demiflow.execution.contracts.dataflow import SourceSnapshot, StageSpec
+
+    if type(stages) is not tuple or type(sources) is not tuple:
+        raise DataflowError('INVALID_CONTRACT', 'Source wave facts must be original tuples')
+    if any(type(stage) is not StageSpec for stage in stages) or any(
+            type(source) is not SourceSnapshot for source in sources):
+        raise DataflowError('INVALID_CONTRACT', 'Source wave facts require sealed stage and source values')
+    snapshots = {source.source_id: source for source in sources}
+    if len(snapshots) != len(sources) or len({stage.stage_id for stage in stages}) != len(stages):
+        raise DataflowError('INVALID_CONTRACT', 'Source wave facts repeat a stage or source identity')
+    widths = {}
+    for stage in stages:
+        if len(stage.occurrences) != 1:
+            continue
+        source = snapshots.get(stage.occurrences[0])
+        if source is None or not source.finite or source.replay not in ('seek', 'durable_spool'):
+            continue
+        if not stage.partitions or len(set(stage.partitions)) != len(stage.partitions):
+            raise DataflowError('INVALID_CONTRACT', 'Source wave requires unique original logical partitions')
+        widths[stage.stage_id] = min(len(stage.partitions), stage.replica_target)
+    return MappingProxyType(widths)
 
 
 def value_predecessors(physical):

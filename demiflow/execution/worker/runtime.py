@@ -78,6 +78,21 @@ def _build_v3_executor(config, *, control, peer_bind_host):
     transport = config.get("transport")
     if transport is None:
         transport = control
+    from demiflow.execution.storage.lease import validate_reclamation_binding
+    if 'reclamation_binding' not in config:
+        raise DataflowError('INVALID_CONTRACT', 'Worker launch lacks its original reclamation binding')
+    shared_store = getattr(transport, 'store', None)
+    store_id = config.get('store_id')
+    binding = validate_reclamation_binding(config['reclamation_binding'], store_id=store_id)
+    if (shared_store is None or shared_store.store_id != store_id
+            or shared_store.reclamation_binding != binding):
+        raise DataflowError('FENCED', 'Worker launch changed its authenticated store reclamation binding')
+    if config.get('host_id') != assignment.lease.host_id:
+        raise DataflowError('FENCED', 'Worker launch source domains belong to another host')
+    domains = config.get('source_domains')
+    if type(domains) is not list:
+        raise DataflowError('INVALID_CONTRACT', 'Worker launch requires explicit source domains')
+    domains = _validate_host_source_domains(tuple(domains), bounds=assignment.bounds)
     cache_value = config.get("cache")
     owned_cache = None
     if cache_value is None:
@@ -89,7 +104,7 @@ def _build_v3_executor(config, *, control, peer_bind_host):
     owned_cache = Path(owned_cache) if owned_cache is not None else cache / assignment.lease.allocation_id
     try:
         services = make_runtime_services(assignment, transport=transport, cache=cache,
-                                         peer_bind_host=peer_bind_host)
+                                         peer_bind_host=peer_bind_host, host_source_domains=domains)
     except BaseException:
         import shutil
         shutil.rmtree(owned_cache, ignore_errors=True)
@@ -112,6 +127,11 @@ def validate_worker_launch(launch_spec):
         raise ProtocolError("UNSUPPORTED_CAPABILITY", "pre-v3 worker execution has been retired")
     if type(launch_spec["dataflow_v3"]) is not dict or not launch_spec["dataflow_v3"]:
         raise ProtocolError("INVALID_SPEC", "worker launch requires a sealed dataflow payload")
+    config = launch_spec['dataflow_v3']
+    if 'reclamation_binding' not in config or type(config.get('store_id')) is not str:
+        raise ProtocolError('INVALID_SPEC', 'worker launch requires its original store reclamation binding')
+    from demiflow.execution.storage.lease import validate_reclamation_binding
+    validate_reclamation_binding(config['reclamation_binding'], store_id=config['store_id'])
 
 
 class WorkerRuntime:
@@ -270,8 +290,7 @@ class WorkerRuntime:
     def _cancel(self, payload):
         self._admit_open = False
         if self._v3_executor is not None:
-            self._v3_executor.cancel(payload.get("reason", "cancel"),
-                                     deadline_ms=int(payload.get("deadline_ms", 1000)))
+            self._v3_executor.cancel(payload['reason'], deadline_ms=payload['deadline_ms'])
         # In-flight converges under the existing cancel_grace; unconfirmed
         # effects are never declared successful.
 
@@ -354,8 +373,16 @@ class WorkerRuntime:
         executor.receive(dict(receipt, kind='receipt'))
 
     def receive(self, command):
-        if self.assignment is None or self.state != 'ACTIVATED':
+        cleanup = command.get('kind') in {
+            'ack', 'receipt', 'work_completion_accepted', 'source_chunk_accepted',
+            'source_chunk_consumed', 'share_reclaim', 'retire_transport_peer',
+            'finish_transport_probe', 'checkpoint_storage_resume', 'checkpoint_frontier',
+        }
+        if (self.assignment is None
+                or self.state != 'ACTIVATED' and not (self.state == 'DRAINING' and cleanup)):
             raise DataflowError("FENCED", "business command before physical assignment")
+        if self.state == 'DRAINING' and self._v3_executor is None:
+            raise DataflowError('FENCED', 'Cleanup requires its original physical executor')
         if command.get('kind') == 'assign_work':
             self.admit_business_input(now_ms=int(time.time() * 1000))
         return self._v3_ensure_executor().receive(command)
@@ -440,11 +467,24 @@ def _bind_prediction_program(program, binding, configuration):
     return replace(program, value=bind(program.value),
                    load_private=load_private if program.load_private is not None else None)
 
+def _validate_host_source_domains(domains, *, bounds):
+    from demiflow.execution.contracts.dataflow import _ident
+    if type(domains) is not tuple or len(domains) > bounds.max_nodes:
+        raise DataflowError('INVALID_CONTRACT', 'Worker source domains require a bounded tuple')
+    for domain in domains:
+        _ident(domain, 'worker host source domain')
+    if domains != tuple(sorted(set(domains))):
+        raise DataflowError('INVALID_CONTRACT', 'Worker source domains must be unique and sorted')
+    return domains
+
+
 def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTransport",
-                          cache: Path, peer_bind_host: str = "127.0.0.1") -> RuntimeServices:
+                          cache: Path, host_source_domains: tuple[str, ...],
+                          peer_bind_host: str = "127.0.0.1") -> RuntimeServices:
     if not isinstance(assignment, WorkerAssignment):
         raise DataflowError("INVALID_CONTRACT", "assignment must be a WorkerAssignment")
     bounds = assignment.bounds
+    host_source_domains = _validate_host_source_domains(host_source_domains, bounds=bounds)
     cache = Path(cache) / assignment.lease.allocation_id
     journal = WorkerJournalClient(transport=transport, lease=assignment.lease, bounds=bounds,
                                   action_id=assignment.action_id)
@@ -455,11 +495,13 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
     store_id = assignment.sealed.code_pin_ref.store_id
     if store_id != shared_store.store_id:
         raise DataflowError("INVALID_CONTRACT", "assignment artifacts belong to another store domain")
-    store = RunArtifactStore(root=shared_store.root, store_id=store_id, journal=journal, bounds=bounds)
+    store = RunArtifactStore(root=shared_store.root, store_id=store_id, journal=journal, bounds=bounds,
+                             reclamation_binding=shared_store.reclamation_binding)
     diagnostics = None
     try:
         programs = load_worker_programs(assignment, store=store, bounds=bounds, cache=cache)
         journal.bind_request_policy_refs(getattr(programs, 'request_policy_refs', {}))
+        request_control = journal.bind_request_control(assignment)
         for occurrence, (binding, configuration) in programs.prediction_bindings.items():
             programs[occurrence] = _bind_prediction_program(programs[occurrence], binding, configuration)
         constants = read_execution_constants(assignment.sealed.constants_ref, store=store, bounds=bounds)
@@ -488,7 +530,10 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
         return RuntimeServices(store=store, journal=journal, bounds=bounds, assignment=assignment,
                                clock_ms=lambda: int(time.time() * 1000), check_stop=check_stop,
                                constants=constants, programs=programs,
-                               peer_bind_host=peer_bind_host, diagnostics=diagnostics)
+                               host_source_domains=host_source_domains,
+                               peer_bind_host=peer_bind_host, diagnostics=diagnostics,
+                               request_bindings=assignment.request_bindings,
+                               request_control=request_control)
     except BaseException as failure:
         if diagnostics is not None:
             diagnostics.buffer.close()
@@ -541,6 +586,11 @@ class WorkerJournalClient:
         self._seen_share_wakeup = 0
         self._sender_control_setup = threading.Lock()
         self._sender_control = None
+        self._sender_bindings = None
+        self._sender_run_id = None
+        self._sender_control_building = False
+        self._sender_control_bound = False
+        self._sender_control_failure = None
         self._active_work = None
 
     @property
@@ -793,8 +843,21 @@ class WorkerJournalClient:
     def request_share_sender(self):
         """Project the original physical sender from an authorized work view."""
         if self._work_binding is None:
-            raise DataflowError('FENCED', 'Worker request sender needs its original work view')
+            self._check_sender_binding()
+        # A retired work may still return its original grant after the real
+        # transport closes. Identity projection grants no new request access.
         return self._physical_request_sender()
+
+    def _check_sender_binding(self):
+        root = self._root
+        # Constructing the passive physical sender installs only its identity
+        # and notification callbacks. Acquiring or returning a share still
+        # uses the original, separately authenticated work access callbacks.
+        if self is root and root._sender_control_building and root._sender_bindings is not None:
+            return
+        if (self._work_binding is None or self._work_binding != root._active_work
+                or self._work_closed):
+            raise DataflowError('FENCED', 'Worker request sender needs its original work view')
 
     def _physical_request_sender(self):
         from demiflow.execution.contracts.request_shares import worker_request_sender_id
@@ -814,7 +877,8 @@ class WorkerJournalClient:
             raise DataflowError('INVALID_CONTRACT', 'Worker request share receiver must be callable')
         root = self._root
         with root._lock:
-            if self._work_binding != root._active_work or root._request_share_receiver is not None:
+            self._check_sender_binding()
+            if root._request_share_receiver is not None:
                 raise DataflowError('FENCED', 'Worker request share receiver cannot be replaced')
             root._request_share_receiver = receiver
 
@@ -825,7 +889,8 @@ class WorkerJournalClient:
             raise DataflowError('INVALID_CONTRACT', 'Worker request share wakeup receiver must be callable')
         root = self._root
         with root._lock:
-            if self._work_binding != root._active_work or root._request_share_wakeup is not None:
+            self._check_sender_binding()
+            if root._request_share_wakeup is not None:
                 raise DataflowError('FENCED', 'Worker request share wakeup receiver cannot be replaced')
             root._request_share_wakeup = receiver
 
@@ -942,22 +1007,55 @@ class WorkerJournalClient:
     def read_configuration(self) -> Mapping[str, object]:
         return self._request("read_configuration", identity(["read-configuration-v3", self._lease.boot_id]), {})
 
-    def sender_request_control(self):
-        """Create the single trusted sender adapter after the work is authenticated."""
-        from demiflow.execution.contracts.request_shares import decode_request_bindings
+    def bind_request_control(self, assignment):
+        """Install the original v10 stage bindings and one passive physical sender.
+
+        This cold binding does not acquire quotas or authorize a business call.
+        Every request retains its current work's original access callbacks.
+        Historical assignments carry no inferred replacement configuration.
+        """
         from demiflow.services.sender_requests import SenderRequestControl
 
+        if (self._root is not self or type(assignment) is not WorkerAssignment
+                or assignment.lease != self._lease or assignment.bounds != self._bounds
+                or assignment.action_id != self._action_id or self._active_work is not None):
+            raise DataflowError('FENCED', 'Request bindings differ from the original physical assignment')
+        if assignment.schema != 'demiflow.dataflow_assignment.v10':
+            return None
+        bindings = assignment.request_bindings
+        refs = {ref for values in (self._request_policy_refs or {}).values() for ref in values}
+        if set(bindings.policies) != refs:
+            raise DataflowError('FENCED', 'Request bindings differ from the verified stage policy closure')
+        with self._sender_control_setup:
+            if self._sender_control_bound:
+                if bindings != self._sender_bindings or assignment.run_id != self._sender_run_id:
+                    raise DataflowError('FENCED', 'Physical request bindings cannot be replaced')
+                if self._sender_control_failure is not None:
+                    raise DataflowError('FENCED', 'Original request sender construction failed') from self._sender_control_failure
+                return self._sender_control
+            self._sender_bindings, self._sender_run_id = bindings, assignment.run_id
+            self._sender_control_bound = True
+            has_quota = (any(policy.quotas for policy in bindings.policies.values())
+                         or any(resource.limit is not None for resource in bindings.resources.values()))
+            if has_quota:
+                self._sender_control_building = True
+                try:
+                    self._sender_control = SenderRequestControl(self, assignment.run_id, bindings, self._bounds)
+                except BaseException as exc:
+                    self._sender_control_failure = exc
+                    raise
+                finally:
+                    self._sender_control_building = False
+            return self._sender_control
+
+    def sender_request_control(self):
+        """Return the same sealed physical sender to the current work only."""
         root = self._root
         with root._lock:
-            if self._work_binding is None or self._work_binding != root._active_work:
-                raise DataflowError('FENCED', 'Request sender requires the current work view')
+            self._check_sender_binding()
         with root._sender_control_setup:
-            if root._sender_control is None:
-                sender_facts = self.read_configuration()
-                if 'request_bindings' not in sender_facts:
-                    raise DataflowError('FENCED', 'Worker has no authenticated sender configuration')
-                bindings = decode_request_bindings(sender_facts['request_bindings'], bounds=self._bounds)
-                root._sender_control = SenderRequestControl(self, sender_facts['run_id'], bindings, self._bounds)
+            if not root._sender_control_bound or root._sender_control_failure is not None:
+                raise DataflowError('FENCED', 'Worker has no original assignment request bindings')
             return root._sender_control
 
     def check_grant(self) -> None:

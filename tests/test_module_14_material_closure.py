@@ -69,6 +69,44 @@ def test_untyped_business_dictionary_is_not_a_material_root(tmp_path):
         store.close()
 
 
+def test_journal_state_audit_stays_opaque_until_original_prepared_role(tmp_path):
+    from demiflow.execution.contracts import state_codec
+    from demiflow.execution.storage.state_artifacts import StateArtifacts
+    with store_fixture(tmp_path) as (run, store, _):
+        actual = put(store, b'original prepared material')
+        business = put(store, b'not a declared state reference')
+        state = state_codec.dumps({'actual': actual, 'business': asdict(business)},
+                                  max_bytes=store._bounds.max_state_bytes)
+        reference = StateArtifacts(run).put('checkpoint', json.loads(state))
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        trace._journal_root({'role': 'state', 'reference': reference}, recovery=True)
+        assert trace.walk(roots=()) == set()
+        trace._journal_root({'role': 'prepared_state', 'reference': reference})
+        assert trace.walk(roots=()) == {(actual.store_id, actual.digest)}
+        with pytest.raises(UnprovenGC, match='disagree on content size'):
+            trace._journal_root({'role': 'prepared_state',
+                                 'reference': {**reference, 'bytes': reference['bytes'] + 1}})
+        store.close()
+
+
+def test_journal_projection_rejects_business_rows_and_authenticates_audit_bytes(tmp_path):
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    from demiflow.execution.storage.state_artifacts import StateArtifacts
+    with store_fixture(tmp_path) as (run, store, _):
+        reference = StateArtifacts(run).put('checkpoint', {'untyped': 'audit-only'})
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        with pytest.raises(UnprovenGC, match='semantic projection'):
+            trace._journal_root(json.dumps(reference))
+        with pytest.raises(UnprovenGC, match='Unknown journal root role'):
+            trace._journal_root({'role': 'state', 'reference': reference})
+        path = run.directory / reference['path']
+        path.write_bytes(b'x' * reference['bytes'])
+        with pytest.raises(RecoveryContractError, match='checksum'):
+            trace._journal_root({'role': 'state', 'reference': reference}, recovery=True)
+        assert not trace.refs and not trace._native_state_roles
+        store.close()
+
+
 def test_verified_versions_hold_actual_object_lock_through_registration(tmp_path):
     import time
     from demiflow.execution.contracts.dataflow_errors import DataflowError

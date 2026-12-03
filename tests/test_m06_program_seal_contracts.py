@@ -279,7 +279,8 @@ def test_legacy_seal_keeps_original_bytes_and_honors_carrier_budget(tmp_path, le
     from test_sealed_execution_bindings import _sealed, chain_fixture
     from demiflow.execution.seal.sealed_plans import load_sealed_plan
     from demiflow.execution.contracts.errors import PlanContractError
-    original = _sealed(tmp_path, legacy_seal_writer, chain_fixture(), 'history')
+    fixture = chain_fixture()
+    original = _sealed(tmp_path, legacy_seal_writer, fixture, fixture.ld['action_id'])
     sealed = load_sealed_plan(original.root, original.action_id, version='v2')
     assert sealed['logical_dag'] == original.fx.ld
     assert sealed['physical_plan'] == original.fx.pp
@@ -296,7 +297,8 @@ def test_legacy_carrier_read_stops_on_original_deadline_or_reader_cancel(
     from test_sealed_execution_bindings import _sealed, chain_fixture
     from demiflow.execution.seal.sealed_plans import load_sealed_plan
     from demiflow.execution.journal.run_reader import _ReadonlyJournal
-    original = _sealed(tmp_path, legacy_seal_writer, chain_fixture(), 'history')
+    fixture = chain_fixture()
+    original = _sealed(tmp_path, legacy_seal_writer, fixture, fixture.ld['action_id'])
     reader = _ReadonlyJournal(original.root)
     facts = reader.source_binding(original.action_id + '-sealed-plan')
     logical = original.root / facts['logical_dag_ref']['path']

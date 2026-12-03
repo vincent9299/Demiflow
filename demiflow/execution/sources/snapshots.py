@@ -22,7 +22,7 @@ from typing import Any, Mapping
 from demiflow.data.datasource import Datasource
 from demiflow.data.sources import DatasourceSource, FileSource, ItemsSource, IterableSource, LanceSource, MaterializedSource, RangeSource, SourcePlan, SqlSource
 from demiflow.lance.model import LanceScanSpec
-from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds, Record, RuntimeServices, SourceCursor, SourceReader, SourceSnapshot, SourceSplit
+from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds, Record, RuntimePolicy, RuntimeServices, SourceCursor, SourceReader, SourceSnapshot, SourceSplit
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.dataflow import thaw_record_value, CONTROL_INT_MAX
 from demiflow.execution.contracts.recovery_contract import document, identity
@@ -195,11 +195,16 @@ def _source_facts(source: SourcePlan) -> dict[str, Any]:
     if isinstance(source, MaterializedSource):
         # Arrow/pandas/NumPy constructors carry a bounded handle, but their
         # optional SourcePlan row-count hint may be absent. Absence is not EOF.
-        count = source.row_count
+        # A declaration hint cannot truncate an already materialized input.
+        # Reuse the stored owner's existing proof when present; historical
+        # handles without that optional optimization retain their normal read.
+        count = verified_materialized_count(source)
         if count is None:
             count = getattr(source.handle, 'row_count', None)
         if type(count) is not int or count < 0:
             raise DataflowError('INVALID_CONTRACT', 'Materialized source needs a finite row count')
+        if source.row_count is not None and (type(source.row_count) is not int or source.row_count != count):
+            raise DataflowError('INVALID_CONTRACT', 'Materialized row count differs from its original handle')
         return {"kind": "MaterializedSource", "row_count": count,
                 "handle_digest": (_json_digest(source.handle.recovery_reference)
                                   if getattr(source.handle, "recovery_reference", None) is not None
@@ -511,9 +516,11 @@ def _datasource_kind(datasource: Datasource) -> str:
 
 def snapshot_source(
     source: SourcePlan, *, action: Any, store: Any, bounds: Bounds,
-    source_id: str | None = None, policy=None,
+    policy: RuntimePolicy, source_id: str | None = None,
 ) -> SourceSnapshot:
     """Freeze version/membership with bounded metadata; never list the whole source."""
+    if type(policy) is not RuntimePolicy:
+        raise DataflowError('INVALID_CONTRACT', 'Source snapshot requires its original runtime policy')
     from demiflow.execution.compiler_support.capabilities import validate_source_request_policy
     validate_source_request_policy(getattr(source, 'request_policy', None))
     action_id = getattr(action, "action_id", None)
@@ -573,11 +580,7 @@ def snapshot_source(
         if snapshot_id is not None or keyset:
             raise DataflowError('UNSUPPORTED_CAPABILITY',
                 'SQL snapshot/keyset recovery needs a proven connector; ordinary DB-API has no seek capability')
-        if policy is not None:
-            from demiflow.execution.contracts.dataflow import RuntimePolicy
-            if type(policy) is not RuntimePolicy:
-                raise DataflowError('INVALID_CONTRACT', 'SQL recovery requires the original runtime policy')
-        replay = 'attempt_only' if policy is not None and policy.required_recovery == 'attempt_only' else 'durable_spool'
+        replay = 'attempt_only' if policy.required_recovery == 'attempt_only' else 'durable_spool'
         immutable = {"kind": "SqlSource", "sql": source.sql,
                      "snapshot_id": snapshot_id if isinstance(snapshot_id, str) else None,
                      "keyset": list(keyset) if isinstance(keyset, (list, tuple)) else None,
@@ -586,6 +589,12 @@ def snapshot_source(
         kind, replay, finite = "LanceSource", "seek", True
         version = _lance_version(source)
         immutable = {"kind": "LanceSource", "version": version, "query": source.query.to_dict()}
+        from .lance_key_source import LanceKeySource
+        if type(source) in (LanceSource, LanceKeySource):
+            # This is the concrete reader's closed source-position grammar,
+            # not an inferred width of arbitrary user cursor values.
+            immutable['position_schema'] = ('lance-key-u64-v1' if type(source) is LanceKeySource
+                                            else 'lance-scan-v1')
         if isinstance(source.query, LanceScanSpec):
             from dataclasses import replace
             from demiflow.lance.read import lance_scan_schema
@@ -678,7 +687,7 @@ def _partition_ranges(count: int, target_partitions: int) -> list[tuple[int, int
 
 def plan_source_splits(
     snapshot: SourceSnapshot, source: SourcePlan, *, target_partitions: int, bounds: Bounds,
-    required_domain: str | None = None,
+    required_domain: str,
 ) -> tuple[SourceSplit, ...]:
     """Build bounded splits with stable start cursors; reads stay on the worker."""
     if (type(target_partitions) is not int or target_partitions <= 0
@@ -688,7 +697,7 @@ def plan_source_splits(
         raise DataflowError("BUDGET_EXCEEDED", "target_partitions exceeds partition budget")
     source_id = snapshot.source_id
     kind = _canonical_kind(snapshot.kind)
-    domain = "local" if required_domain is None else required_domain
+    domain = required_domain
     from demiflow.execution.contracts.recovery_contract import identifier
     identifier(domain)
 
@@ -943,6 +952,16 @@ def open_source_reader(
     program = services.programs.get(snapshot.source_id)
     if program is not None:
         validate_source_request_policy(getattr(program.value, 'request_policy', None))
+    # These are the actual host facts carried from08 through09, independently
+    # of the requested split. Check before verification, chunk restore reads,
+    # decoder construction or any source/store access.
+    if split.source_id != snapshot.source_id:
+        raise DataflowError("INVALID_CONTRACT", "split belongs to another source")
+    if split.split_id != identity([snapshot.source_id, thaw_record_value(split.locator)]):
+        raise DataflowError("INVALID_CONTRACT", "split_id does not match its locator")
+    domains = getattr(services, 'host_source_domains', None)
+    if type(domains) is not tuple or split.required_domain not in domains:
+        raise DataflowError('FENCED', 'Actual worker host lacks the fixed source access domain')
     if chunk_policy is not None:
         from .chunk_reader import validate_chunk_source_open
         validate_chunk_source_open(snapshot, split, chunk_policy, bounds=services.bounds,
@@ -956,10 +975,6 @@ def open_source_reader(
     reader_kind = _canonical_kind(snapshot.kind)
     if reader_kind != 'file':
         verify_source_snapshot(snapshot, split, store=services.store, bounds=services.bounds)
-    if split.source_id != snapshot.source_id:
-        raise DataflowError("INVALID_CONTRACT", "split belongs to another source")
-    if split.split_id != identity([snapshot.source_id, thaw_record_value(split.locator)]):
-        raise DataflowError("INVALID_CONTRACT", "split_id does not match its locator")
     registry = source_registry()
     # Snapshot versions preserve their original class-name kind. The registry
     # names reader capabilities; translate only this closed vocabulary.
@@ -1011,4 +1026,3 @@ __all__ = [
     "snapshot_source", "plan_source_splits", "open_source_reader",
     "verify_source_snapshot", "spool_record",
 ]
-

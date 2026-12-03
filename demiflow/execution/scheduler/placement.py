@@ -724,6 +724,9 @@ class DataflowScheduler:
 
     def _grant(self, allocation_id: str, boot_id: str, stage, partitions,
                run_id: str, attempt: int, fence: str) -> ArtifactRef:
+        from ..contracts.dataflow_codec import artifact_reference_fields
+        if self._sealed is None:
+            raise DataflowError('INVALID_CONTRACT', 'Worker grant requires its original sealed program root')
         expires_at_ms = _now_ms() + lease_ttl_ms(self._policy)
         document_value = {
             "grant_id": uuid.uuid4().hex, "run_id": run_id, "attempt": attempt,
@@ -731,6 +734,8 @@ class DataflowScheduler:
             "boot_id": boot_id, "controller_epoch": attempt, "stage_id": stage.stage_id,
             "partition_ids": list(partitions), "action_id": self._action_id,
             "plan_id": self._physical.plan_id, "plan_revision": self._physical.plan_revision,
+            "physical_ref": artifact_reference_fields(self._sealed.physical_ref),
+            "resource_profile": stage.profile.to_dict(),
             "expires_at_ms": expires_at_ms,
         }
         raw = _grant_bytes(document_value)

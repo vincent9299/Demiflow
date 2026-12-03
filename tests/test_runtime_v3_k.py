@@ -261,6 +261,7 @@ def _bind_tree():
 # Fake store / services / record helpers (test domain).
 # ---------------------------------------------------------------------------
 class FakeStore:
+    store_id = 'fake'
     def file_window(self, *, maximum):
         from demiflow.execution.contracts.dataflow import ArtifactFileWindow
         return ArtifactFileWindow(maximum, 0, 0, 0)
@@ -313,7 +314,7 @@ class FakeStore:
         self.objects[key] = data
         return ArtifactRef(digest, len(data), "fake", key, media_type)
 
-    def read(self, ref, *, max_bytes):
+    def read(self, ref, *, max_bytes, chunk_bytes=None):
         data = self.objects[ref.key]
         if hashlib.sha256(data).hexdigest() != ref.digest:
             raise DataflowError("CORRUPT_ARTIFACT", "digest mismatch")
@@ -368,7 +369,17 @@ def spec(kind, configuration=None, inputs=None, **kw):
                   profile=ResourceProfile(requests={"cpu_millis": 1000, "memory_bytes": 8 << 20}),
                   output_bound_bytes=10 ** 9, mergeable=True)
     values.update(kw)
-    return real_dto.KernelSpec(kind=kind, configuration=cfg, inputs=tuple(inputs or ()), **values)
+    value = real_dto.KernelSpec(kind=kind, configuration=cfg, inputs=tuple(inputs or ()), **values)
+    from demiflow.execution.contracts.dataflow_kinds import kind_records
+    if kind in kind_records() and not any(key in cfg for key in
+            ('execution_contract', 'binding_adapter', 'ordered_output')):
+        # New executable fixtures consume the same passive compiler facts as
+        # real plans. Explicit malformed/legacy DTO tests keep their inputs.
+        from dataclasses import replace
+        from demiflow.execution.compiler_support.dataflow_native import operator_execution_fields
+        fields, effect = operator_execution_fields(value)
+        value = replace(value, configuration={**cfg, **fields}, effect=effect)
+    return value
 
 
 def rid(label):
@@ -445,7 +456,7 @@ def test_k002():
         list(kdf.invoke_unary(s, rec({"v": 5}), instance=lambda r: [{"i": i} for i in range(r["v"])], services=svc_small))
     assert exc.value.code == "BUDGET_EXCEEDED"
 
-    s = spec("DropColumnsOp", {"columns": ["missing"]})
+    s = spec("DropColumnsOp", {"columns": ["missing"]}, inputs=[InputPort("input", "incremental")])
     with pytest.raises(DataflowError) as exc:
         list(kdf.invoke_unary(s, rec({"v": 1}), instance=None, services=svc))
     assert exc.value.code == "INVALID_CONTRACT"
@@ -478,19 +489,20 @@ def test_k003():
 # ---------------------------------------------------------------------------
 # K004 finish_kernel
 # ---------------------------------------------------------------------------
-def test_k004():
+def test_k004(monkeypatch):
     svc = services()
-
-    class Dummy:
-        def finish(self, port):
-            yield rec({"port": port})
-
-    out = list(kdf.finish_kernel(Dummy(), port="left", services=svc))
-    assert rows_of(out) == [{"port": "left"}]
+    calls = []
+    from demiflow.execution.outputs import write_operator
+    monkeypatch.setattr(write_operator, 'submit_write_batch',
+        lambda declaration, rows, **kwargs: calls.append((declaration, rows, kwargs)))
+    declaration = spec('WriteOp', {'completion_barrier': 'ordered_fixed_write', 'commit_scope': 'batch'},
+                       inputs=[InputPort('input', 'incremental')])
+    assert list(kdf.finish_kernel(declaration, mode='fixed_batch', ordinal=7, services=svc)) == []
+    assert calls == [(declaration, (), {'services': svc, 'ordinal': 7, 'finish': True})]
     svc.stopped = True
     with pytest.raises(DataflowError) as exc:
-        list(kdf.finish_kernel(Dummy(), port="left", services=svc))
-    assert exc.value.code == "CANCELLED"
+        list(kdf.finish_kernel(declaration, mode='fixed_batch', ordinal=7, services=svc))
+    assert exc.value.code == "CANCELLED" and len(calls) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -877,7 +889,8 @@ def test_k022():
 
         def close(self):
             closed.append(True)
-            raise RuntimeError("business close error")
+            if len(closed) == 1:
+                raise RuntimeError("business close error")
 
     svc = services(programs={"fn": program(Fn())})
     s = spec("MapOp", {"program": "fn"}, inputs=[InputPort("input", "incremental")])
@@ -886,8 +899,12 @@ def test_k022():
     with pytest.raises(RuntimeError):
         kernel.close()  # business exception preserved
     assert closed == [True]
-    kernel.close()  # idempotent: no second close, no raise
-    assert closed == [True]
+    original = kernel._instance
+    assert not kernel._closed and original is not None and not original._closed
+    kernel.close()  # The original failed owner retains its real retry path.
+    assert closed == [True, True] and kernel._closed and original._closed
+    kernel.close()
+    assert closed == [True, True]
 
     # finite-complete spool ownership is released on close.
     svc2 = services()
@@ -899,8 +916,13 @@ def test_k022():
     for i in range(50):
         list(jk.push("input", rec({"g": "x", "v": i}, sequence=i)))
     jk._ports["input"]._flush()
-    refs = list(jk._ports["input"]._refs)
+    port = jk._ports['input']
+    held = next(port.records())
+    assert all(type(segment) is tuple for segment in port._refs)
+    assert not svc2.store.objects
     jk.close()
-    assert all(not svc2.store.inspect(r) for r in refs)
+    assert not port._refs and not port._pending and port._holding.rows == 0
+    assert held.inline['v'] == 0  # Closing this port cannot close another view.
+    assert not svc2.store.objects
 # Integrated lanes use the one production error vocabulary.
 from demiflow.execution.contracts.dataflow_errors import DataflowError

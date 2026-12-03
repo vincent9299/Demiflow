@@ -630,3 +630,74 @@ def test_driver_completed_store_requires_exact_registered_inline_completion(faul
         assert coordinator.completed_capture_store(capture_id, completion=completed) is borrowed
         assert observed == [pending.storage_key]
         assert not pending.contributions and not pending.captured_events and not pending.driver_completed
+
+
+def test_prepared_carrier_root_projection_preserves_material_and_evidence_roles(tmp_path):
+    import json
+    from dataclasses import asdict
+    from demiflow.execution.contracts.dataflow import RecoveryImage
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    with saved_boundary(tmp_path) as (coordinator, registration, _, _, value, store, service):
+        from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
+        from test_work_completion_contract import completion
+        run = service._action.context
+        work = registration.request.work_specs[value.work_id]
+        done = completion(run_id=run.ref.run_id, action_id=service._action.action_id,
+            attempt=run.attempt, fence=run.fence, plan_id=coordinator._physical.plan_id,
+            stage_id=work.stage_id, partition_id=work.partition_id, work_id=work.work_id,
+            participant_id=value.participant_id, allocation_id=value.allocation_id,
+            boot_id=value.boot_id, assignment_epoch=value.assignment_epoch, sinks=value.sinks)
+        raw = encode_wire(done, type_name='WorkCompletion', bounds=coordinator._physical.bounds)
+        audit = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+        value = replace(value, schema='demiflow.dataflow_cut_contribution.v4',
+                        local_boundary_ref=None, completion_ref=audit)
+        material = tuple(value.sinks.values())
+        image = RecoveryImage('c' * 64, registration.request, (value,), {}, value.sources,
+            schema='demiflow.dataflow_recovery_image.v5', completed_work={value.work_id: audit},
+            material_roots=material, evidence_refs=(audit,))
+        carrier = dict(schema='demiflow.dataflow_cut.v6', run_id=run.ref.run_id,
+            action_id=service._action.action_id, attempt=run.attempt, fence=run.fence,
+            plan_id=coordinator._physical.plan_id,
+            image=json.loads(encode_wire(image, type_name='RecoveryImage', bounds=coordinator._physical.bounds)),
+            residency=None)
+        # No ACK, journal fact, fake coordinator or live store is passed to this
+        # pure projection. The caller has independently authenticated the carrier.
+        assert history.checkpoint_material_roots(carrier, bounds=coordinator._physical.bounds) == (material, (audit,))
+        from demiflow.execution.checkpoint.residency import finite_metadata
+        carrier['residency'] = finite_metadata(active_stages=('stage',), completed_stages=(),
+            phase_done=False, finite_seals={'channel': audit}, satisfied_splits=())
+        with pytest.raises(DataflowError, match='declared material role'):
+            history.checkpoint_material_roots(carrier, bounds=coordinator._physical.bounds)
+
+
+def test_legacy_carrier_projects_only_typed_slots_never_cursor_business_json():
+    import json
+    from dataclasses import asdict
+    from demiflow.execution.contracts.dataflow import ArtifactRef, CutRequest, CutContribution, SourceCursor
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    from test_runtime_v3_x import make_bounds
+    bounds = make_bounds()
+    material = ArtifactRef('a' * 64, 8, 'store', 'a' * 64, 'application/octet-stream')
+    lookalike = ArtifactRef('b' * 64, 8, 'store', 'b' * 64, 'application/octet-stream')
+    cursor = SourceCursor('d' * 64, {'ordinary_business_value': asdict(lookalike)}, 0, False, None, (material,))
+    cut = CutRequest('c' * 64, 1, 0, 0, ('worker',), False)
+    value = CutContribution(cut.cut_id, 'worker', 'boot', (cursor,), {}, {}, (), (), {}, False)
+    def payload(value, kind):
+        return json.loads(encode_wire(value, type_name=kind, bounds=bounds))['payload']
+    carrier = dict(schema='demiflow.dataflow_cut.v3', cut=payload(cut, 'CutRequest'),
+        contributions=[payload(value, 'CutContribution')], **{'dataflow.sources.v3': [payload(cursor, 'SourceCursor')]})
+    assert history.checkpoint_material_roots(carrier, bounds=bounds) == ((material,), ())
+    with pytest.raises(DataflowError, match='unexpected fields'):
+        history.checkpoint_material_roots({**carrier, 'unregistered_material': asdict(lookalike)}, bounds=bounds)
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        history.checkpoint_material_roots(carrier, bounds=replace(bounds, max_control_bytes=64))
+
+
+@pytest.mark.parametrize('carrier', [
+    {'schema': 'unknown-checkpoint'},
+    _checkpoint_manifest(),
+])
+def test_unprojectable_native_material_blocks_full_gc(carrier):
+    from test_runtime_v3_x import make_bounds
+    with pytest.raises(DataflowError, match='INCOMPATIBLE_HISTORY.*complete typed material'):
+        history.checkpoint_material_roots(carrier, bounds=make_bounds())

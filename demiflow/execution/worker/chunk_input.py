@@ -61,7 +61,7 @@ class ChunkInput:
                     raise DataflowError('FENCED', 'Chunk peer differs from its sealed handoff mode')
                 rows, size = ref.row_count, ref.encoded_bytes
                 body = max(size, ref.peer['bytes'], ref.peer['body_bytes'])
-                member = dict(rows=rows, bytes=size, body_bytes=body, ref=transfer_document(ref))
+                member = dict(rows=rows, bytes=size, body_bytes=body, ref=transfer_document(ref, bounds=services.bounds))
             else:
                 if type(ref) is not ArtifactRef or ref.media_type not in (RECORDS_MEDIA, SEGMENTS_MEDIA):
                     raise DataflowError('FENCED', 'Chunk input requires an original record forest')

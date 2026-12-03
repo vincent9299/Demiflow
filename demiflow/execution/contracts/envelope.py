@@ -7,7 +7,9 @@ resource-side apply/close implementation remains owned by module A.
 from demiflow.execution.contracts.recovery_contract import document, identifier
 from demiflow.execution.contracts.errors import ProtocolError
 
-WORKER_PROTOCOL_VERSION = {"major": 1, "minor": 0}
+# K3 v2 requires Cancel's original remaining time. A v1 executable peer
+# cannot substitute a fresh timeout; generic historical envelopes stay readable.
+WORKER_PROTOCOL_VERSION = {"major": 2, "minor": 0}
 EXCHANGE_PROTOCOL_VERSION = {"major": 1, "minor": 0}
 
 _ENVELOPE_REQUIRED = frozenset({

@@ -15,6 +15,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
 import ipaddress
+import inspect
 import math
 import re
 from collections.abc import Mapping as _RuntimeMapping
@@ -2146,7 +2147,7 @@ class WorkerEvent:
     assignment_epoch: int | None = None
 
     def __post_init__(self):
-        if self.schema in ("demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5"):
+        if self.schema in ("demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5", "demiflow.dataflow_event.v6"):
             _sha256(self.work_id, "WorkerEvent.work_id")
             _int(self.assignment_epoch, "WorkerEvent.assignment_epoch", minimum=1, maximum=CONTROL_INT_MAX)
         elif (self.schema != "demiflow.dataflow_event.v3" or self.work_id is not None
@@ -2154,7 +2155,8 @@ class WorkerEvent:
             raise _err("WorkerEvent work identity differs from its schema")
         from .chunk_control import CHUNK_EVENT_SCHEMA, CHUNK_EVENT_KINDS, validate_chunk_event_shape
         _enum(self.kind, "WorkerEvent.kind",
-              CHUNK_EVENT_KINDS if self.schema == CHUNK_EVENT_SCHEMA else _EVENT_KINDS)
+              {'checkpoint_completed'} if self.schema == 'demiflow.dataflow_event.v6'
+              else CHUNK_EVENT_KINDS if self.schema == CHUNK_EVENT_SCHEMA else _EVENT_KINDS)
         _sha256(self.operation_id, "WorkerEvent.operation_id")
         _ident(self.run_id, "WorkerEvent.run_id")
         _int(self.attempt, "WorkerEvent.attempt", maximum=CONTROL_INT_MAX)
@@ -2168,7 +2170,7 @@ class WorkerEvent:
         _exactly_one(self.payload_ref, self.payload, "WorkerEvent payload")
         from .checkpoint_control import validate_checkpoint_event_shape
         validate_checkpoint_event_shape(self.kind, self.payload, work_id=self.work_id,
-                                        assignment_epoch=self.assignment_epoch)
+                                        assignment_epoch=self.assignment_epoch, event_schema=self.schema)
         from .checkpoint_storage_control import validate_checkpoint_storage_event_shape
         validate_checkpoint_storage_event_shape(self.kind, self.payload)
         if self.payload is not None:
@@ -2650,6 +2652,12 @@ class RuntimeServices:
             _ident(domain, 'RuntimeServices.host_source_domains member')
         if domains != tuple(sorted(set(domains))):
             raise _err('RuntimeServices.host_source_domains must be unique and sorted')
+        if self.execution_slots is not None:
+            # Shape only: 09 still binds the actual admitted physical owner.
+            # Static lookup never executes a property or a dynamic user hook.
+            for name in ('try_begin', 'finish', 'callbacks_idle'):
+                if not callable(inspect.getattr_static(self.execution_slots, name, None)):
+                    raise _err('RuntimeServices.execution_slots requires its declared callable ports')
         if type(self.peer_bind_host) is not str:
             raise _err("RuntimeServices.peer_bind_host must be an IPv4 address")
         try:
@@ -2714,7 +2722,8 @@ class RuntimeServices:
                     raise _err('RuntimeServices chunk work requires its explicit deployed domain')
                 validate_chunk_work(self.work, action_id=self.assignment.action_id,
                     plan_revision=self.assignment.plan_revision, stages=self.assignment.stages,
-                    splits=self.assignment.source_splits, policies=self.assignment.chunk_policies)
+                    splits=self.assignment.source_splits, policies=self.assignment.chunk_policies,
+                    bounds=self.assignment.bounds)
             else:
                 from .dataflow_codec import compute_whole_work_id
                 if self.work.work_id != compute_whole_work_id(self.assignment.action_id,
@@ -3622,7 +3631,9 @@ class PromptJournalPort(ABC):
     @abstractmethod
     def response(self, request, record): raise NotImplementedError
     @abstractmethod
-    def failed(self, request, error, elapsed): raise NotImplementedError
+    def failed(self, request, error, elapsed: float | None = None):
+        """Retain actual failure; None means duration was not measured."""
+        raise NotImplementedError
     @abstractmethod
     def references(self, request): raise NotImplementedError
     @abstractmethod

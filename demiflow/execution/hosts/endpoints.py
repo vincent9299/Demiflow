@@ -378,6 +378,10 @@ class _EndpointBase:
                 assignment.action_id, assignment.plan_id, assignment.plan_revision,
                 lease.stage_id, list(lease.partition_ids)):
             raise DataflowError("FENCED", "worker grant differs from its sealed service range")
+        stages = tuple(stage for stage in assignment.stages if stage.stage_id == lease.stage_id)
+        if (len(stages) != 1 or grant.get('physical_ref') != asdict(assignment.sealed.physical_ref)
+                or grant.get('resource_profile') != stages[0].profile.to_dict()):
+            raise DataflowError('FENCED', 'Worker grant differs from its sealed program root or resource profile')
         # The v3 grant artifact also carries scheduling metadata; K3 consumes
         # its frozen nine-field authority projection, not those extra fields.
         grant = {key: grant[key] for key in ("grant_id", "run_id", "attempt", "fence",
@@ -532,8 +536,8 @@ class _EndpointBase:
                 stages=assignment.stages, splits=assignment.source_splits, policies=assignment.chunk_policies)
         else:
             from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
-            if work.work_id != compute_whole_work_id(assignment.action_id, assignment.plan_revision,
-                                                     work.stage_id, work.partition_id):
+            if (work.input_refs or work.work_id != compute_whole_work_id(assignment.action_id,
+                    assignment.plan_revision, work.stage_id, work.partition_id)):
                 raise DataflowError('FENCED', 'Whole work differs from the original sealed action')
         wire = encode_wire(work, type_name='PartitionWork', bounds=assignment.bounds).decode()
         self._work_binding = binding
@@ -596,9 +600,19 @@ class _EndpointBase:
     def _running_allocation(self, assignment):
         binding = self._state.read_allocation_identity(self._scope_id, self._allocation_id)
         observed = None if binding is None else binding['observation']
+        birth_matches = observed is not None and observed.get('boot_id') == self._boot_id
+        if observed is not None and observed.get('boot_id') is None:
+            from demiflow.resources.local import LocalResourceProvider
+            # Local's physical provider reports its real process birth before
+            # the inherited K3 socket authenticates the Worker boot. It never
+            # fabricates a Worker boot in the physical observation.
+            birth_matches = (type(self._provider) is LocalResourceProvider
+                and type(self._connector) is DataflowLocalConnector
+                and self._connector.verifies_running_observation(self._provider, self._scope_id,
+                    self._allocation_id, self._boot_id, observed, work_authority=False))
         if (observed is None or observed.get('phase') != 'RUNNING'
                 or observed.get('observation') != 'FRESH'
-                or observed.get('boot_id') != self._boot_id
+                or not birth_matches
                 or observed.get('allocation_id') != self._allocation_id):
             raise DataflowError('FENCED', 'Worker lacks its original running allocation')
         stage = next((stage for stage in assignment.stages if stage.stage_id == self._lease.stage_id), None)
@@ -606,6 +620,20 @@ class _EndpointBase:
         if stage is None or effective is None or any(
                 effective.get(key, 0) < stage.profile.requests[key] for key in ('cpu_millis', 'memory_bytes')):
             raise DataflowError('RESOURCE_INFEASIBLE', 'Worker allocation is smaller than its sealed resource profile')
+        if (effective['memory_bytes'] < stage.resident_bytes
+                or effective.get('scratch_bytes', 0) < stage.profile.requests.get('scratch_bytes', 0)):
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Worker allocation lacks its sealed instance and work windows')
+        original = self._state.read_allocation_request(self._scope_id, self._allocation_id)
+        physical = assignment.sealed.physical_ref
+        expected_root = {'digest': physical.digest, 'location': 'store://' + physical.store_id + '/' + physical.key}
+        request = None if original is None else original.get('request')
+        if (original is None or original['spec_hash'] != binding['spec_hash'] or type(request) is not dict
+                or request.get('allocation_id') != self._allocation_id
+                or request.get('profile') != stage.profile.to_dict()
+                or request.get('launch', {}).get('artifact_refs', {}).get('physical') != expected_root):
+            raise DataflowError('FENCED', 'Worker allocation request differs from its sealed program or profile')
+        if original.get('effective') != effective:
+            raise DataflowError('FENCED', 'Worker observation changed its originally admitted resource mapping')
         return binding
 
     @contextmanager
@@ -999,8 +1027,9 @@ class _EndpointBase:
         if self._grant is None:
             return  # No accepted control authority; provider still proves exit.
         kind = 'Cancel' if cancel or not self._activated else 'Drain'
-        payload = ({'operation_id': uuid.uuid4().hex, 'reason': reason} if kind == 'Cancel'
-                   else {'reason': reason, 'deadline_ms': _startup_remaining(deadline)})
+        payload = {'reason': reason, 'deadline_ms': _startup_remaining(deadline)}
+        if kind == 'Cancel':
+            payload['operation_id'] = uuid.uuid4().hex
         with self._transport_scope(deadline):
             self._begin_stop_until(kind, payload, deadline=deadline)
 
@@ -1133,6 +1162,7 @@ class LocalHostEndpoint(_EndpointBase):
         deadline = _startup_deadline(deadline_ms)
         if self._assignment != assignment:
             raise DataflowError("FENCED", "worker assignment was not staged before allocation")
+        self._running_allocation(assignment)
         _, grant, manifest_ref = self._build_launch(assignment, deadline=deadline)
         self._open_process_control(deadline=deadline)
         run = self._services.action.context
@@ -1228,6 +1258,7 @@ class LocalHostEndpoint(_EndpointBase):
     def _begin_stop_until(self, kind, payload, *, deadline):
         if not self._prepare_stop_control(deadline=deadline):
             return
+        payload = dict(payload, deadline_ms=min(payload['deadline_ms'], _startup_remaining(deadline)))
         envelope = self._k3_envelope(kind, payload)
         # Publish ownership before send: a partial write has an unknown outcome
         # and must never be replaced by a second command on the same stream.

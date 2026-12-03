@@ -17,7 +17,7 @@ from test_runtime_v3_finite_borrow import fixture, make_seal, record
 
 
 def port_for(svc, seal, spec):
-    port = _SpoolPort('input', svc, 4)
+    port = _SpoolPort('input', svc, 4, memory_bytes=svc.bounds.max_resident_bytes // 2, allow_spill=False)
     for entry in validate_finite_members(svc, seal, spec, target='c0'):
         port.adopt(entry)
     port.finish()
@@ -37,7 +37,7 @@ def test_join_projection_keeps_original_routes_and_revalidates_after_restore(tmp
             raw = state_codec.dumps(port.snapshot(), max_bytes=svc.bounds.max_state_bytes)
             saved = state_codec.loads(raw, max_bytes=svc.bounds.max_state_bytes)
             assert all(type(item['input']) is dict for item in saved['borrowed'])
-            port = _SpoolPort('restored', svc, 4)
+            port = _SpoolPort('restored', svc, 4, memory_bytes=svc.bounds.max_resident_bytes // 2, allow_spill=False)
             port.restore(saved)
             assert port._borrowed_proofs == {}
         calls = []

@@ -71,8 +71,8 @@ def capture_completed(executor, command, *, deadline):
                 hold = executor._transport.capture_published(root, owner=(work.work_id, command.assignment_epoch))
             elif type(root) is not ArtifactRef:
                 raise DataflowError('FENCED', 'Completed output has no original owned root')
-        retained = (metadata_bytes(_project_payload(command.cut, 'CutRequest'))
-                    + metadata_bytes(_project_payload(completion, 'WorkCompletion'))
+        retained = (metadata_bytes(_project_payload(command.cut, 'CutRequest', bounds=bounds))
+                    + metadata_bytes(_project_payload(completion, 'WorkCompletion', bounds=bounds))
                     + (hold.held_bytes if hold is not None else 0) + 512)
         material = CompletedMaterial(completion, digest, output, hold, rows * frame, retained)
         progress = validate_progress(dict(completed_digest=digest, work_identity=work_identity(work),
@@ -125,7 +125,7 @@ def attach_completed(executor, handle):
         # The global immutable cut object is shared, but each actual own-body
         # holder and small descriptor remains counted. No alias is inferred for
         # ordinary business data.
-        context_bytes = metadata_bytes(_project_payload(handle.command.cut, 'CutRequest'))
+        context_bytes = metadata_bytes(_project_payload(handle.command.cut, 'CutRequest', bounds=handle.services.bounds))
         extra = sum(child.retained_bytes - context_bytes for child in children)
         return replace(handle, completed_handles=tuple(children), retained_bytes=handle.retained_bytes + extra)
     except BaseException:

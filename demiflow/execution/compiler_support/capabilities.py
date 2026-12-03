@@ -4,6 +4,16 @@ from __future__ import annotations
 VERSION = "demiflow_execution_capabilities_v1"
 
 
+def closed_range_record_bounds(*, bounds, policy):
+    """Reuse the Worker owner's original no-material Record/codec grammar."""
+    from demiflow.execution.worker.checkpoint_budget import _closed_row_sizes
+    frame, body, codec, _ = _closed_row_sizes(bounds=bounds, policy=policy,
+                                             block_partition=False, material_refs=0)
+    # The complete state_codec fragment is independently capped by the actual
+    # batch window. Material memory includes codec coexistence, not just bytes.
+    return max(frame, bounds.max_batch_bytes), body + codec
+
+
 def whole_source_wave_widths(stages, snapshots):
     """Read the original scheduler's passive source-work launch capability."""
     if not snapshots:

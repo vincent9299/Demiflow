@@ -11,6 +11,7 @@ from demiflow.execution.contracts.dataflow_codec import (
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 from .chunk_metadata import source_chunk_metadata_bounds, validate_source_chunk_metadata
+from demiflow.execution.contracts.chunk_work import validate_chunk_representation
 
 
 class _ChunkServices:
@@ -89,10 +90,10 @@ def _validate_restored_window(snapshot, split, policy, *, frontier, chunks, buil
         if (type(chunk) is not WorkChunk or chunk.domain_id != policy.domain_id
                 or chunk.split_ordinal != ordinal or chunk.chunk_ordinal != consumed + 1 + index
                 or chunk.start_cursor.split_id != split.split_id or type(chunk.input_ref) is not ArtifactRef
-                or chunk.row_count > policy.max_rows or chunk.encoded_bytes > policy.max_input_bytes
                 or previous is not None and previous.end_cursor != chunk.start_cursor
                 or chunk.last_in_split and (chunk != chunks[-1] or building is not None)):
             raise DataflowError('FENCED', 'Restored source material is not its original contiguous window')
+        validate_chunk_representation(chunk, policy=policy, bounds=bounds)
         if block_totals(store, chunk.input_ref, bounds) != (chunk.row_count, chunk.encoded_bytes):
             raise DataflowError('CORRUPT_ARTIFACT', 'Restored source material differs from its saved counts')
         previous = chunk
@@ -198,13 +199,12 @@ class SourceChunkReader:
             self._open_building()
             if self._blocks is None:
                 from .chunk_capture import restore_chunk_records
+                from demiflow.execution.contracts.record_codec import resident_limit
                 self._records = list(restore_chunk_records(building, store=services.store,
-                    bounds=services.bounds, resident_bytes=policy.max_chunk_resident_bytes))
-                for row in self._records:
-                    validate_source_chunk_metadata(reader._snapshot, split, building.end_cursor,
-                                                   row, bounds=services.bounds)
-                    if row.record_id != identity([split.source_id, split.split_id, thaw_json(row.source_position)]):
-                        raise DataflowError('CORRUPT_ARTIFACT', 'Restored source member has another source identity')
+                    bounds=services.bounds, resident_bytes=min(policy.max_chunk_resident_bytes,
+                        resident_limit(services.bounds, stage_resident_bytes(services.assignment))),
+                    retained_bytes=reader.retained_bytes,
+                    policy=policy, snapshot=reader._snapshot, split=split))
                 self._rows, self._bytes = len(self._records), sum(row.encoded_bytes for row in self._records)
             else:
                 self._blocks.restore(dict(data_ref=asdict(building.input_ref),
@@ -222,9 +222,9 @@ class SourceChunkReader:
     def _validate_chunk(self, chunk):
         if (type(chunk) is not WorkChunk or chunk.domain_id != self.policy.domain_id
                 or chunk.split_ordinal != self.split_ordinal
-                or chunk.start_cursor.split_id != self.split.split_id
-                or chunk.row_count > self.policy.max_rows or chunk.encoded_bytes > self.policy.max_input_bytes):
+                or chunk.start_cursor.split_id != self.split.split_id):
             raise DataflowError('FENCED', 'Chunk material differs from the sealed source range')
+        validate_chunk_representation(chunk, policy=self.policy, bounds=self.services.bounds)
         if type(chunk.input_ref) is not ArtifactRef:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Source recovery cannot revive a live peer')
         from demiflow.execution.storage.segments import block_totals
@@ -301,8 +301,8 @@ class SourceChunkReader:
             validate_source_chunk_metadata(self.reader._snapshot, self.split, _cursor(self.reader),
                                            record, bounds=self.services.bounds)
             if self._blocks is None:
-                from demiflow.execution.contracts.record_codec import retained_record_bytes
-                retained = sum(retained_record_bytes(item, self.services.bounds) for item in (*self._records, record))
+                from demiflow.execution.contracts.record_codec import retained_records_bytes
+                retained = retained_records_bytes((*self._records, record), self.services.bounds)
                 if retained > min(self.policy.max_chunk_resident_bytes, self.services.bounds.max_resident_bytes):
                     raise DataflowError('BUDGET_EXCEEDED', 'Source records exceed sealed chunk resident proof')
                 size = record.encoded_bytes
@@ -395,20 +395,21 @@ class SourceChunkReader:
             raise DataflowError('FENCED', 'Source release is not an accepted original chunk prefix')
         self.consumed_through = max(self.consumed_through, through_chunk_ordinal)
 
-    def snapshot(self):
+    def snapshot(self, *, maximum_material_bytes=None):
         """Synchronous wrapper; the Worker uses separate capture and persistence."""
         from .source_readers import capture_source_state, persist_source_state
         return persist_source_state(capture_source_state(self, bounds=self.services.bounds),
-                                    store=self.services.store, bounds=self.services.bounds)
+                                    store=self.services.store, bounds=self.services.bounds,
+                                    maximum_material_bytes=maximum_material_bytes)
 
     @property
     def retained_bytes(self):
         """Current building records and descriptors; published bodies belong to 11."""
-        from demiflow.execution.contracts.record_codec import metadata_bytes, retained_record_bytes
+        from demiflow.execution.contracts.record_codec import metadata_bytes, retained_records_bytes
         from demiflow.execution.contracts.dataflow_codec import _project_payload
-        descriptors = tuple(_project_payload(value[0], 'WorkChunk') for value in self._ready.values())
+        descriptors = tuple(_project_payload(value[0], 'WorkChunk', bounds=self.services.bounds) for value in self._ready.values())
         return ((0 if self.reader._chunk_setup_pending else self.reader.retained_bytes) + metadata_bytes(descriptors)
-                + sum(retained_record_bytes(record, self.services.bounds) for record in self._records)
+                + retained_records_bytes(self._records, self.services.bounds)
                 + (self._blocks.retained_bytes if self._blocks is not None else 0))
 
     @property

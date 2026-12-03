@@ -25,15 +25,91 @@ def admitted_worker_host(request):
     return host
 
 
+def _domain_proof_callbacks(action, store, bounds, *, deadline):
+    """Persist only 08's real observations in the original fenced source facts."""
+    import json
+    from types import SimpleNamespace
+    from demiflow.execution.contracts.dataflow import ArtifactRef, DomainProof
+    from demiflow.execution.contracts.dataflow_codec import (
+        artifact_reference_fields, decode_wire_document, encode_wire,
+    )
+    from demiflow.execution.contracts.record_codec import admit_workspace, decode_metadata
+    from demiflow.execution.contracts.recovery_contract import document, identity
+    from demiflow.execution.hosts.endpoints import _startup_remaining
+    run = action.context
+
+    def key(host):
+        return identity(['artifact-domain-proof-v1', action.action_id, store.store_id, host.host_id])
+
+    def reserve_raw(size):
+        if type(size) is not int or not 0 <= size <= bounds.max_control_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Original domain proof exceeds its control envelope')
+        # Startup precedes the graph's control subdivision. Bound this one
+        # original SQL read before transfer; do not create a second account.
+        admit_workspace(4096 + 6 * size, bounds)
+
+    def decode(raw):
+        encoded = raw.encode('utf-8') if type(raw) is str else raw
+        reserve_raw(len(encoded))
+        return decode_metadata(encoded, bounds, retained=4096 + 6 * len(encoded))
+
+    reader = SimpleNamespace(reserve_raw=reserve_raw, decode=decode)
+
+    def read(host):
+        _startup_remaining(deadline)
+        value = run.journal.source_binding(key(host), memory_admission=reader)
+        _startup_remaining(deadline)
+        if value is None:
+            return None
+        if (type(value) is not dict or set(value) != {
+                'schema', 'action_id', 'store_id', 'host_id', 'challenge_ref', 'proof'}
+                or (value['schema'], value['action_id'], value['store_id'], value['host_id']) != (
+                    'demiflow.artifact_domain_proof.v1', action.action_id, store.store_id, host.host_id)
+                or type(value['challenge_ref']) is not dict or set(value['challenge_ref']) != {
+                    'digest', 'size_bytes', 'store_id', 'key', 'media_type'}):
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Original domain proof has different fixed coordinates')
+        challenge = ArtifactRef(**value['challenge_ref'])
+        proof = decode_wire_document(value['proof'], type_name='DomainProof', bounds=bounds)
+        validate(host, challenge, proof)
+        return challenge, proof
+
+    def validate(host, challenge, proof):
+        if (type(challenge) is not ArtifactRef or type(proof) is not DomainProof
+                or challenge.size_bytes != 32 or challenge.store_id != store.store_id
+                or (proof.host_id, proof.store_id, proof.challenge_digest) != (
+                    host.host_id, store.store_id, challenge.digest)):
+            raise DataflowError('FENCED', 'Domain proof differs from its original host and challenge')
+
+    def record(host, challenge, proof):
+        _startup_remaining(deadline)
+        validate(host, challenge, proof)
+        prior = read(host)
+        if prior is not None and prior != (challenge, proof):
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Original host domain capability changed')
+        value = dict(schema='demiflow.artifact_domain_proof.v1', action_id=action.action_id,
+            store_id=store.store_id, host_id=host.host_id,
+            challenge_ref=artifact_reference_fields(challenge),
+            proof=json.loads(encode_wire(proof, type_name='DomainProof', bounds=bounds)))
+        document(value, bounds.max_control_bytes)
+        _startup_remaining(deadline)
+        run.journal.bind_source(run.fence, key(host), value)
+        _startup_remaining(deadline)
+
+    return read, record
+
+
 def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: Bounds,
-                         exchange_shared_min_bytes: int = 1 << 20) -> DriverServices:
+                         exchange_shared_min_bytes: int = 1 << 20, deadline=None) -> DriverServices:
     if not isinstance(policy, RuntimePolicy):
         raise DataflowError("INVALID_CONTRACT", "policy must be a RuntimePolicy")
     if not isinstance(bounds, Bounds):
         raise DataflowError("INVALID_CONTRACT", "bounds must be a Bounds")
     if type(exchange_shared_min_bytes) is not int or not 0 < exchange_shared_min_bytes < 2**63:
         raise DataflowError('INVALID_CONTRACT', 'exchange_shared_min_bytes must be a positive int63')
-    deadline = time.monotonic() + min(bounds.timeout_ms, policy.control_timeout_ms) / 1000
+    if deadline is None:
+        deadline = time.monotonic() + min(bounds.timeout_ms, policy.control_timeout_ms) / 1000
+    from demiflow.execution.hosts.endpoints import _startup_remaining
+    _startup_remaining(deadline)
     run = action.context
     port = DriverArtifactPort(action, bounds=bounds)
     store = RunArtifactStore(root=run.directory / ".dataflow-store", store_id=policy.store_id,
@@ -69,8 +145,10 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
                 raise
             store = final
         from demiflow.execution.hosts.endpoints import _startup_remaining
+        read_proof, record_proof = _domain_proof_callbacks(action, store, bounds, deadline=deadline)
         hosts = driver_hosts(action, policy, store, bounds, provider=resources.provider,
-                             deadline_ms=_startup_remaining(deadline))
+                             deadline_ms=_startup_remaining(deadline),
+                             read_domain_proof=read_proof, record_domain_proof=record_proof)
         _startup_remaining(deadline)
         if binding is not None:
             # A prior database declaration is not today's host visibility proof.
@@ -117,7 +195,8 @@ def resolve_action_runtime(request):
     else:
         limits = dict(execution.limits)
         explicit = set(execution.explicit_limits)
-    mode = select_worker_mode(request, limits)
+    mode = select_worker_mode(request.source, request.plan, execution,
+                              provider=host.provider, limits=limits)
     if mode is not None:
         options['worker_mode'] = mode
     from demiflow.execution.contracts.dataflow import EXECUTION_LIMITS, execution_ceilings
@@ -125,22 +204,21 @@ def resolve_action_runtime(request):
     from demiflow.execution.scheduler.native_limits import resolve_action_limits
     return resolve_action_limits(options=options, limits=limits, explicit=explicit, ceilings=ceilings,
         declared=dict(execution.native_resources) if execution.native_resources is not None else None,
-        native_inherited=execution.native_resources_inherited, aggregate_sizes=None,
+        native_inherited=execution.native_resources_inherited,
         provider=host.provider)
 
 
-def select_worker_mode(request, limits):
-    """Explicit streaming thread scopes select a local host unless overridden."""
-    if admitted_worker_host(request).provider != 'local':
+def select_worker_mode(source, plan, execution, *, provider, limits):
+    """Select a mode from passive declarations; grant no host execution rights."""
+    if provider != 'local':
         return None
-    execution = request.execution
     if execution.worker_mode_explicit:
         return execution.worker_mode
     from demiflow.planning.dataflow_compile import expand_relational_inputs
     from demiflow.data.plan import MapOp, BoundMapOp
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     _, bounds = resolve_runtime_policy({}, limits, provider='local')
-    pending = [(request.source, request.plan, ())]
+    pending = [(source, plan, ())]
     count = 0
     while pending:
         source, plan, path = pending.pop()

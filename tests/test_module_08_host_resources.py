@@ -49,6 +49,90 @@ def _envelope(tmp_path):
             'scratch_bytes': 0, 'control_reserved': None, 'resource_directory': str(tmp_path)}
 
 
+def test_original_allocation_survives_sanitized_process_handoff(tmp_path):
+    import json
+    import sys
+    from demiflow.resources.process_unit import ManagedProcessUnit
+    unit = ManagedProcessUnit(tmp_path / 'units')
+    grant = _envelope(tmp_path)
+    grant['control_reserved'] = {'cpu_millis': 100, 'memory_bytes': 100, 'scratch_bytes': 0}
+    result, release = tmp_path / 'result.json', tmp_path / 'release'
+    tree = str(Path(__file__).resolve().parents[1])
+    grandchild = '''import json,os,sys,time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from demiflow.resources.capacity import inherited_envelope,ENVELOPE_ENV
+from demiflow.resources.process_observation import held_unit
+fd, = held_unit()
+held = os.fstat(fd)
+grant = dict(inherited_envelope())
+grant['control_reserved'] = dict(grant['control_reserved'])
+Path(sys.argv[2]).write_text(json.dumps(dict(grant=grant,
+    path=os.environ[ENVELOPE_ENV],inode=held.st_ino,device=held.st_dev)))
+end=time.monotonic()+8
+while not Path(sys.argv[3]).exists() and time.monotonic()<end: time.sleep(.01)
+'''
+    parent = '''import subprocess,sys
+sys.path.insert(0, sys.argv[1])
+from demiflow.resources.capacity import inherited_process_allocation
+environment,descriptors=inherited_process_allocation()
+child=subprocess.Popen([sys.executable,'-B','-c',sys.argv[4],*sys.argv[1:4]],
+    env=environment,pass_fds=descriptors)
+assert child.wait(timeout=10)==0
+'''
+    spawned = unit.spawn('scope', 'allocation', '0' * 64,
+        [sys.executable, '-B', '-c', parent, tree, str(result), str(release), grandchild],
+        envelope=grant, deadline=time.monotonic() + 3, log_path=tmp_path / 'process.log')
+    process = spawned['process']
+    try:
+        end = time.monotonic() + 3
+        while not result.exists() and time.monotonic() < end and process.poll() is None:
+            time.sleep(.01)
+        assert result.exists(), (tmp_path / 'process.log').read_text()
+        observed = json.loads(result.read_text())
+        assert observed['grant'] == grant
+        assert observed['path'] == str(unit.directory('scope', 'allocation') / 'envelope.json')
+        assert {'device': observed['device'], 'inode': observed['inode']} == spawned['identity']['unit']
+        assert unit.inspect('scope', 'allocation', process=process)['observation'] == 'FRESH'
+    finally:
+        release.touch()
+        process.wait(timeout=10)
+    assert process.returncode == 0
+    assert unit.inspect('scope', 'allocation', process=process)['phase'] == 'TERMINATED'
+
+
+def test_thread_slice_cannot_manufacture_process_allocation(tmp_path, monkeypatch):
+    from demiflow.resources.capacity import allocation_envelope, inherited_process_allocation, ENVELOPE_ENV
+    from demiflow.resources.process_observation import UNIT_ENV
+    from demiflow.resources.contracts import ResourceError
+    monkeypatch.delenv(ENVELOPE_ENV, raising=False)
+    monkeypatch.delenv(UNIT_ENV, raising=False)
+    assert inherited_process_allocation() == ({}, ())
+    with allocation_envelope(_envelope(tmp_path)):
+        with pytest.raises(ResourceError, match='original unit and envelope file'):
+            inherited_process_allocation()
+
+
+def test_whole_dispatch_refuses_unlicensed_inputs_before_binding_or_send():
+    from demiflow.execution.contracts.dataflow import ArtifactRef, PartitionWork
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+    lease = SimpleNamespace(stage_id='stage', partition_ids=('partition',), expires_at_ms=10)
+    endpoint = object.__new__(_EndpointBase)
+    endpoint._lease = lease
+    endpoint._assignment = SimpleNamespace(action_id='action', plan_revision=1,
+        lease=lease, source_splits=())
+    endpoint._activated = True
+    endpoint._cleanup_completed = endpoint._closed_flag = endpoint._stopping = False
+    endpoint._work_binding = endpoint._last_released_work = None
+    endpoint._services = SimpleNamespace(clock_ms=lambda: 1)
+    work = PartitionWork('demiflow.partition_work.v1',
+        compute_whole_work_id('action', 1, 'stage', 'partition'), 'stage', 'partition', (),
+        (ArtifactRef('0' * 64, 1, 'store', '0' * 64, 'application/octet-stream'),))
+    with pytest.raises(DataflowError, match='original sealed action'):
+        endpoint.assign_work(work, assignment_epoch=1)
+    assert endpoint._work_binding is None
+
+
 @pytest.mark.parametrize('error_type', [ValueError, TimeoutError])
 def test_thread_close_runs_once_and_keeps_original_until_owned_exit(tmp_path, monkeypatch, error_type):
     from demiflow.execution.hosts import dataflow_worker_host
@@ -256,6 +340,36 @@ def test_collector_observes_actual_native_machine_never_first_declared_host(tmp_
         collector_host_id(binding, deadline=time.monotonic() - 1)
     with pytest.raises(DataflowError, match='finite deadline'):
         collector_host_id(binding, deadline=float('nan'))
+
+
+@pytest.mark.parametrize('change', ['none', 'program', 'profile', 'effective', 'window', 'missing'])
+def test_activation_requires_original_program_profile_and_actual_windows(change):
+    from demiflow.resources.contracts import ResourceProfile
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    endpoint = _stop_endpoint(_EndpointBase, 'allocation', None)
+    endpoint._lease.stage_id = 'stage'
+    profile = ResourceProfile({'cpu_millis': 100, 'memory_bytes': 1024})
+    physical = ArtifactRef('a' * 64, 32, 'store', 'objects/' + 'a' * 64, 'application/json')
+    stage = SimpleNamespace(stage_id='stage', profile=profile, resident_bytes=512)
+    assignment = SimpleNamespace(stages=(stage,), sealed=SimpleNamespace(physical_ref=physical))
+    effective = {'cpu_millis': 100, 'memory_bytes': 1024}
+    original = {'spec_hash': 'b' * 64, 'effective': dict(effective), 'request': {
+        'allocation_id': 'allocation', 'profile': profile.to_dict(), 'launch': {'artifact_refs': {
+            'physical': {'digest': physical.digest, 'location': 'store://store/' + physical.key}}}}}
+    observation = dict(phase='RUNNING', observation='FRESH', boot_id='boot', allocation_id='allocation',
+                       effective_resources=effective)
+    endpoint._state = SimpleNamespace(read_allocation_identity=lambda *args: {
+        'spec_hash': 'b' * 64, 'observation': observation}, read_allocation_request=lambda *args: original)
+    if change == 'program': original['request']['launch']['artifact_refs']['physical']['digest'] = 'c' * 64
+    elif change == 'profile': original['request']['profile']['requests']['memory_bytes'] = 1000
+    elif change == 'effective': effective['memory_bytes'] = 2048
+    elif change == 'window': stage.resident_bytes = 2048
+    elif change == 'missing': original = None
+    if change == 'none':
+        assert endpoint._running_allocation(assignment)['observation'] is observation
+    else:
+        with pytest.raises(DataflowError):
+            endpoint._running_allocation(assignment)
 
 
 def test_leaf_cannot_regrant_parent_and_control_slice_keeps_zero_scratch(tmp_path):

@@ -1,0 +1,168 @@
+"""Cleanup retains the original binding and independently retryable owners."""
+import asyncio
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.kernels.async_instance import AsyncInstance
+from demiflow.execution.operator_bindings.work import OperatorAdapter
+
+
+def kernel_for(actor):
+    from test_runtime_v3_k import services, spec, program, InputPort, OperatorKernel
+    from dataclasses import replace
+    from demiflow.execution.compiler_support.dataflow_native import operator_execution_fields
+    svc = services(programs={'fn': program(actor)})
+    value = spec('MapOp', {'program': 'fn'}, inputs=[InputPort('input', 'incremental')])
+    fields, effect = operator_execution_fields(value)
+    value = replace(value, configuration={**value.configuration, **fields}, effect=effect)
+    kernel = OperatorKernel(value, services=svc, partition_id='p0')
+    return kernel
+
+
+def test_private_kernel_detaches_before_close_and_retries_same_failed_owner():
+    events, loops = [], []
+    class Actor:
+        async def aclose(self):
+            events.append('close')
+            loops.append(asyncio.get_running_loop())
+            if events.count('close') == 1:
+                raise DataflowError('UNKNOWN_EFFECT', 'client has not exited')
+        def __call__(self, row):
+            return row
+    async def detach(target, *, deadline):
+        events.append('detach')
+        loops.append(asyncio.get_running_loop())
+    kernel = kernel_for(Actor())
+    kernel._adapter = OperatorAdapter(detach=detach)
+    kernel.start()
+    original = kernel._instance
+    with pytest.raises(DataflowError, match='UNKNOWN_EFFECT'):
+        kernel.close()
+    assert not kernel._closed and kernel._instance is original
+    assert kernel._instances == [original] and original.thread.is_alive()
+    with pytest.raises(DataflowError, match='closed'):
+        kernel.start()
+    kernel.close()
+    assert kernel._closed and kernel._instances == []
+    assert events == ['detach', 'close', 'close'] and len(set(loops)) == 1
+    assert not original.thread.is_alive()
+
+
+def test_failed_detach_keeps_original_services_and_retries_before_close():
+    events = []
+    class Actor:
+        def __call__(self, row):
+            return row
+        async def aclose(self):
+            events.append('close')
+    async def detach(target, *, deadline):
+        events.append('detach')
+        if len(events) == 1:
+            raise DataflowError('UNKNOWN_EFFECT', 'binding still has live IO')
+    kernel = kernel_for(Actor())
+    kernel._adapter = OperatorAdapter(detach=detach)
+    kernel.start()
+    original = kernel._instance
+    with pytest.raises(DataflowError, match='UNKNOWN_EFFECT'):
+        kernel.close(cancel=False)
+    assert events == ['detach'] and original.services is kernel._services
+    assert not original._closed and not original._work_open
+    kernel.close()
+    assert events == ['detach', 'detach', 'close'] and kernel._closed
+
+
+def test_start_failure_keeps_primary_error_and_pending_cleanup():
+    primary = ValueError('original start failed')
+    class Actor:
+        attempts = 0
+        def __call__(self, row):
+            return row
+        async def astart(self):
+            raise primary
+        async def aclose(self):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError('close failed')
+    async def detach(target, *, deadline):
+        pass
+    kernel = kernel_for(Actor())
+    kernel._adapter = OperatorAdapter(detach=detach)
+    with pytest.raises(ValueError) as caught:
+        kernel.start()
+    assert caught.value is primary and 'close failed' in str(primary.__cause__)
+    assert 'cleanup remains pending' in primary.__notes__[0]
+    assert kernel._instance is not None and not kernel._closed
+    kernel.close()
+    assert kernel._closed
+
+
+def test_shared_detach_does_not_wait_for_another_occurrences_call():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from demiflow.execution.kernels.shared import SharedActor
+    entered, release = Event(), Event()
+    svc = SimpleNamespace(bounds=SimpleNamespace(timeout_ms=2000), check_stop=lambda: None,
+                          work='w', assignment_epoch=1, assignment='a')
+    async def target(value):
+        entered.set()
+        while not release.is_set():
+            await asyncio.sleep(.001)
+        return value
+    owner = object()
+    shared = SharedActor({'members': ('a', 'b')}, owner)
+    first = shared.acquire('a', lambda x: x, svc, timeout=None, await_calls=True, lifecycle=None)
+    second = shared.acquire('b', target, svc, timeout=None, await_calls=True, lifecycle=None)
+    async def detach(target, *, deadline):
+        pass
+    first.start()
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            call = pool.submit(second, 1)
+            assert entered.wait(1)
+            first.detach_work(detach, deadline=time.monotonic() + .2)
+            assert first._work_detached and not call.done()
+            release.set()
+            assert call.result(1) == 1
+        second.detach_work(detach, deadline=time.monotonic() + 1)
+    finally:
+        release.set()
+        first.close()
+        second.close()
+
+
+@pytest.mark.parametrize('field', ['output', 'finish', 'batch', 'call', 'task'])
+@pytest.mark.parametrize('value,code', [(2**63-1, 'BUDGET_EXCEEDED'), (True, 'CORRUPT_ARTIFACT')])
+def test_counters_fail_before_call_or_output_frontier_changes(field, value, code):
+    from demiflow.execution.kernels.operator import OperatorKernel
+    kernel = OperatorKernel.__new__(OperatorKernel)
+    if field in ('output', 'finish'):
+        kernel._recovery_buffering = False
+        kernel._skip = 0
+        kernel._emitted = value if field == 'output' else 7
+        kernel._finish_cursor = {'emitted': value} if field == 'finish' else None
+        before = kernel._emitted
+        operation = lambda: list(kernel._emit(iter((object(),))))
+    elif field == 'batch':
+        kernel._batch_ordinal = value
+        kernel._batch_membership = SimpleNamespace(bind=lambda *args: pytest.fail('membership changed'))
+        operation = lambda: list(kernel._invoke_batch((object(),)))
+    elif field == 'call':
+        instance = SimpleNamespace(native_call_ordinal=value)
+        kernel._slot_instance = lambda slot: instance
+        operation = lambda: kernel._call_scope(0)
+    else:
+        kernel._task_frontier = value
+        operation = lambda: kernel._task_record(object())
+    with pytest.raises(DataflowError, match=code):
+        operation()
+    if field in ('output', 'finish'):
+        assert kernel._emitted == before
+    elif field == 'batch':
+        assert kernel._batch_ordinal == value
+    elif field == 'call':
+        assert instance.native_call_ordinal == value
+    else:
+        assert kernel._task_frontier == value

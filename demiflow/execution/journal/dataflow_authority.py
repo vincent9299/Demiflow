@@ -1415,7 +1415,7 @@ class DriverJournalService:
                     raise DataflowError('FENCED', 'Worker does not own the recovery restriction occurrence')
                 value = self._restrict_recovery(payload.get("occurrence_id"))
             elif event.kind == "read_configuration":
-                value = self._read_configuration(event)
+                value = self._read_configuration()
             else:
                 self._check_grant()
                 value = {"operation_id": inner_id}
@@ -1649,22 +1649,12 @@ class DriverJournalService:
             self._action.action_id + '-state-recovery-restriction', fact)
         return {'occurrence_id': occurrence_id, 'recovery': 'attempt_only'}
 
-    def _read_configuration(self, event=None):
+    def _read_configuration(self):
+        """Read original run facts; stage routing travels only in its assignment."""
         identity_doc = self._journal.recovery_identity(memory_admission=self.control_memory_port())
         if identity_doc is None:
             raise DataflowError("UNKNOWN_EFFECT", "sealed configuration is unavailable")
-        result = {"limits": identity_doc["limits"], "run_id": identity_doc["run_id"]}
-        if self._request_shares is not None and event is not None and event.work_id is not None:
-            with self._lock:
-                if (event.allocation_id, event.boot_id) in self._worker_request_scopes:
-                    scope = self._worker_request_scope(event)
-                    from demiflow.execution.contracts.request_shares import project_request_bindings, request_control_value
-
-                    result['request_bindings'] = request_control_value(project_request_bindings(
-                        self._request_shares.bindings, scope.binding.policy_refs))
-            if 'request_bindings' in result:
-                document(result, self._bounds.max_control_bytes)
-        return result
+        return {"limits": identity_doc["limits"], "run_id": identity_doc["run_id"]}
 
     def _check_grant(self, *, db=None):
         from contextlib import nullcontext

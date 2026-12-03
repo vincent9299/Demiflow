@@ -270,6 +270,7 @@ class ThreadHostEndpoint(_EndpointBase):
         if self._allocation_id not in self._connector.units:
             return
         _startup_remaining(deadline)
+        payload = dict(payload, deadline_ms=min(payload['deadline_ms'], _startup_remaining(deadline)))
         envelope = self._k3_envelope(kind, payload)
         pending = self._stop_pending = {'envelope': envelope, 'result': None, 'future': None}
         try:

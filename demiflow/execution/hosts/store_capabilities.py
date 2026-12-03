@@ -11,6 +11,55 @@ from ..storage.lease import protocol_identity, validate_reclamation_binding
 from ..storage.objects import _no_symlink
 
 
+def external_content_namespace(store_identity, *, deadline):
+    """Observe the original persistent local root; this grants no read access."""
+    from demiflow.objects import validate_external_content_declaration
+    from .domain_probe import remaining
+    if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= 0:
+        raise DataflowError('INVALID_CONTRACT', 'External domain needs its original finite deadline')
+    remaining(deadline)
+    try:
+        original = validate_external_content_declaration(dict(provider='local_sha256_v1',
+            retention='provider_persistent', store_identity=store_identity))['store_identity']
+    except (TypeError, ValueError) as error:
+        raise DataflowError('INVALID_CONTRACT', 'External domain has no closed original store') from error
+    path = Path(original['directory'])
+    if (not path.is_absolute() or '..' in path.parts or len(path.parts) > 64
+            or str(path) != original['directory'] or len(str(path).encode()) > 4096):
+        raise DataflowError('INVALID_CONTRACT', 'External root is not a bounded canonical path')
+
+    def open_root():
+        remaining(deadline)
+        parent = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for part in path.parts[1:]:
+                remaining(deadline)
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            return parent
+        except BaseException:
+            os.close(parent)
+            raise
+
+    descriptor = open_root()
+    try:
+        held = os.fstat(descriptor)
+        filesystem = os.fstatvfs(descriptor).f_fsid
+        live = open_root()
+        try:
+            current = os.fstat(live)
+            if ((held.st_dev, held.st_ino) != (current.st_dev, current.st_ino)
+                    or os.fstatvfs(live).f_fsid != filesystem):
+                raise DataflowError('FENCED', 'Original external root was replaced')
+        finally:
+            os.close(live)
+        remaining(deadline)
+        return identity(['local-sha256-domain-v1', dict(original), filesystem, held.st_ino])
+    finally:
+        os.close(descriptor)
+
+
 def collector_host_id(binding, *, deadline):
     """Observe this collector's actual host within the original provider claim.
 

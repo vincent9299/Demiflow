@@ -25,6 +25,46 @@ def prepare(sched, resources):
     return sched.place(make_work(), prepare=resources.prepare, deadline_ms=1000)
 
 
+def test_original_grant_roots_profile_and_identity_survive_uncertain_acceptance():
+    import hashlib
+    import json
+    from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields
+
+    sched, resources, _ = scheduler()
+    work = make_work()
+    apply = resources.apply
+    def lost_reply(context, plan):
+        apply(context, plan)
+        raise OSError('reply lost after acceptance')
+    resources.apply = lost_reply
+    with pytest.raises(DataflowError) as pending:
+        sched.place(work, prepare=resources.prepare, deadline_ms=1000)
+    assert pending.value.code == 'CAPACITY_PENDING'
+    lease = sched._pending_apply[1]
+    raw = sched.grants[lease.allocation_id]
+    grant = json.loads(raw)
+    stage = sched._physical.stages[0]
+    assert grant['physical_ref'] == artifact_reference_fields(sched._sealed.physical_ref)
+    assert grant['resource_profile'] == stage.profile.to_dict()
+    assert grant['partition_ids'] == list(stage.partitions)
+    assert (lease.grant_ref.digest, lease.grant_ref.size_bytes) == (hashlib.sha256(raw).hexdigest(), len(raw))
+    assert 'effective_resources' not in grant
+    resources.apply = apply
+    resumed = sched.place(work, prepare=resources.prepare, deadline_ms=1000)
+    assert resumed == lease and sched.grants[lease.allocation_id] == raw
+    assert {w.allocation_id for plan in resources.applied for w in plan.desired_workers} == {lease.allocation_id}
+
+
+def test_grant_control_limit_rejects_before_staging_or_resource_application():
+    sched, resources, _ = scheduler()
+    sched._bounds = replace(sched._bounds, max_control_bytes=128)
+    with pytest.raises(DataflowError) as rejected:
+        prepare(sched, resources)
+    assert rejected.value.code == 'BUDGET_EXCEEDED'
+    assert not resources.boots and not resources.applied
+    assert not sched.grants and not sched.grant_refs and not sched.leases
+
+
 @pytest.mark.parametrize('change', ['identity', 'split', 'bytes'])
 def test_invalid_work_never_enters_ready_queue(change):
     sched, _, work = scheduler()

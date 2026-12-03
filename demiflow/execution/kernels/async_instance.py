@@ -18,6 +18,7 @@ class CallbackDeadlineExceeded(DataflowError):
 
 
 _CALLBACK_WORK = ContextVar('demiflow_callback_work', default=None)
+_SERVICE_WORK = ContextVar('demiflow_service_work', default=None)
 CALLBACK_DEADLINE = ContextVar('demiflow_callback_deadline', default=None)
 
 
@@ -29,6 +30,7 @@ class _CallbackWork:
 
 def _owned_task(loop, coroutine, *, context=None):
     owner = context.get(_CALLBACK_WORK) if context is not None else _CALLBACK_WORK.get()
+    service = context.get(_SERVICE_WORK) if context is not None else _SERVICE_WORK.get()
     release = None
     try:
         release = owner.completion.hold() if owner is not None and owner.completion is not None else None
@@ -43,6 +45,9 @@ def _owned_task(loop, coroutine, *, context=None):
         task.add_done_callback(owner.tasks.discard)
         if release is not None:
             task.add_done_callback(release)
+    elif service is not None:
+        service._service_tasks.add(task)
+        task.add_done_callback(service._service_done)
     return task
 
 
@@ -62,6 +67,8 @@ class _AsyncWorkPool(concurrent.futures.ThreadPoolExecutor):
     def submit(self, fn, /, *args, **kwargs):
         owner = _CALLBACK_WORK.get()
         release = owner.completion.hold() if owner is not None and owner.completion is not None else None
+        if owner is None:
+            owner = _SERVICE_WORK.get()
         try:
             future = super().submit(copy_context().run, fn, *args, **kwargs)
         except BaseException:
@@ -85,15 +92,16 @@ class _AsyncWorkPool(concurrent.futures.ThreadPoolExecutor):
         with self._active_lock:
             return any(value is owner for value in self._active.values())
 
-    def pending(self):
+    def pending(self, *, exclude_service=None):
         with self._active_lock:
-            return bool(self._active)
+            return any(exclude_service is None or owner is not exclude_service for owner in self._active.values())
 
-    def drain(self, timeout):
+    def drain(self, timeout, *, exclude_service=None):
         deadline = time.monotonic() + timeout
         while True:
             with self._active_lock:
-                pending = tuple(self._active)
+                pending = tuple(future for future, owner in self._active.items()
+                                if exclude_service is None or owner is not exclude_service)
             if not pending:
                 return
             _, unfinished = concurrent.futures.wait(pending, timeout=max(0, deadline - time.monotonic()))
@@ -121,6 +129,11 @@ class AsyncInstance:
             if any(not callable(getattr(resources, method, None)) for method in methods):
                 raise DataflowError('INVALID_CONTRACT', 'Explicit resources lack their instance lifecycle contract')
         self._work_open = True
+        self._work_detached = False
+        self._adapter_detached = False
+        self._resources_detached = False
+        self._work_tasks = set()
+        self._callback_work = set()
         self.timeout = services.bounds.timeout_ms / 1000
         self.callback_timeout = timeout
         self.loop = None
@@ -152,10 +165,12 @@ class AsyncInstance:
     def __getattr__(self, name):
         return getattr(self.target, name)
 
-    def resolve(self, value, *, closing=False, timeout=None, callback_timeout=None):
+    def resolve(self, value, *, closing=False, timeout=None, callback_timeout=None, business_call=False,
+                work_owner=None):
+        work_owner = self if work_owner is None else work_owner
         if self._shared is not None:
             return self._shared.base.resolve(value, closing=closing, timeout=timeout,
-                                             callback_timeout=callback_timeout)
+                callback_timeout=callback_timeout, business_call=business_call, work_owner=work_owner)
         if not closing:
             try:
                 self.check_lifecycle()
@@ -179,18 +194,35 @@ class AsyncInstance:
                     from ...resources.capacity import track_owned_thread
                     track_owned_thread(self.thread)
         from .concurrent_calls import _CALL_COMPLETION
-        completion = _CALL_COMPLETION.get() if not closing else None
+        completion = _CALL_COMPLETION.get() if business_call and not closing else None
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
+        abandoned = threading.Event()
+
+        def observe_exit(task):
+            if not task.cancelled():
+                error = task.exception()
+                if (error is not None and abandoned.is_set() and business_call
+                        and self._lifecycle_failure is None):
+                    self._lifecycle_failure = error
+
         async def wait():
             task = asyncio.current_task()
+            # Cancelling the cross-thread Future does not consume a later
+            # Task failure. The original owner retains that cleanup failure
+            # even after the synchronous caller has already left.
+            task.add_done_callback(observe_exit)
             if not closing:
                 self._tasks.add(task)
+            if business_call and not closing:
+                work_owner._work_tasks.add(task)
             try:
                 if not closing and self._stopping.is_set():
                     if inspect.iscoroutine(value):
                         value.close()
                     raise DataflowError("CANCELLED", "operator is stopping")
-                if not closing and (callback_timeout is not None or completion is not None):
-                    return await self._timed_callback(value, callback_timeout, completion=completion)
+                if not closing and business_call:
+                    return await self._timed_callback(value, callback_timeout, completion=completion,
+                                                      deadline=deadline, work_owner=work_owner)
                 return await value
             except asyncio.CancelledError as exc:
                 # asyncio's Future bridge otherwise replaces this with an empty
@@ -199,15 +231,16 @@ class AsyncInstance:
                 return _CancelledCall(exc)
             finally:
                 self._tasks.discard(task)
+                work_owner._work_tasks.discard(task)
         # The real Task, not the cancellable concurrent Future, owns this hold.
         # The task factory takes it before scheduling any user coroutine.
-        token = _CALLBACK_WORK.set(_CallbackWork(completion)) if completion is not None else None
+        token = _CALLBACK_WORK.set(_CallbackWork(completion) if business_call and not closing else None)
+        service_token = _SERVICE_WORK.set(None)
         try:
             future = asyncio.run_coroutine_threadsafe(wait(), self.loop)
         finally:
-            if token is not None:
-                _CALLBACK_WORK.reset(token)
-        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
+            _SERVICE_WORK.reset(service_token)
+            _CALLBACK_WORK.reset(token)
         try:
             while True:
                 if not closing:
@@ -227,6 +260,7 @@ class AsyncInstance:
                     raise result.error
                 return result
         except BaseException:
+            abandoned.set()
             if not closing and self._cancellation_reason() is not None:
                 # Do not cancel the concurrent Future: that loses the reason
                 # and can interrupt an already-draining journaled exchange.
@@ -235,14 +269,20 @@ class AsyncInstance:
                 future.cancel()
             raise
 
-    async def _timed_callback(self, value, timeout, *, completion=None):
+    async def _timed_callback(self, value, timeout, *, completion=None, deadline=None, work_owner=None):
         # A shared actor can be serving another occurrence concurrently. Own
         # only this invocation's tasks/to_thread work; never cancel all calls.
         owner = _CallbackWork(completion)
+        work_owner = self if work_owner is None else work_owner
+        work_owner._callback_work.add(owner)
         token = _CALLBACK_WORK.set(owner)
+        if deadline is None:
+            deadline = time.monotonic() + self.timeout
         deadline_token = CALLBACK_DEADLINE.set(asyncio.get_running_loop().time() +
-            min(self.timeout, timeout) if timeout is not None else asyncio.get_running_loop().time() + self.timeout)
+            min(max(0, deadline - time.monotonic()), timeout) if timeout is not None
+            else asyncio.get_running_loop().time() + max(0, deadline - time.monotonic()))
         cleanup = True
+        call = None
         try:
             call = asyncio.ensure_future(value)
             self._tasks.add(call)
@@ -264,8 +304,7 @@ class AsyncInstance:
             return result
         finally:
             try:
-                if cleanup or completion is not None:
-                    deadline = time.monotonic() + self.timeout
+                if call is not None:
                     # First drain the root call. It may be shielding an already
                     # admitted paid exchange on the fixed service-stop reason;
                     # cancelling descendants here would bypass that protocol.
@@ -298,6 +337,8 @@ class AsyncInstance:
                         else:
                             await asyncio.sleep(.01)
             finally:
+                if not any(not task.done() for task in owner.tasks) and not self._async_work.pending_for(owner):
+                    work_owner._callback_work.discard(owner)
                 CALLBACK_DEADLINE.reset(deadline_token)
                 _CALLBACK_WORK.reset(token)
 
@@ -366,41 +407,67 @@ class AsyncInstance:
             if inspect.iscoroutine(result):
                 result.close()
             raise TypeError('synchronous callable declaration returned an awaitable')
-        result = self.resolve(result, callback_timeout=self.callback_timeout)
+        result = self.resolve(result, callback_timeout=self.callback_timeout, business_call=True)
         return self.validation.output(result) if self.validation is not None else result
 
     def create_service_task(self, coroutine):
         """Create an owned service task on this loop without a caller's row scope."""
-        if asyncio.get_running_loop() is not self.loop:
+        if self._shared is not None:
+            return self._shared.base.create_service_task(coroutine)
+        try:
+            valid = asyncio.get_running_loop() is self.loop and self._started and not self._closed
+        except RuntimeError:
+            valid = False
+        if not valid:
             coroutine.close()
-            raise DataflowError('INVALID_CONTRACT', 'Model service task has the wrong owner loop')
+            raise DataflowError('INVALID_CONTRACT', 'Service task requires its started, open owner loop')
         from .concurrent_calls import INVOCATION_SCOPE, _CALL_COMPLETION
         from ..worker.row_scope import set_row_scope
         context = copy_context()
         context.run(_CALLBACK_WORK.set, None)
+        context.run(_SERVICE_WORK.set, self)
         context.run(CALLBACK_DEADLINE.set, None)
         context.run(INVOCATION_SCOPE.set, None)
         context.run(_CALL_COMPLETION.set, None)
         context.run(set_row_scope, None)
-        task = self.loop.create_task(coroutine, context=context)
-        self._service_tasks.add(task)
-        task.add_done_callback(self._service_tasks.discard)
-        return task
+        return self.loop.create_task(coroutine, context=context)
+
+    def _service_done(self, task):
+        self._service_tasks.discard(task)
+        if not task.cancelled():
+            error = task.exception()
+            if error is not None and self._lifecycle_failure is None:
+                self._lifecycle_failure = error
 
     def detach_work(self, detach, *, deadline):
-        """Close admission and retain the base only after actual work has drained."""
-        if not self.resident or not self._work_open or self._stopping.is_set():
-            raise DataflowError('FENCED', 'No healthy resident work to detach')
+        """Retire this binding on its original loop, including failed/private work."""
+        if self._work_detached:
+            return
+        if self._closed:
+            raise DataflowError('FENCED', 'Cannot detach an owner that has physically closed')
         self._work_open = False
+        base = self if self._shared is None else self._shared.base
+        if self._shared is None and self._stopping.is_set():
+            self._drain(background=True, deadline=deadline)
 
         async def drain_and_detach():
             current = asyncio.current_task()
-            async def drain_tasks(*, include_services):
+            async def drain_tasks():
                 while True:
-                    pending = asyncio.all_tasks() - {current, self._owner_task}
-                    if not include_services:
+                    if self._shared is None:
+                        pending = asyncio.all_tasks() - {current, self._owner_task}
                         pending.difference_update(self._service_tasks)
-                    if not pending and not self._async_work.pending():
+                        threads = base._async_work.pending(exclude_service=base)
+                    else:
+                        # A view cannot drain or cancel another occurrence's
+                        # callbacks on their common actor loop.
+                        pending = set(self._work_tasks)
+                        for owner in self._callback_work:
+                            pending.update(owner.tasks)
+                        pending = {task for task in pending if not task.done()}
+                        threads = any(base._async_work.pending_for(owner) for owner in self._callback_work)
+                    if not pending and not threads:
+                        self._callback_work.clear()
                         return
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -409,19 +476,27 @@ class AsyncInstance:
                         await asyncio.wait(pending, timeout=min(.01, remaining))
                     else:
                         await asyncio.sleep(min(.01, remaining))
-            # A resource's original service task can live until detach closes
-            # its HTTP owner. First drain business, then trigger that actual
-            # cleanup and finally require the service task's physical exit.
-            await drain_tasks(include_services=self.resources is None)
-            self.check_lifecycle()
-            await detach(self.target, deadline=deadline)
-            if self.resources is not None:
-                await self.resources.detach_work(deadline=deadline)
-                await drain_tasks(include_services=True)
+            await drain_tasks()
+            if not self._adapter_detached:
+                await detach(self.target, deadline=deadline)
+                self._adapter_detached = True
+            if not self._resources_detached:
+                hook = getattr(self.resources, 'detach_work', None)
+                if hook is not None:
+                    await hook(deadline=deadline)
+                self._resources_detached = True
+            # Instance service owners can intentionally survive a work rebind.
+            # Their provider's detach proves old work IO/authority has retired;
+            # generic cleanup must not wait for the whole service lifetime.
+            await drain_tasks()
 
         timeout = self._remaining(deadline)
         self.resolve(drain_and_detach(), closing=True, timeout=timeout)
-        self.services = None
+        self._work_detached = True
+        # Private final-close hooks may still need their original cleanup
+        # capabilities. Only a reusable owner clears them before a new bind.
+        if self.resident:
+            self.services = None
         self.native_scope = None
         self.native_call_ordinal = 0
 
@@ -444,6 +519,9 @@ class AsyncInstance:
         self.services = services
         self.timeout = services.bounds.timeout_ms / 1000
         self._work_open = True
+        self._work_detached = False
+        self._adapter_detached = False
+        self._resources_detached = False
 
     def _remaining(self, deadline):
         if deadline is None:
@@ -492,10 +570,12 @@ class AsyncInstance:
         self.resolve(cancel_pending(), closing=True, timeout=timeout)
 
     def close(self, *, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + self.timeout
         if self._shared is not None:
             if not self._closed:
                 # A failed final resource close retains this view's retry path.
-                self._shared.release(self._shared_occurrence)
+                self._shared.release(self._shared_occurrence, deadline=deadline)
                 self._closed = True
             return
         if self._closed:
@@ -524,23 +604,31 @@ class AsyncInstance:
             # tasks stay with their client until it settles and closes them.
             self._drain(background=True, deadline=deadline)
             if self._async_work is not None:
-                self._async_work.drain(self._remaining(deadline))
+                self._async_work.drain(self._remaining(deadline), exclude_service=self)
             hook = getattr(self.owner, "aclose", None) or getattr(self.owner, "close", None)
             if not self._close_called:
-                self._close_called = True
                 completed = False
                 try:
                     if hook is not None:
                         timeout = self._remaining(deadline)
                         self.resolve(hook(), closing=True, timeout=timeout)
                     completed = True
+                    self._close_called = True
                 except BaseException as exc:
                     first_error = first_error or exc
                 finally:
                     if self._observe_lifecycle is not None:
                         self._observe_lifecycle('closed', completed)
         finally:
-            if not self._resources_closed:
+            # A failed owner close has not proved that its clients or service
+            # children are done. Keep the original loop and resources so the
+            # same owner can retry; final task cancellation would erase that
+            # responsibility and can interrupt an admitted external operation.
+            if not self._close_called:
+                if first_error is not None:
+                    raise first_error
+                # Otherwise another drain failure is already propagating.
+            if self._close_called and not self._resources_closed:
                 # Business aclose may still use its explicit client. Only
                 # after callbacks and that hook really exit may the resource
                 # owner close connections and its managed service tasks.
@@ -554,7 +642,7 @@ class AsyncInstance:
                         raise first_error from error
                     raise
                 self._resources_closed = True
-            if self.loop is not None:
+            if self._close_called and self.loop is not None:
                 if self._owner_task is not None:
                     async def end_owner():
                         self._owner_release.set()

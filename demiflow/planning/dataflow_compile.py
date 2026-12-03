@@ -39,7 +39,7 @@ from ..execution.contracts.dataflow import (
 )
 from ..execution.contracts.dataflow_codec import compute_graph_digest
 from ..execution.contracts.dataflow_errors import DataflowError
-from ..execution.compiler_support.dataflow_compile_inputs import CompileInputs
+from ..execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
 from ..execution.contracts.dataflow_kinds import NATIVE, TYPED, kinds_with, traits_of
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.seal.program_identity import describe
@@ -567,13 +567,15 @@ class _LiteralEmptySource(SourcePlan):
 class _Capture:
     """One bounded preorder traversal building node/edge drafts and declarations."""
 
-    def __init__(self, request: ActionRequest | None, bounds: Bounds, inputs) -> None:
+    def __init__(self, request: ActionRequest | CompileAction | None, bounds: Bounds, inputs) -> None:
         self.request = request
-        self.action_id = request.action.action_id if request is not None else "schema"
+        self.action_id = (request.action_id if type(request) is CompileAction else
+                          request.action.action_id if request is not None else "schema")
         self.bounds = bounds
         # Everything else the capture needs was resolved before it started:
         # executor defaults and the report bindings (execution.dataflow_compile_inputs).
         self.defaults = inputs.defaults
+        self.aggregate_batch_rows = inputs.aggregate_batch_rows
         self.report = inputs.report
         self.source_schema = inputs.source_schema
         self.source_fixed_dataset = inputs.source_fixed_dataset
@@ -804,7 +806,14 @@ class _Capture:
             kernel = compile_kernel_spec(operation, program_ref=None, bounds=self.bounds)
             semantic = _operation_semantic_facts(operation)
             if kernel.kind == 'AggregateOp':
-                if self.request is None:
+                if self.aggregate_batch_rows is not None:
+                    batch_rows = self.aggregate_batch_rows
+                elif type(self.request) is CompileAction:
+                    from .dataflow_policy import DEFAULT_LIMITS
+                    batch_rows = min(DEFAULT_LIMITS['batch_rows'],
+                                     self.defaults.block_size or DEFAULT_LIMITS['batch_rows'],
+                                     self.defaults.batch_rows or DEFAULT_LIMITS['batch_rows'])
+                elif self.request is None:
                     batch_rows = self.defaults.task_batch_rows
                 else:
                     execution = self.request.execution
@@ -944,7 +953,7 @@ class _Capture:
         if budget.codec_window is not None:
             self.codec_windows[index] = budget.codec_window
         if self.report is not None:
-            key = (request.action.action_id, request.action.action_id, 0)
+            key = (self.action_id, self.action_id, 0)
             if self.report.observed(key):
                 self._bind_report(index, key)
         self._add_edge(producer, "main", index, "main")
@@ -987,7 +996,7 @@ def has_required_completion(source, plan):
     return False
 
 
-def _lower_request(request: ActionRequest) -> ActionRequest:
+def _lower_request(request: ActionRequest | CompileAction) -> ActionRequest | CompileAction:
     """Zero-row take terminals become an explicit literal_empty zero-read plan."""
     if request.kind == "take" and request.arguments.get("limit") == 0:
         writes = [index for index, op in enumerate(request.plan.operations) if _whole_write(op)]
@@ -1063,24 +1072,26 @@ def _bind_execution_controls(capture, nodes, *, schema_only):
     return tuple(result), delta
 
 
-def capture_graph(request: ActionRequest | None, *, bounds: Bounds, inputs=None, on_compiled=None,
+def capture_graph(request: ActionRequest | CompileAction | None, *, bounds: Bounds, inputs=None, on_compiled=None,
                   source=None, plan=None,
                   _configuration_purpose=_NEW, _explain=False) -> CompiledDataflow:
     """Capture the real source/plan/PlanInput topology into a v3 graph.
 
-    ``inputs`` is a ``CompileInputs``: the executor defaults and report bindings
-    this plan is compiled with. When it is not given, it is resolved here once,
-    from the request's action and the current report context.
+    ``inputs`` carries explicit executor defaults and report bindings. A passive
+    CompileAction always supplies it; only a runtime ActionRequest may resolve
+    it once at entry from its frozen execution settings and report context.
     """
     _check_purpose(_configuration_purpose)
     from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
     from .dataflow_configuration import _HISTORY_REVALIDATION
-    if request is not None and type(request) is not ActionRequest:
-        raise _error("INVALID_CONTRACT", "Compilation requires an ActionRequest")
+    if request is not None and type(request) not in (ActionRequest, CompileAction):
+        raise _error("INVALID_CONTRACT", "Compilation requires an ActionRequest or CompileAction")
+    if type(request) is CompileAction and inputs is None:
+        raise _error("INVALID_CONTRACT", "CompileAction requires explicit CompileInputs")
     if inputs is not None and type(inputs) is not CompileInputs:
         raise _error("INVALID_CONTRACT", "Compilation requires CompileInputs")
     if _configuration_purpose is _HISTORY_REVALIDATION and (
-            inputs is None or inputs.control_replay is None):
+            type(request) is not ActionRequest or inputs is None or inputs.control_replay is None):
         raise _error("INVALID_CONTRACT", "History compilation requires original control replay inputs")
     structure_only = request is None
     if structure_only:
@@ -1187,7 +1198,7 @@ def capture_graph(request: ActionRequest | None, *, bounds: Bounds, inputs=None,
 
 
 
-def lower_action(request: ActionRequest | None, *, bounds: Bounds, inputs=None, on_compiled=None,
+def lower_action(request: ActionRequest | CompileAction | None, *, bounds: Bounds, inputs=None, on_compiled=None,
                  source=None, plan=None, _configuration_purpose=_NEW) -> CompiledDataflow:
     """Compile terminal collect/statistics/write semantics into the graph.
 
@@ -1201,8 +1212,8 @@ def lower_action(request: ActionRequest | None, *, bounds: Bounds, inputs=None, 
     if request is None:
         return capture_graph(None, source=source, plan=plan, bounds=bounds, inputs=inputs,
             on_compiled=on_compiled, _configuration_purpose=_configuration_purpose)
-    if type(request) is not ActionRequest:
-        raise _error("INVALID_CONTRACT", "Compilation requires an ActionRequest")
+    if type(request) not in (ActionRequest, CompileAction):
+        raise _error("INVALID_CONTRACT", "Compilation requires an ActionRequest or CompileAction")
     if source is not None or plan is not None or _configuration_purpose is _SCHEMA_ONLY:
         raise _error("INVALID_CONTRACT", "Static schema must not create an execution action")
     definition = terminal_registry().get(request.kind)

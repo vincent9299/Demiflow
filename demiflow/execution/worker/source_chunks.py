@@ -14,8 +14,9 @@ def source_chunk_options(executor, source, split):
         return {}
     policy, = policies
     work = executor._services.work
+    binding = (work, getattr(executor._services, 'assignment_epoch', None))
     stage = next(stage for stage in executor.assignment.stages if stage.stage_id == work.stage_id)
-    if (executor.assignment.schema != 'demiflow.dataflow_assignment.v9'
+    if (executor.assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')
             or executor.assignment.chunk_policies.get(policy.domain_id) != policy
             or work.chunk is not None or stage.occurrences != (source,)
             or work.source_split_ids != (split.split_id,) or split.split_id not in policy.source_split_ids):
@@ -24,8 +25,10 @@ def source_chunk_options(executor, source, split):
     # _setup is still opened under 05's durable scope before any read.
     def put(records, **kwargs):
         from .chunk_output import put_chunk_records
-        runner = executor._runner
-        if runner is None or runner._work_binding != executor._work_binding:
+        runner = getattr(executor, '_runner', None)
+        if (type(binding[1]) is not int or not 0 < binding[1] < 2**63
+                or runner is None or runner._work_binding != binding
+                or executor._work_binding != binding):
             raise DataflowError('FENCED', 'Source publication lacks its original active runner')
         return put_chunk_records(runner, records, **kwargs)
     options = dict(chunk_policy=policy,
@@ -132,7 +135,7 @@ def source_chunk_ready(runner, reader, chunk):
         register_chunk_body(runner, chunk.input_ref)
         from demiflow.execution.contracts.dataflow_codec import _project_payload
         runner._send('chunk_ready', {'chunk_wire': dict(schema='demiflow.runtime_wire.v6',
-            type='WorkChunk', payload=_project_payload(reference, 'WorkChunk'))})
+            type='WorkChunk', payload=_project_payload(reference, 'WorkChunk', bounds=runner.bounds))})
 
 
 def advance_source_chunk(runner, source, split_id, reader, *, max_records, deadline_ms):

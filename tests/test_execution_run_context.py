@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
+import time
 
 import pytest
 
@@ -34,7 +35,7 @@ def test_node_only_run_lazily_owns_one_authority_and_never_reopens_after_exit(tm
         state = run.get_execution_shares(bounds=bounds)
         assert type(state) is ExecutionShareState and state.node_groups == {}
         assert (state.run_id, state.fence, state.quota_epoch) == (run.ref.run_id, run.fence, run.attempt)
-        assert run.request_shares is None
+        assert run.get_request_shares(bounds=bounds) is None
         assert run.get_execution_shares(bounds=bounds) is state
         assert run.journal.source_binding('execution-control-origin') is None
         assert run.get_execution_shares(bounds=replace(bounds, max_nodes=1)) is state
@@ -211,7 +212,8 @@ def test_failed_original_resource_recovery_cannot_create_fresh_authority(tmp_pat
     else:
         resumed = RunContext.resume(reference)
     from demiflow.execution.hosts import execution_recovery
-    def unconfirmed(journal, configuration, fence, *, preserve_jobs=False):
+    def unconfirmed(journal, configuration, fence, *, preserve_jobs=False, deadline):
+        assert time.monotonic() < deadline <= time.monotonic() + configuration['limits']['cancel_grace_s']
         assert preserve_jobs and configuration['run_id'] == reference.run_id
         assert not resumed.active and not resumed._execution_control_ready
         assert resumed._execution_shares is None
@@ -237,9 +239,10 @@ def test_recovery_rebuilds_only_memory_ids_after_actual_original_cleanup_path(tm
     resumed = RunContext.resume(reference)
     from demiflow.execution.hosts import execution_recovery
     real, observed = execution_recovery.recover_execution_resources, []
-    def recover(journal, configuration, fence, *, preserve_jobs=False):
+    def recover(journal, configuration, fence, *, preserve_jobs=False, deadline):
         assert not resumed._execution_control_ready and resumed._execution_shares is None
-        result = real(journal, configuration, fence, preserve_jobs=preserve_jobs)
+        assert time.monotonic() < deadline <= time.monotonic() + configuration['limits']['cancel_grace_s']
+        result = real(journal, configuration, fence, preserve_jobs=preserve_jobs, deadline=deadline)
         observed.append((configuration['run_id'], preserve_jobs))
         return result
     monkeypatch.setattr(execution_recovery, 'recover_execution_resources', recover)

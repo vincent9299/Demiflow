@@ -68,7 +68,7 @@ def documents(journal, *, max_document_bytes):
                 if count > _MAXIMUM:
                     raise UnprovenGC('Journal roots exceed the original artifact count')
                 yield dict(role='material', reference=asdict(ArtifactRef(**ref)))
-    after = ''
+    after, scanned = '', 0
     while True:
         with journal._connection() as db:
             db.execute('BEGIN')
@@ -81,6 +81,9 @@ def documents(journal, *, max_document_bytes):
             if row is None:
                 break
             after, action, revision, size, raw = row
+            scanned += 1
+            if scanned > _MAXIMUM:
+                raise UnprovenGC('Prepared history exceeds the original commit count')
             prepared = _decode(raw, size, limit)
             if set(prepared) != {'state', 'sinks'} or type(prepared['state']) is not dict or type(prepared['sinks']) is not dict:
                 raise UnprovenGC('Unknown original prepared root grammar')

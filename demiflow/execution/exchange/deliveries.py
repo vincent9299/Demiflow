@@ -91,6 +91,9 @@ class DeliveryExchange:
         # Parked payload/proof survives worker retirement. Live endpoints never
         # enter a recovery carrier or substitute for a consumer's cut.
         self._parked = {}
+        # Bounded volatile custody facts, one per actual parked body. These
+        # never enter a recovery carrier or manufacture an old ACK on restore.
+        self._park_proofs = {}
         self._credited = set()
         self._custody_transfers = set()
         self.edge_eoi = set()
@@ -213,6 +216,7 @@ class DeliveryExchange:
         """All live control descriptions share the original state allowance."""
         amount = sum(self._delivery_metadata(key, entry) for key, entry in self._inflight.items())
         amount += sum(len(document([key, entry])) for key, entry in self._parked.items())
+        amount += sum(len(document([key, proof])) for key, proof in self._park_proofs.items())
         amount += len(document([
             list(self._released_peers.items()), list(self._receiver_status.items()),
             list(self._target_eoi.items()), list(self._target_last.items()),
@@ -249,6 +253,9 @@ class DeliveryExchange:
             if parking:
                 amount += len(document([payload['delivery_id'], dict(payload=payload,
                     consumed=False, producer_cut=None, consumer_cut=None)]))
+                amount += len(document([payload['delivery_id'], dict(
+                    producer_owner=candidate.producer_identity, consumer_owner=candidate.receiver_identity,
+                    producer=None)]))
             amount += 256  # New route-tail coordinates and later bounded ACK counters.
             minimum = self._bounds.max_state_bytes // max(1, len(reserved))
             if amount > minimum:
@@ -406,6 +413,8 @@ class DeliveryExchange:
         if parked is not None:
             self._store.retain(block.artifact, owner=self._park_owner(key))
             self._parked[key] = parked
+            self._park_proofs[key] = dict(producer_owner=entry.producer_identity,
+                consumer_owner=entry.receiver_identity, producer=None)
         self._inflight[key] = entry
         self._target_last[tail_key] = payload['last_route_sequence']
         if target is not None and dispatch:
@@ -772,7 +781,9 @@ class DeliveryExchange:
             if entry['consumed'] and entry['payload']['producer_partition'] in partitions and key not in self._credited:
                 active = self._inflight.get(key)
                 saved = self._released_peers.get(key)
-                owner = active.producer_identity if active is not None else saved[0] if saved is not None else None
+                owner = self._park_proofs.get(key, {}).get('producer_owner')
+                if owner is None:
+                    owner = active.producer_identity if active is not None else saved[0] if saved is not None else None
                 # Only the still-live original work holds the original lease.
                 # A restored work settles saved credit through its verified
                 # channel image, never a partition-based ACK to a new epoch.
@@ -801,6 +812,11 @@ class DeliveryExchange:
                 original = (prior.producer if prior is not None and prior.producer is not None
                             and prior.producer.logical_worker_identity == prior.producer_identity else None)
                 descriptor = self._descriptor(payload, original, target)
+                proof = self._park_proofs.get(key)
+                if proof is not None:
+                    updated = dict(proof, consumer_owner=_logical_identity(target))
+                    self._check_control_growth(len(document([key, updated])) - len(document([key, proof])))
+                    self._park_proofs[key] = updated
                 self._inflight[key] = _Delivery(original, target, payload['edge_id'], payload=copy.deepcopy(payload),
                     row_count=transfer_from_document(payload['block']).row_count if 'block' in payload else 1,
                     registration=identity(descriptor))
@@ -809,21 +825,29 @@ class DeliveryExchange:
                 yield target
 
     def _park_updates(self, cut_id, partition, frontier):
+        from collections.abc import Mapping
         published = frontier.get('durable_deliveries', {})
-        consumed = set(frontier.get('consumed_deliveries', ()))
+        consumed = frontier.get('consumed_deliveries', {})
+        if (not isinstance(published, Mapping) or not isinstance(consumed, Mapping)
+                or max(len(published), len(consumed)) > self._bounds.max_pending_events):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Park proof exceeds its original delivery fact window')
         updates = []
         for key, entry in self._parked.items():
             payload = entry['payload']
             update = {}
-            if payload['producer_partition'] == partition and not entry['consumed']:
-                if published.get(key) != payload:
+            if payload['producer_partition'] == partition:
+                if published.get(key) != payload and (not entry['consumed'] or key in published):
                     raise DataflowError('CORRUPT_ARTIFACT', 'park lacks original producer delivery snapshot')
-                if entry['producer_cut'] is None:
+                if published.get(key) == payload and self._park_proofs.get(key, {}).get('producer') is None:
+                    # An abandoned candidate never freezes the only admissible
+                    # cut forever. Only a real ACK fixes the original receipt.
                     update['producer_cut'] = cut_id
             if payload['target_partition'] != partition:
                 updates.append((key, update))
                 continue
             if key in consumed:
+                if consumed[key] != self._edges[payload['edge_id']].channel_id:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Park consumption belongs to another original channel')
                 update.update(consumed=True, consumer_cut=cut_id)
             elif entry['consumed'] and entry['consumer_cut'] is None:
                 raise DataflowError('CORRUPT_ARTIFACT', 'consumer ACK has no matching input frontier')
@@ -846,13 +870,18 @@ class DeliveryExchange:
         self._install_park_updates(updates)
 
     def committed_parked(self, committed):
+        """Retire our hold after 13's actual ACK, possibly across generations.
+
+        13 has already authenticated the whole image and transitive material
+        closure. A direct material_roots entry is not a closure proof, and a
+        later cut need not keep a consumed body or superseded contribution.
+        """
         from ..contracts.dataflow import RecoveryImage
         from ..contracts.dataflow_codec import compute_participant_id
         if type(committed) is not RecoveryImage or committed.cut.plan_revision != self._physical.plan_revision:
             raise DataflowError('FENCED', 'park retirement requires its original confirmed recovery image')
         contributions = {(item.cut_id, item.participant_id): item for item in committed.contributions}
-        roots = set(committed.material_roots)
-        retired = []
+        retired, updates = [], {}
         for key, entry in tuple(self._parked.items()):
             payload = entry['payload']
             producer, consumer = payload['producer_partition'], payload['target_partition']
@@ -860,25 +889,57 @@ class DeliveryExchange:
             consumer_id = compute_participant_id(self._partition_stages[consumer].stage_id, consumer)
             produced = contributions.get((entry['producer_cut'], producer_id))
             consumed = contributions.get((entry['consumer_cut'], consumer_id))
-            if not entry['consumed'] or produced is None or consumed is None:
-                continue
-            completed = (produced.completion_ref is not None
-                         and committed.completed_work.get(produced.work_id) == produced.completion_ref)
-            if key not in self._credited and not completed:
-                continue
             from ..contracts.dataflow import ArtifactRef
             ref = transfer_from_document(payload['block']).artifact if 'block' in payload else ArtifactRef(**payload['ref'])
-            if ref not in roots:
-                raise DataflowError('CORRUPT_ARTIFACT', 'confirmed park retirement lacks its original material root')
+            prior = self._park_proofs.get(key, dict(producer_owner=None, consumer_owner=None, producer=None))
+            proof = dict(prior)
+            if proof['producer'] is None and produced is not None:
+                owner = self._confirmed_park_owner(committed, produced, producer, prior['producer_owner'])
+                proof.update(producer_owner=owner, producer=dict(commit_id=committed.commit_id,
+                    cut_id=produced.cut_id, work_id=produced.work_id, allocation_id=produced.allocation_id,
+                    boot_id=produced.boot_id, assignment_epoch=produced.assignment_epoch, ref=asdict(ref),
+                    completed=produced.completion_ref is not None and
+                              committed.completed_work.get(produced.work_id) == produced.completion_ref))
+                updates[key] = proof
+            receipt = proof['producer']
+            if receipt is not None and (receipt['cut_id'] != entry['producer_cut'] or receipt['ref'] != asdict(ref)):
+                raise DataflowError('FENCED', 'Park changed its original confirmed producer or material')
+            if not entry['consumed'] or receipt is None or consumed is None:
+                continue
+            self._confirmed_park_owner(committed, consumed, consumer, proof['consumer_owner'])
+            if key not in self._credited and not receipt['completed']:
+                continue
             retired.append((key, ref))
+        growth = sum(len(document([key, proof])) - (len(document([key, self._park_proofs[key]]))
+                     if key in self._park_proofs else 0) for key, proof in updates.items())
+        self._check_control_growth(growth)
+        self._park_proofs.update(updates)
         # A failed release keeps this exact index for a later retry. Each
         # successful release retires only our owner; the confirmed image keeps
         # its independently retained recovery root.
         for key, ref in retired:
             self._store.release(ref, owner=self._park_owner(key))
             del self._parked[key]
+            self._park_proofs.pop(key, None)
             self._custody_transfers.discard(key)
             self._credited.discard(key)
+
+    def _confirmed_park_owner(self, image, contribution, partition, original):
+        """Match the frozen owner, never a later worker with the same partition."""
+        if contribution.work_id is None or contribution.allocation_id is None or contribution.assignment_epoch is None:
+            raise DataflowError('FENCED', 'Park confirmation lacks its original work and owner')
+        owner = ((contribution.allocation_id, contribution.boot_id),
+                 (contribution.work_id, contribution.assignment_epoch))
+        if original is not None and owner != original:
+            raise DataflowError('FENCED', 'Park confirmation changed its original work or physical owner')
+        if contribution.cut_id == image.cut.cut_id:
+            work = image.cut.work_specs.get(contribution.work_id)
+            if (work is None or (work.stage_id, work.partition_id) !=
+                    (self._partition_stages[partition].stage_id, partition)
+                    or image.cut.work_assignments.get(contribution.work_id) !=
+                       (contribution.allocation_id, contribution.boot_id, contribution.assignment_epoch)):
+                raise DataflowError('FENCED', 'Park confirmation differs from the actual frozen cut work')
+        return owner
 
     def restore_finite(self, seals):
         from demiflow.execution.contracts.dataflow import ArtifactRef

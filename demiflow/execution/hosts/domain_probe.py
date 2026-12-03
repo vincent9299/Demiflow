@@ -63,6 +63,33 @@ def execute_probe(request, *, root, store_id, host_id, deadline, limits=None):
                     raise DataflowError('INVALID_CONTRACT', 'Host read challenge exceeds original bound')
                 raw = b''.join(store.read(ref, max_bytes=256))
                 result = dict(digest=hashlib.sha256(raw).hexdigest())
+            elif kind == 'host_write':
+                from ..storage.staging import execute_host_write_probe
+                result = execute_host_write_probe(store, payload, host_id=host_id, deadline=deadline)
+            elif kind == 'external_read':
+                from demiflow.objects import LocalObjectStore, ObjectRef, inspect_local_content
+                from .store_capabilities import external_content_namespace
+                if (type(payload) is not dict or set(payload) != {'provider', 'store_identity', 'challenge_ref'}
+                        or payload['provider'] != 'local_sha256_v1' or type(payload['challenge_ref']) is not dict
+                        or set(payload['challenge_ref']) != {'uri', 'sha256'}):
+                    raise DataflowError('INVALID_CONTRACT', 'External host probe has no closed original challenge')
+                with store.file_slots(6):
+                    namespace = external_content_namespace(payload['store_identity'], deadline=deadline)
+                    original = payload['store_identity']
+                    external = LocalObjectStore(original['directory'], read_domain=original['read_domain'],
+                        domain_id=original['domain_id'], store_id=original['store_id'])
+                    if LocalObjectStore.recovery_identity(external) != original:
+                        raise DataflowError('FENCED', 'External probe cannot relocate its sealed root')
+                    try:
+                        challenge = ObjectRef(**payload['challenge_ref'])
+                        observed = inspect_local_content(external, challenge, expected_size=32,
+                                                         check_stop=lambda: remaining(deadline))
+                    except (TypeError, ValueError) as error:
+                        raise DataflowError('CORRUPT_ARTIFACT', 'External challenge failed actual full inspection') from error
+                    if (observed['size_bytes'] != 32
+                            or external_content_namespace(original, deadline=deadline) != namespace):
+                        raise DataflowError('FENCED', 'External challenge root changed during inspection')
+                result = dict(namespace_digest=namespace, challenge_digest=challenge.sha256)
             elif kind == 'lock':
                 if type(payload) is not dict or set(payload) != {'artifact', 'exclusive', 'root_v2', 'object_version'}:
                     raise DataflowError('INVALID_CONTRACT', 'Host lock probe shape differs')
@@ -212,3 +239,35 @@ def invoke_probe(host, request, *, store, bounds, deadline, provider=None, retai
 
 def request(kind, payload, bounds):
     return dict(kind=kind, payload=payload, bounds=asdict(bounds))
+
+
+def verify_host_write(host, *, store, challenge, bounds, deadline, provider=None):
+    """Finish an actual target write through the same original staging owner."""
+    from ..storage.staging import prepare_host_write_probe, finish_host_write_probe
+    remaining(deadline)
+    key = (host.host_id, challenge)
+    pending = getattr(store, '_pending_domain_write', None)
+    if pending is not None and pending['key'] != key:
+        raise DataflowError('UNKNOWN_EFFECT', 'Original domain writer has not settled')
+    if pending is None:
+        # Even an unobserved preparation reply may have admitted bytes. Retain
+        # that original attempt; recovery must settle it before another grant.
+        pending = dict(key=key, command=None, owner=None, result=None)
+        store._pending_domain_write = pending
+        command, owner = prepare_host_write_probe(store, host_id=host.host_id,
+            challenge_ref=challenge, bounds=bounds, deadline=deadline)
+        pending.update(command=command, owner=owner)
+    if pending['owner'] is None:
+        raise DataflowError('UNKNOWN_EFFECT', 'Original domain writer preparation needs recovery')
+    if pending['result'] is None:
+        observed = invoke_probe(host, request('host_write', pending['command'], bounds),
+            store=store, bounds=bounds, deadline=deadline, provider=provider, retain_ref=challenge)
+        if observed.get('complete') is not True:
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Host has no completed original write proof')
+        pending['result'] = observed.get('result')
+    remaining(deadline)
+    actual = finish_host_write_probe(pending['owner'], pending['result'], deadline=deadline)
+    if actual != challenge:
+        raise DataflowError('FENCED', 'Host write settled another original challenge')
+    remaining(deadline)
+    store._pending_domain_write = None

@@ -67,11 +67,8 @@ def _source_templates(snapshot, split):
     kind = snapshot.kind
     if kind not in _CONTROL_FIELDS:
         return None
-    # A Lance snapshot currently does not distinguish a plain scan from the
-    # original key reader's native row_id. Its width cannot be guessed from a
-    # fragment/version. Keep the ordinary path until that owner seals a proof.
     if kind == 'lance':
-        return None
+        return _lance_templates(snapshot, split)
     fields = _CONTROL_FIELDS[kind]
     if set(split.start_cursor) != set(fields):
         return None
@@ -96,6 +93,70 @@ def _source_templates(snapshot, split):
         metadata['v'] = 4
         metadata['mr'] = [_maximum_ref(material=True) for _ in range(MAX_RECORD_MATERIAL_REFS)]
     return cursor, metadata
+
+
+def _lance_templates(snapshot, split):
+    """The sealed concrete reader grammar, with exact native identifiers."""
+    grammar = snapshot.immutable_identity.get('position_schema')
+    if grammar not in ('lance-scan-v1', 'lance-key-u64-v1'):
+        return None
+    version = snapshot.immutable_identity.get('version')
+    fields = {'version', 'fragment_id', 'row_offset'}
+    if (set(split.start_cursor) != fields or type(version) is not int or version < 0
+            or split.start_cursor['version'] != version):
+        return None
+    fragments = split.locator.get('fragment_ids')
+    if split.locator.get('global_query') is True:
+        fragments = (0,)
+    if type(fragments) not in (tuple, list) or any(type(x) is not int or x < 0 for x in fragments):
+        return None
+    if not fragments:
+        fragments = (0,)
+    if split.start_cursor['fragment_id'] not in fragments:
+        return None
+    source_control_integer(split.start_cursor['row_offset'], 'Lance row_offset')
+    # Maximum actual encoded identifier length, never an int63 cast of an
+    # opaque version or physical fragment identifier.
+    fragment = max(fragments, key=lambda value: len(str(value)))
+    position = dict(version=version, fragment_id=fragment, row_offset=CONTROL_INT_MAX)
+    ref = _maximum_ref()
+    cursor = dict(split_id=split.split_id, offset={**position, 'arrow_batch': ref},
+                  next_sequence=CONTROL_INT_MAX, end_of_input=False, lease_ref=ref, pending_refs=[ref])
+    if grammar == 'lance-key-u64-v1':
+        position['row_id'] = 2**64 - 1
+    metadata = dict(v=3, sp=position, eb=CONTROL_INT_MAX, p=None, r=ref, s=ref)
+    return cursor, metadata
+
+
+def _validate_position_shape(snapshot, split, position, *, cursor):
+    if snapshot.kind != 'lance':
+        if set(position) != set(_CONTROL_FIELDS[snapshot.kind]):
+            raise DataflowError('INVALID_CONTRACT', 'Source has undeclared position metadata')
+        return
+    fields = {'version', 'fragment_id', 'row_offset'}
+    grammar = snapshot.immutable_identity.get('position_schema')
+    if cursor:
+        allowed = (fields, fields | {'arrow_batch'})
+    else:
+        if grammar == 'lance-key-u64-v1':
+            fields.add('row_id')
+        allowed = (fields,)
+    fragments = split.locator.get('fragment_ids') or (0,)
+    if (set(position) not in allowed or type(position.get('version')) is not int
+            or type(position.get('fragment_id')) is not int
+            or position.get('version') != snapshot.immutable_identity['version']
+            or position.get('fragment_id') not in fragments):
+        raise DataflowError('INVALID_CONTRACT', 'Lance position differs from its sealed grammar/range')
+    if not cursor and grammar == 'lance-key-u64-v1':
+        row_id = position['row_id']
+        if type(row_id) is not int or not 0 <= row_id < 2**64:
+            raise DataflowError('INVALID_CONTRACT', 'Lance row_id differs from its native uint64 proof')
+    if cursor and 'arrow_batch' in position:
+        try:
+            ref = ArtifactRef(**position['arrow_batch'])
+        except (TypeError, ValueError) as error:
+            raise DataflowError('INVALID_CONTRACT', 'Lance cursor has an invalid Arrow batch reference') from error
+        source_control_integer(ref.size_bytes, 'Lance batch reference size')
 
 
 def source_chunk_metadata_bounds(snapshot: SourceSnapshot, split: SourceSplit,
@@ -157,8 +218,7 @@ def validate_source_chunk_metadata(snapshot, split, cursor, record, *, bounds):
     validate_source_control(snapshot, cursor.offset, cursor.next_sequence)
     for ref in (*cursor.pending_refs, *((cursor.lease_ref,) if cursor.lease_ref else ())):
         source_control_integer(ref.size_bytes, 'Source reference size')
-    if set(cursor.offset) != set(_CONTROL_FIELDS[snapshot.kind]):
-        raise DataflowError('INVALID_CONTRACT', 'Chunk cursor has undeclared source metadata')
+    _validate_position_shape(snapshot, split, cursor.offset, cursor=True)
     from demiflow.execution.contracts.record_codec import _json_shape, _record_metadata
     cursor_doc = dict(split_id=cursor.split_id, offset=thaw_json(cursor.offset),
         next_sequence=cursor.next_sequence, end_of_input=cursor.end_of_input,
@@ -167,11 +227,39 @@ def validate_source_chunk_metadata(snapshot, split, cursor, record, *, bounds):
     if _json_shape(cursor_doc, bounds.max_control_bytes)[0] > proof[0]:
         raise DataflowError('BUDGET_EXCEEDED', 'Source cursor exceeds its sealed metadata proof')
     if record is not None:
-        if set(record.source_position) != set(_CONTROL_FIELDS[snapshot.kind]):
-            raise DataflowError('INVALID_CONTRACT', 'Source Record has undeclared position metadata')
+        _validate_position_shape(snapshot, split, record.source_position, cursor=False)
         validate_source_control(snapshot, record.source_position, record.sequence)
         for ref in (*record.material_refs, record.schema_ref, record.payload_ref):
             if ref is not None:
                 source_control_integer(ref.size_bytes, 'Source reference size')
         if _json_shape(_record_metadata(record), bounds.max_control_bytes)[0] > proof[1]:
             raise DataflowError('BUDGET_EXCEEDED', 'Source Record exceeds its sealed metadata proof')
+
+
+def validate_source_chunk_record(snapshot, split, chunk, record, *, bounds, previous=None):
+    """Authenticate one decoded source member against its original closed range.
+
+    The returned coordinate is only for checking the next decoded member. It
+    neither advances a source nor authorizes a restored chunk or a live peer.
+    Opaque native identifiers retain their sealed source ordering and width.
+    """
+    validate_source_chunk_metadata(snapshot, split, chunk.start_cursor, None, bounds=bounds)
+    validate_source_chunk_metadata(snapshot, split, chunk.end_cursor, record, bounds=bounds)
+    if (not chunk.start_cursor.next_sequence <= record.sequence < chunk.end_cursor.next_sequence
+            or record.record_id != identity([snapshot.source_id, split.split_id,
+                                              thaw_json(record.source_position)])):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Source member differs from its original range or identity')
+
+    def coordinate(position):
+        if snapshot.kind == 'lance':
+            fragments = split.locator.get('fragment_ids') or (0,)
+            return (tuple(fragments).index(position['fragment_id']), position['row_offset'])
+        return tuple(position[name] for name in _CONTROL_FIELDS[snapshot.kind])
+
+    start, end, actual = (coordinate(value) for value in
+        (chunk.start_cursor.offset, chunk.end_cursor.offset, record.source_position))
+    if (not start <= actual < end or previous is not None and not previous < actual
+            or len(actual) == 1 and (actual[0] != start[0] + record.sequence - chunk.start_cursor.next_sequence
+                                    or end[0] - start[0] != chunk.row_count)):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Source position is outside its original ordered range')
+    return actual

@@ -14,6 +14,117 @@ SEALED_PLAN_FACTS_SCHEMA = "demiflow.sealed_plan_facts.v1"
 CHECKPOINT_MANIFEST_SCHEMA = "demiflow.checkpoint_manifest.v1"
 
 
+
+def checkpoint_material_roots(carrier: dict, *, bounds):
+    """Project a journal-selected carrier's typed roots without granting an ACK.
+
+    15 chooses the live prepared state; 14 authenticates its original bytes.
+    This pure projection never follows files/peers or treats business Json as
+    references. Unsupported old ID-only material prevents a complete GC trace.
+    """
+    from demiflow.execution.contracts.dataflow import _ident, _sha256
+    from demiflow.execution.contracts.dataflow_codec import (
+        _check_bounds, _measure_document, _walk_budget, decode_wire_document, recovery_image_roots)
+    from demiflow.execution.contracts.checkpoint import (
+        artifact_from_json, contribution_from_json, cut_from_json, cursor_from_json)
+    _check_bounds(bounds)
+    if type(carrier) is not dict:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Checkpoint material carrier is not an object')
+    _walk_budget(carrier, bounds.max_depth)
+    _measure_document(carrier, bounds)
+    schema = carrier.get('schema')
+    if schema in ('demiflow.dataflow_cut.v5', 'demiflow.dataflow_cut.v6'):
+        fields = {'schema', 'run_id', 'action_id', 'attempt', 'fence', 'plan_id', 'image', 'residency'}
+        if schema == 'demiflow.dataflow_cut.v5':
+            fields.add('native_queue')
+        if set(carrier) != fields:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Checkpoint material carrier has unexpected fields')
+        if carrier.get('native_queue') is not None:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Retired queue has no complete typed material projection')
+        for name in ('run_id', 'action_id', 'fence'):
+            _ident(carrier[name], 'checkpoint ' + name)
+        _sha256(carrier['plan_id'], 'checkpoint plan')
+        if type(carrier['attempt']) is not int or carrier['attempt'] < 1:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Checkpoint material attempt is invalid')
+        image = decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=bounds)
+        material, evidence = recovery_image_roots(image, bounds=bounds)
+        if not set(_carrier_residency_roots(carrier['residency'])) <= set(material):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Checkpoint residency omits its declared material role')
+        return material, evidence
+    if schema != 'demiflow.dataflow_cut.v3':
+        # Native manifest channels/effects/receipts and code manifests carry
+        # IDs, not complete byte references. Do not guess paths or drop them.
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Checkpoint carrier has no complete typed material projection')
+    required = {'schema', 'cut', 'contributions', 'dataflow.sources.v3'}
+    if not required <= set(carrier) or set(carrier) - required - {'residency', 'model_bindings', 'native_queue'}:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Legacy checkpoint material carrier has unexpected fields')
+    if carrier.get('native_queue') is not None:
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Retired queue has no complete typed material projection')
+    cut = cut_from_json(carrier['cut'])
+    if cut.work_specs is not None:
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Legacy carrier lacks explicit logical work material roles')
+    if type(carrier['contributions']) is not list or type(carrier['dataflow.sources.v3']) is not list:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Legacy checkpoint roots are not original lists')
+    bindings = carrier.get('model_bindings')
+    if bindings is not None:
+        if type(bindings) is not dict:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Checkpoint model bindings are not value identities')
+        for occurrence, digest in bindings.items():
+            _ident(occurrence, 'model occurrence')
+            _sha256(digest, 'model value digest')
+    material = set(_carrier_residency_roots(carrier.get('residency')))
+    cursors = [cursor_from_json(value) for value in carrier['dataflow.sources.v3']]
+    for document in carrier['contributions']:
+        value = contribution_from_json(document)
+        if value.work_id is not None:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Legacy contribution lacks explicit logical work material roles')
+        material.update(value.operator_states.values())
+        material.update((*value.buffers, *value.effects, *value.sinks.values()))
+        material.update(artifact_from_json(dict(ref)) for ref in value.channels.values())
+        cursors.extend(value.sources)
+    for cursor in cursors:
+        material.update(cursor.pending_refs)
+        if cursor.lease_ref is not None:
+            material.add(cursor.lease_ref)
+    return tuple(sorted(material, key=lambda ref: (ref.store_id, ref.key, ref.digest, ref.size_bytes, ref.media_type))), ()
+
+
+def _carrier_residency_roots(value):
+    """Read only the original residency format's explicit material slots."""
+    from .residency import FINITE_SCHEMA, DURABLE_SCHEMA, PARTITION_SCHEMA, residency_material_roots
+    if value is None:
+        return ()
+    if type(value) is not dict:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Checkpoint residency is not an object')
+    schema = value.get('schema')
+    fields = {'schema', 'active_stages', 'completed_stages', 'phase_complete', 'finite_seals'}
+    if schema == FINITE_SCHEMA:
+        if 'satisfied_source_splits' in value:
+            fields.add('satisfied_source_splits')
+    elif schema in (DURABLE_SCHEMA, PARTITION_SCHEMA):
+        fields.update(('epoch', 'visited_stages', 'satisfied_source_splits', 'deliveries', 'edge_eoi', 'satisfied_inputs'))
+        if schema == PARTITION_SCHEMA:
+            fields.update(('active_partitions', 'visited_partitions', 'completed_partitions'))
+    else:
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Checkpoint residency has no typed material projection')
+    if set(value) != fields or type(value['finite_seals']) is not dict:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Checkpoint residency has unexpected material fields')
+    if schema != FINITE_SCHEMA:
+        if type(value['deliveries']) is not dict:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Checkpoint deliveries are not original facts')
+        for entry in value['deliveries'].values():
+            if type(entry) is not dict or set(entry) != {'payload', 'consumed', 'producer_cut', 'consumer_cut'}:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Checkpoint delivery has unexpected fields')
+            payload = entry['payload']
+            if type(payload) is not dict:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Checkpoint delivery has no material payload')
+            if 'block' not in payload and set(payload) != {
+                    'delivery_id', 'producer_partition', 'target_partition', 'edge_id',
+                    'record_id', 'sequence', 'route_epoch', 'route_sequence', 'ref'}:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Checkpoint legacy delivery has unexpected material fields')
+    return tuple(residency_material_roots(value))
+
+
 def latest_checkpoint_image(journal, directory, action_id, *, max_bytes):
     """Translate the latest acked native checkpoint manifest into a RecoveryImage.
 

@@ -724,8 +724,13 @@ class WorkerGraphRunner:
                     or (payload.get('work_id'), payload.get('assignment_epoch')) != (work.work_id, epoch)
                     or not self._step_lock.acquire(blocking=False)):
                 return False
-            self._idle_sent = False
         try:
+            # The input window may have changed after the optimistic check
+            # above. Recheck while owning the same lock as the business step,
+            # before accepting any body or changing activity bookkeeping.
+            if not self.input_ready(edge.consumer, edge.input_port):
+                return False
+            self._idle_sent = False
             # Copy the receiver's original context, including resource and
             # paid-call views. Inheriting the producer context would charge
             # and bind this callback to the wrong physical/work owner.
@@ -1095,7 +1100,7 @@ class WorkerGraphRunner:
                         if type(completion) is WorkCompletion:
                             from demiflow.execution.contracts.dataflow_codec import _project_payload
                             self._send('work_finished', {'completion_wire': dict(schema='demiflow.runtime_wire.v6',
-                                type='WorkCompletion', payload=_project_payload(completion, 'WorkCompletion'))})
+                                type='WorkCompletion', payload=_project_payload(completion, 'WorkCompletion', bounds=self.bounds))})
                         else:
                             self._send('work_finished', ref=completion)
                         self.e._publish_checkpoint_work_completion(self._work_binding, completion)
@@ -1832,8 +1837,13 @@ class WorkerGraphRunner:
         self._busy_owner = previous
 
     def _metrics_payload(self, occ):
+        current = self._metrics[occ]
+        fields = ('rows_input', 'rows_output') if self._track_input_progress else ('rows_output',)
+        metrics = {name: current[name] for name in fields}
+        if any(type(value) is not int or not 0 <= value < 2**63 for value in metrics.values()):
+            raise DataflowError('BUDGET_EXCEEDED', 'Progress counters exceed their original int63 bound')
         return {'occurrence_id': occ, 'partition_id': self.partition,
-                'metrics': dict(self._metrics[occ])}
+                'metrics': metrics}
 
     def _flush_metrics(self):
         for occ in sorted(self._dirty_metrics):
@@ -3317,7 +3327,6 @@ class WorkerGraphRunner:
     def _finish_node(self, occurrence):
         if occurrence in self._finished:
             return
-        self._finished.add(occurrence)
         self._dirty_metrics.add(occurrence)
         self._flush_metrics()
         if self.e._node_specs[occurrence].kernel.configuration.get('graph_observe'):
@@ -3327,6 +3336,7 @@ class WorkerGraphRunner:
         if self._work_binding is not None and self._work_binding[0].chunk is not None:
             self._chunk_closed_ports.update(edge.edge_id for edge in self._outgoing.get(occurrence, ())
                                            if edge.consumer in self.e._node_specs)
+            self._finished.add(occurrence)
             return  # Current-work EOF is never whole producer-partition EOI.
         for edge in self._outgoing.get(occurrence, ()):
             if edge.edge_id in self._closed_outputs:
@@ -3353,6 +3363,10 @@ class WorkerGraphRunner:
                         'route_epoch': spec.route_epoch,
                         'last_route_sequence': self._transport_tails.get((edge.edge_id, target))})
                 self._emitted_eoi.add(edge.edge_id)
+
+        # A failed flush/seal/send still owns its original output. Retrying
+        # must not skip that responsibility because of an early finished bit.
+        self._finished.add(occurrence)
 
     def _finite_buffer(self, spec):
         from demiflow.execution.exchange.segments import finite_buffer

@@ -1,5 +1,6 @@
 """M05 code alignment: fixed-file identity, control counters, restore frames,
 cleanup and identity reuse (module 05 data sources)."""
+from test_runtime_v3_s import source_policy
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -25,8 +26,8 @@ def _file(tmp_path, fmt, names_bodies, options=None):
         paths.append(str(path))
     plan = FileSource(fmt, tuple(paths), options or {})
     store = FakeStore()
-    snapshot = source.snapshot_source(plan, action=NS(action_id='action'), store=store, bounds=make_bounds())
-    splits = source.plan_source_splits(snapshot, plan, target_partitions=len(paths) or 1, bounds=make_bounds())
+    snapshot = source.snapshot_source(plan, action=NS(action_id='action'), store=store, bounds=make_bounds(), policy=source_policy())
+    splits = source.plan_source_splits(snapshot, plan, target_partitions=len(paths) or 1, bounds=make_bounds(), required_domain='test-source-domain')
     services = make_services(store, plan, snapshot.source_id)
     return plan, snapshot, splits, services, paths
 
@@ -53,7 +54,7 @@ def test_control_integer_advance_past_bound_is_budget_without_overflow():
 def _range(count=3):
     plan = RangeSource(count)
     store = FakeStore()
-    snapshot = source.snapshot_source(plan, action=NS(action_id='action'), store=store, bounds=make_bounds())
+    snapshot = source.snapshot_source(plan, action=NS(action_id='action'), store=store, bounds=make_bounds(), policy=source_policy())
     split = first_split(snapshot, plan)
     return plan, snapshot, split, make_services(store, plan, snapshot.source_id)
 
@@ -73,7 +74,7 @@ def test_restored_cursor_with_illegal_counter_is_incompatible_history():
 
 def test_range_bool_count_is_rejected_not_coerced():
     with pytest.raises(DataflowError):
-        source.snapshot_source(RangeSource(True), action=NS(action_id='a'), store=FakeStore(), bounds=make_bounds())
+        source.snapshot_source(RangeSource(True), action=NS(action_id='a'), store=FakeStore(), bounds=make_bounds(), policy=source_policy())
 
 
 def test_range_advance_at_bound_fails_before_row_or_state_moves():
@@ -91,7 +92,7 @@ def test_items_advance_proves_increment_before_reading():
     from demiflow.data.sources import ItemsSource
     plan = ItemsSource([{'a': 1}, {'a': 2}])
     store = FakeStore()
-    snapshot = source.snapshot_source(plan, action=NS(action_id='action'), store=store, bounds=make_bounds())
+    snapshot = source.snapshot_source(plan, action=NS(action_id='action'), store=store, bounds=make_bounds(), policy=source_policy())
     split = first_split(snapshot, plan)
     reader = source.open_source_reader(snapshot, split, cursor=None, services=make_services(store, plan, snapshot.source_id))
     reader._index, reader._end = CONTROL_INT_MAX, CONTROL_INT_MAX + 5
@@ -341,4 +342,4 @@ def test_target_partitions_must_be_strict_positive_int():
     plan, snapshot, split, services = _range()
     for target in (True, 0, -1, 1.0):
         with pytest.raises(DataflowError):
-            source.plan_source_splits(snapshot, plan, target_partitions=target, bounds=make_bounds())
+            source.plan_source_splits(snapshot, plan, target_partitions=target, bounds=make_bounds(), required_domain='test-source-domain')

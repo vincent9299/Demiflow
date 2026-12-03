@@ -335,15 +335,18 @@ def test_native_state_atomic_double_hold_transfers_p_without_double_charge(tmp_p
         purpose = DriverArtifactPort(service._action, bounds=service._bounds).for_checkpoint(cut_key).checkpoint_context()
         value = {'original': 'x' * 500}
         raw = document(value)
-        assert journal.storage_usage() == 4096
+        assert journal.storage_usage() == 0
+        assert journal.storage_admission_usage() == 4096
         saved = StateArtifacts(run, checkpoint=purpose).put('state', value)
-        assert journal.storage_usage() == 4096
+        assert journal.storage_usage() == len(raw)
+        assert journal.storage_admission_usage() == 4096
         assert _amounts(journal)[1][cut_key] == 4096 - len(raw)
         with journal._connection() as db:
             assert db.execute('SELECT bytes,checkpoint_cut_key FROM runtime_artifacts WHERE path=?', (saved['path'],)).fetchone() == (len(raw), cut_key)
             assert db.execute("SELECT 1 FROM runtime_artifacts WHERE path LIKE '%.staging'").fetchone() is None
         assert StateArtifacts(run, checkpoint=purpose).put('state', value) == saved
-        assert journal.storage_usage() == 4096
+        assert journal.storage_usage() == len(raw)
+        assert journal.storage_admission_usage() == 4096
         journal.close_checkpoint_storage(service._fence, cut_key=cut_key, bounds=service._bounds)
         assert journal.storage_usage() == len(raw)
         assert StateArtifacts(run).read(saved) == value
@@ -365,7 +368,8 @@ def test_native_state_never_writes_when_p_cannot_cover_atomic_double_hold(tmp_pa
         purpose = DriverArtifactPort(service._action, bounds=service._bounds).for_checkpoint(cut_key).checkpoint_context()
         with pytest.raises(ExecutionBudgetExceeded, match='atomic state'):
             StateArtifacts(run, checkpoint=purpose).put('state', {'value': 'x' * 400})
-        assert journal.storage_usage() == 600 and _amounts(journal)[1][cut_key] == 600
+        assert journal.storage_usage() == 0
+        assert journal.storage_admission_usage() == 600 and _amounts(journal)[1][cut_key] == 600
         assert not list((run.directory / 'state').glob('*.json'))
         with journal._connection() as db:
             assert db.execute('SELECT count(*) FROM runtime_artifacts').fetchone() == (0,)

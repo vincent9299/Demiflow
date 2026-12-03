@@ -141,9 +141,15 @@ def local_object_uri(ref, *, root, relocations=(), layout='path'):
 
 class ReadLocalObject:
     """Native row reader; null references propagate without opening files."""
-    def __init__(self, **arguments):
+    def __init__(self, *, store=None, **arguments):
         from .collect.flow_contract import normalize_object
         self.arguments = normalize_object(arguments)
+        self.store = store
+        self._external_make_reference = None
+        self._external_check_stop = None
+        if store is not None:
+            local_content_declaration(store, self.arguments)
+
 
     def snapshot_state(self):
         return {}
@@ -154,15 +160,108 @@ class ReadLocalObject:
     def __call__(self, row):
         from .collect.flow_contract import row_result
         a = self.arguments
+        if self.store is not None and self._external_make_reference is None:
+            from .execution.contracts.dataflow_errors import DataflowError
+            raise DataflowError('FENCED', 'External object reader has no original provider binding')
         ref = row[a['reference']]
         if ref is None:
             return row_result(row, a, None)
         try:
             uri = local_object_uri(ref, root=a['root'], relocations=a['relocations'], layout=a['layout'])
-            raw = read_local_object(uri, ref['sha256'], root=a['root'], max_bytes=a['max_bytes'])
+            if self.store is None:
+                raw = read_local_object(uri, ref['sha256'], root=a['root'], max_bytes=a['max_bytes'])
+            else:
+                # Exact storage path only: no managed namespace or URI alias is
+                # silently promoted to persistent external content authority.
+                object_ref = LocalObjectStore.reference(self.store, ref['sha256'])
+                if uri != object_ref.uri or ref['uri'] != uri:
+                    raise ValueError('External object differs from the sealed store path')
+                raw = _read_bound_local_object(object_ref, root=a['root'],
+                    max_bytes=a['max_bytes'], check_stop=self._external_check_stop)
         except (OSError, ValueError, TypeError, KeyError) as error:
             return row_result(row, a, None, error)
+        if self.store is not None:
+            from .execution.operator_bindings.material_result import add_material
+            # Provider proof/inspection failures remain platform failures. They
+            # are never downgraded into the optional business error column.
+            add_material(self._external_make_reference(object_ref, len(raw)))
         return row_result(row, a, raw)
+
+
+def local_content_declaration(store, arguments):
+    """Passive exact native identity; no filesystem access or caller hooks."""
+    from .execution.contracts.recovery_contract import identifier
+    if type(store) is not LocalObjectStore:
+        raise TypeError('External object reads require an exact LocalObjectStore')
+    path_type = type(Path('/'))
+    if (type(store.directory) is not path_type or type(store._domain_read_directory) is not path_type
+            or store.directory != store._domain_read_directory):
+        raise ValueError('External store requires its original physical directory')
+    if (store.read_domain not in ('host', 'shared') or type(store.read_domain) is not str
+            or (store.read_domain == 'host' and store.domain_id is not None)):
+        raise ValueError('External store has no closed read domain')
+    if store.read_domain == 'shared':
+        identifier(store.domain_id)
+    identifier(store.store_id)
+    identity = LocalObjectStore.recovery_identity(store)
+    if (arguments['root'] != identity['directory'] or arguments['relocations']
+            or arguments['layout'] != 'sha256_prefix2'):
+        raise ValueError('External reader must use the exact store root and hash layout without relocations')
+    return validate_external_content_declaration({'provider': 'local_sha256_v1',
+        'store_identity': identity, 'retention': 'provider_persistent'})
+
+
+def validate_external_content_declaration(value):
+    """Validate/freeze the closed passive envelope without opening its root."""
+    from types import MappingProxyType
+    from .collect.flow_contract import local_object_location
+    from .execution.contracts.recovery_contract import identifier
+    if (type(value) not in (dict, MappingProxyType)
+            or set(value) != {'provider', 'store_identity', 'retention'}
+            or value['provider'] != 'local_sha256_v1' or value['retention'] != 'provider_persistent'):
+        raise ValueError('Unknown external content declaration')
+    identity = value['store_identity']
+    if (type(identity) not in (dict, MappingProxyType)
+            or set(identity) != {'directory', 'read_domain', 'domain_id', 'store_id', 'layout'}
+            or identity['layout'] != 'sha256_prefix2'
+            or type(identity['read_domain']) is not str or identity['read_domain'] not in ('host', 'shared')):
+        raise ValueError('External content requires an exact local store identity')
+    local_object_location(identity['directory'], (), identity['layout'])
+    identifier(identity['store_id'])
+    if identity['read_domain'] == 'shared':
+        identifier(identity['domain_id'])
+    elif identity['domain_id'] is not None:
+        raise ValueError('Host external domain identity comes from its original provider')
+    return MappingProxyType({'provider': value['provider'],
+        'store_identity': MappingProxyType(dict(identity)), 'retention': value['retention']})
+
+
+def _read_bound_local_object(ref, *, root, max_bytes, check_stop):
+    """One bounded body and its return copy, under the original work stop."""
+    check_stop()
+    with _local_object_reader(ref.uri, root=root, max_bytes=max_bytes) as source:
+        size = os.fstat(source.fileno()).st_size
+        body = bytearray(size)
+        view = memoryview(body)
+        digest, offset = hashlib.sha256(), 0
+        try:
+            while offset < size:
+                check_stop()
+                part = view[offset:min(size, offset + 65536)]
+                count = source.readinto(part)
+                if not count:
+                    raise ValueError('External object was truncated during read')
+                digest.update(part[:count])
+                offset += count
+            check_stop()
+            if source.read(1):
+                raise ValueError('External object grew during read')
+        finally:
+            view.release()
+    if digest.hexdigest() != ref.sha256:
+        raise ValueError('External object SHA256 mismatch')
+    check_stop()
+    return bytes(body)
 
 
 @contextmanager

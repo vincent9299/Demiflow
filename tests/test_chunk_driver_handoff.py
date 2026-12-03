@@ -99,10 +99,31 @@ def test_two_chunks_reuse_original_workers_without_returning_domain_W(tmp_path, 
                    for entry in deliveries)
 
 
+def capture_component(execution, monkeypatch, work_ids):
+    """Exercise real driver registration/savers, stopping before publication."""
+    # These component tests inspect actual native P/local material. They make
+    # no global boundary/receipt claim and do not fabricate worker save events.
+    monkeypatch.setattr(execution, '_start_publication', lambda: None)
+    execution.request_checkpoint()
+    deadline = time.monotonic() + 12
+    saved = {}
+    while time.monotonic() < deadline:
+        execution.pump(deadline_ms=10)
+        saved = {value.work_id: value for value in execution._contributions.values()
+                 if value.work_id in work_ids}
+        if set(saved) == set(work_ids) and execution._completed_save is None:
+            break
+    assert set(saved) == set(work_ids)
+    capture = execution._capture_round
+    assert capture is not None and all(key in capture.saved for key in work_ids)
+    assert all(value.cut_id == capture.cut.cut_id for value in saved.values())
+    assert execution._publication_future is None
+    return capture, saved
+
+
 @pytest.mark.parametrize("mode", ["thread", "process"])
 def test_private_source_saver_retains_accepted_body_under_real_capture_p(tmp_path, monkeypatch, mode):
     """Actual source/capture/P path; this is not a complete global C5 commit."""
-    from demiflow.execution.contracts.checkpoint_control import checkpoint_capture_command, decode_checkpoint_saved
     from demiflow.execution.contracts.local_boundary import decode_local_boundary
     candidate_compile(monkeypatch)
     with prepared(tmp_path, data.range(256).select_columns(['id']),
@@ -116,35 +137,8 @@ def test_private_source_saver_retains_accepted_body_under_real_capture_p(tmp_pat
             ex.pump(deadline_ms=10)
         assert len(state['completed']) == cp.max_pending_chunks
         source = next(work for work in ex._works.values() if work.source_split_ids)
-        owner = ex._phase_work_assignments[source.work_id]
-        works = {key: ex._works[key] for key in ex._phase_work_assignments}
-        request = ex._checkpoint.begin(final=False, work_specs=works,
-            work_assignments=dict(ex._phase_work_assignments), completed_work={}, chunk_frontiers={},
-            handoff_completions={}, logical_units=((source.stage_id, source.partition_id),),
-            checkpoint_storage_bytes=ex._physical.checkpoint_storage_bytes)
-        registration = ex._checkpoint.register_capture(request.cut_id,
-            logical_unit=(source.stage_id, source.partition_id), works={source.work_id: source},
-            assignments={source.work_id: owner}, completed={})
-        events = []
-        original = ex._handle_event
-        def observe(event):
-            if event.kind.startswith('checkpoint_') and event.work_id == source.work_id:
-                events.append(event)
-                if event.kind == 'checkpoint_captured':
-                    ex._checkpoint.observe_captured(event)
-                elif event.kind == 'checkpoint_saved':
-                    value = decode_checkpoint_saved(event, bounds=ex._bounds)
-                    ex._checkpoint.contribute_saved(registration.capture_id, value, event=event)
-                return
-            return original(event)
-        monkeypatch.setattr(ex, '_handle_event', observe)
-        ex._endpoints[owner[0]].request_capture(checkpoint_capture_command(request,
-            capture_id=registration.capture_id, role='business', work_id=source.work_id,
-            assignment_epoch=owner[2], deadline_ms=5000, gap_binding=None, bounds=ex._bounds))
-        deadline = time.monotonic() + 8
-        while not any(event.kind == 'checkpoint_saved' for event in events) and time.monotonic() < deadline:
-            ex.pump(deadline_ms=10)
-        saved, = [decode_checkpoint_saved(event, bounds=ex._bounds) for event in events if event.kind == 'checkpoint_saved']
+        capture, contributions = capture_component(ex, monkeypatch, {source.work_id})
+        saved = contributions[source.work_id]
         raw = b''.join(ex._store.read(saved.local_boundary_ref, max_bytes=ex._bounds.max_control_bytes))
         local = decode_local_boundary(raw, bounds=ex._bounds)
         assert len(local['chunk_state']['retained_chunks']) == cp.max_pending_chunks
@@ -152,12 +146,10 @@ def test_private_source_saver_retains_accepted_body_under_real_capture_p(tmp_pat
         assert state['released_position'] == (0, 0) and not state['finished']
         assert not ex._exchange.can_cut(domain_id=cp.domain_id, position=(0, 0))
         assert saved.sources[0].next_sequence > 0
-        ex._checkpoint.abort_pending(request, reason='component saved under original P; no global commit')
 
 
 @pytest.mark.parametrize('completed_prefix', [False, True])
 def test_private_active_compute_saves_its_own_nonzero_input_and_partial_output(tmp_path, monkeypatch, completed_prefix):
-    from demiflow.execution.contracts.checkpoint_control import checkpoint_capture_command, decode_checkpoint_saved
     from demiflow.execution.contracts.local_boundary import decode_local_boundary
     candidate_compile(monkeypatch)
     from demiflow.execution.worker.chunk_input import ChunkInput
@@ -187,40 +179,12 @@ def test_private_active_compute_saves_its_own_nonzero_input_and_partial_output(t
             ex.pump(deadline_ms=10)
             target = ex._works.get(paused[0]) if paused else None
         assert target is not None
-        owner = ex._phase_work_assignments[target.work_id]
-        works = {key: ex._works[key] for key in ex._phase_work_assignments}
         done = {key: item['completion'] for key, item in ex._pending_completions.items()
                 if item['released'] and item['completion'].stage_id == target.stage_id}
         unit_ids = {target.work_id, *done}
-        request = ex._checkpoint.begin(final=False, work_specs=works,
-            work_assignments=dict(ex._phase_work_assignments), completed_work={}, chunk_frontiers={},
-            handoff_completions=done, logical_units=((target.stage_id, target.partition_id),),
-            checkpoint_storage_bytes=ex._physical.checkpoint_storage_bytes)
-        registration = ex._checkpoint.register_capture(request.cut_id,
-            logical_unit=(target.stage_id, target.partition_id), works={key: works[key] for key in unit_ids},
-            assignments={key: ex._phase_work_assignments[key] for key in unit_ids}, completed=done)
-        events = []
-        original = ex._handle_event
-        def observe(event):
-            if event.kind.startswith('checkpoint_') and event.work_id in unit_ids:
-                events.append(event)
-                if event.kind == 'checkpoint_captured':
-                    ex._checkpoint.observe_captured(event)
-                elif event.kind == 'checkpoint_saved':
-                    value = decode_checkpoint_saved(event, bounds=ex._bounds)
-                    ex._checkpoint.contribute_saved(registration.capture_id, value, event=event)
-                return
-            return original(event)
-        monkeypatch.setattr(ex, '_handle_event', observe)
-        ex._endpoints[owner[0]].request_capture(checkpoint_capture_command(request,
-            capture_id=registration.capture_id, role='business', work_id=target.work_id,
-            assignment_epoch=owner[2], deadline_ms=5000, gap_binding=None, bounds=ex._bounds))
-        deadline = time.monotonic() + 8
-        while sum(event.kind == 'checkpoint_saved' for event in events) < len(unit_ids) and time.monotonic() < deadline:
-            ex.pump(deadline_ms=10)
-        assert {event.work_id for event in events if event.kind == 'checkpoint_saved'} == unit_ids
-        saved, = [decode_checkpoint_saved(event, bounds=ex._bounds) for event in events
-                  if event.kind == 'checkpoint_saved' and event.work_id == target.work_id]
+        capture, contributions = capture_component(ex, monkeypatch, unit_ids)
+        saved = contributions[target.work_id]
+        assert set(capture.registrations[target.work_id].work_ids) == unit_ids
         local = decode_local_boundary(b''.join(ex._store.read(saved.local_boundary_ref,
             max_bytes=ex._bounds.max_control_bytes)), bounds=ex._bounds)
         progress = local['chunk_state']['processed_input']['frame_position']
@@ -229,12 +193,10 @@ def test_private_active_compute_saves_its_own_nonzero_input_and_partial_output(t
         assert local['chunk_state']['output']['rows'] == progress
         assert not local['chunk_state']['retained_chunks']
         assert ex._chunk_domains[cp.domain_id]['released_position'] == (0, 0)
-        ex._checkpoint.abort_pending(request, reason='active component saved; no global commit')
 
 
 @pytest.mark.parametrize('mode', ['thread', 'process'])
-def test_reused_worker_saves_two_original_completed_outputs_in_one_capture(tmp_path, monkeypatch, mode):
-    from demiflow.execution.contracts.checkpoint_control import checkpoint_capture_command, decode_checkpoint_saved
+def test_driver_saves_two_original_completed_outputs_after_worker_reuse(tmp_path, monkeypatch, mode):
     from demiflow.execution.contracts.local_boundary import decode_local_boundary
     from demiflow.execution.contracts.dataflow_codec import wire_digest
     candidate_compile(monkeypatch)
@@ -255,52 +217,20 @@ def test_reused_worker_saves_two_original_completed_outputs_in_one_capture(tmp_p
                 break
         assert len(done) == cp.max_pending_chunks
         target = min((ex._works[key] for key in done), key=lambda work: work.chunk.chunk_ordinal)
-        owner = ex._phase_work_assignments[target.work_id]
-        works = {key: ex._works[key] for key in ex._phase_work_assignments}
-        request = ex._checkpoint.begin(final=False, work_specs=works,
-            work_assignments=dict(ex._phase_work_assignments), completed_work={}, chunk_frontiers={},
-            handoff_completions=done, logical_units=((target.stage_id, target.partition_id),),
-            checkpoint_storage_bytes=ex._physical.checkpoint_storage_bytes)
-        registration = ex._checkpoint.register_capture(request.cut_id,
-            logical_unit=(target.stage_id, target.partition_id), works={key: works[key] for key in done},
-            assignments={key: ex._phase_work_assignments[key] for key in done}, completed=done)
+        works = {key: ex._works[key] for key in done}
+        capture, contributions = capture_component(ex, monkeypatch, set(done))
+        registration = capture.registrations[target.work_id]
+        request = capture.cut
         if mode == 'thread':
             from dataclasses import replace
-            from demiflow.execution.worker.chunk_completed_capture import capture_completed
-            from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_capture_command
             from demiflow.execution.contracts.dataflow_errors import DataflowError
-            endpoint = ex._endpoints[owner[0]]
-            executor = endpoint._connector._host(owner[0])._runtime._v3_executor
             channel, output = next(iter(done[target.work_id].channels.items()))
             invalid = replace(done[target.work_id], channels={channel: dict(output,
                 root_ref=replace(output['root_ref'], block_id='f' * 64))})
-            changed = replace(request, handoff_completions={**done, target.work_id: invalid})
-            command = checkpoint_capture_command(changed, capture_id=registration.capture_id, role='business',
-                work_id=target.work_id, assignment_epoch=owner[2], deadline_ms=5000, gap_binding=None, bounds=ex._bounds)
             with pytest.raises(DataflowError, match='FENCED'):
-                capture_completed(executor, decode_checkpoint_capture_command(command, bounds=ex._bounds),
-                                  deadline=time.monotonic() + 5)
-            assert not executor._frame_workspace.save_occupied
-        events = []
-        original = ex._handle_event
-        def observe(event):
-            if event.kind.startswith('checkpoint_') and event.work_id in done:
-                events.append(event)
-                if event.kind == 'checkpoint_captured':
-                    ex._checkpoint.observe_captured(event)
-                elif event.kind == 'checkpoint_saved':
-                    value = decode_checkpoint_saved(event, bounds=ex._bounds)
-                    ex._checkpoint.contribute_saved(registration.capture_id, value, event=event)
-                return
-            return original(event)
-        monkeypatch.setattr(ex, '_handle_event', observe)
-        ex._endpoints[owner[0]].request_capture(checkpoint_capture_command(request,
-            capture_id=registration.capture_id, role='business', work_id=target.work_id,
-            assignment_epoch=owner[2], deadline_ms=5000, gap_binding=None, bounds=ex._bounds))
-        deadline = time.monotonic() + 8
-        while sum(event.kind == 'checkpoint_saved' for event in events) < len(done) and time.monotonic() < deadline:
-            ex.pump(deadline_ms=10)
-        saved = [decode_checkpoint_saved(event, bounds=ex._bounds) for event in events if event.kind == 'checkpoint_saved']
+                ex._start_completed_save(registration, invalid)
+            assert ex._completed_save is None
+        saved = tuple(contributions.values())
         assert {value.work_id for value in saved} == set(done)
         for value in saved:
             local = decode_local_boundary(b''.join(ex._store.read(value.local_boundary_ref,
@@ -320,4 +250,3 @@ def test_reused_worker_saves_two_original_completed_outputs_in_one_capture(tmp_p
         assert len(ex._checkpoint._pending[request.cut_id].saved_captures[registration.capture_id]) == len(done)
         assert state['released_position'] == (0, 0) and not state['finished']
         assert not ex._exchange.can_cut(domain_id=cp.domain_id, position=(0, 0))
-        ex._checkpoint.abort_pending(request, reason='completed-only real material component; not global commit')

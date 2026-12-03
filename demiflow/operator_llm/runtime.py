@@ -1,6 +1,7 @@
 """Operator LLM call coordination and backend-neutral row lowering."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
@@ -313,6 +314,7 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
         self._service = service
         self._service_owner = None
         self._service_owners = {}
+        self._close_task = None
         self.request_gate = None
         self.token_budget = None
         self.concurrency = 1
@@ -490,27 +492,52 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                 raise
 
     async def aclose(self):
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_resources())
+        task, cancelled = self._close_task, None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = cancelled or error
+            except BaseException:
+                break
+        try:
+            task.result()
+        except BaseException:
+            if self._close_task is task:
+                self._close_task = None
+            raise
+        if cancelled is not None:
+            raise cancelled
+
+    async def _close_resources(self):
         from .response_records import drain_records
         recovery = getattr(self, 'native_recovery', None)
         record_failure = await drain_records(recovery.journal if recovery is not None else None)
-        clients, self._clients = self._clients, {}
-        owner, self._service_owner = self._service_owner, None
-        owners, self._service_owners = self._service_owners, {}
         errors = [] if record_failure is None else [record_failure]
-        for client in clients.values():
+        for model, client in tuple(self._clients.items()):
             try:
                 await client.aclose()
             except BaseException as exc:
                 errors.append(exc)
+            else:
+                del self._clients[model]
         # Structural leases need not be hashable.
         seen=set()
-        for resource in [*owners.values(), *([owner] if owner is not None else [])]:
+        for resource in [*self._service_owners.values(), *([self._service_owner] if self._service_owner is not None else [])]:
             if id(resource) in seen: continue
             seen.add(id(resource))
             try: await resource.aclose()
             except BaseException as exc: errors.append(exc)
+            else:
+                self._service_owners = {model: owner for model, owner in self._service_owners.items()
+                                       if owner is not resource}
+                if self._service_owner is resource:
+                    self._service_owner = None
         if not errors and self._request_sender is not None:
             await self._request_sender.close()
+            self._request_sender = None
         if errors: raise errors[0]
 
 
