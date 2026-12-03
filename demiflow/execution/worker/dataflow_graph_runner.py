@@ -174,6 +174,8 @@ class _DeliveryContinuation:
                 primary.add_note(f'Original delivery cleanup remains pending: {cleanup!r}')
         if primary is not None:
             raise primary
+        if getattr(self.runner, '_active_graph', None) is not None:
+            raise DataflowError('CAPACITY_PENDING', 'Original graph still owns this delivery reservation')
         if self.reservations is not None:
             for value in self.reservations:
                 value.release()
@@ -338,6 +340,8 @@ class _KernelContinuation:
             raise failures[0]
         if failures:
             raise BaseExceptionGroup('Original kernel iteration has not closed', failures)
+        if getattr(self.runner, '_active_graph', None) is not None:
+            raise DataflowError('CAPACITY_PENDING', 'Original graph still owns this kernel reservation')
         if self.reservation is not None:
             if self.port is None and self.kernel._batch_ordinal == self.ordinal:
                 self.runner._checkpoint_window.undo_empty(self.reservation)
@@ -1988,6 +1992,8 @@ class WorkerGraphRunner:
         if getattr(self, '_active_delivery', None) is not None:
             processed = self._advance_delivery(max_records=max_records, deadline=deadline)
             return WorkerStep(processed, not bool(processed), False, ())
+        if getattr(self, '_active_graph', None) is not None:
+            raise DataflowError('CAPACITY_PENDING', 'Failed original graph still requires cleanup')
         def remaining():
             return processed < max_records and time.monotonic() < deadline
         # These bodies were published before the pause. Keep their producer

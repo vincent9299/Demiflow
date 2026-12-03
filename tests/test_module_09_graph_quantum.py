@@ -150,6 +150,14 @@ def test_failed_nested_result_close_preserves_real_frame_until_cleanup_retry(tmp
         consumer.worker.step(max_records=1, deadline_ms=50)
         graph = runner._active_graph
         frame = graph.frames[0]
+        delivery_owner = runner._active_delivery
+        original_reservations, released = delivery_owner.reservations, []
+        from types import SimpleNamespace
+        def release():
+            for value in original_reservations or ():
+                value.release()
+            released.append(True)
+        delivery_owner.reservations = (SimpleNamespace(release=release),)
         original, allow = frame.raw, [False]
         class Pending:
             def close(self):
@@ -162,9 +170,13 @@ def test_failed_nested_result_close_preserves_real_frame_until_cleanup_retry(tmp
         assert caught.value is primary and primary.__notes__
         assert runner._active_graph is graph and graph.frames == [frame]
         assert frame.raw is not None and frame.record is not None
+        with pytest.raises(DataflowError, match='graph still owns this delivery'):
+            delivery_owner.close()
+        assert not released and not delivery_owner.closed
         allow[0] = True
         runner.close()
         assert graph.closed and not graph.frames and frame.raw is frame.record is None
+        assert released == [True] and delivery_owner.closed
 
 
 def test_actual_nested_next_respects_the_remaining_deadline(tmp_path, monkeypatch):
