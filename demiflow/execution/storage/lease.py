@@ -68,6 +68,71 @@ def validate_reclamation_binding(binding, *, store_id):
         raise DataflowError('INVALID_CONTRACT', 'Invalid artifact reclamation binding') from exc
 
 
+@contextmanager
+def collector_domain(journal, *, store_id, bounds, deadline,
+                     action_id=None, allocation_scope_id=None):
+    """Hold the actual root after authenticating its original host observation.
+
+    The journal selects the original action's fact; 08 observes this process's
+    real host. Neither a declaration nor a caller-supplied DomainProof grants
+    physical access. The original publication transaction must still validate
+    its own scope and fact before any deletion or refund.
+    """
+    import math
+    from contextlib import closing
+    from ..contracts.dataflow import ArtifactRef, Bounds
+    from ..contracts.dataflow_codec import decode_wire_document
+    from ..contracts.errors import UnprovenGC
+    from ..contracts.record_codec import admit_workspace
+    from ..contracts.recovery_contract import identity
+    from ..hosts.store_capabilities import collector_host_id
+    from .objects import readonly_run_store
+
+    if (type(bounds) is not Bounds or type(deadline) not in (float, int)
+            or not math.isfinite(deadline) or deadline <= 0
+            or (action_id is None) == (allocation_scope_id is None)):
+        raise DataflowError('INVALID_CONTRACT', 'Collector requires original bounds, deadline and action or scope')
+
+    def check_time():
+        if time.monotonic() >= deadline:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Collector exhausted its original maintenance deadline')
+
+    check_time()
+    with closing(readonly_run_store(journal.directory, store_id=store_id, bounds=bounds)) as store:
+        binding = store.reclamation_binding
+        if binding is None:
+            raise UnprovenGC('Collector lacks an original reclamation binding')
+        original = binding['root_identity']['root_v2']
+        host = collector_host_id(binding, deadline=deadline)
+        maximum = min(65536, bounds.max_control_bytes, bounds.max_resident_bytes // 32)
+        # The SQL query caps bytes before decode; retain room for its validated
+        # source fact, typed proof and original bounded challenge read together.
+        admit_workspace(16 * maximum + 4096, bounds)
+        fact = journal.artifact_domain_proof(store_id=store_id, host_id=host,
+            action_id=action_id, allocation_scope_id=allocation_scope_id, max_bytes=maximum)
+        check_time()
+        challenge = ArtifactRef(**fact['challenge_ref'])
+        proof = decode_wire_document(fact['proof'], type_name='DomainProof', bounds=bounds)
+        if (not proof.durable or not proof.online_reclamation
+                or (proof.host_id, proof.store_id, proof.challenge_digest) != (host, store_id, challenge.digest)
+                or (challenge.store_id, challenge.key, challenge.size_bytes, challenge.media_type)
+                != (store_id, challenge.digest, 32, 'application/octet-stream')
+                or proof.namespace_digest != identity([store_id, list(original)])
+                or validate_reclamation_binding(dict(reclamation_protocol=proof.reclamation_protocol,
+                    root_identity=proof.root_identity, capability_digest=proof.capability_digest),
+                    store_id=store_id) != binding):
+            raise UnprovenGC('Collector proof differs from its original root and capability')
+        with store.file_slots(1), shared_access(store.root, original, require_protocol=True) as lease:
+            # read() holds the actual challenge object SH and validates all its
+            # bytes. The root's nonce/identity remains locked through the caller.
+            with closing(store.read(challenge, max_bytes=32, chunk_bytes=32)) as chunks:
+                for _ in chunks:
+                    check_time()
+            lease.check()
+            check_time()
+            yield store, binding, host
+
+
 class ObjectFileLease:
     """Lock the actual content descriptor, independent of the run-wide lease.
 
