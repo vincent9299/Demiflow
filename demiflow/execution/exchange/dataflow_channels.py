@@ -365,18 +365,21 @@ def _route_targets(record, *, spec, ordinal, window, producer_partition=None):
             _fail("INVALID_CONTRACT", "hash routing needs declared keys")
         if record.inline is None:
             _fail("INVALID_CONTRACT", "hash routing needs inline key values")
-        # A missing declared business column is a KeyError, just as it is in
-        # the join/reducer kernel; it is not a malformed channel contract.
-        values = [record.inline[key] for key in spec.keys]
-        _validate_tree(values, max_bytes=window)
         distribution = spec.distribution
         if distribution is not None and distribution.key_encoding_version == 'relational-key-v1':
+            from demiflow.operators.relational import group_key_row
             from demiflow.execution.contracts.relational_keys import group_key
             from demiflow.execution.contracts.dataflow import thaw_record_value
-            keys = {key: thaw_record_value(record.inline[key]) for key in spec.keys}
+            selected = group_key_row(record.inline, spec.keys)
+            _validate_tree(list(selected.values()), max_bytes=window)
+            keys = {key: thaw_record_value(selected[key]) for key in spec.keys}
             raw = group_key(keys, spec.keys).encode('utf-8')
             digest = hashlib.sha256(raw).digest()
         else:
+            # The typed-record distribution retains its original strict
+            # declared-column rule. Grouping's NULL policy belongs to 10.
+            values = [record.inline[key] for key in spec.keys]
+            _validate_tree(values, max_bytes=window)
             raw = _codec_dumps([_encode_value(value) for value in values])
             digest = hashlib.sha256(RECORD_ENCODING.encode("utf-8") + b"\x00" + raw).digest()
         targets = (consumers[int.from_bytes(digest[:8], "big") % len(consumers)],)
@@ -1542,7 +1545,7 @@ class _RepartitionIterator:
             return consumers[self._ordinal % count]
         if self._routing == "hash":
             row = self._read_row(record)
-            from demiflow.execution.contracts.relational_keys import group_key as _group_key
+            from demiflow.operators.relational import group_key as _group_key
 
             key = _group_key(row, tuple(self._exchange.keys))
             digest = hashlib.sha256(key.encode("utf-8")).digest()
