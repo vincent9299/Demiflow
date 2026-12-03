@@ -104,3 +104,37 @@ def test_local_v4_boundary_keeps_only_original_typed_source_material(tmp_path):
         assert _Trace(run.journal, store._bounds, typed_roots=True).walk(roots=(ref,)) == {
             (member.store_id, member.digest) for member in (ref, lease)}
         store.close()
+
+
+def test_original_literal_source_producer_has_only_its_declared_data_root(tmp_path):
+    from demiflow import data
+    from demiflow.execution.sources.literal_source import LiteralSourceReference, items_fingerprint, stage_literal
+    with store_fixture(tmp_path) as (run, store, _):
+        business = put(store, b'ordinary source row reference lookalike')
+        source = data.from_items([{'nested': asdict(business)}])._source
+        digest, _ = items_fingerprint(source.handle)
+        ref = stage_literal(source, LiteralSourceReference(source.handle.row_count, digest, kind='materialized'),
+                            source_id=identity(['literal-source', digest]), store=store, bounds=store._bounds)
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        members = trace.walk(roots=(ref,))
+        assert (ref.store_id, ref.digest) in members
+        assert (business.store_id, business.digest) not in members
+        assert len(members) == 3  # Original manifest, terminal index and record leaf.
+
+
+def test_original_file_manifest_paths_never_declare_material_roots(tmp_path):
+    import pytest
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with store_fixture(tmp_path) as (run, store, _):
+        business = put(store, b'not a source artifact root')
+        value = {'files': [dict(path=json.dumps(asdict(business)), size=1,
+                                sha256='a' * 64, mtime_ns=1, inode=1)]}
+        ref = put(store, json.dumps(value).encode(), 'application/vnd.demiflow.source-manifest.v3')
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        assert trace.walk(roots=(ref,)) == {(ref.store_id, ref.digest)}
+        for invalid in (dict(value, payload=asdict(business)),
+                        ['demiflow.kernel-state.v3', ['ref', asdict(business)]]):
+            trace = _Trace(run.journal, store._bounds, typed_roots=True)
+            with pytest.raises(DataflowError, match='unknown shape'):
+                trace.value(invalid, carrier=ref.media_type, store_id=store.store_id)
+            assert not trace.refs
