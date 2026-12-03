@@ -246,6 +246,14 @@ class RunJournal:
 
     @staticmethod
     def _initialize_connection(db):
+        # Birth is observed on the original connection, before schema creation.
+        # Eagerly create the otherwise lazy worker table only for that genuinely
+        # empty namespace. Reopening an old run must never turn an absent table
+        # into evidence that no original worker responsibility existed.
+        born_empty = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone() is None
+        if born_empty:
+            db.execute('CREATE TABLE runtime_worker_bindings ('
+                       'allocation_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, document TEXT NOT NULL)')
         db.execute('PRAGMA synchronous=FULL')
         db.execute('PRAGMA cache_size=-2048')
         db.execute('PRAGMA temp_store=MEMORY')
@@ -1565,6 +1573,17 @@ class RunJournal:
         """Read the native action and all original child commit identities."""
         from .run_reader import native_recovery_ids
         return native_recovery_ids(self, fence, bounds=bounds, parent_action_id=action_id)
+
+    def native_recovery_commit_scope(self, fence, scope_id, *, bounds):
+        """Read the exact original action or child declaration for recovery.
+
+        The bounded result carries ``scope_id``, ``parent_action_id`` (None for
+        an original action), and its own ``declaration``. Missing, ambiguous or
+        orphaned identities are errors; no declaration is inherited or invented.
+        This passive fact grants neither publication nor a source window.
+        """
+        from .run_reader import native_recovery_commit_scope
+        return native_recovery_commit_scope(self, fence, scope_id, bounds=bounds)
 
     def native_recovery_material_page(self, fence, *, kind, bounds, after=(), limit=32):
         """Read original custody facts without inferring their recovery disposition."""

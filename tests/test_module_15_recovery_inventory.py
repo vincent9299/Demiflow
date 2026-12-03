@@ -74,7 +74,7 @@ def test_material_pages_preserve_unassociated_holds_and_released_dependencies(tm
         assert direct['worker_origin'] == origin and direct['direct'] == 1
         assert json.loads(rows[inherited]['root_document'])['digest'] == body.digest
         workers = journal.native_recovery_material_page('fence', kind='workers', bounds=bounds)
-        assert workers['available'] is False and workers['missing_columns']
+        assert workers['available'] is True and workers['items'] == ()
         assert journal.path.read_bytes() == before
         with pytest.raises(ExecutionConflict):
             journal.native_recovery_material_page('old-fence', kind='owners', bounds=bounds)
@@ -129,3 +129,67 @@ def test_material_projection_reports_historical_column_gaps_and_closed_query_sha
             with pytest.raises(DataflowError) as error:
                 journal.native_recovery_material_page('fence', bounds=bounds, **args)
             assert error.value.code == 'INVALID_CONTRACT'
+
+
+def test_new_namespace_records_empty_worker_inventory_but_old_absence_stays_unknown(tmp_path):
+    from demiflow.execution.journal.run_journal import RunJournal
+    with stored(tmp_path) as (journal, _, bounds):
+        # Normal initialize/claim, including a new RunJournal instance, has an
+        # actual empty original table; no attempt/resuming flag is consulted.
+        reopened = RunJournal(tmp_path)
+        page = reopened.native_recovery_material_page('fence', kind='workers', bounds=bounds)
+        assert page == dict(available=True, missing_columns=(), items=(), next_after=None)
+        with journal.execution_guard('fence') as db:
+            db.execute('DROP TABLE runtime_worker_bindings')
+        # A writer reopen performs normal schema maintenance. It must not
+        # manufacture zero responsibilities for an old missing lazy table.
+        journal.bind_execution_action('fence', 'after-reopen', {})
+        page = reopened.native_recovery_material_page('fence', kind='workers', bounds=bounds)
+        assert page['available'] is False and page['missing_columns']
+
+
+def test_original_scope_declaration_retains_exact_child_and_parent(tmp_path):
+    with stored(tmp_path) as (journal, _, bounds):
+        declaration = {'schema': 'demiflow.write.v1', 'node_id': 'original-write', 'request': {'scope': 'whole'}}
+        journal.bind_commit_scope('fence', 'child', 'action', declaration)
+        before = journal.path.read_bytes()
+        assert journal.native_recovery_commit_scope('fence', 'child', bounds=bounds) == dict(
+            scope_id='child', parent_action_id='action', declaration=declaration)
+        assert journal.native_recovery_commit_scope('fence', 'action', bounds=bounds) == dict(
+            scope_id='action', parent_action_id=None, declaration={})
+        assert journal.path.read_bytes() == before
+        with pytest.raises(ExecutionConflict):
+            journal.native_recovery_commit_scope('stale', 'child', bounds=bounds)
+        with pytest.raises(DataflowError) as error:
+            journal.native_recovery_commit_scope('fence', 'absent', bounds=bounds)
+        assert error.value.code == 'INCOMPATIBLE_HISTORY'
+        with journal.execution_guard('fence') as db:
+            db.execute("UPDATE runtime_commit_scopes SET parent_action_id='absent'")
+        with pytest.raises(DataflowError) as error:
+            journal.native_recovery_commit_scope('fence', 'child', bounds=bounds)
+        assert error.value.code == 'CORRUPT_ARTIFACT'
+
+
+def test_scope_declaration_rejects_oversized_raw_before_fetch_and_aliases(tmp_path):
+    from contextlib import contextmanager
+    from unittest.mock import patch
+    with stored(tmp_path) as (journal, _, bounds):
+        journal.bind_commit_scope('fence', 'child', 'action', {})
+        with journal.execution_guard('fence') as db:
+            db.execute('UPDATE runtime_commit_scopes SET declaration=?', ('x' * 100000,))
+        read = journal._execution_read
+        @contextmanager
+        def checked(fence):
+            with read(fence) as db:
+                class Guarded:
+                    def execute(self, sql, *args):
+                        assert not sql.startswith('SELECT parent_action_id,declaration ')
+                        return db.execute(sql, *args)
+                yield Guarded()
+        with patch.object(journal, '_execution_read', checked), pytest.raises(DataflowError) as error:
+            journal.native_recovery_commit_scope('fence', 'child', bounds=bounds)
+        assert error.value.code == 'BUDGET_EXCEEDED'
+        journal.bind_execution_action('fence', 'child', {})
+        with pytest.raises(DataflowError) as error:
+            journal.native_recovery_commit_scope('fence', 'child', bounds=bounds)
+        assert error.value.code == 'CORRUPT_ARTIFACT'
