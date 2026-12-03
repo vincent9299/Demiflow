@@ -1093,7 +1093,21 @@ class _Trace:
                         (RECORD_FRAMES_MEDIA_TYPE, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, FINITE_RECORDS_MEDIA)):
                     from ..contracts.record_codec import (iter_record_dependencies, read_chunk_bytes, line_limit,
                                                            metadata_bytes, admit_workspace)
-                    resident = self.bounds.max_resident_bytes // 4
+                    single = media in _SINGLE_RECORD_MEDIA
+                    single_raw = None
+                    if single:
+                        single_raw = self.read_control_material(store, ref)
+                        value = self.decode(single_raw)
+                        # The original09 publisher before d7f14078 persisted
+                        # encode_document bytes directly. Its named media also
+                        # has historical encode_record frames; both remain
+                        # closed codec envelopes, never recursive business JSON.
+                        if type(value) is dict and 'v' in value:
+                            self.record(value, ref.store_id)
+                            del value, single_raw
+                            continue
+                        del value
+                    resident = self.bounds.max_resident_bytes // 4 - (2 * len(single_raw) if single else 0)
                     chunk_bytes = read_chunk_bytes(self.bounds, resident)
                     # The original store iterator can hold its preceding chunk
                     # while reading the next one. Reserve both inside this slice.
@@ -1101,17 +1115,18 @@ class _Trace:
                     # The codec validates the whole original frame while retaining
                     # only dependency fields; legal business width is not metadata.
                     maximum_line = line_limit(self.bounds)
-                    single = media in _SINGLE_RECORD_MEDIA
                     def chunks():
-                        for chunk in self._read(store, ref, max_bytes=max(1, ref.size_bytes),
-                                                chunk_bytes=chunk_bytes):
-                            self.check(len(chunk))
-                            yield chunk
                         if single:
+                            yield single_raw
                             # Original encode_record omits the final newline.
                             # Feed its one frame through the same closed codec;
                             # the artifact checksum covers only original bytes.
                             yield b'\n'
+                        else:
+                            for chunk in self._read(store, ref, max_bytes=max(1, ref.size_bytes),
+                                                    chunk_bytes=chunk_bytes):
+                                self.check(len(chunk))
+                                yield chunk
                     sidecar = False
                     frames = iter_record_dependencies(chunks(), self.bounds,
                         max_bytes=ref.size_bytes + int(single), max_rows=1 if single else ref.size_bytes,
@@ -1143,6 +1158,7 @@ class _Trace:
                             del original, materials, legacy
                     finally:
                         frames.close()
+                    del single_raw
                     if media == MATERIAL_RECORDS_MEDIA and not sidecar:
                         raise UnprovenGC('Material record carrier has no typed material sidecar')
                 elif media in _STRUCTURED:
