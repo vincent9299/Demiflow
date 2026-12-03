@@ -77,6 +77,35 @@ _PREPARATION_TABLES = _PREPARATION_EMPTY_TABLES | {
 _TEXT_BYTES = "CASE WHEN typeof(document)='text' THEN substr(CAST(document AS BLOB),1,?) END"
 
 
+def _text_column(column, maximum):
+    # SQL names/expressions are fixed by this module, never supplied by hosts.
+    return (f"CASE WHEN typeof({column})='text' AND "
+            f"length(CAST({column} AS BLOB))<={maximum} THEN {column} END")
+
+
+def _json_column(column, maximum, *, nullable=False):
+    missing = f"WHEN {column} IS NULL THEN NULL " if nullable else ''
+    return (f"CASE WHEN typeof({column})='text' THEN "
+            f"substr(CAST({column} AS BLOB),1,{maximum + 1}) "
+            + missing + "ELSE X'00' END")
+
+
+def _integer_column(column):
+    return f"CASE WHEN typeof({column})='integer' THEN {column} END"
+
+
+def _projection(fields, maximum):
+    value = 'json_object(' + ','.join("'" + key + "'," + expression
+                                    for key, expression in fields) + ')'
+    return _json_column(value, maximum)
+
+
+def _read_projection(raw, maximum):
+    if type(raw) is not bytes or len(raw) > maximum:
+        raise RunReadError('Journal projection exceeds byte budget', code='resource_limit')
+    return _bounded_object(raw)
+
+
 class RunReadError(RecoveryContractError):
     """A bounded journal read was refused. ``code`` tells the host how to present it."""
 
@@ -419,10 +448,7 @@ class RunReader:
             return None
         if not isinstance(row[0], bytes) or len(row[0]) > maximum:
             raise RunReadError('Journal control document exceeds budget', code='resource_limit')
-        value = json.loads(row[0])
-        if type(value) is not dict:
-            raise RunReadError('Invalid journal control document')
-        return value
+        return _bounded_object(row[0])
 
     # -- identity and control state ----------------------------------------
     def manifest_identity(self):
@@ -458,7 +484,7 @@ class RunReader:
         raw = self.db.execute(f'SELECT {_TEXT_BYTES} FROM execution_state LIMIT 1', (_STATE_BYTES + 1,)).fetchone()
         if not raw or not isinstance(raw[0], bytes) or len(raw[0]) > _STATE_BYTES:
             raise RunReadError('Invalid run state')
-        current = json.loads(raw[0])
+        current = _bounded_object(raw[0])
         if attempt is not None and current.get('attempt') is None:
             raise RunReadError('Historical journal has no attempt contract', code='invalid_request')
         if attempt is not None and attempt != current.get('attempt'):
@@ -466,13 +492,13 @@ class RunReader:
                                   (_STATE_BYTES + 1, attempt)).fetchone()
             if not raw or not isinstance(raw[0], bytes) or len(raw[0]) > _STATE_BYTES:
                 raise RunReadError('Unknown attempt', code='not_found')
-            return json.loads(raw[0]), current.get('attempt')
+            return _bounded_object(raw[0]), current.get('attempt')
         return current, current.get('attempt')
 
     def attempt_state(self, attempt):
         """The recorded document of one attempt, or ``None`` when absent or oversized."""
         row = self.db.execute('SELECT substr(CAST(document AS BLOB),1,262145) FROM attempts WHERE attempt=? LIMIT 1', (attempt,)).fetchone()
-        if not row or len(row[0]) > 262144:
+        if not row or type(row[0]) is not bytes or len(row[0]) > 262144:
             return None
         try:
             return _bounded_object(row[0], characters=65536)
@@ -507,7 +533,7 @@ class RunReader:
         row = self.db.execute(f'SELECT {_TEXT_BYTES} FROM runtime_summary LIMIT 1', (_STATE_BYTES + 1,)).fetchone()
         if not row or not isinstance(row[0], bytes) or len(row[0]) > _STATE_BYTES:
             raise RunReadError('Runtime projection exceeds budget')
-        return json.loads(row[0])
+        return _bounded_object(row[0])
 
     # -- node observations ---------------------------------------------------
     def observations_supported(self):
@@ -525,8 +551,11 @@ class RunReader:
         digest = hashlib.sha256()
         count = total = sequence_total = 0
         for row in self.db.execute(
-                'SELECT action_id,node_id,occurrence,sequence,terminal FROM node_observations '
-                'WHERE attempt=? ORDER BY action_id,node_id,occurrence', (attempt,)):
+                'SELECT ' + _text_column('action_id', 256) + ',' + _text_column('node_id', 256) +
+                ',' + ','.join(_integer_column(key) for key in ('occurrence', 'sequence', 'terminal')) +
+                ' FROM node_observations '
+                'WHERE attempt=? ORDER BY action_id,node_id,occurrence LIMIT ?',
+                (attempt, OBSERVATION_COUNT + 1)):
             count += 1
             if count > OBSERVATION_COUNT:
                 raise RunReadError('Observation metadata count exceeds native budget', code='resource_limit')
@@ -561,11 +590,15 @@ class RunReader:
         are not a scope.
         """
         clauses, values = self._selection(attempt, node_id, action_id)
-        query = ','.join("json_extract(document,'$." + name + "')" for name in _PAGE_SCOPE)
+        query = _projection([(name, "json_extract(document,'$." + name + "')")
+                             for name in _PAGE_SCOPE], 1024)
         scopes = self.db.execute('SELECT DISTINCT ' + query + ' FROM node_observations WHERE ' +
                                  ' AND '.join(clauses) + ' LIMIT 2', values).fetchall()
-        if len(scopes) == 1 and all(value is not None for value in scopes[0]):
-            return dict(zip(_PAGE_SCOPE, scopes[0]))
+        scopes = [_read_projection(raw, 1024) for raw, in scopes]
+        if len(scopes) == 1 and all(value is not None for value in scopes[0].values()):
+            scope = scopes[0]
+            _node_document(dict(scope, occurrence_id='0' * 64, sequence=0, state='pending'))
+            return scope
         return None
 
     def observation_rows(self, attempt, *, node_id=None, action_id=None, after=None, limit):
@@ -585,15 +618,17 @@ class RunReader:
                 raise RunReadError('Invalid observation position', code='invalid_request') from exc
             clauses.append('(action_id,node_id,occurrence)>(?,?,?)')
             values.extend(after)
-        sql = ('SELECT action_id,node_id,occurrence,sequence,length(CAST(document AS BLOB)),'
-               'CASE WHEN length(CAST(document AS BLOB))<=8192 THEN document END FROM node_observations WHERE ' +
+        sql = ('SELECT ' + _text_column('action_id', 256) + ',' + _text_column('node_id', 256) +
+               ',' + _integer_column('occurrence') + ',' + _integer_column('sequence') +
+               ',length(CAST(document AS BLOB)),' +
+               _json_column('document', _OBSERVATION_RECORD_BYTES) + ' FROM node_observations WHERE ' +
                ' AND '.join(clauses) + ' ORDER BY action_id,node_id,occurrence LIMIT ?')
         values.append(limit)
         for action, node, occurrence, sequence, length, raw in self.db.execute(sql, values):
             _node_key(action, node, occurrence)
-            if raw is None or length > _OBSERVATION_RECORD_BYTES:
+            if type(raw) is not bytes or length is None or length > _OBSERVATION_RECORD_BYTES:
                 raise RunReadError('Observation exceeds native record budget', code='resource_limit')
-            document = json.loads(raw)
+            document = _bounded_object(raw)
             _node_document(document)
             if document['sequence'] != sequence:
                 raise RunReadError('Observation document differs from its native sequence')
@@ -603,16 +638,22 @@ class RunReader:
         """Scalar projection of observations, non-terminal first; no full documents."""
         _check_integer(attempt, 1, 32, 'attempt')
         _check_integer(limit, 1, 65, 'summary limit')
-        query = 'SELECT action_id,node_id,occurrence,' + ','.join(
-            "json_extract(document,'$." + key + "')" for key in _SUMMARY_FIELDS + _SUMMARY_SCOPE)
+        fields = [(key, key) for key in ('action_id', 'node_id', 'occurrence')]
+        fields += [(key, "json_extract(document,'$." + key + "')")
+                   for key in _SUMMARY_FIELDS + _SUMMARY_SCOPE]
+        query = 'SELECT ' + _projection(fields, _OBSERVATION_RECORD_BYTES)
         query += ' FROM node_observations WHERE attempt=? ORDER BY terminal,action_id,node_id,occurrence LIMIT ?'
         summaries = []
-        for row in self.db.execute(query, (attempt, limit)):
-            scope = row[3 + len(_SUMMARY_FIELDS):]
-            summaries.append(dict(
-                action_id=row[0], node_id=row[1], occurrence=row[2],
-                **dict(zip(_SUMMARY_FIELDS, row[3:3 + len(_SUMMARY_FIELDS)])),
-                **(dict(zip(_SUMMARY_SCOPE, scope)) if all(value is not None for value in scope) else {})))
+        for raw, in self.db.execute(query, (attempt, limit)):
+            value = _read_projection(raw, _OBSERVATION_RECORD_BYTES)
+            _node_key(*(value[key] for key in ('action_id', 'node_id', 'occurrence')))
+            if any(value[key] is None for key in _SUMMARY_SCOPE):
+                for key in _SUMMARY_SCOPE:
+                    del value[key]
+            checked = {key: item for key, item in value.items()
+                       if key not in ('action_id', 'node_id', 'occurrence') and item is not None}
+            _node_document(dict(checked, sequence=0))
+            summaries.append(value)
         return summaries
 
     # -- action and control events -------------------------------------------
@@ -626,11 +667,23 @@ class RunReader:
         Only publication kinds are read, and only their status and result
         reference; arbitrary action values never leave SQLite.
         """
-        query = ("SELECT attempt,kind,json_extract(document,'$.status'),json_extract(document,'$.ref') "
+        _check_attempt(attempt)
+        identifier(action_id)
+        fields = [('attempt', 'attempt'), ('kind', 'kind'),
+                  ('status', "json_extract(document,'$.status')"),
+                  ('ref', "json_extract(document,'$.ref')")]
+        query = ('SELECT ' + _projection(fields, MAX_DOCUMENT_BYTES) + ' '
                  'FROM action_events WHERE attempt<=? AND action_id=? AND kind IN (' +
-                 ','.join('?' * len(_OUTPUT_KINDS)) + ') ORDER BY attempt DESC,sequence DESC LIMIT 256')
+                 ','.join('?' * len(_OUTPUT_KINDS)) + ') ORDER BY attempt DESC,sequence DESC LIMIT 257')
         candidates = {}
-        for found, kind, status, reference in self.db.execute(query, (attempt, action_id, *_OUTPUT_KINDS)):
+        total = 0
+        for count, (raw,) in enumerate(self.db.execute(query, (attempt, action_id, *_OUTPUT_KINDS)), 1):
+            total += len(raw)
+            if count > 256 or total > 16 * 1024**2:
+                raise RunReadError('Output history exceeds budget', code='resource_limit')
+            value = _read_projection(raw, MAX_DOCUMENT_BYTES)
+            found, kind, status, reference = (value[key] for key in ('attempt', 'kind', 'status', 'ref'))
+            _check_integer(found, 1, 32, 'recorded attempt')
             facts = candidates.setdefault(found, {})
             if kind in facts:
                 raise RunReadError('Ambiguous action history')
@@ -659,10 +712,16 @@ class RunReader:
         if count > limit or size > 16 * 1024**2:
             raise RunReadError('Action history exceeds budget', code='resource_limit')
         found, seen = [], set()
-        selector = 'attempt' if modern else '1'
-        rows = self.db.execute('SELECT ' + selector + ',sequence,action_id,kind,document FROM action_events' + where + ' ORDER BY ' + ('attempt,' if modern else '') + 'sequence LIMIT ?', (*args, limit + 1))
+        selector = _integer_column('attempt') if modern else '1'
+        rows = self.db.execute('SELECT ' + selector + ',' + _integer_column('sequence') + ',' + _text_column('action_id', 256) +
+            ',' + _text_column('kind', 256) + ',' + _json_column('document', 16 * 1024**2) +
+            ' FROM action_events' + where + ' ORDER BY ' + ('attempt,' if modern else '') +
+            'sequence LIMIT ?', (*args, limit + 1))
         for a, seq, aid, kind, raw in rows:
-            if type(a) is not int or not 1 <= a <= 32 or (a, aid, kind) in seen:
+            if (type(a) is not int or not 1 <= a <= 32 or (a, aid, kind) in seen
+                    or type(aid) is not str or not 1 <= len(aid) <= 64
+                    or type(kind) is not str or not 1 <= len(kind) <= 64
+                    or type(seq) is not int or not 0 <= seq < 2**63):
                 raise RunReadError('Ambiguous action history')
             seen.add((a, aid, kind))
             value = _bounded_object(raw.encode() if isinstance(raw, str) else raw, _object=False)
@@ -837,7 +896,8 @@ class RunReader:
                     count, size = self.db.execute('SELECT count(*),coalesce(sum(length(CAST(document AS BLOB))),0) FROM node_observations' + node_scope, node_args).fetchone()
                     if count > OBSERVATION_COUNT or size > 8 * 1024**2:
                         raise RunReadError('Node observation store exceeds budget', code='resource_limit')
-                    for a, n, o, raw in self.db.execute('SELECT action_id,node_id,occurrence,' + _TEXT_BYTES +
+                    for a, n, o, raw in self.db.execute('SELECT ' + _text_column('action_id', 256) + ',' +
+                            _text_column('node_id', 256) + ',' + _integer_column('occurrence') + ',' + _TEXT_BYTES +
                             ' FROM node_observations' + node_scope + ' ORDER BY action_id,node_id,occurrence',
                             (_OBSERVATION_RECORD_BYTES + 1, *node_args)):
                         _node_key(a, n, o)
@@ -903,7 +963,7 @@ class RunReader:
             if action_ids is not None:
                 where = ' WHERE action_id IN (' + ','.join('?' for _ in action_ids) + ')'
                 args = tuple(action_ids)
-            rows = self.db.execute('SELECT action_id,' + columns + ' FROM runtime_actions' + where +
+            rows = self.db.execute('SELECT ' + _text_column('action_id', 256) + ',' + columns + ' FROM runtime_actions' + where +
                                    ' ORDER BY action_id LIMIT 65', args)
             for aid, *raws in rows:
                 if type(aid) is not str or not 1 <= len(aid) <= 64:
@@ -947,7 +1007,8 @@ class RunReader:
             if action_ids is not None:
                 where = ' WHERE action_id IN (' + ','.join('?' for _ in action_ids) + ')'
                 args = tuple(action_ids)
-            for action, effect, raw in self.db.execute('SELECT action_id,effect_id,' + _TEXT_BYTES +
+            for action, effect, raw in self.db.execute('SELECT ' + _text_column('action_id', 128) + ',' +
+                    _text_column('effect_id', 128) + ',' + _TEXT_BYTES +
                     ' FROM runtime_effects' + where + ' ORDER BY action_id,effect_id LIMIT 65',
                     (MAX_DOCUMENT_BYTES + 1, *args)):
                 try:
@@ -1080,7 +1141,15 @@ def _bounded_object(raw, *, characters=None, _object=True):
 
     def invalid_constant(value):
         raise RecoveryContractError('Invalid historical JSON constant: ' + value)
-    value = json.loads(text, parse_constant=invalid_constant)
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise RecoveryContractError('Duplicate historical JSON field')
+            result[key] = value
+        return result
+
+    value = json.loads(text, parse_constant=invalid_constant, object_pairs_hook=unique_object)
     if _object and type(value) is not dict:
         raise RecoveryContractError('Invalid historical metadata document')
     return value
@@ -1212,8 +1281,10 @@ class _ReadonlyJournal:
 
     @contextmanager
     def _connection(self):
+        self.check_read()
         if self._borrowed_connection is not None:
             yield self._borrowed_connection
+            self.check_read()
         else:
             self.check_read()
             with read_run(self.directory, deadline=self.deadline) as reader:
@@ -1225,10 +1296,10 @@ class _ReadonlyJournal:
         with self._connection() as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
                 return None
-            row = db.execute('SELECT substr(CAST(' + column + ' AS BLOB),1,?) FROM ' + table + where + ' LIMIT 2', (maximum + 1, *args)).fetchall()
+            row = db.execute('SELECT ' + _json_column(column, maximum) + ' FROM ' + table + where + ' LIMIT 2', args).fetchall()
             if len(row) > 1:
                 raise RunReadError('Ambiguous native document')
-            if not row or row[0][0] is None:
+            if not row:
                 return None
             raw = row[0][0]
             if len(raw) > maximum:
@@ -1259,7 +1330,8 @@ class _ReadonlyJournal:
         """Read exact original native state references after proved retirement."""
         from demiflow.execution.journal.recovery_generations import state_refs
         with self._connection() as db:
-            db.execute('BEGIN')
+            if not db.in_transaction:
+                db.execute('BEGIN')
             return state_refs(db, action_id, commit_id)
 
     def recovery_identity(self):
@@ -1269,14 +1341,16 @@ class _ReadonlyJournal:
         return self._one('runtime_sources', where=' WHERE action_id=?', args=(action_id,))
 
     def execution_status(self):
-        with read_run(self.directory, deadline=self.deadline) as reader:
+        with self._connection() as db:
+            reader = RunReader(db)
             return reader.state(self.attempt if reader._modern_events() else None)[0]
 
     def execution_action(self, action_id):
         with self._connection() as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_actions'").fetchone():
                 return None
-            row = db.execute('SELECT ' + ','.join('substr(CAST(' + c + ' AS BLOB),1,1048577)' for c in ('declaration','snapshot','result')) + ' FROM runtime_actions WHERE action_id=?', (action_id,)).fetchone()
+            row = db.execute('SELECT ' + ','.join(_json_column(c, MAX_DOCUMENT_BYTES, nullable=c != 'declaration')
+                for c in ('declaration','snapshot','result')) + ' FROM runtime_actions WHERE action_id=?', (action_id,)).fetchone()
             if row is None:
                 return None
             if any(raw is not None and len(raw) > MAX_DOCUMENT_BYTES for raw in row):
@@ -1285,13 +1359,27 @@ class _ReadonlyJournal:
 
     @staticmethod
     def _commit(db, commit_id):
-        row = db.execute('SELECT action_id,sequence,status,substr(CAST(intent AS BLOB),1,1048577),substr(CAST(prepared AS BLOB),1,1048577) FROM runtime_commits WHERE commit_id=?', (commit_id,)).fetchone()
+        identifier(commit_id)
+        row = db.execute('SELECT ' + ','.join((_text_column('action_id', 128), _integer_column('sequence'),
+            _text_column('status', 16), _json_column('intent', MAX_DOCUMENT_BYTES),
+            _json_column('prepared', MAX_DOCUMENT_BYTES, nullable=True))) +
+            ' FROM runtime_commits WHERE commit_id=?', (commit_id,)).fetchone()
         if row is None:
             return None
-        raw_receipts = db.execute('SELECT sink_id,substr(CAST(document AS BLOB),1,1048577) FROM runtime_receipts WHERE commit_id=? LIMIT 65', (commit_id,)).fetchall()
+        identifier(row[0])
+        if type(row[1]) is not int or not 1 <= row[1] < 2**63 or row[2] not in ('pending', 'prepared', 'acked'):
+            raise RunReadError('Invalid original commit identity or state')
+        raw_receipts = db.execute('SELECT ' + _text_column('sink_id', 128) + ',' +
+            _json_column('document', MAX_DOCUMENT_BYTES) +
+            ' FROM runtime_receipts WHERE commit_id=? LIMIT 65', (commit_id,)).fetchall()
         if len(raw_receipts) > 64 or any(raw is not None and len(raw) > MAX_DOCUMENT_BYTES for raw in (*row[3:], *(r[1] for r in raw_receipts))):
             raise RunReadError('Native commit exceeds budget', code='resource_limit')
-        receipts = {k: _bounded_object(raw) for k, raw in raw_receipts}
+        receipts = {}
+        for key, raw in raw_receipts:
+            identifier(key)
+            if key in receipts:
+                raise RunReadError('Ambiguous original commit receipt')
+            receipts[key] = _bounded_object(raw)
         return dict(commit_id=commit_id, action_id=row[0], sequence=row[1], status=row[2],
                     intent=_bounded_object(row[3]), prepared=_bounded_object(row[4]) if row[4] else None,
                     receipts=receipts)
