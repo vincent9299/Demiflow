@@ -18,6 +18,11 @@ import uuid
 MAX_BYTES = 16 * 1024**2
 RAW_POINTS = 900
 MINUTES = 10080
+_SAMPLE_QUERY = ("SELECT CASE WHEN typeof(sequence)='integer' THEN sequence END,"
+                 "CASE WHEN typeof(attempt)='integer' THEN attempt END,"
+                 "CASE WHEN typeof(epoch)='text' AND length(CAST(epoch AS BLOB))=32 THEN epoch END,"
+                 "CASE WHEN typeof(time) IN ('real','integer') THEN time END,"
+                 "CASE WHEN typeof(document)='text' THEN substr(document,1,2049) END FROM samples")
 
 
 def _engine_sample(value, *, minute):
@@ -218,7 +223,8 @@ def connect(path, *, write=False, timeout=0.1, sample_cache_bytes=None):
         if write:
             db.execute("PRAGMA journal_mode=DELETE")
             db.execute("PRAGMA synchronous=NORMAL")
-            db.execute("PRAGMA max_page_count=4096")
+            page_bytes = db.execute('PRAGMA page_size').fetchone()[0]
+            db.execute('PRAGMA max_page_count=' + str(MAX_BYTES // page_bytes))
             db.executescript(
                 """
         CREATE TABLE IF NOT EXISTS samples(sequence INTEGER PRIMARY KEY,attempt INTEGER,epoch TEXT,time REAL,document TEXT);
@@ -312,11 +318,12 @@ class Telemetry:
             if sample.get('kind') == 'engine_sample':
                 return sample  # Same finite raw table, never the resource minute aggregate.
             old = self.db.execute(
-                "SELECT document FROM minutes WHERE attempt=? AND bucket=?",
+                "SELECT CASE WHEN typeof(document)='text' THEN substr(document,1,1025) END "
+                "FROM minutes WHERE attempt=? AND bucket=?",
                 (self.attempt, bucket),
             ).fetchone()
             aggregate = (
-                json.loads(old[0])
+                _document(old[0], minute=True)
                 if old
                 else dict(
                     time=bucket * 60,
@@ -376,7 +383,7 @@ def latest(target, attempt=None):
         if not path.exists():
             return dict(availability="unavailable", sample=None)
         with closing(connect(path)) as db:
-            query = "SELECT sequence,attempt,epoch,time,substr(document,1,2049) FROM samples"
+            query = _SAMPLE_QUERY
             args = ()
             if attempt is not None:
                 query += " WHERE attempt=?"
@@ -418,7 +425,7 @@ def series(target, *, attempt=None, points=600, resolution="raw"):
                 where = " WHERE attempt=?" if attempt is not None else ""
                 args = (attempt, points + 1) if attempt is not None else (points + 1,)
                 rows = db.execute(
-                    "SELECT sequence,attempt,epoch,time,substr(document,1,2049) FROM samples"
+                    _SAMPLE_QUERY
                     + where
                     + " ORDER BY sequence DESC LIMIT ?",
                     args,
@@ -555,7 +562,7 @@ class LatencySummary:
         if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
             raise ValueError('Latency sample must be finite and nonnegative')
         # Values above one day occupy one overflow bucket, explicitly labelled.
-        bucket=min(345601,max(0,math.ceil(seconds*4)))
+        bucket=345601 if seconds > 86400 else max(0,math.ceil(seconds*4))
         self.buckets[bucket]=self.buckets.get(bucket,0)+1
         self.count+=1;self.total+=seconds
     def summary(self):
