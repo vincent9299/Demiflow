@@ -940,7 +940,7 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
         from demiflow.execution.compiler_support.capabilities import checkpoint_business_minimum
         expected = checkpoint_storage_requirement(graph, physical.stages, bounds=physical.bounds,
             exchanges=physical.exchanges, residency=physical.residency,
-            policy=physical.policy, splits=physical.splits)
+            policy=physical.policy, splits=physical.splits, sources=physical.sources)
         durable = sum(ex.storage_bytes for ex in physical.exchanges if ex.mode in _DURABLE_MODES)
         if (expected != physical.checkpoint_storage_bytes
                 or physical.residency.required_spill_bytes != durable + expected
@@ -949,7 +949,7 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
             raise _error('INVALID_CONTRACT', 'Sealed checkpoint P differs from original writer bounds or spill decomposition')
         for stage in physical.stages:
             memory = checkpoint_capture_memory(graph, stage, bounds=physical.bounds, splits=physical.splits,
-                stages=physical.stages, exchanges=physical.exchanges, policy=physical.policy)
+                sources=physical.sources, stages=physical.stages, exchanges=physical.exchanges, policy=physical.policy)
             business = sum((stage.kernel_memory_bytes or {}).get(occ,
                 nodes[occ].kernel.profile.requests['memory_bytes']) for occ in stage.occurrences)
             if memory is None or min(stage.resident_bytes, stage.profile.requests['memory_bytes']) < business + memory.additional_bytes:
@@ -2146,7 +2146,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     from demiflow.execution.compiler_support.capabilities import checkpoint_storage_requirement
     from demiflow.execution.compiler_support.capabilities import checkpoint_capture_memory
     checkpoint_bytes = checkpoint_storage_requirement(declared_graph, stages, bounds=bounds,
-        exchanges=exchanges, residency=residency, policy=policy, splits=splits)
+        exchanges=exchanges, residency=residency, policy=policy, splits=splits, sources=snapshots)
     checkpoint_exchanges = exchanges
     if (checkpoint_bytes is not None and len(stages) > 1
             and any(exchange.mode == 'finite_sealed' for exchange in exchanges)):
@@ -2165,12 +2165,12 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                    for exchange in candidate):
                 checkpoint_bytes = None
             elif checkpoint_storage_requirement(declared_graph, stages, bounds=bounds,
-                    exchanges=candidate, residency=residency, policy=policy, splits=splits) != checkpoint_bytes:
+                    exchanges=candidate, residency=residency, policy=policy, splits=splits, sources=snapshots) != checkpoint_bytes:
                 checkpoint_bytes = None
             else:
                 checkpoint_exchanges = candidate
     checkpoint_memory = ([checkpoint_capture_memory(declared_graph, stage, bounds=bounds, splits=splits,
-                          stages=stages, exchanges=checkpoint_exchanges, policy=policy)
+                          sources=snapshots, stages=stages, exchanges=checkpoint_exchanges, policy=policy)
                           for stage in stages] if checkpoint_bytes is not None else [])
     if checkpoint_memory and all(value is not None for value in checkpoint_memory):
         checkpoint_stages = tuple(replace(stage,

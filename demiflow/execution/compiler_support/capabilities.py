@@ -39,29 +39,30 @@ def finite_input_residency(spec, *, input_bounds, bounds, memory_bytes, policy):
                  memory_bytes=memory_bytes, policy=policy)
 
 
-def checkpoint_storage_requirement(graph, stages, *, bounds, exchanges=(), residency=None,
+def checkpoint_storage_requirement(graph, stages, *, bounds, sources, exchanges=(), residency=None,
                                    policy=None, splits=()):
     """Ask the checkpoint owner for a passive storage bound, or no proof.
 
-    Only declared graph, placement and limits cross this compile boundary.
+    Only the declared graph, original source snapshots, placement and limits
+    cross this compile boundary; native formats cannot be inferred from kind.
     No coordinator, run journal, store or worker is created by this query.
     """
     from demiflow.execution.checkpoint.coordinator import checkpoint_storage_bound
     return checkpoint_storage_bound(graph, stages, bounds=bounds,
-        exchanges=exchanges, residency=residency, policy=policy, splits=splits)
+        exchanges=exchanges, residency=residency, policy=policy, splits=splits, sources=sources)
 
 
-def checkpoint_capture_memory(graph, stage, *, bounds, splits, stages=(), exchanges=(), policy=None):
+def checkpoint_capture_memory(graph, stage, *, bounds, splits, sources, stages=(), exchanges=(), policy=None):
     """Ask the Worker owner for simultaneous capture/save space, or no proof.
 
-    The original owner derives this from its formats and enforced windows;
+    The original owner derives this from sealed sources, formats and windows;
     the compiler consumes the result without reaching live execution objects.
     """
     from demiflow.execution.worker.checkpoint_budget import CheckpointMemory, capture_memory_bound
     if len(stages) > 1 and policy is not None:
         from demiflow.execution.worker.checkpoint_budget import work_snapshot_bounds
         works = work_snapshot_bounds(graph, stages, exchanges=exchanges,
-            splits=splits, policy=policy, bounds=bounds)
+            splits=splits, sources=sources, policy=policy, bounds=bounds)
         if works is None:
             return None
         # Prefix works keep their original whole/spool memory. Only the
@@ -137,10 +138,11 @@ def chunk_requirements(graph, stages, *, exchanges, snapshots, splits, policy, b
     from demiflow.execution.outputs.sinks import chunk_terminal_supported
     if not chunk_terminal_supported(graph):
         return None
-    args = dict(exchanges=exchanges, splits=splits, policy=policy, bounds=bounds, chunk_policy=chunk_policy)
+    args = dict(exchanges=exchanges, splits=splits, sources=snapshots,
+                policy=policy, bounds=bounds, chunk_policy=chunk_policy)
     works = work_snapshot_bounds(graph, stages, **args)
-    overhead = chunk_snapshot_overhead(graph, stages, sources=snapshots, **args)
-    storage = checkpoint_storage_bound(graph, stages, sources=snapshots, **args)
+    overhead = chunk_snapshot_overhead(graph, stages, **args)
+    storage = checkpoint_storage_bound(graph, stages, **args)
     if works is None or overhead is None or storage is None:
         return None
     return works, overhead, storage
