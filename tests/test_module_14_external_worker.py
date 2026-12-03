@@ -25,17 +25,23 @@ def test_actual_worker_authenticates_sealed_external_reader_before_material_outp
         deadline = time.monotonic() + 15
         while not records and time.monotonic() < deadline:
             ex.pump(deadline_ms=10)
-            records = ex._terminal.read(max_records=1, deadline_ms=1)
+            records = ex._terminal.read(max_records=1,
+                deadline_ms=max(1, min(1000, int((deadline - time.monotonic()) * 1000))))
         assert len(records) == 1
         record, = records
-        value = materialize_row(record, store=ex._store, bounds=ex._bounds)
-        assert value['body'] == body
-        external, = (ref for ref in record.material_refs if type(ref) is ExternalContent)
-        assert dict(external.object_ref) == asdict(reference)
-        assert external.size_bytes == len(body) and external.retention == 'provider_persistent'
-        binding = ex._action.context.journal.external_content_binding(external, bounds=ex._bounds)
-        assert binding['proof']['host_id'] in {host.host_id for host in ex.services.hosts}
-        ex._terminal.mark_consumed(1)
+        try:
+            value = materialize_row(record, store=ex._store, bounds=ex._bounds)
+            assert value['body'] == body
+            external, = (ref for ref in record.material_refs if type(ref) is ExternalContent)
+            assert dict(external.object_ref) == asdict(reference)
+            assert external.size_bytes == len(body) and external.retention == 'provider_persistent'
+            binding = ex._action.context.journal.external_content_binding(external, bounds=ex._bounds)
+            assert binding['proof']['host_id'] in {host.host_id for host in ex.services.hosts}
+            ex._terminal.mark_consumed(1)
+        finally:
+            # A consumption receipt does not release the returned native row
+            # views. End their actual lifetime before transport/worker close.
+            del record, records
 
 
 @pytest.mark.parametrize('fault', ('declaration', 'occurrence'))
