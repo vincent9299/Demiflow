@@ -143,6 +143,39 @@ def test_ordering_reader_still_rejects_its_new_durable_decode_before_read(monkey
         next(records)
 
 
+def test_ordering_limit_only_narrows_conversion_and_keeps_memory_records(monkeypatch):
+    from test_runtime_v3_k import rec
+    port = memory_port(spill=True)
+    record = rec({'body': 'x' * 16000})
+    port.push(record)
+    before = port.retained_resident_bytes
+    monkeypatch.setattr(port._services.store, 'put', lambda *a, **k: pytest.fail('narrowing wrote'))
+    port.limit_order_segments(4096)
+    port.limit_order_segments(16384)
+    assert port._order_write_window == 4096 and port.retained_resident_bytes == before
+    assert list(port.records()) == [record]
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        port._flush(persist=True)
+    assert port.count == 1 and list(port.records()) == [record]
+    assert not port._services.store.objects and port._bytes == 0
+    for maximum in (True, 0, -1, 2**63):
+        with pytest.raises(DataflowError, match='INVALID_CONTRACT'):
+            port.limit_order_segments(maximum)
+
+
+def test_ordering_accepted_conversion_uses_original_narrowed_window():
+    from test_runtime_v3_k import rec
+    port = memory_port(spill=True)
+    values = [rec({'value': n}, sequence=n) for n in range(3)]
+    port.limit_order_segments(65536)
+    for record in values:
+        port.push(record)
+    port.finish()
+    port._flush(persist=True)
+    assert list(port.records()) == values and port.count == 3
+    assert port._bytes > 0 and port._order_write_window == 65536
+
+
 def test_memory_snapshot_is_independent_and_invalid_restore_is_transactional(monkeypatch):
     from test_runtime_v3_k import rec
     port = memory_port()

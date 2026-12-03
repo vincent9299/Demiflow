@@ -524,9 +524,10 @@ class _SpoolPort:
         return self._count
 
     def limit_order_segments(self, maximum):
-        if type(maximum) is not int or maximum <= 0:
+        if type(maximum) is not int or not 0 < maximum <= CONTROL_INT_MAX:
             raise _err('INVALID_CONTRACT', 'Ordering spool needs a positive original workspace')
-        self._order_write_window = min(maximum, self._codec_bytes)
+        self._order_write_window = min(maximum, self._codec_bytes,
+                                       getattr(self, '_order_write_window', self._codec_bytes))
         self._segment_bytes = min(self._segment_bytes, max(1, self._order_write_window // 8))
 
     def bounded_order_records(self, services, input_bytes, metadata_limit, *, ordered_members=False):
@@ -605,6 +606,7 @@ class _SpoolPort:
         if not persist:
             return
         from demiflow.execution.contracts.record_codec import retained_record_bytes, metadata_bytes
+        codec_bytes = min(self._codec_bytes, getattr(self, '_order_write_window', self._codec_bytes))
         for index, segment in enumerate(self._refs):
             if type(segment) is ArtifactRef:
                 continue
@@ -612,11 +614,12 @@ class _SpoolPort:
             fragments, size = [], len(state_codec.RECORD_LIST_PREFIX) + len(state_codec.RECORD_LIST_SUFFIX)
             for record in segment:
                 raw = state_codec.record_fragment(record, max_bytes=self._services.bounds.max_batch_bytes,
-                    bounds=self._services.bounds, resident_bytes=self._services.bounds.max_resident_bytes,
+                    bounds=self._services.bounds,
+                    resident_bytes=self.retained_resident_bytes + codec_bytes,
                     retained=max(0, self.retained_resident_bytes - retained_record_bytes(record, self._services.bounds))
                         + size + 64 * len(fragments))
                 size += len(raw) + bool(fragments)
-                if size > self._services.bounds.max_batch_bytes or size + 64 * len(fragments) > self._codec_bytes:
+                if size > self._services.bounds.max_batch_bytes or size + 64 * len(fragments) > codec_bytes:
                     raise _err('BUDGET_EXCEEDED', 'Finite spool segment exceeds its original codec window')
                 fragments.append(raw)
             if self._bytes + size > min(CONTROL_INT_MAX, self._services.bounds.max_spill_bytes):
@@ -625,10 +628,10 @@ class _SpoolPort:
                 raise _err('BUDGET_EXCEEDED', 'Finite spool has no room for the original storage receipt')
             # Check the bounded read peak before publishing a segment which
             # this original port could never decode on replay.
-            if 2 * size + 128 * len(fragments) > self._codec_bytes:
+            if 2 * size + 128 * len(fragments) > codec_bytes:
                 raise _err('BUDGET_EXCEEDED', 'Finite spool conversion exceeds its original codec window')
             raw = b''.join(state_codec.record_list_chunks(fragments))
-            state_codec.admit_spool_image(raw, self._codec_bytes - size - 64 * len(fragments))
+            state_codec.admit_spool_image(raw, codec_bytes - size - 64 * len(fragments))
             del raw
             ref = self._services.store.put(state_codec.record_list_chunks(fragments),
                 max_bytes=size, media_type=RECORD_MEDIA_TYPE)
