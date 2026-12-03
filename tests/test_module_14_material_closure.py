@@ -244,3 +244,50 @@ def test_packed_state_records_version_after_one_complete_original_read(tmp_path,
         assert trace.object_versions[(root.store_id, root.key, root.media_type)] is not None
         assert calls.count(root) == 1
         store.close()
+
+
+def test_original_finite_saver_descriptor_follows_only_its_verified_record_index(tmp_path):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from demiflow.execution.contracts.record_codec import encode_frame
+    from demiflow.execution.exchange.segments import seal_finite_blocks
+    from demiflow.execution.storage.segments import RecordBlocks
+    from demiflow.execution.storage.block_capture import capture_record_blocks, restore_record_blocks
+    from test_runtime_v3_x import make_record
+    with store_fixture(tmp_path) as (run, store, _):
+        material = put(store, b'original finite body')
+        business = put(store, b'ordinary reference-like field')
+        record = replace(make_record({'business': asdict(business)}), material_refs=(material,))
+        blocks = RecordBlocks(store, store._bounds, 'p', check_stop=None, partitioned=False)
+        try:
+            blocks.append(record, encode_frame(record, store._bounds))
+            frozen = capture_record_blocks(blocks, bounds=store._bounds)
+            try:
+                saved = restore_record_blocks(frozen,
+                    services=SimpleNamespace(store=store, bounds=store._bounds), frame_call=None,
+                    blocks_type=RecordBlocks)
+                try:
+                    ref, count = seal_finite_blocks(saved)
+                    value = dict(ref=asdict(ref), count=count, bytes=frozen.size)
+                finally:
+                    saved.close()
+            finally:
+                frozen.close()
+        finally:
+            blocks.close()
+        descriptor = put(store, json.dumps(value).encode(), 'application/json')
+        reachable = _Trace(run.journal, store._bounds, typed_roots=True).walk(roots=(descriptor,))
+        assert {(r.store_id, r.digest) for r in (descriptor, ref, material)} <= reachable
+        assert (business.store_id, business.digest) not in reachable
+        for field, bad in [('count', True), ('count', -1), ('count', 2**63),
+                           ('bytes', asdict(business)), ('bytes', '0')]:
+            changed = dict(value, **{field: bad})
+            root = put(store, json.dumps(changed).encode(), 'application/json')
+            trace = _Trace(run.journal, store._bounds, typed_roots=True)
+            with pytest.raises(UnprovenGC, match='Finite spool descriptor'):
+                trace.walk(roots=(root,))
+            assert tuple(trace.refs.values()) == (root,)
+        root = put(store, json.dumps(dict(value, ref=asdict(business))).encode(), 'application/json')
+        with pytest.raises(UnprovenGC, match='record/index root'):
+            _Trace(run.journal, store._bounds, typed_roots=True).walk(roots=(root,))
+        store.close()

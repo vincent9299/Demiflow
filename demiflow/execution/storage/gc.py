@@ -647,6 +647,21 @@ class _Trace:
             for ref in sealed_material_refs(value, media_type=carrier, bounds=self.bounds):
                 self.add(ref)
             return
+        if carrier == 'application/json' and type(value) is dict and set(value) == {'ref', 'count', 'bytes'}:
+            # The original09 saver emits this wrapper around11's finite seal.
+            # Only ref is material; counters cannot become recursive carriers.
+            if (any(type(value[name]) is not int or not 0 <= value[name] < 2**63
+                    for name in ('count', 'bytes'))
+                    or type(value['ref']) is not dict or set(value['ref']) != _REF_FIELDS):
+                raise UnprovenGC('Finite spool descriptor has invalid original fields')
+            from ..contracts.record_codec import RECORD_FRAMES_MEDIA_TYPE
+            ref = ArtifactRef(**value['ref'])
+            if (ref.store_id != store_id or ref.media_type not in
+                    (SEGMENTS_MEDIA, RECORDS_MEDIA, FINITE_RECORDS_MEDIA,
+                     MATERIAL_RECORDS_MEDIA, RECORD_FRAMES_MEDIA_TYPE)):
+                raise UnprovenGC('Finite spool descriptor has no original record/index root')
+            self.add(ref)
+            return
         if type(value) is list and len(value) == 2 and value[0] == 'demiflow.kernel-state.v3':
             return self._state_value(value[1], depth + 1, store_id=store_id)
         if type(value) is not dict:
@@ -1204,26 +1219,6 @@ class _Trace:
                         frames.close()
                     if media == MATERIAL_RECORDS_MEDIA and not sidecar:
                         raise UnprovenGC('Material record carrier has no typed material sidecar')
-                elif media in _LINES:
-                    maximum_line = min(self.bounds.max_batch_bytes, self.bounds.max_resident_bytes // 16)
-                    pending = b''
-                    for chunk in self._read(store, ref, max_bytes=max(1, ref.size_bytes)):
-                        self.check(len(chunk))
-                        pending += chunk
-                        offset = 0
-                        while (end := pending.find(b'\n',offset)) >= 0:
-                            line = pending[offset:end]
-                            offset = end + 1
-                            if len(line) > maximum_line:
-                                raise _TraceBudget('Record carrier exceeds line bound')
-                            if line:
-                                decoded = self.decode(line)
-                                self.value(decoded, carrier=media, store_id=ref.store_id)
-                        pending = pending[offset:]
-                        if len(pending) > maximum_line:
-                            raise _TraceBudget('Record carrier exceeds line bound')
-                    if pending:
-                        self.value(self.decode(pending), carrier=media, store_id=ref.store_id)
                 elif media in _STRUCTURED:
                     maximum = max(self.bounds.max_control_bytes, self.bounds.max_state_bytes,
                                   self.bounds.max_batch_bytes)
