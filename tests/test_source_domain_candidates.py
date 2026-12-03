@@ -13,6 +13,7 @@ from demiflow.planning.dataflow_place import compile_physical_dataflow
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 from test_runtime_v3_codec_profile_groups import request
 from test_runtime_v3_p import _constants, _host as original_host
+from test_runtime_v3_e import ResourceObservations
 
 
 def _driver_splits(snapshots):
@@ -37,9 +38,11 @@ def capture(dataset, *, fusion=True):
 
 
 def compile_and_place(graph, snapshots, policy, bounds, hosts, domains):
-    selected = compile_physical_dataflow(graph, snapshots, _driver_splits(snapshots), policy=policy, bounds=bounds,
+    splits = tuple(replace(split, required_domain=domains.get(split.source_id, split.required_domain))
+                   for split in _driver_splits(snapshots))
+    selected = compile_physical_dataflow(graph, snapshots, splits, policy=policy, bounds=bounds,
         hosts=hosts, constants_ref=_constants(), source_domains=domains)
-    scheduler = DataflowScheduler(selected, resources=SimpleNamespace(), hosts=hosts,
+    scheduler = DataflowScheduler(selected, action_id=graph.action_id, resources=ResourceObservations(), hosts=hosts,
                                   source_domains=domains)
     stages = {stage.stage_id: stage for stage in selected.stages}
     placements = {}

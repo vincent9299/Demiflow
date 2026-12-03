@@ -11,7 +11,7 @@ from demiflow.execution.scheduler.placement import DataflowScheduler
 from demiflow.planning.dataflow_place import _prove_host_groups
 from test_d11_transports import endpoint
 from test_runtime_v3_c import make
-from test_runtime_v3_e import ResourceObservations, make_physical
+from test_runtime_v3_e import ResourceObservations, make_physical, make_host
 from test_runtime_v3_p import _host
 
 
@@ -51,8 +51,8 @@ def topology(requirement='any', *, replicas=1):
     edge = make('ExchangeSpec', producer_partitions=a.partitions, consumer_partitions=b.partitions,
                 mode='memory_incremental', distribution=distribution, transport_requirement=requirement)
     physical = replace(physical, stages=(a,b), exchanges=(edge,))
-    hosts = tuple(replace(_host(name), logical_resources={'cpu_millis': 1000,
-        'memory_bytes': 16, 'gpu': 0}) for name in ('first', 'second'))
+    hosts = tuple(make_host(physical, name=name, cpu_millis=1000, memory_bytes=16)
+                  for name in ('first', 'second'))
     return physical, hosts
 
 
@@ -60,7 +60,7 @@ def test_cluster_capacity_is_not_proof_of_restricted_pair_capacity():
     physical, hosts = topology()
     groups = transport_stage_groups(physical.stages, physical.exchanges)
     _prove_host_groups((physical.stages,), hosts=hosts, source_domains=None, transport_groups=groups)
-    scheduler = DataflowScheduler(physical, resources=ResourceObservations(), hosts=hosts)
+    scheduler = DataflowScheduler(physical, action_id='fixture', resources=ResourceObservations(), hosts=hosts)
     demands = [(stage.stage_id, stage.profile, stage.stage_id, stage.resident_bytes) for stage in physical.stages]
     assert set(scheduler._place_demands(demands).values()) == {'first','second'}
     for requirement in ('same_process', 'same_host_shared'):
@@ -68,25 +68,25 @@ def test_cluster_capacity_is_not_proof_of_restricted_pair_capacity():
         groups = transport_stage_groups(physical.stages, physical.exchanges)
         with pytest.raises(DataflowError, match='transport and resource'):
             _prove_host_groups((physical.stages,), hosts=hosts, source_domains=None, transport_groups=groups)
-        scheduler = DataflowScheduler(physical, resources=ResourceObservations(), hosts=hosts)
+        scheduler = DataflowScheduler(physical, action_id='fixture', resources=ResourceObservations(), hosts=hosts)
         with pytest.raises(DataflowError, match='sealed transport placement'):
             scheduler._place_demands(demands)
         wide = (replace(hosts[0], logical_resources={'cpu_millis': 1000, 'memory_bytes': 32, 'gpu': 0}), hosts[1])
-        scheduler = DataflowScheduler(physical, resources=ResourceObservations(), hosts=wide)
+        scheduler = DataflowScheduler(physical, action_id='fixture', resources=ResourceObservations(), hosts=wide)
         assert set(scheduler._place_demands(demands).values()) == {'first'}
 
 
 def test_unrestricted_same_stage_replicas_can_still_use_different_hosts():
     physical, hosts = topology(replicas=2)
     stage = physical.stages[0]
-    scheduler = DataflowScheduler(physical, resources=ResourceObservations(), hosts=hosts)
+    scheduler = DataflowScheduler(physical, action_id='fixture', resources=ResourceObservations(), hosts=hosts)
     demands = [(stage.stage_id, stage.profile, partition, stage.resident_bytes) for partition in stage.partitions]
     assert set(scheduler._place_demands(demands).values()) == {'first','second'}
 
 
 def test_reuse_and_direct_assignment_preserve_original_group_host():
     physical, hosts = topology('same_host_shared')
-    scheduler = DataflowScheduler(physical, resources=ResourceObservations(), hosts=hosts)
+    scheduler = DataflowScheduler(physical, action_id='fixture', resources=ResourceObservations(), hosts=hosts)
     scheduler.leases['original'] = SimpleNamespace(stage_id='stage-0', host_id='first')
     assert scheduler._transport_host_allowed('stage-1', 'first')
     assert not scheduler._transport_host_allowed('stage-1', 'second')
