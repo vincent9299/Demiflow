@@ -101,6 +101,9 @@ def test_native_host_deployment_drives_two_actions_through_one_managed_host(tmp_
             execution=ExecutionConfig(worker_host_ref=deployment.reference, workers=2, partitions=1,
                                       worker_mode='process', memory_bytes=256 << 20)
     ) as run:
+        host = run.worker_host
+        assert host.control is deployment and host.provider == 'native_remote'
+        assert host.execution_binding == run.execution_binding
         rows = data.range(4).map(
             lambda row: {'id': row['id'] + 3, 'pid': os.getpid()},
         ).take_all(max_rows=4, max_bytes=256 << 10)
@@ -116,6 +119,7 @@ def test_native_host_deployment_drives_two_actions_through_one_managed_host(tmp_
             assert physical.policy.provider == 'native_remote'
             assert all(entry['status'] == 'acked' for entry in run.journal.execution_commits(action_id))
         assert physical.exchanges
+        assert run.worker_host is host
         assert len(children) == 1 and children[0].poll() is None
     assert len(children) == 1 and children[0].poll() is not None
     assert len(delayed) == 1
