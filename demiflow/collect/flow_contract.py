@@ -180,4 +180,10 @@ def collect_facts(actor):
         kind, reservation = 'parse_wikitext', a['concurrency'] * (256 * a['max_chars'] + 2 * a['max_bytes'])
     else:
         raise TypeError('No native collect actor contract')
-    return {'native': {'contract': 'demiflow.collect.' + kind + '.v1', 'arguments': dict(a)}, 'reserved_bytes': reservation}
+    native = {'contract': 'demiflow.collect.' + kind + '.v1', 'arguments': dict(a)}
+    if type(actor) is ReadLocalObject and actor.store is not None:
+        from ..objects import local_content_declaration
+        declaration = local_content_declaration(actor.store, a)
+        native['external_content_stores'] = [dict(declaration,
+            store_identity=dict(declaration['store_identity']))]
+    return {'native': native, 'reserved_bytes': reservation}
