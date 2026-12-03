@@ -956,11 +956,19 @@ class RecordBlocks:
 
 
     def close(self):
-        stream, self._tail = self._tail, None
+        stream = self._tail
         if stream is not None:
-            # Cancellation closes local bytes; the original staging owner
-            # keeps responsibility for any unconfirmed settlement.
-            stream.close()
+            try:
+                if isinstance(stream, ScratchStream):
+                    # Honor the original close intent after all captured
+                    # readers leave. A failed settlement stays with recovery.
+                    stream.close(reconcile=self._reconcile_tail and not self._tail_close_failed)
+                else:
+                    stream.close()  # The saver owns only a borrowed prefix.
+            except BaseException:
+                self._tail_close_failed = True
+                raise
+            self._tail = None
 
     def prepare_blocks(self):
         self.flush()
