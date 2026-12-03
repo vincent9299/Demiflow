@@ -21,11 +21,11 @@ def object_locations(*, report=None, manifest=None, target=None):
         if (
             report is None
             and target is not None
-            and (target / "inspection.json").exists()
+            and manifest is not None
         ):
-            from demiflow.forge.runs.manager import _report
+            from demiflow.forge.runs.manager import _execution_facts
 
-            report = _report(target, manifest)
+            report = _execution_facts(target, manifest)
         # The launcher still verifies the required checked seal before execute.
         roots = sorted(
             {

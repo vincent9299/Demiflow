@@ -247,7 +247,7 @@ class RunContext:
 
     def __init__(self, directory, *, entry_identity=None, limits=None, resume=False,
                  journal=None, check_stop=None, training=None, explicit_limits=None,
-                 worker_host_ref=None, execution: ExecutionConfig | None = None):
+                 execution: ExecutionConfig | None = None):
         from demiflow.execution.executors.plan_capture import current_capture
         if current_capture() is not None:
             from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -261,15 +261,14 @@ class RunContext:
         self.requested_limits = limits
         if execution is not None and type(execution) is not ExecutionConfig:
             raise TypeError('execution must be an ExecutionConfig')
-        if execution is not None and execution.worker_host_ref is not None:
-            if worker_host_ref is not None and worker_host_ref != execution.worker_host_ref:
-                raise RecoveryContractError('Execution configuration and Worker deployment differ')
-            worker_host_ref = execution.worker_host_ref
+        worker_host_ref = None if execution is None else execution.worker_host_ref
         self.requested_execution = execution
         self.execution = None
         self.execution_binding = None
+        self.resource_envelope = None
         self.request_shares = None
         self.default_executor = None
+        self._owns_executor = False
         self._sdk_executor_scope = None
         self.explicit_limits = declared_limit_keys(limits, explicit_limits)
         self.unconfirmed_window = 'hard'
@@ -371,14 +370,24 @@ class RunContext:
 
     @classmethod
     def start(cls, directory=None, *, entry_identity=None, limits=None, training=None,
-              worker_host_ref=None, execution=None):
+              execution=None):
+        """Declare a new run with optional frozen execution settings.
+
+        Identity, the runtime lease and effective limits are established when
+        entering the returned context; construction starts no business work.
+        """
         directory = directory or Path(tempfile.gettempdir()) / "demiflow-runs" / uuid.uuid4().hex
         return cls(directory, entry_identity=entry_identity, limits=limits, training=training,
-                   worker_host_ref=worker_host_ref, execution=execution)
+                   execution=execution)
 
     @classmethod
     def resume(cls, reference, *, entry_identity=None, limits=None, training=None,
-               worker_host_ref=None, execution=None):
+               execution=None):
+        """Continue an original RunRef under its saved identity and total limits.
+
+        The returned context checks physical cleanup on entry. Actions still
+        validate their original code, state and confirmed results separately.
+        """
         if not isinstance(reference, RunRef):
             raise TypeError("Resume requires the original platform RunRef")
         # Unified history admission before any business start: the run must carry a
@@ -395,13 +404,15 @@ class RunContext:
         if binding.get("run_id") != reference.run_id:
             raise RecoveryContractError("RunRef identity does not match its directory")
         context = cls(reference.directory, entry_identity=entry_identity, limits=limits, resume=True,
-                      training=training, worker_host_ref=worker_host_ref, execution=execution)
+                      training=training, execution=execution)
         context.expected_run_id = reference.run_id
         return context
 
     @staticmethod
     def cancel(reference):
         """Request cancellation through the existing lifecycle control record."""
+        if type(reference) is not RunRef:
+            raise TypeError('Cancellation requires the original platform RunRef')
         journal = RunJournal(reference.directory)
         binding = journal.recovery_identity()
         if binding is None or binding['run_id'] != reference.run_id:
@@ -412,13 +423,15 @@ class RunContext:
     def attach(cls, journal, *, entry_identity=None, limits=None, explicit_limits=None, check_stop=None,
                training_project_root=None, execution=None):
         """Adopt a supervisor's existing run/attempt; do not invent another run."""
-        if execution is not None and not journal.path.is_file():
-            raise RecoveryContractError('Execution configuration requires an admitted host run')
+        if not journal.path.is_file():
+            raise RecoveryContractError('Attach requires an admitted host run')
         state = journal.execution_status()
-        if execution is not None and state is None:
-            raise RecoveryContractError('Execution configuration requires an admitted host run')
-        resuming = state is not None and state['attempt'] > 1
+        if state is None or type(state.get('attempt')) is not int or not 1 <= state['attempt'] <= 32:
+            raise RecoveryContractError('Attach requires an admitted host attempt')
+        resuming = state['attempt'] > 1
         binding = journal.recovery_identity() if resuming else None
+        if resuming and binding is None:
+            raise RecoveryContractError('Attached recovery requires its original run identity')
         if binding is not None and limits is not None and explicit_limits is None:
             # Older manifests recorded provenance only in the original run identity.
             explicit_limits = binding.get('limits_explicit', ())
@@ -477,10 +490,16 @@ class RunContext:
                 resource_root=execution.resource_root, diagnostics_root=execution.diagnostics_root,
                 planning_policy=planning)
         self.default_executor.bind_declaration_scope(self.ref, execution_binding=self.execution_binding)
-        self._journal_connections.callback(self.default_executor.close)
+        self._owns_executor = True
+        self._journal_connections.callback(self._close_owned_executor)
         scope = dataset_executor_scope(self.default_executor)
         scope.__enter__()
         self._sdk_executor_scope = scope
+
+    def _close_owned_executor(self):
+        if self._owns_executor:
+            self._owns_executor = False
+            self.default_executor.close()
 
     def _unbind_execution_executor(self):
         # ContextVar tokens belong to this Driver thread. The object itself
@@ -658,6 +677,10 @@ class RunContext:
                 _, bounds = resolve_runtime_policy({}, configuration['limits'], provider='local')
             self._run_control_bounds = bounds
             self.deadline = configuration["started_at"] + self.limits["timeout_s"]
+            # This is the parent's actual frozen grant, not another grant or
+            # a reconstruction from the run's requested resource ceilings.
+            from demiflow.resources.capacity import inherited_envelope
+            self.resource_envelope = inherited_envelope()
             if not self.external_control:
                 if not self.resuming:
                     self.journal.initialize(configuration, attempts=True)
@@ -710,103 +733,127 @@ class RunContext:
 
     def __exit__(self, exc_type, exc, tb):
         with self._lifecycle_lock:
+            if not self.active or self._closing:
+                raise RecoveryContractError('Only an entered RunContext can exit once')
             self._closing = True
             iterators = tuple(self._bound_iterators)
             self._execution_control_ready = False
             self._execution_control_retired = True
         failure = exc
-        def cleanup(label, callback):
+
+        def remember(label, error):
             nonlocal failure
+            if failure is None:
+                failure = error
+            elif error is not failure:
+                failure.add_note(label + ': ' + str(error))
+
+        def cleanup(label, callback):
             try:
                 callback()
-            except BaseException as cleanup_error:
-                if failure is None:
-                    failure = cleanup_error
-                elif cleanup_error is not failure:
-                    failure.add_note(label + ': ' + str(cleanup_error))
+            except BaseException as error:
+                remember(label, error)
+                return False
+            return True
 
         for iterator in iterators:
-            try:
-                iterator.close()
-            except BaseException as cleanup_error:
-                if failure is None:
-                    failure = cleanup_error
-                elif cleanup_error is not failure:
-                    failure.add_note('Dataset iterator closure also failed: ' + str(cleanup_error))
-        try:
-            self._unbind_execution_executor()
-        except BaseException as cleanup_error:
-            if failure is None:
-                failure = cleanup_error
-            elif cleanup_error is not failure:
-                failure.add_note('Dataset executor unbinding also failed: ' + str(cleanup_error))
-        finish_worker_hosts = getattr(self, '_finish_worker_hosts', None)
-        def finish_owned_state():
+            cleanup('Dataset iterator closure also failed', iterator.close)
+        cleanup('Dataset executor unbinding also failed', self._unbind_execution_executor)
+        cleanup('Run context restoration also failed', lambda: _CURRENT.reset(self._token))
+        cleanup('Dataset executor closure also failed', self._close_owned_executor)
+
+        def finish_owned_resources():
+            """Apply the same completion gates after synchronous or deferred exit."""
+            from demiflow.execution.hosts.run_state import RunResourceState
             from demiflow.execution.storage.gc import finish_run_gc
-            cleanup('Run GC also failed', lambda: finish_run_gc(self))
-            cleanup('Run orphan cleanup also failed', lambda: self.journal.clean_orphans(self.fence))
-            if finish_worker_hosts is not None:
-                cleanup('Native Worker host closure also failed', finish_worker_hosts)
 
-        def finish_journal():
-            if not self.external_control:
-                self.journal.finish_execution(self.fence, 'succeeded' if failure is None else 'failed')
-            else:
-                self.journal.release_execution(self.fence)
+            def check_owned_exit():
+                if getattr(self, '_published_gc_guard_failed', False):
+                    raise RecoveryContractError('Original action cleanup remains unconfirmed')
+                if RunResourceState(self.journal).unfinished_scopes(self.ref.run_id):
+                    raise RecoveryContractError('Original physical resource scopes remain unconfirmed')
 
-        workers = [worker for worker in self._quarantined_workers if worker.is_alive()]
+            def check_complete():
+                if self.journal.incomplete_execution():
+                    raise RecoveryContractError('Run has unconfirmed actions, outputs, state or source ACKs')
+
+            try:
+                finish_hosts = getattr(self, '_finish_worker_hosts', None)
+                if finish_hosts is not None and not cleanup('Native Worker host closure also failed', finish_hosts):
+                    return  # Failed host confirmation cannot authorize material GC.
+                # A terminated cleanup thread may have failed. Its termination
+                # alone never proves that resources or material owners exited.
+                if not cleanup('Run owner verification also failed', check_owned_exit):
+                    return  # Original recovery retains the durable owner/scope facts.
+                gc_finished = cleanup('Run GC also failed', lambda: finish_run_gc(self))
+                result = getattr(self, '_published_gc_result', None)
+                if result and result.get('blocked'):
+                    remember('Run GC remains pending', RecoveryContractError(
+                        'Run GC remains pending: ' + str(result['blocked'])))
+                    return
+                if gc_finished:
+                    cleanup('Run orphan cleanup also failed', lambda: self.journal.clean_orphans(self.fence))
+                # Check both gates even when an earlier error already prevents
+                # success. An asynchronous drain must not skip either check.
+                cleanup('Run stop check also failed', self.check_stop)
+                cleanup('Run completion check also failed', check_complete)
+                if not self.external_control:
+                    cleanup('Run final confirmation also failed', lambda: self.journal.finish_execution(
+                        self.fence, 'succeeded' if failure is None else 'failed'))
+                else:
+                    cleanup('Run final confirmation also failed', lambda: self.journal.release_execution(self.fence))
+            finally:
+                self.active = False
+                cleanup('Run journal closure also failed', self._journal_connections.close)
+                cleanup('Run lease closure also failed', self._close_runtime_lease)
+
+        with self._lifecycle_lock:
+            workers = [worker for worker in self._quarantined_workers if worker.is_alive()]
         if workers:
-            # A blocked native writer cannot be killed safely. Keep its handles
-            # and exclusive run lease isolated until its producer exits. This
-            # finalizer schedules no graph work and permits no replacement owner.
+            # Keep the original journal and lease with actual live cleanup.
+            # Entry locks are distinct from persistent physical allocations.
             self._draining = True
-            _CURRENT.reset(self._token)
-            def finish_owned_resources():
-                nonlocal failure
+            pending_error = RecoveryContractError('Native writer is isolated while draining; run lease is retained')
+            remember('Run has live owned cleanup', pending_error)
+
+            def drain_owned_resources():
+                join_failed = set()
                 try:
-                    for worker in workers:
-                        worker.join()
-                    if failure is None:
-                        failure = RecoveryContractError('Run exited while owned work was still draining')
-                    finish_owned_state()
-                    cleanup('Run final confirmation also failed', finish_journal)
+                    pending = workers
+                    while pending:
+                        for worker in pending:
+                            try:
+                                worker.join()
+                            except BaseException as error:
+                                if worker not in join_failed:
+                                    remember('Run drain also failed', error)
+                                    join_failed.add(worker)
+                                # A failed wait does not stop its real owner.
+                                # Keep this finalizer following it, with bounded
+                                # error notes and without a busy retry loop.
+                                if worker.is_alive():
+                                    threading.Event().wait(0.05)
+                        with self._lifecycle_lock:
+                            pending = [worker for worker in self._quarantined_workers if worker.is_alive()]
+                    finish_owned_resources()
                 finally:
-                    self.active = False
-                    cleanup('Run journal closure also failed', self._journal_connections.close)
-                    cleanup('Run lease closure also failed', self._close_runtime_lease)
                     self._drain_failure = failure
-            self._drain_finalizer = threading.Thread(target=finish_owned_resources,
+
+            self._drain_finalizer = threading.Thread(target=drain_owned_resources,
                 name='demiflow-owned-writer-drain', daemon=True)
             self._drain_finalizer.start()
             if exc is None:
-                if failure is not None:
-                    failure.add_note('Native writer is isolated while draining; run lease is retained')
-                    raise failure
-                raise RecoveryContractError('Native writer is isolated while draining; run lease is retained')
+                raise failure
             return False
-        try:
-            if self.active:
-                finish_owned_state()
-                if failure is None:
-                    cleanup('Run stop check also failed', self.check_stop)
-                if failure is None:
-                    def check_complete():
-                        if self.journal.incomplete_execution():
-                            raise RecoveryContractError("Run has unconfirmed actions, outputs, state or source ACKs")
-                    cleanup('Run completion check also failed', check_complete)
-                cleanup('Run final confirmation also failed', finish_journal)
-        finally:
-            self.active = False
-            cleanup('Run journal closure also failed', self._journal_connections.close)
-            cleanup('Run context restoration also failed', lambda: _CURRENT.reset(self._token))
-            cleanup('Run lease closure also failed', self._close_runtime_lease)
+        finish_owned_resources()
         if exc is None and failure is not None:
             raise failure
         return False
 
     def quarantine_worker(self, worker):
-        if worker not in self._quarantined_workers:
-            self._quarantined_workers.append(worker)
+        with self._lifecycle_lock:
+            if worker not in self._quarantined_workers:
+                self._quarantined_workers.append(worker)
 
     def check_stop(self):
         if not self.active:
