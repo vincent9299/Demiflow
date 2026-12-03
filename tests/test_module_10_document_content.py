@@ -1,0 +1,55 @@
+"""Document publication uses cold declarations and original material authority."""
+from pathlib import Path
+from types import MappingProxyType
+
+import pytest
+
+from demiflow.collect.document_library import DocumentLibrary
+from demiflow.collect.document_library_target import (
+    DocumentLibraryTarget, external_content_declarations,
+)
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.objects import LocalObjectStore
+
+
+def test_sealed_document_content_projection_is_cold_and_immutable(tmp_path, monkeypatch):
+    target = DocumentLibraryTarget(DocumentLibrary(tmp_path / 'index.sqlite', tmp_path / 'objects'),
+                                   'request', batch_rows=3)
+    identity = target.recovery_identity()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('cold projection attempted path resolution or construction')
+
+    monkeypatch.setattr(DocumentLibrary, '__post_init__', forbidden)
+    monkeypatch.setattr(LocalObjectStore, '__init__', forbidden)
+    monkeypatch.setattr(Path, 'resolve', forbidden)
+    plain, = external_content_declarations(identity)
+    frozen_identity = MappingProxyType({**identity, 'library': MappingProxyType({
+        **identity['library'], 'parser_versions': tuple(identity['library']['parser_versions'])})})
+    frozen, = external_content_declarations(frozen_identity)
+    assert plain == frozen
+    assert plain['store_identity'] == dict(directory=str(tmp_path / 'objects'), read_domain='host',
+                                           domain_id=None, store_id='raw', layout='sha256_prefix2')
+    assert plain['retention'] == 'provider_persistent'
+    with pytest.raises(TypeError):
+        plain['store_identity']['directory'] = '/elsewhere'
+    assert not (tmp_path / 'objects').exists()
+
+
+@pytest.mark.parametrize('alter', [
+    lambda x: x.update(schema='unknown'),
+    lambda x: x.update(batch_rows=True),
+    lambda x: x.update(request=''),
+    lambda x: x['library'].update(read_domain='shared'),
+    lambda x: x['library'].update(object_directory='/original/../other'),
+    lambda x: x['library'].update(object_directory='relative'),
+    lambda x: x['library'].update(parser_versions=['b', 'a']),
+    lambda x: x['library'].update(lock_timeout_s=float('nan')),
+])
+def test_cold_projection_rejects_unsealed_shapes(tmp_path, alter):
+    target = DocumentLibraryTarget(DocumentLibrary(tmp_path / 'index.sqlite', tmp_path / 'objects'),
+                                   'request')
+    identity = target.recovery_identity()
+    alter(identity)
+    with pytest.raises(DataflowError, match='CORRUPT_ARTIFACT'):
+        external_content_declarations(identity)
