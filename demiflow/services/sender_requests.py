@@ -29,6 +29,7 @@ class _Share:
     next_start: float = 0
     stopped: bool = False
     retired_rate: bool = False
+    retired_concurrency: int = 0
 
 
 @dataclass
@@ -122,6 +123,8 @@ class SenderRequestControl:
             raise DataflowError('UNKNOWN_EFFECT', 'Request sender authority was not confirmed') from self._failed
 
     def reclaim(self, notice):
+        if notice.quota_epoch != self._epoch:
+            raise DataflowError('FENCED', 'Request reclaim differs from the original sender epoch')
         with self._lock:
             for share in self._shares.values():
                 if share.grant.grant_id == notice.grant_id:
@@ -148,7 +151,7 @@ class SenderRequestControl:
         for share in self._shares.values():
             if not share.stopped:
                 continue
-            concurrency = 0 if share.active else share.grant.concurrency or 0
+            concurrency = (share.grant.concurrency or 0) - share.retired_concurrency - share.active
             rate = share.grant.rate_shares is not None and not share.retired_rate
             if concurrency or rate:
                 return share, concurrency, rate
@@ -183,16 +186,30 @@ class SenderRequestControl:
 
     async def _complete_return(self, share, command):
         try:
-            await asyncio.to_thread(share.release, command)
+            await self._control_call(share.release, command)
             with self._lock:
                 share.retired_rate |= command.return_rate
-                if command.idle_concurrency or share.grant.concurrency is None:
+                share.retired_concurrency += command.idle_concurrency
+                if (share.retired_concurrency == (share.grant.concurrency or 0)
+                        and (share.grant.rate_shares is None or share.retired_rate)):
                     del self._shares[share.grant.quota_key]
         except (Exception, asyncio.CancelledError) as exc:
             with self._lock:
                 self._failed = exc
         finally:
             self._job_done()
+
+    @staticmethod
+    async def _control_call(callback, command):
+        """A cancelled loop waiter cannot erase an in-flight authority reply."""
+        task = asyncio.create_task(asyncio.to_thread(callback, command))
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+        return task.result(), cancelled
 
     def _job_done(self):
         with self._lock:
@@ -215,18 +232,28 @@ class SenderRequestControl:
 
     async def _request_shares(self, access, command, limits, demand):
         try:
-            reply = await asyncio.to_thread(access.acquire, command)
+            reply, cancelled = await self._control_call(access.acquire, command)
+            try:
+                access.check_active()
+                active = not cancelled
+            except BaseException:
+                active = False
             with self._lock:
                 if isinstance(reply, ShareWait):
+                    if not active:
+                        self._demand = None
+                        return
                     if reply.retry_after_ms is not None:
                         demand.retry_at = time.monotonic() + reply.retry_after_ms / 1000
                     return
-                if len(reply) != len(limits) or set(limits) != {grant.quota_key for grant in reply}:
+                if (type(reply) is not tuple or any(type(grant) is not QuotaGrant for grant in reply)
+                        or len(reply) != len(limits) or set(limits) != {grant.quota_key for grant in reply}):
                     raise DataflowError('FENCED', 'Request share reply differs from its exact quota keys')
                 self._demand = None
                 for grant in reply:
                     limit = limits[grant.quota_key]
-                    if ((grant.concurrency is not None) != (limit.concurrency is not None)
+                    if (grant.sender_id != self._sender or grant.quota_epoch != self._epoch
+                            or (grant.concurrency is not None) != (limit.concurrency is not None)
                             or grant.concurrency is not None and (command.desired_concurrency is None
                                 or not 1 <= grant.concurrency <= min(command.desired_concurrency, limit.concurrency))
                             or (grant.rate_shares is not None) != (limit.rate is not None)
@@ -239,7 +266,8 @@ class SenderRequestControl:
                             raise DataflowError('FENCED', 'Request share changed an existing grant')
                         continue
                     self._highest_grant_id = max(self._highest_grant_id, int(grant.grant_id))
-                    stopped = grant.grant_id in self._early_reclaims
+                    stopped = (grant.grant_id in self._early_reclaims or not active
+                               or demand.waiter not in self._waiters)
                     self._early_reclaims.discard(grant.grant_id)
                     share = _Share(grant, access.release, command.desired_concurrency, stopped=stopped)
                     share.stopped |= self._needs_larger_request(share, limit)

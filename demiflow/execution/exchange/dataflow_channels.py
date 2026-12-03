@@ -128,7 +128,8 @@ def _put_verified(store, raw, *, media_type):
     """One atomic content-addressed write; the returned ref must match reality."""
     ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=media_type)
     if (not isinstance(ref, ArtifactRef) or ref.size_bytes != len(raw)
-            or ref.digest != hashlib.sha256(raw).hexdigest()):
+            or ref.digest != hashlib.sha256(raw).hexdigest()
+            or ref.store_id != store.store_id or ref.media_type != media_type):
         _fail("CORRUPT_ARTIFACT", "store returned a mismatched artifact ref")
     return ref
 
@@ -798,11 +799,93 @@ def _validate_frontier(fields, spec, doc, bounds, *, legacy=False):
             _fail("CORRUPT_ARTIFACT", "channel completion delivery has no durable record ref")
 
 
-def _segment_record(entry):
+def _segment_members(manifest, *, bounds):
+    """Validate the original segment grammar for both recovery and typed GC."""
+    required = {"schema", "channel_id", "edge_id", "route_epoch", "producer_partitions",
+                "sequence_start", "sequence_end", "count", "segment_id", "content_digest", "records"}
+    if (type(manifest) is not dict or set(manifest) != required or manifest['schema'] != _SEGMENT_SCHEMA
+            or not _bounded_integer(manifest['route_epoch']) or not _is_digest(manifest['edge_id'])):
+        _fail('CORRUPT_ARTIFACT', 'invalid original segment fields')
+    _ident(manifest['channel_id'], 'segment channel')
+    producers, records = manifest['producer_partitions'], manifest['records']
+    if (type(producers) is not list or not producers or len(producers) > bounds.max_partitions
+            or any(type(part) is not str for part in producers) or len(producers) != len(set(producers))
+            or type(records) is not list or not records or len(records) > bounds.max_pending_events
+            or not _bounded_integer(manifest['count'], 1) or manifest['count'] != len(records)
+            or not _bounded_integer(manifest['sequence_start']) or not _bounded_integer(manifest['sequence_end'])):
+        _fail('CORRUPT_ARTIFACT', 'invalid original segment membership or range')
+    for producer in producers:
+        _ident(producer, 'segment producer')
+    from ..contracts.record_codec import document_limit, admit_workspace, metadata_bytes
+    previous, size, encoded_size = -1, 0, 0
+    for index, entry in enumerate(records):
+        if (type(entry) is not dict or set(entry) != {'record_id', 'sequence', 'encoded_bytes', 'data_b64', 'ref', 'data_ref'}
+                or not _is_digest(entry['record_id']) or not _bounded_integer(entry['encoded_bytes'], 1)
+                or not _bounded_integer(entry['sequence']) or entry['sequence'] <= previous
+                or index == 0 and entry['sequence'] != manifest['sequence_start']):
+            _fail('CORRUPT_ARTIFACT', 'segment has an invalid original record interval')
+        # This v3 producer always embeds the transfer document. A second body
+        # reference would violate the original EncodedRecord exclusive payload.
+        if entry['ref'] is not None or entry['data_ref'] is not None:
+            _fail('CORRUPT_ARTIFACT', 'inline segment cannot carry a second transfer body')
+        text = entry['data_b64']
+        if (type(text) is not str or not text.isascii() or entry['encoded_bytes'] > document_limit(bounds)
+                or len(text) != 4 * ((entry['encoded_bytes'] + 2) // 3)):
+            _fail('BUDGET_EXCEEDED', 'segment record exceeds its original document bound')
+        encoded_size += len(text)
+        if encoded_size > min(MAX_DOCUMENT_BYTES, bounds.max_spill_bytes):
+            _fail('BUDGET_EXCEEDED', 'segment exceeds its original bounded carrier')
+        previous, size = entry['sequence'], size + entry['encoded_bytes']
+    if previous != manifest['sequence_end']:
+        _fail('CORRUPT_ARTIFACT', 'segment sequence tail differs from its records')
+    admit_workspace(2 * metadata_bytes(manifest) + encoded_size, bounds)
+    digest = hashlib.sha256(document(records)).hexdigest()
+    expected = identity(['dataflow-segment-v3', manifest['channel_id'], manifest['route_epoch'], producers,
+                         manifest['sequence_start'], manifest['sequence_end'], digest])
+    if (manifest['content_digest'], manifest['segment_id']) != (digest, expected):
+        _fail('CORRUPT_ARTIFACT', 'segment changed its original content identity')
+    return records, size
+
+
+def _seal_members(seal, *, bounds):
+    if (type(seal) is not dict or set(seal) != {'schema', 'scope_id', 'generation', 'membership', 'producers', 'status'}
+            or seal['schema'] != _SEAL_SCHEMA or seal['status'] != 'success'
+            or not _bounded_integer(seal['generation'])):
+        _fail('CORRUPT_ARTIFACT', 'invalid original finite seal')
+    _ident(seal['scope_id'], 'finite seal scope')
+    partitions, members = seal['membership'], seal['producers']
+    if (type(partitions) is not list or not partitions or len(partitions) > bounds.max_partitions
+            or any(type(part) is not str for part in partitions) or partitions != sorted(set(partitions))
+            or type(members) is not list or len(members) != len(partitions)):
+        _fail('CORRUPT_ARTIFACT', 'finite seal membership is not canonical')
+    from ..contracts.record_codec import admit_workspace, metadata_bytes
+    admit_workspace(2 * metadata_bytes(seal), bounds)
+    result = []
+    for part, member in zip(partitions, members):
+        if (type(member) is not dict or set(member) != {'partition_id', 'generation', 'status', 'last_sequence', 'manifest_ref'}
+                or member['partition_id'] != part or member['generation'] != seal['generation']
+                or not _bounded_integer(member['generation']) or member['status'] != 'succeeded'
+                or not _bounded_integer(member['last_sequence'], -1)):
+            _fail('CORRUPT_ARTIFACT', 'finite seal lacks its original succeeded member')
+        result.append(ProducerCompletion(part, member['generation'], member['status'], member['last_sequence'],
+                                         _ref_from_doc(member['manifest_ref'])))
+    return tuple(result)
+
+
+def _segment_record(entry, *, bounds=None):
+    if bounds is not None:
+        from ..contracts.record_codec import document_limit, admit_workspace
+        encoded, size = entry['data_b64'], entry['encoded_bytes']
+        if (type(encoded) is not str or size > document_limit(bounds)
+                or len(encoded) != 4 * ((size + 2) // 3)):
+            _fail('BUDGET_EXCEEDED', 'segment record exceeds its declared bounded document')
+        admit_workspace(size + 64, bounds)
     try:
         data = base64.b64decode(entry["data_b64"], validate=True)
     except (ValueError, TypeError) as exc:
         raise DataflowError("CORRUPT_ARTIFACT", "buffer segment record is not valid base64") from exc
+    if len(data) != entry['encoded_bytes']:
+        _fail('CORRUPT_ARTIFACT', 'segment record differs from its declared length')
     ref = _ref_from_doc(entry["ref"]) if entry["ref"] is not None else None
     return EncodedRecord(record_id=entry["record_id"], encoding=RECORD_ENCODING,
                          data=data, ref=ref, encoded_bytes=entry["encoded_bytes"],
@@ -820,41 +903,19 @@ def _verify_completion_buffer(doc, spec, *, store, bounds, frame_call=None):
     if frame_call is not None:
         from demiflow.execution.contracts.record_codec import admit_workspace, json_copy_workspace
         frame_call(admit_workspace, 2 * json_copy_workspace(manifest), bounds)
-    if (set(manifest) != {"schema", "channel_id", "edge_id", "route_epoch", "producer_partitions",
-                          "sequence_start", "sequence_end", "count", "segment_id", "content_digest", "records"}
-            or not _bounded_integer(manifest["route_epoch"])
-            or (manifest["schema"], manifest["channel_id"], manifest["edge_id"], manifest["route_epoch"],
-                manifest["producer_partitions"]) != (_SEGMENT_SCHEMA, spec.channel_id, spec.edge_id,
-                                                      spec.route_epoch, list(spec.producer_partitions))):
-        _fail("CORRUPT_ARTIFACT", "completion buffer differs from its sealed channel")
-    records = manifest["records"]
-    if (type(records) is not list or not records or not _bounded_integer(manifest["count"], 1)
-            or manifest["count"] != len(records) or not _bounded_integer(manifest["sequence_start"])
-            or not _bounded_integer(manifest["sequence_end"])
-            or manifest["sequence_end"] >= doc["sequence_next"]):
-        _fail("CORRUPT_ARTIFACT", "completion buffer exceeds its issued sequence frontier")
-    content_digest = hashlib.sha256(document(records)).hexdigest()
-    segment_id = identity(["dataflow-segment-v3", spec.channel_id, spec.route_epoch,
-        list(spec.producer_partitions), manifest["sequence_start"], manifest["sequence_end"], content_digest])
-    if (manifest["content_digest"], manifest["segment_id"]) != (content_digest, segment_id):
-        _fail("CORRUPT_ARTIFACT", "completion buffer changed its original content digest")
-    previous = -1
-    size = 0
-    for index, entry in enumerate(records):
-        if (type(entry) is not dict or set(entry) != {"record_id", "sequence", "encoded_bytes", "data_b64", "ref", "data_ref"}
-                or not _is_digest(entry["record_id"]) or not _bounded_integer(entry["encoded_bytes"], 1)
-                or not _bounded_integer(entry["sequence"]) or entry["sequence"] <= previous
-                or (index == 0 and entry["sequence"] != manifest["sequence_start"])):
-            _fail("CORRUPT_ARTIFACT", "completion buffer has an invalid record interval")
-        encoded = _segment_record(entry)
+    records, size = _segment_members(manifest, bounds=bounds)
+    if ((manifest['channel_id'], manifest['edge_id'], manifest['route_epoch'], manifest['producer_partitions'])
+            != (spec.channel_id, spec.edge_id, spec.route_epoch, list(spec.producer_partitions))
+            or manifest['sequence_end'] >= doc['sequence_next']):
+        _fail('CORRUPT_ARTIFACT', 'completion buffer differs from its sealed channel and sequence frontier')
+    for entry in records:
+        encoded = _segment_record(entry, bounds=bounds)
         def call(function, *args, retained=0, **kwargs):
             from ..contracts.record_codec import metadata_bytes
             return frame_call(function, *args, retained=metadata_bytes(manifest) + retained, **kwargs)
         resolve_record(encoded, store=store, bounds=bounds, frame_call=call if frame_call is not None else None)
-        previous = entry["sequence"]
-        size += encoded.encoded_bytes
     buffer_limit = spec.storage_bytes if spec.mode == "finite_sealed" else spec.credit_bytes
-    if previous != manifest["sequence_end"] or size != doc["buffer_bytes"] or size > buffer_limit:
+    if size != doc["buffer_bytes"] or size > buffer_limit:
         _fail("CORRUPT_ARTIFACT", "completion buffer does not conserve its original rows and bytes")
     return manifest
 
@@ -870,21 +931,11 @@ def _verify_completion_seal(doc, spec, *, store, bounds, frame_call=None):
     if frame_call is not None:
         from demiflow.execution.contracts.record_codec import admit_workspace, json_copy_workspace
         frame_call(admit_workspace, json_copy_workspace(seal), bounds)
-    if (set(seal) != {"schema", "scope_id", "generation", "membership", "producers", "status"}
-            or (seal["schema"], seal["scope_id"], seal["status"]) != (_SEAL_SCHEMA, spec.scope_id, "success")
-            or not _bounded_integer(seal["generation"]) or seal["membership"] != sorted(spec.producer_partitions)
-            or type(seal["producers"]) is not list or len(seal["producers"]) != len(spec.producer_partitions)):
-        _fail("CORRUPT_ARTIFACT", "completion seal differs from the original finite scope")
-    for member, partition in zip(seal["producers"], seal["membership"]):
-        if (type(member) is not dict or set(member) != {"partition_id", "generation", "status", "last_sequence", "manifest_ref"}
-                or member["partition_id"] != partition or not _bounded_integer(member["generation"])
-                or member["generation"] != seal["generation"] or member["status"] != "succeeded"
-                or not _bounded_integer(member["last_sequence"], -1)
-                or not store.inspect(_ref_from_doc(member["manifest_ref"]))):
-            _fail("CORRUPT_ARTIFACT", "completion seal lacks an original succeeded producer")
-
-    return tuple(ProducerCompletion(item['partition_id'], item['generation'], item['status'],
-        item['last_sequence'], _ref_from_doc(item['manifest_ref'])) for item in seal['producers'])
+    members = _seal_members(seal, bounds=bounds)
+    if (seal['scope_id'] != spec.scope_id or seal['membership'] != sorted(spec.producer_partitions)
+            or any(not store.inspect(member.manifest_ref) for member in members)):
+        _fail('CORRUPT_ARTIFACT', 'completion seal differs from its original finite scope or material')
+    return members
 
 
 def read_finite_seal_members(seal_ref, *, spec, store, bounds, frame_call=None):
@@ -1069,8 +1120,43 @@ def channel_producer_completions(state):
     return tuple(result)
 
 
-def channel_material_refs(value, *, media_type):
-    """Project the typed durable children of channel evidence for ArtifactStore GC."""
+def channel_material_refs(value, *, media_type, bounds=None):
+    """Project only declared children; business JSON never introduces roots."""
+    if media_type in (SEGMENT_MEDIA_TYPE, SEAL_MEDIA_TYPE):
+        if type(bounds) is not Bounds:
+            _fail('INVALID_CONTRACT', 'segment and seal projection require original bounds')
+        if media_type == SEAL_MEDIA_TYPE:
+            return tuple(member.manifest_ref for member in _seal_members(value, bounds=bounds))
+        from ..contracts.record_codec import _decode_record_dependencies, metadata_bytes, admit_workspace
+        records, _ = _segment_members(value, bounds=bounds)
+        refs = []
+        retained = metadata_bytes(value)
+        for entry in records:
+            # The base64 source and decoded bytes coexist; admit before decode.
+            admit_workspace(retained + entry['encoded_bytes'] + 64, bounds)
+            encoded = _segment_record(entry, bounds=bounds)
+            original, materials, legacy, _ = _decode_record_dependencies(encoded.data,
+                record_id=encoded.record_id, sequence=encoded.sequence, bounds=bounds,
+                retained=retained + metadata_bytes(refs))
+            children = [*original, *materials]
+            if legacy is not None:
+                # This is the explicit historical provenance slot, never an
+                # arbitrary business string that happens to resemble JSON.
+                if len(legacy) > bounds.max_control_bytes:
+                    _fail('BUDGET_EXCEEDED', 'legacy provenance reference exceeds its original bound')
+                admit_workspace(retained + metadata_bytes(refs) + 4 * len(legacy) + 64, bounds)
+                try:
+                    children.append(_ref_from_doc(json.loads(legacy)))
+                except (ValueError, TypeError) as exc:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'invalid original legacy provenance reference') from exc
+            for child in children:
+                if child not in refs:
+                    if len(refs) >= bounds.max_pending_events:
+                        _fail('BUDGET_EXCEEDED', 'segment children exceed the original metadata window')
+                    admit_workspace(retained + metadata_bytes(refs) + metadata_bytes(child) + 64, bounds)
+                    refs.append(child)
+            del encoded
+        return tuple(refs)
     state = _channel_evidence_state(value, media_type)
     refs = [_ref_from_doc(state[key]) for key in ("buffer_segment", "seal_ref") if state[key] is not None]
     refs.extend(item.manifest_ref for item in channel_producer_completions(state))
@@ -1359,7 +1445,7 @@ def restore_channels(specs, refs, *, services):
         manifest = _verify_completion_buffer(doc, spec, store=store, bounds=bounds)
         if manifest is not None:
             for entry in manifest["records"]:
-                encoded = _segment_record(entry)
+                encoded = _segment_record(entry, bounds=bounds)
                 state.enqueue(channel_id, entry["sequence"], encoded)
     return state
 

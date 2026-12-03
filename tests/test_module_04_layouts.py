@@ -53,6 +53,26 @@ def test_key_owners_keep_buckets_above_active_replica_ceiling():
     assert len(owners[graph.terminals[0]].partitions) == 1
 
 
+def test_independent_row_instance_ceiling_does_not_create_extra_whole_partitions():
+    from demiflow.planning.dataflow_place import _seal_whole_replica_targets
+
+    graph, _, _, stages = compiled(dataset().select_columns(['k']), default_partitions=1,
+                                   max_replicas=4, max_active_workers=4)
+    transform = next(node for node in graph.nodes if node.kind == 'transform')
+    candidate = next(stage for stage in stages if transform.occurrence_id in stage.occurrences)
+    assert len(candidate.partitions) == candidate.replica_target == 1
+    assert candidate.replica_max == 4
+    whole = _seal_whole_replica_targets(stages, SimpleNamespace(
+        simultaneous_groups=tuple((stage.stage_id,) for stage in stages)))
+    frozen = next(stage for stage in whole if stage.stage_id == candidate.stage_id)
+    assert frozen.partitions == candidate.partitions
+    assert frozen.replica_target == frozen.replica_max == 1
+    graph, _, _, stages = compiled(dataset().map(lambda row: row), default_partitions=1,
+                                   max_replicas=4, max_active_workers=4)
+    opaque = next(node for node in graph.nodes if node.kind == 'transform')
+    assert next(stage for stage in stages if opaque.occurrence_id in stage.occurrences).replica_max == 1
+
+
 def test_fusion_requires_row_local_work_lifetime_and_order_proof():
     graph, _, _, stages = compiled(dataset().select_columns(['k', 'v']).drop_columns(['v']))
     nodes = [n for n in graph.nodes if n.kind == 'transform']

@@ -204,36 +204,41 @@ def frozen_row_layout_bound(payload_bytes, *, record_metadata, backing_bytes, bo
 
 
 def _layout_budget(layout, bounds):
-    from .dataflow import _freeze_json
-    from .dataflow_codec import _walk_budget
-    from .dataflow import thaw_json
+    """Measure exact canonical metadata before copies, encoders or DTOs."""
+    from types import SimpleNamespace, MappingProxyType
+    from demiflow.resources.contracts import _plain_mapping
+    from .dataflow_codec import _Projection
     maximum = bounds.max_control_bytes if bounds is not None else 1024 * 1024
     depth = min(32, bounds.max_depth) if bounds is not None else 32
-    pending, count, text_bytes = [(layout, 0)], 0, 0
-    while pending:
-        item, level = pending.pop()
+    count = 0
+    def check(item, level):
+        nonlocal count
         count += 1
         if count > 65536 or level > depth:
             _fail('buffer layout exceeds structural budget', budget=True)
-        if isinstance(item, Mapping):
-            if len(item) > 65536:
+        if type(item) in (dict, MappingProxyType):
+            mapping = _plain_mapping(item)
+            if mapping is None:
+                _fail('buffer layout requires a builtin mapping backing')
+            if count + 2 * len(mapping) > 65536:
                 _fail('buffer layout exceeds structural budget', budget=True)
-            pending.extend((part, level + 1) for pair in item.items() for part in pair)
-        elif type(item) in (list, tuple):
-            if len(item) > 65536:
+            for key, value in mapping.items():
+                check(key, level + 1)
+                check(value, level + 1)
+        elif type(item) in (tuple, list):
+            if count + len(item) > 65536:
                 _fail('buffer layout exceeds structural budget', budget=True)
-            pending.extend((part, level + 1) for part in item)
-        elif type(item) is str:
-            if len(item) > maximum:
-                _fail('buffer layout exceeds metadata byte budget', budget=True)
-            text_bytes += len(item.encode('utf8'))
-            if text_bytes > maximum:
-                _fail('buffer layout exceeds metadata byte budget', budget=True)
-    frozen = _freeze_json(thaw_json(layout), 'buffer layout')
-    state = _walk_budget(thaw_json(frozen), depth)
-    if state[1] > maximum or len(layout_bytes(frozen)) > maximum:
-        _fail('buffer layout exceeds metadata byte budget', budget=True)
-    return frozen
+            for value in item:
+                check(value, level + 1)
+    check(layout, 0)
+    projection = _Projection(SimpleNamespace(max_control_bytes=maximum, max_depth=depth + 1), emit=False)
+    try:
+        projection.json(layout, 0)
+    except DataflowError as exc:
+        if exc.code == 'BUDGET_EXCEEDED':
+            _fail('buffer layout exceeds metadata byte budget', budget=True)
+        raise
+    return projection.size
 
 
 def _arrow_type(node, bounds):
@@ -263,10 +268,10 @@ def validate_buffer_layout(layout, buffers=None, *, bounds=None, row_count=None,
 With buffers present, offsets/null maps and Arrow children are validated too.
 Unbound source layouts are allowed only inside a process, before publication.
 """
+    _layout_budget(layout, bounds)
     _closed(layout, {'schema', 'records', 'values', 'buffers'}, 'buffer layout')
     if layout['schema'] not in (_SCHEMA, _EXTERNAL_SCHEMA):
         _fail('unsupported native buffer schema')
-    _layout_budget(layout, bounds)
     records, values, spans = (_array(layout[name], 'buffer layout.' + name)
                               for name in ('records', 'values', 'buffers'))
     if row_count is not None and len(records) != row_count:
@@ -383,10 +388,9 @@ Unbound source layouts are allowed only inside a process, before publication.
         if at >= len(values) or values[at]['kind'] != 'mapping':
             _fail('native row must identify a mapping')
         if not unbound:
-            parsed = _record_metadata(record)
+            _validate_record_metadata(record)
             if layout['schema'] == _SCHEMA:
-                from .dataflow import ExternalContent
-                if any(type(ref) is ExternalContent for ref in parsed.material_refs):
+                if any(ref.get('kind') == 'external_content' for ref in record['material_refs']):
                     _fail('External content requires buffer_layout.v2')
     return None
 
@@ -432,6 +436,34 @@ def _validate_arrow_ranges(node, kind, values, lengths, buffers):
         require(1, (total + 7) // 8)
     else:
         require(1, total * (kind.byte_width if pa.types.is_fixed_size_binary(kind) else kind.bit_width // 8))
+
+
+def _validate_record_metadata(item):
+    from .dataflow import thaw_json, MAX_RECORD_MATERIAL_REFS
+    from .dataflow_codec import _WIRE_TYPES, _validate_field, _validate_record_material_reference
+    specs = dict(_WIRE_TYPES['Record'][1])
+    for name in ('record_id', 'source_position', 'encoded_bytes', 'sequence', 'schema_ref', 'block_partition'):
+        _validate_field(thaw_json(item[name]), specs[name], 'Native record.' + name)
+    refs = _array(item['material_refs'], 'native material refs')
+    if len(refs) > MAX_RECORD_MATERIAL_REFS:
+        _fail('native material reference budget exceeded', budget=True)
+    seen, values = {}, []
+    for raw in refs:
+        ref = thaw_json(raw)
+        _validate_record_material_reference(ref)
+        if ref.get('kind') == 'external_content':
+            domain = ref['domain']
+            key = ('external', ref['provider'], ref['store_id'], ref['object_ref']['uri'], ref['object_ref']['sha256'],
+                   domain['host_id'], domain['namespace_digest'], domain['challenge_digest'], ref['retention'])
+        else:
+            if ref['key'] != ref['digest']:
+                _fail('Native material requires a content-addressed artifact')
+            key = ('artifact', ref['store_id'], ref['digest'])
+        if seen.setdefault(key, ref['size_bytes']) != ref['size_bytes']:
+            _fail('Native material has conflicting sizes')
+        if ref in values:
+            _fail('Native material contains duplicate references')
+        values.append(ref)
 
 
 def _record_metadata(item):
@@ -506,7 +538,7 @@ class BufferBlock:
         object.__setattr__(self, 'layout', _freeze_json(thaw_json(self.layout), 'BufferBlock.layout'))
         # This immutable validated descriptor already has its bounded encoding.
         # Native row measurement must not re-encode it for every row/clone.
-        object.__setattr__(self, '_layout_resident_bytes', 3 * len(layout_bytes(self.layout)))
+        object.__setattr__(self, '_layout_resident_bytes', 3 * _layout_budget(self.layout, None))
         # Immutable backing identity is proved once, not rescanned per row.
         object.__setattr__(self, '_transport_resident_charge', _buffer_block_resident_charge(self))
 

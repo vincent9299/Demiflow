@@ -79,6 +79,8 @@ class FetchCall:
         self.store = services.store
         self.bounds = services.bounds
         self.journal = services.journal
+        self._request_bindings, self._request_control = services.request_bindings, services.request_control
+        self._run_id = services.assignment.run_id
         self.send = services.journal.native_request
         self.check_stop = services.check_stop
         self.action, self.occurrence = services.assignment.action_id, occurrence
@@ -109,13 +111,15 @@ class FetchCall:
                     journal.check_request_share_work(occurrence, ref)
 
                 check_active()
-                control = await self.io.run(journal.sender_request_control)
+                from demiflow.execution.contracts.request_quota_keys import RequestQuotaKeys
+                keys = RequestQuotaKeys(self._run_id, self._request_bindings)
+                control = self._request_control
                 access = SenderRequestAccess(check_active, partial(journal.request_quota_shares, occurrence),
                                              journal.return_quota_shares)
-                route = RequestRoute(control, access, ref, self.declaration.policy)
+                route = RequestRoute(control, access, ref, self.declaration.policy, keys=keys)
             transfer = Transfer(self.declaration.policy, self.declaration.concurrency, self.io)
             transfer.open(request_route=route)
-            if route is not None:
+            if route is not None and route.control is not None:
                 route.control.attach()
             self.transfer, self.route = transfer, route
 
@@ -125,7 +129,7 @@ class FetchCall:
                 await self.transfer.aclose()
         finally:
             try:
-                if self.route is not None:
+                if self.route is not None and self.route.control is not None:
                     await self.route.control.detach()
             finally:
                 if self.io is not None:

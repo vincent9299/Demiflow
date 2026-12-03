@@ -18,6 +18,12 @@ from test_runtime_v3_w import _checkpoint_manifest
 from test_physical_history_projection import original
 
 
+def _known_work(work, lease):
+    return dict(work_specs={work.work_id: work},
+        work_assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)},
+        completed_work={}, chunk_frontiers={}, handoff_completions={})
+
+
 def test_failed_initialization_does_not_claim_action(tmp_path, monkeypatch):
     with _bound_worker(tmp_path) as (store, service, _, work, _, _):
         def unavailable(*args, **kwargs):
@@ -35,20 +41,71 @@ def test_failed_initialization_does_not_claim_action(tmp_path, monkeypatch):
         assert coordinator.close()
 
 
-@pytest.mark.parametrize('logical', [False, True])
-def test_every_begin_path_preserves_one_owned_candidate(tmp_path, logical):
+@pytest.mark.parametrize('reserved', [None, 65536])
+def test_every_begin_path_preserves_one_owned_candidate(tmp_path, reserved):
     with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
         coordinator = _coordinator(store, service, work)
         try:
-            membership = (dict(work_specs={work.work_id: work},
-                work_assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)},
-                completed_work={}, chunk_frontiers={}, handoff_completions={}) if logical else {})
-            original = coordinator.begin(final=False, **membership)
+            membership = _known_work(work, lease)
+            original = coordinator.begin(final=False, checkpoint_storage_bytes=reserved, **membership)
             with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
-                coordinator.begin(final=False, **membership)
+                coordinator.begin(final=False, checkpoint_storage_bytes=reserved, **membership)
             assert coordinator._sequence == original.sequence
             assert tuple(coordinator._pending) == (original.cut_id,)
             assert coordinator._pending[original.cut_id].request is original
+        finally:
+            coordinator.close()
+
+
+def test_begin_cannot_reopen_participant_only_execution(tmp_path):
+    with _bound_worker(tmp_path) as (store, service, _, work, _, _):
+        coordinator = _coordinator(store, service, work)
+        try:
+            with pytest.raises(TypeError, match='required keyword-only'):
+                coordinator.begin(final=False)
+            with pytest.raises(DataflowError, match='explicit logical work maps'):
+                coordinator.begin(final=False, work_specs=None, work_assignments=None,
+                    completed_work=None, chunk_frontiers=None, handoff_completions=None)
+            assert not coordinator._pending and coordinator._sequence == 0
+        finally:
+            coordinator.close()
+
+
+def test_empty_final_candidate_uses_original_completed_scope_without_new_capture(tmp_path):
+    from demiflow.execution.contracts.dataflow import RecoveryImage, WORK_COMPLETION_MEDIA
+    from demiflow.execution.contracts.dataflow_codec import encode_wire, compute_participant_id
+    from demiflow.execution.contracts.recovery_contract import identity
+    from test_work_completion_contract import completion
+    with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
+        coordinator = _coordinator(store, service, work)
+        run = service._action.context
+        try:
+            cut = coordinator.begin(final=False, **_known_work(work, lease))
+            done = completion(run_id=run.ref.run_id, action_id=service._action.action_id,
+                attempt=run.attempt, fence=run.fence, plan_id=coordinator._physical.plan_id,
+                stage_id=work.stage_id, partition_id=work.partition_id, work_id=work.work_id,
+                participant_id=compute_participant_id(work.stage_id, work.partition_id),
+                allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=3)
+            raw = encode_wire(done, type_name='WorkCompletion', bounds=coordinator._physical.bounds)
+            ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+            value = replace(_contribution({'cut_id': cut.cut_id}, lease, work), completion_ref=ref)
+            previous = RecoveryImage(identity([run.ref.run_id, service._action.action_id, cut.sequence]),
+                cut, (value,), {}, (), schema='demiflow.dataflow_recovery_image.v5',
+                completed_work={work.work_id: ref}, material_roots=(ref,))
+            coordinator.abort(cut.cut_id, reason='finish unit fixture candidate')
+            # Supply the previously authenticated image at 13's internal trust
+            # boundary. This tests new P registration, not native ACK production.
+            coordinator._last_image, coordinator._last_acked_sequence = previous, cut.sequence
+            final = coordinator.begin(final=True, participants=(), work_specs={}, work_assignments={},
+                completed_work={}, chunk_frontiers={}, handoff_completions={}, checkpoint_storage_bytes=65536)
+            pending = coordinator._pending[final.cut_id]
+            assert pending.inherited == (value,) and not pending.captures
+            binding = service._journal.source_binding(pending.storage_key)
+            unit, = binding['logical_units']
+            assert (unit['stage_id'], unit['partition_id']) == (work.stage_id, work.partition_id)
+            with pytest.raises(DataflowError, match='cannot acquire a new capture'):
+                coordinator.register_capture(final.cut_id, logical_unit=(work.stage_id, work.partition_id),
+                    works={work.work_id: work}, assignments={}, completed={work.work_id: done})
         finally:
             coordinator.close()
 
@@ -121,14 +178,19 @@ def test_contribution_control_budget_is_checked_before_digest_or_retention(tmp_p
 
 @pytest.mark.parametrize('method', ['abort', 'close'])
 def test_legacy_buffer_cleanup_failure_remains_retryable(tmp_path, monkeypatch, method):
+    from demiflow.execution.contracts.dataflow import CutRequest
     with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
         coordinator = _coordinator(store, service, work)
-        cut = coordinator.begin(final=False, checkpoint_storage_bytes=65536)
+        # Exercise defensive cleanup of an existing old pending object, without
+        # reopening a removed participant-only execution entry point.
+        cut = CutRequest('d' * 64, 1, 0, 0, coordinator._participants, False)
+        coordinator._pending[cut.cut_id] = checkpoint._PendingCut(cut)
         refs = tuple(store.put(iter((body,)), max_bytes=len(body), media_type='application/octet-stream')
                      for body in (b'left', b'right'))
-        coordinator.contribute(replace(_contribution({'cut_id': cut.cut_id}, lease, work, buffers=refs),
-                                       schema='demiflow.dataflow_cut_contribution.v3',
-                                       work_id=None, allocation_id=None, assignment_epoch=None))
+        value = replace(_contribution({'cut_id': cut.cut_id}, lease, work, buffers=refs),
+                        schema='demiflow.dataflow_cut_contribution.v3',
+                        work_id=None, allocation_id=None, assignment_epoch=None)
+        coordinator._pending[cut.cut_id].contributions[value.participant_id] = value
         seen = []
         def release(current, ref, *, owner):
             seen.append(ref)
@@ -334,7 +396,7 @@ def test_failed_begin_closes_original_storage_and_stops_same_attempt_retry(tmp_p
         assert registered and coordinator._closed and not coordinator._pending
         assert coordinator.close()
         with pytest.raises(DataflowError, match='closed'):
-            coordinator.begin(final=False, checkpoint_storage_bytes=65536)
+            coordinator.begin(final=False, checkpoint_storage_bytes=65536, **_known_work(work, lease))
 
 
 @pytest.mark.parametrize('reply_kind', ['complete', 'foreign_operation', 'partial'])
@@ -439,7 +501,7 @@ def test_local_capture_uses_completed_evidence_owner_without_current_assignment(
                 stage_id=work.stage_id, partition_id=work.partition_id, work_id=work.work_id,
                 participant_id=compute_participant_id(work.stage_id, work.partition_id),
                 allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=3)
-            cut = coordinator.begin(final=False, checkpoint_storage_bytes=65536)
+            cut = coordinator.begin(final=False, checkpoint_storage_bytes=65536, **_known_work(work, lease))
             assignments = {}
             if invalid == 'completed_assignment':
                 assignments[work.work_id] = (lease.allocation_id, lease.boot_id, 4)
@@ -470,3 +532,172 @@ def test_local_capture_uses_completed_evidence_owner_without_current_assignment(
             assert not coordinator._pending[cut.cut_id].saved_captures
         finally:
             coordinator.close()
+
+
+def test_repeated_registration_finishes_interrupted_completion_adoption(tmp_path, monkeypatch):
+    from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA, CutContribution
+    from demiflow.execution.contracts.dataflow_codec import encode_wire, compute_participant_id
+    from test_work_completion_contract import completion
+    with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
+        coordinator = _coordinator(store, service, work)
+        run = service._action.context
+        try:
+            done = completion(run_id=run.ref.run_id, action_id=service._action.action_id,
+                attempt=run.attempt, fence=run.fence, plan_id=coordinator._physical.plan_id,
+                stage_id=work.stage_id, partition_id=work.partition_id, work_id=work.work_id,
+                participant_id=compute_participant_id(work.stage_id, work.partition_id),
+                allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=3)
+            raw = encode_wire(done, type_name='WorkCompletion', bounds=coordinator._physical.bounds)
+            ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+            cut = coordinator.begin(final=False, checkpoint_storage_bytes=65536, **_known_work(work, lease))
+            value = CutContribution(schema='demiflow.dataflow_cut_contribution.v4',
+                cut_id=cut.cut_id, participant_id=done.participant_id, boot_id=done.boot_id,
+                sources=(), operator_states={}, channels={}, buffers=(), effects=(), sinks={}, final=False,
+                work_id=work.work_id, allocation_id=done.allocation_id, assignment_epoch=3, completion_ref=ref)
+            attempts = []
+            def adoption(current, cut_id, completion_ref):
+                assert current is coordinator and cut_id == cut.cut_id and completion_ref == ref
+                attempts.append(completion_ref)
+                if len(attempts) == 1:
+                    raise OSError('completion adoption interrupted')
+                return value
+            # Isolate registration's retry contract. Material adoption itself is
+            # separately verified with the real typed provider in integration.
+            monkeypatch.setattr(checkpoint.DataflowCheckpointCoordinator, 'contribute_completion', adoption)
+            def register():
+                return coordinator.register_capture(cut.cut_id,
+                    logical_unit=(work.stage_id, work.partition_id), works={work.work_id: work},
+                    assignments={}, completed={work.work_id: ref})
+            with pytest.raises(OSError, match='adoption interrupted'):
+                register()
+            pending = coordinator._pending[cut.cut_id]
+            original, = pending.captures.values()
+            assert service._journal.source_binding(original.capture_id) is not None
+            assert original.capture_id not in pending.saved_captures
+            assert register() is original
+            assert attempts == [ref, ref]
+            assert pending.saved_captures[original.capture_id] == (value,)
+        finally:
+            coordinator.close()
+
+
+@pytest.mark.parametrize('fault', [None, 'foreign_attempt', 'wrong_digest', 'unregistered', 'finalized'])
+def test_driver_completed_store_requires_exact_registered_inline_completion(fault):
+    import threading
+    from types import SimpleNamespace as NS
+    from demiflow.execution.contracts.dataflow_codec import wire_digest
+    from test_chunk_contract import work, done, policy
+    from test_chunk_cut_contract import cut
+    from test_runtime_v3_x import make_bounds
+    bounds, completed = make_bounds(), done()
+    original = replace(work(completed.chunk), source_split_ids=())
+    request = cut(original, handoff_completions={original.work_id: completed},
+        work_assignments={original.work_id: (completed.allocation_id, completed.boot_id, completed.assignment_epoch)})
+    pending = checkpoint._PendingCut(request)
+    pending.storage_key = 'original-cut-purpose'
+    capture_id = 'e' * 64
+    pending.captures[capture_id] = checkpoint.CaptureRegistration(capture_id, 'business', request,
+        (original.stage_id, original.partition_id), frozenset((original.work_id,)))
+    proof = dict(kind='inline', digest=wire_digest(completed, 'WorkCompletion', bounds))
+    binding = {'completed': [dict(work_id=original.work_id, completion=proof)]}
+    observed, borrowed = [], object()
+    def borrow(key):
+        observed.append(key)
+        return borrowed
+    coordinator = object.__new__(checkpoint.DataflowCheckpointCoordinator)
+    coordinator._closed, coordinator._fence = False, completed.fence
+    coordinator._lock = threading.RLock()
+    coordinator._action = NS(action_id=completed.action_id, context=NS(
+        ref=NS(run_id=completed.run_id), attempt=completed.attempt, fence=completed.fence,
+        journal=NS(source_binding=lambda key: binding if key == capture_id else None)))
+    coordinator._physical = NS(plan_id=completed.plan_id, bounds=bounds,
+        chunk_policies={completed.chunk.domain_id: policy()})
+    coordinator._pending, coordinator._store = {request.cut_id: pending}, NS(for_checkpoint=borrow)
+    if fault == 'foreign_attempt':
+        completed = replace(completed, attempt=completed.attempt + 1)
+    elif fault == 'wrong_digest':
+        proof['digest'] = '0' * 64
+    elif fault == 'unregistered':
+        pending.captures.clear()
+    elif fault == 'finalized':
+        pending.chunk_projection = object()
+    if fault is not None:
+        with pytest.raises(DataflowError, match='FENCED'):
+            coordinator.completed_capture_store(capture_id, completion=completed)
+        assert not observed
+    else:
+        assert coordinator.completed_capture_store(capture_id, completion=completed) is borrowed
+        assert coordinator.completed_capture_store(capture_id, completion=completed) is borrowed
+        assert observed == [pending.storage_key]
+        assert not pending.contributions and not pending.captured_events and not pending.driver_completed
+
+
+def test_prepared_carrier_root_projection_preserves_material_and_evidence_roles(tmp_path):
+    import json
+    from dataclasses import asdict
+    from demiflow.execution.contracts.dataflow import RecoveryImage
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    with saved_boundary(tmp_path) as (coordinator, registration, _, _, value, store, service):
+        from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
+        from test_work_completion_contract import completion
+        run = service._action.context
+        work = registration.request.work_specs[value.work_id]
+        done = completion(run_id=run.ref.run_id, action_id=service._action.action_id,
+            attempt=run.attempt, fence=run.fence, plan_id=coordinator._physical.plan_id,
+            stage_id=work.stage_id, partition_id=work.partition_id, work_id=work.work_id,
+            participant_id=value.participant_id, allocation_id=value.allocation_id,
+            boot_id=value.boot_id, assignment_epoch=value.assignment_epoch, sinks=value.sinks)
+        raw = encode_wire(done, type_name='WorkCompletion', bounds=coordinator._physical.bounds)
+        audit = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+        value = replace(value, schema='demiflow.dataflow_cut_contribution.v4',
+                        local_boundary_ref=None, completion_ref=audit)
+        material = tuple(value.sinks.values())
+        image = RecoveryImage('c' * 64, registration.request, (value,), {}, value.sources,
+            schema='demiflow.dataflow_recovery_image.v5', completed_work={value.work_id: audit},
+            material_roots=material, evidence_refs=(audit,))
+        carrier = dict(schema='demiflow.dataflow_cut.v6', run_id=run.ref.run_id,
+            action_id=service._action.action_id, attempt=run.attempt, fence=run.fence,
+            plan_id=coordinator._physical.plan_id,
+            image=json.loads(encode_wire(image, type_name='RecoveryImage', bounds=coordinator._physical.bounds)),
+            residency=None)
+        # No ACK, journal fact, fake coordinator or live store is passed to this
+        # pure projection. The caller has independently authenticated the carrier.
+        assert history.checkpoint_material_roots(carrier, bounds=coordinator._physical.bounds) == (material, (audit,))
+        from demiflow.execution.checkpoint.residency import finite_metadata
+        carrier['residency'] = finite_metadata(active_stages=('stage',), completed_stages=(),
+            phase_done=False, finite_seals={'channel': audit}, satisfied_splits=())
+        with pytest.raises(DataflowError, match='declared material role'):
+            history.checkpoint_material_roots(carrier, bounds=coordinator._physical.bounds)
+
+
+def test_legacy_carrier_projects_only_typed_slots_never_cursor_business_json():
+    import json
+    from dataclasses import asdict
+    from demiflow.execution.contracts.dataflow import ArtifactRef, CutRequest, CutContribution, SourceCursor
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    from test_runtime_v3_x import make_bounds
+    bounds = make_bounds()
+    material = ArtifactRef('a' * 64, 8, 'store', 'a' * 64, 'application/octet-stream')
+    lookalike = ArtifactRef('b' * 64, 8, 'store', 'b' * 64, 'application/octet-stream')
+    cursor = SourceCursor('d' * 64, {'ordinary_business_value': asdict(lookalike)}, 0, False, None, (material,))
+    cut = CutRequest('c' * 64, 1, 0, 0, ('worker',), False)
+    value = CutContribution(cut.cut_id, 'worker', 'boot', (cursor,), {}, {}, (), (), {}, False)
+    def payload(value, kind):
+        return json.loads(encode_wire(value, type_name=kind, bounds=bounds))['payload']
+    carrier = dict(schema='demiflow.dataflow_cut.v3', cut=payload(cut, 'CutRequest'),
+        contributions=[payload(value, 'CutContribution')], **{'dataflow.sources.v3': [payload(cursor, 'SourceCursor')]})
+    assert history.checkpoint_material_roots(carrier, bounds=bounds) == ((material,), ())
+    with pytest.raises(DataflowError, match='unexpected fields'):
+        history.checkpoint_material_roots({**carrier, 'unregistered_material': asdict(lookalike)}, bounds=bounds)
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        history.checkpoint_material_roots(carrier, bounds=replace(bounds, max_control_bytes=64))
+
+
+@pytest.mark.parametrize('carrier', [
+    {'schema': 'unknown-checkpoint'},
+    _checkpoint_manifest(),
+])
+def test_unprojectable_native_material_blocks_full_gc(carrier):
+    from test_runtime_v3_x import make_bounds
+    with pytest.raises(DataflowError, match='INCOMPATIBLE_HISTORY.*complete typed material'):
+        history.checkpoint_material_roots(carrier, bounds=make_bounds())

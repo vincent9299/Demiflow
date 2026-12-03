@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import uuid
 from demiflow.execution.contracts.recovery_contract import document, identifier
-from demiflow.execution.contracts.envelope import validate_envelope
+from demiflow.execution.contracts.envelope import (
+    WORKER_PROTOCOL_VERSION, negotiate_version, validate_envelope,
+)
 
 from demiflow.execution.contracts.errors import ProtocolError
 
@@ -138,7 +140,7 @@ _PAYLOAD_KEYS = {
     "CheckpointRequest": {"checkpoint_id", "epoch", "cut", "topology_revision", "deadline_ms"},
     "Quiesce": {"deadline_ms", "reason"},
     "Drain": {"deadline_ms", "reason"},
-    "Cancel": {"operation_id", "reason"},
+    "Cancel": {"operation_id", "reason", "deadline_ms"},
     "Heartbeat": {"boot_id", "observed_at_ms"},
 }
 
@@ -198,6 +200,8 @@ def validate_payload(kind, payload):
         identifier(payload["operation_id"])
         if type(payload["reason"]) is not str:
             raise ProtocolError("INVALID_SPEC", "reason must be a string")
+        if type(payload["deadline_ms"]) is not int or not 0 < payload["deadline_ms"] < 2**63:
+            raise ProtocolError("INVALID_SPEC", "deadline_ms must be a positive int63")
     elif kind == "Heartbeat":
         identifier(payload["boot_id"])
         if type(payload["observed_at_ms"]) is not int:
@@ -214,6 +218,7 @@ def validate_message(envelope):
         require_allocation=envelope.get("kind") in COORD_COMMANDS,
         require_boot=True,
     )
+    negotiate_version(WORKER_PROTOCOL_VERSION, envelope['protocol_version'])
     validate_payload(envelope["kind"], envelope["payload"])
     return envelope
 

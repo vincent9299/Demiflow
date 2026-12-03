@@ -27,6 +27,11 @@ class Interrupted(Exception):
     pass
 
 
+def request_state(run):
+    bounds = resolve_runtime_policy({}, run.limits, provider='local')[1]
+    return run.get_request_shares(bounds=bounds)
+
+
 def config(*, rate=False, **settings):
     quota = QuotaLimit(1, RateLimit(1, 30) if rate else None)
     return ExecutionConfig(request_policies={'request-policy': RequestPolicyDeclaration()},
@@ -95,7 +100,7 @@ def test_normal_actions_share_the_bound_run_configuration(tmp_path, monkeypatch)
     ctx = RunContext.start(tmp_path / 'configured', execution=config(workers=1, partitions=3, worker_mode='process',
         batch_rows=2, block_size=3, memory_bytes=128 << 20, resource_root=tmp_path / 'input-root',
         node_groups={'preparation': 2}), limits={'max_row_bytes': 8192, 'max_batch_bytes': 65536})
-    assert ctx.request_shares is None and not ctx.directory.exists()
+    assert ctx._request_shares is None and not ctx.directory.exists()
     observed = []
     init = DriverJournalService.__init__
 
@@ -112,8 +117,8 @@ def test_normal_actions_share_the_bound_run_configuration(tmp_path, monkeypatch)
         assert [entry['id'] for entry in rows] == list(range(6))
         assert all(entry['pid'] != os.getpid() for entry in rows)
         assert data.range(3).take(20) == [{'id': i} for i in range(3)]
-        assert observed == [('action-1', run.request_shares), ('action-2', run.request_shares)]
-        assert run.request_shares is not None and run.execution_binding[:3] == (run.ref.run_id, run.attempt, run.fence)
+        assert observed == [('action-1', request_state(run)), ('action-2', request_state(run))]
+        assert request_state(run) is not None and run.execution_binding[:3] == (run.ref.run_id, run.attempt, run.fence)
         physical = load_execution_plan(run.directory, 'action-1')['physical']
         assert (physical.policy.worker_mode or 'process') == 'process'
         assert physical.policy.default_partitions == 3
@@ -135,7 +140,7 @@ def test_confirmed_output_replays_with_changed_diagnostics_and_missing_sender_hi
     cfg = config(rate=True, workers=1, worker_mode='thread')
     with pytest.raises(Interrupted), RunContext.start(tmp_path / 'run', execution=cfg) as original:
         reference = original.ref
-        state = original.request_shares
+        state = request_state(original)
         assert data.range(4).take(20) == [{'id': n} for n in range(4)]
         receipts = original.journal.execution_commits('action-1')
         durable = original.journal.recovery_identity()
@@ -149,22 +154,28 @@ def test_confirmed_output_replays_with_changed_diagnostics_and_missing_sender_hi
                       diagnostics=(('callback_timing', 0.5),), diagnostic_buffer_bytes=1024,
                       diagnostics_root=tmp_path / 'diagnostics', exchange_shared_min_bytes=2 << 20)
     with RunContext.resume(reference, execution=updated) as resumed:
-        assert resumed.attempt == 2 and resumed.request_shares is not state
+        assert resumed.attempt == 2 and request_state(resumed) is not state
         assert resumed.execution.diagnostics == (('callback_timing', 0.5),)
         assert resumed.journal.recovery_identity() == durable
         assert resumed.execution_binding[3] == original.execution_binding[3]
         assert data.range(4).take(20) == [{'id': n} for n in range(4)]
         assert resumed.journal.execution_commits('action-1') == receipts
-        probe = binding(resumed.request_shares, 'probe')
-        resumed.request_shares.register_sender(probe)
-        wait = resumed.request_shares.dispatch_authenticated(probe, request(resumed.request_shares, probe, 1))
-        assert isinstance(wait, ShareWait) and wait.reason == 'cooldown' and 0 < wait.retry_after_ms <= 30_000
+        state = request_state(resumed)
+        probe = binding(state, 'probe')
+        state.register_sender(probe)
+        try:
+            wait = state.dispatch_authenticated(probe, request(state, probe, 1))
+            assert isinstance(wait, ShareWait) and wait.reason == 'cooldown' and 0 < wait.retry_after_ms <= 30_000
+        finally:
+            # This synthetic probe created no physical sender; return exactly
+            # its original holder while retaining the recovered cooldown.
+            state.confirm_sender_exit(probe)
 
 
 def test_ever_authorized_sender_keeps_recovered_admission_unknown_without_exact_exit(tmp_path):
     with pytest.raises(Interrupted), RunContext.start(tmp_path / 'run', execution=config()) as original:
         reference = original.ref
-        state = original.request_shares
+        state = request_state(original)
         with original.action({'kind': 'run', 'purpose': 'trusted sender binding'}) as action:
             _, bounds = resolve_runtime_policy({}, original.limits, provider='local')
             control = DriverJournalService(action, store=None, bounds=bounds, request_shares=state)
@@ -178,28 +189,29 @@ def test_ever_authorized_sender_keeps_recovered_admission_unknown_without_exact_
             finally:
                 control.close(deadline_ms=1000)
         raise Interrupted()
-    with RunContext.resume(reference) as resumed:
-        assert resumed.execution.has_request_quotas
-        assert resumed.journal.execution_action('action-1')['result'] == {'done': True}
-        state = resumed.request_shares
-        with resumed.action({'kind': 'run', 'purpose': 'different trusted sender'}, action_id='action-new') as action:
-            _, bounds = resolve_runtime_policy({}, resumed.limits, provider='local')
-            control = DriverJournalService(action, store=None, bounds=bounds, request_shares=state)
-            try:
-                owner = binding(state, 'replacement', action=action.action_id)
-                control.register_worker(worker_lease(owner), ('operator',))
-                control.bind_request_sender(owner)
-                with pytest.raises(DataflowError, match='Previous request senders lack original exit evidence'):
-                    control.request_share(owner, request(state, owner, 1))
-                action.complete({'done': True})
-            finally:
-                control.close(deadline_ms=1000)
+    with pytest.raises(RecoveryContractError, match='senders or recovery gate remain unconfirmed'):
+        with RunContext.resume(reference) as resumed:
+            assert resumed.execution.has_request_quotas
+            assert resumed.journal.execution_action('action-1')['result'] == {'done': True}
+            state = request_state(resumed)
+            with resumed.action({'kind': 'run', 'purpose': 'different trusted sender'}, action_id='action-new') as action:
+                _, bounds = resolve_runtime_policy({}, resumed.limits, provider='local')
+                control = DriverJournalService(action, store=None, bounds=bounds, request_shares=state)
+                try:
+                    owner = binding(state, 'replacement', action=action.action_id)
+                    control.register_worker(worker_lease(owner), ('operator',))
+                    control.bind_request_sender(owner)
+                    with pytest.raises(DataflowError, match='Previous request senders lack original exit evidence'):
+                        control.request_share(owner, request(state, owner, 1))
+                    action.complete({'done': True})
+                finally:
+                    control.close(deadline_ms=1000)
 
 
 def test_unused_request_policy_has_no_second_ledger_and_applying_it_does_not_bypass_transport(tmp_path, native_server):
     cfg = ExecutionConfig(request_policies={'declared': RequestPolicyDeclaration()})
     with pytest.raises(RecoveryContractError, match='unconfirmed'), RunContext.start(tmp_path / 'run', execution=cfg) as run:
-        assert run.request_shares is None
+        assert request_state(run) is None
         assert data.range(1).take(20) == [{'id': 0}]
         with pytest.raises(DataflowError, match='no bound request control sender'):
             data.from_items([{'item': 'value'}]).map_prompt('enrich',
@@ -220,7 +232,7 @@ def test_preconfiguration_run_does_not_gain_new_computation_settings_on_resume(t
             ref, execution=config()):
         pytest.fail('older run was given new active quota identity')
     with RunContext.resume(ref) as resumed:
-        assert resumed.execution is None and resumed.request_shares is None
+        assert resumed.execution is None and request_state(resumed) is None
         assert data.range(2).take(20) == [{'id': 0}, {'id': 1}]
 
 

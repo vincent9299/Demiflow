@@ -15,10 +15,11 @@ def _unsupported(message):
 class RequestRoute:
     """Derive the share identity and actual HTTP credential from the same route."""
 
-    def __init__(self, control, access, policy_ref, fetch):
+    def __init__(self, control, access, policy_ref, fetch, *, keys):
         self.control, self.access, self.policy_ref = control, access, policy_ref
-        resources = control.keys.bindings.resources
-        policy = control.keys.bindings.policies.get(policy_ref)
+        self.keys = keys
+        resources = keys.bindings.resources
+        policy = keys.bindings.policies.get(policy_ref)
         if policy is None:
             raise DataflowError('FENCED', 'Fetch has no authorized request policy declaration')
         if fetch.http.proxy is not None or fetch.cos:
@@ -66,7 +67,7 @@ class RequestRoute:
         url = str(request.url)
         origin = request_origin(http_origin(url))
         path = urlsplit(url).path
-        resources = self.control.keys.bindings.resources
+        resources = self.keys.bindings.resources
         if self.auth is not None:
             if origin not in self.credential_origin:
                 raise _unsupported('Actual request origin is outside its declared account')
@@ -80,10 +81,13 @@ class RequestRoute:
         targets = sorted(name for name, item in resources.items() if item.kind == 'target' and origin in item.origins)
         selected = (self.account, self.egress, replica, *targets[:1])
         pools = {pool for name in selected if name is not None
-                 for pool in self.control.keys.bindings.member_pools.get(name, ())}
+                 for pool in self.keys.bindings.member_pools.get(name, ())}
         identity = RequestIdentity(self.policy_ref, self.account, self.egress,
                                    targets[0] if targets else origin, replica, tuple(sorted(pools)))
-        return identity, self.control.keys.matching(identity)
+        limits = self.keys.matching(identity)
+        if limits and self.control is None:
+            raise DataflowError('FENCED', 'Quota-limited fetch requires its original request controller')
+        return identity, limits
 
     @staticmethod
     def _matches_endpoint(endpoint, origin, path):

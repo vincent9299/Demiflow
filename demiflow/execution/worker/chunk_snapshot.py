@@ -258,7 +258,7 @@ def capture_source_retained(executor, *, work, epoch, cut, excluded=()):
     retained = 256
     for chunk in chunks:
         wire_digest(chunk, 'WorkChunk', bounds)
-        retained += metadata_bytes(_project_payload(chunk, 'WorkChunk')) + 256
+        retained += metadata_bytes(_project_payload(chunk, 'WorkChunk', bounds=bounds)) + 256
     holds = []
     try:
         for chunk in chunks:

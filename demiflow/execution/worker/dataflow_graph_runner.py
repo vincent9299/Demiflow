@@ -1100,7 +1100,7 @@ class WorkerGraphRunner:
                         if type(completion) is WorkCompletion:
                             from demiflow.execution.contracts.dataflow_codec import _project_payload
                             self._send('work_finished', {'completion_wire': dict(schema='demiflow.runtime_wire.v6',
-                                type='WorkCompletion', payload=_project_payload(completion, 'WorkCompletion'))})
+                                type='WorkCompletion', payload=_project_payload(completion, 'WorkCompletion', bounds=self.bounds))})
                         else:
                             self._send('work_finished', ref=completion)
                         self.e._publish_checkpoint_work_completion(self._work_binding, completion)
@@ -1837,8 +1837,13 @@ class WorkerGraphRunner:
         self._busy_owner = previous
 
     def _metrics_payload(self, occ):
+        current = self._metrics[occ]
+        fields = ('rows_input', 'rows_output') if self._track_input_progress else ('rows_output',)
+        metrics = {name: current[name] for name in fields}
+        if any(type(value) is not int or not 0 <= value < 2**63 for value in metrics.values()):
+            raise DataflowError('BUDGET_EXCEEDED', 'Progress counters exceed their original int63 bound')
         return {'occurrence_id': occ, 'partition_id': self.partition,
-                'metrics': dict(self._metrics[occ])}
+                'metrics': metrics}
 
     def _flush_metrics(self):
         for occ in sorted(self._dirty_metrics):

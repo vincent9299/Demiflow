@@ -142,7 +142,8 @@ def project_candidate(coordinator, pending, *, store):
         work, local = cut.work_specs[work_id], pending.local_boundaries[work_id]
         captured = pending.captured_events.get(work_id)
         completed_value = (coordinator._read_completion(cut, value.completion_ref)
-            if pending.completion_contributions.get(value.participant_id) == value else None)
+            if pending.completion_contributions.get(value.participant_id) == value
+            else pending.driver_completed.get(work_id))
         if (value.schema != CONTRIBUTION_SCHEMA or value.local_boundary_ref is None
                 or work_id not in inherited_sources and completed_value is None and (captured is None
                     or pending.boundary_digests.get(work_id) != captured.payload['boundary_digest'])

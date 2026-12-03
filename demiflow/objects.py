@@ -141,9 +141,15 @@ def local_object_uri(ref, *, root, relocations=(), layout='path'):
 
 class ReadLocalObject:
     """Native row reader; null references propagate without opening files."""
-    def __init__(self, **arguments):
+    def __init__(self, *, store=None, **arguments):
         from .collect.flow_contract import normalize_object
         self.arguments = normalize_object(arguments)
+        self.store = store
+        self._external_make_reference = None
+        self._external_check_stop = None
+        if store is not None:
+            local_content_declaration(store, self.arguments)
+
 
     def snapshot_state(self):
         return {}
@@ -154,15 +160,108 @@ class ReadLocalObject:
     def __call__(self, row):
         from .collect.flow_contract import row_result
         a = self.arguments
+        if self.store is not None and self._external_make_reference is None:
+            from .execution.contracts.dataflow_errors import DataflowError
+            raise DataflowError('FENCED', 'External object reader has no original provider binding')
         ref = row[a['reference']]
         if ref is None:
             return row_result(row, a, None)
         try:
             uri = local_object_uri(ref, root=a['root'], relocations=a['relocations'], layout=a['layout'])
-            raw = read_local_object(uri, ref['sha256'], root=a['root'], max_bytes=a['max_bytes'])
+            if self.store is None:
+                raw = read_local_object(uri, ref['sha256'], root=a['root'], max_bytes=a['max_bytes'])
+            else:
+                # Exact storage path only: no managed namespace or URI alias is
+                # silently promoted to persistent external content authority.
+                object_ref = LocalObjectStore.reference(self.store, ref['sha256'])
+                if uri != object_ref.uri or ref['uri'] != uri:
+                    raise ValueError('External object differs from the sealed store path')
+                raw = _read_bound_local_object(object_ref, root=a['root'],
+                    max_bytes=a['max_bytes'], check_stop=self._external_check_stop)
         except (OSError, ValueError, TypeError, KeyError) as error:
             return row_result(row, a, None, error)
+        if self.store is not None:
+            from .execution.operator_bindings.material_result import add_material
+            # Provider proof/inspection failures remain platform failures. They
+            # are never downgraded into the optional business error column.
+            add_material(self._external_make_reference(object_ref, len(raw)))
         return row_result(row, a, raw)
+
+
+def local_content_declaration(store, arguments):
+    """Passive exact native identity; no filesystem access or caller hooks."""
+    from .execution.contracts.recovery_contract import identifier
+    if type(store) is not LocalObjectStore:
+        raise TypeError('External object reads require an exact LocalObjectStore')
+    path_type = type(Path('/'))
+    if (type(store.directory) is not path_type or type(store._domain_read_directory) is not path_type
+            or store.directory != store._domain_read_directory):
+        raise ValueError('External store requires its original physical directory')
+    if (store.read_domain not in ('host', 'shared') or type(store.read_domain) is not str
+            or (store.read_domain == 'host' and store.domain_id is not None)):
+        raise ValueError('External store has no closed read domain')
+    if store.read_domain == 'shared':
+        identifier(store.domain_id)
+    identifier(store.store_id)
+    identity = LocalObjectStore.recovery_identity(store)
+    if (arguments['root'] != identity['directory'] or arguments['relocations']
+            or arguments['layout'] != 'sha256_prefix2'):
+        raise ValueError('External reader must use the exact store root and hash layout without relocations')
+    return validate_external_content_declaration({'provider': 'local_sha256_v1',
+        'store_identity': identity, 'retention': 'provider_persistent'})
+
+
+def validate_external_content_declaration(value):
+    """Validate/freeze the closed passive envelope without opening its root."""
+    from types import MappingProxyType
+    from .collect.flow_contract import local_object_location
+    from .execution.contracts.recovery_contract import identifier
+    if (type(value) not in (dict, MappingProxyType)
+            or set(value) != {'provider', 'store_identity', 'retention'}
+            or value['provider'] != 'local_sha256_v1' or value['retention'] != 'provider_persistent'):
+        raise ValueError('Unknown external content declaration')
+    identity = value['store_identity']
+    if (type(identity) not in (dict, MappingProxyType)
+            or set(identity) != {'directory', 'read_domain', 'domain_id', 'store_id', 'layout'}
+            or identity['layout'] != 'sha256_prefix2'
+            or type(identity['read_domain']) is not str or identity['read_domain'] not in ('host', 'shared')):
+        raise ValueError('External content requires an exact local store identity')
+    local_object_location(identity['directory'], (), identity['layout'])
+    identifier(identity['store_id'])
+    if identity['read_domain'] == 'shared':
+        identifier(identity['domain_id'])
+    elif identity['domain_id'] is not None:
+        raise ValueError('Host external domain identity comes from its original provider')
+    return MappingProxyType({'provider': value['provider'],
+        'store_identity': MappingProxyType(dict(identity)), 'retention': value['retention']})
+
+
+def _read_bound_local_object(ref, *, root, max_bytes, check_stop):
+    """One bounded body and its return copy, under the original work stop."""
+    check_stop()
+    with _local_object_reader(ref.uri, root=root, max_bytes=max_bytes) as source:
+        size = os.fstat(source.fileno()).st_size
+        body = bytearray(size)
+        view = memoryview(body)
+        digest, offset = hashlib.sha256(), 0
+        try:
+            while offset < size:
+                check_stop()
+                part = view[offset:min(size, offset + 65536)]
+                count = source.readinto(part)
+                if not count:
+                    raise ValueError('External object was truncated during read')
+                digest.update(part[:count])
+                offset += count
+            check_stop()
+            if source.read(1):
+                raise ValueError('External object grew during read')
+        finally:
+            view.release()
+    if digest.hexdigest() != ref.sha256:
+        raise ValueError('External object SHA256 mismatch')
+    check_stop()
+    return bytes(body)
 
 
 @contextmanager
@@ -343,6 +442,93 @@ class LocalObjectStore:
         finally:
             if created:
                 temporary.unlink(missing_ok=True)
+
+
+def inspect_local_content(store, object_ref, *, expected_size, check_stop):
+    """Inspect an authenticated persistent provider's exact immutable object.
+
+    This supplies observations, not permission to open a business URI. The
+    caller must bind this exact store to its original sealed namespace first.
+    No bytes are retained, and engine dependency retirement never deletes them.
+    """
+    from contextlib import ExitStack
+    from types import MappingProxyType
+    if type(store) is not LocalObjectStore or type(object_ref) is not ObjectRef:
+        raise ValueError('Local content inspection requires the exact trusted provider and reference')
+    if type(expected_size) is not int or not 0 <= expected_size < 2**63 or not callable(check_stop):
+        raise ValueError('Local content inspection requires a finite size and original stop check')
+    root = Path(store.directory)
+    if not root.is_absolute() or '..' in root.parts or len(root.parts) > 64:
+        raise ValueError('Local content root is not a bounded absolute physical path')
+    name = _hash(object_ref.sha256)
+    if object_ref.uri != (root / name[:2] / name).as_uri():
+        raise ValueError('Local content reference differs from its original hash-shard path')
+
+    def open_root():
+        check_stop()
+        parent = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for part in root.parts[1:]:
+                check_stop()
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            return parent
+        except BaseException:
+            os.close(parent)
+            raise
+
+    def version(value):
+        return dict(dev=value.st_dev, ino=value.st_ino, size=value.st_size,
+                    mtime_ns=value.st_mtime_ns, ctime_ns=value.st_ctime_ns)
+
+    def same_directory(first, second):
+        return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+
+    with ExitStack() as stack:
+        root_fd = open_root()
+        stack.callback(os.close, root_fd)
+        root_stat = os.fstat(root_fd)
+        check_stop()
+        shard_fd = os.open(name[:2], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+        stack.callback(os.close, shard_fd)
+        shard_stat = os.fstat(shard_fd)
+        check_stop()
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=shard_fd)
+        stack.callback(os.close, descriptor)
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or before.st_size != expected_size:
+            raise ValueError('Local content is not the exact bounded regular file')
+        digest, size = hashlib.sha256(), 0
+        while True:
+            check_stop()
+            chunk = os.read(descriptor, min(64 * 1024, expected_size - size + 1))
+            check_stop()
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > expected_size:
+                raise ValueError('Local content grew during inspection')
+            digest.update(chunk)
+        original_version = version(before)
+        if size != expected_size or digest.hexdigest() != name or version(os.fstat(descriptor)) != original_version:
+            raise ValueError('Local content changed or failed its exact size/SHA256 check')
+        # Held FDs alone could still describe an unlinked old inode. Reopen the
+        # original root without following links, then verify the live shard and
+        # entry still name those same objects before publishing the observation.
+        live_root = open_root()
+        stack.callback(os.close, live_root)
+        if not same_directory(root_stat, os.fstat(live_root)):
+            raise ValueError('Local content root was replaced during inspection')
+        check_stop()
+        live_shard = os.stat(name[:2], dir_fd=live_root, follow_symlinks=False)
+        if not stat.S_ISDIR(live_shard.st_mode) or not same_directory(shard_stat, live_shard):
+            raise ValueError('Local content shard was replaced during inspection')
+        live_file = os.stat(name, dir_fd=shard_fd, follow_symlinks=False)
+        if not stat.S_ISREG(live_file.st_mode) or version(live_file) != original_version:
+            raise ValueError('Local content path was replaced during inspection')
+        check_stop()
+        return MappingProxyType(dict(size_bytes=size, physical_version=MappingProxyType(original_version)))
 
 
 def externalize_data_uris(value, store):

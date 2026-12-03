@@ -185,3 +185,39 @@ def test_resident_instance_service_survives_original_work_detach():
         assert actor.task is task and instance(4) == 4
     finally:
         instance.close()
+
+
+def test_abandoned_cross_thread_waiter_retains_its_actual_late_cleanup_failure():
+    import time
+    release, entered = threading.Event(), threading.Event()
+    notices = []
+    async def callback(value):
+        entered.set()
+        try:
+            while not release.is_set():
+                await asyncio.sleep(.001)
+        except asyncio.CancelledError:
+            while not release.is_set():
+                await asyncio.sleep(.001)
+        return value
+    instance = AsyncInstance(callback, services())
+    instance.start()
+    # Initialize the original loop before installing its failure observer.
+    instance.resolve(asyncio.sleep(0))
+    instance.loop.call_soon_threadsafe(instance.loop.set_exception_handler,
+                                     lambda loop, context: notices.append(context))
+    try:
+        with pytest.raises(DataflowError, match='deadline'):
+            instance.resolve(callback(None), timeout=.03, business_call=True)
+        assert entered.is_set()
+        deadline = time.monotonic() + 1
+        while instance._lifecycle_failure is None and time.monotonic() < deadline:
+            time.sleep(.001)
+        failure = instance._lifecycle_failure
+        assert isinstance(failure, DataflowError)
+        assert failure.code == 'DEADLINE_EXCEEDED' and 'cancellation did not drain' in str(failure)
+        assert not instance._closed and instance.thread.is_alive()
+    finally:
+        release.set()
+        instance.close()
+    assert not notices and not instance.thread.is_alive()

@@ -53,7 +53,7 @@ def payload_for(store, spec, name='one', sequence=0):
     block = TransferBlock('demiflow.transfer_block.v1', key, 1, row.encoded_bytes, ref, None)
     return dict(delivery_id=key, producer_partition='p', target_partition='c', edge_id=spec.edge_id,
                 route_epoch=spec.route_epoch, first_route_sequence=sequence, last_route_sequence=sequence,
-                block=transfer_document(block))
+                block=transfer_document(block, bounds=store._bounds))
 
 
 def route(original, payload, *, parking=False, target=True):
@@ -126,6 +126,11 @@ def test_park_proof_validates_every_item_before_changing_any_fact(original):
     before = exchange.parked_snapshot()
     with pytest.raises(DataflowError, match='snapshot'):
         exchange.prove_parked(identity('cut'), 'p', {'durable_deliveries': {first['delivery_id']: first}})
+    assert exchange.parked_snapshot() == before
+    assert set(exchange._inflight) == set(before)
+    with pytest.raises(DataflowError, match='another original channel'):
+        exchange.prove_parked(identity('cut'), 'c', {'consumed_deliveries': {
+            first['delivery_id']: spec.channel_id, second['delivery_id']: 'foreign'}})
     assert exchange.parked_snapshot() == before
     assert set(exchange._inflight) == set(before)
 
@@ -217,6 +222,84 @@ def test_unconfirmed_or_unrelated_image_cannot_drop_parked_owner(original):
     assert exchange.parked_snapshot() == before
 
 
+def test_confirmed_producer_can_retire_in_later_consumer_cut_without_old_strong_root(original):
+    exchange, spec, store, _, _ = original
+    payload = payload_for(store, spec)
+    key, first, second = payload['delivery_id'], identity('producer-cut'), identity('consumer-cut')
+    root = transfer_from_document(payload['block']).artifact
+    route(original, payload, parking=True)
+    exchange.prove_parked(first, 'p', {'durable_deliveries': {key: payload}})
+    exchange.committed_parked(confirmed_image(original, first, root))
+    receipt = deepcopy(exchange._park_proofs[key]['producer'])
+    assert receipt['cut_id'] == first and key in exchange._parked
+    ack(original, key)
+    exchange.prove_parked(second, 'c', {'consumed_deliveries': {key: spec.channel_id}})
+    # The producer is active in a newer cut; its old contribution and the now
+    # fully consumed body are deliberately absent from this image's roots.
+    later = replace(confirmed_image(original, second, root), material_roots=())
+    exchange.committed_parked(later)
+    assert not exchange._parked and not exchange._park_proofs and not exchange._credited
+
+
+def test_abandoned_candidate_does_not_pin_producer_proof_to_uncommitted_cut(original):
+    exchange, spec, store, _, _ = original
+    payload = payload_for(store, spec)
+    key, old, actual = payload['delivery_id'], identity('abandoned'), identity('actual')
+    route(original, payload, parking=True)
+    exchange.prove_parked(old, 'p', {'durable_deliveries': {key: payload}})
+    ack(original, key)
+    # The exact original producer snapshot is still present even when the
+    # consumer event preceded the producer's actual candidate proof.
+    exchange.prove_parked(actual, 'p', {'durable_deliveries': {key: payload}})
+    exchange.prove_parked(actual, 'c', {'consumed_deliveries': {key: spec.channel_id}})
+    assert exchange.parked_snapshot()[key]['producer_cut'] == actual
+    exchange.committed_parked(confirmed_image(original, actual, transfer_from_document(payload['block']).artifact))
+    assert not exchange._parked
+
+
+def test_confirmation_keeps_original_owner_and_is_atomic_at_metadata_limit(original):
+    exchange, spec, store, _, _ = original
+    payload = payload_for(store, spec)
+    key, cut = payload['delivery_id'], identity('cut')
+    route(original, payload, parking=True)
+    exchange.prove_parked(cut, 'p', {'durable_deliveries': {key: payload}})
+    image = confirmed_image(original, cut, transfer_from_document(payload['block']).artifact)
+    owner = image.cut.work_specs[next(iter(image.cut.work_specs))].work_id
+    changed = dict(image.cut.work_assignments)
+    changed[owner] = ('other-allocation', 'other-boot', 2)
+    foreign = replace(image, cut=replace(image.cut, work_assignments=changed), contributions=tuple(
+        replace(item, allocation_id='other-allocation', boot_id='other-boot', assignment_epoch=2)
+        if item.work_id == owner else item for item in image.contributions))
+    before = deepcopy(exchange._park_proofs)
+    with pytest.raises(DataflowError, match='original work or physical owner'):
+        exchange.committed_parked(foreign)
+    assert exchange._park_proofs == before
+    bounds = exchange._bounds
+    exchange._bounds = replace(bounds, max_state_bytes=exchange._control_metadata())
+    with pytest.raises(DataflowError, match='state window'):
+        exchange.committed_parked(image)
+    assert exchange._park_proofs == before
+    exchange._bounds = bounds
+    exchange.committed_parked(image)
+    assert exchange._park_proofs[key]['producer']['commit_id'] == image.commit_id
+
+
+def test_volatile_confirmation_does_not_become_authority_on_cold_restore(original):
+    exchange, spec, store, _, _ = original
+    payload = payload_for(store, spec)
+    key, cut = payload['delivery_id'], identity('cut')
+    root = transfer_from_document(payload['block']).artifact
+    route(original, payload, parking=True)
+    exchange.prove_parked(cut, 'p', {'durable_deliveries': {key: payload}})
+    exchange.committed_parked(confirmed_image(original, cut, root))
+    saved = exchange.parked_snapshot()
+    assert set(saved[key]) == {'payload', 'consumed', 'producer_cut', 'consumer_cut'}
+    recovered = DeliveryExchange(bounds=store._bounds, physical=exchange._physical, store=store)
+    recovered.restore_parked(saved)
+    recovered.committed_parked(confirmed_image(original, identity('newer-cut'), root))
+    assert not recovered._park_proofs and recovered.parked_snapshot() == saved
+
+
 def test_publication_counter_cannot_create_negative_consumption(original):
     exchange = original[0]
     for value in (-1, True, 1):
@@ -246,7 +329,7 @@ def test_peer_credit_reader_release_and_actual_producer_release_remain_distinct(
     block = TransferBlock('demiflow.transfer_block.v1', key, 1, value.encoded_bytes, None, locator)
     payload = dict(delivery_id=key, producer_partition='p', target_partition='c', edge_id=spec.edge_id,
                    route_epoch=spec.route_epoch, first_route_sequence=0, last_route_sequence=0,
-                   block=transfer_document(block))
+                   block=transfer_document(block, bounds=store._bounds))
     case = exchange, spec, store, producer, consumer
     try:
         route(case, payload)
@@ -329,7 +412,7 @@ def test_control_facts_share_one_metadata_limit_and_never_install_a_partial_proo
     work, epoch = consumer.logical_worker_identity[1]
     with pytest.raises(DataflowError, match='state window'):
         exchange.prove_frontier(identity('candidate'), 'c',
-            {'consumed_deliveries': [payload['delivery_id']], 'finished_ports': [spec.edge_id]},
+            {'consumed_deliveries': {payload['delivery_id']: spec.channel_id}, 'finished_ports': [spec.edge_id]},
             work_id=work, assignment_epoch=epoch)
     assert exchange.parked_snapshot() == before
     assert not exchange._finished_input_ports and payload['delivery_id'] in exchange._inflight

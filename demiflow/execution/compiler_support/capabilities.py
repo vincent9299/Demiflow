@@ -4,6 +4,14 @@ from __future__ import annotations
 VERSION = "demiflow_execution_capabilities_v1"
 
 
+def whole_source_wave_widths(stages, snapshots):
+    """Read the original scheduler's passive source-work launch capability."""
+    if not snapshots:
+        return {}
+    from demiflow.execution.scheduler.residency import whole_source_wave_widths as query
+    return query(tuple(stages), tuple(snapshots))
+
+
 def checkpoint_storage_requirement(graph, stages, *, bounds, exchanges=(), residency=None,
                                    policy=None, splits=()):
     """Ask the checkpoint owner for a passive storage bound, or no proof.

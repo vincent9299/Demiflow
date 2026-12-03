@@ -121,7 +121,7 @@ def test_whole_channel_refs_bind_two_cuts_and_restore_the_same_ledgers(tmp_path)
         row_ref = store.put(iter((frame,)), max_bytes=len(frame), media_type=RECORD_FRAMES_MEDIA_TYPE)
         block = TransferBlock('demiflow.transfer_block.v1', delivery_id, 1, record.encoded_bytes, row_ref, None)
         delivery = {'delivery_id': delivery_id, 'producer_partition': 'p1', 'target_partition': 'p2',
-            'edge_id': outbound.edge_id, 'block': transfer_document(block),
+            'edge_id': outbound.edge_id, 'block': transfer_document(block, bounds=store._bounds),
             'route_epoch': outbound.route_epoch, 'first_route_sequence': 0, 'last_route_sequence': 0}
         consumed = identity(['known consumed'])
         completion, refs = _snapshot(state, physical, store, _frontier(emitted=(outbound.edge_id,),

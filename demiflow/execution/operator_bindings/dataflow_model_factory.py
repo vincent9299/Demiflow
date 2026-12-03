@@ -33,8 +33,11 @@ def supports_prompt_residency(operation, settings):
     from demiflow.operator_llm.model import PromptPack, PromptDefinition, PromptModel
 
     if (type(operation) is not PromptCallSpec or type(operation.config) is not PromptPack
-            or any(settings.get(name) is not None for name in ('when', 'environment', 'service'))):
+            or any(settings.get(name) is not None for name in ('when', 'environment'))):
         return False
+    if settings.get('service') is not None:
+        from demiflow.services.http import restore_managed_http
+        restore_managed_http(settings['service'])
     from demiflow.inference import request_policy_reference
     request_policy_reference(settings.get('request_policy'))
     prompt = operation.config.prompt_definitions[operation.prompt_name]
@@ -51,6 +54,8 @@ def supports_prompt_residency(operation, settings):
 def prompt_residency_declared(declaration):
     """Inspect the exact passive platform factory without creating an actor."""
     return (type(declaration) is CallableSpec and declaration.target is PromptFactory
+            and not declaration.constructor_kwargs and not declaration.call_args
+            and not declaration.call_kwargs and len(declaration.constructor_args) == 2
             and supports_prompt_residency(*declaration.constructor_args))
 
 
@@ -106,6 +111,7 @@ class PromptFactory:
         policy = settings.get('request_policy')
         if policy is not None:
             actor._request_policy = policy
+        actor._resident_prompt_declared = supports_prompt_residency(operation, settings)
         return actor
 
 

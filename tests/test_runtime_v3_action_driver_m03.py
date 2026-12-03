@@ -145,6 +145,7 @@ def test_cancelled_pump_still_advances_terminal_release_receipts():
     released = []
     execution._closed, execution._started, execution._cancelled = False, True, True
     execution._confirmed_rows = 5
+    execution._completed_save = None
     execution._terminal = SimpleNamespace(drain_releases=lambda: released.append('actual-release'))
     status = execution._pump_once(deadline_ms=1)
     assert status.state == 'cancelled'
@@ -154,6 +155,7 @@ def test_cancelled_pump_still_advances_terminal_release_receipts():
 def test_publication_drain_waits_for_actual_exit_after_other_cleanup_errors():
     execution = object.__new__(driver.DataflowExecution)
     execution._publication_future = object()
+    execution._completed_save = None
     execution._current_work_endpoints = lambda: {}
     execution._completed_allocations = lambda workers: set()
     progress = []
@@ -466,3 +468,154 @@ def test_chunk_publication_owner_uses_work_identity_across_domains():
     assert state is second and entry is second['completed'][(0, 0)]
     with pytest.raises(DataflowError, match='one original domain'):
         _publication_owner(execution, 'missing')
+
+
+def test_completed_saver_retains_real_workspace_until_thread_exit_and_adoption():
+    from concurrent.futures import Future
+    from threading import Event, Thread
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    budget = ControlBudget(capacity_bytes=4096, completion_bytes=1024)
+    hold = budget.acquire(('completed-save', 1), 1024)
+    future, ready, exit_saver, adopted, polling = Future(), Event(), Event(), Event(), Event()
+    execution = object.__new__(driver.DataflowExecution)
+    execution._control_residency = SimpleNamespace(_auxiliary={id(hold): hold})
+    saved = []
+    capture = SimpleNamespace(completed_saved=lambda key, value: saved.append((key, value)))
+    execution._capture_round = capture
+    completion = object()
+
+    def save():
+        future.set_result('original-boundary')
+        ready.set()
+        assert exit_saver.wait(5)
+
+    def adopt(capture_id, value, *, boundary_ref):
+        assert not saver.is_alive() and not hold.released
+        assert capture_id == 'capture' and value is completion and boundary_ref == 'original-boundary'
+        adopted.set()
+        return 'contribution'
+
+    execution._checkpoint = SimpleNamespace(contribute_completed_boundary=adopt)
+    saver = Thread(target=save)
+    saver.start()
+    assert ready.wait(5)
+    execution._completed_save = dict(future=future, thread=saver, hold=hold, round=capture,
+        registration=SimpleNamespace(capture_id='capture'), completion=completion,
+        work=SimpleNamespace(work_id='work'))
+    errors = []
+
+    def poll():
+        polling.set()
+        try:
+            execution._poll_completed_save()
+        except BaseException as error:
+            errors.append(error)
+
+    poller = Thread(target=poll)
+    poller.start()
+    try:
+        assert polling.wait(5)
+        assert not adopted.wait(.02)
+        assert not hold.released
+    finally:
+        exit_saver.set()
+        poller.join(5)
+        saver.join(5)
+    assert errors == [] and not poller.is_alive()
+    assert adopted.is_set() and saved == [('work', 'contribution')]
+    assert hold.released and execution._completed_save is None
+    assert execution._control_residency._auxiliary == {}
+
+
+def test_completed_saver_preserves_failure_if_workspace_retirement_also_fails():
+    from concurrent.futures import Future
+    from threading import Thread
+    execution = object.__new__(driver.DataflowExecution)
+    original = OSError('original-save-failed')
+    future = Future()
+    future.set_exception(original)
+    thread = Thread(target=lambda: None)
+    thread.start()
+
+    def failed_release():
+        raise RuntimeError('hold-release-failed')
+
+    hold = SimpleNamespace(release=failed_release)
+    execution._control_residency = SimpleNamespace(_auxiliary={id(hold): hold})
+    execution._completed_save = dict(future=future, thread=thread, hold=hold)
+    with pytest.raises(OSError) as caught:
+        execution._poll_completed_save()
+    assert caught.value is original
+    assert any('hold-release-failed' in note for note in original.__notes__)
+    assert execution._control_residency._auxiliary[id(hold)] is hold
+    assert execution._completed_save is None and not thread.is_alive()
+
+
+def test_source_probe_uses_remaining_preparation_deadline_and_refuses_late_proof(monkeypatch):
+    from demiflow.execution.hosts import configuration, capacity
+    now, observed = [100.02], []
+    monkeypatch.setattr(driver.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(capacity, 'source_access_bindings', lambda: None)
+    provider, original_hosts, store = object(), object(), object()
+
+    def probe(hosts, snapshots, **kwargs):
+        assert hosts is original_hosts and kwargs['provider'] is provider
+        assert kwargs['store'] is store and snapshots == ('snapshot',)
+        observed.append(kwargs['deadline_ms'])
+        now[0] = 100.11  # The original probe returned after the shared deadline.
+        return (), {'source': 'actual-domain'}
+
+    monkeypatch.setattr(configuration, 'source_access_domains', probe)
+    execution = object.__new__(driver.DataflowExecution)
+    execution._preparation_deadline = 100.1
+    execution._bounds = SimpleNamespace(timeout_ms=10000)
+    execution._policy = SimpleNamespace(control_timeout_ms=10000)
+    execution._store = store
+    execution._action = SimpleNamespace(action_id='action', context=SimpleNamespace(
+        journal=SimpleNamespace(source_binding=lambda key: None)))
+    execution._services = SimpleNamespace(hosts=original_hosts, resources=SimpleNamespace(provider=provider))
+    with pytest.raises(DataflowError) as caught:
+        execution._bind_source_access(('snapshot',))
+    assert caught.value.code == 'DEADLINE_EXCEEDED'
+    assert len(observed) == 1 and 79 <= observed[0] <= 80
+    assert execution._services.hosts is original_hosts
+
+
+def test_shared_queue_chunk_choice_keeps_whole_cohort_admission(monkeypatch):
+    from demiflow.execution.action_driver import chunk_domains
+    from demiflow.execution.contracts.dataflow import ReadyWork
+    stage = _whole_stage('whole', 1, 1)
+    execution = _whole_driver((stage,))
+    work = execution._initial_work(stage, 'whole0')
+    execution._whole_runnable_cohort = lambda: (work,)
+    execution._chunk_domains = {'domain': {}}
+    execution._cut = execution._publication_future = None
+    execution._checkpoint_requested = execution._cancelled = False
+    execution._policy = SimpleNamespace(control_timeout_ms=1000)
+    execution._services = SimpleNamespace(clock_ms=lambda: 1)
+    execution._check_stop = lambda: None
+    execution._durable_residency = None
+    chunk = SimpleNamespace(work=SimpleNamespace(chunk=object(), work_id='chunk'))
+    whole = ReadyWork(work=work, resident_bytes=1024)
+    choices, calls = iter((chunk, whole)), []
+    execution._scheduler = SimpleNamespace(enqueue=lambda ready: None,
+        choose=lambda **kwargs: SimpleNamespace(work=next(choices)),
+        place=lambda *args, **kwargs: SimpleNamespace(allocation_id=('whole', 0)))
+    execution._place_hosts_before_deadline = lambda pending, **kwargs: {whole.operation_id: 'host'}
+    execution._dispatch_work = lambda lease, stage, selected, **kwargs: calls.append(('whole', selected))
+    execution._await_work_starts = lambda work_ids, **kwargs: calls.append(('started', tuple(work_ids)))
+    execution._bind_live_transport = lambda **kwargs: calls.append(('bound', None))
+    execution._resume_workers = lambda: calls.append(('resumed', None))
+    frontiers = {'domain': object()}
+    monkeypatch.setattr(chunk_domains, 'capture_frontiers', lambda ex: frontiers)
+
+    def chosen_chunk(ex, selected, **kwargs):
+        assert ex is execution and selected is chunk and kwargs['frontiers'] is frontiers
+        calls.append(('chunk', selected))
+        return True
+
+    monkeypatch.setattr(chunk_domains, 'dispatch_ready', chosen_chunk)
+    execution._dispatch_pending_whole()
+    assert calls == [('chunk', chunk), ('whole', work), ('started', (work.work_id,)),
+                     ('bound', None), ('resumed', None)]
+    assert execution._whole_pending == {}

@@ -350,6 +350,7 @@ class _Trace:
         if not typed_roots:
             self.maximum = min(self.maximum, max(1, self._metadata_limit // 2048))
         self.refs, self.pending, self.states = {}, [], set()
+        self._native_state_roles = {}
         self.ref_roles = {}
         self.reused_closures = ()
         self._reused_members = 0
@@ -441,7 +442,13 @@ class _Trace:
     def add(self, value, *, role='material'):
         if role not in ('material', 'evidence'):
             raise UnprovenGC('Unknown artifact dependency role')
-        ref = value if type(value) is ArtifactRef else ArtifactRef(**value)
+        if type(value) is ArtifactRef:
+            ref = value
+        else:
+            from collections.abc import Mapping
+            if not isinstance(value, Mapping) or set(value) != _REF_FIELDS:
+                raise UnprovenGC('Artifact dependency requires its original closed reference')
+            ref = ArtifactRef(**value)
         key = (ref.store_id, ref.key, ref.media_type)
         if ref.key != ref.digest:
             raise UnprovenGC('Unrecognized artifact key domain')
@@ -473,7 +480,7 @@ class _Trace:
     def _container_bytes(self):
         return tuple(map(getsizeof, (self.refs, self.sizes, self.pending, self.states, self._strings,
                                      self.ref_roles, self._processed_roles, self.object_versions,
-                                     self._edges, self._reuse_depth)))
+                                     self._edges, self._reuse_depth, self._native_state_roles)))
 
     def _metadata_bytes(self, containers, overhead, *, new_entries=0):
         output = _TUPLE_HEADER + (len(self.refs) + new_entries) * _REFERENCE_SLOT_BYTES
@@ -574,6 +581,12 @@ class _Trace:
             raise UnprovenGC('Root nesting exceeds trace budget')
         if type(value) is list and len(value) == 2 and value[0] == 'demiflow.kernel-state.v3':
             return self._state_value(value[1], depth + 1, store_id=store_id)
+        if carrier in ('application/x-demiflow-program-v3', 'application/x-demiflow-code-pin-v3',
+                       'application/x-demiflow-bridge-v3', 'application/x-demiflow-constants-v3'):
+            from demiflow.execution.seal.plan import sealed_material_refs
+            for ref in sealed_material_refs(value, media_type=carrier, bounds=self.bounds):
+                self.add(ref)
+            return
         if carrier == 'application/x-demiflow-finite-records-v3':
             return self._state_value(value, depth, store_id=store_id)
         if type(value) is not dict:
@@ -592,9 +605,15 @@ class _Trace:
                 self.add(ref, role='evidence')
             return
         if schema in ('demiflow.runtime_wire.v3', 'demiflow.runtime_wire.v4',
-                      'demiflow.runtime_wire.v5', 'demiflow.runtime_wire.v6'):
+                      'demiflow.runtime_wire.v5', 'demiflow.runtime_wire.v6',
+                      'demiflow.runtime_wire.v7'):
             from demiflow.execution.contracts.dataflow_codec import decode_wire_document
             name = value.get('type')
+            if name in ('WorkerAssignment', 'DataflowGraph', 'PhysicalDataflow'):
+                from demiflow.execution.contracts.dataflow_codec import wire_artifact_roots
+                for ref in wire_artifact_roots(value, type_name=name, bounds=self.bounds):
+                    self.add(ref)
+                return
             # The wire decoder validates the full original frame and fields.
             decoded = decode_wire_document(value, type_name=name, bounds=self.bounds)
             if name == 'RecoveryImage':
@@ -611,15 +630,19 @@ class _Trace:
             if name == 'WorkCompletion':
                 self._work_completion_roots(decoded)
                 return
-            # Only the explicitly listed older wire carriers retain the
-            # conservative history reader, after their own complete decoder.
-            if name not in ('WorkerAssignment', 'DataflowGraph', 'PhysicalDataflow'):
-                raise UnprovenGC('Wire carrier has no declared material roots')
-            return self._legacy_value(value['payload'], depth, store_id=store_id)
+            raise UnprovenGC('Wire carrier has no declared material roots')
         if schema in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
             from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
             for ref in worker_frontier_roots(value, bounds=self.bounds):
                 self.add(ref)
+            return
+        if carrier == 'prepared_state':
+            from demiflow.execution.checkpoint.history import checkpoint_material_roots
+            material, evidence = checkpoint_material_roots(value, bounds=self.bounds)
+            for ref in material:
+                self.add(ref)
+            for ref in evidence:
+                self.add(ref, role='evidence')
             return
         if carrier == 'legacy-root' or carrier in _STRUCTURED or carrier in _LINES:
             return self._legacy_value(value, depth, store_id=store_id)
@@ -765,36 +788,64 @@ class _Trace:
     def roots(self):
         from demiflow.execution.journal.run_reader import gc_root_documents, gc_owner_publications, gc_recovery_roots
         limit = min(self.bounds.max_control_bytes, self.bounds.max_resident_bytes // 32)
-        for raw in gc_root_documents(self.journal, max_document_bytes=limit):
-            if len(raw.encode()) > self.bounds.max_control_bytes:
-                raise UnprovenGC('Journal root exceeds control bound')
-            self.check(len(raw.encode()))
-            self.value(self.decode(raw.encode()), carrier='legacy-root')
+        for root in gc_root_documents(self.journal, max_document_bytes=limit):
+            self._journal_root(root)
         # Owners require the original typed publication, not an assumed leaf.
-        for raw in gc_owner_publications(self.journal, maximum=self.maximum):
-            self.value(self.decode(raw.encode()), carrier='legacy-root')
-
+        for root in gc_owner_publications(self.journal, maximum=self.maximum):
+            self._journal_root(root)
         for root in gc_recovery_roots(self.journal, max_document_bytes=limit):
-            role, reference = root['role'], root['reference']
-            if role == 'material':
-                self.add(reference)
-            elif role == 'evidence':
-                if len(self.recovery_evidence) >= self.maximum:
-                    raise _TraceBudget('Recovery evidence exceeds the original root budget')
-                self.recovery_evidence.append(ArtifactRef(**reference))
-            elif role == 'state':
-                if (set(reference) != {'state_id', 'path', 'bytes', 'sha256'}
-                        or reference['path'] != 'state/' + reference['sha256'] + '.json'):
-                    raise UnprovenGC('Invalid native recovery state reference')
-                from demiflow.execution.storage.artifact_manifest import _read
-                raw = _read(self.journal.directory / reference['path'],
-                    min(self.bounds.max_state_bytes, self.bounds.max_resident_bytes // 32),
-                    size=reference['bytes'], digest=reference['sha256'])
-                self.check(len(raw))
-                # The original positive generation already supplies typed
-                # material/evidence roles. Audit fields are not new roots.
-            else:
-                raise UnprovenGC('Unknown recovery root role')
+            self._journal_root(root, recovery=True)
+
+    def _journal_root(self, root, *, recovery=False):
+        from collections.abc import Mapping
+        self.check()
+        if not isinstance(root, Mapping) or set(root) != {'role', 'reference'}:
+            raise UnprovenGC('Journal root requires its original semantic projection')
+        role, reference = root['role'], root['reference']
+        if role in ('material', 'evidence'):
+            self.add(reference, role=role)
+        elif role == ('state' if recovery else 'prepared_state'):
+            self._native_state(reference, follow=not recovery)
+        else:
+            raise UnprovenGC('Unknown journal root role')
+
+    def _native_state(self, reference, *, follow):
+        from collections.abc import Mapping
+        from demiflow.execution.contracts.recovery_contract import identifier
+        if (not isinstance(reference, Mapping) or set(reference) != {'state_id', 'path', 'bytes', 'sha256'}
+                or type(reference['sha256']) is not str or len(reference['sha256']) != 64
+                or any(c not in '0123456789abcdef' for c in reference['sha256'])
+                or type(reference['bytes']) is not int or not 0 <= reference['bytes'] < 2**63
+                or reference['path'] != 'state/' + reference['sha256'] + '.json'):
+            raise UnprovenGC('Invalid native recovery state reference')
+        identifier(reference['state_id'])
+        path = reference['path']
+        previous = self._native_state_roles.get(path)
+        if previous is not None:
+            if previous[0] != reference['bytes']:
+                raise UnprovenGC('Native state references disagree on content size')
+            if previous[1] or not follow:
+                return
+        else:
+            if len(self._native_state_roles) >= self.maximum:
+                raise _TraceBudget('Native state carriers exceed original artifact budget')
+            entry_bytes = getsizeof(path) + getsizeof(reference['bytes']) + getsizeof((0, False))
+            self._reserve_metadata(self._native_state_roles, entry_bytes)
+        from demiflow.execution.storage.artifact_manifest import _read
+        raw = _read(self.journal.directory / path,
+            min(self.bounds.max_state_bytes, self.bounds.max_resident_bytes // 32),
+            size=reference['bytes'], digest=reference['sha256'])
+        self.check(len(raw))
+        if previous is None:
+            before = self._container_bytes()
+            self._native_state_roles[path] = (reference['bytes'], False)
+            self._entry_bytes += entry_bytes
+            self._check_metadata(before)
+        if follow:
+            # Only declared recovery/state schemas can supply children. A
+            # confirmed generation's state bytes are audit evidence only.
+            self.value(self.decode(raw), carrier='prepared_state')
+        self._native_state_roles[path] = (reference['bytes'], follow)
 
     def read_control_material(self, store, ref):
         maximum = min(self.bounds.max_control_bytes, self.bounds.max_resident_bytes // 32)
@@ -851,7 +902,14 @@ class _Trace:
             canonical = False
         if not canonical:
             raise UnprovenGC('Channel evidence is not an original canonical document')
-        for ref in channel_material_refs(carrier, media_type=media_type):
+        if media_type == 'application/vnd.demiflow.completed_boundary.v1':
+            from ..exchange.dataflow_channels import completed_boundary_material_refs
+            refs = completed_boundary_material_refs(carrier, bounds=self.bounds)
+        elif media_type in ('application/vnd.demiflow.segment.v3', 'application/vnd.demiflow.seal.v3'):
+            refs = channel_material_refs(carrier, media_type=media_type, bounds=self.bounds)
+        else:
+            refs = channel_material_refs(carrier, media_type=media_type)
+        for ref in refs:
             self.add(ref)
 
     def output_material(self, raw, *, store, ref):
@@ -1014,7 +1072,9 @@ class _Trace:
                                'application/vnd.demiflow.channel_completion.v4', STATE_MEDIA_TYPE,
                                'application/vnd.demiflow.channel_state.v4',
                                'application/vnd.demiflow.channel_state.v5',
-                               'application/vnd.demiflow.channel_state.v6'):
+                               'application/vnd.demiflow.channel_state.v6',
+                               'application/vnd.demiflow.segment.v3', 'application/vnd.demiflow.seal.v3',
+                               'application/vnd.demiflow.completed_boundary.v1'):
                     self.channel_evidence(self.read_control_material(store, ref), media_type=media)
                 elif media == PACK_MEDIA:
                     self.check(ref.size_bytes)
@@ -1113,7 +1173,8 @@ class _Trace:
                     if media == 'application/json':
                         schemas = {'demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6',
                                    'demiflow.runtime_wire.v3', 'demiflow.runtime_wire.v4',
-                                   'demiflow.runtime_wire.v5', 'demiflow.runtime_wire.v6'}
+                                   'demiflow.runtime_wire.v5', 'demiflow.runtime_wire.v6',
+                                   'demiflow.runtime_wire.v7'}
                         if not (type(decoded) is dict and (decoded.get('schema') in schemas
                                 or set(decoded) == {'ref','count','bytes'})):
                             raise UnprovenGC('Unknown generic JSON artifact carrier')

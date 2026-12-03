@@ -116,6 +116,7 @@ class RayHostEndpoint(_EndpointBase):
         self._pending_control_bytes = None
         self._pull_limit = 0
         self._pull_started = 0.0
+        self._pending_k3_command = None
 
     def _transport_rpc(self, command, *, deadline):
         from demiflow.execution.contracts.transport import validate_transport_result
@@ -189,7 +190,7 @@ class RayHostEndpoint(_EndpointBase):
             raise DataflowError('FENCED', 'Ray transport birth belongs to another original actor')
         return validate_observed_transport_facts(facts['facts'])
 
-    def _pull_ready(self, *, limit, wait_s=0.0, start=True):
+    def _pull_ready(self, *, limit, wait_s=0.0, start=True, deadline=None):
         """One bounded, non-retried mailbox read shared by pump and K3.
 
         An empty/remote mailbox must not serialize every other worker behind
@@ -201,6 +202,8 @@ class RayHostEndpoint(_EndpointBase):
         if self._pending_pull is None:
             if not start:
                 return ()
+            if deadline is not None:
+                _startup_remaining(deadline)
             self._pull_limit = min(limit, self._services.bounds.max_pending_events)
             if self._pull_limit < 1:
                 raise DataflowError('BUDGET_EXCEEDED', 'Ray event read has no remaining credit')
@@ -218,16 +221,17 @@ class RayHostEndpoint(_EndpointBase):
                 raise DataflowError('UNKNOWN_EFFECT', 'Ray worker became unreachable') from exc
         timeout = self._services.policy.control_timeout_ms / 1000
         remaining = timeout - (time.monotonic() - self._pull_started)
-        if remaining <= 0:
-            raise DataflowError('UNKNOWN_EFFECT', 'Ray worker event read exceeded its deadline')
+        if deadline is not None:
+            remaining = min(remaining, deadline - time.monotonic())
         try:
-            ready, _ = ray.wait([self._pending_pull], timeout=min(wait_s, remaining))
+            ready, _ = ray.wait([self._pending_pull], timeout=max(0, min(wait_s, remaining)))
             if not ready:
-                if time.monotonic() - self._pull_started >= timeout:
+                if remaining <= 0 or time.monotonic() - self._pull_started >= timeout:
                     raise DataflowError('UNKNOWN_EFFECT', 'Ray worker event read exceeded its deadline')
                 return ()
-            pending, self._pending_pull = self._pending_pull, None
-            events = ray.get(pending)
+            pending = self._pending_pull
+            events = ray.get(pending, timeout=max(0, remaining))
+            self._pending_pull = None
         except (RayActorError, GetTimeoutError) as exc:
             raise DataflowError('UNKNOWN_EFFECT', 'Ray worker became unreachable') from exc
         if getattr(self, '_frame_admission', None) is not None:
@@ -321,6 +325,8 @@ class RayHostEndpoint(_EndpointBase):
         self._activate_assignment(assignment, grant, manifest_ref, deadline=deadline)
 
     def _send_k3_until(self, kind: str, payload: dict, *, deadline, progress=None) -> dict:
+        if self._pending_k3_command is not None:
+            raise DataflowError('UNKNOWN_EFFECT', 'Original Ray control operation still owns its receive result')
         self.flush_business()
         actor = self._connector._actor(self._allocation_id)
         _startup_remaining(deadline)
@@ -334,7 +340,7 @@ class RayHostEndpoint(_EndpointBase):
                 # empty mailbox pull while waiting for this original room.
                 self.deliver_pending_journal_replies()
                 for event in self._pull_ready(limit=self._services.bounds.max_pending_events,
-                        wait_s=min(.01, max(0.0, deadline - time.monotonic())), start=False):
+                        wait_s=min(.01, max(0.0, deadline - time.monotonic())), start=False, deadline=deadline):
                     self._early_event(event)
                 if progress is not None:
                     progress(self, deadline, received_only=True)
@@ -352,9 +358,12 @@ class RayHostEndpoint(_EndpointBase):
                 payload[name] = min(payload[name], _startup_remaining(deadline))
         if kind == 'Assign':
             payload['assignment'] = dict(payload['assignment'], ready_deadline_ms=_startup_remaining(deadline))
-        command = actor.handle.remote(self._k3_envelope(kind, payload),
+        pending = self._pending_k3_command = {'envelope': self._k3_envelope(kind, payload),
+            'future': None, 'admission': reply_admission, 'result': None}
+        command = actor.handle.remote(pending['envelope'],
             resource_envelope=getattr(self, '_allocation_envelope', None),
             encoded=reply_admission is not None)
+        pending['future'] = command
         while True:
             self.deliver_pending_journal_replies()
             if progress is not None:
@@ -377,11 +386,12 @@ class RayHostEndpoint(_EndpointBase):
                         raise DataflowError('INVALID_CONTRACT', 'Ray K3 response is not canonical original control data')
                     del raw
                     reply_admission.drained(0)
+                pending['result'] = result
                 # A previous nonblocking poll may already own the final events.
                 # Resolve it before declaring cleanup complete or dropping the
                 # endpoint. Do not issue another mailbox read on this path.
                 for event in self._pull_ready(limit=self._services.bounds.max_pending_events,
-                        wait_s=max(0.0, deadline - time.monotonic()), start=False):
+                        wait_s=max(0.0, deadline - time.monotonic()), start=False, deadline=deadline):
                     self._early_event(event)
                 while getattr(self, '_pending_control_bytes', None) is not None:
                     self.deliver_pending_journal_replies()
@@ -389,33 +399,154 @@ class RayHostEndpoint(_EndpointBase):
                         progress(self, deadline)
                     if time.monotonic() >= deadline:
                         raise DataflowError('UNKNOWN_EFFECT', 'Original Ray received frames did not settle before cleanup')
-                    for event in self._pull_ready(limit=self._services.bounds.max_pending_events, start=False):
+                    for event in self._pull_ready(limit=self._services.bounds.max_pending_events, start=False, deadline=deadline):
                         self._early_event(event)
                 if self._pending_pull is not None:
                     raise DataflowError('UNKNOWN_EFFECT', 'Ray mailbox read did not settle before control completion')
                 break
             if time.monotonic() >= deadline:
                 raise DataflowError("DEADLINE_EXCEEDED", "Ray worker control command timed out")
-            for event in self._pull_ready(limit=self._services.bounds.max_pending_events - len(self._events)):
+            for event in self._pull_ready(limit=self._services.bounds.max_pending_events - len(self._events), deadline=deadline):
                 self._early_event(event)
         if progress is not None:
             progress(self, deadline)
         self._accept_final_observations(result)
         if "error" in result:
             from demiflow.execution.contracts.dataflow_failures import restore_failure
+            self._finish_control_frame(result)
+            self._pending_k3_command = None
             raise restore_failure(result["error"])
         if kind in ("Drain", "Quiesce", "Cancel"):
             self._record_transport_close(result.get('receipt'))
             self._cleanup_completed = True
         receipt = result.get('receipt')
         self._finish_control_frame(result)
+        self._pending_k3_command = None
         return receipt
+
+    def _retire_late_k3(self):
+        """Consume an actually completed original response without activation.
+
+        A caller's timeout ended that startup step. Its late receipt settles
+        only the retained receive owner; it never grants the next K3 step.
+        """
+        pending = self._pending_k3_command
+        if pending is None or pending['future'] is None:
+            return
+        if pending['result'] is None:
+            ready, _ = ray.wait([pending['future']], timeout=0)
+            if not ready:
+                return
+            try:
+                result = ray.get(pending['future'], timeout=0)
+            except (RayActorError, GetTimeoutError):
+                return  # No actual response: retain the original responsibility.
+            admission = pending['admission']
+            if admission is not None:
+                import json
+                from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES, document
+                if type(result) is not bytes or len(result) > MAX_DOCUMENT_BYTES:
+                    raise DataflowError('INVALID_CONTRACT', 'Late Ray K3 response exceeded its original window')
+                raw = result
+                admission.drained(len(raw))
+                result = admission.decode_frame(raw, json.loads)
+                if document(result) != raw:
+                    raise DataflowError('INVALID_CONTRACT', 'Late Ray K3 response is not canonical')
+                del raw
+                admission.drained(0)
+            pending['result'] = result
+        self._accept_final_observations(pending['result'])
+        self._finish_control_frame(pending['result'])
+        self._pending_k3_command = None
+
+    def _begin_stop_until(self, kind, payload, *, deadline):
+        _startup_remaining(deadline)
+        self._retire_late_k3()
+        admission = (None if self._control_residency is None else
+                     self._control_residency.frame_admission(object()))
+        if admission is not None:
+            from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
+            if not admission.reserve_pull(MAX_DOCUMENT_BYTES):
+                raise DataflowError('BUDGET_EXCEEDED', 'Original Ray stop has no receive room')
+        payload = dict(payload)
+        if 'deadline_ms' in payload:
+            payload['deadline_ms'] = min(payload['deadline_ms'], _startup_remaining(deadline))
+        pending = self._stop_pending = {'envelope': self._k3_envelope(kind, payload),
+            'result': None, 'future': None, 'admission': admission}
+        try:
+            pending['future'] = self._connector._actor(self._allocation_id).handle.remote(
+                pending['envelope'], resource_envelope=getattr(self, '_allocation_envelope', None),
+                encoded=admission is not None)
+        except BaseException as error:
+            # Submission may already have escaped; retain its original receive
+            # reservation and never issue a replacement cleanup command.
+            pending['failure'] = DataflowError('UNKNOWN_EFFECT', 'Original Ray stop submission is unconfirmed')
+            raise pending['failure'] from error
+
+    def _finish_stop_until(self, pending, *, deadline, progress=None):
+        if pending.get('failure') is not None:
+            raise pending['failure']
+        while pending['result'] is None:
+            _startup_remaining(deadline)
+            self.deliver_pending_journal_replies()
+            if progress is not None:
+                progress(self, deadline)
+            try:
+                ready, _ = ray.wait([pending['future']], timeout=min(.01, _startup_remaining(deadline) / 1000))
+                if ready:
+                    result = ray.get(pending['future'], timeout=_startup_remaining(deadline) / 1000)
+                    admission = pending['admission']
+                    if admission is not None:
+                        import json
+                        from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES, document
+                        if type(result) is not bytes or len(result) > MAX_DOCUMENT_BYTES:
+                            raise DataflowError('INVALID_CONTRACT', 'Ray stop response exceeded its receive window')
+                        raw = result
+                        admission.drained(len(raw))
+                        result = admission.decode_frame(raw, json.loads)
+                        if document(result) != raw:
+                            raise DataflowError('INVALID_CONTRACT', 'Ray stop response is not canonical')
+                        del raw
+                        admission.drained(0)
+                    pending['result'] = result
+                    break
+            except (RayActorError, GetTimeoutError) as error:
+                raise DataflowError('UNKNOWN_EFFECT', 'Original Ray stop receipt is unconfirmed') from error
+            room = self._services.bounds.max_pending_events - len(self._events)
+            if room > 0:
+                for event in self._pull_ready(limit=room, deadline=deadline):
+                    self._early_event(event)
+        # Consume the same already submitted mailbox read before retiring any
+        # receive owner. A ready K3 Future alone does not settle that read.
+        while self._pending_pull is not None or self._pending_control_bytes is not None:
+            _startup_remaining(deadline)
+            self.deliver_pending_journal_replies()
+            if progress is not None:
+                progress(self, deadline)
+            room = self._services.bounds.max_pending_events - len(self._events)
+            if room <= 0:
+                raise DataflowError('BUDGET_EXCEEDED', 'Original Ray cleanup events have not been consumed')
+            for event in self._pull_ready(limit=room, start=False, wait_s=.01, deadline=deadline):
+                self._early_event(event)
+        if progress is not None:
+            progress(self, deadline)
+        self._retire_late_k3()
+        if self._pending_k3_command is not None:
+            raise DataflowError('UNKNOWN_EFFECT', 'Original Ray control response is still unconfirmed')
+        self._finish_stop_result(pending)
 
     def poll(self, *, max_events: int, deadline_ms: int):
         return self._poll_received(max_events=max_events, start=not self._cleanup_completed)
 
     def poll_received(self, *, max_events, deadline_ms):
-        return self._poll_received(max_events=max_events, start=False)
+        if self._stopping:
+            self._retire_late_k3()
+        pending = self._stop_pending
+        start = False
+        if pending is not None and not self._cleanup_completed and pending.get('future') is not None:
+            ready, _ = ray.wait([pending['future']], timeout=0)
+            start = not ready
+        return self._poll_received(max_events=max_events, start=start)
 
     def _poll_received(self, *, max_events, start):
         if self._pending_work_send is not None:

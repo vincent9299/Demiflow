@@ -179,19 +179,10 @@ def capture_snapshot(runner, command, *, deadline):
     """Called only under the original business step lock; perform no writes."""
     captures = []
     try:
-        handle = _capture_snapshot(runner, command, deadline=deadline, captures=captures)
-        if handle.chunk_progress is not None:
-            from .chunk_completed_capture import attach_completed
-            try:
-                handle = attach_completed(runner.e, handle)
-                runner._frame_call(admit_workspace, handle.retained_bytes, runner.bounds)
-            except BaseException:
-                for child in handle.completed_handles:
-                    child.close_roots()
-                    child.services.store.close()
-                handle.services.store.close()
-                raise
-        return handle
+        # The immutable cut still carries completed downstream context. Its
+        # material is saved once by 03's admitted driver slot; this Worker
+        # captures only its original active work and does not attach children.
+        return _capture_snapshot(runner, command, deadline=deadline, captures=captures)
     except BaseException:
         for capture in captures:
             capture.close()
@@ -427,7 +418,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
                 raise
     from demiflow.execution.contracts.record_codec import metadata_bytes
     from demiflow.execution.contracts.dataflow_codec import _project_payload
-    context_bytes = metadata_bytes(_project_payload(command.cut, "CutRequest")) if chunk_mode else 0
+    context_bytes = metadata_bytes(_project_payload(command.cut, "CutRequest", bounds=bounds)) if chunk_mode else 0
     retained = (context_bytes + sum(len(raw) for raw in images.values()) + len(frontier) + terminal.retained_bytes
                 + sum(value.retained_bytes for _, value in finite)
                 + sum(value.retained_bytes for value in sources) + sum(gap.retained_bytes for gap in gaps)

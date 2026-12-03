@@ -106,6 +106,33 @@ def inherited_envelope(*, allow_legacy=False):
     return decode_allocation_envelope(raw, allow_legacy=allow_legacy)
 
 
+def inherited_process_allocation():
+    """Carry the same physical unit and v2 grant through a sanitized child env.
+
+    This neither grants a new allocation nor serializes a thread-local slice as
+    process authority. A real inherited envelope requires its original held FD
+    and unchanged original envelope file.
+    """
+    from .process_observation import UNIT_ENV, inherited_unit, held_unit
+    unit = inherited_unit()
+    if unit and unit != held_unit():
+        raise ResourceError('OUTCOME_UNKNOWN', 'Inherited allocation unit is not actually held')
+    envelope = inherited_envelope()
+    result = {UNIT_ENV: str(unit[0])} if unit else {}
+    path = os.environ.get(ENVELOPE_ENV)
+    if envelope is not None:
+        if not unit or path is None:
+            raise ResourceError('UNSUPPORTED_CAPABILITY', 'Process launch requires the original unit and envelope file')
+        with open(path, 'rb') as stream:
+            original = decode_allocation_envelope(stream.read(4097))
+        if original != envelope:
+            raise ResourceError('ARTIFACT_MISMATCH', 'Inherited process envelope differs from the current allocation')
+        result[ENVELOPE_ENV] = path
+    elif path is not None:
+        raise ResourceError('ARTIFACT_MISMATCH', 'Inherited allocation file has no current grant')
+    return result, unit
+
+
 class AllocationRecords:
     """Per-allocation record files of one ledger root: live ones in `allocations/`,
     released ones kept byte-for-byte in `released/`. The owning ledger holds its
@@ -336,16 +363,17 @@ class LocalCapacityPool(AllocationRecords):
                         allocation_id=allocation_id, retriable=True, retry_after_ms=1000,
                     )
             if "scratch_bytes" in effective_profile:
-                if "scratch_bytes" not in self.capacity:
+                scratch_capacity = self.capacity.get('scratch_bytes', 0)
+                if "scratch_bytes" not in self.capacity and effective_profile['scratch_bytes'] > 0:
                     raise ResourceError(
                         "UNSATISFIABLE_CONSTRAINT", "deployment domain declares no scratch capacity",
                         allocation_id=allocation_id)
                 if any('scratch_bytes' in record['effective'] and
-                       record.get('scratch_capacity') != self.capacity['scratch_bytes'] for record in active):
+                       record.get('scratch_capacity') != scratch_capacity for record in active):
                     raise ResourceError('UNSATISFIABLE_CONSTRAINT',
                         'Active allocation scratch capacity differs from the original deployment declaration',
                         allocation_id=allocation_id)
-                if charged.get("scratch_bytes", 0) + effective_profile["scratch_bytes"] > self.capacity["scratch_bytes"]:
+                if charged.get("scratch_bytes", 0) + effective_profile["scratch_bytes"] > scratch_capacity:
                     raise ResourceError(
                         "CAPACITY_PENDING", "deployment domain has no free scratch_bytes",
                         allocation_id=allocation_id, retriable=True, retry_after_ms=1000,
@@ -358,7 +386,7 @@ class LocalCapacityPool(AllocationRecords):
             }
             if "scratch_bytes" in effective_profile:
                 record["effective"]["scratch_bytes"] = effective_profile["scratch_bytes"]
-                record['scratch_capacity'] = self.capacity['scratch_bytes']
+                record['scratch_capacity'] = scratch_capacity
             if origin is not None:
                 record["origin"] = origin
             document(record, 8192)

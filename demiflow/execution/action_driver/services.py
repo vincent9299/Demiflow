@@ -10,15 +10,33 @@ from demiflow.execution.storage.objects import RunArtifactStore
 from demiflow.execution.hosts.configuration import driver_resources, driver_hosts
 
 
+def admitted_worker_host(request):
+    """Authenticate the one live run admission before deriving its provider."""
+    from demiflow.execution.contracts.dataflow import WorkerHostRef
+    from demiflow.execution.contracts.recovery_contract import identity
+    run = request.action.context
+    host = request.worker_host_ref
+    binding = (run.ref.run_id, run.attempt, run.fence,
+               identity(run.execution.durable_value() if run.execution is not None else None))
+    if (type(host) is not WorkerHostRef or host is not run.worker_host
+            or host.execution_binding != run.execution_binding
+            or host.execution_binding != binding):
+        raise DataflowError('FENCED', 'Action host is not the original admitted run binding')
+    return host
+
+
 def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: Bounds,
-                         exchange_shared_min_bytes: int = 1 << 20) -> DriverServices:
+                         exchange_shared_min_bytes: int = 1 << 20, deadline=None) -> DriverServices:
     if not isinstance(policy, RuntimePolicy):
         raise DataflowError("INVALID_CONTRACT", "policy must be a RuntimePolicy")
     if not isinstance(bounds, Bounds):
         raise DataflowError("INVALID_CONTRACT", "bounds must be a Bounds")
     if type(exchange_shared_min_bytes) is not int or not 0 < exchange_shared_min_bytes < 2**63:
         raise DataflowError('INVALID_CONTRACT', 'exchange_shared_min_bytes must be a positive int63')
-    deadline = time.monotonic() + min(bounds.timeout_ms, policy.control_timeout_ms) / 1000
+    if deadline is None:
+        deadline = time.monotonic() + min(bounds.timeout_ms, policy.control_timeout_ms) / 1000
+    from demiflow.execution.hosts.endpoints import _startup_remaining
+    _startup_remaining(deadline)
     run = action.context
     port = DriverArtifactPort(action, bounds=bounds)
     store = RunArtifactStore(root=run.directory / ".dataflow-store", store_id=policy.store_id,
@@ -33,8 +51,8 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
             from demiflow.execution.seal.plan import load_dataflow
             _, physical, _ = load_dataflow(run.directory, action.action_id, store=store, bounds=bounds)
             policy = replace(policy, worker_mode=physical.policy.worker_mode)
-        resources, job_resources, job_gpu = driver_resources(action, policy, store=store, bounds=bounds,
-                                                            deadline=deadline)
+        resources, job_resources, job_gpu = driver_resources(action, policy,
+            deployment=run.worker_host.control, store=store, bounds=bounds, deadline=deadline)
         binding = store_reclamation_binding(store, provider=resources.provider)
         binding_key = identity(['artifact-reclamation-binding-v1', store.store_id])
         original_binding = run.journal.source_binding(binding_key)
@@ -82,8 +100,9 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
 
 def resolve_action_runtime(request):
     """Intersect the frozen action settings with the run and per-action ceilings."""
+    host = admitted_worker_host(request)
     execution = request.execution
-    if request.provider != 'local' and execution.worker_mode_explicit and execution.worker_mode == 'thread':
+    if host.provider != 'local' and execution.worker_mode_explicit and execution.worker_mode == 'thread':
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Thread mode requires a local Worker deployment')
     options = {}
     if execution.workers is not None:
@@ -110,12 +129,12 @@ def resolve_action_runtime(request):
     return resolve_action_limits(options=options, limits=limits, explicit=explicit, ceilings=ceilings,
         declared=dict(execution.native_resources) if execution.native_resources is not None else None,
         native_inherited=execution.native_resources_inherited, aggregate_sizes=None,
-        provider=request.provider)
+        provider=host.provider)
 
 
 def select_worker_mode(request, limits):
     """Explicit streaming thread scopes select a local host unless overridden."""
-    if request.provider != 'local':
+    if admitted_worker_host(request).provider != 'local':
         return None
     execution = request.execution
     if execution.worker_mode_explicit:

@@ -131,6 +131,13 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
     if type(instance) is WriteSelection:
         instance.bind_state(state_binding(), services.bounds.max_state_bytes)
 
+    from demiflow.objects import ReadLocalObject
+    if type(instance) is ReadLocalObject and instance.store is not None:
+        from demiflow.execution.storage.owned_content import bind_external_content
+        instance._external_make_reference = bind_external_content(instance.store,
+            spec=spec, services=services, occurrence=occurrence)
+        instance._external_check_stop = services.check_stop
+
     from demiflow.collect.document_receipts import ReadDocumentReceipt
     if type(instance) is ReadDocumentReceipt:
         instance.bind_materials(store=services.store, bounds=services.bounds,

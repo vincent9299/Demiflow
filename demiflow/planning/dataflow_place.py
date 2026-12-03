@@ -157,14 +157,19 @@ def _partitioned_key_work(node):
 
 def _replica_bounds(node, partitions: int, policy: RuntimePolicy) -> tuple[int, int, int]:
     kernel = node.kernel
+    independent = node.kind != 'source' and _independent_row_work(node)
     if node.kind != 'source':
-        if not (_independent_row_work(node) or _partitioned_key_work(node)):
+        if not (independent or _partitioned_key_work(node)):
             return 1, 1, 1
     elif kernel.state != 'none' or kernel.effect != 'pure' or _is_multi_input(node):
         return 1, 1, 1
-    ceiling = max(1, min(partitions, policy.max_replicas,
-                         policy.max_active_workers or policy.max_replicas))
-    return 1, ceiling, ceiling
+    ceiling = max(1, min(policy.max_replicas, policy.max_active_workers or policy.max_replicas))
+    if not independent:
+        ceiling = min(partitions, ceiling)
+    # Independent row work can later admit several chunks of one partition.
+    # This is only a candidate ceiling. Whole work starts at most P instances;
+    # its final binding below removes the unused chunk ceiling.
+    return 1, min(partitions, ceiling), ceiling
 
 
 def partition_stages(
@@ -446,8 +451,9 @@ def plan_exchanges(
         port = _input_port(consumer_node, edge.input_port)
         if port is None:
             raise _error("INVALID_CONTRACT", "edge targets an unknown input port", edge_id=edge.edge_id)
-        # The model phase consumes ordinary batches incrementally from a sealed
-        # exchange. The transport boundary does not change its kernel's finish().
+        # Keep a complete finite seed while fit dependencies are unresolved.
+        # relax_model_exchanges later proves model readiness independently
+        # from row delivery on the complete stage/job graph.
         model_boundary = (consumer_node.kernel.configuration.get("predict_step") is not None
                           or nodes[edge.producer].kernel.configuration.get("predict_step") is not None)
         if port.requirement == "finite_complete" or model_boundary:
@@ -541,14 +547,17 @@ def _source_hosts(hosts, occurrences, source_domains):
     return tuple(host for host in hosts if required <= set(host.source_domains))
 
 
-def _resident_replicas(stage, group, *, chunk_stages=()):
-    """Count the actual whole cohort; only isolated stages have proven waves."""
-    if stage.stage_id in chunk_stages and stage.replica_max > len(stage.partitions):
-        # A sealed parallel chunk stage: the scheduler may start up to
-        # replica_max instances over its (fewer) logical partitions.
+def _resident_replicas(stage, group, *, chunk_stages=(), source_widths=None):
+    """Count simultaneous owners, retaining every logical work and consumer."""
+    if stage.stage_id in chunk_stages:
+        # Original chunk work admission is bounded by replica_max, independently
+        # of how many logical partitions the stage covers. Whole source waves
+        # cannot reduce this count; neither can an isolated cohort's target.
         return stage.replica_max
     if len(group) == 1:
         return min(len(stage.partitions), stage.replica_target)
+    if stage.stage_id not in chunk_stages and stage.stage_id in (source_widths or {}):
+        return source_widths[stage.stage_id]
     required = len(stage.partitions)
     # Chunk W/instance scheduling has its own sealed proof. This whole-work
     # constraint must not rewrite that domain's target or pending-work bound.
@@ -559,21 +568,42 @@ def _resident_replicas(stage, group, *, chunk_stages=()):
     return required
 
 
-def _seal_whole_replica_targets(stages, residency):
+def _source_widths(stages, snapshots):
+    from demiflow.execution.compiler_support.capabilities import whole_source_wave_widths
+    values = whole_source_wave_widths(stages, snapshots)
+    by_id = {stage.stage_id: stage for stage in stages}
+    sources = {source.source_id for source in snapshots}
+    if not isinstance(values, Mapping):
+        raise _error('INVALID_CONTRACT', 'Source wave capability must be an original stage mapping')
+    for key, width in values.items():
+        stage = by_id.get(key)
+        if (stage is None or len(stage.occurrences) != 1 or stage.occurrences[0] not in sources
+                or type(width) is not int or not 1 <= width <= min(len(stage.partitions), stage.replica_target)):
+            raise _error('INVALID_CONTRACT', 'Source wave capability differs from original stage membership')
+    return values
+
+
+def _seal_whole_replica_targets(stages, residency, *, source_snapshots=()):
     """Freeze actual whole-cohort concurrency before optional grant allocation."""
     by_id = {stage.stage_id: stage for stage in stages}
     targets = {}
+    source_widths = _source_widths(stages, source_snapshots)
     for ids in residency.simultaneous_groups:
         group = tuple(by_id[key] for key in ids)
         if len(group) > 1:
-            targets.update((stage.stage_id, _resident_replicas(stage, group)) for stage in group)
-    return tuple(replace(stage, replica_target=targets[stage.stage_id])
-                 if stage.stage_id in targets and stage.replica_target != targets[stage.stage_id]
-                 else stage for stage in stages)
+            targets.update((stage.stage_id, _resident_replicas(stage, group, source_widths=source_widths))
+                           for stage in group)
+    result = []
+    for stage in stages:
+        target = targets.get(stage.stage_id, stage.replica_target)
+        maximum = min(stage.replica_max, len(stage.partitions))
+        result.append(replace(stage, replica_target=target, replica_max=maximum)
+                      if (stage.replica_target, stage.replica_max) != (target, maximum) else stage)
+    return tuple(result)
 
 
 def _prove_host_groups(ordered_components, *, hosts, source_domains, transport_groups=None, chunk_stages=(),
-                       shared_stages=frozenset()):
+                       shared_stages=frozenset(), source_widths=None):
     # A cluster sum cannot prove that one real instance fits on any real host,
     # nor that all fused source capabilities coexist on that host. This is a
     # conservative deterministic packing witness, not a placement authority.
@@ -594,7 +624,7 @@ def _prove_host_groups(ordered_components, *, hosts, source_domains, transport_g
                 and (stage.stage_id not in shared_stages or getattr(host, 'shared_memory', False) is True)))
             need = (stage.profile.requests['cpu_millis'],
                     max(stage.resident_bytes, stage.profile.requests['memory_bytes']), gpu_count(stage.profile))
-            count = _resident_replicas(stage, group, chunk_stages=chunk_stages)
+            count = _resident_replicas(stage, group, chunk_stages=chunk_stages, source_widths=source_widths)
             demands.extend((eligible, need, stage.stage_id, index, required_domains) for index in range(count))
         bundles = {}
         for demand in demands:
@@ -632,6 +662,7 @@ def solve_residency(
     chunk_policies: Mapping[str, ChunkPolicy] | None = None,
     progress_spill_bytes: int = 0,
     checkpoint_workspace_bytes: int = 0,
+    source_snapshots: tuple[SourceSnapshot, ...] = (),
 ) -> ResidencyPlan:
     if not stages:
         raise _error("INVALID_CONTRACT", "physical plan has no stages")
@@ -655,6 +686,7 @@ def solve_residency(
             raise _error('INVALID_CONTRACT', 'Residency chunk policy must bind its original domain')
     chunk_occurrences = {occ for chunk in chunk_policies.values() for occ in chunk.occurrences}
     chunk_stages = {stage.stage_id for stage in stages if chunk_occurrences.intersection(stage.occurrences)}
+    source_widths = _source_widths(stages, source_snapshots)
     for exchange in exchanges:
         if exchange.chunk_domain_id is not None:
             chunk = chunk_policies.get(exchange.chunk_domain_id)
@@ -709,7 +741,7 @@ def solve_residency(
     for group in ordered_components:
         # Only an isolated stage can cycle partitions. A memory-connected
         # cohort still needs every live producer and consumer simultaneously.
-        count = lambda s: _resident_replicas(s, group, chunk_stages=chunk_stages)
+        count = lambda s: _resident_replicas(s, group, chunk_stages=chunk_stages, source_widths=source_widths)
         if max_active_workers is not None and sum(count(s) for s in group) > max_active_workers:
             raise _error("RESOURCE_INFEASIBLE", "memory-connected group exceeds active worker budget",
                          resource="max_active_workers", required=sum(count(s) for s in group),
@@ -754,7 +786,7 @@ def solve_residency(
     gpu_capacity = sum(host.logical_resources.get("gpu", 0.0) for host in hosts)
     isolation: set[str] = set()
     for group in ordered_components:
-        count = lambda s: _resident_replicas(s, group, chunk_stages=chunk_stages)
+        count = lambda s: _resident_replicas(s, group, chunk_stages=chunk_stages, source_widths=source_widths)
         cpu_needed = sum(s.profile.requests["cpu_millis"] * count(s) for s in group)
         memory_needed = sum(s.profile.requests["memory_bytes"] * count(s) for s in group)
         gpu_needed = sum(gpu_count(s.profile) * count(s) for s in group)
@@ -780,7 +812,7 @@ def solve_residency(
     from .dataflow_transport_candidates import shared_stage_ids
     _prove_host_groups(ordered_components, hosts=hosts, source_domains=source_domains,
                        transport_groups=transport_stage_groups(stages, exchanges), chunk_stages=chunk_stages,
-                       shared_stages=shared_stage_ids(stages, exchanges))
+                       shared_stages=shared_stage_ids(stages, exchanges), source_widths=source_widths)
 
     return ResidencyPlan(
         simultaneous_groups=tuple(simultaneous),
@@ -1046,6 +1078,27 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
             raise _error("INVALID_CONTRACT", "duplicate split_id", split_id=split.split_id)
         split_ids.add(split.split_id)
 
+    # Re-derive source-only waves from the original sealed source facts. Every
+    # other memory consumer still needs all logical targets simultaneously.
+    by_id = {stage.stage_id: stage for stage in physical.stages}
+    members = [key for group in physical.residency.simultaneous_groups for key in group]
+    if len(members) != len(set(members)) or set(members) != set(by_id):
+        raise _error('INVALID_CONTRACT', 'Residency must cover each original stage exactly once')
+    source_widths = _source_widths(physical.stages, physical.sources)
+    chunk_occurrences = {occ for chunk in physical.chunk_policies.values() for occ in chunk.occurrences}
+    chunk_stages = {stage.stage_id for stage in physical.stages
+                    if set(stage.occurrences).intersection(chunk_occurrences)}
+    for keys in physical.residency.simultaneous_groups:
+        group = tuple(by_id[key] for key in keys)
+        counts = {stage.stage_id: _resident_replicas(stage, group,
+                  chunk_stages=chunk_stages, source_widths=source_widths) for stage in group}
+        if any(stage.stage_id not in chunk_stages and stage.replica_target != counts[stage.stage_id]
+               for stage in group):
+            raise _error('INVALID_CONTRACT', 'Sealed replica targets differ from proved source and consumer concurrency')
+        if (physical.policy.max_active_workers is not None
+                and sum(counts.values()) > physical.policy.max_active_workers):
+            raise _error('INVALID_CONTRACT', 'Sealed memory cohort exceeds its original active worker ceiling')
+
     if _RECOVERY_STRENGTH[physical.recovery] < _RECOVERY_STRENGTH[physical.policy.required_recovery]:
         raise _error("INVALID_CONTRACT", "recovery guarantee weaker than required_recovery")
 
@@ -1061,6 +1114,10 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
             raise _error("INVALID_CONTRACT", "scope membership must equal the finite producer set", scope_id=scope.scope_id)
     if scope_ids != set(sealed_scopes):
         raise _error("INVALID_CONTRACT", "every sealed exchange needs a complete finite scope")
+
+    if graph.jobs:
+        from .dataflow_training import validate_model_delivery
+        validate_model_delivery(physical)
 
     if physical.constants_ref is None:
         raise _error("INVALID_CONTRACT", "physical plan lacks constants_ref")
@@ -1206,7 +1263,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                         max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
                         publication_workspace_bytes=publication,
                         publication_reservation=PublicationReservation(graph, candidate, bounds),
-                        source_domains=source_domains)
+                        source_domains=source_domains, source_snapshots=snapshots)
                 except DataflowError as error:
                     if error.code != 'RESOURCE_INFEASIBLE':
                         raise
@@ -1219,7 +1276,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
         return stages, exchanges, solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,
                                          max_active_workers=policy.max_active_workers,
                                          max_cpu_millis=cpu_ceiling, publication_workspace_bytes=publication,
-                                         publication_reservation=reservation, source_domains=source_domains)
+                                         publication_reservation=reservation, source_domains=source_domains, source_snapshots=snapshots)
     except DataflowError as original:
         if original.code != "RESOURCE_INFEASIBLE":
             raise
@@ -1239,7 +1296,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                     selected = solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,
                         max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
                         publication_workspace_bytes=publication, publication_reservation=reservation,
-                        source_domains=source_domains)
+                        source_domains=source_domains, source_snapshots=snapshots)
                 except DataflowError as failure:
                     if failure.code != 'RESOURCE_INFEASIBLE':
                         raise
@@ -1252,7 +1309,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
         try:
             solve_residency(stages, (), hosts=hosts, bounds=bounds,
                             max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
-                            publication_workspace_bytes=publication, publication_reservation=reservation, source_domains=source_domains)
+                            publication_workspace_bytes=publication, publication_reservation=reservation, source_domains=source_domains, source_snapshots=snapshots)
         except DataflowError:
             raise
         eligible = (all(s.replay != "attempt_only" for s in snapshots)
@@ -1282,7 +1339,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                 try:
                     selected = solve_residency(stages, proposal, hosts=hosts, bounds=bounds,
                         max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
-                        publication_workspace_bytes=publication, publication_reservation=reservation, source_domains=source_domains)
+                        publication_workspace_bytes=publication, publication_reservation=reservation, source_domains=source_domains, source_snapshots=snapshots)
                 except DataflowError as failure:
                     if failure.code != 'RESOURCE_INFEASIBLE':
                         raise
@@ -1361,7 +1418,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                 result = solve_residency(stages, selected, hosts=hosts, bounds=bounds,
                                                 max_active_workers=policy.max_active_workers,
                                                 max_cpu_millis=cpu_ceiling, publication_workspace_bytes=publication,
-                                                publication_reservation=reservation, source_domains=source_domains)
+                                                publication_reservation=reservation, source_domains=source_domains, source_snapshots=snapshots)
                 return restore_independent_targets(stages, selected, result)
             except DataflowError as exc:
                 if exc.code != "RESOURCE_INFEASIBLE":
@@ -1375,7 +1432,8 @@ _PARKED_TAG = "_requires_"
 def _parked_edges(physical):
     """Edges the selection parked because their memory group did not fit."""
     return sum(1 for edge in physical.exchanges
-               if edge.reason.split(':', 1)[-1].startswith(('resident_budget' + _PARKED_TAG,
+               if edge.chunk_domain_id is None
+               and edge.reason.split(':', 1)[-1].startswith(('resident_budget' + _PARKED_TAG,
                                                             'active_worker_budget' + _PARKED_TAG)))
 
 
@@ -1489,12 +1547,6 @@ def compile_physical_dataflow(
             bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
             source_domains=source_domains, error=error)
         restricted = True
-    if not restricted and source_domains is not None and len(physical.residency.simultaneous_groups) > 1:
-        # A proved finite window lets originally parked stages hand off before
-        # the full source finishes. Co-resident whole execution already has a
-        # complete progress proof and retains its original resource layout.
-        from .dataflow_chunks import _compile_chunk_candidate
-        physical = _compile_chunk_candidate(graph, physical, hosts=hosts, source_domains=source_domains)
     if source_domains is not None or restricted:
         # Source access is a current deployment proof. Recheck the actual
         # final groups after every optional fusion/parking choice; no fallback
@@ -1505,7 +1557,11 @@ def compile_physical_dataflow(
         _prove_host_groups(tuple(tuple(stage_by_id[key] for key in group)
                                 for group in physical.residency.simultaneous_groups),
                            hosts=hosts, source_domains=source_domains, transport_groups=transport_stage_groups(physical.stages, physical.exchanges),
-                           shared_stages=shared_stage_ids(physical.stages, physical.exchanges))
+                           shared_stages=shared_stage_ids(physical.stages, physical.exchanges),
+                           source_widths=_source_widths(physical.stages, physical.sources),
+                           chunk_stages={stage.stage_id for stage in physical.stages
+                               if any(set(stage.occurrences).intersection(chunk.occurrences)
+                                      for chunk in physical.chunk_policies.values())})
     return _bind_execution_progress(graph, physical, node_groups={} if node_groups is None else node_groups)
 
 
@@ -1714,7 +1770,7 @@ def _select_physical_dataflow(
 
     Join and reducer kernels first get their maximum-row windows. When that
     selection must park an edge (or finds no layout), sources are first read
-    with fewer partitions if that lets more stages stream together. Only when
+    with fewer simultaneous readers if that lets more stages stream together. Only when
     no layout fits at all does a second selection give the kernels that
     declared a floor that floor (and then any slack); their grant then counts
     actual bytes. If that also cannot fit, the original refusal stands.
@@ -1827,6 +1883,48 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
                       finite_spool_bound=None,
                       _allow_specialized_relations=True, _measured_relational=False,
                       _source_width=None, _ordered_finite=False, _measured_terminal=False, source_domains=None) -> PhysicalDataflow:
+    """Compare complete whole/chunk layouts for this bounded search point.
+
+    Whole keeps precedence on a tie. A chunk may remove a parked handoff or
+    expose more independently executable row work. Its original owner proofs
+    and solver must cover the full candidate before that comparison.
+    """
+    arguments = dict(policy=policy, hosts=hosts, bounds=bounds, constants_ref=constants_ref,
+        finite_spool_bound=finite_spool_bound, _allow_specialized_relations=_allow_specialized_relations,
+        _measured_relational=_measured_relational, _source_width=_source_width,
+        _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal, source_domains=source_domains)
+    whole = _compile_whole_physical(graph, snapshots, splits, **arguments)
+    if source_domains is None:
+        return whole
+    from .dataflow_chunks import _compile_chunk_candidate, prefer_chunk_candidate, _domain
+    candidate = _compile_chunk_candidate(graph, whole, hosts=hosts, source_domains=source_domains)
+    selected = candidate if prefer_chunk_candidate(graph, whole, candidate) else whole
+    # The optional one-worker shortcuts can consume the only reader boundary
+    # before chunk evaluation. Preserve a second complete layout at this same
+    # search point; never mutate the fused candidate or its partition IDs.
+    if any(len(stage.occurrences) > 1 and set(stage.occurrences).intersection(graph.sources)
+           for stage in whole.stages):
+        unfused = partition_stages(graph, policy=policy, bounds=bounds)
+        if _domain(graph, unfused, snapshots, splits, source_domains) is not None:
+            try:
+                original_sources = _compile_whole_physical(graph, snapshots, splits, **arguments,
+                                                          _preserve_chunk_sources=True)
+                candidate = _compile_chunk_candidate(graph, original_sources, hosts=hosts,
+                                                     source_domains=source_domains)
+            except DataflowError as error:
+                if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+                    raise
+            else:
+                if prefer_chunk_candidate(graph, selected, candidate):
+                    selected = candidate
+    return selected
+
+
+def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
+                      finite_spool_bound=None,
+                      _allow_specialized_relations=True, _measured_relational=False,
+                      _source_width=None, _ordered_finite=False, _measured_terminal=False,
+                      source_domains=None, _preserve_chunk_sources=False) -> PhysicalDataflow:
     _check_bounds(bounds)
     snapshot_ids = {snapshot.source_id for snapshot in snapshots}
     if snapshot_ids != set(graph.sources):
@@ -1863,10 +1961,11 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     # Whole-row-region shortcuts assume a single action sink. A v4 job or
     # materialization boundary may not be swallowed by one such region.
     if not graph.jobs:
-        from .dataflow_single_worker import fuse_single_worker_dag
-        stages = fuse_single_worker_dag(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
-        from .dataflow_fusion import fuse_single_worker_pipeline
-        stages = fuse_single_worker_pipeline(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
+        if not _preserve_chunk_sources:
+            from .dataflow_single_worker import fuse_single_worker_dag
+            stages = fuse_single_worker_dag(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
+            from .dataflow_fusion import fuse_single_worker_pipeline
+            stages = fuse_single_worker_pipeline(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
         from .dataflow_thread_fusion import fuse_thread_suffix
         stages = fuse_thread_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
         from .dataflow_relational_regions import fuse_relational_regions
@@ -1913,14 +2012,19 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
             raise
         # A larger optional stage may not coexist with other mandatory
         # reservations. Retry only this fresh physical choice, before sealing.
-        return _compile_physical(graph, snapshots, splits, policy=policy, hosts=hosts, bounds=bounds,
+        return _compile_whole_physical(graph, snapshots, splits, policy=policy, hosts=hosts, bounds=bounds,
                                  constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
                                  _allow_specialized_relations=False,
                                  _measured_relational=_measured_relational, _source_width=_source_width,
-                                 _ordered_finite=_ordered_finite, source_domains=source_domains)
+                                 _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal,
+                                 source_domains=source_domains, _preserve_chunk_sources=_preserve_chunk_sources)
+    from .dataflow_training import relax_model_exchanges
+    stages, exchanges, residency = relax_model_exchanges(graph, stages, exchanges, residency,
+        policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains,
+        protected_edges=ordered_material, source_snapshots=snapshots)
     from .dataflow_graph_adapter import pack_graph_residency
     exchanges, residency = pack_graph_residency(graph, stages, exchanges, residency,
-        requested=graph_requested_exchanges, hosts=hosts, bounds=bounds, policy=policy, source_domains=source_domains)
+        requested=graph_requested_exchanges, hosts=hosts, bounds=bounds, policy=policy, source_domains=source_domains, source_snapshots=snapshots)
     from .dataflow_graph_adapter import tighten_graph_credits
     exchanges = tighten_graph_credits(graph, exchanges, bounds=bounds)
     from .dataflow_graph_adapter import constrain_graph_storage
@@ -1932,7 +2036,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
         residency = solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,
             max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
-            publication_reservation=PublicationReservation(graph, stages, bounds), source_domains=source_domains)
+            publication_reservation=PublicationReservation(graph, stages, bounds), source_domains=source_domains, source_snapshots=snapshots)
     # The saver and its immutable capture coexist with business. Keep their
     # proven owner windows in the same original Worker grant before allocating
     # optional codec slack; do not enlarge a kernel's per-call business window.
@@ -1976,7 +2080,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         try:
             checkpoint_residency = solve_residency(checkpoint_stages, checkpoint_exchanges, hosts=hosts, bounds=bounds,
                 max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
-                publication_reservation=PublicationReservation(graph, checkpoint_stages, bounds), source_domains=source_domains)
+                publication_reservation=PublicationReservation(graph, checkpoint_stages, bounds), source_domains=source_domains, source_snapshots=snapshots)
         except DataflowError as error:
             if error.code != 'RESOURCE_INFEASIBLE':
                 raise
@@ -2001,9 +2105,9 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
                 _allow_specialized_relations=_allow_specialized_relations,
                 _measured_relational=_measured_relational, _source_width=_source_width,
                 _ordered_finite=True, source_domains=source_domains)
-    stages = _seal_whole_replica_targets(stages, residency)
+    stages = _seal_whole_replica_targets(stages, residency, source_snapshots=snapshots)
     stages, reserved = allocate_workspace_slack(declared_graph, graph, stages, residency,
-                                                hosts=hosts, bounds=bounds, source_domains=source_domains)
+                                                hosts=hosts, bounds=bounds, source_domains=source_domains, source_snapshots=snapshots)
     # Seal channel windows against the final endpoint grants, after optional
     # workspace allocation. Explicit graph ceilings and storage constraints
     # already present in exchanges remain upper bounds.
@@ -2013,7 +2117,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
     residency = solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,
         max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
-        publication_reservation=PublicationReservation(declared_graph, stages, bounds, declared=reserved), source_domains=source_domains)
+        publication_reservation=PublicationReservation(declared_graph, stages, bounds, declared=reserved), source_domains=source_domains, source_snapshots=snapshots)
     graph = declared_graph
     capability = infer_recovery(graph, snapshots, policy=policy, splits=all_splits)
     if not capability.supported:

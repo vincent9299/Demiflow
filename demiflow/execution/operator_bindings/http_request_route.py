@@ -11,11 +11,12 @@ def _unsupported(message):
 
 
 class HttpRequestRoute:
-    def __init__(self, control, access, policy_ref, *, adaptive=False, select_resources=True):
+    def __init__(self, control, access, policy_ref, *, keys, adaptive=False, select_resources=True):
         self.control, self.access, self.policy_ref = control, access, policy_ref
+        self.keys = keys
         self.select_resources = select_resources
-        self.resources = control.keys.bindings.resources
-        self.policy = control.keys.bindings.policies.get(policy_ref)
+        self.resources = keys.bindings.resources
+        self.policy = keys.bindings.policies.get(policy_ref)
         if self.policy is None:
             raise DataflowError('FENCED', 'HTTP has no original request policy')
         if self.policy.adaptive and not adaptive:
@@ -101,12 +102,15 @@ class HttpRequestRoute:
                          if item.kind == 'target' and origin in item.origins)
         selected = (account, egress, replica, *targets[:1])
         pools = {pool for name in selected if name is not None
-                 for pool in self.control.keys.bindings.member_pools.get(name, ())}
+                 for pool in self.keys.bindings.member_pools.get(name, ())}
         identity = RequestIdentity(self.policy_ref, account, egress, targets[0] if targets else origin,
                                    replica, tuple(sorted(pools)))
         grant = {'credentials': dict([self.credentials[account]]) if account is not None else {},
                  'proxy': self.proxies[egress] if egress is not None else None}
-        return (identity, self.control.keys.matching(identity)), grant
+        limits = self.keys.matching(identity)
+        if limits and self.control is None:
+            raise DataflowError('FENCED', 'Quota-limited HTTP requires its original request controller')
+        return (identity, limits), grant
 
     @staticmethod
     def _endpoint(endpoint, origin, path):

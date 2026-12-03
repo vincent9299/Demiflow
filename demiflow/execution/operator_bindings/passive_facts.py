@@ -263,3 +263,37 @@ def _value_identity(value):
         return {'native_prompt': prompt_facts(value) if value.environment is None
                 else agent_facts(value, value.environment)}
     return None
+
+
+def external_content_declarations(declaration):
+    """Only a sealed native reader declaration may name an external store."""
+    from demiflow.objects import ReadLocalObject, local_content_declaration
+    if type(declaration) is not ops.CallableSpec:
+        return ()
+    target = declaration.target
+    if inspect.ismethod(target) and target.__func__ is ReadLocalObject.__call__:
+        target = target.__self__
+    if type(target) is ReadLocalObject:
+        if (declaration.constructor_args or declaration.constructor_kwargs
+                or declaration.call_args or declaration.call_kwargs):
+            raise RuntimeContractError('External reader declaration cannot wrap extra arguments')
+        return () if target.store is None else (local_content_declaration(target.store, target.arguments),)
+    if target is ReadLocalObject:
+        if declaration.constructor_args or declaration.call_args or declaration.call_kwargs:
+            raise RuntimeContractError('External reader factory requires exact keyword arguments')
+        from demiflow.collect.flow_contract import normalize_object
+        arguments = dict(declaration.constructor_kwargs)
+        store = arguments.pop('store', None)
+        return () if store is None else (local_content_declaration(store, normalize_object(arguments)),)
+    return ()
+
+
+def prediction_consumer_supported(spec):
+    """Match actual prediction invocation/binding support, never cardinality."""
+    from demiflow.execution.contracts.dataflow import KernelSpec
+    from demiflow.execution.contracts.dataflow_kinds import permits_execution_adapter
+    if type(spec) is not KernelSpec or spec.kind != 'MapBatchesOp':
+        return False
+    # The existing prediction bridge binds model values to the batch callable;
+    # invoke_batch then enforces the original model's input/output schemas.
+    return permits_execution_adapter(spec.kind, spec.configuration.get('binding_adapter'), row_local=False)

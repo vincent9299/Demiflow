@@ -41,20 +41,33 @@ def resource_scope_binding(resources, policy, *, attempt):
             binding['device_authority'] = identity(devices.authority())
     return binding
 
-def driver_resources(action: "RunAction", policy: RuntimePolicy, *, store=None, bounds=None, deadline):
+def driver_resources(action: "RunAction", policy: RuntimePolicy, *, deployment, store=None, bounds=None, deadline):
     from demiflow.resources.manager import ManagerBounds, ResourceManager
     from demiflow.execution.hosts.run_state import RunResourceState
     run = action.context
     from demiflow.resources.capacity import inherited_envelope, _check_deadline
     _check_deadline(deadline, required=True)
+    host = run.worker_host
+    if (deployment is not host.control or host.provider != policy.provider
+            or host.execution_binding != run.execution_binding):
+        raise DataflowError('FENCED', 'Resource provider differs from the original admitted host')
+    from .pipeline_deployment import PipelineWorkerDeployment
+    from .native_deployment import NativeWorkerDeployment
+    if policy.provider == 'ray_core':
+        from .ray_connection import validate_ray_connection
+        validate_ray_connection(deployment)
+    elif policy.provider == 'local':
+        if type(deployment) is not PipelineWorkerDeployment or deployment.provider != 'local':
+            raise DataflowError('FENCED', 'Local provider lacks its original installed deployment')
     if run.resource_envelope != inherited_envelope():
         raise DataflowError('FENCED', 'Run resource envelope differs from the original inherited allocation')
     root = run.directory.with_name(run.directory.name + "-driver-resources")
     state = RunResourceState(run.journal)
     if policy.provider == "native_remote":
         from demiflow.execution.hosts.native_provider import NativeWorkerProvider
-        deployment = getattr(run, '_native_worker_deployment', None)
-        if deployment is None or store is None or bounds is None:
+        if type(deployment) is PipelineWorkerDeployment:
+            deployment = deployment.native
+        if type(deployment) is not NativeWorkerDeployment or store is None or bounds is None:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Native Worker services require a trusted bound deployment')
         topology = getattr(run, '_native_worker_topology', None)
         if topology is None:
@@ -136,7 +149,11 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
         raise DataflowError('DEADLINE_EXCEEDED', 'Host preparation has no remaining deadline')
     deadline = time.monotonic() + deadline_ms / 1000
     run = action.context
-    revision = run.journal.recovery_identity()["platform_revision"]
+    from demiflow.execution.seal.program_identity import platform_identity
+    from .domain_probe import remaining
+    remaining(deadline)
+    revision = platform_identity()
+    remaining(deadline)
     if policy.provider == "local":
         from demiflow.execution.hosts.capacity import local_capacity
         _, capacity = local_capacity()
@@ -148,7 +165,7 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
             logical_resources={key: float(value) for key, value in capacity.items()},
             isolation_capabilities=("cpu-map", "stream")),)
     elif policy.provider == "ray_core":
-        hosts = _ray_hosts(policy, revision, provider=provider)
+        hosts = _ray_hosts(policy, revision, provider=provider, deadline=deadline, bounds=bounds)
     elif policy.provider == "native_remote":
         if provider is None:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Native hosts require prior deployment authentication')
@@ -162,6 +179,17 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
                           media_type="application/octet-stream")
     verified = []
     for host in hosts:
+        if host.provider == 'ray_core':
+            from .domain_probe import invoke_probe, request
+            observed = invoke_probe(host, request('runtime', {}, bounds), store=store,
+                                    bounds=bounds, deadline=deadline, provider=provider)
+            value = observed.get('result')
+            if (observed.get('complete') is not True or type(value) is not dict
+                    or set(value) != {'runtime_revision'} or type(value['runtime_revision']) is not str
+                    or len(value['runtime_revision']) != 64
+                    or any(char not in '0123456789abcdef' for char in value['runtime_revision'])):
+                raise DataflowError('CODE_MISMATCH', 'Ray host has no observed installed runtime revision')
+            host = replace(host, runtime_revision=value['runtime_revision'])
         proof = verify_host_domain(host, store=store, challenge=challenge, bounds=bounds,
                                    deadline=deadline, provider=provider)
         from .shared_capability import observe_host_shared_memory
@@ -171,13 +199,45 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
             online_reclamation_domains=(store.store_id,) if proof.online_reclamation else ()))
     return tuple(verified)
 
-def _ray_hosts(policy: RuntimePolicy, revision: str, *, provider=None) -> tuple[HostDescriptor, ...]:
+def _ray_nodes(*, deadline, bounds):
+    """Observe Core's node inventory with one bounded original GCS request."""
     from demiflow.execution.hosts.ray_endpoints import require_ray_core
+    from .domain_probe import remaining
     ray = require_ray_core()
     if not ray.is_initialized():
         raise DataflowError("UNSUPPORTED_CAPABILITY", "Ray Core cluster is not initialized")
+    from ray._private.grpc_utils import init_grpc_channel
+    from ray._private.gcs_utils import _GRPC_OPTIONS
+    from ray.core.generated.gcs_service_pb2 import GetAllNodeInfoRequest
+    from ray.core.generated.gcs_service_pb2_grpc import NodeInfoGcsServiceStub
+    from ray.core.generated.gcs_pb2 import GcsNodeInfo
+    import grpc
+    node = ray._private.worker.global_worker.node
+    options = [(key, value) for key, value in _GRPC_OPTIONS if key != 'grpc.max_receive_message_length']
+    options.append(('grpc.max_receive_message_length', min(bounds.max_control_bytes, bounds.max_resident_bytes)))
+    try:
+        with init_grpc_channel(node.gcs_address, options=options) as channel:
+            response = NodeInfoGcsServiceStub(channel).GetAllNodeInfo(
+                GetAllNodeInfoRequest(limit=bounds.max_partitions + 1, state_filter=GcsNodeInfo.ALIVE),
+                timeout=remaining(deadline) / 1000)
+    except grpc.RpcError as error:
+        code = ('DEADLINE_EXCEEDED' if error.code() == grpc.StatusCode.DEADLINE_EXCEEDED else
+                'BUDGET_EXCEEDED' if error.code() == grpc.StatusCode.RESOURCE_EXHAUSTED else 'UNKNOWN_EFFECT')
+        raise DataflowError(code, 'Original Ray node observation did not complete') from error
+    remaining(deadline)
+    if node is not ray._private.worker.global_worker.node:
+        raise DataflowError('FENCED', 'Ray connection changed during host observation')
+    if response.status.code:
+        raise DataflowError('UNKNOWN_EFFECT', 'Original Ray node inventory is unavailable')
+    if len(response.node_info_list) > bounds.max_partitions:
+        raise DataflowError('BUDGET_EXCEEDED', 'Ray host inventory exceeds the original host bound')
+    return tuple({'Alive': item.state == GcsNodeInfo.ALIVE, 'NodeID': item.node_id.hex(),
+                  'Resources': dict(item.resources_total)} for item in response.node_info_list)
+
+
+def _ray_hosts(policy: RuntimePolicy, revision: str, *, provider=None, deadline, bounds) -> tuple[HostDescriptor, ...]:
     hosts = []
-    for node in ray.nodes():
+    for node in _ray_nodes(deadline=deadline, bounds=bounds):
         if not node.get("Alive"):
             continue
         resources = node.get('Resources', {})

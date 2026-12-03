@@ -133,6 +133,7 @@ def typed_join_pairs(left, right, *, spec, services, retained_key):
             for li, ri in pairs:
                 yield inputs[0][li], inputs[1][ri] if ri is not None else None
         finally:
+            pairs.close()
             retained_key(0)
     return output()
 

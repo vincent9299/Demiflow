@@ -141,7 +141,10 @@ class BatchTransport:
     supplies settle; complete responses survive waiter cancellation. Queue,
     selected payloads and in-flight batches retain the existing hard bounds.
     """
-    def __init__(self, options, send, *, create_task=None, controlled_send=False):
+    def __init__(self, options, send, *, create_task=None, controlled_send=False, managed=False):
+        if managed and create_task is None:
+            from demiflow.execution.contracts.dataflow_errors import DataflowError
+            raise DataflowError('INVALID_CONTRACT', 'Managed batch sender requires its original service task owner')
         self.options, self.send = batch_options(options), send
         self.controlled_send = controlled_send
         self._create_task = create_task or asyncio.create_task

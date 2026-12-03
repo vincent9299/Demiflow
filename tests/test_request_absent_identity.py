@@ -50,7 +50,7 @@ def test_real_sender_rejects_missing_same_origin_or_hidden_credentials(monkeypat
     from demiflow.execution.operator_bindings.model_request_sender import ModelRequestSender
     monkeypatch.setenv('TEST_MODEL_KEY','secret')
     state=original_authority()
-    route=HttpRequestRoute(SimpleNamespace(keys=state.keys),None,'p',select_resources=False)
+    route=HttpRequestRoute(SimpleNamespace(),None,'p',keys=state.keys,select_resources=False)
     sender=ModelRequestSender(None,'node','p',1);sender.route=route
     for url,headers in [('https://model.example/v1/chat/completions',{}),
                         ('https://cdn.example/asset.png',{'X-Api-Key':'hidden'}),

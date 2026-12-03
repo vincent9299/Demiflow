@@ -208,6 +208,69 @@ def physical_values(graph, stages):
                        for edge in graph.value_edges)
 
 
+def validate_model_delivery(physical):
+    """Recheck model readiness and preserve complete-input barriers in cohorts."""
+    from demiflow.execution.scheduler.residency import finite_phases, exchange_stage_owners
+    phases = finite_phases(physical)
+    cohorts = {stage: index for index, group in enumerate(phases) for stage in group}
+    for exchange, producer, consumer in exchange_stage_owners(physical):
+        if (exchange.mode == 'finite_sealed' and producer != consumer
+                and cohorts[producer] == cohorts[consumer]):
+            raise DataflowError('RESOURCE_INFEASIBLE',
+                                'Model row cohort crosses an unproved complete-input barrier')
+    return phases
+
+
+def relax_model_exchanges(graph, stages, exchanges, residency, *, policy, bounds, hosts, source_domains,
+                          protected_edges=(), source_snapshots=()):
+    """Prove model readiness separately from ordinary incremental row delivery.
+
+    The original scheduler's passive dependency calculation detects a model
+    waiting for its own live input cohort. The original residency solver then
+    proves every row consumer can coexist. Failure keeps the complete finite
+    candidate; no job executes and no model manifest is read here.
+    """
+    if not graph.jobs or policy.durability == 'durable':
+        return stages, exchanges, residency
+    from types import SimpleNamespace
+    from .dataflow_place import solve_residency, _seal_whole_replica_targets
+    from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
+    from demiflow.execution.contracts.dataflow import sealed_execution_ceilings
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    logical = {edge.edge_id: edge for edge in graph.edges}
+    jobs, values = physical_values(graph, stages)
+    candidates = []
+    for index, exchange in enumerate(exchanges):
+        edge = logical[exchange.edge_id]
+        target = nodes[edge.consumer].kernel
+        port = next(port for port in target.inputs if port.name == edge.input_port)
+        if (exchange.mode == 'finite_sealed' and port.requirement == 'incremental'
+                and exchange.reason.startswith('finite_sealed/')
+                and exchange.edge_id not in protected_edges
+                and any(nodes[occ].kernel.configuration.get('predict_step') is not None
+                        for occ in (edge.producer, edge.consumer))):
+            candidates.append(index)
+    for index in candidates[:64]:
+        proposed = list(exchanges)
+        proposed[index] = replace(exchanges[index], mode='memory_incremental', scope_id=None,
+            storage_bytes=0, reason='model_value_ready;' + exchanges[index].reason)
+        proposed = tuple(proposed)
+        try:
+            validate_model_delivery(SimpleNamespace(stages=stages, exchanges=proposed, jobs=jobs,
+                                                    value_edges=values, chunk_policies={}))
+            placed = solve_residency(stages, proposed, hosts=hosts, bounds=bounds,
+                source_domains=source_domains, max_active_workers=policy.max_active_workers,
+                max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
+                publication_reservation=PublicationReservation(graph, stages, bounds), source_snapshots=source_snapshots)
+        except DataflowError as error:
+            if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+                raise
+        else:
+            stages = _seal_whole_replica_targets(stages, placed, source_snapshots=source_snapshots)
+            exchanges, residency = proposed, placed
+    return stages, exchanges, residency
+
+
 def validate_training_inputs(graph, physical, *, bounds):
     """Use sealed metadata only. The owner verifies actual materializations before fit."""
     from ..data.training_schema import validate_columns

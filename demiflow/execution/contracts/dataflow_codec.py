@@ -54,6 +54,7 @@ from .request_shares import (QuotaGrant, ShareWait, RequestIdentity, RequestShar
     RequestResourceDeclaration, RequestPolicyDeclaration, RequestBindings)
 
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
+_WIRE_VERSIONS = {f"demiflow.runtime_wire.v{version}": version for version in range(3, 8)}
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _IDENT = re.compile(r"[A-Za-z0-9_.:\-]{1,128}\Z")
@@ -549,19 +550,19 @@ def _check_int(value, label, minimum, maximum=CONTROL_INT_MAX):
         raise _err(label + " must be an integer >= " + str(minimum))
 
 
-def _validate_field(value, spec, label, *, wire_schema=None):
+def _validate_field(value, spec, label, *, wire_schema=None, _history=False):
     kind = spec[0]
     if kind == 'union':
         if (type(value) is not dict or set(value) != {'type', 'payload'}
                 or type(value['type']) is not str or value['type'] not in spec[1]):
             raise _err(label + ' requires a closed tagged DTO union')
-        _validate_payload(value['payload'], value['type'], wire_schema=wire_schema)
+        _validate_payload(value['payload'], value['type'], wire_schema=wire_schema, _history=_history)
         return
     if kind == 'unions':
-        _validate_list(value, label, lambda v, l: _validate_field(v, ('union', spec[1]), l))
+        _validate_list(value, label, lambda v, l: _validate_field(v, ('union', spec[1]), l, wire_schema=wire_schema, _history=_history))
         return
     if kind == 'unionmap':
-        _validate_map(value, label, lambda v, l: _validate_field(v, ('union', spec[1]), l))
+        _validate_map(value, label, lambda v, l: _validate_field(v, ('union', spec[1]), l, wire_schema=wire_schema, _history=_history))
         return
     if kind == 'position':
         if type(value) is not list or len(value) != 2:
@@ -574,18 +575,18 @@ def _validate_field(value, spec, label, *, wire_schema=None):
             raise _err(label + ' requires typed chunk output channels')
         for key, item in value.items():
             _check_ident(key, label + ' key')
-            _validate_closed_fields(item, _CHUNK_CHANNEL_FIELDS, label)
+            _validate_closed_fields(item, _CHUNK_CHANNEL_FIELDS, label, wire_schema=wire_schema, _history=_history)
         return
     if kind == 'dtomap':
         if type(value) is not dict:
             raise _err(label + ' must be a typed mapping')
         for key, item in value.items():
             _check_ident(key, label + ' key')
-            _validate_payload(item, spec[1], wire_schema=wire_schema)
+            _validate_payload(item, spec[1], wire_schema=wire_schema, _history=_history)
         return
     if kind in ('rate_period', 'opt_secret', 'blank_text', 'request_proxy', 'request_origins',
                 'share_pairs', 'share_adaptive', 'request_scope', 'share_strmap', 'share_dtomap', 'share_membership'):
-        _validate_request_field(value, spec, label, wire_schema=wire_schema)
+        _validate_request_field(value, spec, label, wire_schema=wire_schema, _history=_history)
         return
     if kind in ('share_ident', 'opt_share_ident', 'share_sequence', 'share_holder',
                 'share_period', 'share_target', 'share_idents', 'share_imap'):
@@ -668,16 +669,16 @@ def _validate_field(value, spec, label, *, wire_schema=None):
     elif kind in ("ref", "opt_ref"):
         if value is None and kind == "opt_ref":
             return
-        _validate_payload(value, "ArtifactRef", wire_schema=wire_schema)
+        _validate_payload(value, "ArtifactRef", wire_schema=wire_schema, _history=_history)
     elif kind == "refs":
-        _validate_list(value, label, lambda v, l: _validate_payload(v, "ArtifactRef", wire_schema=wire_schema))
+        _validate_list(value, label, lambda v, l: _validate_payload(v, "ArtifactRef", wire_schema=wire_schema, _history=_history))
     elif kind == "dto":
-        _validate_payload(value, spec[1], wire_schema=wire_schema)
+        _validate_payload(value, spec[1], wire_schema=wire_schema, _history=_history)
     elif kind == "opt_dto":
         if value is not None:
-            _validate_payload(value, spec[1], wire_schema=wire_schema)
+            _validate_payload(value, spec[1], wire_schema=wire_schema, _history=_history)
     elif kind == "dtos":
-        _validate_list(value, label, lambda v, l: _validate_payload(v, spec[1], wire_schema=wire_schema))
+        _validate_list(value, label, lambda v, l: _validate_payload(v, spec[1], wire_schema=wire_schema, _history=_history))
     elif kind == "strs":
         _validate_list(value, label, lambda v, l: _check_ident(v, l))
     elif kind == "strs_nested":
@@ -689,7 +690,7 @@ def _validate_field(value, spec, label, *, wire_schema=None):
     elif kind == "fmap":
         _validate_map(value, label, _check_finite_nonneg)
     elif kind == "refmap":
-        _validate_map(value, label, lambda v, l: _validate_payload(v, "ArtifactRef", wire_schema=wire_schema))
+        _validate_map(value, label, lambda v, l: _validate_payload(v, "ArtifactRef", wire_schema=wire_schema, _history=_history))
     elif kind == "jmapmap":
         _validate_map(value, label, _validate_jmap)
     elif kind == "runref":
@@ -714,7 +715,7 @@ def _validate_field(value, spec, label, *, wire_schema=None):
         raise _err("unknown wire field kind " + kind)
 
 
-def _validate_request_field(value, spec, label, *, wire_schema=None):
+def _validate_request_field(value, spec, label, *, wire_schema=None, _history=False):
     from .request_shares import _identifier, _period, _finite_number, _validate_proxy, request_origin
     kind = spec[0]
     if kind == 'rate_period':
@@ -762,7 +763,7 @@ def _validate_request_field(value, spec, label, *, wire_schema=None):
             elif kind == 'share_membership':
                 _validate_field(item, ('share_idents',), label)
             else:
-                _validate_payload(item, spec[1], wire_schema=wire_schema)
+                _validate_payload(item, spec[1], wire_schema=wire_schema, _history=_history)
 
 
 def _validate_list(value, label, check):
@@ -854,11 +855,11 @@ _CHUNK_CHANNEL_FIELDS = (
 )
 
 
-def _validate_closed_fields(payload, fields, label):
+def _validate_closed_fields(payload, fields, label, *, wire_schema=None, _history=False):
     if type(payload) is not dict or set(payload) != {name for name, _ in fields}:
         raise _err(label + ' key set is not closed')
     for name, spec in fields:
-        _validate_field(payload[name], spec, label + '.' + name)
+        _validate_field(payload[name], spec, label + '.' + name, wire_schema=wire_schema, _history=_history)
 
 
 _HISTORY_PHYSICAL_TYPES = frozenset({
@@ -868,9 +869,11 @@ _HISTORY_PHYSICAL_TYPES = frozenset({
 })
 
 
-def _wire_fields(type_name, payload, *, wire_schema=None):
+def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
     original = _WIRE_TYPES[type_name][1]
-    if wire_schema is not None:
+    if wire_schema is not None and (type(wire_schema) is not str or wire_schema not in _WIRE_VERSIONS):
+        raise _err("Unsupported runtime wire version")
+    if _history:
         if wire_schema not in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4') or type_name not in _HISTORY_PHYSICAL_TYPES:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Unsupported physical history type/version')
         if type_name == 'PhysicalDataflow' and wire_schema == 'demiflow.runtime_wire.v4':
@@ -1040,13 +1043,13 @@ def _frame_schema(type_name, payload):
     return WIRE_SCHEMA
 
 
-def _validate_payload(payload, type_name, *, wire_schema=None):
+def _validate_payload(payload, type_name, *, wire_schema=None, _history=False):
     entry = _WIRE_TYPES.get(type_name)
     if entry is None:
         raise _err("unknown wire type " + str(type_name))
     if type(payload) is not dict:
         raise _err(type_name + " payload must be an object")
-    fields = _wire_fields(type_name, payload, wire_schema=wire_schema)
+    fields = _wire_fields(type_name, payload, wire_schema=wire_schema, _history=_history)
     expected = {name for name, _ in fields}
     if type_name == "Record" and "schema_ref" not in payload:
         # The optional typed-row sidecar does not rewrite legacy row frames.
@@ -1064,16 +1067,15 @@ def _validate_payload(payload, type_name, *, wire_schema=None):
     if set(payload) != expected:
         raise _err(type_name + " payload key set is not closed: " + str(sorted(set(payload) ^ expected)))
     for name, spec in fields:
-        _validate_field(payload[name], spec, type_name + "." + name, wire_schema=wire_schema)
-    if wire_schema is not None:
+        _validate_field(payload[name], spec, type_name + "." + name, wire_schema=wire_schema, _history=_history)
+    if _history:
         _validate_physical_history_rules(payload, type_name)
         return
+    if wire_schema is not None and _WIRE_VERSIONS[_frame_schema(type_name, payload)] > _WIRE_VERSIONS[wire_schema]:
+        raise _err('Nested value requires a newer explicit runtime wire version')
     cross = _CROSS_VALIDATORS.get(type_name)
     if cross is not None:
         cross(payload)
-    if (type_name in ('WorkChunk', 'ChunkFrontier', 'ChunkPolicy', 'WorkCompletion', 'PhysicalDataflow', 'DrainedDomainOutput')
-            or type_name == 'PartitionWork' and payload.get('chunk') is not None):
-        _construct_payload(payload, type_name)
 
 
 def _cross_terminalresult(p):
@@ -1115,6 +1117,41 @@ def _cross_transferblock(payload):
 
 
 def _cross_transport_assignment(payload):
+    if payload.get('schema') in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
+        policies = payload['chunk_policies']
+        if len(policies) > payload['bounds']['max_pending_events']:
+            raise _err('Assignment chunk policy count exceeds original control bound')
+        assigned = {occ for stage in payload['stages'] for occ in stage['occurrences']}
+        if len(assigned) > payload['bounds']['max_nodes']:
+            raise _err('Chunk assignment exceeds original node bound')
+        for key, policy in policies.items():
+            if key != policy['domain_id']:
+                raise _err('Assignment chunk policy requires its original typed domain')
+            if not assigned.intersection(policy['occurrences']):
+                raise DataflowError('FENCED', 'Chunk policy has no original assigned stage')
+        for stage in payload['stages']:
+            domains = [policy for policy in policies.values() if set(stage['occurrences']).intersection(policy['occurrences'])]
+            if len(domains) > 1 or domains and not set(stage['occurrences']) <= set(domains[0]['occurrences']):
+                raise DataflowError('FENCED', 'Chunk stage mixes original domain membership')
+            if domains and stage['occurrences'] != [occ for occ in domains[0]['occurrences'] if occ in stage['occurrences']]:
+                raise DataflowError('FENCED', 'Chunk stage changed original domain order')
+        for edge in (*payload['inputs'], *payload['outputs']):
+            domain = edge.get('chunk_domain_id')
+            attached = [stage for stage in payload['stages'] if set(stage['partitions']).intersection(
+                (*edge['producer_partitions'], *edge['consumer_partitions']))]
+            if domain is None:
+                if any(set(stage['occurrences']).intersection(policy['occurrences'])
+                       for stage in attached for policy in policies.values()):
+                    raise DataflowError('FENCED', 'Chunk stage has an undeclared ordinary boundary')
+            else:
+                policy = policies.get(domain)
+                if (policy is None or edge['mode'] != policy['handoff_mode'] or not attached
+                        or any(not set(stage['occurrences']) <= set(policy['occurrences']) for stage in attached)):
+                    raise DataflowError('FENCED', 'Chunk boundary differs from original typed domain')
+        for split in payload['source_splits']:
+            domains = [policy for policy in policies.values() if split['source_id'] in policy['occurrences']]
+            if domains and split['split_id'] not in domains[0]['source_split_ids']:
+                raise DataflowError('FENCED', 'Chunk source split differs from original domain')
     if payload.get('schema') == 'demiflow.dataflow_assignment.v10':
         _check_request_declaration_budget(payload['request_bindings'], payload['bounds']['max_nodes'])
     if payload.get('native_limits') is not None:
@@ -1365,36 +1402,511 @@ def _cross_finitescope(p):
         raise _err("FiniteScope.membership must be unique")
 
 
+def _cross_graph(p):
+    if bool(p.get('jobs')) != bool(p.get('value_edges')) or bool(p.get('jobs')) != (p['schema'] == 'demiflow.dataflow_graph.v4'):
+        raise _err('Value ports require their original training graph format')
+
+
+def _cross_physical(p):
+    schema = p['schema']
+    jobs = p.get('jobs', ())
+    if bool(jobs) != bool(p.get('value_edges')) or (schema in ('demiflow.physical_dataflow.v3', 'demiflow.physical_dataflow.v4')
+            and bool(jobs) != (schema == 'demiflow.physical_dataflow.v4')):
+        raise _err('Value ports require their original physical training format')
+    policies = p.get('chunk_policies', {})
+    if policies and schema not in ('demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8'):
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk policies require the D14 execution chain')
+    storage = p.get('checkpoint_storage_bytes')
+    if schema in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7') or schema == 'demiflow.physical_dataflow.v8' and storage is not None:
+        _check_int(storage, 'Physical checkpoint storage', 1, p['bounds']['max_spill_bytes'])
+    elif storage is not None:
+        raise _err('Checkpoint storage proof requires its explicit physical schema')
+    if schema == 'demiflow.physical_dataflow.v8' and (
+            any(stage.get('output_distributions') is None for stage in p['stages'])
+            or any(edge.get('distribution') is None for edge in p['exchanges'])):
+        raise _err('Current physical plans require explicit resource and distribution proofs')
+    if policies and storage is None:
+        raise _err('Chunk policies require original checkpoint storage proof')
+    if schema in ('demiflow.physical_dataflow.v3', 'demiflow.physical_dataflow.v4') and (
+            p['residency'].get('execution_progress') or p['residency'].get('execution_group_progress')):
+        raise _err('Execution progress requires the current physical schema')
+    occurrences = {occ for stage in p['stages'] for occ in stage['occurrences']}
+    splits = {split['split_id'] for split in p['splits']}
+    assigned = set()
+    for key, policy in policies.items():
+        if key != policy['domain_id'] or not set(policy['occurrences']) <= occurrences or not set(policy['source_split_ids']) <= splits or assigned.intersection(policy['occurrences']):
+            raise _err('Chunk policies require disjoint original occurrences and source splits')
+        assigned.update(policy['occurrences'])
+    for edge in p['exchanges']:
+        if edge.get('chunk_domain_id') is not None:
+            policy = policies.get(edge['chunk_domain_id'])
+            if policy is None or policy['handoff_mode'] != edge['mode']:
+                raise _err('Chunk exchange must name its original physical policy and mode')
+
+
+def _cross_partitionwork(p):
+    if len(p['source_split_ids']) != len(set(p['source_split_ids'])):
+        raise _err('Partition work requires unique original source splits')
+
+
+def _cross_workerlease(p):
+    if not p['partition_ids'] or len(set(p['partition_ids'])) != len(p['partition_ids']):
+        raise _err('Worker lease requires nonempty unique partitions')
+
+
+def _cross_chunkpolicy(p):
+    for name in ('occurrences', 'source_split_ids'):
+        values = p[name]
+        if not values or len(set(values)) != len(values):
+            raise _err('Chunk policy requires nonempty unique ordered members')
+        for value in values:
+            _check_sha(value, 'Chunk policy member')
+    if (p['handoff_mode'] == 'memory_incremental') != (p['max_chunk_spill_bytes'] == 0):
+        raise _err('Chunk policy spill differs from its original handoff mode')
+
+
+def _cross_workchunk(p):
+    start, end = p['start_cursor'], p['end_cursor']
+    if (start['split_id'] != end['split_id'] or end['next_sequence'] - start['next_sequence'] != p['row_count']
+            or start['end_of_input'] or p['last_in_split'] != end['end_of_input']):
+        raise _err('WorkChunk requires one original cursor range and actual EOF')
+    if p['row_count'] == 0 and (not p['last_in_split'] or p['encoded_bytes'] != 0):
+        raise _err('An empty WorkChunk requires real empty source EOF')
+    material = p['input_ref']
+    if material['type'] == 'TransferBlock' and (material['payload']['row_count'] != p['row_count']
+            or material['payload']['encoded_bytes'] != p['encoded_bytes']):
+        raise _err('WorkChunk material rows/bytes differ from its original source range')
+
+
+def _cross_drained(p):
+    starts, ends = p['start_cursors'], p['end_cursors']
+    if not starts or list(starts) != list(ends):
+        raise _err('Drained output requires the same ordered nonempty source members')
+    for source, start in starts.items():
+        _check_sha(source, 'Drained output source')
+        end = ends[source]
+        if (start['split_id'] != end['split_id'] or start['next_sequence'] > end['next_sequence']
+                or start['end_of_input'] and start != end):
+            raise _err('Drained output requires an original forward cursor range')
+
+
+def _payload_participant(work):
+    return compute_participant_id(work['stage_id'], work['partition_id'],
+                                  work_id=work['work_id'] if work.get('chunk') is not None else None)
+
+
+def _cross_workcompletion(p):
+    chunk = p.get('chunk')
+    expected = (compute_whole_work_id(p['action_id'], p['plan_revision'], p['stage_id'], p['partition_id'])
+        if chunk is None else compute_chunk_work_id(p['action_id'], p['plan_revision'], p['stage_id'],
+            p['partition_id'], chunk['domain_id'], chunk['split_ordinal'], chunk['chunk_ordinal']))
+    if p['work_id'] != expected or p['participant_id'] != _payload_participant(p):
+        raise _err('Work completion differs from its original logical identity')
+    sources = p['sources']
+    if len({cursor['split_id'] for cursor in sources}) != len(sources):
+        raise _err('Work completion repeats a source cursor')
+    if p['completion_reason'] == 'source_exhausted' and any(not cursor['end_of_input'] for cursor in sources):
+        raise _err('Whole source exhaustion requires actual source EOF cursors')
+    if p['operator_states']:
+        raise _err('Finished work cannot carry resumable operator state')
+    for value in p['channels'].values():
+        if chunk is None:
+            if set(value) != {'kind', 'state_ref'} or value['kind'] != 'whole_frontier':
+                raise _err('Whole completion channel requires a closed whole_frontier')
+            _validate_payload(value['state_ref'], 'ArtifactRef')
+        else:
+            if any(value[name] != chunk[name] for name in ('domain_id', 'split_ordinal', 'chunk_ordinal')):
+                raise _err('Chunk output differs from its original source position')
+            root = value['root_ref']
+            if root['type'] == 'TransferBlock' and (root['payload']['row_count'] != value['rows']
+                    or root['payload']['encoded_bytes'] != value['encoded_bytes']):
+                raise _err('Chunk output material differs from actual output rows/bytes')
+
+
+def _cross_chunkfrontier(p):
+    if tuple(p['released_position']) > (p['next_split_ordinal'], p['next_chunk_ordinal']):
+        raise _err('Chunk frontier released position exceeds its logical head')
+    if len({c['split_id'] for c in p['source_cursors']}) != len(p['source_cursors']):
+        raise _err('Chunk frontier repeats original source cursors')
+    positions, works = set(), set()
+    def add(chunk):
+        if chunk is None or chunk['domain_id'] != p['domain_id']:
+            raise _err('Chunk frontier member differs from its original domain')
+        position = chunk['split_ordinal'], chunk['chunk_ordinal']
+        if position in positions:
+            raise _err('Chunk frontier repeats an original source position')
+        positions.add(position)
+    for work in p['ready_work']:
+        if work['work_id'] in works:
+            raise _err('Chunk frontier repeats ready work')
+        works.add(work['work_id'])
+        add(work.get('chunk'))
+    for chunk in p['building_chunks']:
+        add(chunk)
+        if chunk['last_in_split'] or not chunk['row_count']:
+            raise _err('Building chunks require persisted nonfinal nonempty material')
+    from .dataflow import WORK_COMPLETION_MEDIA
+    for name in ('completed', 'retained_deliveries'):
+        for key, item in p[name].items():
+            _check_sha(key, 'Chunk frontier work')
+            if key in works:
+                raise _err('Chunk frontier repeats completed work')
+            works.add(key)
+            value = item['payload']
+            if item['type'] == 'WorkCompletion':
+                if value['work_id'] != key:
+                    raise _err('Chunk frontier completion differs from its original work')
+                add(value.get('chunk'))
+            elif value['media_type'] != WORK_COMPLETION_MEDIA:
+                raise _err('Chunk frontier evidence must name original WorkCompletion')
+    if p['finished'] and (p['ready_work'] or p['building_chunks'] or p['completed'] or p['head_output_rows']):
+        raise _err('Finished frontier cannot contain unfinished delivery positions')
+
+
+def _cross_cutcontribution(p):
+    schema = p.get('schema', 'demiflow.dataflow_cut_contribution.v3')
+    if schema == 'demiflow.dataflow_cut_contribution.v3':
+        return
+    chunk_version = schema == 'demiflow.dataflow_cut_contribution.v6'
+    completion, boundary = p['completion_ref'], p.get('local_boundary_ref')
+    if completion is not None and p['operator_states']:
+        raise _err('Completion contribution cannot carry resumable operator state')
+    if schema == 'demiflow.dataflow_cut_contribution.v5' or chunk_version and boundary is not None:
+        from .local_boundary import LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_MEDIA_V3
+        allowed = (LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_MEDIA_V3) if chunk_version else (LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2)
+        completed_chunk = (chunk_version and p.get('chunk') is not None and boundary is not None
+                           and boundary['media_type'] == LOCAL_BOUNDARY_MEDIA_V3)
+        if boundary is None or boundary['media_type'] not in allowed or completion is not None and not completed_chunk:
+            raise _err('Local contribution requires original boundary material and no completion substitute')
+    elif boundary is not None:
+        raise _err('Legacy contribution cannot acquire inferred local boundary')
+    if chunk_version and completion is None and boundary is None:
+        raise _err('Chunk contribution requires captured boundary or completion evidence')
+
+
 def _cross_cutrequest(p):
     from .chunk_checkpoint import CUT_SCHEMA
-    if p.get('schema') == CUT_SCHEMA:
-        _construct_payload(p, 'CutRequest')
-        return
     from .transport import reject_runtime_transport
-    reject_runtime_transport(p)
-    if (p.get('chunk_frontiers') or p.get('handoff_completions')
-            or any(work.get('chunk') is not None for work in p.get('work_specs', {}).values())):
-        raise _err('Nonempty chunk cuts require the production D14 implementation')
-    if len(p["participants"]) != len(set(p["participants"])):
-        raise _err("CutRequest.participants must be unique")
-    if p.get('schema') == 'demiflow.dataflow_cut_request.v4' and not p['participants'] and not p['final']:
-        raise _err('An empty logical-work cut must be final')
+    from .dataflow import WORK_COMPLETION_MEDIA
+    chunk = p.get('schema') == CUT_SCHEMA
+    if not chunk:
+        reject_runtime_transport(p)
+        if (p.get('chunk_frontiers') or p.get('handoff_completions')
+                or any(work.get('chunk') is not None for work in p.get('work_specs', {}).values())):
+            raise _err('Nonempty chunk cuts require the production D14 implementation')
+    if len(p['participants']) != len(set(p['participants'])):
+        raise _err('Cut participants must be unique')
+    if 'work_specs' not in p:
+        return
+    specs, owners = p['work_specs'], p['work_assignments']
+    if specs.keys() != owners.keys():
+        raise _err('Cut work specs and owner assignments differ')
+    participants = set()
+    for key, work in specs.items():
+        if key != work['work_id']:
+            raise _err('Cut work spec differs from its map identity')
+        owner = owners[key]
+        if type(owner) is not list or len(owner) != 3:
+            raise _err('Cut work owner requires allocation, boot and epoch')
+        _check_ident(owner[0], 'Cut allocation')
+        _check_ident(owner[1], 'Cut boot')
+        _check_int(owner[2], 'Cut assignment epoch', 1)
+        participants.add(_payload_participant(work))
+    if len(participants) != len(specs) or participants != set(p['participants']):
+        raise _err('Cut participants differ from original logical works')
+    for key, frontier in p['chunk_frontiers'].items():
+        if key != frontier['domain_id']:
+            raise _err('Cut frontier differs from original domain identity')
+    for key, union in p['handoff_completions'].items():
+        _check_sha(key, 'Cut handoff work')
+        value = union['payload']
+        if union['type'] == 'ArtifactRef':
+            if value['media_type'] != WORK_COMPLETION_MEDIA:
+                raise _err('Cut handoff requires original completion evidence')
+        elif (value['work_id'] != key or key in owners and owners[key] !=
+                [value['allocation_id'], value['boot_id'], value['assignment_epoch']]
+                or key in specs and specs[key].get('chunk') != value.get('chunk')):
+            raise _err('Cut inline handoff differs from its original work or owner')
+    if not specs and not p['final'] and (not chunk or not p['chunk_frontiers'] and not p['handoff_completions']):
+        raise _err('Empty nonfinal cut needs actual frontier or completion evidence')
 
 
-def _cross_recoveryimage(payload):
-    from .chunk_checkpoint import IMAGE_SCHEMA
-    from .transport import reject_runtime_transport
-    reject_runtime_transport(payload)
-    if payload.get('schema') not in (RECOVERY_IMAGE_SCHEMA, IMAGE_SCHEMA):
-        return
-    material = tuple(ArtifactRef(**value) for value in payload['material_roots'])
-    evidence = tuple(ArtifactRef(**value) for value in payload['evidence_refs'])
-    if (material, evidence) != canonical_recovery_roots(material, evidence):
+def _ref_value_key(ref):
+    return tuple(ref[name] for name in ('store_id', 'key', 'digest', 'size_bytes', 'media_type'))
+
+
+def _canonical_root_values(p):
+    material = [_ref_value_key(ref) for ref in p['material_roots']]
+    evidence = [_ref_value_key(ref) for ref in p['evidence_refs']]
+    if material != sorted(set(material)) or evidence != sorted(set(evidence) - set(material)):
         raise _err('RecoveryImage wire roots must already be canonical')
-    if payload.get('schema') == IMAGE_SCHEMA:
-        _construct_payload(payload, 'RecoveryImage')
-    elif payload['chunk_frontiers'] or payload['drained_outputs']:
-        raise _err('RecoveryImage currently supports whole work only')
+    addresses = {}
+    for key in (*material, *evidence):
+        if addresses.setdefault(key[:2], key) != key:
+            raise _err('Recovery image has conflicting artifact identities')
+    return set(material), set(evidence)
+
+
+def _recovery_direct_roots(p, consumed):
+    roots = {_ref_value_key(ref) for ref in p['confirmed_sinks'].values()}
+    for key, work in p['cut']['work_specs'].items():
+        if key not in consumed:
+            for value in work['input_refs']:
+                ref = value['payload'] if work.get('chunk') is not None else value
+                if work.get('chunk') is not None and value['type'] != 'ArtifactRef':
+                    raise _err('Recovery requires reliable material, not runtime transport')
+                roots.add(_ref_value_key(ref))
+    cursors = list(p['source_vector'])
+    for item in p['contributions']:
+        discarded = item['work_id'] in consumed
+        if not discarded:
+            if item.get('local_boundary_ref') is not None:
+                roots.add(_ref_value_key(item['local_boundary_ref']))
+            roots.update(_ref_value_key(ref) for ref in item['operator_states'].values())
+            for ref in item['channels'].values():
+                _validate_payload(ref, 'ArtifactRef')
+                roots.add(_ref_value_key(ref))
+        roots.update(_ref_value_key(ref) for ref in (*item['buffers'], *item['effects'], *item['sinks'].values()))
+        cursors.extend(item['sources'])
+    for cursor in cursors:
+        if cursor['lease_ref'] is not None:
+            roots.add(_ref_value_key(cursor['lease_ref']))
+        roots.update(_ref_value_key(ref) for ref in cursor['pending_refs'])
+    return roots
+
+
+def _chunk_recovery_roots(p, evidence):
+    from .dataflow import WORK_COMPLETION_MEDIA
+    cut, frontiers, drained = p['cut'], p['chunk_frontiers'], p['drained_outputs']
+    domains = {value['domain_id'] for value in drained}
+    consumed = set()
+    for key, work in cut['work_specs'].items():
+        chunk, handoff = work.get('chunk'), cut['handoff_completions'].get(key)
+        if (chunk is not None and chunk['domain_id'] in domains and handoff is not None
+                and handoff['type'] == 'ArtifactRef' and _ref_value_key(handoff['payload']) in evidence):
+            frontier = frontiers.get(chunk['domain_id'])
+            if frontier is None:
+                raise _err('Consumed chunk lacks original frozen domain')
+            position = chunk['split_ordinal'], chunk['chunk_ordinal']
+            if tuple(frontier['released_position']) <= position < (frontier['next_split_ordinal'], frontier['next_chunk_ordinal']):
+                consumed.add(key)
+    roots, completed = set(), {}
+    def cursor(value):
+        if value['lease_ref'] is not None:
+            roots.add(_ref_value_key(value['lease_ref']))
+        roots.update(_ref_value_key(ref) for ref in value['pending_refs'])
+    def material(union):
+        if union['type'] != 'ArtifactRef':
+            raise _err('Chunk recovery requires reliable material, not live transport')
+        roots.add(_ref_value_key(union['payload']))
+    def chunk(value):
+        material(value['input_ref'])
+        cursor(value['start_cursor'])
+        cursor(value['end_cursor'])
+    def work(value):
+        if value.get('chunk') is not None:
+            chunk(value['chunk'])
+            for ref in value['input_refs']:
+                material(ref)
+        else:
+            roots.update(_ref_value_key(ref) for ref in value['input_refs'])
+    def done(key, union):
+        if union['type'] != 'ArtifactRef' or union['payload']['media_type'] != WORK_COMPLETION_MEDIA:
+            raise _err('Chunk recovery completion must be original reliable evidence')
+        ref = union['payload']
+        if key in completed and completed[key] != ref:
+            raise _err('Chunk recovery repeats work with different completion evidence')
+        completed[key] = ref
+    for key, value in cut['work_specs'].items():
+        if key not in consumed:
+            work(value)
+    for key, value in cut['handoff_completions'].items():
+        done(key, value)
+    for frontier in frontiers.values():
+        for value in frontier['source_cursors']:
+            cursor(value)
+        for value in frontier['building_chunks']:
+            chunk(value)
+        for value in frontier['ready_work']:
+            work(value)
+        for name in ('completed', 'retained_deliveries'):
+            for key, value in frontier[name].items():
+                done(key, value)
+    for output in drained:
+        roots.add(_ref_value_key(output['data_ref']))
+        for value in (*output['start_cursors'].values(), *output['end_cursors'].values()):
+            cursor(value)
+    return roots, completed, consumed
+
+
+def _cross_recoveryimage(p):
+    from .chunk_checkpoint import IMAGE_SCHEMA, CUT_SCHEMA, CONTRIBUTION_SCHEMA
+    from .transport import reject_runtime_transport
+    from .dataflow import WORK_COMPLETION_MEDIA
+    reject_runtime_transport(p)
+    if p.get('schema') not in (RECOVERY_IMAGE_SCHEMA, IMAGE_SCHEMA):
+        return
+    material, evidence = _canonical_root_values(p)
+    chunk_version = p['schema'] == IMAGE_SCHEMA
+    cut = p['cut']
+    if chunk_version:
+        if cut.get('schema') != CUT_SCHEMA or p['chunk_frontiers'] != cut['chunk_frontiers']:
+            raise _err('Chunk image requires its exact original cut and frontier')
+        for key, frontier in p['chunk_frontiers'].items():
+            if key != frontier['domain_id']:
+                raise _err('Chunk image frontier differs from original domain')
+        previous = None
+        for output in p['drained_outputs']:
+            key = output['domain_id'], output['sink_id']
+            if (output['cut_id'] != cut['cut_id'] or key[0] not in p['chunk_frontiers']
+                    or previous is not None and key <= previous):
+                raise _err('Drained output requires canonical original cut and domain')
+            previous = key
+        roots, finished, consumed = _chunk_recovery_roots(p, evidence)
+    else:
+        if p['chunk_frontiers'] or p['drained_outputs'] or 'work_specs' not in cut:
+            raise _err('Whole recovery image requires its original logical-work cut')
+        roots, finished, consumed = set(), {}, set()
+    seen, participants, active, resumable, whole_finished = set(), set(), set(), set(), {}
+    for item in p['contributions']:
+        key = item.get('work_id')
+        if (item.get('schema') not in ((CONTRIBUTION_SCHEMA,) if chunk_version else
+                ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5'))
+                or key in seen or item['participant_id'] in participants):
+            raise _err('Recovery image repeats work or carries incompatible contributions')
+        seen.add(key)
+        participants.add(item['participant_id'])
+        if item['cut_id'] == cut['cut_id']:
+            work = cut['work_specs'].get(key)
+            if (work is None or item['participant_id'] != _payload_participant(work)
+                    or cut['work_assignments'][key] != [item['allocation_id'], item['boot_id'], item['assignment_epoch']]
+                    or item['final'] != cut['final']
+                    or {c['split_id'] for c in item['sources']} != set(work['source_split_ids'])
+                    or chunk_version and item.get('chunk') != work.get('chunk')):
+                raise _err('Recovery contribution differs from its frozen original work')
+            active.add(key)
+            if item['completion_ref'] is None:
+                resumable.add(key)
+        elif chunk_version or key in cut['work_specs']:
+            raise _err('Recovery cannot substitute an inherited contribution for active work')
+        ref = item['completion_ref']
+        if ref is not None:
+            if (ref['media_type'] != WORK_COMPLETION_MEDIA or key in finished
+                    and (not chunk_version or finished[key] != ref)):
+                raise _err('Recovery completion differs from its original evidence')
+            finished[key] = ref
+            if not chunk_version or item.get('chunk') is None:
+                whole_finished[key] = ref
+    if active != set(cut['work_specs']) or p['resume_work_ids'] != sorted(resumable):
+        raise _err('Recovery active or resumable work coverage differs from original cut')
+    if p['completed_work'] != whole_finished:
+        raise _err('Recovery completed_work differs from original whole-work evidence')
+    finished_roots = {_ref_value_key(ref) for ref in finished.values()}
+    if not finished_roots <= material | evidence or not evidence <= finished_roots:
+        raise _err('Recovery image has missing or unrelated completion evidence roles')
+    roots.update(_recovery_direct_roots(p, consumed))
+    if not roots <= material:
+        raise _err('Recovery image is missing required reliable material roots')
+
+
+def _canonical_stream_sha(value):
+    """Hash admitted exact JSON using the original canonical bytes, without a buffer."""
+    digest = hashlib.sha256()
+    escapes = {'"': b'\\"', '\\': b'\\\\', '\b': b'\\b', '\f': b'\\f', '\n': b'\\n', '\r': b'\\r', '\t': b'\\t'}
+    def string(text):
+        digest.update(b'"')
+        for char in text:
+            digest.update(escapes.get(char) or (('\\u%04x' % ord(char)).encode('ascii')
+                if ord(char) < 32 else char.encode('utf8')))
+        digest.update(b'"')
+    def walk(item):
+        if type(item) is dict:
+            digest.update(b'{')
+            for index, key in enumerate(sorted(item)):
+                if index:
+                    digest.update(b',')
+                string(key)
+                digest.update(b':')
+                walk(item[key])
+            digest.update(b'}')
+        elif type(item) in (list, tuple):
+            digest.update(b'[')
+            for index, child in enumerate(item):
+                if index:
+                    digest.update(b',')
+                walk(child)
+            digest.update(b']')
+        elif type(item) is str:
+            string(item)
+        else:
+            digest.update(b'null' if item is None else b'true' if item is True else
+                          b'false' if item is False else repr(item).encode('ascii'))
+    walk(value)
+    return digest.hexdigest()
+
+
+def _cross_domainproof(p):
+    if not p.get('online_reclamation', False):
+        if any(p.get(name) is not None for name in ('reclamation_protocol', 'root_identity', 'capability_digest')):
+            raise _err('Domain without online reclamation cannot carry a capability')
+        return
+    if not p['durable']:
+        raise _err('Online reclamation requires original durable access')
+    _check_ident(p['reclamation_protocol'], 'Reclamation protocol')
+    _check_sha(p['capability_digest'], 'Reclamation capability digest')
+    root = p['root_identity']
+    if type(root) is not dict or not root:
+        raise _err('Reclamation capability requires its nonempty original root identity')
+    # Match the original declaration's exact document limit and extra depth 8.
+    # No DTO, document encoder or provider hook is needed for this comparison.
+    from types import SimpleNamespace
+    try:
+        projection = _Projection(SimpleNamespace(max_control_bytes=65536, max_depth=10), emit=False, exact_only=True)
+        projection.json(root, 1)
+        def check(value, depth=0):
+            if depth > 8:
+                raise _err('Reclamation identity exceeds depth budget')
+            if type(value) in (dict, list):
+                if len(value) > 16384:
+                    raise _err('Reclamation identity collection exceeds budget')
+                for child in value.values() if type(value) is dict else value:
+                    check(child, depth + 1)
+        check(root)
+    except DataflowError as exc:
+        raise _err('Reclamation root identity exceeds its original bounded document') from exc
+    if p['capability_digest'] != _canonical_stream_sha([p['reclamation_protocol'], root]):
+        raise _err('Reclamation capability digest differs')
+
+
+def _validate_record_material_reference(value):
+    if type(value) is not dict:
+        raise _err('Record material reference must be a closed object')
+    if set(value) == {'digest', 'size_bytes', 'store_id', 'key', 'media_type'}:
+        _validate_payload(value, 'ArtifactRef')
+        return
+    if set(value) != {'kind', 'provider', 'store_id', 'object_ref', 'size_bytes', 'domain', 'retention'}:
+        raise _err('External material fields are not closed')
+    _validate_field(value['kind'], ('lit', 'external_content'), 'External content kind')
+    _check_ident(value['provider'], 'External content provider')
+    _check_ident(value['store_id'], 'External content store')
+    _check_int(value['size_bytes'], 'External content size', 0)
+    _validate_field(value['retention'], _e({'provider_persistent', 'engine_owned'}), 'External retention')
+    ref, domain = value['object_ref'], value['domain']
+    if type(ref) is not dict or set(ref) != {'uri', 'sha256'}:
+        raise _err('External content object reference fields are not closed')
+    _check_text(ref['uri'], 'External content URI', 4096)
+    _check_sha(ref['sha256'], 'External content digest')
+    from urllib.parse import urlsplit
+    try:
+        if any(ord(char) < 32 or ord(char) == 127 for char in ref['uri']) or not urlsplit(ref['uri']).scheme:
+            raise ValueError('invalid scheme or control character')
+    except ValueError as exc:
+        raise _err('External content requires an explicit valid URI') from exc
+    if type(domain) is not dict or set(domain) != {field.name for field in dataclasses.fields(DomainProof)}:
+        raise _err('External material requires its complete original DomainProof')
+    _validate_payload(domain, 'DomainProof')
+    if not domain['durable'] or domain['store_id'] != value['store_id']:
+        raise _err('External content requires its original durable store domain')
 
 
 def _cross_quota_grant(payload):
@@ -1500,6 +2012,17 @@ def _cross_share_reclaim(payload):
 
 
 _CROSS_VALIDATORS = {
+    'DomainProof': _cross_domainproof,
+    'DataflowGraph': _cross_graph,
+    'PhysicalDataflow': _cross_physical,
+    'WorkerLease': _cross_workerlease,
+    'PartitionWork': _cross_partitionwork,
+    'WorkChunk': _cross_workchunk,
+    'ChunkPolicy': _cross_chunkpolicy,
+    'ChunkFrontier': _cross_chunkfrontier,
+    'DrainedDomainOutput': _cross_drained,
+    'WorkCompletion': _cross_workcompletion,
+    'CutContribution': _cross_cutcontribution,
     'QuotaLimit': _cross_quota_limit,
     'QuotaRule': _cross_quota_rule,
     'RequestResourceDeclaration': _cross_request_resource,
@@ -1535,7 +2058,7 @@ _CROSS_VALIDATORS = {
 }
 
 
-def _construct_field(value, spec, label):
+def _construct_field(value, spec, label, *, wire_schema=None):
     kind = spec[0]
     if kind in ('opt_secret', 'request_proxy'):
         if type(value) is dict:
@@ -1543,40 +2066,40 @@ def _construct_field(value, spec, label):
             return Secret(value['secret_env'])
         return value
     if kind == 'share_dtomap':
-        return {key: _construct_payload(item, spec[1]) for key, item in value.items()}
+        return {key: _construct_payload(item, spec[1], wire_schema=wire_schema) for key, item in value.items()}
     if kind == 'share_pairs':
         return None if value is None else tuple(tuple(item) for item in value)
     if kind == 'request_origins':
         return tuple(value)
     if kind == 'union':
-        return _construct_payload(value['payload'], value['type'])
+        return _construct_payload(value['payload'], value['type'], wire_schema=wire_schema)
     if kind == 'unions':
-        return tuple(_construct_field(item, ('union', spec[1]), label) for item in value)
+        return tuple(_construct_field(item, ('union', spec[1]), label, wire_schema=wire_schema) for item in value)
     if kind == 'unionmap':
-        return {key: _construct_field(item, ('union', spec[1]), label) for key, item in value.items()}
+        return {key: _construct_field(item, ('union', spec[1]), label, wire_schema=wire_schema) for key, item in value.items()}
     if kind in ('position', 'share_holder', 'share_idents'):
         return tuple(value)
     if kind == 'chunkchannels':
-        return {key: {name: _construct_field(item[name], field, label + '.' + name)
+        return {key: {name: _construct_field(item[name], field, label + '.' + name, wire_schema=wire_schema)
                       for name, field in _CHUNK_CHANNEL_FIELDS} for key, item in value.items()}
     if kind == "runref":
         return RunRef(**value)
     if kind == 'dtomap':
-        return {key: _construct_payload(item, spec[1]) for key, item in value.items()}
+        return {key: _construct_payload(item, spec[1], wire_schema=wire_schema) for key, item in value.items()}
     if kind in ("ref",):
-        return _construct_payload(value, "ArtifactRef")
+        return _construct_payload(value, "ArtifactRef", wire_schema=wire_schema)
     if kind == "opt_ref":
-        return None if value is None else _construct_payload(value, "ArtifactRef")
+        return None if value is None else _construct_payload(value, "ArtifactRef", wire_schema=wire_schema)
     if kind == "refs":
-        return tuple(_construct_payload(v, "ArtifactRef") for v in value)
+        return tuple(_construct_payload(v, "ArtifactRef", wire_schema=wire_schema) for v in value)
     if kind == "refmap":
-        return {k: _construct_payload(v, "ArtifactRef") for k, v in value.items()}
+        return {k: _construct_payload(v, "ArtifactRef", wire_schema=wire_schema) for k, v in value.items()}
     if kind == "dto":
-        return _construct_payload(value, spec[1])
+        return _construct_payload(value, spec[1], wire_schema=wire_schema)
     if kind == "opt_dto":
-        return None if value is None else _construct_payload(value, spec[1])
+        return None if value is None else _construct_payload(value, spec[1], wire_schema=wire_schema)
     if kind == "dtos":
-        return tuple(_construct_payload(v, spec[1]) for v in value)
+        return tuple(_construct_payload(v, spec[1], wire_schema=wire_schema) for v in value)
     if kind == "profile":
         return _construct_profile(value, label)
     if kind == "profiles":
@@ -1600,15 +2123,15 @@ def _construct_profile(value, label):
     )
 
 
-def _construct_payload(payload, type_name):
+def _construct_payload(payload, type_name, *, wire_schema=None):
     entry = _WIRE_TYPES[type_name]
     cls = entry[0]
-    fields = _wire_fields(type_name, payload)
+    fields = _wire_fields(type_name, payload, wire_schema=wire_schema)
     kwargs = {}
     for name, spec in fields:
         optional = (type_name, name) in {("StageSpec", "kernel_memory_bytes"), ("Record", "schema_ref"), ("Record", "block_partition"), ("RuntimePolicy", "max_active_workers"), ("RuntimePolicy", "native_limits"), ("RuntimePolicy", "worker_mode"), ("WorkerAssignment", "native_limits")}
         value = payload.get(name) if optional else payload[name]
-        kwargs[name] = _construct_field(value, spec, type_name + "." + name)
+        kwargs[name] = _construct_field(value, spec, type_name + "." + name, wire_schema=wire_schema)
     if type_name == 'WorkerAssignment' and 'diagnostics' in kwargs:
         kwargs['diagnostics'] = tuple(tuple(item) for item in kwargs['diagnostics'])
     if type_name == "TerminalResult" and "write_receipts" not in kwargs:
@@ -1619,14 +2142,15 @@ def _construct_payload(payload, type_name):
 
 class _Projection:
     """Two passes over exact passive values: admit, then allocate the projection."""
-    def __init__(self, bounds, *, emit):
+    def __init__(self, bounds, *, emit, exact_only=False):
         self.bounds, self.emit = bounds, emit
+        self.exact_only = exact_only
         self.nodes = self.size = self.legacy = 0
 
     def add(self, size, legacy=0):
         self.size += size
         self.legacy += legacy
-        if max(self.size, self.legacy) > self.bounds.max_control_bytes:
+        if self.size > self.bounds.max_control_bytes or not self.exact_only and self.legacy > self.bounds.max_control_bytes:
             raise _budget_err('wire projection exceeds control byte budget')
 
     def text(self, value):
@@ -1923,7 +2447,7 @@ def validate_dataflow_record(value, *, type_name: str, bounds: Bounds) -> None:
         raise _err(type_name + " must be a frozen DTO or a closed payload object")
     frame = {"schema": _frame_schema(type_name, payload), "type": type_name, "payload": payload}
     _measure_document(frame, bounds)
-    _validate_payload(payload, type_name)
+    _validate_payload(payload, type_name, wire_schema=frame['schema'])
     if type_name == 'RequestBindings':
         _check_request_declaration_budget(payload, bounds)
 
@@ -1937,7 +2461,7 @@ def encode_wire(value: object, *, type_name: str, bounds: Bounds) -> bytes:
     payload = _project_payload(value, type_name, bounds=bounds)
     frame = {"schema": _frame_schema(type_name, payload), "type": type_name, "payload": payload}
     size = _measure_document(frame, bounds)
-    _validate_payload(payload, type_name)
+    _validate_payload(payload, type_name, wire_schema=frame['schema'])
     if type_name == 'RequestBindings':
         _check_request_declaration_budget(payload, bounds)
     raw = json.dumps(
@@ -2078,30 +2602,35 @@ def decode_wire_document(frame: dict, *, type_name: str, bounds: Bounds) -> obje
     if type_name == 'PhysicalDataflow' and frame['schema'] in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4'):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Historical physical plans are read-only projections')
     _measure_document(frame, bounds)
-    _validate_payload(payload, type_name)
+    _validate_payload(payload, type_name, wire_schema=frame['schema'])
     if type_name == 'RequestBindings':
         _check_request_declaration_budget(payload, bounds)
-    return _construct_payload(payload, type_name)
+    return _construct_payload(payload, type_name, wire_schema=frame['schema'])
 
 
 def recovery_image_roots(image, *, bounds: Bounds) -> tuple[tuple[ArtifactRef, ...], tuple[ArtifactRef, ...]]:
     """Read material/evidence roles from the explicit reliable v5/v6 shapes."""
     from .chunk_checkpoint import IMAGE_SCHEMA
+    from types import MappingProxyType
     _check_bounds(bounds)
     if type(image) is RecoveryImage:
         payload = _project_payload(image, 'RecoveryImage', bounds=bounds)
     elif type(image) is dict:
         payload = image
+    elif type(image) is MappingProxyType:
+        _Projection(bounds, emit=False).json(image, 1)
+        payload = _Projection(bounds, emit=True).json(image, 1)
     else:
         raise _err('RecoveryImage root extraction requires a DTO or its closed payload')
     if payload.get('schema') not in (RECOVERY_IMAGE_SCHEMA, IMAGE_SCHEMA):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Recovery image has no v5 artifact roles')
     frame = dict(schema=_frame_schema('RecoveryImage', payload), type='RecoveryImage', payload=payload)
     _measure_document(frame, bounds)
-    _validate_payload(payload, 'RecoveryImage')
-    if type(image) is not RecoveryImage:
-        image = _construct_payload(payload, 'RecoveryImage')
-    return image.material_roots, image.evidence_refs
+    _validate_payload(payload, 'RecoveryImage', wire_schema=frame['schema'])
+    if type(image) is RecoveryImage:
+        return image.material_roots, image.evidence_refs
+    return (tuple(ArtifactRef(**ref) for ref in payload['material_roots']),
+            tuple(ArtifactRef(**ref) for ref in payload['evidence_refs']))
 
 
 def decode_wire(raw: bytes, *, type_name: str, bounds: Bounds, resident_bytes=None, retained=0) -> object:
@@ -2139,16 +2668,14 @@ def decode_wire(raw: bytes, *, type_name: str, bounds: Bounds, resident_bytes=No
     payload = _frame_payload(frame, type_name)
     if type_name == 'PhysicalDataflow' and frame['schema'] in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4'):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Historical physical plans are read-only projections')
-    state = _walk_budget(payload, bounds.max_depth)
-    if state[1] > bounds.max_control_bytes:
-        raise _budget_err("wire frame exceeds control byte budget")
-    _validate_payload(payload, type_name)
+    _measure_document(frame, bounds)
+    _validate_payload(payload, type_name, wire_schema=frame['schema'])
     if type_name == 'RequestBindings':
         _check_request_declaration_budget(payload, bounds)
     # Every field/cross-field rule has already run on the closed payload;
     # constructors retain all DTO invariants and freeze nested values. Projecting
     # this new DTO merely rebuilds the same validated document a second time.
-    return _construct_payload(payload, type_name)
+    return _construct_payload(payload, type_name, wire_schema=frame['schema'])
 
 
 def _canonical_bytes(document):
@@ -2210,7 +2737,7 @@ def _physical_history_identity(payload, type_name, wire_schema):
     omitted = {'RuntimePolicy': {'max_active_workers', 'native_limits', 'worker_mode'},
                'StageSpec': {'kernel_memory_bytes'}}.get(type_name, ())
     return {name: field_value(payload.get(name), spec)
-            for name, spec in _wire_fields(type_name, payload, wire_schema=wire_schema)
+            for name, spec in _wire_fields(type_name, payload, wire_schema=wire_schema, _history=True)
             if not (name in omitted and payload.get(name) is None)
             and not (type_name == 'PhysicalDataflow' and not payload.get('jobs')
                      and name in {'jobs', 'value_edges'})}
@@ -2226,7 +2753,7 @@ def _physical_history_frame(frame, *, bounds):
         raise _err('Physical history type differs')
     _measure_document(frame, bounds)
     payload = frame['payload']
-    _validate_payload(payload, 'PhysicalDataflow', wire_schema=frame['schema'])
+    _validate_payload(payload, 'PhysicalDataflow', wire_schema=frame['schema'], _history=True)
     projection = _physical_history_identity(payload, 'PhysicalDataflow', frame['schema'])
     del projection['plan_id']
     digest = _canonical_sha(['dataflow-physical-v4' if payload.get('jobs') else
@@ -2287,7 +2814,7 @@ def wire_artifact_roots(frame: dict, *, type_name: str, bounds: Bounds) -> tuple
     else:
         payload = _frame_payload(frame, type_name)
         _measure_document(frame, bounds)
-        _validate_payload(payload, type_name)
+        _validate_payload(payload, type_name, wire_schema=frame['schema'])
     roots = {}
 
     def record(ref):
@@ -2300,7 +2827,7 @@ def wire_artifact_roots(frame: dict, *, type_name: str, bounds: Bounds) -> tuple
         if name == 'ArtifactRef':
             record(value)
             return
-        for field, spec in _wire_fields(name, value, wire_schema=wire_schema):
+        for field, spec in _wire_fields(name, value, wire_schema=wire_schema, _history=historical):
             walk(value.get(field), spec)
 
     def walk(value, spec):

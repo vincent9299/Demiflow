@@ -16,7 +16,7 @@ def source_chunk_options(executor, source, split):
     work = executor._services.work
     binding = (work, getattr(executor._services, 'assignment_epoch', None))
     stage = next(stage for stage in executor.assignment.stages if stage.stage_id == work.stage_id)
-    if (executor.assignment.schema != 'demiflow.dataflow_assignment.v9'
+    if (executor.assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')
             or executor.assignment.chunk_policies.get(policy.domain_id) != policy
             or work.chunk is not None or stage.occurrences != (source,)
             or work.source_split_ids != (split.split_id,) or split.split_id not in policy.source_split_ids):
@@ -135,7 +135,7 @@ def source_chunk_ready(runner, reader, chunk):
         register_chunk_body(runner, chunk.input_ref)
         from demiflow.execution.contracts.dataflow_codec import _project_payload
         runner._send('chunk_ready', {'chunk_wire': dict(schema='demiflow.runtime_wire.v6',
-            type='WorkChunk', payload=_project_payload(reference, 'WorkChunk'))})
+            type='WorkChunk', payload=_project_payload(reference, 'WorkChunk', bounds=runner.bounds))})
 
 
 def advance_source_chunk(runner, source, split_id, reader, *, max_records, deadline_ms):

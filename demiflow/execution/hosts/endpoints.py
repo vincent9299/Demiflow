@@ -185,6 +185,10 @@ class _EndpointBase:
         self._transport_endpoint = None
         self._transport_readers = {}
         self._transport_close_receipt = None
+        self._stop_pending = None
+        self._stopping = False
+        self._stopped_business = None
+        self._late_k3 = set()
 
     @property
     def worker_identity(self) -> tuple[str, str]:
@@ -209,6 +213,8 @@ class _EndpointBase:
         return deadline
 
     def _send_k3(self, kind, payload, *, timeout_ms=None, progress=None):
+        if getattr(self, '_stopping', False) and kind not in ('Drain', 'Quiesce', 'Cancel'):
+            raise DataflowError('FENCED', 'A stopping Worker cannot resume activation')
         timeout_ms = min(self._services.policy.control_timeout_ms,
             timeout_ms if timeout_ms is not None else payload.get('deadline_ms', self._services.policy.control_timeout_ms))
         with self._transport_scope(_startup_deadline(timeout_ms)) as deadline:
@@ -338,8 +344,20 @@ class _EndpointBase:
         self._lease = lease
 
     def _build_launch(self, assignment: "WorkerAssignment", *, deadline) -> tuple[dict, dict, dict]:
+        from demiflow.execution.contracts.dataflow import thaw_json
+        from demiflow.execution.storage.lease import validate_reclamation_binding
         run = self._services.action.context
         lease = self._lease
+        hosts = tuple(host for host in self._services.hosts if host.host_id == lease.host_id)
+        if len(hosts) != 1:
+            raise DataflowError('FENCED', 'Worker lease has no unique original host evidence')
+        domains = hosts[0].source_domains
+        if (type(domains) is not tuple or len(domains) > assignment.bounds.max_nodes
+                or domains != tuple(sorted(set(domains)))):
+            raise DataflowError('INVALID_CONTRACT', 'Original host source domains are not canonical')
+        from demiflow.execution.contracts.recovery_contract import identifier
+        for domain in domains:
+            identifier(domain)
         from demiflow.execution.contracts.dataflow_codec import runtime_scope_id
         scope_id = runtime_scope_id(assignment.plan_id, assignment.attempt)
         _startup_remaining(deadline)
@@ -360,6 +378,10 @@ class _EndpointBase:
                 assignment.action_id, assignment.plan_id, assignment.plan_revision,
                 lease.stage_id, list(lease.partition_ids)):
             raise DataflowError("FENCED", "worker grant differs from its sealed service range")
+        stages = tuple(stage for stage in assignment.stages if stage.stage_id == lease.stage_id)
+        if (len(stages) != 1 or grant.get('physical_ref') != asdict(assignment.sealed.physical_ref)
+                or grant.get('resource_profile') != stages[0].profile.to_dict()):
+            raise DataflowError('FENCED', 'Worker grant differs from its sealed program root or resource profile')
         # The v3 grant artifact also carries scheduling metadata; K3 consumes
         # its frozen nine-field authority projection, not those extra fields.
         grant = {key: grant[key] for key in ("grant_id", "run_id", "attempt", "fence",
@@ -386,8 +408,11 @@ class _EndpointBase:
             "dataflow_v3": {"entrypoint": "dataflow_worker_v3", "bounds": asdict(assignment.bounds),
                             "limits": dict(run.limits), "code_pin": code_pin,
                             "host_id": lease.host_id,
+                            "source_domains": list(domains),
                             "cache": str(run.directory / "worker-cache"),
                             "store_root": str(self._services.store.root), "store_id": self._services.store.store_id,
+                            "reclamation_binding": thaw_json(validate_reclamation_binding(
+                                self._services.store.reclamation_binding, store_id=self._services.store.store_id)),
                             "assignment": {"ref": wire_ref(assignment, "WorkerAssignment",
                                 "application/x-demiflow-worker-assignment-v3")}},
         }
@@ -478,7 +503,7 @@ class _EndpointBase:
         from demiflow.execution.contracts.dataflow import PartitionWork
 
         assignment = self._assignment
-        if not self._activated or self._cleanup_completed or self._closed_flag:
+        if not self._activated or self._cleanup_completed or self._closed_flag or self._stopping:
             raise DataflowError('FENCED', 'Work dispatch requires an active physical shell')
         if (type(work) is not PartitionWork or type(assignment_epoch) is not int
                 or not 0 < assignment_epoch < 2**63
@@ -505,7 +530,7 @@ class _EndpointBase:
             raise DataflowError('FENCED', 'Work dispatch exceeds the original physical assignment')
         if work.chunk is not None:
             from ..contracts.chunk_work import validate_chunk_work
-            if assignment.schema != 'demiflow.dataflow_assignment.v9':
+            if assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
                 raise DataflowError('FENCED', 'Chunk dispatch requires its explicit deployed domain')
             validate_chunk_work(work, action_id=assignment.action_id, plan_revision=assignment.plan_revision,
                 stages=assignment.stages, splits=assignment.source_splits, policies=assignment.chunk_policies)
@@ -575,9 +600,19 @@ class _EndpointBase:
     def _running_allocation(self, assignment):
         binding = self._state.read_allocation_identity(self._scope_id, self._allocation_id)
         observed = None if binding is None else binding['observation']
+        birth_matches = observed is not None and observed.get('boot_id') == self._boot_id
+        if observed is not None and observed.get('boot_id') is None:
+            from demiflow.resources.local import LocalResourceProvider
+            # Local's physical provider reports its real process birth before
+            # the inherited K3 socket authenticates the Worker boot. It never
+            # fabricates a Worker boot in the physical observation.
+            birth_matches = (type(self._provider) is LocalResourceProvider
+                and type(self._connector) is DataflowLocalConnector
+                and self._connector.verifies_running_observation(self._provider, self._scope_id,
+                    self._allocation_id, self._boot_id, observed, work_authority=False))
         if (observed is None or observed.get('phase') != 'RUNNING'
                 or observed.get('observation') != 'FRESH'
-                or observed.get('boot_id') != self._boot_id
+                or not birth_matches
                 or observed.get('allocation_id') != self._allocation_id):
             raise DataflowError('FENCED', 'Worker lacks its original running allocation')
         stage = next((stage for stage in assignment.stages if stage.stage_id == self._lease.stage_id), None)
@@ -585,6 +620,20 @@ class _EndpointBase:
         if stage is None or effective is None or any(
                 effective.get(key, 0) < stage.profile.requests[key] for key in ('cpu_millis', 'memory_bytes')):
             raise DataflowError('RESOURCE_INFEASIBLE', 'Worker allocation is smaller than its sealed resource profile')
+        if (effective['memory_bytes'] < stage.resident_bytes
+                or effective.get('scratch_bytes', 0) < stage.profile.requests.get('scratch_bytes', 0)):
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Worker allocation lacks its sealed instance and work windows')
+        original = self._state.read_allocation_request(self._scope_id, self._allocation_id)
+        physical = assignment.sealed.physical_ref
+        expected_root = {'digest': physical.digest, 'location': 'store://' + physical.store_id + '/' + physical.key}
+        request = None if original is None else original.get('request')
+        if (original is None or original['spec_hash'] != binding['spec_hash'] or type(request) is not dict
+                or request.get('allocation_id') != self._allocation_id
+                or request.get('profile') != stage.profile.to_dict()
+                or request.get('launch', {}).get('artifact_refs', {}).get('physical') != expected_root):
+            raise DataflowError('FENCED', 'Worker allocation request differs from its sealed program or profile')
+        if original.get('effective') != effective:
+            raise DataflowError('FENCED', 'Worker observation changed its originally admitted resource mapping')
         return binding
 
     @contextmanager
@@ -617,14 +666,20 @@ class _EndpointBase:
         # durable frontier. ACK/receipt/lease traffic does not admit work and
         # must not repeatedly invalidate an otherwise current idle report.
         kind = command.get('kind')
+        if getattr(self, '_stopping', False) and kind in (
+                'assign_work', 'data', 'finite_input', 'edge_eoi', 'input_drained',
+                'close_output', 'satisfy', 'pause', 'park', 'resume', 'park_policy'):
+            raise DataflowError('FENCED', 'Worker has stopped accepting business input')
         binding = getattr(self, '_work_binding', None)
         if kind == 'assign_work':
             if command != self._dispatching_work or self._dispatching_work is None:
                 raise DataflowError('FENCED', 'Work dispatch must use the original pending assignment')
-            generation = self._activity_generation + 1
-            if generation >= 2**63:
-                raise DataflowError('BUDGET_EXCEEDED', 'worker activity generation exhausted')
-            self._activity_generation = generation
+            if getattr(self, '_work_activity_binding', None) != binding:
+                generation = self._activity_generation + 1
+                if generation >= 2**63:
+                    raise DataflowError('BUDGET_EXCEEDED', 'worker activity generation exhausted')
+                self._activity_generation = generation
+                self._work_activity_binding = binding
             return command
         if kind in ('ack', 'receipt', 'work_completion_accepted', 'parked_delivery_custody'):
             work_id, epoch = command.get('work_id'), command.get('assignment_epoch')
@@ -953,18 +1008,65 @@ class _EndpointBase:
             self.deliver_reply(completed.reply)
             control.acknowledge_reply(completed)
 
-    def drain(self, *, deadline_ms: int, progress=None) -> None:
-        if self._cleanup_completed or not self._activated:
+    def begin_stop(self, *, reason: str, cancel: bool, deadline: float) -> None:
+        """Submit one original stop without waiting for its cleanup receipt."""
+        import math
+        if (type(deadline) not in (int, float) or not math.isfinite(deadline)
+                or type(cancel) is not bool or type(reason) is not str or not reason
+                or len(reason.encode()) > 4096):
+            raise DataflowError('INVALID_CONTRACT', 'Invalid original Worker stop request')
+        if self._cleanup_completed or self._stop_pending is not None:
             return
-        self._send_k3("Drain", {"reason": "execution_close",
-                                "deadline_ms": deadline_ms}, progress=progress)
+        _startup_remaining(deadline)
+        self._stopping = True
+        # These frames were never sent. Keep their original ownership until
+        # cleanup settles, and leave the channel available for original ACKs.
+        if self._business_batch:
+            self._stopped_business, self._business_batch = self._business_batch, None
+            self._business_bytes = 0
+        if self._grant is None:
+            return  # No accepted control authority; provider still proves exit.
+        kind = 'Cancel' if cancel or not self._activated else 'Drain'
+        payload = {'reason': reason, 'deadline_ms': _startup_remaining(deadline)}
+        if kind == 'Cancel':
+            payload['operation_id'] = uuid.uuid4().hex
+        with self._transport_scope(deadline):
+            self._begin_stop_until(kind, payload, deadline=deadline)
+
+    def finish_stop(self, *, deadline: float, progress=None) -> None:
+        if self._stop_pending is None or self._cleanup_completed:
+            return
+        with self._transport_scope(deadline):
+            self._finish_stop_until(self._stop_pending, deadline=deadline, progress=progress)
+
+    def _finish_stop_result(self, pending):
+        if pending.get('failure') is not None:
+            raise pending['failure']
+        result = pending['result']
+        if not pending.get('observations_accepted'):
+            self._accept_final_observations(result)
+            pending['observations_accepted'] = True
+        if 'error' in result:
+            from demiflow.execution.contracts.dataflow_failures import restore_failure
+            pending['failure'] = restore_failure(result['error'])
+            self._finish_control_frame(result)
+            pending['result'] = pending['future'] = None
+            raise pending['failure']
+        self._record_transport_close(result.get('receipt'))
+        self._cleanup_completed = True
+        self._stopped_business = None
+        self._finish_control_frame(result)
+        pending['result'] = pending['future'] = None
+
+    def drain(self, *, deadline_ms: int, progress=None) -> None:
+        deadline = _startup_deadline(deadline_ms)
+        self.begin_stop(reason='execution_close', cancel=False, deadline=deadline)
+        self.finish_stop(deadline=deadline, progress=progress)
 
     def cancel(self, reason: str, *, deadline_ms: int, progress=None) -> None:
-        try:
-            self._send_k3("Cancel", {"operation_id": uuid.uuid4().hex, "reason": reason},
-                          timeout_ms=deadline_ms, progress=progress)
-        except DataflowError:
-            pass
+        deadline = _startup_deadline(deadline_ms)
+        self.begin_stop(reason=reason, cancel=True, deadline=deadline)
+        self.finish_stop(deadline=deadline, progress=progress)
 
     def closed(self) -> bool:
         if self._scope_id is None:
@@ -1035,6 +1137,8 @@ class LocalHostEndpoint(_EndpointBase):
                     response = message
                 elif message.get('type') == 'worker_event':
                     self._early_event(self._event_from_control_frame(message))
+                elif self._capture_stop_reply(message):
+                    continue
                 elif message.get('kind') in ('Register', 'Ready', 'Heartbeat'):
                     self._model.handle(message, now_ms=int(time.time() * 1000))
                     self._finish_control_frame(message)
@@ -1058,6 +1162,7 @@ class LocalHostEndpoint(_EndpointBase):
         deadline = _startup_deadline(deadline_ms)
         if self._assignment != assignment:
             raise DataflowError("FENCED", "worker assignment was not staged before allocation")
+        self._running_allocation(assignment)
         _, grant, manifest_ref = self._build_launch(assignment, deadline=deadline)
         self._open_process_control(deadline=deadline)
         run = self._services.action.context
@@ -1143,9 +1248,81 @@ class LocalHostEndpoint(_EndpointBase):
 
         select.select([self._sock], [], [], min(.05, remaining))
 
+    def _prepare_stop_control(self, *, deadline):
+        if self._sock is None:
+            if self._allocation_id not in self._connector.driver_socks:
+                return False
+            self._open_process_control(deadline=deadline)
+        return True
+
+    def _begin_stop_until(self, kind, payload, *, deadline):
+        if not self._prepare_stop_control(deadline=deadline):
+            return
+        payload = dict(payload, deadline_ms=min(payload['deadline_ms'], _startup_remaining(deadline)))
+        envelope = self._k3_envelope(kind, payload)
+        # Publish ownership before send: a partial write has an unknown outcome
+        # and must never be replaced by a second command on the same stream.
+        self._stop_pending = {'envelope': envelope, 'result': None, 'future': None}
+        self._write_process_control(envelope, deadline=deadline)
+
+    def _capture_stop_reply(self, message):
+        correlation = message.get('response_to')
+        pending = self._stop_pending
+        if pending is not None and correlation == pending['envelope']['operation_id']:
+            if pending['result'] is not None:
+                if pending['result'] != message:
+                    raise DataflowError('FENCED', 'Original stop returned conflicting receipts')
+                self._finish_control_frame(message)
+            elif pending.get('failure') is not None or self._cleanup_completed:
+                self._finish_control_frame(message)
+            else:
+                pending['result'] = message
+            return True
+        if correlation is not None and correlation in self._late_k3:
+            # The original startup already failed. A late response settles its
+            # receive ownership; it cannot authorize a later activation step.
+            self._late_k3.remove(correlation)
+            self._finish_control_frame(message)
+            return True
+        return False
+
+    def _finish_stop_until(self, pending, *, deadline, progress=None):
+        while pending['result'] is None and pending.get('failure') is None:
+            _startup_remaining(deadline)
+            self.deliver_pending_journal_replies()
+            if progress is not None:
+                progress(self, deadline)
+            messages = self._read_control(max_messages=self._services.bounds.max_pending_events,
+                                           deadline=deadline)
+            if messages is None:
+                raise DataflowError('UNKNOWN_EFFECT', 'Worker closed before its original stop receipt')
+            for message in messages:
+                if self._capture_stop_reply(message):
+                    continue
+                if message.get('type') == 'worker_event':
+                    self._early_event(self._event_from_control_frame(message))
+                elif message.get('kind') in ('Register', 'Ready', 'Heartbeat') and self._model is not None:
+                    self._model.handle(message, now_ms=int(time.time() * 1000))
+                    self._finish_control_frame(message)
+                else:
+                    raise DataflowError('FENCED', 'Stop read received an unrelated control response')
+            if not messages:
+                self._wait_for_process_control(max(0, deadline - time.monotonic()))
+        if progress is not None:
+            progress(self, deadline)
+        self._finish_stop_result(pending)
+
+    def poll_received(self, *, max_events, deadline_ms):
+        if self._stop_pending is not None and not self._cleanup_completed:
+            # The normal pump is the sole reader; it stores a stop receipt with
+            # its original owner and can still return siblings' journal calls.
+            return self.poll(max_events=max_events, deadline_ms=deadline_ms)
+        return super().poll_received(max_events=max_events, deadline_ms=deadline_ms)
+
     def _send_k3_until(self, kind: str, payload: dict, *, deadline, progress=None) -> dict:
         self.flush_business()
         envelope = self._k3_envelope(kind, payload)
+        self._late_k3.add(envelope['operation_id'])
         self._write_process_control(envelope, deadline=deadline)
         while True:
             remaining = deadline - time.monotonic()
@@ -1169,6 +1346,7 @@ class LocalHostEndpoint(_EndpointBase):
                 if message is not response:
                     self._finish_control_frame(message)
             if response is not None:
+                self._late_k3.discard(envelope['operation_id'])
                 if progress is not None:
                     progress(self, deadline)
                 self._accept_final_observations(response)
@@ -1194,6 +1372,8 @@ class LocalHostEndpoint(_EndpointBase):
             if frames is None:
                 raise DataflowError("UNKNOWN_EFFECT", "worker connection closed during execution")
             for frame in frames:
+                if self._capture_stop_reply(frame):
+                    continue
                 if frame.get("type") == "worker_event":
                     events.append(self._event_from_control_frame(frame))
                 elif "error" in frame:
@@ -1210,6 +1390,10 @@ class LocalHostEndpoint(_EndpointBase):
 
 class NativeHostEndpoint(LocalHostEndpoint):
     """Use the same process Worker through an authenticated host session."""
+
+    def _prepare_stop_control(self, *, deadline):
+        self._open_process_control(deadline=deadline)
+        return True
 
     def _transport_exit_observation(self, *, deadline):
         prepared, session = self._provider._allocation(self._allocation_id)
@@ -1253,7 +1437,16 @@ class NativeHostEndpoint(LocalHostEndpoint):
         _startup_remaining(deadline)
         run = self._services.action.context
         deployment, host, host_boot = self._connector.original_host(self._lease.host_id)
-        run._native_worker_deployment.authorize_host_launch(run, host, store_id=self._services.store.store_id)
+        from .pipeline_deployment import PipelineWorkerDeployment
+        from .native_deployment import NativeWorkerDeployment
+        original = run.worker_host
+        control = original.control
+        if type(control) is PipelineWorkerDeployment:
+            control = control.native
+        if (original.provider != 'native_remote' or original.execution_binding != run.execution_binding
+                or type(control) is not NativeWorkerDeployment or control.reference != deployment):
+            raise DataflowError('FENCED', 'Native launch differs from the original admitted host')
+        control.authorize_host_launch(run, host, store_id=self._services.store.store_id)
         run.journal.bind_source(run.fence, allocation_binding_name(self._allocation_id), {
             'schema': 'demiflow.native-allocation-binding.v1',
             'deployment': deployment, 'host_id': host, 'host_boot': host_boot,

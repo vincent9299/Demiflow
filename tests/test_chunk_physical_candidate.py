@@ -157,9 +157,13 @@ def test_solver_counts_each_domain_once_and_preserves_original_disk_ceiling():
         solve_residency((first, second), (chunked,), **dict(kwargs, chunk_policies={}))
 
 
-def test_public_graph_candidate_reuses_real_owner_bounds_and_sealed_loader(tmp_path):
+def test_public_graph_candidate_reuses_real_owner_bounds_and_sealed_loader(tmp_path, monkeypatch):
     from demiflow.execution.seal.plan import load_sealed_dataflow, load_worker_programs, PHYSICAL_MEDIA
     from demiflow.execution.compiler_support.capabilities import chunk_requirements
+    from demiflow.planning import dataflow_chunks
+    # This seam explicitly compares a whole seed with its independently proved
+    # chunk. Production may now select the chunk even for a single live phase.
+    monkeypatch.setattr(dataflow_chunks, 'prefer_chunk_candidate', lambda *args: False)
     with prepared(tmp_path, data.range(8).select_columns(['id']), limits=LIMITS,
                   options={'default_partitions': 1}) as execution:
         original, graph = execution._physical, execution._graph

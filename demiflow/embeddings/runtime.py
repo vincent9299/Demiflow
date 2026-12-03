@@ -69,6 +69,7 @@ class EmbeddingActor:
         self._document_reader = None
         self._native_recovery = None
         self._journal_binding = None
+        self._close_task = None
 
 
     @property
@@ -85,6 +86,7 @@ class EmbeddingActor:
         if self._started:
             raise RuntimeError('Embedding node is already executing another action')
         self._started = True
+        self._close_task = None
         if self._request_sender is not None:
             await self._request_sender.start()
             self.request_gate = self._request_sender.adaptive_gate() or self.request_gate
@@ -347,42 +349,84 @@ class EmbeddingActor:
         return output
 
     async def aclose(self):
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_resources())
+        task, cancelled = self._close_task, None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = cancelled or error
+            except BaseException:
+                break
+        try:
+            task.result()
+        except BaseException:
+            if self._close_task is task:
+                self._close_task = None
+            raise
+        if cancelled is not None:
+            raise cancelled
+
+    async def _close_resources(self):
         record_failure = await drain_records(self._journal)
         errors = [] if record_failure is None else [record_failure]
         if self._native_recovery is not None:
             # Drain in-flight native effects first. A timeout propagates without
             # closing the still-used client/journal or clearing inflight.
             await self._native_recovery.drain(timeout_s=self.cancel_drain_timeout_s)
-        for resource in (self._client, self._owner):
+        for name in ('_client', '_owner'):
+            resource = getattr(self, name)
             if resource is not None:
                 try:
                     await resource.aclose()
-                except Exception as error:
+                except BaseException as error:
                     errors.append(error)
+                else:
+                    setattr(self, name, None)
         if not errors and self._request_sender is not None:
             try:
                 await self._request_sender.close()
-            except Exception as error:
+            except BaseException as error:
                 errors.append(error)
-        if self._pool is not None:
+            else:
+                self._request_sender = None
+        pools = ('_pool', '_prepare_pool', '_response_pool')
+        drained = True
+        for name in pools:
+            pool = getattr(self, name)
+            if pool is None:
+                continue
             try:
-                for pool in (self._pool, self._prepare_pool, self._response_pool):
-                    await pool.drain()
-                if self._journal is not None:
-                    await self._io(self._journal.close)
-            except Exception as error:
+                await pool.drain()
+            except BaseException as error:
+                drained = False
                 errors.append(error)
-            finally:
-                for pool in (self._pool, self._prepare_pool, self._response_pool):
+        if drained and self._journal is not None:
+            try:
+                await self._io(self._journal.close)
+            except BaseException as error:
+                errors.append(error)
+            else:
+                self._journal = None
+        if drained and self._journal is None:
+            for name in pools:
+                pool = getattr(self, name)
+                if pool is None:
+                    continue
+                try:
                     await pool.aclose()
-        self._client = self._owner = self._journal = self._pool = self._prepare_pool = None
-        self._response_pool = None
-        if self._document_reader is not None:
-            self._document_reader.clear()
-        self._document_reader = None
-        self._started = False
+                except BaseException as error:
+                    errors.append(error)
+                else:
+                    setattr(self, name, None)
+        if not errors:
+            if self._document_reader is not None:
+                self._document_reader.clear()
+            self._document_reader = None
+            self._started = False
         if errors:
-            raise ExceptionGroup('Embedding resource cleanup failed', errors)
+            raise BaseExceptionGroup('Embedding resource cleanup failed', errors)
 
     def snapshot_state(self):
         # Semantic progress lives in the optional journal; pools/client/locks are
