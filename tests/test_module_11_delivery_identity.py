@@ -241,6 +241,86 @@ def test_confirmed_producer_can_retire_in_later_consumer_cut_without_old_strong_
     assert not exchange._parked and not exchange._park_proofs and not exchange._credited
 
 
+@pytest.mark.parametrize('exit_before_redelivery', [True, False])
+def test_original_physical_exit_skips_old_ack_but_keeps_confirmed_park_custody(
+        original, monkeypatch, exit_before_redelivery):
+    exchange, spec, store, producer, consumer = original
+    payload = payload_for(store, spec)
+    key, first, second = payload['delivery_id'], identity('producer-cut'), identity('consumer-cut')
+    root = transfer_from_document(payload['block']).artifact
+    route(original, payload, parking=True, target=False)
+    exchange.prove_parked(first, 'p', {'durable_deliveries': {key: payload}})
+    exchange.committed_parked(confirmed_image(original, first, root))
+    original_owner = producer.logical_worker_identity
+    receipt = deepcopy(exchange._park_proofs[key]['producer'])
+    exited = [exit_before_redelivery]
+    monkeypatch.setattr(producer, 'closed', lambda: exited[0], raising=False)
+    producer.fail = 'ack'
+    assert list(exchange.redeliver_parked({'c': consumer})) == [consumer]
+    exited[0] = True
+    ack(original, key)
+    assert producer.sent == [] and key not in exchange._credited
+    assert exchange._park_proofs[key] == dict(producer_owner=original_owner,
+        consumer_owner=consumer.logical_worker_identity, producer=receipt, producer_exited=True)
+    assert key in exchange.parked_snapshot()
+    exchange.return_parked_credit(producer, ('p',))
+    assert producer.sent == []
+    # A later image without the consumer's exact frontier cannot release it.
+    later = replace(confirmed_image(original, second, root), material_roots=())
+    exchange.committed_parked(later)
+    assert key in exchange.parked_snapshot()
+    exchange.prove_parked(second, 'c', {'consumed_deliveries': {key: spec.channel_id}})
+    release = store.release
+    monkeypatch.setattr(store, 'release', lambda *a, **k: (_ for _ in ()).throw(OSError('release failed')))
+    with pytest.raises(OSError, match='release failed'):
+        exchange.committed_parked(later)
+    assert key in exchange.parked_snapshot()
+    monkeypatch.setattr(store, 'release', release)
+    exchange.committed_parked(later)
+    assert not exchange._parked and not exchange._park_proofs and not exchange._credited
+
+
+def test_lost_socket_does_not_prove_park_producer_exit(original, monkeypatch):
+    exchange, spec, store, producer, _ = original
+    payload = payload_for(store, spec)
+    route(original, payload, parking=True)
+    monkeypatch.setattr(producer, 'closed', lambda: False, raising=False)
+    producer.fail = 'ack'
+    with pytest.raises(ConnectionError):
+        ack(original, payload['delivery_id'])
+    assert not exchange._park_proofs[payload['delivery_id']]['producer_exited']
+    assert payload['delivery_id'] in exchange._inflight
+    assert payload['delivery_id'] not in exchange._credited
+
+
+def test_park_exit_cannot_be_proved_by_a_different_physical_birth(original, monkeypatch):
+    exchange, spec, store, producer, consumer = original
+    payload = payload_for(store, spec)
+    route(original, payload, parking=True, target=False)
+    producer.logical_worker_identity = (('replacement-allocation', 'replacement-boot'),
+                                        producer.logical_worker_identity[1])
+    monkeypatch.setattr(producer, 'closed', lambda: True, raising=False)
+    with pytest.raises(DataflowError, match='original physical producer'):
+        list(exchange.redeliver_parked({'c': consumer}))
+    assert not exchange._park_proofs[payload['delivery_id']]['producer_exited']
+    assert producer.sent == consumer.sent == []
+
+
+def test_live_park_exit_fact_is_not_copied_into_cold_restore(original, monkeypatch):
+    exchange, spec, store, producer, consumer = original
+    payload = payload_for(store, spec)
+    route(original, payload, parking=True, target=False)
+    exchange.prove_parked(identity('producer-cut'), 'p',
+                         {'durable_deliveries': {payload['delivery_id']: payload}})
+    monkeypatch.setattr(producer, 'closed', lambda: True, raising=False)
+    list(exchange.redeliver_parked({'c': consumer}))
+    assert exchange._park_proofs[payload['delivery_id']]['producer_exited']
+    target = DeliveryExchange(bounds=store._bounds, physical=exchange._physical, store=store)
+    target.restore_parked_channels(dict(deliveries=exchange.parked_snapshot(), edge_eoi=[], satisfied_inputs=[]))
+    assert not target._park_proofs and not target._credited
+    assert not target._park_producer_exited(payload['delivery_id'], None)
+
+
 def test_abandoned_candidate_does_not_pin_producer_proof_to_uncommitted_cut(original):
     exchange, spec, store, _, _ = original
     payload = payload_for(store, spec)
