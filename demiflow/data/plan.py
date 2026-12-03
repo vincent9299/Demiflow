@@ -386,10 +386,36 @@ class PredictOp(LogicalOp):
 class WriteOp(LogicalOp):
     target: object
     mode: str
-    commit_scope: str
-    request_policy: str | None
+    on: tuple[str, ...] = ()
+    when_not_matched: str = 'error'
+    native_options: NativeOptions | None = None
+    request_policy: str | None = None
     when: object | None = None
     output_ref: str | None = None
+
+    def __post_init__(self):
+        from .batch_options import validate_request_policy
+        from .native_options import validate_stream_native_options
+
+        if type(self.mode) is not str or self.mode not in {'create', 'append', 'overwrite', 'merge'}:
+            raise ValueError('unsupported Dataset.write mode')
+        if (type(self.on) is not tuple or any(type(name) is not str or not name for name in self.on)
+                or len(set(self.on)) != len(self.on)):
+            raise ValueError('Dataset.write on requires distinct nonempty column names')
+        if (type(self.when_not_matched) is not str
+                or self.when_not_matched not in {'error', 'ignore', 'insert'}):
+            raise ValueError('Dataset.write when_not_matched must be error, ignore or insert')
+        if self.mode == 'merge':
+            if not self.on:
+                raise ValueError('Dataset.write merge requires explicit matching columns: on')
+        elif self.on or self.when_not_matched != 'error':
+            raise ValueError('Dataset.write matching options require mode=merge')
+        validate_request_policy(self.request_policy)
+        validate_stream_native_options(self.native_options)
+        if self.when is not None and not callable(self.when):
+            raise TypeError('Dataset.write when must be a callable predicate')
+        if self.output_ref is not None and (type(self.output_ref) is not str or not self.output_ref):
+            raise ValueError('Dataset.write output_ref must be a nonempty field name')
 
 
 @dataclass(frozen=True)
