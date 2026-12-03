@@ -13,6 +13,7 @@ from demiflow.execution.contracts.execution_shares import (
     decode_execution_share_payload, decode_execution_share_reply,
     encode_execution_share_payload, encode_execution_share_reply, execution_cohort_id,
     decode_worker_execution_share_notice, encode_worker_execution_share_notice,
+    SourceWindowGrant, SourceWindowUsage, decode_source_window_grant, encode_source_window_grant,
 )
 from demiflow.execution.contracts.request_shares import ShareWait, RequestShareReturn, request_control_value
 from test_runtime_v3_c import bounds, make, sha
