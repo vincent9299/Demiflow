@@ -9,16 +9,22 @@ def test_original_block_failure_reports_consumed_prefix_without_admission(tmp_pa
     monkeypatch.setattr('demiflow.execution.worker.delivery_blocks.monotonic', lambda: 0.)
     with worker_env(tmp_path, rows=[{'x': n} for n in range(4)], queue_depth=4) as env:
         producer, consumer = env.make(), env.make('transform')
+        from demiflow.execution.contracts.execution_shares import SourceWindowGrant, encode_source_window_grant
         _start(producer.worker)
-        _start(consumer.worker)
         limits = env.execution._action.context.limits
-        _send(producer.worker, {'kind': 'resume', 'source_credit': {
-            'rows': 4, 'bytes': limits['checkpoint_unconfirmed_bytes']}})
-        for _ in range(4):
+        _send(producer.worker, {'kind': 'resume', 'source_credit': encode_source_window_grant(
+            SourceWindowGrant('1', 4, limits['checkpoint_unconfirmed_bytes']),
+            bounds=producer.worker.assignment.bounds)})
+        _start(consumer.worker)
+        command = None
+        for _ in range(16):
             producer.worker.step(max_records=1, deadline_ms=50)
-        commands = [dict(thaw_record_value(event.payload), kind='data')
-                    for event in _events(producer) if event.kind == 'data']
-        command = next(value for value in commands if value['block']['row_count'] > 1)
+            commands = [dict(thaw_record_value(event.payload), kind='data')
+                        for event in _events(producer) if event.kind == 'data']
+            command = next((value for value in commands if value['block']['row_count'] > 1), None)
+            if command is not None:
+                break
+        assert command is not None, 'original source never flushed its multi-row block'
         runner = consumer.worker._runner
         original, accepted = runner._push, []
         primary = ValueError('second original callback failed')

@@ -92,6 +92,7 @@ class WorkerGraphRunner:
         self._idle_sent = False
         self._done_sent = False
         self._finished = set()
+        self._active_outputs = {}
         self._track_input_progress = getattr(executor.assignment, 'track_input_progress', False)
         self._metrics = {occ: ({'rows_input': 0, 'rows_output': 0} if self._track_input_progress else {'rows_output': 0})
                          for occ in executor._node_specs}
@@ -1913,37 +1914,60 @@ class WorkerGraphRunner:
             maximum = self._direct_collection[1]
             raise ValueError(f'Dataset contains more than the take_all limit of {maximum} rows')
 
-        self._metrics[occurrence]['rows_output'] = self._next_metric(occurrence, 'rows_output', 1)
-        self._dirty_metrics.add(occurrence)
-        for edge in self._outgoing.get(occurrence, ()):
-            if edge.edge_id in self._closed_outputs:
-                continue
-            if edge.consumer in self.e._node_specs:
-                self._push(edge.consumer, edge.input_port, record)
-                continue
-            spec = self._exchange[edge.edge_id]
-            if self._work_binding is not None and self._work_binding[0].chunk is not None:
-                if self._chunk_output is None or spec != self._chunk_output.spec:
-                    raise DataflowError('FENCED', 'Chunk output differs from its original sealed edge')
-                self._chunk_output.append(record)
-                continue
-            routed_input = record
-            if spec.routing in ('hash', 'target') and record.inline is None:
-                from demiflow.execution.contracts.dataflow import clone_record
-                from demiflow.execution.storage.streams import materialize_row as _materialize_row
-                from demiflow.execution.contracts.record_codec import row_bytes as _row_bytes
-                row = _materialize_row(record, store=self.services.store, bounds=self.services.bounds, assignment=getattr(self.services, 'assignment', None))
-                routed_input = clone_record(record, inline=row, payload_ref=None,
-                    encoded_bytes=_row_bytes(row, max_bytes=self.bounds.max_row_bytes))
-            route_sequence = self.e._channels.routing.values().get(spec.channel_id, 0)
-            routes, raw = self._frame_call(_route_record_document, routed_input, spec=spec,
-                state=self.e._channels.routing, bounds=self.bounds, producer_partition=self.partition,
-                encode=False)
-            for routed in routes:
-                from demiflow.execution.contracts.recovery_contract import identity
-                self._publish(routed.record, edge=edge, spec=spec, target=routed.reader_id,
-                              delivery=identity(["producer-delivery-v3", self.partition, routed.delivery_id]),
-                              route_sequence=route_sequence, validated_raw=raw)
+        # Check the bounded counter before any effect, but publish progress
+        # only once every original output edge has accepted this record.
+        following = self._next_metric(occurrence, 'rows_output', 1)
+        active = getattr(self, '_active_outputs', None)
+        if active is None:
+            active = self._active_outputs = {}
+        if occurrence in active:
+            raise DataflowError('INVALID_CONTRACT', 'A DAG output cannot reenter its own producer')
+        # Local demand may recursively finish this producer while its record
+        # is still crossing another edge. Keep only bounded control flags;
+        # the original business stack retains the actual record.
+        pending = active[occurrence] = [False, False]
+        self._frame_metadata_bytes = None
+        try:
+            for edge in self._outgoing.get(occurrence, ()):
+                if edge.edge_id in self._closed_outputs:
+                    continue
+                if edge.consumer in self.e._node_specs:
+                    self._push(edge.consumer, edge.input_port, record)
+                    continue
+                spec = self._exchange[edge.edge_id]
+                if self._work_binding is not None and self._work_binding[0].chunk is not None:
+                    if self._chunk_output is None or spec != self._chunk_output.spec:
+                        raise DataflowError('FENCED', 'Chunk output differs from its original sealed edge')
+                    self._chunk_output.append(record)
+                    continue
+                routed_input = record
+                if spec.routing in ('hash', 'target') and record.inline is None:
+                    from demiflow.execution.contracts.dataflow import clone_record
+                    from demiflow.execution.storage.streams import materialize_row as _materialize_row
+                    from demiflow.execution.contracts.record_codec import row_bytes as _row_bytes
+                    row = _materialize_row(record, store=self.services.store, bounds=self.services.bounds, assignment=getattr(self.services, 'assignment', None))
+                    routed_input = clone_record(record, inline=row, payload_ref=None,
+                        encoded_bytes=_row_bytes(row, max_bytes=self.bounds.max_row_bytes))
+                route_sequence = self.e._channels.routing.values().get(spec.channel_id, 0)
+                routes, raw = self._frame_call(_route_record_document, routed_input, spec=spec,
+                    state=self.e._channels.routing, bounds=self.bounds, producer_partition=self.partition,
+                    encode=False)
+                for routed in routes:
+                    from demiflow.execution.contracts.recovery_contract import identity
+                    self._publish(routed.record, edge=edge, spec=spec, target=routed.reader_id,
+                                  delivery=identity(["producer-delivery-v3", self.partition, routed.delivery_id]),
+                                  route_sequence=route_sequence, validated_raw=raw)
+            self._metrics[occurrence]['rows_output'] = following
+            self._dirty_metrics.add(occurrence)
+        finally:
+            del active[occurrence]
+            self._frame_metadata_bytes = None
+        # Failure exits above: neither a completed counter nor deferred EOF
+        # escapes, and an already accepted fanout branch is never retried.
+        if pending[0]:
+            self._finish_node(occurrence)
+        if pending[1]:
+            self._close_inputs(occurrence)
 
     def _retained_kernel_bytes(self):
         if len(self.e._kernels) <= 1:
@@ -1998,6 +2022,9 @@ class WorkerGraphRunner:
                 return cached
             retained = 0
             from demiflow.execution.contracts.record_codec import metadata_bytes
+            active_outputs = getattr(self, '_active_outputs', None)
+            if active_outputs:
+                retained += metadata_bytes(active_outputs)
             source_window = getattr(self, '_source_window', None)
             if source_window is not None:
                 retained += source_window.retained_bytes
@@ -3111,6 +3138,11 @@ class WorkerGraphRunner:
             self._close_inputs(occ)
 
     def _close_inputs(self, occurrence):
+        active = getattr(self, '_active_outputs', {}).get(occurrence)
+        if active is not None:
+            active[1] = True
+            self._frame_metadata_bytes = None
+            return
         # Satisfied downstream demand can stop a finite result iterator just
         # after its yield. The finished node will never be stepped again, but
         # its suspended generator still owns the real fold/native resources.
@@ -3400,6 +3432,11 @@ class WorkerGraphRunner:
                 return processed
 
     def _finish_node(self, occurrence):
+        active = getattr(self, '_active_outputs', {}).get(occurrence)
+        if active is not None:
+            active[0] = True
+            self._frame_metadata_bytes = None
+            return
         if occurrence in self._finished:
             return
         self._dirty_metrics.add(occurrence)
