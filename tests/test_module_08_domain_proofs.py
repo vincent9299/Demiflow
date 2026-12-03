@@ -9,6 +9,43 @@ from demiflow.execution.hosts import domain_probe
 from test_runtime_v3_artifact_accounting import consumed, store_fixture
 
 
+def test_driver_reuses_durable_original_host_fact_after_unknown_record_reply(tmp_path):
+    from dataclasses import replace
+    from demiflow.execution.action_driver.services import _domain_proof_callbacks
+    from demiflow.execution.hosts.configuration import driver_hosts
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    with store_fixture(tmp_path) as (run, store, port):
+        policy, _ = resolve_runtime_policy({}, run.limits, provider='local')
+        deadline = time.monotonic() + 10
+        read, record = _domain_proof_callbacks(port._action, store, store._bounds, deadline=deadline)
+        recorded = []
+        def lost(host, challenge, proof):
+            record(host, challenge, proof)
+            recorded.append((host, challenge, proof))
+            raise DataflowError('UNKNOWN_EFFECT', 'Original proof record reply lost')
+        with pytest.raises(DataflowError, match='reply lost'):
+            driver_hosts(port._action, policy, store, store._bounds,
+                         deadline_ms=int((deadline-time.monotonic())*1000),
+                         read_domain_proof=read, record_domain_proof=lost)
+        host, challenge, proof = recorded[0]
+        assert read(host) == (challenge, proof) and consumed(run) == 32
+        hosts = driver_hosts(port._action, policy, store, store._bounds,
+            deadline_ms=int((deadline-time.monotonic())*1000), read_domain_proof=read,
+            record_domain_proof=record)
+        assert len(hosts) == 1 and read(hosts[0]) == (challenge, proof)
+        assert consumed(run) == 32 and not store._preparing_host_challenges
+        assert not list(store._staging.iterdir())
+        def wrong_root(host):
+            ref, original = read(host)
+            return ref, replace(original, namespace_digest='f' * 64)
+        with pytest.raises(DataflowError, match='host, root or challenge'):
+            driver_hosts(port._action, policy, store, store._bounds,
+                deadline_ms=int((deadline-time.monotonic())*1000), read_domain_proof=wrong_root,
+                record_domain_proof=record)
+        assert consumed(run) == 32 and not list(store._staging.iterdir())
+        store.close()
+
+
 def test_local_domain_write_uses_actual_original_grant_and_settles(tmp_path):
     with store_fixture(tmp_path) as (run, store, _):
         challenge = store.put(iter([bytes(range(32))]), max_bytes=32,
