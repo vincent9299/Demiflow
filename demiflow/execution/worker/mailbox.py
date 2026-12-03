@@ -151,6 +151,7 @@ class ControlMailbox:
         False transfers no responsibility: the original bounded sender must
         retain the event's facts and retry from its existing service thread.
         """
+        _wire_digest(event, 'WorkerEvent', self._bounds)
         with self._condition:
             if self._closed:
                 raise DataflowError('CANCELLED', 'control mailbox closed')
