@@ -676,6 +676,8 @@ def capture_snapshot(runner, command, *, deadline):
         raise DataflowError('CAPACITY_PENDING', 'Capture awaits original delivery row iterator')
     if getattr(runner, '_active_kernel', None) is not None:
         raise DataflowError('CAPACITY_PENDING', 'Capture awaits original kernel output iterator')
+    if getattr(runner, '_active_source', None) is not None:
+        raise DataflowError('CAPACITY_PENDING', 'Capture awaits original source output handoff')
     if getattr(runner, '_active_graph', None) is not None:
         raise DataflowError('CAPACITY_PENDING', 'Capture awaits original graph call stack')
     close_capture_cleanup_roots(runner)
