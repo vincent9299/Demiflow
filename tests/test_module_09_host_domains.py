@@ -39,8 +39,11 @@ def test_launch_preserves_exact_domain_tuple_and_original_peer_address(tmp_path,
     config = dict(assignment=original, transport=NS(store=store), store_id=store.store_id,
                   reclamation_binding=None, cache=str(tmp_path / 'cache'),
                   host_id=original.lease.host_id, source_domains=domains)
+    retained = []
     with pytest.raises(StopConstruction):
-        runtime._build_v3_executor(config, control=None, peer_bind_host='127.0.0.8')
+        runtime._build_v3_executor(config, control=None, peer_bind_host='127.0.0.8',
+            retain_build=retained.append, retain_executor=retained.append)
+    assert len(retained) == 1 and not retained[0].assembling and not retained[0].pending
     assert observed[0][0] is original
     assert observed[0][1]['host_source_domains'] == tuple(domains)
     assert observed[0][1]['peer_bind_host'] == '127.0.0.8'

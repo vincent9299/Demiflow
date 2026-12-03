@@ -121,3 +121,21 @@ def test_successful_original_build_transfers_services_and_cache_to_actual_execut
             assert not cache.exists()
         finally:
             host.close()
+
+
+@pytest.mark.parametrize('missing', ['build', 'executor', 'both'])
+def test_direct_build_cannot_acquire_resources_without_original_host_owners(tmp_path, monkeypatch, missing):
+    from test_runtime_v3_b import worker_env
+    with worker_env(tmp_path / 'run') as env:
+        item = env.make(load=False)
+        cache = tmp_path / 'unopened-cache'
+        host = host_for(item, cache)
+        observed = []
+        monkeypatch.setattr(runtime, 'make_runtime_services',
+            lambda *a, **kw: pytest.fail('unowned physical service creation'))
+        with pytest.raises(DataflowError, match='original host cleanup owners'):
+            runtime._build_v3_executor(host._v3_config, control=host._control,
+                peer_bind_host=host._peer_bind_host,
+                retain_build=None if missing in ('build', 'both') else observed.append,
+                retain_executor=None if missing in ('executor', 'both') else observed.append)
+        assert not observed and not cache.exists()

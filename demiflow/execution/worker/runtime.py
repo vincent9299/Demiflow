@@ -137,9 +137,11 @@ def _build_v3_executor(config, *, control, peer_bind_host, retain_executor=None,
     if type(domains) is not list:
         raise DataflowError('INVALID_CONTRACT', 'Worker launch requires explicit source domains')
     domains = _validate_host_source_domains(tuple(domains), bounds=assignment.bounds)
+    if not callable(retain_build) or not callable(retain_executor):
+        raise DataflowError('INVALID_CONTRACT',
+                            'Physical executor assembly requires its original host cleanup owners')
     owner = _WorkerBuildOwner()
-    if retain_build is not None:
-        retain_build(owner)
+    retain_build(owner)
     try:
         cache_value = config.get('cache')
         if cache_value is None:
@@ -156,8 +158,7 @@ def _build_v3_executor(config, *, control, peer_bind_host, retain_executor=None,
             from demiflow.execution.worker.mailbox import ControlMailbox
             mailbox = ControlMailbox(bounds=services.bounds, check_stop=services.check_stop)
         executor = DataflowWorkerExecutor(services=services, mailbox=mailbox)
-        if retain_executor is not None:
-            retain_executor(executor)
+        retain_executor(executor)
         owner.transfer_to(executor)
         executor.load(assignment)
         return executor
