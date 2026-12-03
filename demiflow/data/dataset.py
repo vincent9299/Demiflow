@@ -1199,7 +1199,7 @@ class Dataset:
     def drop_columns(
         self, cols: str | Sequence[str],
     ) -> "Dataset":
-        """Append a lazy transform that removes the named columns and fails if a column is absent."""
+        """Append a lazy transform that removes present named columns."""
         columns = (cols,) if isinstance(cols, str) else tuple(cols)
         if any(not isinstance(column, str) or not column for column in columns):
             raise ValueError("Dataset.drop_columns requires non-empty column names")

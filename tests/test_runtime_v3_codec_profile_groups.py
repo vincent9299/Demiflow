@@ -6,10 +6,8 @@ import pytest
 from demiflow import data
 from demiflow.data.native_options import NativeOptions
 from demiflow.data.plan import CallableSpec, LogicalPlan, MapOp
-from demiflow.execution.contracts.dataflow import ActionRequest
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.executors.dataflow_api import _CompileContext
-from demiflow.execution.pipeline.run_context import RunAction
 from demiflow.planning.dataflow_compile import lower_action
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 
@@ -22,9 +20,8 @@ def _driver_splits(snapshots):
 
 
 def request(dataset):
-    return ActionRequest(kind='take_all', source=dataset._source, plan=dataset._plan,
-        arguments={'max_rows': 128, 'max_bytes': 1 << 20}, sink=None, programs=(), provider='local',
-        action=RunAction(_CompileContext(), 'codec-components', {}))
+    return CompileAction(kind='take_all', source=dataset._source, plan=dataset._plan,
+        arguments={'max_rows': 128, 'max_bytes': 1 << 20}, action_id='codec-components')
 
 
 def physical(graph, policy, bounds):
@@ -41,7 +38,7 @@ def test_original_payload_bounds_and_measured_terminal_stay_within_each_admitted
     policy,bounds=resolve_runtime_policy({}, {'memory_bytes':memory*1024,
         'max_row_bytes':row*1024,'max_batch_bytes':batch*1024}, provider='local')
     action=request(data.from_items([{'value':1}]))
-    graph = lower_action(action, bounds=bounds).graph
+    graph = lower_action(action, bounds=bounds, inputs=CompileInputs()).graph
     selected = physical(graph, policy, bounds)
     assert selected.bounds == bounds
     control=min(bounds.max_control_bytes,bounds.max_resident_bytes//8)
@@ -70,7 +67,7 @@ def test_finite_boundary_does_not_charge_all_phases_or_activate_generator():
     dataset=data.from_iter(forbidden_source).limit(2).sort('n').sort('n')
     policy,bounds=resolve_runtime_policy({}, {'memory_bytes':80*1024,'max_row_bytes':8*1024,
         'max_batch_bytes':16*1024,'max_state_bytes':128*1024}, provider='local')
-    graph=lower_action(request(dataset),bounds=bounds).graph
+    graph=lower_action(request(dataset),bounds=bounds, inputs=CompileInputs()).graph
     selected = physical(graph, policy, bounds)
     stages = {s.stage_id: s for s in selected.stages}
     assert len(selected.residency.simultaneous_groups) >= 2
@@ -87,11 +84,11 @@ def test_explicit_worker_memory_and_too_small_state_are_never_increased_or_redis
     action=replace(request(dataset),plan=LogicalPlan((operation,)))
     _,bounds=resolve_runtime_policy({}, {'memory_bytes':192*1024,'max_row_bytes':8*1024,
         'max_batch_bytes':32*1024}, provider='local')
-    graph=lower_action(action,bounds=bounds).graph
+    graph=lower_action(action,bounds=bounds, inputs=CompileInputs()).graph
     kernel=next(n.kernel for n in graph.nodes if n.kind=='transform')
     assert kernel.profile.requests['memory_bytes']==128*1024
     with pytest.raises(DataflowError,match='terminal state budget'):
-        lower_action(action,bounds=replace(bounds,max_state_bytes=3071))
+        lower_action(action,bounds=replace(bounds,max_state_bytes=3071), inputs=CompileInputs())
 
 
 def test_optional_codec_slack_preserves_placeable_multi_host_group():
@@ -104,7 +101,7 @@ def test_optional_codec_slack_preserves_placeable_multi_host_group():
 
     policy, bounds = resolve_runtime_policy({'fusion': False}, {'memory_bytes': 2**20,
         'max_row_bytes': 8192, 'max_batch_bytes': 24576}, provider='local')
-    graph = lower_action(request(data.from_items([{'n': 1}]).map(lambda row: row)), bounds=bounds).graph
+    graph = lower_action(request(data.from_items([{'n': 1}]).map(lambda row: row)), bounds=bounds, inputs=CompileInputs()).graph
     snapshots = tuple(SourceSnapshot(occ, 'items', {}, True, 'seek', None) for occ in graph.sources)
     # Codec targets are elastic. Give a host room for two ordinary working
     # windows, not the terminal's preferred target, so this still requires
