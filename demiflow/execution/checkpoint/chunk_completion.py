@@ -5,6 +5,32 @@ from demiflow.execution.contracts.dataflow import ArtifactRef, CutContribution
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
+def is_source_completion(value):
+    """Recognize the explicit carrier, without granting original-work authority."""
+    from demiflow.execution.contracts.dataflow import WorkCompletion
+    return (type(value) is WorkCompletion and value.schema == 'demiflow.work_completion.v3'
+            and value.chunk is None and value.boundary_ref is not None
+            and value.boundary_ref.media_type == 'application/vnd.demiflow.completed_source_boundary.v1')
+
+
+def verify_source_completion(coordinator, value, work):
+    """Read the original EOF proof against this exact sealed source domain."""
+    from demiflow.execution.exchange.local_capture import _completed_source_boundary_facts
+    if not is_source_completion(value):
+        raise DataflowError('FENCED', 'Source completion requires its explicit original boundary')
+    return _completed_source_boundary_facts(value, work=work, physical=coordinator._physical,
+        store=coordinator._store, bounds=coordinator._physical.bounds)
+
+
+def matches_completion_lane(value, contribution):
+    """Source EOF keeps the chunk lane; ordinary whole work keeps its full lane."""
+    if is_source_completion(value):
+        return (contribution.schema == 'demiflow.dataflow_cut_contribution.v6'
+                and contribution.chunk is None and contribution.local_boundary_ref is not None)
+    full_whole = value.schema in ('demiflow.work_completion.v2', 'demiflow.work_completion.v3') and value.chunk is None
+    return full_whole == (contribution.schema == 'demiflow.dataflow_cut_contribution.v7')
+
+
 def contribute(coordinator, pending, value, completion_ref):
     from demiflow.execution.contracts.chunk_boundary import completed_identity, work_identity
     from demiflow.execution.contracts.local_boundary import encode_local_boundary, LOCAL_BOUNDARY_MEDIA_V3
