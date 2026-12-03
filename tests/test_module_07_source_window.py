@@ -21,9 +21,10 @@ from test_runtime_v3_c import bounds, make, sha
 from test_runtime_v3_e import ResourceObservations, make_host, make_sealed
 
 
-def state(*, rows=4, size=40, mode='hard', headroom=0, **limits):
-    return ExecutionShareState(run_id='run', fence='fence', quota_epoch=1, node_groups={},
+def state(*, rows=4, size=40, mode='hard', headroom=0, attempt=1, recovery_pending=None, **limits):
+    return ExecutionShareState(run_id='run', fence='fence', quota_epoch=attempt, node_groups={},
         source_window={'rows': rows, 'bytes': size, 'byte_mode': mode, 'headroom_bytes': headroom},
+        source_window_recovery_pending=recovery_pending,
         bounds=bounds(max_nodes=64, max_partitions=8, max_pending_events=32, **limits))
 
 
@@ -38,7 +39,7 @@ def assigned(authority, action='action', *, source=True):
     physical = make('PhysicalDataflow', dag_id=graph.dag_id, stages=(stage,), bounds=authority._bounds)
     authority.register_action(action, graph, physical)
     resources = ResourceObservations()
-    resources.state = SimpleNamespace(resource_owner=lambda: ('run', 1, 'fence'))
+    resources.state = SimpleNamespace(resource_owner=lambda: ('run', authority.quota_epoch, 'fence'))
     scheduler = DataflowScheduler(physical, resources=resources, action_id=action, execution_shares=authority,
                                   sealed=make_sealed(physical), hosts=(make_host(physical),))
     work = make('PartitionWork', work_id=compute_whole_work_id(action, physical.plan_revision, 'stage', 'p0'),
@@ -299,3 +300,52 @@ def test_empty_split_source_stage_cannot_be_admitted_as_compute_chunk():
         authority._admit_work('action', instance.allocation_id, instance.boot_id, (),
                               work=malformed, assignment_epoch=binding[-1] + 1)
     assert list(authority._source_works) == [binding]
+
+
+@pytest.mark.parametrize('attempt,pending', [(2, None), (1, True)])
+def test_recovery_gates_only_new_source_leases_without_consuming_an_operation(attempt, pending):
+    authority = state(attempt=attempt, recovery_pending=pending)
+    # Normal scheduler construction and metadata assignment remain available;
+    # they do not authorize source reading or certify old recovery materials.
+    *_, first = assigned(authority, 'first')
+    *_, second = assigned(authority, 'second')
+    for binding in (first, second):
+        with pytest.raises(DataflowError) as failure:
+            lease(authority, binding)
+        assert failure.value.code == 'CAPACITY_PENDING' and failure.value.retryable
+        assert authority._source_works[binding].sequence == 0
+        assert not authority._source_works[binding].grants
+    assert not authority._source_waiters
+    # The actual 01/13/15 disposition proof is a separate integration
+    # obligation; this component call checks only the agreed provider port.
+    authority.confirm_source_window_recovery()
+    original = lease(authority, first)
+    authority.confirm_source_window_recovery()
+    assert lease(authority, first) is original
+    assert lease(authority, second) == ShareWait('capacity')
+    seal(authority, first, original)
+    authority.confirm_source_window_recovery()
+    assert lease(authority, second) == ShareWait('capacity')
+    ack(authority, first, original)
+    assert lease(authority, second).rows == 4
+
+
+def test_explicit_completed_recovery_is_frozen_by_original_run_owner():
+    authority = state(attempt=2, recovery_pending=False)
+    *_, binding = assigned(authority)
+    assert lease(authority, binding).rows == 4
+    with pytest.raises(DataflowError) as failure:
+        authority.retire()
+    assert failure.value.code == 'CAPACITY_PENDING'
+    with pytest.raises(DataflowError, match='active original run window'):
+        authority.confirm_source_window_recovery()
+    with pytest.raises(DataflowError) as failure:
+        lease(authority, binding)
+    assert failure.value.code == 'FENCED'
+
+
+@pytest.mark.parametrize('pending', [0, 1, 'ready', {}, ()])
+def test_recovery_pending_never_coerces_unproven_input(pending):
+    with pytest.raises(DataflowError) as failure:
+        state(recovery_pending=pending)
+    assert failure.value.code == 'INVALID_CONTRACT'
