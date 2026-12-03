@@ -194,7 +194,7 @@ class _PendingCut:
     __slots__ = ("request", "contributions", "digests", "boots", "aborted", "residency", "inherited",
                  "completion_contributions", "owned_refs", "uncertain_refs", "pending_receipts",
                  "storage_key", "logical_units", "captures", "capture_plans", "initial_request",
-                 "saved_captures", "publication_store", "captured_events", "driver_completed",
+                 "saved_captures", "publication_store", "captured_events", "driver_completed", "completed_captures",
                  "local_boundaries", "boundary_digests", "chunk_projection", "drained_outputs", "preparation_uncertain")
 
     def __init__(self, request: CutRequest):
@@ -218,6 +218,7 @@ class _PendingCut:
         self.publication_store = None
         self.captured_events = {}
         self.driver_completed = {}
+        self.completed_captures = {}
         self.local_boundaries = {}
         self.boundary_digests = {}
         self.chunk_projection = None
@@ -951,15 +952,84 @@ class DataflowCheckpointCoordinator:
                 or completion.sources or completion.operator_states or completion.buffers or completion.effects):
             raise DataflowError('FENCED', 'Driver save requires an original registered memory completion')
         self._validate_completion_owner(capture.request, completion)
-        if capture.request.handoff_completions.get(completion.work_id) != completion:
-            raise DataflowError('FENCED', 'Driver save changed its immutable completed handoff')
         binding = self._action.context.journal.source_binding(capture_id)
         proof = next((member['completion'] for member in binding['completed']
                       if member['work_id'] == completion.work_id), None) if binding is not None else None
-        if (proof is None or proof['kind'] != 'inline'
+        outcome = pending.completed_captures.get(completion.work_id)
+        if outcome is not None:
+            event, original, _ = outcome
+            if (original != completion or event.payload['capture_id'] != capture_id
+                    or proof is not None or not self._active_completion_binding(binding, capture, completion)):
+                raise DataflowError('FENCED', 'Driver save changed its original active-to-completed outcome')
+        elif (capture.request.handoff_completions.get(completion.work_id) != completion
+                or proof is None or proof['kind'] != 'inline'
                 or proof['digest'] != wire_digest(completion, 'WorkCompletion', self._physical.bounds)):
             raise DataflowError('FENCED', 'Driver save has no original inline completion registration')
         return pending, capture
+
+    def _active_completion_binding(self, binding, capture, completion):
+        from demiflow.execution.contracts.dataflow_codec import wire_digest
+        work = capture.request.work_specs[completion.work_id]
+        original = dict(work_id=completion.work_id,
+            work_digest=wire_digest(work, 'PartitionWork', self._physical.bounds),
+            allocation_id=completion.allocation_id, boot_id=completion.boot_id,
+            assignment_epoch=completion.assignment_epoch, allocation_scope_id=None)
+        return (binding is not None and original in binding['works']
+                and binding['request_digest'] == wire_digest(capture.request, 'CutRequest', self._physical.bounds))
+
+    def bind_completed_capture(self, event, *, completion):
+        """Join the actual natural-completion notice with its original result.
+
+        09 emits this notice only when completion wins before a capture handle
+        exists. 03 supplies the corresponding original work_finished result.
+        The native ACTIVE registration stays immutable; only the same driver's
+        saver receives a read-only context containing this authenticated result.
+        """
+        from dataclasses import replace
+        from demiflow.execution.contracts.dataflow import WorkCompletion
+        from demiflow.execution.contracts.dataflow_codec import wire_digest
+        from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_completed
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        with self._lock:
+            self._check_open()
+            digest = decode_checkpoint_completed(event, bounds=self._physical.bounds)
+            pending, capture = self._capture_event(event)
+            if (type(digest) is not str or type(completion) is not WorkCompletion
+                    or completion.work_id != event.work_id or completion.chunk is None
+                    or digest != wire_digest(completion, 'WorkCompletion', self._physical.bounds)):
+                raise DataflowError('FENCED', 'Capture completion notice differs from its original inline result')
+            policy = self._physical.chunk_policies.get(completion.chunk.domain_id)
+            if (policy is None or policy.handoff_mode != 'memory_incremental'
+                    or completion.sources or completion.operator_states or completion.buffers or completion.effects):
+                raise DataflowError('FENCED', 'Capture completion notice lacks an original independent memory work')
+            self._validate_completion_owner(capture.request, completion)
+            binding = self._action.context.journal.source_binding(capture.capture_id)
+            if not self._active_completion_binding(binding, capture, completion):
+                raise DataflowError('FENCED', 'Natural completion lacks its original ACTIVE capture binding')
+            prior = pending.completed_captures.get(completion.work_id)
+            if prior is not None:
+                if prior[:2] != (event, completion):
+                    raise DataflowError('FENCED', 'Capture completion changed its original outcome')
+                return prior[2]
+            if (pending.preparation_uncertain or pending.chunk_projection is not None
+                    or completion.work_id in pending.captured_events
+                    or completion.participant_id in pending.contributions):
+                raise DataflowError('FENCED', 'Natural completion cannot replace an already fixed capture')
+            handoffs = dict(capture.request.handoff_completions)
+            if completion.work_id in handoffs and handoffs[completion.work_id] != completion:
+                raise DataflowError('FENCED', 'Natural completion changed an existing handoff')
+            handoffs[completion.work_id] = completion
+            request = replace(capture.request, handoff_completions=handoffs)
+            aggregate = dict(pending.request.handoff_completions)
+            if completion.work_id in aggregate and aggregate[completion.work_id] != completion:
+                raise DataflowError('FENCED', 'Natural completion changed the candidate handoff')
+            aggregate[completion.work_id] = completion
+            current = replace(pending.request, handoff_completions=aggregate)
+            owned_control_memory((pending.completed_captures, event, completion, request, current),
+                                 maximum=self._physical.bounds.max_resident_bytes, unique=True)
+            pending.completed_captures[completion.work_id] = (event, completion, request)
+            pending.request = current
+            return request
 
     def completed_capture_store(self, capture_id, *, completion):
         """Borrow this exact registered completion's existing driver P view.
@@ -1052,7 +1122,8 @@ class DataflowCheckpointCoordinator:
             self._check_open()
             facts = decode_checkpoint_captured(event, bounds=self._physical.bounds)
             pending, _ = self._capture_event(event)
-            if any(value.work_id == event.work_id for value in pending.completion_contributions.values()):
+            if (event.work_id in pending.completed_captures or
+                    any(value.work_id == event.work_id for value in pending.completion_contributions.values())):
                 raise DataflowError('FENCED', 'Local capture cannot follow an adopted natural completion')
             previous = pending.captured_events.get(event.work_id)
             if previous is not None:
@@ -1078,6 +1149,8 @@ class DataflowCheckpointCoordinator:
         with self._lock:
             self._check_open()
             ref = decode_checkpoint_completed(event, bounds=self._physical.bounds)
+            if type(ref) is not ArtifactRef:
+                raise DataflowError('FENCED', 'Inline completion requires its original driver saver binding')
             pending, capture = self._capture_event(event)
             if event.work_id in pending.captured_events:
                 raise DataflowError('FENCED', 'Natural completion cannot replace an already fixed local capture')
@@ -1106,6 +1179,8 @@ class DataflowCheckpointCoordinator:
             capture = pending.captures.get(capture_id) if pending is not None else None
             if capture is None or capture.role != 'business' or contribution.work_id not in capture.work_ids:
                 raise DataflowError('FENCED', 'Saved contribution has no original business capture')
+            if contribution.work_id in pending.completed_captures:
+                raise DataflowError('FENCED', 'Worker save cannot replace the original driver completion saver')
             self._validate_contribution_owner(capture.request, contribution)
             if contribution.local_boundary_ref is not None:
                 from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_saved
@@ -1249,7 +1324,7 @@ class DataflowCheckpointCoordinator:
                     raise DataflowError('FENCED', 'Chunk membership requires its explicit cut version')
                 validate_chunk_work(work, action_id=self._action.action_id, plan_revision=request.plan_revision,
                     stages=self._physical.stages, splits=self._physical.splits,
-                    policies=self._physical.chunk_policies)
+                    policies=self._physical.chunk_policies, bounds=self._physical.bounds)
                 continue
             stage = stages.get(work.stage_id)
             if (stage is None or work.partition_id not in stage.partitions

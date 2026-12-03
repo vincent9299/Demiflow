@@ -803,3 +803,59 @@ def test_lost_chunk_registration_reply_keeps_exact_request_without_authority():
     assert registration.request is pending.request
     admit(source, before)
     c._require_capture_scope(pending)
+
+
+@pytest.mark.parametrize('fault', [None, 'different_digest', 'wrong_owner', 'captured_first', 'changed_native'])
+def test_active_capture_completion_uses_same_driver_save_and_immutable_registration(fault):
+    from types import SimpleNamespace as NS
+    from demiflow.execution.contracts.dataflow import WorkerEvent
+    from demiflow.execution.contracts.dataflow_codec import wire_digest
+    from test_chunk_contract import done
+    c, pending, _, current, _, before, admit, bindings, _, _ = _dynamic_chunk_capture_case()
+    registration = admit(current, before)
+    completed = done(current.chunk)
+    c._physical.plan_id = completed.plan_id
+    c._action.context.journal.source_binding = bindings.get
+    borrowed, calls = object(), []
+    def borrow(key):
+        calls.append(key)
+        return borrowed
+    c._store = NS(for_checkpoint=borrow)
+    event = WorkerEvent('demiflow.dataflow_event.v6', 'checkpoint_completed', '1' * 64,
+        completed.run_id, completed.attempt, completed.fence, completed.allocation_id,
+        completed.boot_id, 0, 'scope', 1, None, dict(cut_id=pending.request.cut_id,
+        capture_id=registration.capture_id, completion_digest=wire_digest(completed, 'WorkCompletion', c._physical.bounds)),
+        completed.work_id, completed.assignment_epoch)
+    captured = replace(event, schema='demiflow.dataflow_event.v4', kind='checkpoint_captured', payload=dict(
+        cut_id=pending.request.cut_id, capture_id=registration.capture_id, boundary_digest='2' * 64,
+        output_frontier=dict(work_id=completed.work_id, outputs=[])))
+    if fault == 'different_digest':
+        event = replace(event, payload=dict(event.payload, completion_digest='0' * 64))
+    elif fault == 'wrong_owner':
+        event = replace(event, assignment_epoch=4)
+    elif fault == 'captured_first':
+        c.observe_captured(captured)
+    elif fault == 'changed_native':
+        bindings[registration.capture_id]['request_digest'] = '0' * 64
+    if fault is not None:
+        with pytest.raises(DataflowError, match='FENCED'):
+            c.bind_completed_capture(event, completion=completed)
+        assert not pending.completed_captures and not calls
+        return
+    with pytest.raises(DataflowError, match='inline completion registration'):
+        c.completed_capture_store(registration.capture_id, completion=completed)
+    request = c.bind_completed_capture(event, completion=completed)
+    assert c.bind_completed_capture(event, completion=completed) is request
+    assert request.handoff_completions[completed.work_id] == completed
+    assert registration.request.handoff_completions == {}
+    assert pending.captures[registration.capture_id] is registration
+    assert bindings[registration.capture_id]['completed'] == []
+    assert len(bindings[registration.capture_id]['works']) == 1
+    assert c.completed_capture_store(registration.capture_id, completion=completed) is borrowed
+    assert c.completed_capture_store(registration.capture_id, completion=completed) is borrowed
+    assert calls == [pending.storage_key]
+    assert not pending.contributions and not pending.driver_completed  # No fabricated saver exit.
+    with pytest.raises(DataflowError, match='adopted natural completion'):
+        c.observe_captured(captured)
+    with pytest.raises(DataflowError, match='original driver saver binding'):
+        c.contribute_completed_capture(event)
