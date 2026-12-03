@@ -949,7 +949,8 @@ def test_whole_completed_boundary_projects_and_inherits_v7_without_rewriting_his
         coordinator._project_whole_image('3' * 64, cut, (contribution, legacy), (), {}, None, None)
 
 
-def test_whole_completion_consumer_keeps_verified_boundary_and_same_p_across_retain_retry(monkeypatch):
+@pytest.mark.parametrize("planned_capture", [True, False])
+def test_whole_completion_consumer_keeps_verified_boundary_and_same_p_across_retain_retry(monkeypatch, planned_capture):
     """13 orchestration at 11's verified return and 14's receipt boundaries."""
     import threading
     from types import SimpleNamespace as NS
@@ -971,13 +972,14 @@ def test_whole_completion_consumer_keeps_verified_boundary_and_same_p_across_ret
         participant_id=compute_participant_id('stage-0', 'p0'))
     request = cut_for(value)
     pending = checkpoint._PendingCut(request)
-    pending.storage_key = 'f' * 64
+    pending.storage_key = 'f' * 64 if planned_capture else None
     raw = encode_wire(value, type_name='WorkCompletion', bounds=bounds)
     ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
     borrowed, calls, held = NS(put=store.put, read=store.read, inspect=store.inspect), [], set()
     store.for_checkpoint = lambda key: borrowed
+    selected_store = borrowed if planned_capture else store
     def verified(completed, *, cut, work, graph, physical, store, bounds):
-        assert completed == value and store is borrowed and work.work_id == value.work_id
+        assert completed == value and store is selected_store and work.work_id == value.work_id
         calls.append(completed)
         boundary = dict(schema='demiflow.local_boundary.v4', cut_id=cut.cut_id, work_id=value.work_id,
             plan_revision=0, inputs=[], outputs=[], pending_inputs=[], gaps=[], state_ids=['kernel'],

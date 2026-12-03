@@ -1537,13 +1537,15 @@ class DataflowCheckpointCoordinator:
                 local_ref = None
                 if complete_boundary:
                     from demiflow.execution.exchange.local_capture import bind_completed_boundary
-                    if pending.storage_key is None:
-                        raise DataflowError('FENCED', 'Completed boundary requires the original candidate storage purpose')
-                    if pending.publication_store is None:
+                    if pending.storage_key is not None and pending.publication_store is None:
                         pending.publication_store = self._store.for_checkpoint(pending.storage_key)
+                    # Ordinary synchronous whole cuts already write through
+                    # the original driver store and its run admission. A local
+                    # capture candidate instead spends only its registered P.
+                    completion_store = pending.publication_store or self._store
                     local_ref, local, digest = bind_completed_boundary(value, cut=pending.request,
                         work=pending.request.work_specs[value.work_id], graph=self._boundary_graph(),
-                        physical=self._physical, store=pending.publication_store, bounds=self._physical.bounds)
+                        physical=self._physical, store=completion_store, bounds=self._physical.bounds)
                     document({**{key: thaw_json(item) for key, item in pending.local_boundaries.items()},
                               value.work_id: thaw_json(local)}, self._physical.bounds.max_state_bytes)
                     old = pending.local_boundaries.get(value.work_id)
@@ -1551,7 +1553,7 @@ class DataflowCheckpointCoordinator:
                         raise DataflowError('FENCED', 'Completed boundary changed its original saved facts')
                     pending.local_boundaries[value.work_id], pending.boundary_digests[value.work_id] = local, digest
                 channels = bind_completion_channels(value, cut=pending.request, physical=self._physical,
-                    store=pending.publication_store if complete_boundary else self._store, bounds=self._physical.bounds)
+                    store=completion_store if complete_boundary else self._store, bounds=self._physical.bounds)
                 contribution = CutContribution(cut_id=cut_id, participant_id=value.participant_id,
                     boot_id=value.boot_id, sources=value.sources, operator_states=value.operator_states,
                     channels={key: artifact_json(ref) for key, ref in channels.items()},
