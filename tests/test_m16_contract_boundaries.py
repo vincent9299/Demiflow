@@ -758,3 +758,26 @@ def test_host_source_domains_require_explicit_canonical_original_facts(domains):
 def test_host_source_domains_obey_original_node_bound():
     with pytest.raises(d.DataflowError, match='bounded tuple'):
         make('RuntimeServices', bounds=bounds(max_nodes=1), host_source_domains=('a', 'b'))
+
+
+def test_cancel_requires_original_remaining_deadline_in_explicit_worker_v2():
+    from demiflow.execution.contracts import worker, envelope
+    from demiflow.execution.contracts.errors import ProtocolError
+    message = dict(protocol_version=dict(envelope.WORKER_PROTOCOL_VERSION), kind='Cancel',
+        scope_id='scope', run_id='run', operation_id='outer', controller_epoch=1,
+        authority_ref='authority', allocation_id='allocation', boot_id='boot',
+        payload=dict(operation_id='inner', reason='stop', deadline_ms=17))
+    assert worker.validate_message(message) is message
+    assert message['protocol_version'] == {'major': 2, 'minor': 0}
+    for invalid in (None, False, 0, -1, 2**63):
+        bad = dict(message, payload=dict(message['payload'], deadline_ms=invalid))
+        with pytest.raises(ProtocolError, match='deadline_ms'):
+            worker.validate_message(bad)
+    legacy = dict(message, protocol_version={'major': 1, 'minor': 0},
+        payload=dict(operation_id='inner', reason='stop'))
+    # The historical envelope remains a document, never a new executable command.
+    assert envelope.validate_envelope(legacy, kinds=worker.MESSAGE_KINDS) is legacy
+    with pytest.raises(ProtocolError, match='PROTOCOL_VERSION_UNSUPPORTED'):
+        worker.validate_message(legacy)
+    with pytest.raises(ProtocolError, match='payload key set'):
+        worker.validate_message(dict(legacy, protocol_version=message['protocol_version']))
