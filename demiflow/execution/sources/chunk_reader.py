@@ -343,6 +343,14 @@ class SourceChunkReader:
 
     def _seal(self):
         end = _cursor(self.reader)
+        start = self._start if self._start is not None else end
+        # A chunk's rows are exactly the original sequences it consumed. A
+        # replayed pending prefix re-delivers earlier sequences without
+        # advancing next_sequence, so only a replay-free start is exact.
+        span = end.next_sequence - start.next_sequence
+        if (span < 0 or (not start.pending_refs and span != self._rows)
+                or start.pending_refs and span > self._rows):
+            raise DataflowError('INVALID_CONTRACT', 'Source chunk rows differ from their cursor sequence span')
         if self._blocks is None:
             records = tuple(self._records)
             locator = self._put_peer(records, format='records',

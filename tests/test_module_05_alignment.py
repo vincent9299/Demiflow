@@ -34,11 +34,15 @@ def _file(tmp_path, fmt, names_bodies, options=None):
 
 # -- R1 control counters ------------------------------------------------------
 
-@pytest.mark.parametrize('value', [True, -1, CONTROL_INT_MAX + 1, 1.0, '3'])
-def test_control_integer_classifies_new_and_restored_values(value):
+@pytest.mark.parametrize('value,new_code', [(True, 'INVALID_CONTRACT'), (-1, 'INVALID_CONTRACT'),
+                                            (CONTROL_INT_MAX + 1, 'BUDGET_EXCEEDED'),
+                                            (1.0, 'INVALID_CONTRACT'), ('3', 'INVALID_CONTRACT')])
+def test_control_integer_classifies_new_and_restored_values(value, new_code):
+    # §控制计数: wrong shape INVALID_CONTRACT, new value beyond C BUDGET_EXCEEDED,
+    # any illegal restored value INCOMPATIBLE_HISTORY.
     with pytest.raises(DataflowError) as new:
         source_control_integer(value, 'x')
-    assert new.value.code == 'INVALID_CONTRACT'
+    assert new.value.code == new_code
     with pytest.raises(DataflowError) as restored:
         source_control_integer(value, 'x', history=True)
     assert restored.value.code == 'INCOMPATIBLE_HISTORY'

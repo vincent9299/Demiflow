@@ -39,7 +39,7 @@ def planned_tasks(source, parallelism, *, bounds):
     return tasks, tuple(bindings), identity(bindings)
 
 
-def checked_task(source, snapshot, split, index, *, bounds):
+def checked_task(source, snapshot, split, index, *, bounds, history=False):
     """Rebuild exactly the sealed layout and select its original task, or reject."""
     from demiflow.execution.contracts.dataflow import thaw_json
     locator = split.locator
@@ -49,9 +49,10 @@ def checked_task(source, snapshot, split, index, *, bounds):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Source split lacks its complete original task layout')
     for name in ('task_index', 'planning_parallelism', 'task_count', 'start_position'):
         source_control_integer(locator[name], 'Task locator ' + name)
-    source_control_integer(index, 'Task resume index')
+    source_control_integer(index, 'Task resume index', history=history)
     if type(locator['empty']) is not bool or index < locator['start_position']:
-        raise DataflowError('INVALID_CONTRACT', 'Task source cursor is outside its original range')
+        raise DataflowError('INCOMPATIBLE_HISTORY' if history else 'INVALID_CONTRACT',
+                            'Task source cursor is outside its original range')
     # Frozen JSON arrays use tuples; compare the original JSON value once.
     if thaw_json(snapshot.immutable_identity).get('declaration') != source.datasource.snapshot_identity():
         raise DataflowError('SOURCE_CHANGED', 'Datasource snapshot identity changed')

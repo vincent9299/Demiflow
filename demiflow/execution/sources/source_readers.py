@@ -37,6 +37,7 @@ _RECORD_MEDIA_TYPE = "application/vnd.demiflow.record.v3"
 _POSITION_FIELDS = {
     'range': ('next',), 'items': ('index',), 'materialized': ('index',),
     'file': ('file_index', 'record_index'), 'lance': ('row_offset',),
+    'datasource': ('index',), 'iterable': ('index',),
 }
 
 
@@ -315,6 +316,13 @@ class _BaseReader:
             if len(pending) > cursor.next_sequence:
                 raise DataflowError('INCOMPATIBLE_HISTORY',
                                     'Source pending records exceed their saved read sequence')
+            # Pending media and count are checked before setup, not lazily on
+            # the first replay pull.
+            if (len(pending) > self._services.bounds.max_pending_events
+                    or any(type(ref) is not ArtifactRef
+                           or ref.media_type != 'application/vnd.demiflow.source-pending.v3'
+                           for ref in pending)):
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Source pending records lack their original provenance')
             self._offset = offset
             self._next_sequence = cursor.next_sequence
             self._eoi = cursor.end_of_input
@@ -571,6 +579,9 @@ class ItemsReader(_BaseReader):
         else:
             raise DataflowError("INVALID_CONTRACT", "ItemsReader requires items/materialized source")
         source_control_integer(count, 'Items source count')
+        facts = self._snapshot.immutable_identity
+        if count != facts.get('count', facts.get('row_count')):
+            raise DataflowError('SOURCE_CHANGED', 'Items source count differs from its sealed snapshot')
         self._end = source_control_integer(split.locator.get("end", count), 'Items split end')
         if not self._start <= self._end <= count:
             raise DataflowError("INVALID_CONTRACT", "items split outside its sealed count")
@@ -672,6 +683,8 @@ class RangeReader(_BaseReader):
             raise DataflowError("INVALID_CONTRACT", "RangeReader requires a range source")
         restoring = getattr(self, '_restoring', False)
         count = source_control_integer(plan.count, 'Range count')
+        if count != self._snapshot.immutable_identity.get('count'):
+            raise DataflowError('SOURCE_CHANGED', 'Range count differs from its sealed snapshot')
         self._start = source_control_integer(split.locator.get("start", 0), 'Range split start')
         self._end = source_control_integer(split.locator.get("end", count), 'Range split end')
         if not self._start <= self._end <= count:
@@ -1214,8 +1227,16 @@ class LanceReader(_BaseReader):
         if (type(self._offset.get('version', self._version)) is not int
                 or self._offset.get('version', self._version) != self._version):
             raise DataflowError("INCOMPATIBLE_HISTORY", "Lance cursor differs from the pinned source version")
-        self._fragment_ids = tuple(split.locator.get("fragment_ids", ()))
-        self._global = bool(split.locator.get("global_query", False))
+        locator = thaw_record_value(split.locator)
+        fragments = locator.get("fragment_ids", ())
+        if (type(fragments) not in (list, tuple) or len(set(fragments)) != len(fragments)
+                or any(type(f) is not int or f < 0 for f in fragments)
+                or type(locator.get('global_query', False)) is not bool
+                or 'version' in locator and locator['version'] != self._version):
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Lance split differs from its fixed version/fragments')
+        source_control_integer(locator.get('partition_index', 0), 'Lance split partition', history=True)
+        self._fragment_ids = tuple(fragments)
+        self._global = locator.get("global_query", False) is True
         self._arrow_cursor = None
         restoring = getattr(self, '_restoring', False)
         target_fragment = self._offset.get('fragment_id', 0)
@@ -1253,6 +1274,10 @@ class LanceReader(_BaseReader):
                     raise DataflowError('INCOMPATIBLE_HISTORY', 'Arrow cursor differs from the original source binding')
                 source_control_integer(header['count'], 'Lance batch count', history=True)
                 source_control_integer(header['start'], 'Lance batch start', advance=header['count'], history=True)
+                sizes = header.get('sizes')
+                if (type(sizes) not in (list, tuple) or len(sizes) != header['count']
+                        or any(type(size) is not int or size < 0 for size in sizes)):
+                    raise DataflowError('INCOMPATIBLE_HISTORY', 'Arrow cursor batch sizes differ from its count')
                 self._schema_ref = self._schemas.put(batch.schema)
                 begin = target_offset
                 target_offset = header['start'] + header['count']
@@ -1573,7 +1598,9 @@ class SqlReader(_BaseReader):
         self._cursor = None
         self._columns: tuple[str, ...] = ()
         self._spooled: Iterator[Any] | None = None
-        self._spool_index = source_control_integer(0 if self._offset.get('last_key') is None else self._offset['last_key'], 'SQL source ordinal')
+        self._spool_index = source_control_integer(
+            0 if self._offset.get('last_key') is None else self._offset['last_key'], 'SQL source ordinal',
+            history=getattr(self, '_restoring', False))
         if self._snapshot.replay == "durable_spool":
             self._open_spool()
         else:
@@ -1633,10 +1660,11 @@ class SqlReader(_BaseReader):
         else:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown SQL spool encoding')
         for _ in range(self._spool_index):
+            self._services.check_stop()
             try:
                 next(self._spooled)
             except StopIteration:
-                raise DataflowError('CORRUPT_ARTIFACT', 'SQL cursor exceeds its sealed spool')
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'SQL cursor exceeds its sealed spool')
 
     def _connect(self) -> Any:
         return self._plan.connection_factory()
@@ -1743,8 +1771,11 @@ class TaskReader(_BaseReader):
         if not isinstance(plan, DatasourceSource):
             raise DataflowError("INVALID_CONTRACT", "TaskReader requires a datasource source")
         from .task_plan import checked_task
-        self._index = source_control_integer(self._offset.get('index', 0), 'Task resume index')
-        task = checked_task(plan, self._snapshot, split, self._index, bounds=self._services.bounds)
+        restoring = getattr(self, '_restoring', False)
+        self._index = source_control_integer(self._offset.get('index', split.locator.get('start_position', 0)),
+                                             'Task resume index', history=restoring)
+        task = checked_task(plan, self._snapshot, split, self._index, bounds=self._services.bounds,
+                            history=restoring)
         self._plan = plan
         self._rows = iter(()) if task is None else self._task_rows(task)
         skip = self._index - split.locator['start_position']

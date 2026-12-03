@@ -260,6 +260,9 @@ def _file_entry(path: str) -> dict[str, Any]:
         raise DataflowError("INVALID_CONTRACT", f"source file is missing: {path}")
     with resolved.open("rb") as stream:
         before = os.fstat(stream.fileno())
+        import stat as _stat
+        if not _stat.S_ISREG(before.st_mode):
+            raise DataflowError("INVALID_CONTRACT", f"source path is not a regular file: {path}")
         size, digest = _hash_file(stream, chunk_bytes=1024 * 1024, check_stop=None)
         after = os.fstat(stream.fileno())
     try:
@@ -876,11 +879,16 @@ def open_csv_split(snapshot, plan, *, index, empty, services):
         raise
 
 
-def verify_source_snapshot(snapshot: SourceSnapshot, split: SourceSplit, *, store: Any, bounds: Bounds) -> None:
+def verify_source_snapshot(snapshot: SourceSnapshot, split: SourceSplit, *, store: Any, bounds: Bounds,
+                           _content_by_reader: bool = False) -> None:
     """Validate the fixed version/config and only the given split's read range.
 
-    File content is re-proven only for files inside ``split``; unrelated files
-    of the source are never re-hashed by a worker.
+    Source/split identity, locator shape and every managed position are
+    checked before any read. File content is re-proven only for files inside
+    ``split``; unrelated files of the source are never re-hashed by a worker.
+    ``_content_by_reader`` is the internal open_source_reader path where the
+    FileReader proves that same split file on the descriptor it then reads,
+    so the proof is made once rather than twice.
     """
     if not isinstance(snapshot.source_id, str) or len(snapshot.source_id) != 64:
         raise DataflowError("INVALID_CONTRACT", "snapshot source_id is not a sha256 hex identity")
@@ -897,6 +905,10 @@ def verify_source_snapshot(snapshot: SourceSnapshot, split: SourceSplit, *, stor
     if kind not in ("items", "range", "file", "sql", "lance",
                     "materialized", "iterable", "datasource"):
         raise DataflowError("INVALID_CONTRACT", f"unknown source kind: {kind}")
+    if (type(split) is not SourceSplit or split.source_id != snapshot.source_id
+            or split.split_id != identity([snapshot.source_id, thaw_record_value(split.locator)])):
+        raise DataflowError("INVALID_CONTRACT", "source verification requires this snapshot's split")
+    _verify_split_positions(snapshot, kind, split)
 
     if kind in ('items', 'materialized') and snapshot.manifest_ref is not None:
         # Literal data is authenticated lazily by the reader under the worker's
@@ -905,8 +917,6 @@ def verify_source_snapshot(snapshot: SourceSnapshot, split: SourceSplit, *, stor
         if snapshot.manifest_ref.media_type != MEDIA:
             raise DataflowError('CORRUPT_ARTIFACT', 'literal source manifest media differs')
         return
-    if type(split) is not SourceSplit or split.source_id != snapshot.source_id:
-        raise DataflowError("INVALID_CONTRACT", "source verification requires this snapshot's split")
     if snapshot.manifest_ref is not None:
         manifest = _read_source_manifest(snapshot, store=store, bounds=bounds)
         if kind == "file":
@@ -916,15 +926,15 @@ def verify_source_snapshot(snapshot: SourceSnapshot, split: SourceSplit, *, stor
             files = manifest.get("files")
             if type(files) is not list or len(files) != snapshot.immutable_identity.get("file_count"):
                 raise DataflowError("SOURCE_CHANGED", "source manifest membership changed")
-            from .chunk_metadata import source_control_integer
             if split.locator.get('empty', False) is True:
+                if files:
+                    raise DataflowError("INCOMPATIBLE_HISTORY", "empty file split names a nonempty manifest")
                 selected = ()
             else:
-                index = source_control_integer(split.locator.get('file_index', 0), 'File split ordinal',
-                                               history=True)
+                index = split.locator['file_index']
                 if not index < len(files):
                     raise DataflowError("INCOMPATIBLE_HISTORY", "file split lies outside its sealed manifest")
-                selected = (files[index],)
+                selected = () if _content_by_reader else (files[index],)
             for entry in selected:
                 stream = open_verified_file(entry.get("read_path", entry["path"]), entry,
                     chunk=max(1, min(1 << 20, bounds.max_row_bytes)), admit=lambda peak: None,
@@ -936,10 +946,67 @@ def verify_source_snapshot(snapshot: SourceSnapshot, split: SourceSplit, *, stor
         query = snapshot.immutable_identity.get("query", {})
         version = snapshot.immutable_identity.get("version")
         try:
-            open_lance_dataset(query.get("uri"), version,
-                               tuple(query.get("storage_options", {}).items()))
+            dataset = open_lance_dataset(query.get("uri"), version,
+                                         tuple(query.get("storage_options", {}).items()))
+            present = {int(fragment.fragment_id) for fragment in dataset.get_fragments()}
         except Exception as exc:
             raise DataflowError("SOURCE_CHANGED", f"Lance fixed version is unreadable: {exc}") from exc
+        # The exact version and every fragment of this split must exist; an
+        # 08 probe of the deployment domain does not replace this range check.
+        missing = [f for f in split.locator.get('fragment_ids', ()) if f not in present]
+        if missing:
+            raise DataflowError("SOURCE_CHANGED", f"Lance fixed fragment is missing: {missing[0]}")
+
+
+def _verify_split_positions(snapshot, kind, split):
+    """Check one split's locator grammar and managed positions before reads.
+
+    A split read back from history with an unknown or out-of-range locator is
+    incompatible history; it is never interpreted as the whole source.
+    """
+    from .chunk_metadata import source_control_integer
+    locator = thaw_record_value(split.locator)
+    def bad(message):
+        raise DataflowError('INCOMPATIBLE_HISTORY', message)
+    if type(locator) is not dict:
+        bad('Source split locator is not a mapping')
+    facts = snapshot.immutable_identity
+    if kind in ('items', 'materialized', 'range'):
+        # start/end define the range; partition is only an optional label.
+        if not {'start', 'end'} <= set(locator) <= {'partition', 'start', 'end'}:
+            bad('Range split locator has an unknown shape')
+        for name in locator:
+            source_control_integer(locator[name], 'Split ' + name, history=True)
+        count = facts.get('count', facts.get('row_count'))
+        if type(count) is not int or not locator['start'] <= locator['end'] <= count:
+            bad('Range split lies outside its sealed count')
+    elif kind == 'file':
+        if set(locator) not in ({'file_index'}, {'file_index', 'empty'}):
+            bad('File split locator has an unknown shape')
+        source_control_integer(locator['file_index'], 'File split ordinal', history=True)
+        if 'empty' in locator and (locator['empty'] is not True or locator['file_index'] != 0):
+            bad('Empty file split has an unknown shape')
+    elif kind == 'lance':
+        if locator.get('global_query') is True:
+            if set(locator) != {'partition_index', 'global_query'}:
+                bad('Global Lance split locator has an unknown shape')
+        elif set(locator) != {'partition_index', 'fragment_ids', 'version'}:
+            bad('Lance split locator has an unknown shape')
+        source_control_integer(locator['partition_index'], 'Lance split partition', history=True)
+        if 'version' in locator and (type(locator['version']) is not int
+                                     or locator['version'] != facts.get('version')):
+            bad('Lance split version differs from its fixed snapshot')
+        fragments = locator.get('fragment_ids', ())
+        if (type(fragments) not in (list, tuple) or len(set(fragments)) != len(fragments)
+                or any(type(f) is not int or f < 0 for f in fragments)):
+            bad('Lance split fragments are not unique native fragment ids')
+    elif kind == 'datasource':
+        for name in ('task_index', 'task_count', 'planning_parallelism', 'start_position'):
+            if name not in locator:
+                bad('Task split lacks its original ' + name)
+            source_control_integer(locator[name], 'Task split ' + name, history=True)
+        if locator['task_count'] and locator['task_index'] >= locator['task_count']:
+            bad('Task split index is outside its sealed task count')
 
 
 def spool_record(
@@ -1004,8 +1071,8 @@ def open_source_reader(
     # file's content on the very descriptor it then reads, under this work's
     # grant; a worker opening one split never re-hashes unrelated files.
     reader_kind = _canonical_kind(snapshot.kind)
-    if reader_kind != 'file':
-        verify_source_snapshot(snapshot, split, store=services.store, bounds=services.bounds)
+    verify_source_snapshot(snapshot, split, store=services.store, bounds=services.bounds,
+                           _content_by_reader=reader_kind == 'file')
     registry = source_registry()
     # Snapshot versions preserve their original class-name kind. The registry
     # names reader capabilities; translate only this closed vocabulary.

@@ -81,18 +81,23 @@ def source_native_layout_bound(snapshot, split, *, bounds):
 def source_control_integer(value, label, *, advance=0, history=False):
     """Check one platform counter 0..C before it is used or advanced.
 
-    ``type(x) is int`` exactly (bool rejected). A malformed or out-of-range
-    value is INCOMPATIBLE_HISTORY when it was restored from saved state
-    (``history=True``) and INVALID_CONTRACT for a new declaration/argument.
-    Advancing a legal value past C is BUDGET_EXCEEDED, checked before the
+    ``type(x) is int`` exactly (bool rejected). A restored value (``history``)
+    that is malformed or outside 0..C is INCOMPATIBLE_HISTORY. A new
+    declaration of the wrong shape is INVALID_CONTRACT, and one beyond C is
+    BUDGET_EXCEEDED. Advancing a legal value past C is BUDGET_EXCEEDED, checked before the
     caller moves any underlying reader, store or visible position. Opaque
     business positions never pass through here.
     """
     if type(advance) is not int or advance < 0:
         raise DataflowError('INVALID_CONTRACT', label + ' advance requires a nonnegative control integer')
-    if type(value) is not int or not 0 <= value <= CONTROL_INT_MAX:
+    if type(value) is not int or value < 0:
         raise DataflowError('INCOMPATIBLE_HISTORY' if history else 'INVALID_CONTRACT',
-                            label + ' requires a control integer within 0..2**63-1')
+                            label + ' requires a nonnegative control integer')
+    if value > CONTROL_INT_MAX:
+        # A saved value beyond C is incompatible history; a new declaration
+        # beyond C is over budget before any staging or manifest write.
+        raise DataflowError('INCOMPATIBLE_HISTORY' if history else 'BUDGET_EXCEEDED',
+                            label + ' exceeds the source control integer bound')
     if advance > CONTROL_INT_MAX - value:
         raise DataflowError('BUDGET_EXCEEDED', label + ' exceeds the source control integer bound')
     return value + advance
