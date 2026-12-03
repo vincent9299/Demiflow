@@ -84,7 +84,6 @@ def test_execution_config_copies_bounds_and_does_not_create_paths(tmp_path, monk
     ({'partitions': 100_000}, ValueError),
     ({'block_size': 0}, ValueError),
     ({'node_groups': {'a': False}}, TypeError),
-    ({'worker_host_ref': 'remote-v1', 'worker_mode': 'thread'}, ValueError),
     ({'diagnostics': (('callback_timing', float('nan')),), 'diagnostic_buffer_bytes': 1024}, ValueError),
     ({'diagnostics': (('resource_samples', 1.0),), 'diagnostic_buffer_bytes': 1024}, ValueError),
     ({'diagnostics': (('callback_timing', 1.0), ('callback_timing', 0.1)), 'diagnostic_buffer_bytes': 1}, ValueError),

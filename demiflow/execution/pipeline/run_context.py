@@ -109,25 +109,20 @@ def _stopped_maintenance(journal, expected_attempt, expected_revision, deadline)
 def _maintenance_owner(journal, configuration, *, recover_resources=False, preserve_jobs=False):
     """Claim can fail after committing its owner: protect the claim itself."""
     fence = uuid.uuid4().hex
-    claimed = False
     failure = None
     try:
         deadline = _recovery_deadline(configuration, deadline=journal._maintenance_deadline)
         _claim_and_recover(journal, configuration, fence, recover_resources=recover_resources,
                            preserve_jobs=preserve_jobs, deadline=deadline)
-        claimed = True
         yield fence
     except BaseException as exc:
         failure = exc
         raise
     finally:
-        release = True
-        if recover_resources and not claimed:
-            try:
-                from demiflow.execution.hosts.run_state import RunResourceState
-                release = not RunResourceState(journal).unfinished_scopes(configuration['run_id'])
-            except BaseException:
-                release = False  # Unknown resource cleanup retains this owner.
+        # Physical scopes alone cannot prove material reconciliation. A failed
+        # recovery or orphan cleanup retains the same durable owner even when
+        # no physical scope remains; the next fenced maintenance must retry it.
+        release = not (recover_resources and failure is not None)
         if release:
             try:
                 journal._check_maintenance_deadline()
@@ -558,6 +553,10 @@ class RunContext:
                 provider_hint=hint)
             self._worker_host_scope = scope
             self._worker_host = scope.__enter__()
+            if (self.execution is not None and self.execution.worker_mode == 'thread'
+                    and self._worker_host.provider != 'local'):
+                from demiflow.execution.contracts.dataflow_errors import DataflowError
+                raise DataflowError('UNSUPPORTED_CAPABILITY', 'Thread mode requires a local Worker deployment')
 
     def _exit_worker_host_scope(self, *, confirmed, error=None):
         scope = self._worker_host_scope
@@ -595,9 +594,9 @@ class RunContext:
                 workers=execution.workers or min(4, planning.max_parallelism), block_size=execution.block_size,
                 resource_root=execution.resource_root, diagnostics_root=execution.diagnostics_root,
                 planning_policy=planning)
-        self.default_executor.bind_declaration_scope(self.ref, execution_binding=self.execution_binding)
         self._owns_executor = True
         self._journal_connections.callback(self._close_owned_executor)
+        self.default_executor.bind_declaration_scope(self.ref, execution_binding=self.execution_binding)
         scope = dataset_executor_scope(self.default_executor)
         scope.__enter__()
         self._sdk_executor_scope = scope
