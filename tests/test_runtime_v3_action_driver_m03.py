@@ -903,3 +903,69 @@ def test_cancel_reconciles_only_exited_driver_cut_and_stops_remaining_owners(wri
     assert any('drain-notification' in note for note in first.__notes__)
     assert any(('original driver writer' if writer_still_running else 'pending-cut-retained') in note
                for note in first.__notes__)
+
+
+@pytest.mark.parametrize('notice_first', [False, True])
+def test_natural_inline_capture_waits_for_both_original_facts_before_driver_save(monkeypatch, notice_first):
+    from demiflow.execution.action_driver import checkpoint_capture
+    capture = object.__new__(checkpoint_capture.CaptureRound)
+    work_id, digest = 'a' * 64, 'b' * 64
+    original = SimpleNamespace(cut_id='cut', handoff_completions={})
+    completion = SimpleNamespace(work_id=work_id)
+    derived = SimpleNamespace(cut_id='cut', handoff_completions={work_id: completion})
+    registration = SimpleNamespace(capture_id='capture', request=original)
+    event = SimpleNamespace(kind='checkpoint_completed', work_id=work_id, allocation_id='allocation',
+        payload={'cut_id': 'cut', 'capture_id': 'capture', 'completion_digest': digest})
+    # The new v6 closed codec belongs to16. This focused driver test consumes
+    # its agreed decoded identity; the actualwire test lives with that owner.
+    monkeypatch.setattr(checkpoint_capture, 'decode_checkpoint_completed',
+                        lambda event, **kwargs: event.payload['completion_digest'])
+    calls = []
+
+    def bind(notice, *, completion):
+        assert notice is event and completion is execution._pending_completions[work_id]['completion']
+        calls.append('bind')
+        return derived
+
+    def save(actual_registration, actual_completion, *, saver_request):
+        assert actual_registration is registration and actual_completion is completion
+        assert saver_request is derived and registration.request is original
+        if execution._completed_save is not None:
+            return False
+        execution._completed_save = object()
+        calls.append('save')
+        return True
+
+    def acknowledge(notice, *, completion_ref):
+        assert notice is event and completion_ref == digest and work_id in capture.saved
+        assert execution._completed_save is None
+        calls.append('ack')
+
+    execution = SimpleNamespace(_cancelled=False, _publication_stopping=False, _bounds=None,
+        _pending_completions={}, _contributions={}, _completed_save=None,
+        _checkpoint=SimpleNamespace(bind_completed_capture=bind), _start_completed_save=save,
+        _endpoints={'allocation': SimpleNamespace(acknowledge_completed_capture=acknowledge)},
+        _send_completion_accepted=lambda key: calls.append('accepted'))
+    capture.execution, capture.cut, capture.chunk = execution, original, True
+    capture.registrations = {work_id: registration}
+    capture.groups, capture.downstream = {work_id: (work_id,)}, {work_id: set()}
+    capture.registered, capture.sent = {work_id}, {work_id}
+    capture.saved, capture.released = set(), set()
+    capture.completed, capture.inline_completed, capture.saver_requests = {}, {}, {}
+    capture.captured, capture.completion_frontiers = {}, {}
+    if notice_first:
+        capture.observe(event)
+    else:
+        execution._pending_completions[work_id] = {'ref': digest, 'completion': completion}
+        capture.advance()
+    assert calls == [] and not capture.saved
+    execution._pending_completions[work_id] = {'ref': digest, 'completion': completion}
+    capture.observe(event)
+    capture.advance()
+    assert calls == ['bind', 'save'] and not capture.released
+    assert original.handoff_completions == {}
+    execution._completed_save = None  # Real join/adoption is tested separately above.
+    capture.completed_saved(work_id, SimpleNamespace(work_id=work_id, cut_id='cut', participant_id='participant'))
+    assert calls == ['bind', 'save', 'ack', 'accepted'] and capture.all_released
+    capture.observe(event)
+    assert calls == ['bind', 'save', 'ack', 'accepted']

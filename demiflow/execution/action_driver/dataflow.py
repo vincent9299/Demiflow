@@ -3532,7 +3532,7 @@ class DataflowExecution:
         for target in self._exchange.redeliver_parked(self._by_partition):
             self._idle.discard(target._allocation_id)
 
-    def _start_completed_save(self, registration, completion):
+    def _start_completed_save(self, registration, completion, *, saver_request=None):
         """Borrow one candidate's original driver window; never revive a worker."""
         if self._completed_save is not None:
             return False
@@ -3547,7 +3547,7 @@ class DataflowExecution:
         from ..contracts.transport import endpoint_from_document
         from ..worker.checkpoint_budget import checkpoint_work_windows, _closed_row_sizes, _row_shape_options
         from ..journal.control_decode import ControlDecode
-        cut = registration.request
+        cut = registration.request if saver_request is None else saver_request
         work = cut.work_specs[completion.work_id]
         item = self._pending_completions.get(work.work_id)
         if (item is None or item['completion'] is not completion or item['hold_released']
