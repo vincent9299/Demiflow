@@ -157,3 +157,83 @@ def test_nested_failure_stacks_release_real_buffers_before_save_window_refund(mo
         assert workspace.query() == 32768
     finally:
         saver.stop(deadline=time.monotonic()+3)
+
+
+@pytest.mark.parametrize('failed_owner', ['iterator', 'writer', 'both'])
+def test_terminal_save_failure_keeps_real_original_owners_for_retry(tmp_path, monkeypatch, failed_owner):
+    from demiflow.execution.storage.block_capture import capture_record_blocks
+    from demiflow.execution.outputs.terminal_blocks import TerminalBlocks
+    from demiflow.execution.outputs.manifests import MANIFEST_MEDIA
+    from test_module_09_terminal_restore import terminal_owner
+    with store_fixture(tmp_path) as (_, store, _):
+        runner, _, _ = terminal_owner(store)
+        runner._restore_terminal()
+        live = runner._terminal_blocks
+        frozen = capture_record_blocks(live, bounds=runner.bounds)
+        allow_close, done = threading.Event(), threading.Event()
+        workspace = FrameWorkspace(runner.bounds.max_resident_bytes, lambda _: None)
+        handle = snapshot.SnapshotHandle(NS(capture_id='terminal-save'), runner.services.work,
+            runner.services, time.monotonic()+10, 'boundary', (), (), {}, (), None, b'',
+            frozen, runner._terminal_spec, None, False, (), (), frozen.retained_bytes,
+            workspace=workspace)
+        workspace.hold_capture(handle.command.capture_id, handle.retained_bytes)
+        before = workspace.query()
+        primary = ValueError('original terminal manifest write failed')
+        closed, writers = [], []
+        original_chunks, original_close, original_put = TerminalBlocks.manifest_chunks, TerminalBlocks.close, store.put
+        class Chunks:
+            def __init__(self, inner):
+                self.inner = inner
+            def __iter__(self):
+                return self
+            def __next__(self):
+                return next(self.inner)
+            def close(self):
+                closed.append('iterator')
+                if failed_owner in ('iterator', 'both') and not allow_close.is_set():
+                    raise DataflowError('UNKNOWN_EFFECT', 'terminal encoder still owns its manifest')
+                self.inner.close()
+        def chunks(writer, value):
+            writers.append(writer)
+            size, inner = original_chunks(writer, value)
+            return size, Chunks(inner)
+        def close(writer):
+            if writer is not live:
+                closed.append('writer')
+                if failed_owner in ('writer', 'both') and not allow_close.is_set():
+                    raise DataflowError('UNKNOWN_EFFECT', 'terminal writer has not closed')
+            original_close(writer)
+        def put(chunks, *, max_bytes, media_type):
+            if media_type == MANIFEST_MEDIA:
+                assert next(iter(chunks))
+                raise primary
+            return original_put(chunks, max_bytes=max_bytes, media_type=media_type)
+        monkeypatch.setattr(TerminalBlocks, 'manifest_chunks', chunks)
+        monkeypatch.setattr(TerminalBlocks, 'close', close)
+        monkeypatch.setattr(store, 'put', put)
+        monkeypatch.setattr(snapshot, 'persist_snapshot', lambda actual: snapshot._persist_terminal(actual, ({}, {}, ())))
+        saver = snapshot.CheckpointSaver(done.set)
+        try:
+            saver.submit(handle)
+            assert done.wait(3)
+            actual, result, error = saver.take_completed()
+            assert actual is handle and result is None and error is primary
+            assert error.__traceback__ is None
+            assert any('cleanup remains pending' in note for note in error.__notes__)
+            assert closed == ['iterator', 'writer'] and len(handle.save_roots) == 1
+            assert workspace.query() < before and writers[0] is not live
+            with pytest.raises((DataflowError, BaseExceptionGroup)):
+                handle.close_roots()
+            assert workspace.query() < before and 'terminal' not in handle.closed_roots
+            allow_close.set()
+            handle.close_roots()
+            assert not handle.save_roots and workspace.query() == before
+            if failed_owner == 'iterator':
+                assert closed.count('writer') == 1
+            elif failed_owner == 'writer':
+                assert closed.count('iterator') == 1
+        finally:
+            allow_close.set()
+            saver.stop(deadline=time.monotonic()+3)
+            handle.close_roots()
+            live.close()

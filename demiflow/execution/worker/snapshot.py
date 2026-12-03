@@ -724,12 +724,13 @@ def _put(store, raw, media):
 def _persist_terminal(handle, retained):
     from demiflow.execution.outputs.terminal_blocks import TerminalBlocks
     from demiflow.execution.outputs.manifests import build_work_manifest, MANIFEST_MEDIA
+    from .chunk_snapshot import save_owners
     if handle.terminal_spec is None:
         return {}
     handle.frame_call(admit_workspace, 2 * handle.terminal_blocks.retained_bytes, handle.services.bounds)
-    blocks = restore_record_blocks(handle.terminal_blocks, services=handle.services,
-                                  frame_call=handle.frame_call, blocks_type=TerminalBlocks)
-    try:
+    with save_owners(handle) as owner:
+        blocks = owner.own(2, restore_record_blocks(handle.terminal_blocks, services=handle.services,
+                              frame_call=handle.frame_call, blocks_type=TerminalBlocks))
         spec, capture = handle.terminal_spec, handle.terminal_blocks
         sink = spec.configuration.get('sink_id', spec.kind)
         with blocks.hold_metadata(retained):
@@ -743,14 +744,8 @@ def _persist_terminal(handle, retained):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Captured terminal totals differ from original leaves')
             with blocks.hold_metadata(manifest):
                 size, chunks = blocks.manifest_chunks(manifest)
-                try:
-                    return {sink: handle.services.store.put(chunks, max_bytes=size, media_type=MANIFEST_MEDIA)}
-                finally:
-                    close = getattr(chunks, 'close', None)
-                    if close is not None:
-                        close()
-    finally:
-        blocks.close()
+                owner.own(0, chunks)
+                return {sink: handle.services.store.put(chunks, max_bytes=size, media_type=MANIFEST_MEDIA)}
 
 
 def _apply_completed_frontiers(handle):
