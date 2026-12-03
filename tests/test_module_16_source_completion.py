@@ -125,6 +125,10 @@ def test_source_completion_crosses_original_cut_contribution_and_recovery_entrie
                           value.partition_id, (value.sources[0].split_id,), ())
     request = cut(work, work_assignments={work.work_id: (value.allocation_id, value.boot_id, value.assignment_epoch)},
                   handoff_completions={value.work_id: contribution.completion_ref})
+    inline = replace(request, handoff_completions={value.work_id: value})
+    inline_raw = wire.encode_wire(inline, type_name='CutRequest', bounds=bounds())
+    assert json.loads(inline_raw)['schema'] == 'demiflow.runtime_wire.v9'
+    assert wire.decode_wire(inline_raw, type_name='CutRequest', bounds=bounds()) == inline
     roots = {contribution.completion_ref, contribution.local_boundary_ref}
     roots.update(value.sources[0].pending_refs)
     if value.sources[0].lease_ref is not None:
@@ -133,7 +137,7 @@ def test_source_completion_crosses_original_cut_contribution_and_recovery_entrie
         confirmed_sinks={}, source_vector=value.sources, schema='demiflow.dataflow_recovery_image.v6',
         completed_work={value.work_id: contribution.completion_ref}, chunk_frontiers={},
         resume_work_ids=(), material_roots=tuple(roots), evidence_refs=(), drained_outputs=())
-    frames = []
+    frames = [('CutRequest', json.loads(inline_raw)['payload'])]
     for item in (contribution, request, image):
         name = type(item).__name__
         raw = wire.encode_wire(item, type_name=name, bounds=bounds())
@@ -150,6 +154,22 @@ def test_source_completion_crosses_original_cut_contribution_and_recovery_entrie
     monkeypatch.setattr(d.CutContribution, '__init__', forbidden)
     for name, payload in frames:
         wire.validate_dataflow_record(payload, type_name=name, bounds=bounds())
+
+
+def test_source_contribution_saved_event_uses_original_owner_decoder():
+    from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_saved
+    value, contribution = source_completion(), source_contribution()
+    event = d.WorkerEvent('demiflow.dataflow_event.v4', 'checkpoint_saved', 'e' * 64,
+        value.run_id, value.attempt, value.fence, value.allocation_id, value.boot_id,
+        value.plan_revision, 'scope', 1, None,
+        dict(cut_id=contribution.cut_id, capture_id='a' * 64, boundary_digest='b' * 64,
+             contribution_wire=wire.encode_wire(contribution, type_name='CutContribution', bounds=bounds()).decode()),
+        value.work_id, value.assignment_epoch)
+    raw = wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds())
+    restored = wire.decode_wire(raw, type_name='WorkerEvent', bounds=bounds())
+    assert decode_checkpoint_saved(restored, bounds=bounds()) == contribution
+    with pytest.raises(d.DataflowError, match='original event owner'):
+        decode_checkpoint_saved(replace(restored, boot_id='other-boot'), bounds=bounds())
 
 
 @pytest.mark.parametrize('kind', ['missing_source', 'two_sources', 'not_eof', 'state', 'channels',
