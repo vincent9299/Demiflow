@@ -139,6 +139,7 @@ def _read_image(journal, action_id, commit_id, prepared):
     from demiflow.execution.storage.reading import read_plan_artifact
     from demiflow.execution.seal.sealed_plans import load_execution_plan
     from demiflow.execution.contracts.dataflow_codec import decode_wire_document, recovery_image_roots
+    from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA, RECOVERY_IMAGE_SCHEMA_V7
     limits = journal.recovery_identity()['limits']
     states = prepared.get('state', {})
     if set(states) != {_STATE}:
@@ -173,7 +174,7 @@ def _read_image(journal, action_id, commit_id, prepared):
         raise RecoveryContractError('Chunk recovery image differs from its original sealed domains')
     if (carrier['run_id'] != original['run_id'] or carrier['action_id'] != action_id
             or carrier['plan_id'] != physical.plan_id or image.commit_id != commit_id
-            or image.schema not in ('demiflow.dataflow_recovery_image.v5', IMAGE_SCHEMA)
+            or image.schema not in (RECOVERY_IMAGE_SCHEMA, RECOVERY_IMAGE_SCHEMA_V7, IMAGE_SCHEMA)
             or chunk_image != (image.cut.schema == CUT_SCHEMA)
             or image.cut.plan_revision != physical.plan_revision or image.cut.sequence != fact['sequence']
             or type(carrier['attempt']) is not int or not 1 <= carrier['attempt'] <= current_attempt

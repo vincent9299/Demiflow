@@ -92,6 +92,10 @@ class FiniteInputDrain:
         self._index_bytes = size
 
     def _frame_call(self, function, *args, retained=0, **kwargs):
+        # A restore candidate is not installed in runner._finite_input yet.
+        # Its validated descriptions coexist with the original live owner.
+        if getattr(self, '_restore_candidate', False):
+            retained += self.retained_bytes
         return self.runner._frame_call(function, *args,
                                        _frame_retained=retained + kwargs.pop('_frame_retained', 0),
                                        _frame_check_stop=self._services.check_stop, **kwargs)
@@ -153,8 +157,13 @@ class FiniteInputDrain:
         self._states, self._entries, self._metadata_bytes = states, members, ceiling
 
     def restore(self, value):
+        if (self._chunk is not None or self._states or self._entries or self._stream is not None
+                or self._active is not None or self._active_entry is not None):
+            raise DataflowError('FENCED', 'Finite restore cannot replace a live input owner')
         if type(value) is not dict or len(value) > self.runner.bounds.max_edges:
             raise DataflowError('FENCED', 'invalid finite read frontier')
+        candidate = FiniteInputDrain(self.runner, services=self._services)
+        candidate._restore_candidate = True
         for edge_id, state in value.items():
             if (type(edge_id) is not str or type(state) is not dict
                     or set(state) != {'seal_ref', 'positions'}):
@@ -163,7 +172,9 @@ class FiniteInputDrain:
                 ref = ArtifactRef(**state['seal_ref'])
             except (TypeError, ValueError) as exc:
                 raise DataflowError('FENCED', 'invalid finite read seal reference') from exc
-            self.adopt(edge_id, ref, restored=state['positions'])
+            candidate.adopt(edge_id, ref, restored=state['positions'])
+        self._states, self._entries, self._metadata_bytes = (candidate._states,
+            candidate._entries, candidate._metadata_bytes)
 
     def snapshot(self):
         if self._chunk is not None:
@@ -231,6 +242,9 @@ class FiniteInputDrain:
         return None
 
     def step(self, *, max_records, deadline_ms):
+        if (type(max_records) is not int or not 0 < max_records < 2**63
+                or type(deadline_ms) is not int or not 0 < deadline_ms < 2**63):
+            raise DataflowError('INVALID_CONTRACT', 'Finite input step requires positive bounded records and deadline')
         if self._chunk is not None:
             return self._chunk.step(max_records=max_records, deadline_ms=deadline_ms)
         runner = self.runner

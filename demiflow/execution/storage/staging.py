@@ -460,7 +460,17 @@ def recover_staging(action, *, bounds, max_items=1024, released_work=None, deadl
     import time
     if type(max_items) is not int or not 0 < max_items <= 4096:
         raise ValueError('Recovery item limit must be in 1..4096')
-    journal, fence = action.context.journal, action.context.fence
+    import math
+    if deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)):
+        raise DataflowError('INVALID_CONTRACT', 'Staging recovery requires a finite original deadline')
+    run = action.context
+    now = time.monotonic()
+    original_deadline = now + min(run.deadline - time.time(),
+        run.limits['timeout_s'] - (now - run.started), bounds.timeout_ms / 1000)
+    deadline = original_deadline if deadline is None else min(deadline, original_deadline)
+    # Cleanup may still run after cooperative cancellation, but it may neither
+    # renew the original run clocks nor turn an expired caller into more time.
+    journal, fence = run.journal, run.fence
     root = action.context.directory / '.dataflow-store'
     cursor = journal.dataflow_recovery_cursor(fence) if released_work is None else ''
     scanned, reclaimed, unknown, inspected_bytes = 0, 0, 0, 0

@@ -51,7 +51,8 @@ def fetch_facts(declaration):
         'request': declaration.request_field, 'output': declaration.output,
         'policy': declaration.policy.declaration(), 'concurrency': declaration.concurrency,
         'request_policy': declaration.request_policy_ref,
-        'layout': declaration.layout, 'max_bytes': declaration.max_bytes}}
+        'layout': declaration.layout, 'max_bytes': declaration.max_bytes,
+        'result_protocol': declaration.result_protocol}}
 
 
 def _fetch_declaration(arguments):
@@ -77,13 +78,17 @@ def analyze_fetch(arguments, *, inputs, callables, resources):
     require_fields(schema, [declaration.request_field])
     reference = {**scalar('record'), 'fields': {
         'uri': field(scalar('str')), 'sha256': field(scalar('str'))}, 'nullable': True}
-    receipt = {'status': field(scalar('str')), 'raw_ref': field(reference)}
-    for name in ('size_bytes', 'attempts', 'http_requests', 'partial_bytes'):
-        receipt[name] = field(scalar('int'), required=False)
+    receipt = {'status': field(scalar('str')), 'terminal': field(scalar('bool')),
+               'raw_ref': field(reference), 'retrieved_at': field(scalar('str')),
+               'size_bytes': field(scalar('int', nullable=True)),
+               'source': field(scalar('record')), 'checks': field(scalar('record')),
+               'storage_domain': field(scalar('record', nullable=True))}
+    for name in ('attempts', 'http_requests', 'partial_bytes'):
+        receipt[name] = field(scalar('int'))
     for name in ('reason', 'detail'):
-        receipt[name] = field(scalar('str'), required=False)
+        receipt[name] = field(scalar('str', nullable=True))
     if declaration.layout == 'bytes':
-        receipt['body'] = field(scalar('bytes'), required=False)
+        receipt['body'] = field(scalar('bytes', nullable=True))
     result = {**schema, declaration.output: field({**scalar('record'),
         'fields': receipt, 'nullable': True})}
     return dict(fields=result, kind='map', driver='stream', cardinality='one', order='unspecified',

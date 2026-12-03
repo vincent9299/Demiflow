@@ -115,7 +115,7 @@ def native_variant(operation, declaration, *, bounds=None) -> NativeVariant | No
     from sys import modules
     receipts = modules.get('demiflow.collect.document_receipts')
     if receipts is not None and type(actor) is receipts.ReadDocumentReceipt:
-        return NativeVariant('verified_read', {}, 'adapter')
+        return NativeVariant('verified_read', {'material_output': True}, 'adapter')
     reading = modules.get('demiflow.collect.reading')
     if reading is not None and type(actor) is reading.ReadDocuments:
         from demiflow.execution.operator_bindings.predicate_state import predicate_policy
@@ -589,6 +589,8 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
     kind = spec.kind
     variant = facts.get('variant')
     fetch = variant is not None and variant.name == 'resource_material_output'
+    native_material = (kind == 'MapOp' and variant is not None
+                       and variant.configuration.get('material_output') is True)
     external_stores = facts.get('external_content_stores', ())
     if external_stores and kind != 'MapOp':
         raise DataflowError('UNSUPPORTED_CAPABILITY',
@@ -610,7 +612,7 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         adapter_variant = EMBEDDING_WORK_ADAPTER
     else:
         adapter_variant = (PROMPT_WORK_ADAPTER if resident_prompt else
-                           'material_output' if fetch or external_stores else '')
+                           'material_output' if native_material or external_stores else '')
     adapter = binding_adapter_for(kind, adapter_variant)
     if adapter is None:
         raise DataflowError('INVALID_CONTRACT', 'No trusted adapter for kernel ' + kind)

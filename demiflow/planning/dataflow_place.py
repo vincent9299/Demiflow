@@ -41,6 +41,7 @@ _RECOVERY_STRENGTH = {"attempt_only": 0, "delivery_only": 1, "final_commit": 2, 
 _RECOVERY_NAME = {value: key for key, value in _RECOVERY_STRENGTH.items()}
 _MEMORY_MODE = "memory_incremental"
 _DURABLE_MODES = frozenset({"durable_incremental", "finite_sealed"})
+_COMPLETE_INPUT_MEMORY_REASON = 'complete_input_residency;'
 
 
 def _error(code: str, message: str, **context: object) -> DataflowError:
@@ -1034,6 +1035,31 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
     if seen_edges != edge_ids:
         raise _error("INVALID_CONTRACT", "every edge must have exactly one exchange")
 
+    # New bounded finite-input candidates retain their semantic finite ports.
+    # Recompute from the original source membership and final kernel grant;
+    # the reason records the choice but is never itself a capability proof.
+    finite_edges = {exchange.edge_id for exchange in physical.exchanges
+                    if exchange.reason.startswith(_COMPLETE_INPUT_MEMORY_REASON)}
+    modes = {exchange.edge_id: exchange.mode for exchange in physical.exchanges}
+    # Repartition previously had only sealed complete inputs. Its new memory
+    # mode requires the proof even if a supplied plan removes the explanation.
+    finite_edges.update(edge.edge_id for edge in graph.edges
+                        if modes[edge.edge_id] == _MEMORY_MODE
+                        and nodes[edge.consumer].kernel.kind == 'RepartitionOp'
+                        and _input_port(nodes[edge.consumer], edge.input_port).requirement == 'finite_complete')
+    finite_memory = {edge.consumer for edge in graph.edges if edge.edge_id in finite_edges}
+    if finite_memory:
+        from .dataflow_budget import complete_input_residency
+        for occurrence in finite_memory:
+            stage = owner[occurrence]
+            if (len(stage.occurrences) != 1
+                    or any(modes[edge.edge_id] != _MEMORY_MODE for edge in graph.edges
+                           if edge.consumer == occurrence)
+                    or complete_input_residency(graph, occurrence, stage,
+                        physical.sources, physical.splits, bounds=physical.bounds,
+                        policy=physical.policy) is None):
+                raise _error('INVALID_CONTRACT', 'Sealed finite input lacks its complete residency proof')
+
     incoming: dict[str, set[str]] = {occ: set() for occ in nodes}
     for edge in graph.edges:
         node = nodes[edge.consumer]
@@ -1894,6 +1920,22 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         _measured_relational=_measured_relational, _source_width=_source_width,
         _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal, source_domains=source_domains)
     whole = _compile_whole_physical(graph, snapshots, splits, **arguments)
+    if (not graph.jobs and policy.durability != 'durable'
+            and any(node.kernel.inputs and all(port.requirement == 'finite_complete'
+                    for port in node.kernel.inputs) for node in graph.nodes)):
+        try:
+            memory = _compile_whole_physical(graph, snapshots, splits, **arguments, _finite_memory=True)
+        except DataflowError as error:
+            if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+                raise
+        else:
+            # Compare complete layouts, including their actual checkpoint P.
+            # Removing an existing asynchronous proof is not a memory win.
+            if (whole.checkpoint_storage_bytes is None or memory.checkpoint_storage_bytes is not None):
+                before = sum(edge.mode in _DURABLE_MODES for edge in whole.exchanges)
+                after = sum(edge.mode in _DURABLE_MODES for edge in memory.exchanges)
+                if after < before:
+                    whole = memory
     if source_domains is None:
         return whole
     from .dataflow_chunks import _compile_chunk_candidate, prefer_chunk_candidate, _domain
@@ -1924,7 +1966,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                       finite_spool_bound=None,
                       _allow_specialized_relations=True, _measured_relational=False,
                       _source_width=None, _ordered_finite=False, _measured_terminal=False,
-                      source_domains=None, _preserve_chunk_sources=False) -> PhysicalDataflow:
+                      source_domains=None, _preserve_chunk_sources=False, _finite_memory=False) -> PhysicalDataflow:
     _check_bounds(bounds)
     snapshot_ids = {snapshot.source_id for snapshot in snapshots}
     if snapshot_ids != set(graph.sources):
@@ -1939,6 +1981,13 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     declared_graph = graph
     graph = minimum_workspace_graph(graph, bounds, allow_measured_terminal=_measured_terminal or any(
         s.replay == "attempt_only" for s in snapshots), measured_relational=_measured_relational)
+    finite_memory = frozenset()
+    if _finite_memory:
+        from .dataflow_budget import complete_input_floor_graph
+        graph, finite_memory = complete_input_floor_graph(declared_graph, graph, snapshots, splits,
+                                                         bounds=bounds, policy=policy)
+        if not finite_memory:
+            raise _error('RESOURCE_INFEASIBLE', 'No complete finite input fits an original kernel grant')
     from .dataflow_training import physical_values, reference_only_sources
     refs = reference_only_sources(graph)
     # Version-only training inputs have no executable split, but their access
@@ -1997,6 +2046,14 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     if adapted != exchanges:
         stages, exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds,
                                           exchange_overrides=adapted, seal_windows=False)
+    if finite_memory:
+        owners = _stage_of_occurrence(stages)
+        eligible = {occ for occ in finite_memory if len(owners[occ].occurrences) == 1}
+        edges = {edge.edge_id for edge in graph.edges if edge.consumer in eligible
+                 and edge.edge_id not in ordered_material}
+        exchanges = tuple(replace(edge, mode=_MEMORY_MODE, scope_id=None, storage_bytes=0,
+                                  reason=_COMPLETE_INPUT_MEMORY_REASON + edge.reason)
+                          if edge.edge_id in edges else edge for edge in exchanges)
     graph_requested_exchanges = exchanges
     try:
         stages, exchanges, residency = _select_budgeted_residency(
@@ -2012,12 +2069,13 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
             raise
         # A larger optional stage may not coexist with other mandatory
         # reservations. Retry only this fresh physical choice, before sealing.
-        return _compile_whole_physical(graph, snapshots, splits, policy=policy, hosts=hosts, bounds=bounds,
+        return _compile_whole_physical(declared_graph, snapshots, splits, policy=policy, hosts=hosts, bounds=bounds,
                                  constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
                                  _allow_specialized_relations=False,
                                  _measured_relational=_measured_relational, _source_width=_source_width,
                                  _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal,
-                                 source_domains=source_domains, _preserve_chunk_sources=_preserve_chunk_sources)
+                                 source_domains=source_domains, _preserve_chunk_sources=_preserve_chunk_sources,
+                                 _finite_memory=_finite_memory)
     from .dataflow_training import relax_model_exchanges
     stages, exchanges, residency = relax_model_exchanges(graph, stages, exchanges, residency,
         policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains,

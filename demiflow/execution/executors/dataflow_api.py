@@ -238,13 +238,15 @@ def _run_dataset_action(request: ActionRequest, *, after_prepare=None) -> object
 def _close_action_delivery(request, handle, *, iterator=None, primary_failure=None,
                            completed=None):
     """Drain the original delivery and action before publishing final counters."""
+    from demiflow.data.stats import observe_execution_metadata
     from demiflow.execution.journal.run_telemetry import record_execution_metadata
     completed = set() if completed is None else completed
     failure = primary_failure
     for step, label, cleanup in (
             ('delivery', 'Delivery cleanup also failed: ', getattr(iterator, 'close', None)),
             ('action', 'Action cleanup also failed: ', handle.close),
-            ('metadata', 'Execution metadata also failed: ', lambda: record_execution_metadata(request, handle._execution))):
+            ('metadata', 'Execution metadata also failed: ', lambda: observe_execution_metadata(
+                request.observe, record_execution_metadata(request, handle._execution)))):
         if step in completed:
             continue
         try:

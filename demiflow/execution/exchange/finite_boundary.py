@@ -435,20 +435,45 @@ class FiniteBoundaryVerifier:
         self.coverages[key] = ref, contract.merge_checkpoint_ranges([*ranges, *coverage['ranges']])
         self._admit_metadata()
 
-    def prove(self):
-        """Verify all producers and exact range conservation for every real target."""
+    def prove(self, *, participating_partitions=None, final=True):
+        """Verify actual manifests and the consumers in the original cut.
+
+        A nonfinal producer wave may precede other producers and consumers.
+        Its existing completion closure retains the unconsumed manifest; an
+        absent member supplies neither a success fact nor consumed ranges.
+        Once a consumer participates, its seal still needs every producer.
+        """
         edges = self.specs  # An absent/unsealed producer is not a proven empty stream.
+        if type(final) is not bool or (participating_partitions is not None
+                and (type(participating_partitions) is not frozenset
+                     or any(type(value) is not str for value in participating_partitions))):
+            _fail('finite wave requires its original frozen work membership', 'INVALID_CONTRACT')
+        if participating_partitions is None:
+            participating_partitions = frozenset(part for spec in edges.values()
+                for part in (*spec.producer_partitions, *spec.consumer_partitions))
         results = {}
         for edge in edges:
             spec = self.specs[edge]
-            if {producer for eid, producer in self.producers if eid == edge} != set(spec.producer_partitions):
+            actual = {producer for eid, producer in self.producers if eid == edge}
+            consumers = set(spec.consumer_partitions) & participating_partitions
+            required = (set(spec.producer_partitions) if final or consumers
+                        else set(spec.producer_partitions) & participating_partitions)
+            if not required <= actual or not actual <= set(spec.producer_partitions):
                 _fail('finite scope lacks an original successful producer', 'CAPACITY_PENDING')
             for producer in spec.producer_partitions:
+                if producer not in actual:
+                    continue  # Future work is not an empty/succeeded producer.
                 original = self.producers[edge, producer]
                 total = original.last_sequence + 1
                 full = [[0, total]] if total else []
                 selections = {}
                 for target in exchange_stream_targets(spec, producer):
+                    if not final and target not in participating_partitions:
+                        if ((edge, target) in self.finished_consumers
+                                or (edge, producer, target) in self.coverages):
+                            _fail('finite coverage names a consumer outside its original cut', 'FENCED')
+                        selections[target] = []
+                        continue  # Verify the body, without claiming adoption.
                     if (edge, target) in self.finished_consumers:
                         if self.finished_consumers[edge, target][producer] != original:
                             _fail('completed consumer seal differs from this original producer', 'FENCED')

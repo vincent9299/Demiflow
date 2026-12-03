@@ -409,6 +409,7 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
             driver._bounds, driver._physical, driver._state = physical.bounds, physical, 'failed'
             driver._store, driver._checkpoint = env.store, coord
             driver._channels = driver._acquisition = driver._publication_future = None
+            driver._completed_save = None
             driver._graph_write = None
             driver._chunk_domains = {}
             driver._endpoints, driver._current_worker_observations = {}, {}
@@ -496,7 +497,10 @@ def test_live_resume_releases_prepared_candidate_holds_only_after_original_exit(
         assert collect() == [{'x': 1}, {'x': 2}]
         recovered, = resumed.journal.execution_commits('action-1')
         assert recovered['status'] == 'acked' and recovered['commit_id'] == prior['commit_id']
-        assert live_members() == ({owner: 0 for owner in owners} if proof_available else before)
+        after = live_members()
+        assert after[cut_owner] == 0  # Original recovery-generation CAS owns the material now.
+        assert {owner: after[owner] for owner in completion_owners} == {
+            owner: 0 if proof_available else before[owner] for owner in completion_owners}
 
 
 @pytest.mark.parametrize('phase_kind', [None, 'finite', 'durable'])

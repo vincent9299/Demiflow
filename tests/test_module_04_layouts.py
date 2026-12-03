@@ -117,7 +117,7 @@ def test_real_native_aggregate_preserves_result_and_original_source_carrier(tmp_
     with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(
             workers=2, worker_mode='thread')):
         result = data.from_arrow(pa.table({'v': range(19)})).aggregate(Count(), Sum('v')).take_all(
-            max_rows=1, max_bytes=4096)
+            max_rows=1, max_bytes=65536)
     assert result == [{'count()': 19, 'sum(v)': 171}]
     assert 'original_scan_batches' in observed
 

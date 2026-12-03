@@ -1035,7 +1035,8 @@ class DataflowScheduler:
             raise DataflowError('BUDGET_EXCEEDED', 'Work and restore references exceed the control byte bound')
         if self._execution_shares is not None:
             self._execution_shares._admit_work(self._action_id, lease.allocation_id, lease.boot_id,
-                                              self._execution_cohorts((work.stage_id,)))
+                                              self._execution_cohorts((work.stage_id,)),
+                                              work=work, assignment_epoch=epoch)
         self._assignment_epoch = epoch
         self._work_assignments[lease.allocation_id] = (work, epoch, restore_ref)
         self._allocation_by_work[work.work_id] = lease.allocation_id

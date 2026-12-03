@@ -48,12 +48,33 @@ def test_every_compiled_graph_of_the_corpus_fits_the_schema(graphs):
     # The prior 316 graph floor already excluded retired business queues.
     # D06/D09 remove three metadata-only terminal declarations plus their
     # three action captures; schema/columns/size are passive SDK queries.
-    # Ordered union preserves the two former prepend graphs.
-    assert len(graphs) >= 310
+    # Ordered union preserves the two former prepend graphs. Six 64/80-KiB
+    # sort cases cannot hold the original finite spool plus algorithm minimum
+    # and are now refused at compilation, before producing an unusable graph.
+    assert len(graphs) >= 304
     assert {'case map_fetch', 'case map_fetch_bytes', 'case map_search_web',
             'captured map_fetch', 'captured map_search_web'} <= set(graphs)
     found = {name: configuration_findings(graph) for name, graph in graphs.items()}
     assert {name: value for name, value in found.items() if value} == {}
+
+
+
+@pytest.mark.parametrize('budget', ['m64_r8_b20', 'm80_r8_b20', 'm80_r8_b16_s128'])
+@pytest.mark.parametrize('operation', ['sorts', 'write_lance_sorted'])
+def test_small_sort_corpus_cases_refuse_the_actual_insufficient_algorithm_window(context, budget, operation):
+    from demiflow.data.plan import SortOp
+    from demiflow.execution.kernels.operator import finite_spool_windows
+    from demiflow.operators.ordering import sort_workspace_floor
+    from demiflow.planning.dataflow_compile import compile_kernel_spec
+    # Even granting the entire original run ceiling to this kernel cannot
+    # fit its finite-port partition and original sort algorithm simultaneously.
+    # This pins each of the six removed graphs, instead of only lowering a count.
+    bounds = corpus.BOUNDS[budget]()
+    kernel = compile_kernel_spec(SortOp(('id',)), program_ref=None, bounds=corpus.bounds())
+    windows = finite_spool_windows(kernel, bounds=bounds, memory_bytes=bounds.max_resident_bytes)
+    assert windows['execution_bytes'] < sort_workspace_floor(bounds)
+    with pytest.raises(DataflowError, match='Sort finite windows cannot fit'):
+        corpus.lower_case(f'budget/{operation}@{budget}', context)
 
 
 def test_every_key_the_corpus_produces_has_one_writer(graphs):

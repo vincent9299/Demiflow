@@ -131,27 +131,12 @@ class ChunkInput:
         borrowed = read_peer(ref.peer, bounds=runner.bounds, receiver=runner._peer.endpoint,
             transport=runner._peer, deadline_ms=runner.bounds.timeout_ms, on_released=release.release,
             requirement=self.spec.transport_requirement, frame_call=drain._frame_call)
-        records = None
-        try:
-            count = size = 0
-            records = runner._transfer_records(borrowed.body, borrowed.format)
-            for record in records:
-                count += 1
-                size += record.encoded_bytes
-                if count > entry['rows'] or size > entry['bytes']:
-                    raise DataflowError('CORRUPT_ARTIFACT', 'Chunk peer exceeds its actual declared output')
-            record = None
-            if (count, size) != (entry['rows'], entry['bytes']):
-                raise DataflowError('CORRUPT_ARTIFACT', 'Chunk peer differs from its actual declared output')
-            self._borrowed, self._release = borrowed, release
-            borrowed = None
-            self._records = runner._transfer_records(self._borrowed.body, self._borrowed.format)
-            return True
-        finally:
-            if records is not None:
-                records.close()
-            if borrowed is not None:
-                borrowed.close()
+        # Retain the original borrow before constructing its iterator. The
+        # step loop verifies every decoded member under its own quantum;
+        # opening a peer must not hide an unbounded validation pass.
+        self._borrowed, self._release = borrowed, release
+        self._records = runner._transfer_records(borrowed.body, borrowed.format)
+        return True
 
     def _next(self):
         runner, entry = self.drain.runner, self.members[self.member]
@@ -175,8 +160,11 @@ class ChunkInput:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Chunk input ended outside its actual output range')
             return None
         self._scanned += 1
+        size = self._logical if self._records is not None else self._encoded
+        if size > entry['bytes']:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Chunk input exceeds its actual declared output bytes')
         if self._scanned > entry['rows']:
-            raise DataflowError('CORRUPT_ARTIFACT', 'Chunk input contains excess records')
+            raise DataflowError('CORRUPT_ARTIFACT', 'Chunk input exceeds its actual declared output rows')
         return record
 
     def step(self, *, max_records, deadline_ms):
@@ -198,13 +186,18 @@ class ChunkInput:
             used = False
             try:
                 record = self._next()
-                if type(self.work.input_refs[self.member]) is ArtifactRef and not self._verified:
-                    # The original store checks the complete content digest at
-                    # EOF. Authenticate the bounded forest before invoking a
-                    # callback, yielding through the same step quantum. This
-                    # cursor is a physical scan, never business progress.
+                if not self._verified:
+                    # Verify the complete original peer count/bytes or store
+                    # digest before invoking business. Physical validation and
+                    # restored-prefix skips consume the same finite quantum.
                     if record is None:
-                        self.close()
+                        if self._borrowed is None:
+                            self.close()
+                        else:
+                            self._records.close()
+                            self._records = None
+                            self._scanned = self._logical = self._encoded = 0
+                            self._records = runner._transfer_records(self._borrowed.body, self._borrowed.format)
                         self._verified = True
                     else:
                         del record
@@ -221,6 +214,7 @@ class ChunkInput:
                     continue
                 if self._scanned <= self.position:
                     del record  # Real restored prefix, never re-run its callback.
+                    processed += 1
                     continue
                 from .checkpoint_window import growth_scope
                 used = True

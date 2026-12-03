@@ -19,7 +19,7 @@ def observe(monkeypatch):
     monkeypatch.setattr(write_operator, 'submit_write', submit)
     def retired(*args, **kwargs):
         raise AssertionError('The retired batch dispatcher was called')
-    monkeypatch.setattr(write_operator, 'submit_write_batch', retired)
+    monkeypatch.setattr(write_operator, 'submit_write_batch', retired, raising=False)
     return calls
 
 

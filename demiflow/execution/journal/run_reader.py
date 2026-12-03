@@ -727,6 +727,14 @@ class RunReader:
             pointer = result['write_fact']
             if type(pointer) is not dict or set(pointer) != {'parent_action_id', 'occurrence_id', 'scope_id', 'commit_id', 'ordinal'}:
                 raise RunReadError('Invalid original graph-write result pointer')
+            from demiflow.execution.contracts.recovery_contract import identifier
+            try:
+                for field in ('parent_action_id', 'occurrence_id', 'scope_id', 'commit_id'):
+                    identifier(pointer[field])
+            except RecoveryContractError as exc:
+                raise RunReadError('Invalid original graph-write result identity') from exc
+            if type(pointer['ordinal']) is not int or not 0 <= pointer['ordinal'] < 2**63:
+                raise RunReadError('Invalid original graph-write result ordinal')
             occurrence = pointer['occurrence_id']
             if occurrence != action_id:
                 # A v3 report permission is not a compiled occurrence. Only
@@ -752,9 +760,28 @@ class RunReader:
             scope = _bounded_object(row[1])
             if (fact is None or fact['status'] != 'acked' or fact['action_id'] != pointer['scope_id']
                     or scope is None or scope.get('schema') != 'demiflow.write.v1'
-                    or scope.get('node_id') != occurrence or scope['request']['ordinal'] != pointer['ordinal']):
+                    or scope.get('node_id') != occurrence or type(scope.get('request')) is not dict
+                    or type(scope['request'].get('ordinal')) is not int
+                    or scope['request']['ordinal'] != pointer['ordinal']):
                 raise RunReadError('Graph-write result has no matching original ACK')
-            evidence = dict(kind='graph_write', attempt=retained or selected_attempt, **pointer)
+            sinks = fact['intent'].get('sinks')
+            prepared = fact['prepared']
+            if (type(sinks) is not list or len(sinks) != 1 or type(sinks[0]) is not str
+                    or set(fact['receipts']) != set(sinks) or type(prepared) is not dict
+                    or type(prepared.get('sinks')) is not dict or set(prepared['sinks']) != set(sinks)):
+                raise RunReadError('Graph-write ACK lacks its original single sink preparation and receipt')
+            original = fact['receipts'][sinks[0]]
+            if (original.get('commit_id') != pointer['commit_id'] or original.get('sink_id') != sinks[0]
+                    or original.get('status') != 'committed'):
+                raise RunReadError('Graph-write receipt differs from its original ACK identity')
+            # Only 12 interprets native target/receipt grammars. These bounds
+            # are the readonly metadata ceiling, never a new execution quota.
+            from dataclasses import replace
+            from demiflow.execution.seal.sealed_plans import sealed_read_bounds
+            from demiflow.execution.outputs.write_history import write_history_summary
+            summary = write_history_summary(declaration=scope, receipt=original,
+                bounds=replace(sealed_read_bounds(), max_state_bytes=MAX_DOCUMENT_BYTES))
+            evidence = dict(kind='graph_write', attempt=retained or selected_attempt, **pointer, **summary)
         current_state = self.document('execution_state', _STATE_BYTES) or {}
         value = dict(action_id=action_id, attempt=selected_attempt, current_attempt=current_attempt,
                      revision=current_state.get('revision', 0), action_sequence=self.action_sequence(selected_attempt),

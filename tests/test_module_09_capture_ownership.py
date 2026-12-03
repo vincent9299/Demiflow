@@ -99,6 +99,62 @@ def test_capture_cleanup_retries_failed_root_without_releasing_aliases_twice():
     assert calls == ['failed', 'success', 'failed']
 
 
+def test_partial_capture_preserves_primary_failure_and_original_failed_roots(monkeypatch):
+    from demiflow.execution.worker import snapshot
+    calls = []
+    class Root:
+        retained_bytes = 128
+        fail = True
+        def close(self):
+            calls.append('failed')
+            if self.fail:
+                raise RuntimeError('release pending')
+    failed = Root()
+    successful = NS(retained_bytes=32, close=lambda: calls.append('success'))
+    runner, primary = NS(), ValueError('invalid original capture')
+    def capture(owner, command, *, deadline, captures):
+        calls.append('capture')
+        captures.extend((failed, successful, successful))
+        raise primary
+    monkeypatch.setattr(snapshot, '_capture_snapshot', capture)
+    with pytest.raises(ValueError) as error:
+        snapshot.capture_snapshot(runner, object(), deadline=1)
+    assert error.value is primary and 'cleanup remains pending' in primary.__notes__[0]
+    assert calls == ['capture', 'failed', 'success']
+    assert runner._capture_cleanup_roots == [failed]
+    # A second request cannot construct a new image while the original failed
+    # release still owns memory. Successful independent roots are not retried.
+    with pytest.raises(RuntimeError, match='release pending'):
+        snapshot.capture_snapshot(runner, object(), deadline=1)
+    assert calls == ['capture', 'failed', 'success', 'failed']
+    failed.fail = False
+    snapshot.close_capture_cleanup_roots(runner)
+    assert runner._capture_cleanup_roots == []
+
+
+def test_runner_exit_keeps_failed_capture_and_closes_business_roots_once():
+    from test_direct_callback_close_boundary import direct_runner
+    runner, worker, release, _, closed = direct_runner()
+    release.set()
+    worker.join(1)
+    attempts = []
+    class Root:
+        retained_bytes = 128
+        def close(self):
+            attempts.append(True)
+            if len(attempts) == 1:
+                raise RuntimeError('original capture release pending')
+    root = Root()
+    runner._capture_cleanup_roots = [root]
+    with pytest.raises(RuntimeError, match='capture release pending'):
+        runner.close()
+    assert runner._capture_cleanup_roots == [root]
+    assert not getattr(runner, '_closed_locally', False) and closed == [True, True]
+    runner.close()
+    assert runner._capture_cleanup_roots == [] and runner._closed_locally
+    assert attempts == [True, True] and closed == [True, True]
+
+
 def test_source_material_keeps_original_logical_facts_and_shared_cut_ceiling(monkeypatch):
     from test_chunk_contract import chunk
     from test_transport_contracts import peer

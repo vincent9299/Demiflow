@@ -121,8 +121,9 @@ def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bou
             except BaseException as cleanup:
                 _retain_cleanup_error(failure, cleanup)
             try:
+                from demiflow.data.stats import observe_execution_metadata
                 from demiflow.execution.journal.run_telemetry import record_execution_metadata
-                record_execution_metadata(request, execution)
+                observe_execution_metadata(request.observe, record_execution_metadata(request, execution))
             except BaseException as observation:
                 _retain_cleanup_error(failure, observation, 'Execution metadata also failed: ')
         raise
@@ -130,6 +131,7 @@ def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bou
 
 def run_graph_action(request, *, control_timeout_s):
     from dataclasses import replace
+    from demiflow.data.stats import observe_execution_metadata
     from demiflow.execution.action_driver.services import resolve_action_runtime
     from demiflow.execution.journal.run_telemetry import record_execution_metadata
     from ...planning.dataflow_graph_adapter import graph_credit
@@ -167,7 +169,8 @@ def run_graph_action(request, *, control_timeout_s):
         failure = primary_failure
         for label, cleanup in (
                 ('Graph cleanup also failed: ', handle.close),
-                ('Execution metadata also failed: ', lambda: record_execution_metadata(request, handle._execution))):
+                ('Execution metadata also failed: ', lambda: observe_execution_metadata(
+                    request.observe, record_execution_metadata(request, handle._execution)))):
             try:
                 cleanup()
             except BaseException as exc:
@@ -288,10 +291,13 @@ class DataflowExecution:
         self._publication_resumed = False
         self._publication_stopping = False
         self._publication_frontiers = None
+        self._publication_ack_summaries = {}
         self._source_credit_rotation = 0
         self._source_done = set()
         self._source_credit_needs_rotation = False
         self._node_metrics = {}
+        self._unavailable_node_metric_bases = set()
+        self._restored_metric_output_baseline = 0
         self._graph_finished = {}
         self._observed_workers = {}
         self._current_worker_observations = {}
@@ -1169,6 +1175,10 @@ class DataflowExecution:
             from demiflow.execution.outputs.write_operator import GraphWriteService
             self._graph_write = GraphWriteService(self, barriers, publication_bytes=publication_reservation.bytes)
             self._services.journal_service.bind_graph_write(self._graph_write)
+            # Original write scopes must settle before parent recovery can
+            # retire their candidate material, including completed-live replay.
+            # An unresolved write also prevents any fresh target startup hook.
+            self._graph_write.preflight_recovery()
             self._graph_write.start()
         if graph.jobs:
             from .fit import FitDependencies
@@ -1892,7 +1902,7 @@ class DataflowExecution:
                 try:
                     self._drain_publication()
                 except BaseException as cleanup:
-                    failure.add_note('Checkpoint publication also failed: ' + str(cleanup))
+                    _retain_cleanup_error(failure, cleanup, 'Checkpoint publication also failed: ')
             raise
 
     def _pump_once(self, *, deadline_ms: int) -> ExecutionStatus:
@@ -2356,7 +2366,10 @@ class DataflowExecution:
             self._failure = restore_failure(payload)
             self._state = "failed"
             # An already-started publisher can still pump controls on unwind.
-            self._services.journal_service.stop_model_admission(COOPERATIVE_FAILURE_STOP_REASON)
+            try:
+                self._services.journal_service.stop_model_admission(COOPERATIVE_FAILURE_STOP_REASON)
+            except BaseException as cleanup:
+                _retain_cleanup_error(self._failure, cleanup, 'Model admission stop also failed: ')
             raise self._failure
         if event.kind == 'closed':
             return  # Closure is a physical observation, never logical completion.
@@ -2418,7 +2431,8 @@ class DataflowExecution:
             key = self._report_keys.get(occ)
             if key is not None:
                 self._checked.progress(key, **{k: metrics[k] - (old[k] or 0)
-                                              for k in metrics if metrics[k] is not None})
+                    for k in metrics if metrics[k] is not None
+                    and (k != 'rows_output' or (occ, partition) not in self._unavailable_node_metric_bases)})
                 self._checked.flush_observations()
             if self._driver_diagnostics is not None:
                 self._driver_diagnostics.submit(event, occurrences=assigned)
@@ -3087,6 +3101,26 @@ class DataflowExecution:
                     return False  # Pending evidence must contribute in this actual cut.
         return True
 
+    def _finite_phase_metadata(self, phase_index, *, phase_done):
+        """Freeze never-dispatched partitions alongside the actual cut owners.
+
+        A finite phase can need several waves of the same physical workers.
+        Pending partitions have no worker state; dispatched but unconfirmed
+        work remains in the cut's original work/assignment maps. After a wave
+        is ACKed, retain the explicit projection even when its pending set is
+        empty so the coordinator can prove the whole phase really completed.
+        """
+        prior = self._checkpoint.residency
+        if not (self._whole_pending or len(self._phases) > 1 or self._completed_stages
+                or prior is not None and prior.get('schema') == 'demiflow.finite_residency.v2'):
+            return None
+        from demiflow.execution.checkpoint.residency import finite_metadata
+        return finite_metadata(active_stages=self._phases[phase_index],
+            completed_stages=self._completed_stages, phase_done=phase_done,
+            satisfied_splits=self._checkpoint.satisfied_splits(),
+            finite_seals=self._exchange.finite_seals,
+            pending_partitions=tuple(self._whole_pending))
+
     def _advance_cut(self):
         if (self._chunk_domains and not self._checkpoint_requested and self._cut is None
                 and not all(state['finished'] for state in self._chunk_domains.values())):
@@ -3158,16 +3192,11 @@ class DataflowExecution:
                               for key, owner in owners.items()):
                 if not self._ensure_checkpoint_capacity():
                     return
-                residency = None
                 if self._durable_residency is not None:
                     residency = self._durable_residency.metadata(
                         False, self._checkpoint.satisfied_splits())
-                elif len(self._phases) > 1 or self._completed_stages:
-                    from demiflow.execution.checkpoint.residency import finite_metadata
-                    residency = finite_metadata(active_stages=self._phases[phase_index],
-                        completed_stages=self._completed_stages, phase_done=False,
-                        satisfied_splits=self._checkpoint.satisfied_splits(),
-                        finite_seals=self._exchange.finite_seals)
+                else:
+                    residency = self._finite_phase_metadata(phase_index, phase_done=False)
                 self._capture_round = CaptureRound(self, {key: self._works[key] for key in owners}, owners,
                                                   completed=completed, residency=residency)
                 self._cut = self._capture_round.cut
@@ -3211,6 +3240,8 @@ class DataflowExecution:
                 and (durable is not None or self._stopping or self._checkpoint_requested or phase_drained)
                 and all(key in self._pending_completions or self._owns_current_work(workers, key, owner)
                         for key, owner in owners.items())):
+            if not self._ensure_checkpoint_capacity():
+                return
             self._start_checkpoint_deadline()
             self._source_exhausted = self._checkpoint.sources_exhausted()
             phase_done = not self._whole_pending and self._phase_work_assignments.keys() <= self._pending_completions.keys()
@@ -3231,16 +3262,10 @@ class DataflowExecution:
                 self._cut = self._checkpoint.begin(final=final,
                     participants=participants,
                     residency=durable.metadata(phase_done, self._checkpoint.satisfied_splits()), **membership)
-            elif len(self._phases) > 1 or self._completed_stages:
-                from demiflow.execution.checkpoint.residency import finite_metadata
-                residency = finite_metadata(active_stages=self._phases[phase_index],
-                    completed_stages=self._completed_stages, phase_done=phase_done,
-                    satisfied_splits=self._checkpoint.satisfied_splits(), finite_seals=self._exchange.finite_seals)
+            else:
                 self._cut = self._checkpoint.begin(final=final,
                     participants=participants,
-                    residency=residency, **membership)
-            else:
-                self._cut = self._checkpoint.begin(final=final, participants=participants, **membership)
+                    residency=self._finite_phase_metadata(phase_index, phase_done=phase_done), **membership)
             for work_id, owner in owners.items():
                 completed = self._pending_completions.get(work_id)
                 if completed is not None:
@@ -3323,7 +3348,9 @@ class DataflowExecution:
         self._checkpoint_deadline = None
         self._clear_checkpoint_wait()
         self._last_checkpoint_rows, self._last_checkpoint_outputs, deliveries, self._last_edge_acks = self._publication_frontiers
-        self._exchange.published(deliveries)
+        self._exchange.published(deliveries,
+            captured_summaries=self._publication_ack_summaries[self._cut.cut_id])
+        self._publication_ack_summaries.clear()
         self._checkpoint_at = time.monotonic()
         for endpoint, contribution, capture_id in self._publication_receipt_targets:
             try:
@@ -3678,7 +3705,14 @@ class DataflowExecution:
         from ...resources.capacity import track_owned_thread
         if self._publication_future is not None or self._completed_save is not None:
             raise DataflowError('INVALID_CONTRACT', 'only one checkpoint publication may run')
+        if self._publication_ack_summaries:
+            raise DataflowError('INVALID_CONTRACT', 'An original publication still owns its ACK summaries')
         self._publication_frontiers = (*self._checkpoint_frontiers(), *self._exchange.snapshot_acks())
+        # 11 reserves the original control room before copying or hashing its
+        # bounded released identities. A sampled count cannot identify which
+        # deliveries this cut covered, particularly for zero-row deliveries.
+        self._publication_ack_summaries[self._cut.cut_id] = self._exchange.snapshot_ack_summaries(
+            reserve_retained=self._control_residency.reserve_retained)
         self._publication_resumed = False
         if self._capture_round is not None:
             self._publication_resumed = True  # Business never stopped for local capture/save.
@@ -3873,6 +3907,7 @@ class DataflowExecution:
         action = self.request.action
         live_rows = None if action.replaying else {
             key: self._node_metrics[key]['rows_output'] for key in self._graph_finished
+            if key in self._node_metrics and key not in self._unavailable_node_metric_bases
         }
         committed = committed_graph_metrics(self._graph, self._physical, self._restore_image,
             self._store, bounds=self._bounds, live_rows=live_rows)
