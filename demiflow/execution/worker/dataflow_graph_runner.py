@@ -1345,9 +1345,13 @@ class WorkerGraphRunner:
 
     def _ready_peer_commands(self):
         """Metadata-only selection; never dequeue or read future payloads."""
-        result, owner, size, physical, limit = [], None, 0, 0, MAX_PEER_BATCH
+        from demiflow.execution.contracts.transport import validate_peer_locator
+        from demiflow.execution.exchange.dataflow_transport import select_transport
+        result, owner, size, physical, rows, limit = [], None, 0, 0, 0, MAX_PEER_BATCH
         if self._checkpoint_window is not None:
             return result
+        work, epoch = self._work_binding
+        available = self.e._frame_workspace.query()
         with self._condition:
             if self._storage_pause_id is not None or self._sealed_cut is not None or self._cut_controls or self._replaying_checkpoint:
                 return result
@@ -1361,22 +1365,40 @@ class WorkerGraphRunner:
                 spec = self._exchange.get(command.get('edge_id'))
                 if spec is None or spec.mode != 'memory_incremental':
                     break
-                current = (command.get('edge_id'), command.get('producer_partition'),
-                    command.get('route_epoch'), peer.get('producer'), peer.get('tcp'), peer.get('local'))
-                count = peer.get('bytes')
-                if type(count) is not int or count < 0 or count > self.bounds.max_batch_bytes:
+                if (command.get('work_id'), command.get('assignment_epoch')) != (work.work_id, epoch):
                     break
-                cost = (self._peer_read_workspace(peer, spec)
-                    if spec.transport_requirement == 'same_host_shared' else count)
+                producer = validate_peer_locator(peer)
+                binding = self.e._transport_inputs.get((work.work_id, epoch, spec.edge_id, producer.identity))
+                if binding is None or binding[1] != producer:
+                    break
+                carrier = select_transport(mode=spec.mode, producer=producer, consumer=self._peer.endpoint,
+                    format=peer['format'], size_bytes=peer['bytes'], offers=peer['offers'],
+                    direct_ready=False, independent_progress=True, shared_allowed=binding[2],
+                    shared_budget_fits=True, tcp_budget_fits=spec.transport_requirement == 'any',
+                    shm_min_bytes=self.e.assignment.exchange_shared_min_bytes,
+                    requirement=spec.transport_requirement)
+                if carrier == 'pending':
+                    break
+                current = (command.get('edge_id'), command.get('producer_partition'),
+                    command.get('route_epoch'), work.work_id, epoch, producer.identity, carrier,
+                    peer.get('tcp'), peer.get('local'))
+                count = peer.get('bytes')
+                block_rows = command['block'].get('row_count')
+                if (type(count) is not int or count < 0 or count > self.bounds.max_batch_bytes
+                        or type(block_rows) is not int or block_rows < 0):
+                    break
+                cost = self._peer_read_workspace(peer, spec)
                 if ((owner is not None and current != owner)
-                        or len(result) >= min(spec.credit_rows, self.bounds.max_pending_events)
-                        or size + count > spec.credit_bytes
-                        or physical + cost > self.bounds.max_resident_bytes):
+                        or len(result) >= self.bounds.max_pending_events
+                        or rows + block_rows > spec.credit_rows
+                        or size + count > min(spec.credit_bytes, self.bounds.max_batch_bytes)
+                        or physical + cost > min(available, self.bounds.max_resident_bytes)):
                     break
                 owner = current
                 result.append(command)
                 size += count
                 physical += cost
+                rows += block_rows
         return result
 
     def _step_ready(self):
