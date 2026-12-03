@@ -3,6 +3,7 @@ import asyncio
 from functools import partial
 import time
 from contextvars import ContextVar
+import threading
 
 from demiflow.services.blocking_io import BlockingIOPool
 from demiflow.execution.contracts.dataflow import (
@@ -38,7 +39,7 @@ class _HTTPAttempt:
         self.scope = resource_budget_scope(effects.action, effects.occurrence, record,
                                            effects.projection['declaration_digest'])
         self.sequence = 0
-        self.permit = None
+        self.selected = None
         self.route_grant = None
 
     def phase(self, step, **options):
@@ -68,7 +69,8 @@ class _HTTPAttempt:
 class SearchEffects:
     """The bound operator uses narrow services; it never creates a run or commit."""
 
-    def __init__(self, services, occurrence, projection, *, request_policy_ref=None):
+    def __init__(self, services, occurrence, projection, *, request_policy_ref=None, create_task=None):
+        self.create_task = create_task
         self.action, self.occurrence = services.assignment.action_id, occurrence
         self.send, self.check_stop = services.journal.native_request, services.check_stop
         self.projection = dict(projection)
@@ -76,9 +78,59 @@ class SearchEffects:
         self.max_row_bytes = min(1024**2, services.bounds.max_row_bytes)
         self.io = BlockingIOPool(1, name='demiflow-search-budget')
         self.journal = services.journal
+        self.services = services
+        self.protocol_limit = services.bounds.max_batch_bytes
+        self._protocol_holds = {}
+        self._protocol_lock = threading.RLock()
         self.request_bindings, self.request_control = services.request_bindings, services.request_control
         self.run_id = services.assignment.run_id
         self.request_policy_ref, self.route = request_policy_ref, None
+
+    def process_control(self):
+        return self.services.processes.operator(self.occurrence)
+
+    def _admit_protocol(self, owner, size):
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        from demiflow.execution.contracts.dataflow import stage_resident_bytes
+        if owner not in self._protocol_holds and len(self._protocol_holds) >= 2 * self.services.bounds.max_pending_events:
+            raise DataflowError('BUDGET_EXCEEDED', 'Search IPC membership exceeds the original bound')
+        admit_workspace(size + sum(self._protocol_holds.values()), self.services.bounds,
+            resident_bytes=stage_resident_bytes(self.services.assignment))
+
+    def admit_protocol_write(self, owner, message):
+        from demiflow.execution.contracts.record_codec import json_copy_workspace
+        size = json_copy_workspace(message)
+        with self._protocol_lock:
+            self._admit_protocol((owner, 'write'), size)
+            self._protocol_holds[owner, 'write'] = size
+
+    def release_protocol_write(self, owner):
+        with self._protocol_lock:
+            self._protocol_holds.pop((owner, 'write'), None)
+
+    def admit_protocol_read(self, owner, raw):
+        from demiflow.execution.contracts.record_codec import raw_workspace
+        # 08 retains raw bytes. Our decoded/copied trees share the original
+        # business window with all other children, including queued notices.
+        size = max(0, raw_workspace(raw, typed=False) - len(raw))
+        with self._protocol_lock:
+            self._admit_protocol((owner, 'read'), size)
+            self._protocol_holds[owner, 'read'] = size
+
+    def retain_protocol_notices(self, owner, size):
+        with self._protocol_lock:
+            if size:
+                previous = self._protocol_holds.get((owner, 'notices'), 0)
+                if size > previous:
+                    self._admit_protocol((owner, 'notices'), size - previous)
+                self._protocol_holds[owner, 'notices'] = size
+            else:
+                self._protocol_holds.pop((owner, 'notices'), None)
+
+    def release_protocol(self, owner):
+        with self._protocol_lock:
+            self._protocol_holds.pop((owner, 'read'), None)
+            self.release_protocol_write(owner)
 
     async def start(self):
         if self.request_policy_ref is None:
@@ -94,10 +146,8 @@ class SearchEffects:
         keys = RequestQuotaKeys(self.run_id, self.request_bindings)
         control = self.request_control
         access = SenderRequestAccess(check_active, partial(self.journal.request_quota_shares, self.occurrence),
-                                     self.journal.return_quota_shares)
+                                     self.journal.return_quota_shares, lambda command: self.journal.cancel_quota_wait(command))
         self.route = HttpRequestRoute(control, access, reference, keys=keys)
-        if control is not None:
-            control.attach()
 
     def child_policy(self):
         if self.route is None:
@@ -127,16 +177,11 @@ class SearchEffects:
         deadline = time.monotonic() + self.projection['total_timeout_s']
         if self.route is not None:
             self.route.access.check_active()
-            selected, attempt.route_grant = self.route.for_request(request)
+            attempt.selected, attempt.route_grant = self.route.for_request(request)
         # Necessary cumulative accounting can await the original authority;
         # complete it before consuming a nonrefundable local start interval.
         async with asyncio.timeout_at(deadline):
             await self.io.run(attempt.admit)
-        if self.route is not None:
-            self.route.access.check_active()
-            while self.route.control is not None and attempt.permit is None:
-                await self.route.control.wait_ready(self.route.access, selected, deadline)
-                attempt.permit = self.route.control.try_start(self.route.access, selected, deadline)
         return attempt
 
     async def finish_http(self, attempt, receipt):
@@ -144,11 +189,7 @@ class SearchEffects:
         if type(used) is not int or not 0 <= used <= self.projection['max_transfer_bytes']:
             self.unknown_http(attempt)
             raise DataflowError('UNKNOWN_EFFECT', 'Search HTTP has no bounded actual byte receipt')
-        try:
-            await self.io.run(attempt.phase, 'finish', attempt=1, used_bytes=used)
-        finally:
-            if attempt.permit is not None:
-                self._closed(attempt)
+        await self.io.run(attempt.phase, 'finish', attempt=1, used_bytes=used)
 
     def unknown_http(self, attempt):
         # Physical termination proves exit, not how many bytes the HTTP used.
@@ -156,14 +197,6 @@ class SearchEffects:
         exchange = _CURRENT_EXCHANGE.get()
         if exchange is not None:
             exchange['unknown'] = True
-        if attempt.permit is not None:
-            self._closed(attempt)
-
-    def _closed(self, attempt):
-        if attempt.permit is not None:
-            self.route.control.local_closed(attempt.permit)
-            attempt.permit = None
-
     async def apply(self, actor, row):
         actor.validate_row(row)
         scope = current_row_scope()
@@ -182,11 +215,7 @@ class SearchEffects:
             _CURRENT_EXCHANGE.reset(token)
 
     async def close(self):
-        try:
-            if self.route is not None and self.route.control is not None:
-                await self.route.control.detach()
-        finally:
-            await self.io.aclose()
+        await self.io.aclose()
 
 
 def _row_failure(error):
@@ -243,26 +272,23 @@ class SearchRuntime:
                 if item is None:
                     return
                 scope, row, result = item
-                previous = current_row_scope()
-                set_row_scope(scope)
-                try:
-                    if not self.started:
-                        self.actor.bind_search_effects(self.effects)
-                        await self.actor.astart()
-                        self.started = True
-                    value = await self.effects.apply(self.actor, row)
-                except asyncio.CancelledError as exc:
-                    result.set_exception(_row_failure(exc))
-                    raise
-                except BaseException as exc:
-                    # The original failure publisher clears completed traceback
-                    # frames. This service is still alive: never hand its frame
-                    # to another task as part of the row's failure ownership.
-                    result.set_exception(_row_failure(exc))
-                else:
-                    result.set_result(value)
-                finally:
-                    set_row_scope(previous)
+                with set_row_scope(scope):
+                    try:
+                        if not self.started:
+                            self.actor.bind_search_effects(self.effects)
+                            await self.actor.astart()
+                            self.started = True
+                        value = await self.effects.apply(self.actor, row)
+                    except asyncio.CancelledError as exc:
+                        result.set_exception(_row_failure(exc))
+                        raise
+                    except BaseException as exc:
+                        # The original failure publisher clears completed traceback
+                        # frames. This service is still alive: never hand its frame
+                        # to another task as part of the row's failure ownership.
+                        result.set_exception(_row_failure(exc))
+                    else:
+                        result.set_result(value)
         finally:
             self.closing = True
             while not self.queue.empty():

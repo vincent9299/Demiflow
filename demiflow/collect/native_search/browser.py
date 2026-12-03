@@ -147,7 +147,8 @@ class BrowserTransport:
             self._drop_tmp_alias()
 
     async def _fetch(self, url, proxy, language, allowed_hosts, ready_script):
-        from .worker_network import http_receipts
+        from .worker_network import http_receipts, _State
+        child = _State.child_requests
         await self.start(proxy, language)
         self.queries += 1
         page = await self.context.new_page()
@@ -181,7 +182,7 @@ class BrowserTransport:
             except Exception:
                 return None
 
-        def close(network_id, *, code=None):
+        async def close(network_id, *, code=None):
             item = active.pop(network_id, None)
             if item is None:
                 return
@@ -190,7 +191,10 @@ class BrowserTransport:
                        'bytes':item['bytes'], 'elapsed_s':time.monotonic()-item['started'],
                        'retry_after':item.get('retry_after')}
             http_receipts.append(receipt)
-            self.send({'event':'http_close', 'receipt':receipt})
+            if child is not None:
+                child.local_closed(item.get('permit'))
+                await asyncio.wrap_future(child.submit(child.drained()))
+            self.send({'event':'http_close', 'receipt':receipt, **item['identity']})
             lock.release()
 
         async def paused(event):
@@ -213,11 +217,10 @@ class BrowserTransport:
                         redirects += 1
                         if redirects > self.config['max_redirects']:
                             fail('redirect_limit', 'Browser redirect budget exceeded')
-                        close(network_id)
                 if failure:
                     await command('Fetch.failRequest', {'requestId':request_id, 'errorReason':'Aborted'})
                 else:
-                    await command('Fetch.continueResponse', {'requestId':request_id})
+                    await cdp.send('Fetch.continueResponse', {'requestId':request_id})
                 return
             if (failure or p.scheme not in ('http','https') or p.username or
                 not any(p.hostname == h or (p.hostname or '').endswith('.'+h) for h in allowed_hosts) or
@@ -250,13 +253,40 @@ class BrowserTransport:
                 lock.release()
                 await command('Fetch.failRequest', {'requestId':request_id, 'errorReason':'Aborted'})
                 return
-            self.send({'event':'http_open', 'host':p.hostname, 'method':request['method']})
+            expected = {}
+            admission = {'event':'http_open', 'host':p.hostname, 'method':request['method']}
+            if self.config.get('execution_session') is not None:
+                _State.http_sequence += 1
+                expected = {'session':self.config['execution_session'], 'attempt':_State.http_sequence}
+                admission.update(expected)
+            policy = self.config.get('execution_policy')
+            names = {'authorization', 'proxy-authorization', 'cookie'} | set((policy or {}).get('credential_headers', ()))
+            headers = request.get('headers', {})
+            if policy is not None:
+                admission.update(origin=p._replace(path='', query='', fragment='').geturl(), path=p.path or '/',
+                    credentials={k.lower():v for k,v in headers.items() if k.lower() in names},
+                    other_auth=False, proxy=proxy, interface=None)
+            self.send(admission)
             grant = await asyncio.to_thread(self.receive)
-            if grant.get('event') != 'http_grant':
+            if grant.get('event') != 'http_grant' or any(grant.get(k) != v for k,v in expected.items()):
                 raise RuntimeError('Invalid browser HTTP admission')
+            continuation = {'requestId':request_id}
+            if policy is not None:
+                approved = grant.get('route')
+                if type(approved) is not dict or approved.get('proxy') != proxy:
+                    raise RuntimeError('Browser actual proxy differs from its authenticated route')
+                continuation['headers'] = [{'name':k,'value':v} for k,v in {
+                    **{k:v for k,v in headers.items() if k.lower() not in names}, **approved['credentials']}.items()]
+            selected = None if child is None else await asyncio.wrap_future(
+                child.submit(child.prepare(grant.get('identity'), _State.deadline)))
+            permit = None
+            if selected is not None:
+                while (permit := child.try_start(selected)) is None:
+                    await asyncio.wrap_future(child.submit(child.ready(selected)))
             active[network_id] = {'host':p.hostname, 'method':request['method'], 'status':None,
-                                  'bytes':0, 'started':time.monotonic()}
-            await command('Fetch.continueRequest', {'requestId':request_id})
+                                  'bytes':0, 'started':time.monotonic(), 'permit':permit, 'identity':expected}
+            # This is the real Chromium send gate: no intervening control await.
+            await cdp.send('Fetch.continueRequest', continuation)
 
         def schedule(event):
             # Avoid an unbounded task for rejected requests: terminate page load
@@ -319,8 +349,14 @@ class BrowserTransport:
         cdp.on('Fetch.requestPaused', schedule)
         cdp.on('Fetch.authRequired', authenticate)
         cdp.on('Network.dataReceived', data)
-        cdp.on('Network.loadingFinished', lambda e: close(e['requestId']))
-        cdp.on('Network.loadingFailed', lambda e: close(e['requestId']))
+        async def finished(event):
+            await close(event['requestId'])
+        async def redirected(event):
+            if 'redirectResponse' in event:
+                await close(event['requestId'], code=event['redirectResponse']['status'])
+        cdp.on('Network.requestWillBeSent', redirected)
+        cdp.on('Network.loadingFinished', finished)
+        cdp.on('Network.loadingFailed', finished)
         await cdp.send('Network.enable', {'maxTotalBufferSize':1048576, 'maxResourceBufferSize':262144})
         await cdp.send('Network.setCacheDisabled', {'cacheDisabled':True})
         await cdp.send('Fetch.enable', {'handleAuthRequests':True, 'patterns':[{'urlPattern':'*','requestStage':'Request'},
@@ -355,6 +391,6 @@ class BrowserTransport:
             await page.close()
             for task in list(tasks): task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            for key in list(active): close(key)
+            for key in list(active): await close(key)
         if failure: raise failure
         return value
