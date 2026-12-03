@@ -114,6 +114,35 @@ def test_memory_takeover_and_eoi_keep_original_records_without_encoding_or_io(mo
         port._flush(persist=True)
 
 
+def test_ordering_reader_keeps_original_memory_port_in_p_without_charging_it_to_e(monkeypatch):
+    from test_runtime_v3_k import rec
+    port = memory_port()
+    value = rec({'body': 'x' * 16000})
+    port.push(value)
+    port.finish()
+    original = port.retained_resident_bytes
+    assert original > 4096
+    monkeypatch.setattr(port._services.store, 'read', lambda *a, **k: pytest.fail('memory input was read'))
+    records, reader_held = port.bounded_order_records(port._services, 4096, 1024)
+    assert reader_held < 1024 and port.retained_resident_bytes == original
+    assert next(records) is value
+    assert next(records, None) is None and port.retained_resident_bytes == original
+    with pytest.raises(DataflowError, match='reader subwindow'):
+        port.bounded_order_records(port._services, reader_held, 1024)
+
+
+def test_ordering_reader_still_rejects_its_new_durable_decode_before_read(monkeypatch):
+    from test_runtime_v3_k import rec
+    port = memory_port(spill=True)
+    port.push(rec({'body': 'x' * 16000}))
+    port.finish()
+    port._flush(persist=True)
+    monkeypatch.setattr(port._services.store, 'read', lambda *a, **k: pytest.fail('oversized decode read'))
+    records, _ = port.bounded_order_records(port._services, 4096, 1024)
+    with pytest.raises(DataflowError, match='reader subwindow'):
+        next(records)
+
+
 def test_memory_snapshot_is_independent_and_invalid_restore_is_transactional(monkeypatch):
     from test_runtime_v3_k import rec
     port = memory_port()
