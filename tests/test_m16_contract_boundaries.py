@@ -874,7 +874,7 @@ def test_chunk_representation_uses_original_union_and_mode_without_new_byte_auth
     with pytest.raises(d.DataflowError, match='descriptor ceiling'):
         validate_chunk_representation(saved, policy=durable, bounds=original_bounds)
     live_ref = d.TransferBlock('demiflow.transfer_block.v1', 'c' * 64, saved.row_count,
-        saved.encoded_bytes, None, peer(None, format='records'))
+        saved.encoded_bytes, None, peer(None, format='record_frames'))
     live = replace(saved, input_ref=live_ref)
     with pytest.raises(d.DataflowError, match='descriptor ceiling'):
         validate_chunk_representation(live, policy=memory, bounds=original_bounds)
