@@ -120,12 +120,15 @@ class _PeerDisconnected(ConnectionError):
     """An incomplete immutable transport read, never a business retry."""
 
 
-def _read(sock, size):
+def _read(sock, size, *, chunk_bytes=65536):
     # A single admitted backing allocation, without an accumulator/join copy.
+    if type(chunk_bytes) is not int or chunk_bytes <= 0:
+        raise DataflowError('INVALID_CONTRACT', 'read chunk_bytes must be a positive int')
     body = bytearray(size)
     offset = 0
     while offset < size:
-        count = sock.recv_into(memoryview(body)[offset:], size - offset)
+        amount = min(chunk_bytes, size - offset)
+        count = sock.recv_into(memoryview(body)[offset:offset + amount], amount)
         if not count:
             raise _PeerDisconnected('peer closed an incomplete data frame')
         offset += count

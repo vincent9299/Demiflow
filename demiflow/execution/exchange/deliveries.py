@@ -97,6 +97,7 @@ class DeliveryExchange:
         self._output_stops = set()
         self.satisfied_inputs = set()  # Actual cut frontier proofs, not immediate events.
         self._satisfied_consumers = {}  # Immediate authenticated events, including internal edges.
+        self._input_partitions = {edge: set(spec.consumer_partitions) for edge, spec in self._edges.items()}
         self._finite_completions = {}
         self._finite_acks = {}
         self._finished_input_ports = set()  # Projection of original cut frontiers only.
@@ -177,6 +178,9 @@ class DeliveryExchange:
         if (not proved <= {work.work_id for work in works}
                 or proved and not physical.checkpoint_storage_bytes):
             raise DataflowError('FENCED', 'Checkpoint delivery ownership lacks original admitted work proof')
+        input_partitions = {edge.edge_id: {part for stage in physical.stages
+            if edge.consumer in stage.occurrences for part in stage.partitions} for edge in graph.edges}
+        self._input_partitions = input_partitions
         self._admission_plan = physical.plan_id, graph.action_id
         self._admission_lanes = frozenset(lanes)
         self._checkpoint_output_works = proved
@@ -805,7 +809,7 @@ class DeliveryExchange:
                     actual.send_business(command)
                 yield target
 
-    def prove_parked(self, cut_id, partition, frontier):
+    def _park_updates(self, cut_id, partition, frontier):
         published = frontier.get('durable_deliveries', {})
         consumed = set(frontier.get('consumed_deliveries', ()))
         updates = []
@@ -827,13 +831,20 @@ class DeliveryExchange:
             updates.append((key, update))
         growth = sum(len(document([key, {**self._parked[key], **update}]))
                      - len(document([key, self._parked[key]])) for key, update in updates)
-        self._check_control_growth(growth)
+        return updates, growth
+
+    def _install_park_updates(self, updates):
         for key, update in updates:
             self._parked[key].update(update)
             if update.get('consumed'):
                 entry = self._inflight.pop(key, None)
                 if entry is not None:
                     self._remember(key, entry)
+
+    def prove_parked(self, cut_id, partition, frontier):
+        updates, growth = self._park_updates(cut_id, partition, frontier)
+        self._check_control_growth(growth)
+        self._install_park_updates(updates)
 
     def committed_parked(self, committed):
         from ..contracts.dataflow import RecoveryImage
@@ -883,6 +894,9 @@ class DeliveryExchange:
             prepared[key] = ref
         if self.finite_seals and self.finite_seals != prepared:
             raise DataflowError('FENCED', 'cannot restore over a different original finite seal')
+        growth = len(document([(channel, asdict(ref)) for channel, ref in prepared.items()]))
+        growth -= len(document([(channel, asdict(ref)) for channel, ref in self.finite_seals.items()]))
+        self._check_control_growth(growth)
         self.finite_seals = prepared
 
     def restore_parked_channels(self, prior):
@@ -903,15 +917,26 @@ class DeliveryExchange:
                     raise DataflowError('CORRUPT_ARTIFACT', 'parked channel fact differs from its sealed members')
                 prepared.add(tuple(item))
             sets.append(prepared)
-        if self._inflight or self._parked or self._credited or self.edge_eoi or self.satisfied_inputs:
+        if (self._inflight or self._parked or self._credited or self.edge_eoi
+                or self.satisfied_inputs or self._satisfied_consumers):
             raise DataflowError('FENCED', 'cannot restore over live channel responsibilities')
+        satisfied = {}
+        for edge_id, consumer in sets[1]:
+            satisfied.setdefault(edge_id, set()).add(consumer)
+        amount = sum(len(document([key, value])) for key, value in restored.items())
+        amount += len(document([sorted(values) for values in sets]))
+        amount += len(document([(edge, sorted(parts)) for edge, parts in satisfied.items()]))
+        self._check_control_growth(amount)
         self._parked = restored
         self.edge_eoi, self.satisfied_inputs = sets
-        self._satisfied_consumers = {}
-        for edge_id, consumer in self.satisfied_inputs:
-            self.record_input_satisfied(edge_id, consumer)
+        self._satisfied_consumers = satisfied
 
     def record_input_satisfied(self, edge_id, consumer):
+        if consumer not in self._input_partitions.get(edge_id, ()):
+            raise DataflowError('FENCED', 'Satisfied input differs from its original graph consumer')
+        if consumer in self._satisfied_consumers.get(edge_id, ()):
+            return
+        self._check_control_growth(len(document([edge_id, [consumer]])))
         self._satisfied_consumers.setdefault(edge_id, set()).add(consumer)
 
     def consumers_satisfied(self, edge_id, partitions):
@@ -932,11 +957,13 @@ class DeliveryExchange:
 
     def record_output_stopped(self, spec, producer):
         """Preserve an authenticated output tail after every consumer has closed."""
-        if (producer not in spec.producer_partitions
+        if (self._channels.get(spec.channel_id) != spec or spec.chunk_domain_id is not None
+                or producer not in spec.producer_partitions
                 or not self.consumers_satisfied(spec.edge_id, spec.consumer_partitions)):
             raise DataflowError('FENCED', 'Producer stopped without every original consumer closing')
         if self._output_ended(spec, producer):
             return False
+        self._check_control_growth(len(document([spec.edge_id, producer])))
         self._output_stops.add((spec.edge_id, producer))
         return True
 
@@ -986,10 +1013,19 @@ class DeliveryExchange:
                 or completion.manifest_ref.store_id != self._store.store_id
                 or not store.inspect(completion.manifest_ref)):
             raise DataflowError('INVALID_CONTRACT', 'finite completion differs from its original succeeded producer')
-        members = self._finite_completions.setdefault(spec.channel_id, {})
+        members = self._finite_completions.get(spec.channel_id, {})
         producer = completion.partition_id
         if producer in members and members[producer] != completion:
             raise DataflowError('INVALID_CONTRACT', 'conflicting finite producer completion')
+        growth = 0 if producer in members else len(document([spec.channel_id, [producer, asdict(completion)]]))
+        if spec.channel_id not in self.finite_seals:
+            # Preserve space for the final real seal before accepting its last
+            # member. Its material size is bounded independently by the store.
+            from ..contracts.record_codec import SEAL_MEDIA_TYPE
+            growth += len(document([spec.channel_id, dict(store_id=store.store_id, key='f' * 64,
+                digest='f' * 64, size_bytes=2**63-1, media_type=SEAL_MEDIA_TYPE)]))
+        self._check_control_growth(growth)
+        members = self._finite_completions.setdefault(spec.channel_id, {})
         members[producer] = completion
         if set(members) == set(spec.producer_partitions):
             seal = seal_scope(spec.scope_id, tuple(members.values()), store=store)
@@ -1047,11 +1083,19 @@ class DeliveryExchange:
             del self._pending_eoi[key]
         return tuple(ready)
 
+    def _finished_members(self, partition, state):
+        values = state.get('finished_ports', ())
+        if (type(values) not in (tuple, list) or len(values) > self._bounds.max_edges
+                or any(type(edge) is not str or partition not in self._input_partitions.get(edge, ()) for edge in values)
+                or len(set(values)) != len(values)):
+            raise DataflowError('FENCED', 'Finished input differs from its original graph consumer')
+        return {(edge, partition) for edge in values}
+
     def observe_finished_ports(self, partition, state):
-        # This bounded graph membership projection is rebuilt from the original
-        # authenticated frontier on recovery. Receipt of a seal is not EOI.
-        self._finished_input_ports.update((edge_id, partition)
-                                         for edge_id in state.get('finished_ports', ()))
+        # Rebuilt from the authenticated original frontier; a seal is not EOI.
+        added = self._finished_members(partition, state) - self._finished_input_ports
+        self._check_control_growth(len(document(sorted(added))) if added else 0)
+        self._finished_input_ports.update(added)
 
     def prove_frontier(self, cut_id, partition, state, *, work_id, assignment_epoch):
         """Install tentative same-cut facts after 13 authenticates their owner.
@@ -1084,11 +1128,14 @@ class DeliveryExchange:
         for edge_id, producer in self.edge_eoi:
             if producer == partition and edge_id not in state.get('emitted_eoi', ()):
                 raise DataflowError('CORRUPT_ARTIFACT', 'edge EOI lacks actual producer frontier')
-        self._check_control_growth(128 * (len(state.get('closed_inputs', ())) + len(state.get('finished_ports', ()))))
-        self.prove_parked(cut_id, partition, state)
-        self.observe_finished_ports(partition, state)
-        for edge_id in state.get('closed_inputs', ()):
-            self.satisfied_inputs.add((edge_id, partition))
+        finished = self._finished_members(partition, state) - self._finished_input_ports
+        satisfied = {(edge, partition) for edge in state.get('closed_inputs', ())} - self.satisfied_inputs
+        updates, growth = self._park_updates(cut_id, partition, state)
+        growth += sum(len(document(sorted(values))) for values in (finished, satisfied) if values)
+        self._check_control_growth(growth)
+        self._install_park_updates(updates)
+        self._finished_input_ports.update(finished)
+        self.satisfied_inputs.update(satisfied)
 
     def launch_parked(self, assignments, by_partition, exchanges):
         assignments = tuple(assignments)

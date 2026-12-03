@@ -1,4 +1,4 @@
-"""Explicit durable block completion v2 and wrapped channel state v4."""
+"""Current sealed distributions and exact legacy completion formats."""
 from dataclasses import asdict, replace
 import json
 import pytest
@@ -29,16 +29,16 @@ def test_durable_frames_complete_wrap_and_restore_with_explicit_versions(tmp_pat
         work=_completion(physical,{})
         refs=exchange.snapshot_channels(state,cut=None,store=store,work_id=work.work_id,
             frontier=dict(_frontier(emitted=(spec.edge_id,),durable={key:payload}),transport_tails={spec.edge_id:{'p2':0}}))
-        assert refs[spec.channel_id].media_type==exchange.CHANNEL_COMPLETION_MEDIA
+        assert refs[spec.channel_id].media_type==exchange.CHANNEL_COMPLETION_MEDIA_V4
         completion=_completion(physical,refs)
         docs=exchange.read_completion_frontiers(completion,physical=physical,store=store,bounds=physical.bounds)
-        assert docs[spec.channel_id]['schema']=='demiflow.channel_completion.v2'
-        assert exchange.channel_material_refs(docs[spec.channel_id],media_type=exchange.CHANNEL_COMPLETION_MEDIA)==(ref,)
+        assert docs[spec.channel_id]['schema']=='demiflow.channel_completion.v4'
+        assert exchange.channel_material_refs(docs[spec.channel_id],media_type=exchange.CHANNEL_COMPLETION_MEDIA_V4)==(ref,)
         wrapped=exchange.bind_completion_channels(completion,cut=_cut(completion),physical=physical,store=store,bounds=physical.bounds)
-        assert wrapped[spec.channel_id].media_type==exchange.CHANNEL_STATE_MEDIA_V4
+        assert wrapped[spec.channel_id].media_type==exchange.CHANNEL_STATE_MEDIA_V6
         value=json.loads(_read(store,wrapped[spec.channel_id]))
-        assert value['schema']=='demiflow.channel_state.v4'
-        assert exchange.channel_material_refs(value,media_type=exchange.CHANNEL_STATE_MEDIA_V4)==(ref,)
+        assert value['schema']=='demiflow.channel_state.v6'
+        assert exchange.channel_material_refs(value,media_type=exchange.CHANNEL_STATE_MEDIA_V6)==(ref,)
         restored=exchange.restore_channels((spec,),wrapped,services=_services(store))
         assert restored.outstanding_leases()==state.outstanding_leases()
         with pytest.raises(DataflowError):exchange.channel_material_refs(value,media_type=STATE_MEDIA_TYPE)
@@ -48,6 +48,9 @@ def test_durable_frames_complete_wrap_and_restore_with_explicit_versions(tmp_pat
         old.update(record_id=record.record_id,sequence=0,route_sequence=0,ref=asdict(old_ref))
         legacy=dict(docs[spec.channel_id],schema='demiflow.channel_completion.v1',durable_deliveries={key:old})
         legacy.pop('transport_tails')
+        legacy.pop('exact_coverage')
+        legacy['channel_state']=dict(legacy['channel_state'],schema='demiflow.channel_state.v3')
+        legacy['channel_state'].pop('distribution')
         saved=_put(store,legacy,exchange.LEGACY_CHANNEL_COMPLETION_MEDIA)
         old_completion=_completion(physical,{spec.channel_id:saved})
         assert exchange.read_completion_frontiers(old_completion,physical=physical,store=store,bounds=physical.bounds)[spec.channel_id]==legacy

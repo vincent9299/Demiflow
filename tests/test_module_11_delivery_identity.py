@@ -313,3 +313,23 @@ def test_frontier_uses_frozen_whole_work_and_rejects_wrong_direction_before_muta
     exchange.prove_frontier(cut, 'c', {'finished_ports': [spec.edge_id]},
                             work_id=work, assignment_epoch=epoch)
     assert (spec.edge_id, 'c') in exchange._finished_input_ports
+
+
+def test_control_facts_share_one_metadata_limit_and_never_install_a_partial_proof(original):
+    exchange, spec, store, _, consumer = original
+    payload = payload_for(store, spec)
+    route(original, payload, parking=True, target=False)
+    before = exchange.parked_snapshot()
+    exchange._bounds = replace(exchange._bounds, max_state_bytes=exchange._control_metadata())
+    with pytest.raises(DataflowError, match='state window'):
+        exchange.record_input_satisfied(spec.edge_id, 'c')
+    assert not exchange._satisfied_consumers
+    with pytest.raises(DataflowError, match='consumer'):
+        exchange.record_input_satisfied(spec.edge_id, 'foreign')
+    work, epoch = consumer.logical_worker_identity[1]
+    with pytest.raises(DataflowError, match='state window'):
+        exchange.prove_frontier(identity('candidate'), 'c',
+            {'consumed_deliveries': [payload['delivery_id']], 'finished_ports': [spec.edge_id]},
+            work_id=work, assignment_epoch=epoch)
+    assert exchange.parked_snapshot() == before
+    assert not exchange._finished_input_ports and payload['delivery_id'] in exchange._inflight

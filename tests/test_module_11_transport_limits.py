@@ -8,6 +8,25 @@ from demiflow.execution.exchange import dataflow_transport as transport
 from test_d11_transports import bounds, endpoint, record
 
 
+def test_peer_read_preserves_single_body_and_bounds_each_receive():
+    import socket
+    from demiflow.execution.exchange.dataflow_transport import _read, _PeerDisconnected
+    writer, reader = socket.socketpair()
+    try:
+        writer.sendall(b'original-frame')
+        assert _read(reader, 14, chunk_bytes=3) == b'original-frame'
+        writer.close()
+        with pytest.raises(_PeerDisconnected):
+            _read(reader, 1, chunk_bytes=3)
+        for invalid in (0, -1, True):
+            with pytest.raises(DataflowError):
+                _read(reader, 1, chunk_bytes=invalid)
+    finally:
+        writer.close()
+        reader.close()
+
+
+
 def test_constructor_mapping_validates_identity_before_registering_endpoint(bounds):
     first, second = endpoint('mapping-a'), endpoint('mapping-b')
     with pytest.raises(DataflowError):
