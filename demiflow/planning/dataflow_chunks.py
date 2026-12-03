@@ -164,7 +164,7 @@ def _evaluate(graph, stages, snapshots, splits, exchanges, residency, *, plan_re
                         progress_spill_bytes=progress, checkpoint_workspace_bytes=overhead.memory.additional_bytes,
                         max_active_workers=policy.max_active_workers,
                         max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
-                        publication_reservation=PublicationReservation(graph, grants, bounds))
+                        publication_reservation=PublicationReservation(graph, grants, bounds), source_snapshots=snapshots)
                     if residency.execution_progress or residency.execution_group_progress:
                         if placed.simultaneous_groups != residency.simultaneous_groups:
                             raise DataflowError('RESOURCE_INFEASIBLE', 'Chunk candidate changes the original shared-call cohort proof')
@@ -186,7 +186,7 @@ def _evaluate(graph, stages, snapshots, splits, exchanges, residency, *, plan_re
                                 progress_spill_bytes=progress, checkpoint_workspace_bytes=overhead.memory.additional_bytes,
                                 max_active_workers=policy.max_active_workers,
                                 max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
-                                publication_reservation=PublicationReservation(graph, trial, bounds))
+                                publication_reservation=PublicationReservation(graph, trial, bounds), source_snapshots=snapshots)
                             if residency.execution_progress or residency.execution_group_progress:
                                 if proof.simultaneous_groups != residency.simultaneous_groups:
                                     raise DataflowError('RESOURCE_INFEASIBLE', 'Parallel chunk stage changes the shared-call cohort proof')

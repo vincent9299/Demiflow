@@ -222,7 +222,7 @@ def validate_model_delivery(physical):
 
 
 def relax_model_exchanges(graph, stages, exchanges, residency, *, policy, bounds, hosts, source_domains,
-                          protected_edges=()):
+                          protected_edges=(), source_snapshots=()):
     """Prove model readiness separately from ordinary incremental row delivery.
 
     The original scheduler's passive dependency calculation detects a model
@@ -261,12 +261,12 @@ def relax_model_exchanges(graph, stages, exchanges, residency, *, policy, bounds
             placed = solve_residency(stages, proposed, hosts=hosts, bounds=bounds,
                 source_domains=source_domains, max_active_workers=policy.max_active_workers,
                 max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
-                publication_reservation=PublicationReservation(graph, stages, bounds))
+                publication_reservation=PublicationReservation(graph, stages, bounds), source_snapshots=source_snapshots)
         except DataflowError as error:
             if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
                 raise
         else:
-            stages = _seal_whole_replica_targets(stages, placed)
+            stages = _seal_whole_replica_targets(stages, placed, source_snapshots=source_snapshots)
             exchanges, residency = proposed, placed
     return stages, exchanges, residency
 
