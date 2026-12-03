@@ -89,3 +89,43 @@ def read(db, *, store_id, host_id, action_id=None, allocation_scope_id=None, max
     if row is None:
         raise UnprovenGC('Original action has no recorded host domain proof')
     return validate(db, source_key, row[1], row[0], max_bytes=maximum)
+
+
+def reclamation_binding(db, *, store_id):
+    """Read the original provider binding with a SQL byte cap before decoding."""
+    from demiflow.execution.storage.lease import validate_reclamation_binding
+    identifier(store_id)
+    row = db.execute('SELECT length(CAST(document AS BLOB)), '
+        'CASE WHEN length(CAST(document AS BLOB))<=65536 THEN document END '
+        'FROM runtime_sources WHERE action_id=?',
+        (identity(['artifact-reclamation-binding-v1', store_id]),)).fetchone()
+    if row is None or row[1] is None or not 0 < row[0] <= 65536:
+        raise DataflowError('FENCED', 'Missing bounded original reclamation binding')
+    binding = validate_reclamation_binding(json.loads(row[1], object_pairs_hook=_pairs), store_id=store_id)
+    if binding is None:
+        raise DataflowError('FENCED', 'Missing original reclamation capability')
+    return binding
+
+
+def require_collector(journal, db, *, binding, store_id, host_id,
+                      action_id=None, allocation_scope_id=None):
+    """Recheck 14's actually held observation inside the original transaction."""
+    from demiflow.execution.storage.lease import collector_fact_here, validate_reclamation_binding, journal_identity
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.execution.contracts.dataflow_codec import _frame_payload, _construct_payload
+    protocol = journal._dataflow_gc_protocol_row(db)
+    if (binding is None or protocol is None or not protocol[2]
+            or binding['root_identity']['root_v2'] != journal_identity(protocol)):
+        raise DataflowError('FENCED', 'Collector lacks its original verified provider')
+    fact = read(db, store_id=store_id, host_id=host_id, action_id=action_id,
+                allocation_scope_id=allocation_scope_id, max_bytes=65536)
+    observed = collector_fact_here(journal.directory / '.dataflow-store', store_id=store_id, host_id=host_id)
+    if thaw_json(observed) != fact:
+        raise DataflowError('FENCED', 'Collector observation differs from its original transaction fact')
+    domain = _construct_payload(_frame_payload(fact['proof'], 'DomainProof'), 'DomainProof')
+    if (not domain.durable or not domain.online_reclamation
+            or domain.namespace_digest != identity([store_id, list(binding['root_identity']['root_v2'])])
+            or validate_reclamation_binding(dict(reclamation_protocol=domain.reclamation_protocol,
+                root_identity=domain.root_identity, capability_digest=domain.capability_digest),
+                store_id=store_id) != binding):
+        raise DataflowError('FENCED', 'Collector domain cannot authorize this original reclamation binding')
