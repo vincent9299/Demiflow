@@ -35,6 +35,30 @@ def test_finite_window_rejects_unusable_or_non_original_grant_before_allocation(
         finite_spool_windows(spec, bounds=bounds, memory_bytes=2)
 
 
+@pytest.mark.parametrize('partitioned', [False, True])
+def test_closed_fragment_proof_bounds_original_codec_without_clamping_to_batch(partitioned):
+    from demiflow.execution.contracts.dataflow import ArtifactRef, Record, BlockPartition
+    from demiflow.execution.contracts import state_codec
+    from demiflow.execution.contracts.record_codec import row_bytes
+    from demiflow.execution.kernels.operator import finite_spool_record_bound
+    from demiflow.execution.worker.checkpoint_budget import _closed_record_metadata
+    policy, bounds = resolve_runtime_policy({}, {}, provider='local')
+    maximum = 2**63 - 1
+    row = {'id': maximum - 1}
+    payload = row_bytes(row, max_bytes=bounds.max_row_bytes)
+    meta = _closed_record_metadata(policy=policy, block_partition=partitioned)
+    value = Record('f' * 64, meta['sp'], None, row, payload, maximum,
+                   ArtifactRef(**meta['s']),
+                   block_partition=BlockPartition(**meta['bp']) if partitioned else None)
+    expected = finite_spool_record_bound(bounds=bounds, policy=policy, payload_bytes=payload,
+                                        block_partition=partitioned)
+    raw = state_codec.record_fragment(value, max_bytes=bounds.max_batch_bytes, bounds=bounds)
+    assert len(raw) + len(state_codec.RECORD_LIST_PREFIX) + len(state_codec.RECORD_LIST_SUFFIX) <= expected
+    narrow = replace(bounds, max_batch_bytes=128)
+    assert finite_spool_record_bound(bounds=narrow, policy=policy, payload_bytes=payload,
+                                    block_partition=partitioned) == expected > narrow.max_batch_bytes
+
+
 def memory_port(*, memory=1024 * 1024, spill=False, segment_rows=2):
     from test_runtime_v3_k import services
     from demiflow.execution.kernels.operator import _SpoolPort

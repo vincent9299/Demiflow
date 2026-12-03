@@ -185,6 +185,32 @@ def finite_spool_windows(spec: KernelSpec, *, bounds, memory_bytes: int):
         recovery_output_bytes=per_port, codec_bytes=codec, execution_bytes=execution))
 
 
+def finite_spool_record_bound(*, bounds, policy, payload_bytes: int, block_partition=False) -> int:
+    """Complete original state-codec fragment for the proved closed grammar.
+
+    Only the caller's hard payload proof may narrow this passive calculation.
+    The input has its original source metadata and no external/native material;
+    arbitrary callbacks and hints cannot establish these facts. This is neither
+    a runtime byte cap nor the different record_frames representation.
+    """
+    import json
+    from demiflow.execution.contracts.dataflow import Bounds, RuntimePolicy
+    from demiflow.execution.contracts.recovery_contract import document
+    from demiflow.execution.worker.checkpoint_budget import _closed_record_metadata
+    if (type(bounds) is not Bounds or type(policy) is not RuntimePolicy
+            or type(payload_bytes) is not int or not 0 < payload_bytes <= bounds.max_row_bytes
+            or type(block_partition) is not bool):
+        raise _err('INVALID_CONTRACT', 'Finite record proof requires original closed metadata and a hard payload bound')
+    metadata = _closed_record_metadata(policy=policy, block_partition=block_partition)
+    document_bytes = payload_bytes + len(document(metadata, bounds.max_control_bytes))
+    prefix = json.dumps(['record', 'f' * 64, CONTROL_INT_MAX],
+                        separators=(',', ':'), ensure_ascii=False).encode()[:-1] + b',"'
+    # record_fragment embeds one valid UTF-8 document; only quotes/backslashes
+    # gain a byte. Keep the original list envelope as its max_bytes check does.
+    return (len(prefix) + 2 * document_bytes + 2
+            + len(state_codec.RECORD_LIST_PREFIX) + len(state_codec.RECORD_LIST_SUFFIX))
+
+
 def finite_spool_input_bound(*, rows: int, record_bytes: int, material_bytes: int,
                             segment_rows: int, bounds) -> int:
     """Passive complete-input proof for original plain, no-material Records.
