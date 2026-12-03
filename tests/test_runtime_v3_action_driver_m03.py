@@ -39,7 +39,7 @@ class EndpointDouble(SimpleNamespace):
 @contextmanager
 def prepared(tmp_path, dataset, *, limits=None, options=None):
     from demiflow.execution.pipeline.run_context import RunContext
-    from demiflow.execution.executors.dataflow_api import make_action_request
+    from demiflow.execution.executors.dataflow_api import make_action_request, declare_action_v3
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.action_driver.services import make_driver_services
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
@@ -49,19 +49,22 @@ def prepared(tmp_path, dataset, *, limits=None, options=None):
                 'max_scratch_bytes': 64 * 1024**2, 'max_state_bytes': 1024**2,
                 'max_control_bytes': 1024**2, 'max_row_bytes': 4096, 'max_batch_bytes': 4096,
                 **(limits or {})}) as run:
-            request = make_action_request(dataset._executor, dataset._source, dataset._plan,
-                kind='take_all', arguments={'max_rows': 100, 'max_bytes': 1048576})
-            policy, bounds = resolve_runtime_policy({'fusion': False, 'max_active_workers': 8, **(options or {})},
-                run.limits, provider='local')
-            services = make_driver_services(request.action, policy=policy, bounds=bounds,
-                deployment=request.worker_host_ref.control)
-            execution = DataflowExecution(request, services=services)
-            try:
-                execution.prepare()
-                yield execution
-            finally:
-                execution.close()
-            raise PreparationOnly()
+            declaration = declare_action_v3(dataset._source, dataset._plan, kind='take_all',
+                arguments={'max_rows': 100, 'max_bytes': 1048576}, sink_declaration=None)
+            with run.action(declaration):
+                request = make_action_request(dataset._executor, dataset._source, dataset._plan,
+                    kind='take_all', arguments={'max_rows': 100, 'max_bytes': 1048576})
+                policy, bounds = resolve_runtime_policy({'fusion': False, 'max_active_workers': 8, **(options or {})},
+                    run.limits, provider='local')
+                services = make_driver_services(request.action, policy=policy, bounds=bounds,
+                    deployment=request.worker_host_ref.control)
+                execution = DataflowExecution(request, services=services)
+                try:
+                    execution.prepare()
+                    yield execution
+                finally:
+                    execution.close()
+                raise PreparationOnly()
 
 
 def test_external_prepare_proves_original_domain_before_worker_start(tmp_path, monkeypatch):

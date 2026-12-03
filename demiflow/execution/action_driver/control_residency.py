@@ -12,7 +12,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 _RETAINED_FIELDS = (
     '_works', '_completed_frontier_coordinates', '_phase_work_assignments',
-    '_chunk_domains', '_chunk_metric_origins', '_restored_chunk_metric_rows',
+    '_chunk_domains', '_chunk_gc_cursor', '_chunk_metric_origins', '_restored_chunk_metric_rows',
     '_restored_window_frontiers', '_unavailable_node_metric_bases',
     '_work_restore_refs', '_started_works', '_pending_completions', '_last_released_work',
     '_lease_by_operation', '_whole_pending', '_terminal_stop_progress', '_terminal_stop_sources',
