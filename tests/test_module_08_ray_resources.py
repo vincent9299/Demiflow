@@ -67,6 +67,21 @@ def test_temporary_actor_unavailability_never_forgets_or_refunds(actor, monkeypa
     assert ray.get(original[0].identity.remote(), timeout=2)['boot_id'] == exact['boot_id']
 
 
+def test_ray_placement_requires_original_birth_capacity_and_k3(actor):
+    provider, immutable, exact = actor
+    allocation, scope, boot = exact['allocation_id'], exact['scope_id'], exact['boot_id']
+    observed = provider.ensure_present(allocation, immutable, deadline=time.monotonic()+3)
+    verify = provider.verifies_running_observation
+    assert verify(scope, allocation, boot, observed, work_authority=False)
+    assert not verify(scope, allocation, boot, observed, work_authority=True)
+    provider.confirm_running_observation(scope, allocation, boot, observed)
+    assert verify(scope, allocation, boot, observed, work_authority=True)
+    assert not verify(scope, allocation, boot, {**observed, 'observation':'STALE_UNKNOWN'}, work_authority=True)
+    assert not verify(scope, allocation, boot, {**observed, 'effective_resources':{'cpu_millis':1,'memory_bytes':1}}, work_authority=True)
+    with pytest.raises(ResourceError):
+        verify('foreign-scope', allocation, boot, observed, work_authority=False)
+
+
 def test_partial_device_cleanup_retains_exact_death_proof_and_handle(actor, monkeypatch):
     provider, immutable, exact = actor
     allocation = exact['allocation_id']

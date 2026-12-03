@@ -20,6 +20,25 @@ class ThreadResourceProvider(LocalResourceProvider):
         super().__init__(pool, ManagedProcessUnit(root), control=control)
         self.root = self.unit.root
 
+    def verifies_running_observation(self, scope_id, allocation_id, boot_id, observation, *, work_authority):
+        """Check the original live thread unit and its exact capacity reservation."""
+        from .placement_facts import running_observation
+        identifier(scope_id)
+        if not running_observation(allocation_id, boot_id, observation, work_authority=work_authority):
+            return False
+        record = self._read(scope_id, allocation_id)
+        unit = self._control.units.get(allocation_id)
+        if record is None or unit is None or not unit.thread.is_alive() or unit._stop_sent:
+            return False
+        if record['boot_id'] != boot_id or observation['provider_uid'] != _provider_uid(record['identity']):
+            raise ResourceError('FENCED', 'Thread observation differs from its original birth')
+        reservation = self.pool._read(allocation_id)
+        if (record.get('cleanup') == 'CONFIRMED' or record['effective'] != observation['effective_resources']
+                or reservation is None or reservation['state'] != 'BOUND'
+                or reservation['effective'] != record['effective'] or unit.unit_fd is None):
+            return False
+        return not work_authority or self._work_authorized(scope_id, allocation_id, boot_id, observation)
+
     def _path(self, scope, allocation):
         identifier(scope); identifier(allocation)
         return self.root / scope / allocation / 'thread.json'
@@ -213,6 +232,7 @@ class ThreadResourceProvider(LocalResourceProvider):
             if reservation is not None and reservation['state'] != 'RELEASED':
                 self.pool.release(allocation, {'confirmed': True, 'identity': identity, 'evidence_ref': evidence}, deadline=deadline)
             self._control.retire(allocation)
+            self._work_authorities.pop(allocation, None)
         return {'allocation_id': allocation, 'cleanup': 'CONFIRMED' if confirmed else 'UNCONFIRMED',
                 'evidence_ref': evidence if confirmed else self._evidence(scope, allocation),
                 'observed_at_ms': _now_ms()}

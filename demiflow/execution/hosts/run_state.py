@@ -74,6 +74,18 @@ def _merge_cleanup(old, new):
 
 
 class RunResourceState:
+    # Class-level ports borrow the journal's transaction without managing it.
+    from .resource_facts import (
+        read_worker_resource_fact as _read_worker_resource_fact,
+        bind_request_sender_fact as _bind_request_sender_fact,
+        request_sender_facts_page as _request_sender_facts_page,
+        require_gc_resource_cleanup as _require_gc_resource_cleanup,
+    )
+    read_worker_resource_fact = staticmethod(_read_worker_resource_fact)
+    bind_request_sender_fact = staticmethod(_bind_request_sender_fact)
+    request_sender_facts_page = staticmethod(_request_sender_facts_page)
+    require_gc_resource_cleanup = staticmethod(_require_gc_resource_cleanup)
+
     def __init__(self, journal, *, event_window=1024, operation_retention_ms=3600000,
                  claim_lease_ms=30000, page_size=64, max_allocations=4096,
                  max_operations=4096, cleanup_scope=None, operation_scope=None):
@@ -97,6 +109,19 @@ class RunResourceState:
             return self.journal.resource_owner()
         except ExecutionConflict as error:
             raise ResourceError('FENCED', str(error)) from error
+
+    def runtime_revision(self) -> str:
+        """Return the original run's platform revision after checking its owner."""
+        before = self.resource_owner()
+        original = self.journal.recovery_identity()
+        after = self.resource_owner()
+        if (before != after or type(original) is not dict or original.get('run_id') != before[0]
+                or type(original.get('platform_revision')) is not str):
+            raise ResourceError('FENCED', 'Runtime revision has no matching original resource owner')
+        try:
+            return identifier(original['platform_revision'])
+        except ResourceError as error:
+            raise ResourceError('FENCED', 'Original platform revision is invalid') from error
 
     def _check_cleanup_scope(self, scope_id):
         if self.cleanup_only and scope_id != self.cleanup_scope:

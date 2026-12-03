@@ -210,6 +210,10 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
         _prepare_host_domain(collector.descriptor, probe=collector, store=store, bounds=bounds,
             deadline=deadline, provider=provider, read_domain_proof=read_domain_proof,
             record_domain_proof=record_domain_proof, shared_memory=False)
+    if policy.provider == 'ray_core' and provider is not None:
+        # Keep the original bounded host inventory for passive bootstrap
+        # queries. Looking up argv must neither call Ray nor observe new hosts.
+        provider._placement_host_ids = frozenset(host.host_id for host in verified)
     return tuple(verified)
 
 

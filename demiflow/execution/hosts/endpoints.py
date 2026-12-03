@@ -61,6 +61,7 @@ class DataflowLocalConnector(LocalControlConnector):
         super().__init__()
         self._bounds_by_allocation = {}
         self._authenticated_births = {}
+        self._expected_boots = {}
 
     def stage(self, allocation_id, launch_spec):
         from demiflow.execution.contracts.dataflow import Bounds
@@ -70,6 +71,7 @@ class DataflowLocalConnector(LocalControlConnector):
         bounds = Bounds(**config['bounds'])
         super().stage(allocation_id, launch_spec)
         self._bounds_by_allocation[allocation_id] = bounds
+        self._expected_boots[allocation_id] = launch_spec['boot_id']
 
     def abort(self, allocation_id):
         try:
@@ -79,11 +81,17 @@ class DataflowLocalConnector(LocalControlConnector):
             # Do not retain one Bounds object per parked worker generation.
             self._bounds_by_allocation.pop(allocation_id, None)
             self._authenticated_births.pop(allocation_id, None)
+            self._expected_boots.pop(allocation_id, None)
 
     def verifies_running_observation(self, provider, scope_id, allocation_id, boot_id, observation, *,
                                      work_authority):
         """Use the connected process birth before K3 and the authenticated peer afterward."""
         socket = self.driver_socks.get(allocation_id)
+        expected_boot = self._expected_boots.get(allocation_id)
+        if expected_boot is None:
+            return False
+        if expected_boot != boot_id:
+            raise DataflowError('FENCED', 'Local peer differs from its original staged Worker boot')
         if (socket is None or socket.fileno() < 0
                 or not provider.owns_running_process(scope_id, allocation_id, observation)):
             return False
@@ -327,6 +335,78 @@ class _EndpointBase:
         """Identify the exact logical work on this physical worker connection."""
         return self.worker_identity, self._work_binding
 
+    def binding_snapshot(self):
+        """Read original installed transport and actual work/start facts without IO.
+
+        Dispatch pending or sent is not started. The partition comes only from
+        the original dispatched work. Inconsistent concurrent change is fenced.
+        """
+        from ..contracts.transport import EndpointBindingSnapshot
+        def current():
+            return (self.worker_identity, self._transport_endpoint, self._work_binding,
+                    self._work_dispatch, self._work_started)
+        original = current()
+        worker, installed, binding, dispatch, started = original
+        if binding is None:
+            if dispatch is not None or started:
+                raise DataflowError('FENCED', 'Endpoint work is changing during observation')
+            work = None
+        else:
+            if dispatch is None or (dispatch[0].work_id, dispatch[1]) != binding:
+                raise DataflowError('FENCED', 'Endpoint binding has no original dispatched partition')
+            work = (*binding, dispatch[0].partition_id)
+        result = EndpointBindingSnapshot(worker, installed, work, started)
+        if current() != original:
+            raise DataflowError('FENCED', 'Endpoint changed during binding observation')
+        return result
+
+    def execution_view(self):
+        """Return a frozen view valid only while this exact endpoint state remains."""
+        from .endpoint_views import EndpointExecutionView
+        original = (self._lease, self._assignment, self._activated)
+        result = EndpointExecutionView(self.binding_snapshot(), *original)
+        if original != (self._lease, self._assignment, self._activated):
+            raise DataflowError('FENCED', 'Endpoint execution changed during observation')
+        return result
+
+    def validate_execution_view(self, view):
+        """Reject a saved view after any original lease/binding/activation change."""
+        from .endpoint_views import EndpointExecutionView
+        if type(view) is not EndpointExecutionView or self.execution_view() != view:
+            raise DataflowError('FENCED', 'Execution view no longer describes this original endpoint')
+
+    def validate_event_identity(self, event):
+        """Authenticate the original event, including work/start and capture rules."""
+        self._check_event_identity(event)
+
+    def reader_relations(self):
+        """Read bounded immutable reader facts without returning control objects."""
+        from .endpoint_views import EndpointReaderRelation
+        if len(self._transport_readers) > self._services.bounds.max_pending_events:
+            raise DataflowError('BUDGET_EXCEEDED', 'Original transport reader inventory exceeds its bound')
+        try:
+            def read():
+                return tuple(EndpointReaderRelation(state['reader'], state['shared_allowed'], state['closed'])
+                             for state in self._transport_readers.values())
+            original = read()
+            if original != read():
+                raise DataflowError('FENCED', 'Original transport reader relation changed during observation')
+            return original
+        except RuntimeError as error:
+            raise DataflowError('FENCED', 'Original transport readers changed during observation') from error
+
+    def reader_relation(self, reader):
+        """Return this exact observed reader's relation; absent is not a grant."""
+        from ..contracts.transport import TransportEndpoint
+        if type(reader) is not TransportEndpoint:
+            raise DataflowError('INVALID_CONTRACT', 'Reader query requires the original TransportEndpoint')
+        for relation in self.reader_relations():
+            if relation.reader.identity == reader.identity:
+                if relation.reader != reader:
+                    raise DataflowError('FENCED', 'Reader query changed its original transport facts')
+                return relation
+        return None
+
     def update_lease(self, lease) -> None:
         """Record successful renewal of the same physical lease for subsequent dispatch."""
         original = self._lease
@@ -344,12 +424,17 @@ class _EndpointBase:
         if len(hosts) != 1:
             raise DataflowError('FENCED', 'Worker lease has no unique original host evidence')
         domains = hosts[0].source_domains
-        if (type(domains) is not tuple or len(domains) > assignment.bounds.max_nodes
-                or domains != tuple(sorted(set(domains)))):
-            raise DataflowError('INVALID_CONTRACT', 'Original host source domains are not canonical')
+        store_domains = hosts[0].store_domains
         from demiflow.execution.contracts.recovery_contract import identifier
-        for domain in domains:
-            identifier(domain)
+        for name, values in (('source', domains), ('store', store_domains)):
+            if (type(values) is not tuple or len(values) > assignment.bounds.max_nodes
+                    or any(type(value) is not str for value in values)
+                    or values != tuple(sorted(set(values)))):
+                raise DataflowError('INVALID_CONTRACT', 'Original host '+name+' domains are not canonical')
+            for domain in values:
+                identifier(domain)
+        if self._services.store.store_id not in store_domains:
+            raise DataflowError('FENCED', 'Original host has no proof for the launch artifact store')
         from demiflow.execution.contracts.dataflow_codec import runtime_scope_id
         scope_id = runtime_scope_id(assignment.plan_id, assignment.attempt)
         _startup_remaining(deadline)
@@ -401,6 +486,7 @@ class _EndpointBase:
                             "limits": dict(run.limits), "code_pin": code_pin,
                             "host_id": lease.host_id,
                             "source_domains": list(domains),
+                            "store_domains": list(store_domains),
                             "cache": str(run.directory / "worker-cache"),
                             "store_root": str(self._services.store.root), "store_id": self._services.store.store_id,
                             "reclamation_binding": thaw_json(validate_reclamation_binding(
@@ -495,8 +581,9 @@ class _EndpointBase:
                     return  # 11 rechecks the exact original delivery owner.
             if (event.kind == 'artifact' and event.work_id is not None and event.payload is not None
                     and event.payload.get('checkpoint_id') is not None):
-                from demiflow.execution.contracts.dataflow_codec import decode_artifact_command, _thaw_json
-                decode_artifact_command(_thaw_json(event.payload), work_wire=True)
+                from demiflow.execution.contracts.dataflow_codec import decode_artifact_command
+                from demiflow.execution.contracts.dataflow import thaw_json
+                decode_artifact_command(thaw_json(event.payload), work_wire=True)
                 return  # 15 authenticates the original registered capture in its transaction.
             raise DataflowError("FENCED", "Worker event differs from the dispatched work")
 
@@ -598,6 +685,10 @@ class _EndpointBase:
             "operation_id": uuid.uuid4().hex}, timeout_ms=_startup_remaining(deadline))
         control['ready_deadline_ms'] = _startup_remaining(deadline)
         self._send_k3("Assign", {"assignment": control}, timeout_ms=_startup_remaining(deadline))
+        _startup_remaining(deadline)
+        observed = self._state.read_allocation(self._scope_id, self._allocation_id)
+        self._provider.confirm_running_observation(self._scope_id, self._allocation_id,
+                                                   self._boot_id, observed or {})
         _startup_remaining(deadline)
         self._activated = True
 

@@ -26,7 +26,7 @@ def test_original_native_launch_domains_survive_both_projections(environment, on
     binding = _declared_binding(store, host.deployment_id, [host.host_id]) if online else None
     context = dict(entrypoint='dataflow_worker_v3', bounds=asdict(remote_host._PROBE_BOUNDS),
         limits={'max_control_bytes': 16384}, code_pin='a' * 64, assignment={'ref': asdict(ref)},
-        source_domains=['original-source'], reclamation_binding=binding)
+        source_domains=['original-source'], store_domains=[store.store_id], reclamation_binding=binding)
     provider = NativeWorkerProvider({host.host_id: object()}, {}, hosts=(),
         deployment_ref=host.deployment_id, control_timeout_ms=1000)
     lease = SimpleNamespace(allocation_id=request['allocation_id'], host_id=host.host_id)
@@ -51,12 +51,12 @@ def test_original_native_launch_domains_survive_both_projections(environment, on
         marker.unlink()
 
 
-@pytest.mark.parametrize('field', ['source_domains', 'reclamation_binding'])
+@pytest.mark.parametrize('field', ['source_domains', 'store_domains', 'reclamation_binding'])
 def test_native_launch_never_invents_missing_admitted_facts(field):
     resource = object.__new__(RemoteResources)
     resource.connector = object()
     context = dict(entrypoint='dataflow_worker_v3', bounds={}, limits={}, code_pin='a' * 64,
-        assignment={}, source_domains=[], reclamation_binding=None)
+        assignment={}, source_domains=[], store_domains=[], reclamation_binding=None)
     del context[field]
     with pytest.raises(DataflowError, match='fixed v3 carrier'):
         resource._launch_context(context, {})

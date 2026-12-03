@@ -7,6 +7,7 @@ from demiflow.execution.contracts.dataflow_codec import encode_wire
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.resources.contracts import ResourceError, spec_hash
+from demiflow.resources.placement_facts import WorkerAuthorityFacts, running_observation
 
 
 def allocation_binding_name(allocation_id):
@@ -25,9 +26,10 @@ class _PreparedWorker:
     launch_context: dict | None = None
     normalization_key: str | None = None
     normalization: dict | None = None
+    observed: dict | None = None
 
 
-class NativeWorkerProvider:
+class NativeWorkerProvider(WorkerAuthorityFacts):
     def __init__(self, sessions, worker_argv, *, hosts, deployment_ref, control_timeout_ms):
         self._sessions = sessions
         self._argv = worker_argv
@@ -38,8 +40,36 @@ class NativeWorkerProvider:
         # The existing endpoint uses the provider's connector for its staged
         # carrier and owner-side control. SSH and its session stay in 08.
         self._control = self
+        self._work_authorities = {}
+
+    def verifies_running_observation(self, scope_id, allocation_id, boot_id, observation, *, work_authority):
+        """Use the same authenticated native session and original launch report."""
+        if not running_observation(allocation_id, boot_id, observation, work_authority=work_authority):
+            return False
+        prepared, session = self._allocation(allocation_id)
+        if prepared.scope_id != scope_id or prepared.lease.boot_id != boot_id:
+            raise ResourceError('FENCED', 'Native observation differs from its original worker birth')
+        original = prepared.observed
+        if (session.closed or original is None or original.get('cleanup') == 'CONFIRMED'
+                or prepared.normalization is None):
+            return False
+        if observation.get('provider_uid') != original.get('provider_uid'):
+            raise ResourceError('FENCED', 'Native observation differs from its original provider birth')
+        if (observation['effective_resources'] != prepared.normalization['effective']
+                or original.get('phase') != 'RUNNING' or original.get('observation') != 'FRESH'):
+            return False
+        return not work_authority or self._work_authorized(scope_id, allocation_id, boot_id, observation)
+
+    def device_host_feasible(self, host_id, profile):
+        """Native currently admits CPU workers only on its authenticated hosts."""
+        if host_id not in self._sessions:
+            raise ResourceError('FENCED', 'Device host is outside the original native deployment')
+        return not profile.requests.get('accelerators')
 
     def worker_argv(self, host_id):
+        """Return the existing authenticated deployment's argv, never shell text."""
+        if host_id not in self._sessions or host_id not in self._argv:
+            raise ResourceError('FENCED', 'Worker host is outside the original native deployment')
         return self._argv[host_id]
 
     def original_host(self, host_id):
@@ -68,7 +98,7 @@ class NativeWorkerProvider:
         carrier = launch['dataflow_v3']
         projection = {key: carrier[key] for key in (
             'entrypoint', 'bounds', 'limits', 'code_pin', 'assignment', 'recovery_image_ref',
-            'source_domains', 'reclamation_binding',
+            'source_domains', 'store_domains', 'reclamation_binding',
         ) if key in carrier}
         if prepared.launch_context is not None and (
                 prepared.scope_id != launch['scope_id'] or prepared.launch_context != projection):
@@ -78,6 +108,7 @@ class NativeWorkerProvider:
 
     def abort(self, allocation_id):
         self._prepared.pop(allocation_id, None)
+        self._work_authorities.pop(allocation_id, None)
 
     def _allocation(self, allocation_id):
         prepared = self._prepared.get(allocation_id)
@@ -114,6 +145,7 @@ class NativeWorkerProvider:
             )
             if report.get('boot_id') != lease.boot_id or report.get('allocation_id') != allocation:
                 raise ResourceError('FENCED', 'native launch observation differs from original grant', allocation_id=allocation)
+            prepared.observed = report
             return {key: value for key, value in report.items()
                     if key not in ('physical_identity', 'worker_boot_id', 'transport_facts')}
         # A lost response can be reconciled on the original boot. Opening a
@@ -121,11 +153,15 @@ class NativeWorkerProvider:
         if session.closed:
             session = session.reconnect(deadline=deadline)
             self._sessions[lease.host_id] = session
-        return session.ensure_absent(
+        result = session.ensure_absent(
             scope, allocation, worker_boot_id=lease.boot_id, provider_uid=document.get('provider_uid'),
             operation_id=operation_id,
             deadline=min(deadline, time.monotonic() + document['terminate_deadline_ms'] / 1000),
         )
+        if result.get('cleanup') == 'CONFIRMED':
+            prepared.observed = result
+            self._work_authorities.pop(allocation, None)
+        return result
 
     def send(self, allocation, message, *, deadline):
         prepared, session = self._allocation(allocation)

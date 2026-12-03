@@ -530,7 +530,7 @@ class RemoteResources:
                 raise DataflowError("INVALID_CONTRACT", "This fixed resource entry has no Worker control connector")
             return None
         allowed = {"entrypoint", "bounds", "limits", "code_pin", "assignment", "recovery_image_ref",
-                   "source_domains", "reclamation_binding"}
+                   "source_domains", "store_domains", "reclamation_binding"}
         required = allowed - {"recovery_image_ref"}
         if (type(context) is not dict or not required <= context.keys() or context.keys() - allowed
                 or context["entrypoint"] != "dataflow_worker_v3"):

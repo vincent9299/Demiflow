@@ -61,7 +61,10 @@ def _actor_state(actor_id, *, deadline):
             'State': ActorTableData.ActorState.Name(item.state)}
 
 
-class RayResourceProvider:
+from .placement_facts import WorkerAuthorityFacts, running_observation
+
+
+class RayResourceProvider(WorkerAuthorityFacts):
     def __init__(self, control, *, provision_timeout_s=30, device_pool=None, allocation_reader=None):
         # Duck-typed execution-side connector: host_class()/launch_spec()/adopt()
         # /close(). Keeping it injected means resources/ never imports execution.
@@ -79,6 +82,34 @@ class RayResourceProvider:
         self._deaths = {}
         self._actor_clusters = {}
         self._pending_lookup = None
+        self._placement_host_ids = frozenset()
+        self._work_authorities = {}
+        self._placement_effective = {}
+
+    def verifies_running_observation(self, scope_id, allocation_id, boot_id, observation, *, work_authority):
+        """Use the original validated actor and provider mapping without new RPC."""
+        identifier(scope_id)
+        if not running_observation(allocation_id, boot_id, observation, work_authority=work_authority):
+            return False
+        entry = self._actors.get(allocation_id)
+        if entry is None or allocation_id not in self._validated or allocation_id in self._deaths:
+            return False
+        actor, original, owner = entry
+        if (owner != scope_id or original['boot_id'] != boot_id
+                or observation['provider_uid'] != 'ray-' + original['spec_hash'][:32]):
+            raise ResourceError('FENCED', 'Ray observation differs from its original actor birth')
+        if observation['effective_resources'] != self._placement_effective.get(allocation_id):
+            return False
+        if self._control._actors.get(allocation_id) is not actor:
+            return False
+        return not work_authority or self._work_authorized(scope_id, allocation_id, boot_id, observation)
+
+    def worker_argv(self, host_id):
+        """Return this observed Ray deployment's original bootstrap argv."""
+        import sys
+        if host_id not in self._placement_host_ids:
+            raise ResourceError('FENCED', 'Worker host is outside the original observed Ray deployment')
+        return (sys.executable, '-B', '-m', 'demiflow.execution.hosts.dataflow_worker_host')
 
     def _lookup_actor(self, name, *, namespace, deadline):
         """Bound waiting on Core's synchronous lookup, retaining its real owner.
@@ -229,6 +260,8 @@ class RayResourceProvider:
         return 0 if reader is None else reader(host_id)
 
     def device_host_feasible(self, host_id, profile):
+        if host_id not in self._placement_host_ids:
+            raise ResourceError('FENCED', 'Device host is outside the original observed Ray deployment')
         reader = getattr(self._control, 'device_host_feasible', None)
         return not profile.requests.get('accelerators') if reader is None else reader(host_id, profile)
 
@@ -298,6 +331,7 @@ class RayResourceProvider:
         placement = self._actor_placement(allocation_id, actor, live, deadline=deadline)
         _check_deadline(deadline)
         self._actors[allocation_id] = (actor, live, scope_id)
+        self._placement_effective[allocation_id] = dict(effective)
         if allocation_id not in self._validated:
             self._control.adopt(allocation_id, actor)
             self._validated.add(allocation_id)
@@ -419,6 +453,8 @@ class RayResourceProvider:
         self._control.close(allocation_id)
         self._actors.pop(allocation_id, None)
         self._validated.discard(allocation_id)
+        self._work_authorities.pop(allocation_id, None)
+        self._placement_effective.pop(allocation_id, None)
         self._owned.discard(allocation_id)
         self._actor_clusters.pop(allocation_id, None)
         return {'allocation_id': allocation_id, 'cleanup': 'CONFIRMED',

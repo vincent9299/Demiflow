@@ -111,6 +111,23 @@ def job_provider_binding(manager, profile, authority):
     return binding
 
 
+def job_scratch_capacity(manager):
+    """Return the original job capacity domain's declared scratch ceiling or None.
+
+    This passive fact excludes current contention and never creates a capacity
+    or device pool. A present value must be a finite nonnegative int63.
+    """
+    from demiflow.resources.local import LocalResourceProvider
+    from demiflow.resources.contracts import ResourceError
+    provider = manager.provider
+    if type(provider) is not LocalResourceProvider:
+        raise ResourceError('UNSUPPORTED_CAPABILITY', 'Job has no original local capacity domain')
+    value = provider.pool.capacity.get('scratch_bytes')
+    if value is not None and (type(value) is not int or not 0 <= value < 2**63):
+        raise ResourceError('INVALID_SPEC', 'Original job scratch capacity is invalid')
+    return value
+
+
 def released_gpu_seconds(provider, key, spec_hash):
     seconds = provider.released_device_seconds(key, spec_hash, 'gpu')
     if seconds is None:
