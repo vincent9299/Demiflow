@@ -404,7 +404,7 @@ assert type(value) is WriteResult and value.written_rows is None
 
 
 def _strict_chunk_restore_fixture():
-    from test_chunk_cut_contract import image
+    from test_module_16_fixtures import image
     from demiflow.execution.contracts.chunk_restore import encode_chunk_restore
     saved = image()
     contribution = saved.contributions[0]
@@ -481,7 +481,7 @@ def test_chunk_restore_admits_full_original_workspace_before_parse_or_constructi
 
 def test_source_restore_parses_contribution_and_frontier_from_one_original_frame(monkeypatch):
     from demiflow.execution.contracts.chunk_restore import encode_chunk_restore, decode_chunk_restore
-    from test_chunk_contract import frontier
+    from test_module_16_fixtures import frontier
     work, contribution, _ = _strict_chunk_restore_fixture()
     source = replace(work, chunk=None, input_refs=())
     contribution = replace(contribution, chunk=None,
@@ -819,7 +819,7 @@ def test_closed_value_validation_never_constructs_wire_dtos(name, monkeypatch):
 
 
 def test_chunk_cut_and_image_validate_original_coverage_without_dto_construction(monkeypatch):
-    from test_chunk_cut_contract import image
+    from test_module_16_fixtures import image
     value = image()
     payload = json.loads(wire.encode_wire(value, type_name='RecoveryImage', bounds=bounds()))['payload']
     def forbidden(*args, **kwargs):
@@ -832,7 +832,7 @@ def test_chunk_cut_and_image_validate_original_coverage_without_dto_construction
 
 
 def test_assignment_validate_only_checks_original_chunk_domain_membership():
-    from test_chunk_assignment import assignment
+    from test_module_16_fixtures import assignment
     value, policy = assignment()
     payload = json.loads(wire.encode_wire(value, type_name='WorkerAssignment', bounds=bounds()))['payload']
     payload['chunk_policies'][policy.domain_id]['occurrences'] = ['f' * 64]
@@ -911,7 +911,7 @@ def test_outer_wire_version_cannot_admit_newer_nested_capabilities():
 
 
 def test_recovery_root_projection_accepts_frozen_json_without_reconstructing_image(monkeypatch):
-    from test_chunk_cut_contract import image
+    from test_module_16_fixtures import image
     value = image()
     payload = wire._project_payload(value, 'RecoveryImage', bounds=bounds())
     frozen = d._freeze_json(payload, 'test frozen image')
@@ -963,7 +963,7 @@ def test_cancel_requires_original_remaining_deadline_in_explicit_worker_v2():
 
 def test_completed_boundary_reuses_original_facts_without_synthetic_cut(monkeypatch):
     from demiflow.execution.contracts import local_boundary as local
-    from test_local_boundary_contract import input_, zero_output
+    from test_module_16_fixtures import input_, zero_output
     item = input_(states=())
     output = zero_output(item)
     original = dict(schema=local.COMPLETED_BOUNDARY_SCHEMA, work_id='a' * 64,
@@ -984,7 +984,7 @@ def test_completed_boundary_reuses_original_facts_without_synthetic_cut(monkeypa
         value['work_id'] = 'b' * 64
     with pytest.raises(d.DataflowError, match='unexpected or missing'):
         local.decode_completed_boundary(dict(original, cut_id='b' * 64), bounds=bounds())
-    from test_local_boundary_contract import coverage, material
+    from test_module_16_fixtures import coverage, material
     pending = {key: item[key] for key in ('input_id', 'port', 'stream', 'coverage')}
     pending.update(coverage=coverage(rows=((0, 1),)), materials=[material()])
     with pytest.raises(d.DataflowError, match='natural completion still has pending'):
@@ -993,7 +993,7 @@ def test_completed_boundary_reuses_original_facts_without_synthetic_cut(monkeypa
 
 def test_completed_boundary_projects_only_original_material_fields():
     from demiflow.execution.contracts import local_boundary as local
-    from test_local_boundary_contract import input_, source, ref
+    from test_module_16_fixtures import input_, source, ref
     item = input_(source(), covered=dict(kind='source', through=1, complete=[]))
     item['cursor']['lease_ref'] = ref('original_lease')
     item['cursor']['offset'] = ref('opaque_offset_not_material')
@@ -1036,7 +1036,7 @@ def test_execution_slots_shape_never_invokes_dynamic_port_hooks():
 
 def test_chunk_representation_uses_original_union_and_mode_without_new_byte_authority():
     from demiflow.execution.contracts.chunk_work import validate_chunk_representation, validate_chunk_work
-    from test_chunk_contract import chunk, policy, work
+    from test_module_16_fixtures import chunk, policy, work
     from test_transport_contracts import peer
     original_bounds = bounds(max_spill_bytes=4096)
     memory = policy(max_input_bytes=1024)
@@ -1101,7 +1101,7 @@ def test_memory_completed_capture_has_explicit_version_and_original_digest_only(
 
 
 def test_natural_whole_completion_versions_keep_original_history_and_material_roles(monkeypatch):
-    from test_work_completion_contract import completion, cut_for
+    from test_module_16_fixtures import completion, cut_for
     from test_runtime_v3_c import sha
     from demiflow.execution.contracts import local_boundary as local
     def ref(name, media='application/json'):
@@ -1175,10 +1175,10 @@ def test_natural_whole_completion_versions_keep_original_history_and_material_ro
 
 @pytest.mark.parametrize('chunk_mode', [False, True])
 def test_source_window_completion_requires_explicit_usage_and_preserves_original_history(chunk_mode, monkeypatch):
-    from test_work_completion_contract import completion
-    from test_chunk_contract import done, frontier
-    from test_chunk_cut_contract import cut
-    from test_chunk_control import event
+    from test_module_16_fixtures import completion
+    from test_module_16_fixtures import done, frontier
+    from test_module_16_fixtures import cut
+    from test_module_16_fixtures import event
     from demiflow.execution.contracts.execution_shares import SourceWindowGrant, SourceWindowUsage
     from demiflow.execution.contracts.local_boundary import COMPLETED_BOUNDARY_MEDIA
     old = done() if chunk_mode else completion()
@@ -1266,7 +1266,7 @@ def test_captured_source_stop_use_notice_is_versioned_before_durable_ack(monkeyp
 
 
 def test_worker_frontier_v7_usage_is_explicit_and_old_absence_remains_unknown():
-    from test_worker_frontier_materials import frontier
+    from test_module_16_fixtures import worker_frontier as frontier
     from demiflow.execution.contracts.worker_frontier import (
         worker_frontier_roots, worker_frontier_source_window_usage, WORKER_FRONTIER_V7)
     from demiflow.execution.contracts.execution_shares import (
@@ -1289,7 +1289,7 @@ def test_worker_frontier_v7_usage_is_explicit_and_old_absence_remains_unknown():
 
 
 def test_current_chunk_metadata_bound_accounts_for_stopped_usage_in_original_w_roles():
-    from test_chunk_contract import done, frontier, policy
+    from test_module_16_fixtures import done, frontier, policy
     from demiflow.execution.contracts.chunk_bounds import chunk_metadata_bounds
     from demiflow.execution.contracts.execution_shares import SourceWindowGrant, SourceWindowUsage
     from demiflow.execution.contracts.record_codec import metadata_structure_bound
@@ -1314,7 +1314,7 @@ def test_current_chunk_metadata_bound_accounts_for_stopped_usage_in_original_w_r
 
 
 def test_durable_chunk_event_validation_does_not_construct_material_values(monkeypatch):
-    from test_chunk_control import event
+    from test_module_16_fixtures import event
     from demiflow.execution.contracts.chunk_control import validate_chunk_event_shape, decode_source_chunk_command
     completion_ref = make('ArtifactRef', media_type=d.WORK_COMPLETION_MEDIA)
     chunk_ref = replace(completion_ref, media_type=d.WORK_CHUNK_MEDIA)
@@ -1464,8 +1464,8 @@ def test_historical_terminal_results_stay_readonly_and_cannot_be_reencoded(kind,
 def test_worker_capture_route_waits_only_for_original_active_work_without_rewriting_cut():
     from demiflow.execution.contracts.checkpoint_control import (
         checkpoint_capture_command, decode_checkpoint_capture_command, checkpoint_bundle_members)
-    from test_chunk_contract import chunk, work, done
-    from test_chunk_cut_contract import cut
+    from test_module_16_fixtures import chunk, work, done
+    from test_module_16_fixtures import cut
     active, completed = work(), work(chunk(1))
     completion = done(completed.chunk, assignment_epoch=4)
     request = cut(active, completed,
@@ -1558,8 +1558,10 @@ def test_actual_runner_idle_emitter_keeps_frozen_work_through_wire_after_executo
     endpoint._work_binding = (replacement.work_id, 2)
     with pytest.raises(d.DataflowError, match='dispatched work'):
         endpoint._check_event_identity(event)
-    # A physical idle observation remains representable without inventing work.
-    physical = executor._event('idle', payload=payload, work_binding=(None, None))
+    # Historical physical idle remains readable without inventing work. The
+    # current 09 producer requires business events to carry their original
+    # work; construct the historical DTO here instead of asking it to emit one.
+    physical = make('WorkerEvent', kind='idle', payload=payload)
     deliver(physical)
     assert received[-1].work_id is None and received[-1].assignment_epoch is None
 

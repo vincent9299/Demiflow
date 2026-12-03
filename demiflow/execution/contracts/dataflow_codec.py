@@ -893,6 +893,11 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
             schema, extra = _V4_FIELDS[type_name]
             return (('schema', ('lit', schema)), *original[1:], *extra)
         return original
+    if type_name == 'WorkerAssignment' and payload.get('restore_index') is not None:
+        fields = _wire_fields(type_name, {key: value for key, value in payload.items() if key != 'restore_index'}, wire_schema=wire_schema)
+        return (*fields, ('restore_index', _JM))
+    if type_name == 'DrainedDomainOutput' and payload.get('schema') == 'demiflow.drained_domain_output.v2':
+        return (('schema', ('lit', 'demiflow.drained_domain_output.v2')), *original[1:], ('terminal_prefix', _OJM))
     if type_name in ('RequestShareRequest', 'RequestShareWakeup') and payload.get('schema') is not None:
         suffix = 'request' if type_name == 'RequestShareRequest' else 'wakeup'
         return (*original, ('wait_id', _SHARE_SEQUENCE),
@@ -947,7 +952,8 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
                          'completion_reason': _e({'chunk_exhausted', 'terminal_satisfied'})}
             fields = tuple((name, overrides.get(name, spec)) for name, spec in fields)
         return (*fields, ('boundary_ref', ('lit', None) if current and chunk else _R),
-                *((('source_window_usage', ('source_usage',)),) if current else ()))
+                *((('source_window_usage', ('source_usage',)),) if current else ()),
+                *((('terminal_stop_digest', _S),) if payload.get('terminal_stop_digest') is not None else ()))
     if type_name in ('PartitionWork', 'WorkCompletion') and payload.get('chunk') is not None:
         overrides = {'chunk': _dto('WorkChunk')}
         if type_name == 'PartitionWork':
@@ -1062,6 +1068,10 @@ def _source_window_completions(type_name, payload, _state=None):
 
 
 def _check_runtime_value_budget(payload, type_name, bounds):
+    drained = (payload,) if type_name == 'DrainedDomainOutput' else payload.get('drained_outputs', ()) if type_name == 'RecoveryImage' else ()
+    for output in drained:
+        if output.get('terminal_prefix') is not None and len(output['terminal_prefix']['ranges']) > bounds.max_pending_events:
+            raise _budget_err('Terminal prefix exceeds original work window')
     if type_name == 'RequestBindings':
         _check_request_declaration_budget(payload, bounds)
     if type_name == 'WorkerEvent' and payload.get('schema') in ('demiflow.dataflow_event.v7', 'demiflow.dataflow_event.v8'):
@@ -1232,6 +1242,15 @@ def _cross_transferblock(payload):
 
 
 def _cross_transport_assignment(payload):
+    if payload.get('restore_index') is not None:
+        from .restore_index import validate_restore_index_binding_shape
+        value = validate_restore_index_binding_shape(payload['restore_index'])
+        if payload['restore_refs'] or any(value[key] != payload[key] for key in ('run_id', 'action_id', 'plan_id', 'plan_revision')):
+            raise _err('Physical restore index conflicts with assignment identity or legacy refs')
+        limits = payload['bounds']
+        if (value['member_count'] > limits['max_pending_events'] or value['encoded_bytes'] > limits['max_control_bytes']
+                or value['load_peak_bytes'] > limits['max_resident_bytes']):
+            raise _budget_err('Physical restore index exceeds original loading workspace')
     if payload.get('schema') in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
         policies = payload['chunk_policies']
         if len(policies) > payload['bounds']['max_pending_events']:
@@ -1611,6 +1630,9 @@ def _cross_workchunk(p):
 
 
 def _cross_drained(p):
+    from .terminal_prefix import validate_drained_terminal_prefix
+    validate_drained_terminal_prefix(p.get('terminal_prefix'), **{key: p[key] for key in
+        ('schema', 'completion', 'cut_id', 'domain_id', 'sink_id', 'row_count')})
     starts, ends = p['start_cursors'], p['end_cursors']
     if not starts or list(starts) != list(ends):
         raise _err('Drained output requires the same ordered nonempty source members')
@@ -1628,6 +1650,9 @@ def _payload_participant(work):
 
 
 def _cross_workcompletion(p):
+    if p.get('terminal_stop_digest') is not None and (
+            p['schema'] != WORK_COMPLETION_SCHEMA_V3 or p['completion_reason'] != 'terminal_satisfied'):
+        raise _err('Terminal stop proof requires its current completion and original reason')
     chunk = p.get('chunk')
     from .local_boundary import COMPLETED_SOURCE_BOUNDARY_MEDIA
     source_boundary = (p['schema'] == WORK_COMPLETION_SCHEMA_V3
@@ -1841,10 +1866,16 @@ def _chunk_recovery_roots(p, evidence):
     from .dataflow import WORK_COMPLETION_MEDIA
     cut, frontiers, drained = p['cut'], p['chunk_frontiers'], p['drained_outputs']
     domains = {value['domain_id'] for value in drained}
+    from .terminal_prefix import terminal_domain_consumed, terminal_prefix_root_values
+    # Read the original v1 material grammar, including roots already pruned
+    # before terminal proofs existed. Resume requires the separate v2 gate.
+    terminal = terminal_domain_consumed((v['domain_id'], v['completion'], v.get('terminal_prefix')) for v in drained
+        if v['schema'] != 'demiflow.drained_domain_output.v1')
     consumed = set()
     for key, work in cut['work_specs'].items():
         chunk, handoff = work.get('chunk'), cut['handoff_completions'].get(key)
         if (chunk is not None and chunk['domain_id'] in domains and handoff is not None
+                and (chunk['domain_id'] not in terminal or key in terminal[chunk['domain_id']])
                 and handoff['type'] == 'ArtifactRef' and _ref_value_key(handoff['payload']) in evidence):
             frontier = frontiers.get(chunk['domain_id'])
             if frontier is None:
@@ -1896,6 +1927,7 @@ def _chunk_recovery_roots(p, evidence):
                 done(key, value)
     for output in drained:
         roots.add(_ref_value_key(output['data_ref']))
+        roots.update(_ref_value_key(ref) for ref in terminal_prefix_root_values(output.get('terminal_prefix')))
         for value in (*output['start_cursors'].values(), *output['end_cursors'].values()):
             cursor(value)
     return roots, completed, consumed
@@ -1921,6 +1953,8 @@ def _cross_recoveryimage(p):
                 raise _err('Chunk image frontier differs from original domain')
         previous = None
         for output in p['drained_outputs']:
+            if output.get('terminal_prefix') is not None and output['terminal_prefix']['plan_revision'] != cut['plan_revision']:
+                raise _err('Terminal prefix differs from original plan revision')
             key = output['domain_id'], output['sink_id']
             if (output['cut_id'] != cut['cut_id'] or key[0] not in p['chunk_frontiers']
                     or previous is not None and key <= previous):

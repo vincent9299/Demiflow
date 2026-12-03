@@ -682,6 +682,12 @@ def validate_observation(value):
         item = value.get(name)
         if item is not None:
             document(item, 4096)
+    placement = value.get('placement')
+    if _plain_mapping(placement) is not None:
+        if 'process_unit' in placement:
+            validate_allocation_process_unit(placement['process_unit'])
+        if 'exit_coverage' in placement:
+            validate_process_exit_coverage(placement['exit_coverage'], allocation_id=value['allocation_id'], boot_id=value.get('boot_id'))
     document(value)
     return value
 
@@ -734,6 +740,9 @@ class ResourceProvider(Protocol):
 
 
 class ResourceState(Protocol):
+    def child_process_page(self, scope_id, allocation_id, *, after=None, limit=32, bounds):
+        """Read original inventory; missing legacy coverage never means zero children."""
+        ...
     def runtime_revision(self) -> str:
         """Read the original resource owner's platform revision; absent proof is fenced."""
         ...
@@ -748,3 +757,178 @@ class ResourceState(Protocol):
     def record_observations(self, authority, observations): ...
 
     def read_events(self, scope_id, cursor, limit): ...
+
+
+def _process_fields(value, keys):
+    if _plain_mapping(value) is None or set(value) != set(keys):
+        raise ResourceError('INVALID_SPEC', 'Process evidence fields are not closed')
+
+
+def _process_integer(value, positive=False):
+    if type(value) is not int or not int(positive) <= value < 2**63:
+        raise ResourceError('INVALID_SPEC', 'Process evidence requires an int63')
+
+
+def _process_text(value, maximum=256):
+    if type(value) is not str or not 0 < len(value) <= maximum or '\x00' in value:
+        raise ResourceError('INVALID_SPEC', 'Process evidence requires bounded nonempty text')
+
+
+def _process_digest(value):
+    if type(value) is not str or re.fullmatch('[0-9a-f]{64}', value) is None:
+        raise ResourceError('INVALID_SPEC', 'Process evidence requires an original digest')
+
+
+def _process_birth_pair(value):
+    _process_fields(value, {'pid', 'start'})
+    _process_integer(value['pid'], True)
+    start = value['start']
+    if type(start) is not str or not 1 <= len(start) <= 32 or not start.isascii() or not start.isdecimal():
+        raise ResourceError('INVALID_SPEC', 'Process birth requires its original Linux start string')
+
+
+def _process_unit_pair(value):
+    _process_fields(value, {'device', 'inode'})
+    _process_integer(value['device']); _process_integer(value['inode'], True)
+
+
+def validate_child_process_fact_fields(value):
+    """One stdlib-only fact grammar shared by resource pages and execution DTOs."""
+    _measure_document(value, 8192)
+    if _plain_mapping(value) is None:
+        raise ResourceError('INVALID_SPEC', 'Child fact must be a closed object')
+    schema = value.get('schema')
+    if schema == 'demiflow.child_process_birth.v1':
+        names = {'run_id', 'fence', 'scope_id', 'allocation_id', 'boot_id', 'provider_uid',
+                 'host_id', 'intent_id', 'machine_id', 'host_boot_id', 'pid_namespace'}
+        _process_fields(value, names | {'schema', 'attempt', 'parent', 'guardian', 'command', 'unit', 'evidence_ref'})
+        _process_integer(value['attempt'])
+        for name in names: _process_text(value[name])
+        for name in ('parent', 'guardian', 'command'): _process_birth_pair(value[name])
+        _process_unit_pair(value['unit'])
+        if len({value[name]['pid'] for name in ('parent', 'guardian', 'command')}) != 3:
+            raise ResourceError('INVALID_SPEC', 'Original child births must be distinct')
+    elif schema == 'demiflow.child_process_exit.v1':
+        flags = {'guardian_gone', 'command_gone', 'descendants_empty'}
+        _process_fields(value, {'schema', 'intent_id', 'kind', 'evidence_ref', 'observed_at_ms', 'birth_digest'} |
+                        (flags if value.get('kind') == 'tree_exited' else set()))
+        _process_text(value['intent_id']); _process_integer(value['observed_at_ms'])
+        if value['kind'] == 'tree_exited':
+            _process_digest(value['birth_digest'])
+            if any(value[name] is not True for name in flags):
+                raise ResourceError('INVALID_SPEC', 'Tree exit requires every original physical fact')
+        elif value['kind'] != 'never_spawned' or value['birth_digest'] is not None:
+            raise ResourceError('INVALID_SPEC', 'Invalid original never-spawned proof')
+    else:
+        raise ResourceError('INVALID_SPEC', 'Unknown child fact version')
+    _process_text(value['evidence_ref'], 4096)
+    return value
+
+
+def validate_allocation_process_unit(value):
+    """Preserve None as legacy unknown; never infer an empty process unit."""
+    if value is None:
+        return None
+    _measure_document(value, 4096)
+    _process_fields(value, {'schema', 'host_id', 'machine_id', 'host_boot_id', 'pid_namespace', 'process', 'unit', 'evidence_ref'})
+    if value['schema'] != 'demiflow.allocation_process_unit.v1':
+        raise ResourceError('INVALID_SPEC', 'Unknown allocation process unit version')
+    for name in ('host_id', 'machine_id', 'host_boot_id', 'pid_namespace'): _process_text(value[name])
+    _process_text(value['evidence_ref'], 4096)
+    _process_birth_pair(value['process']); _process_unit_pair(value['unit'])
+    return _resource_value(value, freeze=True)
+
+
+def _child_cursor(value):
+    _process_fields(value, {'schema', 'allocation_id', 'inventory_revision', 'offset', 'total_count', 'coverage', 'last_intent_id'})
+    if value['schema'] != 'demiflow.child_process_cursor.v1' or value['coverage'] not in ('complete_v3', 'legacy_unknown'):
+        raise ResourceError('INVALID_SPEC', 'Unknown child inventory cursor version')
+    identifier(value['allocation_id']); _process_digest(value['inventory_revision'])
+    _process_text(value['last_intent_id'])
+    _process_integer(value['offset'], True); _process_integer(value['total_count'])
+    if value['offset'] >= value['total_count']:
+        raise ResourceError('INVALID_SPEC', 'Child inventory cursor exceeds its original count')
+
+
+def validate_child_process_page(value, *, allocation_id, after=None, limit=32, bounds):
+    """Check a bounded consistent inventory page; only 15 proves completeness."""
+    if type(limit) is not int or not 1 <= limit <= 32:
+        raise ResourceError('INVALID_SPEC', 'Child page limit must be in 1..32')
+    _measure_document(value, min(MAX_DOCUMENT_BYTES, bounds.max_control_bytes))
+    _process_fields(value, {'schema', 'allocation_id', 'inventory_revision', 'members', 'next_cursor', 'total_count', 'coverage'})
+    identifier(allocation_id)
+    if (value['schema'] != 'demiflow.child_process_page.v1' or value['allocation_id'] != allocation_id
+            or value['coverage'] not in ('complete_v3', 'legacy_unknown')):
+        raise ResourceError('FENCED', 'Child inventory belongs to another allocation or coverage version')
+    _process_digest(value['inventory_revision']); _process_integer(value['total_count'])
+    if type(value['members']) not in (tuple, list) or len(value['members']) > min(limit, bounds.max_pending_events):
+        raise ResourceError('INVALID_SPEC', 'Child page exceeds its original bounded member window')
+    offset = 0
+    if after is not None:
+        _measure_document(after, 4096); _child_cursor(after)
+        if any(after[name] != value[name] for name in ('allocation_id', 'inventory_revision', 'total_count', 'coverage')):
+            raise ResourceError('FENCED', 'Child inventory changed during original pagination')
+        offset = after['offset']
+    identities = []
+    owner_fields = {'run_id', 'attempt', 'fence', 'scope_id', 'allocation_id', 'boot_id'}
+    for member in value['members']:
+        _process_fields(member, {'intent_id', 'owner', 'occurrence_id', 'birth', 'exit_proof'})
+        _process_fields(member['owner'], owner_fields)
+        _process_text(member['intent_id']); _process_digest(member['occurrence_id'])
+        owner = member['owner']
+        for name in owner_fields - {'attempt'}: _process_text(owner[name])
+        _process_integer(owner['attempt'])
+        if owner['allocation_id'] != allocation_id:
+            raise ResourceError('FENCED', 'Child member changed original allocation')
+        birth, proof = member['birth'], member['exit_proof']
+        if birth is not None:
+            validate_child_process_fact_fields(birth)
+            if (birth['schema'] != 'demiflow.child_process_birth.v1' or birth['intent_id'] != member['intent_id']
+                    or any(birth[name] != owner[name] for name in owner_fields)):
+                raise ResourceError('FENCED', 'Child inventory birth differs from original intent owner')
+        if proof is not None:
+            validate_child_process_fact_fields(proof)
+            if proof['schema'] != 'demiflow.child_process_exit.v1' or proof['intent_id'] != member['intent_id']:
+                raise ResourceError('FENCED', 'Child inventory exit differs from original intent')
+            if (birth is None) != (proof['kind'] == 'never_spawned'):
+                raise ResourceError('FENCED', 'Child exit does not match its actual birth state')
+            if birth is not None and proof['birth_digest'] != hashlib.sha256(document(birth, 8192)).hexdigest():
+                raise ResourceError('FENCED', 'Child exit differs from original physical birth digest')
+        identities.append(member['intent_id'])
+    if identities != sorted(set(identities)):
+        raise ResourceError('INVALID_SPEC', 'Child page members must be canonical and unique')
+    if after is not None and identities and identities[0] <= after['last_intent_id']:
+        raise ResourceError('FENCED', 'Child page repeated or reordered a previous original intent')
+    following = offset + len(identities)
+    if following > value['total_count'] or (following < value['total_count'] and not identities):
+        raise ResourceError('FENCED', 'Child inventory page omits its original members')
+    cursor = value['next_cursor']
+    if following == value['total_count']:
+        if cursor is not None: raise ResourceError('FENCED', 'Complete child page cannot append members')
+    else:
+        _child_cursor(cursor)
+        if cursor['offset'] != following or cursor['last_intent_id'] != identities[-1] or any(cursor[name] != value[name] for name in ('allocation_id', 'inventory_revision', 'total_count', 'coverage')):
+            raise ResourceError('FENCED', 'Child cursor changed original inventory or skipped members')
+    return _resource_value(value, freeze=True)
+
+
+def validate_process_exit_coverage(value, *, allocation_id, boot_id):
+    """Shape of 08's verified original exit coverage; absent stays legacy unknown."""
+    if value is None:
+        return None
+    _measure_document(value, 4096)
+    _process_fields(value, {'schema', 'allocation_id', 'boot_id', 'inventory_revision', 'coverage',
+        'total_count', 'verified_intents', 'parent_gone', 'unit_empty', 'evidence_ref'})
+    if (value['schema'] != 'demiflow.process_exit_coverage.v1'
+            or (value['allocation_id'], value['boot_id']) != (allocation_id, boot_id)
+            or value['coverage'] not in ('complete_v3', 'legacy_unknown')):
+        raise ResourceError('FENCED', 'Exit coverage changed original allocation or version')
+    identifier(allocation_id); _process_text(boot_id); _process_digest(value['inventory_revision'])
+    for name in ('total_count', 'verified_intents'): _process_integer(value[name])
+    _process_text(value['evidence_ref'], 4096)
+    if (value['parent_gone'] is not True or type(value['unit_empty']) is not bool
+            or value['verified_intents'] > value['total_count']
+            or value['coverage'] == 'complete_v3' and value['verified_intents'] != value['total_count']
+            or (value['coverage'] == 'legacy_unknown' or value['total_count'] > 0) and not value['unit_empty']):
+        raise ResourceError('FENCED', 'Exit coverage lacks original complete inventory or whole-unit evidence')
+    return _resource_value(value, freeze=True)

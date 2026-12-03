@@ -353,15 +353,17 @@ def checkpoint_capture_command(cut, *, capture_id, role, work_id, assignment_epo
     value = dict(schema='demiflow.checkpoint_capture_control.v2', kind='checkpoint_capture', work_id=work_id,
         assignment_epoch=assignment_epoch, capture_id=capture_id, role=role, deadline_ms=deadline_ms)
     if role == 'material_only':
+        native_binding = _Budget(bounds, durable=False).copy(native_binding)
+        gap_binding = None if gap_binding is None else _Budget(bounds, durable=False).copy(gap_binding)
         if cut is not None or native_binding is None or (gap_binding is not None
-                and thaw_json(gap_binding) != thaw_json(native_binding['gap'])):
+                and (type(native_binding) is not dict or gap_binding != native_binding.get('gap'))):
             raise DataflowError('INVALID_CONTRACT', 'Material-only control uses only its original native binding')
         value['native_binding'] = thaw_json(native_binding)
     else:
         if native_binding is not None:
             raise DataflowError('INVALID_CONTRACT', 'Business capture cannot replace its CutRequest')
         value.update(cut_wire=encode_wire(cut, type_name='CutRequest', bounds=bounds).decode(),
-                     gap_binding=None if gap_binding is None else thaw_json(gap_binding))
+                     gap_binding=None if gap_binding is None else _Budget(bounds, durable=False).copy(gap_binding))
     decode_checkpoint_capture_command(value, bounds=bounds)
     return value
 

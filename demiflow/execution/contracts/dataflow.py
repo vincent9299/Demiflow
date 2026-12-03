@@ -35,6 +35,8 @@ from typing import (
 )
 
 from .write_result import WriteResult
+from .source_native import SourceNativeIdentity, SourceNativePending, SourceProbe
+from .whole_finite_input import WholeFiniteSeal, validate_whole_finite_input, validate_whole_finite_inputs
 from .worker_process import WorkerProcessControl
 from .request_shares import RequestBindings, RequestControl
 from demiflow.resources.contracts import ResourceProfile
@@ -1281,7 +1283,7 @@ def _chunk_material(value, label):
 @dataclass(frozen=True)
 class DrainedDomainOutput:
     """A cut's accepted output and original source range; never commit authority."""
-    schema: Literal['demiflow.drained_domain_output.v1']
+    schema: Literal['demiflow.drained_domain_output.v1', 'demiflow.drained_domain_output.v2']
     cut_id: str
     domain_id: str
     sink_id: str
@@ -1291,9 +1293,10 @@ class DrainedDomainOutput:
     row_count: int
     encoded_bytes: int
     completion: Literal['prefix', 'source_exhausted', 'terminal_satisfied']
+    terminal_prefix: Mapping[str, Json] | None = None
 
     def __post_init__(self):
-        if self.schema != 'demiflow.drained_domain_output.v1':
+        if self.schema not in ('demiflow.drained_domain_output.v1', 'demiflow.drained_domain_output.v2'):
             raise _err('Unsupported DrainedDomainOutput schema')
         _ident(self.cut_id, 'DrainedDomainOutput.cut_id')
         _sha256(self.domain_id, 'DrainedDomainOutput.domain_id')
@@ -1303,6 +1306,12 @@ class DrainedDomainOutput:
             _chunk_int(getattr(self, name), 'DrainedDomainOutput.' + name)
         _enum(self.completion, 'DrainedDomainOutput.completion',
               {'prefix', 'source_exhausted', 'terminal_satisfied'})
+        from .terminal_prefix import freeze_terminal_prefix, validate_drained_terminal_prefix
+        prefix = None if self.terminal_prefix is None else freeze_terminal_prefix(self.terminal_prefix)
+        validate_drained_terminal_prefix(None if prefix is None else thaw_json(prefix), schema=self.schema,
+            completion=self.completion, cut_id=self.cut_id, domain_id=self.domain_id,
+            sink_id=self.sink_id, row_count=self.row_count)
+        object.__setattr__(self, 'terminal_prefix', prefix)
         for name in ('start_cursors', 'end_cursors'):
             values = getattr(self, name)
             if not isinstance(values, Mapping) or not values:
@@ -1477,6 +1486,7 @@ class WorkCompletion:
     chunk: WorkChunk | None = None
     boundary_ref: ArtifactRef | None = None
     source_window_usage: tuple | None = None
+    terminal_stop_digest: str | None = None
 
     def __post_init__(self):
         if self.schema not in ("demiflow.work_completion.v1", WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3) or (self.chunk is not None and type(self.chunk) is not WorkChunk):
@@ -1486,6 +1496,10 @@ class WorkCompletion:
             object.__setattr__(self, 'source_window_usage', freeze_source_window_usage(self.source_window_usage))
         elif self.source_window_usage is not None:
             raise _err('Historical completion cannot infer source window usage')
+        if self.terminal_stop_digest is not None:
+            _sha256(self.terminal_stop_digest, 'WorkCompletion.terminal_stop_digest')
+            if self.schema != WORK_COMPLETION_SCHEMA_V3 or self.completion_reason != 'terminal_satisfied':
+                raise _err('Terminal stop proof requires its current completion and original reason')
         from .local_boundary import COMPLETED_SOURCE_BOUNDARY_MEDIA
         source_boundary = (self.schema == WORK_COMPLETION_SCHEMA_V3
                            and type(self.boundary_ref) is ArtifactRef
@@ -1773,10 +1787,18 @@ class WorkerAssignment:
     capture_cohort: tuple[str, ...] = ()
     track_input_progress: bool = False
     request_bindings: RequestBindings | None = None
+    restore_index: Mapping[str, Json] | None = None
 
     def __post_init__(self):
         if not isinstance(self.bounds, Bounds):
             raise _err('WorkerAssignment.bounds must be a Bounds')
+        if self.restore_index is not None:
+            from .restore_index import freeze_restore_index_binding
+            value = freeze_restore_index_binding(self.restore_index, bounds=self.bounds)
+            if (self.restore_refs or (value['run_id'], value['action_id'], value['plan_id'], value['plan_revision']) !=
+                    (self.run_id, self.action_id, self.plan_id, self.plan_revision)):
+                raise _err('Physical restore index conflicts with original assignment identity or legacy state refs')
+            object.__setattr__(self, 'restore_index', value)
         if self.schema == 'demiflow.dataflow_assignment.v10':
             if type(self.request_bindings) is not RequestBindings:
                 raise _err('Assignment v10 requires explicit original request bindings')
@@ -2854,7 +2876,7 @@ class RuntimeServices:
         working = self.bounds if bounds is None else bounds
         if stage is not None and stage.work_buffer_bytes is not None:
             working = replace(working, max_resident_bytes=min(
-                working.max_resident_bytes, stage.work_buffer_bytes, stage_work_buffer_bytes(self.assignment)))
+                working.max_resident_bytes, stage.work_buffer_bytes, stage_work_buffer_bytes(self.assignment, work=work)))
         bound = copy(self)
         for name, value in (('work', work), ('assignment_epoch', assignment_epoch),
                             ('journal', journal), ('store', store),
@@ -3555,6 +3577,35 @@ class ArtifactStore(Protocol):
 
 @runtime_checkable
 class SourceReader(Protocol):
+    @property
+    def pending_native(self) -> 'SourceNativePending | None':
+        """Borrow original unacknowledged batch/probe slice; never a consumption ACK."""
+        ...
+    @property
+    def native_holdings(self) -> tuple:
+        """Original BufferHoldingFacts for all live native parents, including remainders."""
+        ...
+    @property
+    def hydration_bytes(self) -> int:
+        """Additional live source/probe hydration objects, excluding native_holdings."""
+        ...
+    @property
+    def buffered_bytes(self) -> int:
+        """Original full parent holding, including borrowed native slices."""
+        ...
+    @property
+    def retained_bytes(self) -> int:
+        """All current source-owned memory, including native/pending/hydration."""
+        ...
+    def acknowledge_native_rows(self, count: int) -> None:
+        """ACK only the actually transferred prefix; remainder keeps original lineage.
+
+        Capture under the same work lock freezes all remaining records through
+        original SourceCapture/Record/pending_refs. A later read is allowed only
+        after the prior remainder actually transfers. Failed close retains its
+        owner and holdings until a successful retry; capture never means ACK.
+        """
+        ...
     def bind_frame_call(self, frame_call) -> None:
         """Bind original frame accounting without transferring pending ownership."""
         ...
@@ -3578,6 +3629,15 @@ class SourceReader(Protocol):
     def next_record(self) -> SourcePoll: ...
     def snapshot(self) -> SourceCursor: ...
     def close(self) -> None: ...
+
+
+class NativeSourceReader(SourceReader, Protocol):
+    """Optional native capability; ordinary readers need no synthetic fast path."""
+    def supports_native_batches(self) -> bool: ...
+    def next_arrow_batch(self, max_rows: int, max_bytes: int):
+        """Whole source only, same cursor/credits; chunk cannot bypass per-row boundaries."""
+        ...
+    def pinned_keys(self, field, *, positions) -> SourceProbe: ...
 
 
 @runtime_checkable
@@ -3778,12 +3838,27 @@ def stage_resident_bytes(assignment):
                 for stage in stages) if stages else None)
 
 
-def stage_work_buffer_bytes(assignment):
-    """Project work capacity from the original grant, excluding fixed owners once."""
+def stage_work_buffer_bytes(assignment, *, work=None):
+    """Project only the current work's sealed window; never sum allowed stages.
+
+    Multiple allowed templates do not prove a simultaneous physical grant.
+    Without a selected work (or one unambiguous stage), the capacity is unknown.
+    Actual effective profile/composition admission remains with 07/08/09.
+    """
     stages = getattr(assignment, 'stages', ())
-    return (sum(stage.work_buffer_bytes if stage.work_buffer_bytes is not None else
-                max(stage.resident_bytes, stage.profile.requests['memory_bytes'])
-                for stage in stages) if stages else None)
+    if work is None:
+        if len(stages) != 1:
+            return None
+        stage, = stages
+    else:
+        if type(work) is not PartitionWork:
+            raise _err('Work window projection requires its original logical work')
+        matching = tuple(stage for stage in stages if stage.stage_id == work.stage_id
+                         and work.partition_id in stage.partitions)
+        if len(matching) != 1:
+            raise _err('Current work has no unambiguous original stage window')
+        stage, = matching
+    return stage.work_buffer_bytes
 
 
 def shared_binding(configuration, occurrence):

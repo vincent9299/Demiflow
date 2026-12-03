@@ -14,6 +14,8 @@ from demiflow.resources.contracts import _plain_mapping
 
 from .dataflow import WorkerEvent
 from .dataflow_errors import DataflowError
+from .completion_bounds import (CompletionMemberLimit, CompletionFormatBound,
+    work_completion_format_bound, validate_work_completion_limits)
 
 
 def control_frame_memory(raw):
@@ -201,10 +203,15 @@ def owned_control_memory(value, *, maximum, unique=False, retained_only=False):
     from .request_budget import RequestBudgetDeclaration
     from .dataflow import ExternalContent
     from .execution_shares import SourceWindowGrant, SourceWindowUsage
+    from .source_native import SourceNativeIdentity
+    from .whole_finite_input import WholeFiniteSeal
+    from .worker_process import ChildProcessBirth, ChildExitProof, ProcessIORequirements
     from demiflow.secrets import Secret
     allowed = {entry[0] for entry in _WIRE_TYPES.values()} | {
         ResourceProfile, RequestBudgetDeclaration, ExternalContent, Secret,
         SourceWindowGrant, SourceWindowUsage,
+        CompletionMemberLimit, CompletionFormatBound, SourceNativeIdentity,
+        WholeFiniteSeal, ChildProcessBirth, ChildExitProof, ProcessIORequirements,
     }
     nodes = 0
     if type(unique) is not bool:

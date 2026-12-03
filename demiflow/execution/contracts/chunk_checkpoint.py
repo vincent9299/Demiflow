@@ -74,10 +74,21 @@ def freeze_cut(cut):
 
 def consumed_work_ids(cut, drained, evidence):
     """Select structurally covered completion identities; 13 proves consumption."""
+    return _consumed_work_ids(cut, drained, evidence)
+
+
+def _consumed_work_ids(cut, drained, evidence, *, historical_roots=False):
     domains = {value.domain_id for value in drained}
+    from .terminal_prefix import terminal_domain_consumed
+    # Historical v1 images could already have pruned these roots. Retain their
+    # original storage grammar so confirmed output stays readable. This mode
+    # is private to image validation; it never supplies new resume authority.
+    terminal = terminal_domain_consumed((v.domain_id, v.completion, v.terminal_prefix) for v in drained
+        if not historical_roots or v.schema != 'demiflow.drained_domain_output.v1')
     refs = set(evidence)
     return frozenset(key for key, work in cut.work_specs.items()
         if work.chunk is not None and work.chunk.domain_id in domains
+        and (work.chunk.domain_id not in terminal or key in terminal[work.chunk.domain_id])
         and cut.handoff_completions.get(key) in refs
         and cut.chunk_frontiers[work.chunk.domain_id].released_position
             <= (work.chunk.split_ordinal, work.chunk.chunk_ordinal)
@@ -85,7 +96,7 @@ def consumed_work_ids(cut, drained, evidence):
                cut.chunk_frontiers[work.chunk.domain_id].next_chunk_ordinal))
 
 
-def material_dependencies(cut, frontiers, drained, *, evidence=()):
+def material_dependencies(cut, frontiers, drained, *, evidence=(), _historical_roots=False):
     """Enumerate typed reliable roots; a live carrier is never a durable root."""
     from .dataflow import ArtifactRef, WORK_COMPLETION_MEDIA
     roots, completed = set(), {}
@@ -119,7 +130,7 @@ def material_dependencies(cut, frontiers, drained, *, evidence=()):
             _fail('Chunk recovery repeats a work with different completion evidence')
         completed[key] = ref
 
-    consumed = consumed_work_ids(cut, drained, evidence)
+    consumed = _consumed_work_ids(cut, drained, evidence, historical_roots=_historical_roots)
     for key, value in cut.work_specs.items():
         if key not in consumed:
             work(value)
@@ -137,6 +148,9 @@ def material_dependencies(cut, frontiers, drained, *, evidence=()):
                 done(key, ref)
     for output in drained:
         material(output.data_ref)
+        from .terminal_prefix import terminal_prefix_roots
+        for ref in terminal_prefix_roots(output.terminal_prefix):
+            material(ref)
         for value in (*output.start_cursors.values(), *output.end_cursors.values()):
             cursor(value)
     return roots, completed
@@ -163,6 +177,8 @@ def freeze_image(image):
     for value in image.drained_outputs:
         if type(value) is not DrainedDomainOutput or value.cut_id != image.cut.cut_id:
             _fail('Drained output differs from its original cut')
+        if value.terminal_prefix is not None and value.terminal_prefix['plan_revision'] != image.cut.plan_revision:
+            _fail('Terminal prefix differs from its original plan revision')
         key = value.domain_id, value.sink_id
         if previous is not None and key <= previous:
             _fail('Drained output domains and sinks must be unique and canonical')
@@ -170,7 +186,8 @@ def freeze_image(image):
             _fail('Drained output has no frozen original domain')
         previous = key
     material, evidence = canonical_recovery_roots(image.material_roots, image.evidence_refs)
-    roots, finished = material_dependencies(image.cut, frontiers, image.drained_outputs, evidence=evidence)
+    roots, finished = material_dependencies(image.cut, frontiers, image.drained_outputs,
+        evidence=evidence, _historical_roots=True)
     seen, participants, resumable, whole_finished = set(), set(), set(), {}
     for item in image.contributions:
         if item.schema != CONTRIBUTION_SCHEMA or item.cut_id != image.cut.cut_id:
@@ -202,7 +219,7 @@ def freeze_image(image):
         _fail('Chunk image completed evidence has missing or unrelated artifact roles')
     roots.update(recovery_material_lower_bound(image.cut, image.contributions,
         image.source_vector, image.confirmed_sinks,
-        consumed_work_ids=consumed_work_ids(image.cut, image.drained_outputs, evidence)))
+        consumed_work_ids=_consumed_work_ids(image.cut, image.drained_outputs, evidence, historical_roots=True)))
     if not roots <= set(material):
         _fail('Chunk image is missing required reliable material roots')
     object.__setattr__(image, 'chunk_frontiers', MappingProxyType(frontiers))

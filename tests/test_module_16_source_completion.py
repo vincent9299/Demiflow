@@ -9,7 +9,14 @@ from demiflow.execution.contracts import local_boundary as local
 from demiflow.execution.contracts.checkpoint import cursor_json
 from demiflow.execution.contracts.execution_shares import SourceWindowGrant, SourceWindowUsage
 from test_runtime_v3_c import bounds, make
-from test_work_completion_contract import completion
+def completion(**changes):
+    values = dict(schema='demiflow.work_completion.v1',run_id='run',action_id='action-1',attempt=1,
+        fence='fence',plan_id='a'*64,plan_revision=0,stage_id='stage-1',partition_id='partition-1',
+        allocation_id='allocation',boot_id='boot',assignment_epoch=3,sources=(),operator_states={},
+        channels={},buffers=(),effects=(),sinks={},completion_reason='source_exhausted',
+        work_id=wire.compute_whole_work_id('action-1',0,'stage-1','partition-1'),
+        participant_id=wire.compute_participant_id('stage-1','partition-1'))
+    return d.WorkCompletion(**dict(values, **changes))
 
 
 def source_completion():
@@ -119,7 +126,12 @@ def source_contribution():
 
 
 def test_source_completion_crosses_original_cut_contribution_and_recovery_entries(monkeypatch):
-    from test_chunk_cut_contract import cut
+    from demiflow.execution.contracts.chunk_checkpoint import participant
+    def cut(work, **changes):
+        return d.CutRequest(**dict(dict(schema='demiflow.dataflow_cut_request.v5', cut_id='d'*64,
+            sequence=1,plan_revision=0,route_epoch=0,final=False,participants=(participant(work),),
+            work_specs={work.work_id:work},work_assignments={work.work_id:('allocation','boot',1)},
+            chunk_frontiers={},handoff_completions={}),**changes))
     value, contribution = source_completion(), source_contribution()
     work = d.PartitionWork('demiflow.partition_work.v1', value.work_id, value.stage_id,
                           value.partition_id, (value.sources[0].split_id,), ())

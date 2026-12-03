@@ -1,11 +1,17 @@
 """Original frozen-input, installation and gap adoption facts; no save authority."""
 from .dataflow_errors import DataflowError
-from .local_boundary import (_Budget, _fields, _freeze, _digest, _uint, _id,
+from .local_boundary import (_Budget, _freeze, _digest, _uint, _id,
     _stream, _coverage, _intersects, _gap, checkpoint_stream_id)
 
 INPUT_BOUNDARY_SCHEMA = 'demiflow.checkpoint_input_boundary.v1'
 CAPTURED_EVENT_SCHEMA = 'demiflow.dataflow_event.v8'
 GAP_CONTROL_EVENTS = frozenset({'checkpoint_capture_installed', 'checkpoint_gap_adopted'})
+
+
+def _fields(value, names):
+    from demiflow.resources.contracts import _plain_mapping
+    if _plain_mapping(value) is None or set(value) != set(names):
+        raise DataflowError('INVALID_CONTRACT', 'Capture lifecycle fields are not closed')
 
 
 def decode_checkpoint_input_boundary(value, *, bounds):
@@ -71,8 +77,9 @@ def checkpoint_capture_binding_digest(command, *, bounds):
 
 def checkpoint_capture_installed(command, *, allocation_id, boot_id, bounds):
     """Build an ACK only after the caller actually installed its original holds."""
+    digest = checkpoint_capture_binding_digest(command, bounds=bounds)
     result = dict(schema='demiflow.checkpoint_capture_installed.v1', cut_id=command.cut_id,
-        capture_id=command.capture_id, binding_digest=checkpoint_capture_binding_digest(command, bounds=bounds),
+        capture_id=command.capture_id, binding_digest=digest,
         work_id=command.work_id, assignment_epoch=command.assignment_epoch,
         allocation_id=allocation_id, boot_id=boot_id)
     validate_checkpoint_gap_event('checkpoint_capture_installed', result,

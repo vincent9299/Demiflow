@@ -192,46 +192,12 @@ def validate_child_process_control(kind, payload, *, identity=None):
 
 
 def validate_child_process_fact_fields(value):
-    """Check a fact without constructing a DTO or touching original evidence."""
-    from demiflow.resources.contracts import _plain_mapping
-    from .dataflow import _sha256
-    if _plain_mapping(value) is None:
-        raise _invalid('Child physical fact requires a plain object')
-    from types import SimpleNamespace
-    from .dataflow_codec import _Projection
-    budget = _Projection(SimpleNamespace(max_control_bytes=8192, max_depth=32), emit=False, exact_only=True)
-    budget.plain_map(value, budget.json, 0)
-    if value.get('schema') == 'demiflow.child_process_birth.v1':
-        if value.keys() != {part.name for part in fields(ChildProcessBirth)}:
-            raise _invalid('Unknown or missing child birth field')
-        _uint(value['attempt'])
-        for name in ('run_id', 'fence', 'scope_id', 'allocation_id', 'boot_id', 'provider_uid',
-                     'host_id', 'intent_id', 'machine_id', 'host_boot_id', 'pid_namespace'):
-            _text(value[name])
-        for name in ('parent', 'guardian', 'command'):
-            _process(value[name])
-        _unit(value['unit'])
-        if len({value[name]['pid'] for name in ('parent', 'guardian', 'command')}) != 3:
-            raise _invalid('Child process births must be distinct')
-    elif value.get('schema') == 'demiflow.child_process_exit.v1':
-        expected = {'schema', 'intent_id', 'kind', 'evidence_ref', 'observed_at_ms', 'birth_digest'}
-        if value.get('kind') == 'tree_exited':
-            expected |= {'guardian_gone', 'command_gone', 'descendants_empty'}
-        if value.keys() != expected:
-            raise _invalid('Unknown or missing child exit field')
-        _text(value['intent_id'])
-        _uint(value['observed_at_ms'])
-        if value['kind'] == 'tree_exited':
-            _sha256(value['birth_digest'], 'Original child birth digest')
-            if any(value[name] is not True for name in ('guardian_gone', 'command_gone', 'descendants_empty')):
-                raise _invalid('Tree exit requires every physical exit fact')
-        elif value['kind'] != 'never_spawned' or value['birth_digest'] is not None:
-            raise _invalid('Invalid never-spawned proof')
-    else:
-        raise _invalid('Unknown child physical fact version')
-    evidence = value['evidence_ref']
-    if type(evidence) is not str or not 0 < len(evidence) <= 4096 or '\x00' in evidence:
-        raise _invalid('Invalid child evidence reference')
+    """Use the same stdlib fact grammar as resource inventory pages."""
+    from demiflow.resources.contracts import validate_child_process_fact_fields as validate, ResourceError
+    try:
+        validate(value)
+    except ResourceError as exc:
+        raise _invalid(exc.reason) from exc
 
 
 def encode_child_process_control(kind, *, operation_id, intent_id, bounds,

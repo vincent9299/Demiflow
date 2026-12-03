@@ -408,8 +408,9 @@ def iter_kernel_pack_members(chunks, *, bounds, max_bytes, resident_bytes=None,
                 if not pull():
                     break
                 if not chunk:
-                    # Empty chunks cannot make progress within a byte bound.
-                    raise DataflowError('CORRUPT_ARTIFACT', 'Empty kernel pack chunk')
+                    # Storage iterators may yield empty pieces. Authentication
+                    # still requires reaching the original iterator's EOF.
+                    continue
             end = min(len(chunk), offset + size - len(value))
             if line:
                 newline = chunk.find(b'\n', offset, end)

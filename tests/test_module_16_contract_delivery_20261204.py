@@ -11,6 +11,39 @@ from demiflow.execution.contracts import record_codec as record, state_codec as 
 from test_runtime_v3_c import bounds, make
 
 
+def policy(**changes):
+    return d.ChunkPolicy(**dict(dict(schema='demiflow.chunk-policy.v1', domain_id='a'*64,
+        occurrences=('d'*64,), source_split_ids=('b'*64,), max_rows=2, max_input_bytes=1024,
+        max_pending_chunks=4, handoff_mode='memory_incremental', max_chunk_resident_bytes=4096,
+        max_chunk_spill_bytes=0, max_chunk_metadata_bytes=2048, source_cursor_metadata_bytes=1024,
+        source_record_metadata_bytes=1024), **changes))
+
+
+def assignment():
+    first = make('StageSpec', stage_id='source', occurrences=('d'*64,), partitions=('source-0',))
+    p = policy(occurrences=('d'*64,'e'*64))
+    boundary = make('ExchangeSpec', edge_id='e'*64, producer_partitions=('source-0',),
+        consumer_partitions=('map-0',), mode='memory_incremental', chunk_domain_id=p.domain_id)
+    return make('WorkerAssignment', schema='demiflow.dataflow_assignment.v9', stages=(first,),
+        outputs=(boundary,), chunk_policies={p.domain_id:p}, bounds=bounds(), track_input_progress=True,
+        capture_cohort=('source-0',), diagnostics=(('callback_timing',.5),), diagnostic_buffer_bytes=65536), p
+
+
+def edge():
+    return dict(kind='edge',edge_id='edge',producer_partition='upstream',target_partition='downstream',route_epoch=1)
+
+
+def coverage(*, rows=((1,2),), through=0):
+    return dict(kind='edge',through_route=through,blocks=[dict(delivery_id='f'*64,block_id='1'*64,
+        first_route_sequence=0,last_route_sequence=2,row_count=2,rows=[list(pair) for pair in rows])])
+
+
+def material(*, row_start=0):
+    from dataclasses import asdict
+    return dict(kind='block',data_ref=asdict(make('ArtifactRef')),frame_start=0,frame_end=1,
+        delivery_id='f'*64,block_id='1'*64,block_row_start=row_start)
+
+
 def test_new_stage_and_residency_fields_preserve_legacy_bytes():
     for name, field in [('StageSpec', 'kernel_spill_bytes'), ('ResidencyPlan', 'checkpoint_workspace_bytes')]:
         old = make(name)
@@ -254,8 +287,6 @@ def test_wait_v2_wire_and_child_wrapper_are_independent_versions():
 
 
 def test_two_domain_assignment_preserves_unassigned_policy_without_authority():
-    from test_chunk_assignment import assignment
-    from test_chunk_contract import policy
     first, _ = assignment()
     second = policy(domain_id='b'*64, occurrences=('c'*64,), source_split_ids=('f'*64,))
     value = replace(first, chunk_policies={**first.chunk_policies, second.domain_id: second})
@@ -312,7 +343,6 @@ def test_resource_isolation_and_lifecycle_are_passive_closed_facts():
 
 
 def test_physical_domain_cross_checks_match_constructor_and_wire():
-    from test_chunk_contract import policy
     stages = tuple(make('StageSpec', stage_id=name, occurrences=(name*64,), partitions=(name,)) for name in ('a', 'b'))
     splits = tuple(make('SourceSplit', source_id=name*64, split_id=split*64) for name, split in (('a', 'c'), ('b', 'd')))
     policies = {name*64: policy(domain_id=name*64, occurrences=(source*64,), source_split_ids=(split*64,))
@@ -362,7 +392,6 @@ def test_all_six_historical_v3_frontier_families_preserve_only_real_roots():
 
 def material_capture_fixture():
     from demiflow.execution.contracts import local_boundary as boundary
-    from test_local_boundary_contract import coverage
     work = make('PartitionWork')
     lease = make('WorkerLease', stage_id=work.stage_id, partition_ids=(work.partition_id,))
     edge = make('ExchangeSpec', edge_id='e'*64, producer_partitions=('upstream',), consumer_partitions=(work.partition_id,), route_epoch=1)
@@ -412,7 +441,6 @@ def test_material_capture_has_no_synthetic_cut_and_installed_ack_matches_binding
 
 def test_captured_v8_keeps_frozen_disjoint_processed_and_pending_ranges():
     from demiflow.execution.contracts import checkpoint_gap_control as gap, checkpoint_control as control
-    from test_local_boundary_contract import edge, coverage
     projection = dict(schema=gap.INPUT_BOUNDARY_SCHEMA, cut_id='a'*64, capture_id='b'*64, work_id='c'*64,
         assignment_epoch=1, boundary_digest='d'*64,
         streams=[dict(stream=edge(), processed=coverage(rows=((0,1),)), pending=coverage(rows=((1,2),)))])
@@ -431,7 +459,6 @@ def test_captured_v8_keeps_frozen_disjoint_processed_and_pending_ranges():
 
 def test_saver_set_is_closed_canonical_and_not_an_append_authority():
     from demiflow.execution.contracts.checkpoint_gap_control import decode_checkpoint_saver_set
-    from test_local_boundary_contract import edge
     value = dict(schema='demiflow.checkpoint_saver_set.v1', stream=edge(), boundary_digest='a'*64, closed=True,
         members=[dict(capture_id='b'*64, binding_digest='c'*64, gap_digest='d'*64)])
     assert decode_checkpoint_saver_set(value, bounds=bounds())['closed'] is True
@@ -441,7 +468,6 @@ def test_saver_set_is_closed_canonical_and_not_an_append_authority():
 
 def test_gap_adoption_preserves_partial_block_and_exact_ack():
     from demiflow.execution.contracts import checkpoint_gap_control as control
-    from test_local_boundary_contract import edge, coverage, material
     gap = dict(stream=edge(), downstream_boundary='d'*64, coverage=coverage(),
                recovery={'kind': 'material', 'materials': [material(row_start=1)]})
     command = control.checkpoint_gap_adopt(cut_id='a'*64, capture_id='b'*64, work_id='c'*64,
@@ -457,3 +483,179 @@ def test_gap_adoption_preserves_partial_block_and_exact_ack():
         control.decode_checkpoint_gap_adopted(restored, command=dict(command, binding_digest='0'*64), bounds=bounds())
     wrong = json.loads(json.dumps(command)); wrong['gap']['recovery']['materials'][0]['block_row_start'] = 0
     with pytest.raises(d.DataflowError): control.decode_checkpoint_gap_adopt(wrong, bounds=bounds())
+
+
+def test_completion_format_proof_covers_encoded_retained_and_parse_peak():
+    from test_module_16_source_completion import source_completion
+    from demiflow.execution.contracts.completion_bounds import (
+        COMPLETION_FIELDS, CompletionMemberLimit, work_completion_format_bound, validate_work_completion_limits)
+    from demiflow.execution.contracts.control_memory import owned_control_memory, control_frame_memory
+    value = source_completion()
+    limits = {name: CompletionMemberLimit(1, 4096, 128) for name in COMPLETION_FIELDS}
+    proof = validate_work_completion_limits(value, limits, bounds=bounds())
+    raw = wire.encode_wire(value, type_name='WorkCompletion', bounds=bounds())
+    retained = owned_control_memory(value, maximum=proof.peak_bytes)
+    assert len(raw) <= proof.encoded_bytes
+    assert retained <= proof.decoded_resident_bytes
+    assert control_frame_memory(raw) + retained + len(raw) <= proof.decode_peak_bytes
+    assert work_completion_format_bound(dict(limits, channels=None)) is None
+    assert work_completion_format_bound(None) is None
+    with pytest.raises(d.DataflowError): validate_work_completion_limits(value, dict(limits, sources=CompletionMemberLimit(0,0,0)), bounds=bounds())
+    with pytest.raises(d.DataflowError): validate_work_completion_limits(value, dict(limits, sources=CompletionMemberLimit(1,1,1)), bounds=bounds())
+    with pytest.raises(d.DataflowError): work_completion_format_bound({})
+    with pytest.raises(d.DataflowError): CompletionMemberLimit(True, 1, 1)
+
+
+def terminal_consumption_fixture():
+    from dataclasses import asdict
+    from demiflow.execution.contracts.terminal_prefix import CONSUMPTION_SCHEMA
+    ref = make('ArtifactRef', media_type='application/x-demiflow-sink-manifest-v3')
+    return dict(schema=CONSUMPTION_SCHEMA, action_id='action', plan_id='a'*64, plan_revision=1,
+        cut_id='9'*64, domain_id='b'*64, sink_id='sink', terminal_id='terminal', action_kind='take',
+        limit=3, accepted_rows=3, satisfied=True,
+        ranges=[dict(work_id='c'*64, split_ordinal=0, chunk_ordinal=0, last_in_split=False,
+                     start=1, end=3, total_rows=5, data_ref=asdict(ref))])
+
+
+def test_terminal_prefix_roundtrip_retains_prior_root_and_keeps_partial_work():
+    from demiflow.execution.contracts import terminal_prefix as prefix
+    facts = terminal_consumption_fixture()
+    prior_ref = dict(facts['ranges'][0]['data_ref'], digest='f'*64, key='prior')
+    value = prefix.qualify_terminal_prefix(facts, prior_ack=dict(commit_id='d'*64, cut_id='8'*64, sequence=0),
+        confirmed_work={'c'*64: prior_ref}, bounds=bounds())
+    output = make('DrainedDomainOutput', schema='demiflow.drained_domain_output.v2', cut_id='9'*64,
+        domain_id='b'*64, sink_id='sink', row_count=2, completion='terminal_satisfied', terminal_prefix=value)
+    raw = wire.encode_wire(output, type_name='DrainedDomainOutput', bounds=bounds())
+    assert json.loads(raw)['schema'] == 'demiflow.runtime_wire.v6'
+    assert wire.decode_wire(raw, type_name='DrainedDomainOutput', bounds=bounds()) == output
+    assert d.ArtifactRef(**prior_ref) in prefix.terminal_prefix_roots(output.terminal_prefix)
+    assert prefix.terminal_prefix_consumed_work_ids(value) == frozenset()
+    assert prefix.terminal_domain_consumed([('b'*64,'terminal_satisfied',value)]) == {'b'*64: frozenset()}
+    with pytest.raises(d.DataflowError):
+        prefix.qualify_terminal_prefix(facts, prior_ack=None, confirmed_work={'c'*64: prior_ref}, bounds=bounds())
+    with pytest.raises(d.DataflowError):
+        prefix.qualify_terminal_prefix(facts, prior_ack=None, confirmed_work={}, bounds=bounds())
+    bad = json.loads(raw); bad['payload']['terminal_prefix']['limit'] = 4
+    with pytest.raises(d.DataflowError): wire._validate_payload(bad['payload'], 'DrainedDomainOutput')
+    with pytest.raises(d.DataflowError): replace(output, row_count=3)
+    old = make('DrainedDomainOutput', completion='terminal_satisfied')
+    assert 'terminal_prefix' not in json.loads(wire.encode_wire(old, type_name='DrainedDomainOutput', bounds=bounds()))['payload']
+
+
+def test_terminal_stop_control_binds_same_work_birth_and_completion_digest():
+    from demiflow.execution.contracts import terminal_prefix as prefix
+    from demiflow.execution.contracts.local_boundary import COMPLETED_BOUNDARY_MEDIA
+    facts = terminal_consumption_fixture(); del facts['cut_id']; facts['schema'] = prefix.SATISFACTION_SCHEMA
+    work = make('PartitionWork')
+    assignment = make('WorkerAssignment', action_id=facts['action_id'], plan_id=facts['plan_id'], plan_revision=1)
+    command = prefix.terminal_satisfied_command(facts, run_id=assignment.run_id, allocation_id=assignment.lease.allocation_id,
+        boot_id=assignment.lease.boot_id, work=work, assignment_epoch=2, bounds=bounds())
+    prefix.validate_terminal_stop_owner(command, assignment=assignment, work=work, assignment_epoch=2, bounds=bounds())
+    with pytest.raises(d.DataflowError): prefix.validate_terminal_stop_owner(command, assignment=assignment, work=work, assignment_epoch=3, bounds=bounds())
+    done = make('WorkCompletion', schema=d.WORK_COMPLETION_SCHEMA_V3, completion_reason='terminal_satisfied',
+        action_id=facts['action_id'], plan_id=facts['plan_id'], plan_revision=facts['plan_revision'],
+        source_window_usage=(), boundary_ref=make('ArtifactRef', media_type=COMPLETED_BOUNDARY_MEDIA),
+        terminal_stop_digest=command['satisfaction_digest'])
+    decoded = wire.decode_wire(wire.encode_wire(done, type_name='WorkCompletion', bounds=bounds()), type_name='WorkCompletion', bounds=bounds())
+    prefix.validate_terminal_completion_stop(decoded, facts, bounds=bounds())
+    with pytest.raises(d.DataflowError): prefix.validate_terminal_completion_stop(replace(done, terminal_stop_digest=None), facts, bounds=bounds())
+    with pytest.raises(d.DataflowError): prefix.freeze_terminal_prefix(dict(facts, satisfied=False), bounds=bounds())
+    with pytest.raises(d.DataflowError): prefix.freeze_terminal_prefix(dict(facts, ranges=facts['ranges']*2), bounds=bounds())
+
+
+def test_physical_restore_index_roundtrip_exact_work_and_k3():
+    from dataclasses import asdict
+    from demiflow.execution.contracts import restore_index as index
+    from demiflow.execution.contracts.worker import worker_restore_payload, validate_payload
+    work = make('PartitionWork')
+    image_ref = make('ArtifactRef', media_type='application/x-demiflow-recovery-image-v3')
+    restore = make('ArtifactRef', key='work-restore')
+    value = dict(schema=index.SCHEMA, run_id='run', action_id='action', plan_id='a'*64,
+        plan_revision=1, commit_id='b'*64, image_ref=asdict(image_ref), members=[dict(
+            participant_id=wire.compute_participant_id(work.stage_id, work.partition_id),
+            work_id=work.work_id, stage_id=work.stage_id, partition_id=work.partition_id,
+            work_digest=wire.wire_digest(work, 'PartitionWork', bounds()), restore_ref=asdict(restore))])
+    raw = index.encode_restore_index(value, bounds=bounds())
+    ref = make('ArtifactRef', digest=hashlib.sha256(raw).hexdigest(), size_bytes=len(raw), media_type=index.MEDIA)
+    binding = index.restore_index_binding(value, index_ref=ref, bounds=bounds())
+    loaded = index.decode_restore_index(raw, binding=binding, bounds=bounds())
+    index.validate_indexed_work_restore(loaded, work=work, restore_ref=restore, action_id='action',
+        plan_id='a'*64, plan_revision=1, bounds=bounds())
+    assignment = make('WorkerAssignment', run_id='run', action_id='action', plan_id='a'*64,
+        plan_revision=1, restore_refs=(), restore_index=binding, bounds=bounds())
+    restored = wire.decode_wire(wire.encode_wire(assignment, type_name='WorkerAssignment', bounds=bounds()), type_name='WorkerAssignment', bounds=bounds())
+    assert restored == assignment
+    payload = worker_restore_payload(assignment)
+    assert payload['restore_point'] == {'checkpoint_id': 'b'*64}
+    validate_payload('Restore', payload)
+    with pytest.raises(Exception): validate_payload('Restore', dict(payload, state_refs=[]))
+    with pytest.raises(d.DataflowError): replace(assignment, restore_refs=(image_ref,))
+    with pytest.raises(d.DataflowError): index.decode_restore_index(raw+b' ', binding=binding, bounds=bounds())
+    with pytest.raises(d.DataflowError): index.validate_indexed_work_restore(loaded, work=work,
+        restore_ref=replace(restore, key='unrelated'), action_id='action', plan_id='a'*64, plan_revision=1, bounds=bounds())
+    with pytest.raises(d.DataflowError): index.freeze_restore_index(dict(value, members=value['members']*2), bounds=bounds())
+
+
+def test_whole_finite_authority_requires_fixed_ref_and_complete_original_scope():
+    from demiflow.execution.contracts.whole_finite_input import WholeFiniteSeal, validate_whole_finite_inputs
+    from demiflow.execution.contracts.record_codec import SEAL_MEDIA_TYPE
+    work = make('PartitionWork')
+    spec = make('ExchangeSpec', edge_id='e'*64, mode='finite_sealed', scope_id='scope',
+        producer_partitions=('one','two'), consumer_partitions=(work.partition_id,), route_epoch=4)
+    ref = make('ArtifactRef', media_type=SEAL_MEDIA_TYPE)
+    members = tuple(make('ProducerCompletion', partition_id=part, generation=4, status='succeeded') for part in ('one','two'))
+    seal = WholeFiniteSeal(ref, 'scope', members)
+    with pytest.raises(d.DataflowError): validate_whole_finite_inputs(work, inputs=(spec,), seals={spec.edge_id: seal}, bounds=bounds())
+    work = replace(work, input_refs=(ref,))
+    assert validate_whole_finite_inputs(work, inputs=(spec,), seals={spec.edge_id: seal}, bounds=bounds()) == (ref,)
+    for changed in (replace(seal, members=members[:1]), replace(seal, members=members*2),
+                    replace(seal, members=(replace(members[0], generation=3), members[1])),
+                    replace(seal, scope_id='wrong')):
+        with pytest.raises(d.DataflowError): validate_whole_finite_inputs(work, inputs=(spec,), seals={spec.edge_id: changed}, bounds=bounds())
+    assert validate_whole_finite_inputs(replace(work,input_refs=()), inputs=(), seals={}, bounds=bounds()) == ()
+
+
+def test_child_inventory_pages_bind_same_revision_and_unknown_legacy_coverage():
+    from demiflow.resources.contracts import validate_child_process_page, validate_process_exit_coverage, ResourceError
+    birth = d.thaw_json(vars(birth_fixture()))
+    owner = {key: birth[key] for key in ('run_id','attempt','fence','scope_id','allocation_id','boot_id')}
+    member = dict(intent_id='intent', owner=owner, occurrence_id='a'*64, birth=birth, exit_proof=None)
+    cursor = dict(schema='demiflow.child_process_cursor.v1', allocation_id='allocation',
+        inventory_revision='b'*64, offset=1, total_count=2, coverage='complete_v3', last_intent_id='intent')
+    page = dict(schema='demiflow.child_process_page.v1', allocation_id='allocation', inventory_revision='b'*64,
+        members=[member], next_cursor=cursor, total_count=2, coverage='complete_v3')
+    assert validate_child_process_page(page, allocation_id='allocation', bounds=bounds())['coverage'] == 'complete_v3'
+    last = dict(page, members=[dict(member, intent_id='later', birth=None)], next_cursor=None)
+    assert validate_child_process_page(last, allocation_id='allocation', after=cursor, bounds=bounds())['next_cursor'] is None
+    with pytest.raises(ResourceError): validate_child_process_page(dict(last, inventory_revision='c'*64), allocation_id='allocation', after=cursor,bounds=bounds())
+    with pytest.raises(ResourceError): validate_child_process_page(dict(last,members=[member]), allocation_id='allocation', after=cursor,bounds=bounds())
+    old = dict(page, members=[], next_cursor=None, total_count=0, coverage='legacy_unknown')
+    assert validate_child_process_page(old, allocation_id='allocation', bounds=bounds())['coverage'] == 'legacy_unknown'
+    proof = dict(schema='demiflow.process_exit_coverage.v1', allocation_id='allocation',boot_id='boot',
+        inventory_revision='b'*64, coverage='legacy_unknown', total_count=0, verified_intents=0,
+        parent_gone=True, unit_empty=False, evidence_ref='evidence')
+    with pytest.raises(ResourceError): validate_process_exit_coverage(proof, allocation_id='allocation',boot_id='boot')
+    assert validate_process_exit_coverage(dict(proof,unit_empty=True),allocation_id='allocation',boot_id='boot')['unit_empty']
+    assert validate_process_exit_coverage(dict(proof,coverage='complete_v3'),allocation_id='allocation',boot_id='boot')['total_count'] == 0
+
+
+def test_source_native_identity_preserves_original_records_without_row_id():
+    from demiflow.execution.contracts.source_native import SourceNativeIdentity
+    position = dict(version=4, fragment_id=3, row_offset=7)
+    fact = SourceNativeIdentity('a'*64, position, 7, None)
+    position['row_offset'] = 8
+    assert fact.source_position['row_offset'] == 7 and 'row_id' not in fact.source_position
+    with pytest.raises(TypeError): fact.source_position['row_id'] = 1
+    with pytest.raises(d.DataflowError): SourceNativeIdentity('a'*64, {}, True, None)
+
+
+def test_current_work_window_never_sums_allowed_stage_templates():
+    from types import SimpleNamespace
+    # Isolated passive stage facts exercise selection without changing grants.
+    a = SimpleNamespace(stage_id='a',partitions=('p',),work_buffer_bytes=100)
+    b = SimpleNamespace(stage_id='b',partitions=('q',),work_buffer_bytes=200)
+    assignment = SimpleNamespace(stages=(a,b))
+    work = make('PartitionWork',stage_id='b',partition_id='q')
+    assert d.stage_work_buffer_bytes(assignment) is None
+    assert d.stage_work_buffer_bytes(assignment, work=work) == 200
+    with pytest.raises(d.DataflowError): d.stage_work_buffer_bytes(assignment,work=replace(work,partition_id='p'))

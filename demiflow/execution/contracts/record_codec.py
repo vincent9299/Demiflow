@@ -1684,7 +1684,8 @@ def _uncompressed_ipc(buffer, bounds):
     slots; a compressed/custom carrier is not part of this MIME contract.
     """
     import pyarrow as pa
-    messages = pa.ipc.MessageReader.open_stream(buffer)
+    source = pa.BufferReader(buffer)
+    messages = pa.ipc.MessageReader.open_stream(source)
     schema, record = messages.read_next_message(), messages.read_next_message()
     if schema.type != 'schema' or record.type != 'record batch':
         _arrow_error('Arrow carrier requires schema and one record batch')
@@ -1694,6 +1695,10 @@ def _uncompressed_ipc(buffer, bounds):
         pass
     else:
         _arrow_error('Arrow carrier contains extra IPC messages')
+    # Arrow stops at its EOS marker even when the object has another body
+    # after it. The original artifact contract covers the entire IPC body.
+    if source.tell() != buffer.size:
+        _arrow_error('Arrow carrier contains trailing bytes')
     for message in (schema, record):
         if message.metadata.size > min(65536, bounds.max_control_bytes):
             _arrow_error('Arrow IPC metadata exceeds decode bound')

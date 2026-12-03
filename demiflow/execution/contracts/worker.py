@@ -148,7 +148,10 @@ _PAYLOAD_KEYS = {
 def validate_payload(kind, payload):
     if kind not in _PAYLOAD_KEYS:
         raise ProtocolError("INVALID_SPEC", "unknown message kind: " + str(kind))
-    if type(payload) is not dict or set(payload) != _PAYLOAD_KEYS[kind]:
+    indexed_restore = (kind == 'Restore' and type(payload) is dict
+                       and payload.get('schema') == 'demiflow.worker_restore.v2')
+    expected_keys = {'schema', 'assignment_ref', 'restore_point', 'restore_index'} if indexed_restore else _PAYLOAD_KEYS[kind]
+    if type(payload) is not dict or set(payload) != expected_keys:
         raise ProtocolError("INVALID_SPEC", kind + " payload key set is unsupported")
     if kind == "Register":
         for name in ("boot_id", "allocation_id", "scope_id"):
@@ -169,7 +172,14 @@ def validate_payload(kind, payload):
             raise ProtocolError("INVALID_SPEC", "restore_point needs checkpoint_id only")
         if restore is not None:
             identifier(restore["checkpoint_id"])
-        _state_refs(payload["state_refs"])
+        if indexed_restore:
+            from .restore_index import validate_restore_index_binding_shape
+            document(payload)
+            validate_restore_index_binding_shape(payload['restore_index'])
+            if restore != {'checkpoint_id': payload['restore_index']['commit_id']}:
+                raise ProtocolError('FENCED', 'Restore checkpoint differs from its original authenticated index')
+        else:
+            _state_refs(payload["state_refs"])
     elif kind == "Ready":
         identifier(payload["boot_id"])
         identifier(payload["assignment_id"])
@@ -223,6 +233,21 @@ def validate_message(envelope):
     return envelope
 
 
+def worker_restore_payload(assignment):
+    """Encode the same physical restore binding without conflicting legacy refs."""
+    from .dataflow import thaw_json
+    if assignment.restore_index is not None:
+        result = dict(schema='demiflow.worker_restore.v2', assignment_ref=assignment.action_id,
+            restore_point={'checkpoint_id': assignment.restore_index['commit_id']},
+            restore_index=thaw_json(assignment.restore_index))
+    else:
+        result = dict(assignment_ref=assignment.action_id,
+            restore_point=None if not assignment.restore_refs else {'checkpoint_id': assignment.restore_refs[0].digest},
+            state_refs=[])
+    validate_payload('Restore', result)
+    return result
+
+
 def make_worker_control_assignment(assignment: "WorkerAssignment", *, grant: dict,
                                    manifest_ref: dict, ready_deadline_ms: int) -> dict:
     lease = assignment.lease
@@ -234,7 +259,9 @@ def make_worker_control_assignment(assignment: "WorkerAssignment", *, grant: dic
     inputs = [{"channel_id": exchange.channel_id} for exchange in assignment.inputs]
     outputs = [exchange.channel_id for exchange in assignment.outputs]
     restore_point = None
-    if assignment.restore_refs:
+    if assignment.restore_index is not None:
+        restore_point = {"checkpoint_id": assignment.restore_index['commit_id']}
+    elif assignment.restore_refs:
         restore_point = {"checkpoint_id": assignment.restore_refs[0].digest}
     control = {
         "schema_version": "demiflow.worker_assignment.v1",
