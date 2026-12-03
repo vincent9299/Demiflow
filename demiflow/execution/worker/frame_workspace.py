@@ -18,13 +18,35 @@ class FrameWorkspace:
         self._capture = {}
         self._business_depth = 0
         self._queued = 0
+        self._child_control = 0
         self._generation = 0
         self._save_active = False
         self._save_retained_by = None
 
     def _used(self):
         return (max(self._business, self._business_peak) + sum(self._capture.values())
-                + self._save_peak + self._queued)
+                + self._save_peak + self._queued + self._child_control)
+
+    @contextmanager
+    def hold_child_control(self, size_bytes, *, owner):
+        """Hold original IPC memory until the process owner has really closed it.
+
+        The returned single-use context owns the release, including exceptional
+        cleanup. It survives work rebinds just like this physical workspace.
+        """
+        if type(size_bytes) is not int or not 0 <= size_bytes < 2**63 or not owner:
+            raise DataflowError('INVALID_CONTRACT', 'Child control needs bounded bytes and its original owner')
+        with self._lock:
+            if self._used() + size_bytes > self.limit:
+                raise DataflowError('CAPACITY_PENDING', 'Child control awaits original physical workspace')
+            self._child_control += size_bytes
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._child_control -= size_bytes
+                self._generation += 1
+            self._wake('child_control')
 
     def queue_capacity(self):
         with self._lock:
@@ -99,19 +121,22 @@ class FrameWorkspace:
             captured = sum(self._capture.values())
             if owner == 'business':
                 proposed = max(self._business_peak, peak)
-                used = max(self._business, proposed) + captured + self._save_peak + self._queued
+                used = (max(self._business, proposed) + captured + self._save_peak
+                        + self._queued + self._child_control)
                 if used > self.limit:
                     raise DataflowError('BUDGET_EXCEEDED', 'Physical codec waits for original checkpoint memory',
                         context={'codec_workspace_bytes': used, 'resident_limit_bytes': self.limit,
                                  'checkpoint_workspace_bytes': captured + self._save_peak,
-                                 'queued_workspace_bytes': self._queued})
+                                 'queued_workspace_bytes': self._queued,
+                                 'child_control_workspace_bytes': self._child_control})
                 self._business_peak = proposed
             elif owner == 'save':
                 # Only a codec explicitly supplied this immutable capture in
                 # its retained input may subtract it. A direct codec with no
                 # retained input still owns its entire measured temporary peak.
                 proposed = max(self._save_peak, max(0, peak - min(captured, retained)))
-                used = max(self._business, self._business_peak) + captured + proposed + self._queued
+                used = (max(self._business, self._business_peak) + captured + proposed
+                        + self._queued + self._child_control)
                 if used > self.limit:
                     raise DataflowError('CAPACITY_PENDING', 'Checkpoint codec awaits original physical workspace',
                         context={'checkpoint_memory_pending': True})

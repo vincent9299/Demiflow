@@ -7,7 +7,7 @@ import pytest
 from demiflow.execution.contracts.dataflow import ArtifactRef, PartitionWork
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.record_codec import frame_parts
-from demiflow.execution.exchange.dataflow_state import ChannelSetState
+from demiflow.execution.exchange.dataflow_state import ChannelSetState, RoutingCounters
 from demiflow.execution.storage.segments import block_totals
 from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
 from test_runtime_v3_artifact_accounting import store_fixture
@@ -35,6 +35,7 @@ def finite_runner(store):
     runner.e = NS(_work_binding=runner._work_binding, _output_specs=(spec,), _kernels={},
         _channels=ChannelSetState((spec,), bounds=services.bounds),
         _node_specs={'producer': NS(kernel=NS(configuration={}))})
+    runner.e._channels.routing = RoutingCounters(values={spec.channel_id: 0}, route_epoch=spec.route_epoch)
     runner.events = []
     runner._send = lambda kind, payload: runner.events.append((kind, payload))
     return runner, spec
@@ -138,3 +139,32 @@ def test_finite_control_authenticates_original_manifest_delivery_before_reading(
         with pytest.raises(DataflowError, match='original seal'):
             runner._validate_edge_control(dict(command, seal_ref={}))
         assert runner._finite == {} and not runner.events
+
+
+def test_capture_installs_empty_finite_prefix_without_publishing_eoi(tmp_path):
+    from demiflow.execution.worker.snapshot import capture_finite_outputs
+    with store_fixture(tmp_path) as (_, store, _):
+        runner, spec = finite_runner(store)
+        captures = []
+        try:
+            result = capture_finite_outputs(runner, capture_limit=None, captures=captures)
+            assert len(result) == len(captures) == 1 and result[0][0] is spec
+            assert result[0][1].rows == result[0][1].size == 0
+            assert runner._finite[spec.channel_id].rows == 0
+            assert not runner.events and not runner._emitted_eoi
+            assert not runner.e._channels.completions(spec.channel_id)
+        finally:
+            for capture in captures:
+                capture.close()
+            for stream in runner._finite.values():
+                stream.close()
+
+
+def test_capture_cannot_replace_lost_routed_output_with_empty_prefix(tmp_path):
+    from demiflow.execution.worker.snapshot import capture_finite_outputs
+    with store_fixture(tmp_path) as (_, store, _):
+        runner, spec = finite_runner(store)
+        runner.e._channels = NS(routing=NS(values=lambda: {spec.channel_id: 1}))
+        with pytest.raises(DataflowError, match='lost its routed original body'):
+            capture_finite_outputs(runner, capture_limit=None, captures=[])
+        assert not runner._finite and not runner.events

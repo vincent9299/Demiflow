@@ -47,12 +47,17 @@ class ChunkOutput:
             assignment = runner.services.assignment
             scope = compute_chunk_allocation_scope_id(assignment.run_id, assignment.action_id,
                 policy.domain_id, work.chunk.split_ordinal, work.chunk.chunk_ordinal)
-            if getattr(runner.services.store, '_allocation_scope_id', None) != scope:
+            if getattr(runner.services.store, 'allocation_scope_id', None) != scope:
                 raise DataflowError('FENCED', 'Durable output must use its original admitted chunk scope')
             self._blocks = RecordBlocks(runner.services.store, runner.bounds, work.partition_id,
                 assignment=assignment, check_stop=runner.services.check_stop, partitioned=False,
                 frame_call=runner._frame_call, metadata_accounted=False, reconcile_tail=True)
-            self._blocks._metadata_accounted = True
+
+    def bind_frame_accounting(self):
+        if self.runner._chunk_output is not self:
+            raise DataflowError('FENCED', 'Chunk accounting requires its installed original output owner')
+        if self._blocks is not None:
+            self._blocks.bind_frame_accounting(self.runner._frame_call, metadata_accounted=True)
 
     @property
     def retained_bytes(self):

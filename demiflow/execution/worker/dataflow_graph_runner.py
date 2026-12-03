@@ -693,8 +693,7 @@ class WorkerGraphRunner:
             reconcile_tail=reconcile_terminal)
         # Construction had no installed owner. From this point the original
         # frame aggregate charges this same object's full retained metadata.
-        if self._terminal_blocks._workspace_limit is not None:
-            self._terminal_blocks._metadata_accounted = True
+        self._terminal_blocks.bind_frame_accounting(self._frame_call, metadata_accounted=True)
         from demiflow.execution.worker.key_exclusion import FixedKeyExclusion
         self._fixed_key_exclusion = FixedKeyExclusion.open(self)
         from demiflow.execution.contracts.relational_region import JOIN_PROBE_SUFFIX, fixed_join_inputs
@@ -745,6 +744,7 @@ class WorkerGraphRunner:
             if executor._output_specs:
                 from .chunk_output import ChunkOutput
                 self._chunk_output = ChunkOutput(self)
+                self._chunk_output.bind_frame_accounting()
                 if chunk_boundary is not None:
                     self._chunk_output.restore(chunk_boundary['chunk_state']['output'])
         if chunk_boundary is not None:

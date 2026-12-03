@@ -2,6 +2,7 @@
 import asyncio
 import time
 from types import SimpleNamespace
+from dataclasses import replace
 
 import pytest
 
@@ -37,7 +38,7 @@ def test_private_kernel_detaches_before_close_and_retries_same_failed_owner():
         events.append('detach')
         loops.append(asyncio.get_running_loop())
     kernel = kernel_for(Actor())
-    kernel._adapter = OperatorAdapter(detach=detach)
+    kernel._adapter = replace(kernel._adapter, detach=detach)
     kernel.start()
     original = kernel._instance
     with pytest.raises(DataflowError, match='UNKNOWN_EFFECT'):
@@ -64,7 +65,7 @@ def test_failed_detach_keeps_original_services_and_retries_before_close():
         if len(events) == 1:
             raise DataflowError('UNKNOWN_EFFECT', 'binding still has live IO')
     kernel = kernel_for(Actor())
-    kernel._adapter = OperatorAdapter(detach=detach)
+    kernel._adapter = replace(kernel._adapter, detach=detach)
     kernel.start()
     original = kernel._instance
     with pytest.raises(DataflowError, match='UNKNOWN_EFFECT'):
@@ -90,7 +91,7 @@ def test_start_failure_keeps_primary_error_and_pending_cleanup():
     async def detach(target, *, deadline):
         pass
     kernel = kernel_for(Actor())
-    kernel._adapter = OperatorAdapter(detach=detach)
+    kernel._adapter = replace(kernel._adapter, detach=detach)
     with pytest.raises(ValueError) as caught:
         kernel.start()
     assert caught.value is primary and 'close failed' in str(primary.__cause__)
@@ -233,7 +234,7 @@ def test_partial_private_construction_retains_original_resources_for_retry(monke
     async def detach(target, *, deadline):
         assert target is actor
         events.append('detach')
-    kernel._adapter = OperatorAdapter(detach=detach)
+    kernel._adapter = replace(kernel._adapter, detach=detach)
     monkeypatch.setattr(work, 'bind_explicit_resources', lambda declaration, **kw: (declaration, resources))
     resolve = operator._resolve_instance
     def factory(*args, **kwargs):

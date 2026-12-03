@@ -152,6 +152,12 @@ def _closed_row_sizes(*, bounds, policy, block_partition=False, finite_target=No
     return frame, body, codec, layout_bound
 
 
+def closed_record_sizes(*, bounds, policy, block_partition=False, finite_target=None, material_refs=0):
+    """Public closed-format proof; this query neither opens IO nor grants memory."""
+    return _closed_row_sizes(bounds=bounds, policy=policy, block_partition=block_partition,
+                             finite_target=finite_target, material_refs=material_refs)
+
+
 def _native_source_formats(graph, *, sources, splits, bounds):
     """Ask the source owner about every original non-inline source split."""
     from demiflow.execution.sources.chunk_metadata import (

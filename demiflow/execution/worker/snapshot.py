@@ -392,7 +392,7 @@ class CompletionCapture:
 
 def capture_completion_state(runner, *, reason, channels, frontier, source_chunk=False):
     """Freeze actual whole facts once, before any completion storage write."""
-    from demiflow.execution.kernels.operator import kernel_image_bound
+    from demiflow.execution.kernels.operator import kernel_image_bound, measured_finite_capture
     from demiflow.execution.sources.source_readers import capture_source_state
     from demiflow.execution.contracts.record_codec import metadata_bytes
     e, bounds = runner.e, runner.bounds
@@ -420,14 +420,18 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
         encoding_workspace = checkpoint_kernel_capture_workspace(e._graph, stage,
             exchanges=physical.exchanges, policy=physical.policy, bounds=physical.bounds, stages=physical.stages,
             sources=physical.sources, splits=physical.splits)
-    runner._frame_call(admit_workspace, sum(image_bounds.values()) + encoding_workspace, bounds)
+    fixed = sum(image_bounds[key[0]] for key, kernel in e._kernels.items()
+                if not measured_finite_capture(kernel.spec))
+    runner._frame_call(admit_workspace, fixed + encoding_workspace, bounds)
     images = {}
     def admit_image(workspace):
         runner._frame_call(admit_workspace, workspace, bounds,
                           _frame_retained=sum(len(raw) for raw in images.values()))
     for key, kernel in e._kernels.items():
-        raw = (kernel.snapshot(capture_bytes=image_bounds[key[0]], capture_workspace=encoding_workspace,
-                               capture_admit=admit_image) if dynamic is not None else kernel.snapshot())
+        raw = (kernel.snapshot(capture_bytes=image_bounds[key[0]],
+                    capture_workspace=encoding_workspace if dynamic is not None else bounds.max_resident_bytes,
+                    capture_admit=admit_image)
+               if dynamic is not None or measured_finite_capture(kernel.spec) else kernel.snapshot())
         if type(raw) is not bytes or len(raw) > image_bounds[key[0]]:
             raise DataflowError('INVALID_CONTRACT', 'Natural kernel image exceeds its original passive proof')
         images[key[0]] = raw
@@ -670,6 +674,23 @@ def close_capture_cleanup_roots(runner):
         raise BaseExceptionGroup('Original partial capture roots have not all closed', failures)
 
 
+def capture_finite_outputs(runner, *, capture_limit, captures):
+    """Fix every unsealed original finite output, including its empty prefix."""
+    from demiflow.execution.storage.block_capture import capture_record_blocks
+    finite = []
+    routed = runner.e._channels.routing.values()
+    for spec in runner.e._output_specs:
+        if spec.mode != 'finite_sealed' or spec.edge_id in runner._emitted_eoi:
+            continue
+        if spec.channel_id not in runner._finite and routed.get(spec.channel_id, 0):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Finite output lost its routed original body')
+        stream = runner._finite_buffer(spec)
+        frozen = capture_record_blocks(stream, bounds=runner.bounds, capture_limit=capture_limit)
+        captures.append(frozen)
+        finite.append((spec, frozen))
+    return tuple(finite)
+
+
 def capture_snapshot(runner, command, *, deadline):
     """Called only under the original business step lock; perform no writes."""
     if getattr(runner, '_active_delivery', None) is not None:
@@ -703,7 +724,7 @@ def capture_snapshot(runner, command, *, deadline):
 def _capture_snapshot(runner, command, *, deadline, captures):
     from demiflow.execution.sources.source_readers import capture_source_state
     from demiflow.execution.storage.block_capture import capture_record_blocks
-    from demiflow.execution.kernels.operator import kernel_image_bound
+    from demiflow.execution.kernels.operator import kernel_image_bound, measured_finite_capture
     from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
     from demiflow.execution.exchange.gap_capture import GapCapture
     e, services, bounds = runner.e, runner.services, runner.bounds
@@ -753,13 +774,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         raise DataflowError('CORRUPT_ARTIFACT', 'Snapshot output totals differ from their original work')
     prepared_sinks, prepared_sink_bytes = freeze_prepared_sinks(e._prepared_sinks,
         frame_call=runner._frame_call, bounds=bounds)
-    finite = []
-    for spec in e._output_specs:
-        if spec.channel_id in runner._finite:
-            frozen = capture_record_blocks(runner._finite[spec.channel_id], bounds=bounds, capture_limit=forest_limit)
-            captures.append(frozen)
-            finite.append((spec, frozen))
-    finite = tuple(finite)
+    finite = capture_finite_outputs(runner, capture_limit=forest_limit, captures=captures)
     # These hard bounds are admitted before running any user state hook. The
     # same retained capture is added to ordinary business codec admission.
     image_bounds = {key[0]: kernel_image_bound(kernel.spec, bounds=bounds)
@@ -776,7 +791,8 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         encoding_workspace = checkpoint_kernel_capture_workspace(e._graph, stage,
             exchanges=physical.exchanges, policy=physical.policy, bounds=physical.bounds, stages=physical.stages,
             sources=physical.sources, splits=physical.splits)
-    maximum = sum(image_bounds.values()) + encoding_workspace
+    maximum = sum(image_bounds[key[0]] for key, kernel in e._kernels.items()
+                  if not measured_finite_capture(kernel.spec)) + encoding_workspace
     maximum += terminal.retained_bytes + sum(value.retained_bytes for _, value in finite)
     if dynamic is None:
         runner._frame_call(admit_workspace, maximum, bounds)
@@ -790,8 +806,9 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         runner._frame_call(admit_workspace, workspace + fixed, bounds, _frame_optional_capture=True)
     for key, kernel in e._kernels.items():
         images[key[0]] = (kernel.snapshot(capture_bytes=image_bounds[key[0]],
-            capture_workspace=encoding_workspace, capture_admit=admit_image)
-            if dynamic is not None else kernel.snapshot())
+            capture_workspace=encoding_workspace if dynamic is not None else bounds.max_resident_bytes,
+            capture_admit=admit_image)
+            if dynamic is not None or measured_finite_capture(kernel.spec) else kernel.snapshot())
     if any(len(image) > image_bounds[occurrence] for occurrence, image in images.items()):
         raise DataflowError('INVALID_CONTRACT', 'Kernel image exceeds its original passive format proof')
     for reader in e._readers.values():
@@ -890,7 +907,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     # A durable work's business store already wraps the chunk L purpose; it
     # must not wrap a second, incompatible checkpoint command authority.
     capture_store = e._instance_store.with_journal(services.journal)
-    scoped = capture_store.scoped(getattr(services.store, '_allocation_scope_id', None),
+    scoped = capture_store.scoped(getattr(services.store, 'allocation_scope_id', None),
                                    bounds=bounds, checkpoint_id=command.cut.cut_id,
                                    checkpoint_capture_id=command.capture_id)
     captured_services = copy(services)

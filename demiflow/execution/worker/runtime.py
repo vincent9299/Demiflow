@@ -137,6 +137,12 @@ def _build_v3_executor(config, *, control, peer_bind_host, retain_executor=None,
     if type(domains) is not list:
         raise DataflowError('INVALID_CONTRACT', 'Worker launch requires explicit source domains')
     domains = _validate_host_source_domains(tuple(domains), bounds=assignment.bounds)
+    store_domains = config.get('store_domains')
+    if type(store_domains) is not list:
+        raise DataflowError('INVALID_CONTRACT', 'Worker launch requires explicit store domains')
+    store_domains = _validate_host_store_domains(tuple(store_domains), bounds=assignment.bounds)
+    if store_id not in store_domains:
+        raise DataflowError('FENCED', 'Worker store is absent from its original host domains')
     if not callable(retain_build) or not callable(retain_executor):
         raise DataflowError('INVALID_CONTRACT',
                             'Physical executor assembly requires its original host cleanup owners')
@@ -151,7 +157,8 @@ def _build_v3_executor(config, *, control, peer_bind_host, retain_executor=None,
             cache = Path(cache_value)
             owner.cache = cache / assignment.lease.allocation_id
         services = make_runtime_services(assignment, transport=transport, cache=cache,
-            peer_bind_host=peer_bind_host, host_source_domains=domains, _build_owner=owner)
+            peer_bind_host=peer_bind_host, host_source_domains=domains,
+            host_store_domains=store_domains, _build_owner=owner)
         owner.store, owner.diagnostics = services.store, getattr(services, 'diagnostics', None)
         mailbox = config.get('mailbox')
         if mailbox is None:
@@ -564,8 +571,22 @@ def _validate_host_source_domains(domains, *, bounds):
     return domains
 
 
+def _validate_host_store_domains(domains, *, bounds):
+    from demiflow.execution.contracts.recovery_contract import identifier, RecoveryContractError
+    if type(domains) is not tuple or len(domains) > bounds.max_nodes:
+        raise DataflowError('INVALID_CONTRACT', 'Worker store domains require a bounded tuple')
+    for domain in domains:
+        try:
+            identifier(domain)
+        except RecoveryContractError as error:
+            raise DataflowError('INVALID_CONTRACT', 'Invalid original host store domain') from error
+    if domains != tuple(sorted(set(domains))):
+        raise DataflowError('INVALID_CONTRACT', 'Worker store domains must be unique and sorted')
+    return domains
+
+
 def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTransport",
-                          cache: Path, host_source_domains: tuple[str, ...],
+                          cache: Path, host_source_domains: tuple[str, ...], host_store_domains: tuple[str, ...],
                           peer_bind_host: str = "127.0.0.1", _build_owner=None) -> RuntimeServices:
     """Construct services for one authenticated physical assignment.
 
@@ -578,6 +599,9 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
         raise DataflowError("INVALID_CONTRACT", "assignment must be a WorkerAssignment")
     bounds = assignment.bounds
     host_source_domains = _validate_host_source_domains(host_source_domains, bounds=bounds)
+    host_store_domains = _validate_host_store_domains(host_store_domains, bounds=bounds)
+    if assignment.sealed.code_pin_ref.store_id not in host_store_domains:
+        raise DataflowError('FENCED', 'Assignment store is absent from its original host domains')
     cache = Path(cache) / assignment.lease.allocation_id
     journal = WorkerJournalClient(transport=transport, lease=assignment.lease, bounds=bounds,
                                   action_id=assignment.action_id, assignment=assignment)
@@ -628,6 +652,7 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
                                clock_ms=lambda: int(time.time() * 1000), check_stop=check_stop,
                                constants=constants, programs=programs,
                                host_source_domains=host_source_domains,
+                               host_store_domains=host_store_domains,
                                peer_bind_host=peer_bind_host, diagnostics=diagnostics,
                                request_bindings=assignment.request_bindings,
                                request_control=request_control)
@@ -910,13 +935,13 @@ class WorkerJournalClient:
         return (grant["run_id"], self._action_id, self._lease.allocation_id, self._lease.boot_id)
 
     def native_request(self, command: NativeJournalCommand) -> NativeJournalReply:
-        from demiflow.execution.contracts.dataflow_codec import _thaw_json
+        from demiflow.execution.contracts.dataflow import thaw_json
         payload = {"operation_id": command.operation_id, "operation": command.operation,
                    "action_id": command.action_id, "node_id": command.node_id, "request_key": command.request_key,
                    "request_ref": _ref_to_json(command.request_ref), "value_ref": _ref_to_json(command.value_ref),
-                   "reservation": _thaw_json(command.reservation), "options": _thaw_json(command.options)}
+                   "reservation": thaw_json(command.reservation), "options": thaw_json(command.options)}
         value = self._request("native_request", command.operation_id, payload)
-        return NativeJournalReply(operation_id=value["operation_id"], value=_thaw_json(value.get("value")),
+        return NativeJournalReply(operation_id=value["operation_id"], value=thaw_json(value.get("value")),
                                   value_ref=_ref_from_json(value.get("value_ref")))
 
     def bind_request_policy_refs(self, policies):

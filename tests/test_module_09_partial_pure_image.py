@@ -8,7 +8,8 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.kernels.operator import IMAGE_VERSION, PURE_IMAGE_VERSION, IMAGE_MEDIA_TYPE, kernel_image_bound
 from test_module_09_image_positions import full_image_kernel
 from test_module_09_restore_authorization import bind_original, pure_kernel
-from test_runtime_v3_k import services, rec
+from test_runtime_v3_k import rec
+from test_module_09_kernel_work_binding import bound_services as services
 
 
 def restored_partial(row):

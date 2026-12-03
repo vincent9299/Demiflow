@@ -136,6 +136,12 @@ def kernel_image_bound(spec: KernelSpec, *, bounds, buffered_record_bytes=None) 
     return bounds.max_state_bytes
 
 
+def measured_finite_capture(spec):
+    """Pure ordering images contain only bounded original engine spool data."""
+    return (spec.kind in _ORDERING_KINDS and spec.state == 'none' and spec.effect == 'pure'
+            and bool(spec.inputs) and all(port.requirement == 'finite_complete' for port in spec.inputs))
+
+
 def kernel_capture_workspace_bound(spec, *, bounds, buffered_record_bytes, buffered_record_memory_bytes):
     """Original partial-batch v3 encoding peak, including the complete input owners."""
     pending = _pending_image_template(spec)
@@ -823,13 +829,18 @@ class _SpoolPort:
     def snapshot(self) -> dict[str, Any]:
         # The codec creates an independent data-only image. No live peer,
         # mutable body, store write or change to this port crosses capture.
-        image = {
+        return self._stable_image(self._capture_image())
+
+    def _capture_image(self):
+        # Kernel capture already fixes and encodes this image under the same
+        # business lock. Avoid an intermediate encode/decode whose temporary
+        # copies would consume the separate live input port's codec window.
+        return {
             "refs": list(self._refs), "pending": list(self._pending),
             "eoi": self._eoi, "count": self._count, "bytes": self._bytes,
             **({'borrowed': [{'position': item['position'], 'input': dict(item['input'])}
                             for item in self._borrowed]} if self._borrowed else {}),
         }
-        return self._stable_image(image)
 
     def restore(self, snap: Mapping[str, Any]) -> None:
         self._install_restore(self._prepare_restore(snap))
@@ -1124,6 +1135,8 @@ class OperatorKernel:
         self._finish_cursor = None
         self.aggregate_state: AggregateState | None = None
         self._spool_owner_refs: list[ArtifactRef] = []
+        self._sort_owner_refs: list[ArtifactRef] = []
+        self._ordering_iterators = []
         self._instances = []
         self._calls = None
         self._concurrency = int(spec.configuration.get('concurrency') or 1)
@@ -1186,12 +1199,10 @@ class OperatorKernel:
             return
         self._validate_profile()
         try:
-            if self._spec.kind in _INSTANCE_KINDS or self._spec.configuration.get('write_selection'):
+            if self._adapter.requires_instance:
                 count = self._concurrency if self._worker_scope else 1
                 self._instances = [None] * count
-                key = self._spec.configuration.get('program')
-                if key is None and self._spec.implementation_ref is not None:
-                    key = self._spec.implementation_ref.key
+                key = self._adapter.program_key
                 program = self._services.programs.get(key)
                 self._program = program
                 from demiflow.data.plan import CallableSpec
@@ -1423,6 +1434,7 @@ class OperatorKernel:
             if owner is not self._shared_actor.owner:
                 raise _err('CORRUPT_ARTIFACT', 'Shared actor call resolved to a different owner')
         partial.target, partial.owner = instance, owner
+        partial.bind_lifecycle(self._spec.configuration.get('execution_contract', {}).get('lifecycle'))
         instance = partial
         self._install_instance(slot, instance)
         if key is not None:
@@ -1718,11 +1730,11 @@ class OperatorKernel:
         # expansions forward that provenance, so later callbacks do not regroup
         # survivors or multiply the task count by the number of emitted rows.
         from demiflow.execution.contracts.dataflow import clone_record
-        from demiflow.execution.contracts.dataflow_codec import _thaw_json
+        from demiflow.execution.contracts.dataflow import thaw_json
         following = _next_control_count(self._task_frontier, 'task frontier')
         if self._task_origin:
             ordinal = self._task_frontier // self._task_rows
-            record = clone_record(record, source_position={**_thaw_json(record.source_position),
+            record = clone_record(record, source_position={**thaw_json(record.source_position),
                 'dataflow_task': {'group': self._task_group, 'ordinal': ordinal}})
         else:
             position = record.source_position.get('dataflow_task')
@@ -1847,8 +1859,7 @@ class OperatorKernel:
         self._batch_ordinal = following
         if self._calls is None:
             yield from self._emit(preserve_block(invoke_batch(self._spec, batch,
-                instance=(None if self._fixed_write_batch and not self._spec.configuration.get('write_selection')
-                          else self._slot_instance(0)),
+                instance=self._slot_instance(0) if self._adapter.requires_instance else None,
                 services=self._services, schemas=self._schemas, ordinal=ordinal,
                 observe=self.observations.callback(len(batch))), batch[0].block_partition))
         else:
@@ -2079,57 +2090,64 @@ class OperatorKernel:
             from demiflow.operators.block_partition import block_count
             from dataclasses import replace
             port = self._ports[self._port_order[0]]
-            records = port.records()
-            order_iterator = None
-            layout = None
-            if kind == 'RandomizeBlockOrderOp':
-                from demiflow.execution.kernels.block_partition import shuffled_block_layout
-                layout = shuffled_block_layout(port.records(), spec=self._spec, services=services)
-            if kind == 'RandomShuffleOp' and 'shuffle_order_version' in self._spec.configuration:
-                from demiflow.execution.kernels.shuffle_order import seeded_shuffle, shuffle_windows
-                windows = shuffle_windows(services)
-                records.close()
-                records, held = port.bounded_order_records(services, windows.input_bytes, windows.metadata_bytes)
-                windows = replace(windows, input_metadata_bytes=held)
-                order_iterator = seeded_shuffle(records, spec=self._spec, services=services,
-                    windows=windows, retain=self._retain_order_peers)
-                records = order_iterator
-            elif kind != 'RepartitionOp' or self._spec.configuration.get('keys'):
-                sort_spec = self._spec
-                if kind == 'RepartitionOp':
-                    sort_spec = replace(sort_spec, configuration={**thaw_json(sort_spec.configuration),
-                        'keys': list(sort_spec.configuration.get('keys') or ()),
-                        'num_blocks': block_count(sort_spec.configuration, rows=port.count, max_partitions=self._services.bounds.max_partitions)})
-                if kind == 'SortOp' and sort_spec.configuration.get('wide_body_refs'):
-                    from demiflow.execution.kernels.ordering import sort_windows, sort_with_body_references
-                    records.close()
-                    input_bytes, metadata_bytes, window = sort_windows(services)
-                    records, held = port.bounded_order_records(services, input_bytes, metadata_bytes)
-                    order_iterator = sort_with_body_references(records, spec=sort_spec, services=services,
-                        rows=port.count, window=window, retain=self._retain_order_peers,
-                        metadata_bytes=held + metadata_bytes)
-                    records = order_iterator
-                else:
-                    runs = build_sort_runs(records, spec=sort_spec, services=services)
-                    records = merge_sort_runs(runs, spec=sort_spec, services=services)
-            if kind in ('RepartitionOp', 'RandomShuffleOp'):
-                records = partition_records(records, spec=self._spec, rows=port.count, services=services)
-            elif layout is not None:
-                from demiflow.execution.kernels.block_partition import reordered_records
-                records = reordered_records(records, layout=layout, spec=self._spec)
-            else:
-                records = preserve_block(records, None)
             try:
+                records = self._retain_order_iterator(port.records())
+                order_iterator = None
+                layout = None
+                if kind == 'RandomizeBlockOrderOp':
+                    from demiflow.execution.kernels.block_partition import shuffled_block_layout
+                    layout = shuffled_block_layout(port.records(), spec=self._spec, services=services)
+                if kind == 'RandomShuffleOp' and 'shuffle_order_version' in self._spec.configuration:
+                    from demiflow.execution.kernels.shuffle_order import seeded_shuffle, shuffle_windows
+                    windows = shuffle_windows(services)
+                    records.close()
+                    records, held = port.bounded_order_records(services, windows.input_bytes, windows.metadata_bytes)
+                    self._retain_order_iterator(records)
+                    windows = replace(windows, input_metadata_bytes=held)
+                    order_iterator = seeded_shuffle(records, spec=self._spec, services=services,
+                        windows=windows, retain=self._retain_order_peers)
+                    records = self._retain_order_iterator(order_iterator)
+                elif kind != 'RepartitionOp' or self._spec.configuration.get('keys'):
+                    sort_spec = self._spec
+                    if kind == 'RepartitionOp':
+                        sort_spec = replace(sort_spec, configuration={**thaw_json(sort_spec.configuration),
+                            'keys': list(sort_spec.configuration.get('keys') or ()),
+                            'num_blocks': block_count(sort_spec.configuration, rows=port.count, max_partitions=self._services.bounds.max_partitions)})
+                    if kind == 'SortOp' and sort_spec.configuration.get('wide_body_refs'):
+                        from demiflow.execution.kernels.ordering import sort_windows, sort_with_body_references
+                        records.close()
+                        input_bytes, metadata_bytes, window = sort_windows(services)
+                        records, held = port.bounded_order_records(services, input_bytes, metadata_bytes)
+                        self._retain_order_iterator(records)
+                        order_iterator = sort_with_body_references(records, spec=sort_spec, services=services,
+                            rows=port.count, window=window, retain=self._retain_order_peers,
+                            metadata_bytes=held + metadata_bytes)
+                        records = self._retain_order_iterator(order_iterator)
+                    else:
+                        runs = build_sort_runs(records, spec=sort_spec, services=services)
+                        self._sort_owner_refs.extend(runs)
+                        records = self._retain_order_iterator(merge_sort_runs(runs, spec=sort_spec, services=services))
+                if kind in ('RepartitionOp', 'RandomShuffleOp'):
+                    records = partition_records(records, spec=self._spec, rows=port.count, services=services)
+                elif layout is not None:
+                    from demiflow.execution.kernels.block_partition import reordered_records
+                    records = reordered_records(records, layout=layout, spec=self._spec)
+                else:
+                    records = preserve_block(records, None)
+                self._retain_order_iterator(records)
                 yield from self._emit(records)
             finally:
-                if order_iterator is not None:
-                    try:
-                        records.close()
-                    finally:
-                        order_iterator.close()
+                import sys
+                active = sys.exc_info()[1]
+                try:
+                    self._close_ordering()
+                except BaseException as error:
+                    if active is None or isinstance(active, GeneratorExit):
+                        raise
+                    active.add_note('Original sort cleanup remains pending: ' + str(error))
         elif self._adapter.finish is not None:
             port = self._ports[self._port_order[0]]
-            instance = self._slot_instance(0) if self._spec.configuration.get('write_selection') else None
+            instance = self._slot_instance(0) if self._adapter.requires_instance else None
             yield from self._emit(self._adapter.finish(self._spec, services=services,
                 mode='whole', ordinal=0, finite_input=port, instance=instance,
                 cursor=self._finish_cursor, schemas=self._schemas, retain=self._retain_finish_ref))
@@ -2138,6 +2156,35 @@ class OperatorKernel:
             yield from self._emit(iter((finish_aggregate(self._ports['main'], spec=self._spec, services=services),)))
         else:
             raise _err("INVALID_CONTRACT", "kind has no finite-complete finish", kind=kind)
+
+    def _retain_order_iterator(self, iterator):
+        if not any(iterator is original for original in self._ordering_iterators):
+            self._ordering_iterators.append(iterator)
+        return iterator
+
+    def _close_ordering(self):
+        errors, remaining = [], []
+        for iterator in reversed(self._ordering_iterators):
+            try:
+                close = getattr(iterator, 'close', None)
+                if close is not None:
+                    close()
+            except BaseException as error:
+                remaining.append(iterator)
+                errors.append(error)
+        self._ordering_iterators = list(reversed(remaining))
+        if errors:
+            self._raise_cleanup(errors)
+        remaining = []
+        for ref in self._sort_owner_refs:
+            try:
+                self._services.store.release(ref, owner='kernel-sort')
+            except BaseException as error:
+                remaining.append(ref)
+                errors.append(error)
+        self._sort_owner_refs = remaining
+        if errors:
+            self._raise_cleanup(errors)
 
     def _retain_finish_ref(self, ref):
         if ref not in self._spool_owner_refs:
@@ -2235,9 +2282,13 @@ class OperatorKernel:
             descriptors = (len(self._batch) + len(self._groups) + len(self._group_base)
                 + sum(len(group) for group in self._groups.values())
                 + len(self._instances) + len(self._ports)
+                + sum(len(port._refs) + len(port._pending) + 2 * len(port._borrowed)
+                      for port in self._ports.values())
                 + (0 if calls is None else len(calls.jobs)) + len(deferred))
             if 1024 * (descriptors + 1) > capture_workspace:
                 raise _err('CAPACITY_PENDING', 'Original snapshot topology exceeds its encoding subwindow')
+            if capture_admit is not None:
+                capture_admit(1024 * (descriptors + 1))
         worker_states = [self._snapshot_state(instance) if instance is not None else None for instance in self._instances] if self._worker_scope else None
         completed_task = bool(self._shared_actor is None and self._task_rows and self._task_origin and self._task_frontier and self._task_frontier % self._task_rows == 0)
         image = {
@@ -2247,7 +2298,7 @@ class OperatorKernel:
             "partition_id": self._partition_id,
             "config_digest": _hash_id([_canonical(self._spec.configuration)]),
             "state": None if completed_task else (worker_states[0] if worker_states else self._snapshot_state()),
-            "ports": {name: port.snapshot() for name, port in self._ports.items()},
+            "ports": {name: port._capture_image() for name, port in self._ports.items()},
             "batch": list(self._batch),
             "batch_ordinal": self._batch_ordinal,
             "batch_remaining_ms": (max(0,self._batch_deadline-self._services.clock_ms())
@@ -2330,10 +2381,6 @@ class OperatorKernel:
         return self._state_owner(instance, retain_partial=True), (), {}
 
     def _snapshot_state(self, instance=None) -> Any:
-        if self._shared_actor is not None and self._occurrence != self._shared_actor.binding['state_owner']:
-            return {'mode': 'shared_owner', 'owner': self._shared_actor.binding['state_owner']}
-        if self._shared_actor is not None and self._shared_actor.state_adapter is not None:
-            return self._shared_actor.base.resolve(self._shared_actor.state_adapter.snapshot())
         instance = instance if instance is not None else self._instance
         if instance is None or self._spec.state == "none":
             return None
@@ -2342,7 +2389,9 @@ class OperatorKernel:
         return freeze_state(owner, max_bytes=self._services.bounds.max_state_bytes,
             occurrence=self._occurrence, resolve=instance.resolve,
             function_slots=lambda: self._function_slots(instance),
-            mark_restriction=self._mark_recovery_restriction)
+            mark_restriction=self._mark_recovery_restriction,
+            shared_adapter=None if self._shared_actor is None else self._shared_actor.state_adapter,
+            shared_binding=None if self._shared_actor is None else self._shared_actor.binding)
 
     # -- K021 restore -------------------------------------------------------
     def _bind_restore(self, ref, *, contribution):
@@ -2648,12 +2697,9 @@ class OperatorKernel:
         self._image = None
 
     def _restore_state(self, state: Any, instance=None) -> None:
-        if self._shared_actor is not None and not self._shared_actor.restoring(self._occurrence, state):
-            return
+        if self._shared_actor is not None:
+            self._shared_actor.restoring(self._occurrence, state)
         if state is None:
-            return
-        if self._shared_actor is not None and self._shared_actor.state_adapter is not None:
-            self._shared_actor.base.resolve(self._shared_actor.state_adapter.restore(state))
             return
         mode = state["mode"]
         instance = instance if instance is not None else self._instance
@@ -2668,7 +2714,9 @@ class OperatorKernel:
         from demiflow.execution.operator_bindings.state import restore_state
         restore_state(owner, state, max_bytes=self._services.bounds.max_state_bytes,
             occurrence=self._occurrence, resolve=instance.resolve,
-            function_slots=lambda: self._function_slots(instance), task_rows=self._task_rows)
+            function_slots=lambda: self._function_slots(instance), task_rows=self._task_rows,
+            shared_adapter=None if self._shared_actor is None else self._shared_actor.state_adapter,
+            shared_binding=None if self._shared_actor is None else self._shared_actor.binding)
 
     def request_stop(self, reason=None):
         for instance in self._instances:
@@ -2711,6 +2759,12 @@ class OperatorKernel:
         if errors:
             # Failed detach/close has not proved that work resources are dead.
             # Do not drop input/material roots or park another work over them.
+            self._raise_cleanup(errors)
+        try:
+            self._close_ordering()
+        except BaseException as exc:
+            errors.append(exc)
+        if errors:
             self._raise_cleanup(errors)
         if self._recovery_rows is not None:
             try:

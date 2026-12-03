@@ -75,8 +75,8 @@ class NativeBatchMembership:
             services.assignment.action_id,self.node,hashlib.sha256(raw).hexdigest(),ref,None,None,{}))
         if reply.operation_id!=op or reply.value_ref is not None:
             raise DataflowError('INTERNAL_PROTOCOL','Batch membership returned an unrelated fact')
-        from demiflow.execution.contracts.dataflow_codec import _thaw_json
-        return _thaw_json(reply.value)
+        from demiflow.execution.contracts.dataflow import thaw_json
+        return thaw_json(reply.value)
 
     def expected(self,ordinal):
         self._check_request(ordinal)

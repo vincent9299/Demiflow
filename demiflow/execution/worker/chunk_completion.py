@@ -30,7 +30,7 @@ def release_chunk_completion(executor, binding, runner, completion_ref, receipt)
     scope = compute_chunk_allocation_scope_id(assignment.run_id, assignment.action_id,
         work.chunk.domain_id, work.chunk.split_ordinal, work.chunk.chunk_ordinal)
     if (type(pending) is not ArtifactRef or completion_ref != pending or receipt is None
-            or getattr(services.store, '_allocation_scope_id', None) != scope):
+            or getattr(services.store, 'allocation_scope_id', None) != scope):
         raise DataflowError('FENCED', 'Durable retirement lacks its original scope and completed custody')
     operation = identity(['work-chunk-retire-v1', scope, work.work_id, epoch, receipt])
     reply = services.journal.artifact(ArtifactCommand(operation, 'retire_scope', None,

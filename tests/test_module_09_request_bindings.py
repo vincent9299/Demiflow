@@ -118,7 +118,8 @@ def test_runtime_services_install_the_same_explicit_noquota_stage_bindings(tmp_p
         assignment = assignment_v10(item, bindings)
         with _program_loading(item):
             services = make_runtime_services(assignment, transport=item.transport, cache=tmp_path / 'v10-cache',
-                                            host_source_domains=item.services.host_source_domains)
+                                            host_source_domains=item.services.host_source_domains,
+                                            host_store_domains=item.services.host_store_domains)
         try:
             assert services.request_bindings is bindings and services.request_control is None
             assert services.journal._sender_bindings is bindings
