@@ -2135,6 +2135,15 @@ class OperatorKernel:
         self._require_started()
         if not self.checkpoint_ready:
             raise _err('INVALID_CONTRACT', 'Checkpoint requires drained non-native invocations')
+        positions = dict(output_cursor=self._emitted, batch_ordinal=self._batch_ordinal,
+            call_ordinal=self._instance.native_call_ordinal if isinstance(self._instance, AsyncInstance)
+                         else self._task_call_ordinal,
+            worker_calls=[instance.native_call_ordinal if instance is not None else 0
+                          for instance in self._instances] if self._worker_scope else None)
+        if self._task_rows:
+            positions['task'] = dict(batch_rows=self._task_rows, input_frontier=self._task_frontier,
+                                    ordinal=self._task_ordinal, origin=self._task_origin)
+        self._validate_image_positions(positions, code='BUDGET_EXCEEDED')
         if _pure_image_spec(self._spec):
             calls = self._calls
             if (calls is not None and (calls.pending or list(calls.slots) != [0]
@@ -2326,6 +2335,7 @@ class OperatorKernel:
             raise _err("INCOMPATIBLE_HISTORY", "partition/route changed on restore")
         if image.get("config_digest") != _hash_id([_canonical(self._spec.configuration)]):
             raise _err("INCOMPATIBLE_HISTORY", "kernel configuration changed on restore")
+        self._validate_image_positions(image)
         self._image = image
         self._restored = True
         if self._started:
@@ -2335,7 +2345,33 @@ class OperatorKernel:
         from demiflow.execution.contracts.record_codec import metadata_bytes
         return 0 if self._image is None else metadata_bytes(self._image)
 
+    def _validate_image_positions(self, image, *, code='CORRUPT_ARTIFACT'):
+        """Reject invalid positions before port adoption or semantic hooks."""
+        def count(value):
+            return type(value) is int and 0 <= value <= CONTROL_INT_MAX
+        if any(not count(image.get(name)) for name in ('output_cursor', 'call_ordinal')):
+            raise _err(code, 'Invalid original output or invocation cursor')
+        if not count(image.get('batch_ordinal', image['call_ordinal'])):
+            raise _err(code, 'Invalid native batch cursor')
+        if self._worker_scope:
+            calls = image.get('worker_calls')
+            if type(calls) is not list or len(calls) != self._concurrency or any(not count(value) for value in calls):
+                raise _err(code, 'Invalid original worker invocation cursors')
+        if self._task_rows:
+            task = image.get('task')
+            if not isinstance(task, Mapping) or set(task) != {'batch_rows', 'input_frontier', 'ordinal', 'origin'}:
+                raise _err('INCOMPATIBLE_HISTORY', 'Logical task frontier is absent')
+            frontier, ordinal = task['input_frontier'], task['ordinal']
+            if (not count(frontier) or type(task['batch_rows']) is not int
+                    or task['batch_rows'] != self._task_rows or not 0 < task['batch_rows'] <= CONTROL_INT_MAX
+                    or type(task['origin']) is not bool or task['origin'] != self._task_origin
+                    or (frontier == 0 and ordinal is not None)
+                    or (frontier > 0 and not count(ordinal))
+                    or (self._task_origin and frontier > 0 and ordinal != (frontier - 1) // self._task_rows)):
+                raise _err(code, 'Invalid logical task frontier')
+
     def _apply_image(self, image: Mapping[str, Any]) -> None:
+        self._validate_image_positions(image)
         # Validate original call positions before constructing/restoring an
         # owner. A digest cannot reconstruct a missing invocation ordinal.
         pending = image.get('inflight_calls', ())
@@ -2424,7 +2460,7 @@ class OperatorKernel:
             if (self._group_buffer_bytes>buffer or any(v>chunk for v in self._group_bytes.values())
                     or len(self._groups)>int(_cfg(self._spec,'max_groups'))):
                 raise _err('CORRUPT_ARTIFACT','Recovered stream groups exceed original buffer grants')
-        self._emitted = int(image["output_cursor"])
+        self._emitted = image["output_cursor"]
         completed_task = (self._task_rows and self._task_origin and self._shared_actor is None
                           and self._task_frontier > 0 and self._task_frontier % self._task_rows == 0
                           and image['state'] is None and not pending and not self._batch and not self._groups)
