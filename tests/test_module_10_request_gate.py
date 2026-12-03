@@ -5,11 +5,13 @@ from types import SimpleNamespace
 import pytest
 
 from demiflow.services.request_limits import RequestGate
+from demiflow.services.adaptive_requests import AdaptiveRequestGate
 
 
 @pytest.mark.asyncio
-async def test_reserve_is_an_immediate_context_without_a_delayed_ticket():
-    gate = RequestGate(1)
+@pytest.mark.parametrize('adaptive', [False, True])
+async def test_reserve_is_an_immediate_context_without_a_delayed_ticket(adaptive):
+    gate = AdaptiveRequestGate({'initial_concurrency': 1, 'max_concurrency': 1}) if adaptive else RequestGate(1)
     async with gate.reserve() as ticket:
         assert ticket is None
         assert gate.active == gate.admitted == 1
