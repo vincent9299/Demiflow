@@ -170,6 +170,14 @@ def test_actual_completed_binding_enters_candidate_and_final_recovery_without_wo
     active_only = prove_confirmed_local_boundaries({}, image=image, physical=physical,
         graph=graph, store=store, bounds=bounds, boundary_digests={}, terminal_evidence={})
     assert active_only == checked
+    # A current member still has the original frozen source membership even
+    # when 13 supplies only completed evidence rather than an active capture.
+    changed_work = replace(work, source_split_ids=(sha('omitted-original-split'),))
+    changed_cut = replace(cut, work_specs={work.work_id: changed_work})
+    with pytest.raises(DataflowError, match='original source cursors'):
+        prove_local_boundaries({}, cut=changed_cut, graph=graph, physical=physical,
+            store=store, bounds=bounds, delivery_evidence={}, terminal_evidence={},
+            completed_evidence={work.work_id: done})
     inherited = replace(image, commit_id=sha('inherited-confirmed'), cut=replace(cut,
         cut_id=sha('inherited-cut'), sequence=cut.sequence + 1, participants=(), work_specs={}, work_assignments={}))
     checked = prove_confirmed_local_boundaries({work.work_id: boundary}, image=inherited, physical=physical,
