@@ -3669,14 +3669,25 @@ class WorkerGraphRunner:
             entries = validate_finite_members(self.e._finite_services, ref, spec, target=self.partition,
                                              frame_call=self._finite_frame_call)
             self.e._finite_services.check_stop()
+            track = self._track_input_progress and edge.consumer not in self._finished
+            if track:
+                # This branch adopts the whole selected finite port without
+                # passing each row through _push_node. Preflight its complete
+                # metric delta before mutating the port or channel frontier.
+                self._next_metric(edge.consumer, 'rows_input', sum(entry['rows'] for entry in entries
+                    if (spec.edge_id, entry['producer']) not in self._finished_inputs))
             self.e._channels.set_seal(spec.channel_id, ref)
             for entry in entries:
                 self.e._finite_services.check_stop()
                 if (spec.edge_id, entry['producer']) in self._finished_inputs:
                     continue
                 if edge.consumer not in self._finished:
+                    following = self._next_metric(edge.consumer, 'rows_input', entry['rows']) if track else None
                     kernel.adopt_finite_reference(edge.input_port, entry)
-                    # Adopting finite references is not processing their rows.
+                    if track:
+                        self._metrics[edge.consumer]['rows_input'] = following
+                    # Input admission is a control count, not a consumed
+                    # cursor, callback completion or permission to release W.
                     self._dirty_metrics.add(edge.consumer)
                 self._edge_eoi(spec.edge_id, entry['producer'])
             self.e._finite_services.check_stop()
