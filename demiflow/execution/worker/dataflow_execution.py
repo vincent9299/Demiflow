@@ -221,8 +221,10 @@ class DataflowWorkerExecutor:
         work, epoch = (self._work_binding if work_binding is None else work_binding) or (None, None)
         chunk_event = (kind == 'chunk_ready' or work is not None and work.chunk is not None
                        and kind in {'work_finished', 'work_released'})
+        inline_completion = kind == 'checkpoint_completed' and payload is not None and 'completion_digest' in payload
         return df.WorkerEvent(
-            schema=("demiflow.dataflow_event.v5" if chunk_event else
+            schema=("demiflow.dataflow_event.v6" if inline_completion else
+                    "demiflow.dataflow_event.v5" if chunk_event else
                     "demiflow.dataflow_event.v4" if work is not None else _EVENT_SCHEMA), kind=kind,
             operation_id=operation_id or self._next_operation_id(kind),
             run_id=ident["run_id"], attempt=ident["attempt"], fence=ident["fence"],
@@ -1067,10 +1069,24 @@ class DataflowWorkerExecutor:
 
     def _emit_checkpoint_completed(self, command, work, ref):
         from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields
+        from demiflow.execution.contracts.dataflow import WorkCompletion
+        payload = dict(cut_id=command.cut.cut_id, capture_id=command.capture_id)
+        if type(ref) is WorkCompletion:
+            from demiflow.execution.contracts.chunk_boundary import completed_identity
+            digest = completed_identity(work, ref, bounds=self._instance_services.bounds)
+            assignment = self.assignment
+            if (tuple(getattr(ref, key) for key in ('run_id', 'action_id', 'attempt', 'fence',
+                    'plan_id', 'plan_revision', 'allocation_id', 'boot_id', 'assignment_epoch')) != (
+                    assignment.run_id, assignment.action_id, assignment.attempt, assignment.fence,
+                    assignment.plan_id, assignment.plan_revision, assignment.lease.allocation_id,
+                    assignment.lease.boot_id, command.assignment_epoch)
+                    or self._physical.chunk_policies[work.chunk.domain_id].handoff_mode != 'memory_incremental'):
+                raise _dataflow_error('FENCED', 'Completed capture notice changed its original physical work')
+            payload['completion_digest'] = digest
+        else:
+            payload['completion_ref'] = artifact_reference_fields(ref)
         self._mailbox.send(self._event('checkpoint_completed',
-            work_binding=(work, command.assignment_epoch),
-            payload=dict(cut_id=command.cut.cut_id, capture_id=command.capture_id,
-                         completion_ref=artifact_reference_fields(ref))))
+            work_binding=(work, command.assignment_epoch), payload=payload))
 
     def _publish_checkpoint_work_completion(self, binding, ref):
         """Reply only after original completion material is actually retained."""
@@ -1081,6 +1097,8 @@ class DataflowWorkerExecutor:
             command, work = waiting
             if (work, command.assignment_epoch) != binding:
                 raise _dataflow_error('FENCED', 'Natural completion changed its waiting capture owner')
+            if self._checkpoint_handle is not None or self._checkpoint_command is not None:
+                raise _dataflow_error('FENCED', 'Active capture already owns the original save outcome')
             completed = command, work, ref
             self._checkpoint_completed = completed
             self._checkpoint_completion_waiter = None
@@ -1117,7 +1135,7 @@ class DataflowWorkerExecutor:
             window = getattr(runner, '_checkpoint_window', None)
             if window is not None:
                 window.capture(command.cut.cut_id, safe_pending=True)
-        self._emit_checkpoint_captured_bundle(handle)
+        self._emit_checkpoint_captured(handle)
         self._checkpoint_submitted_generation = self._checkpoint_generation
         self._checkpoint_submitted_memory = self._checkpoint_memory_generation
         with self._work_condition:
@@ -1128,41 +1146,10 @@ class DataflowWorkerExecutor:
         runner.captured_progress()
         return True
 
-    def _emit_checkpoint_captured_bundle(self, handle):
-        for member in (handle, *handle.completed_handles):
-            self._mailbox.send(self._event('checkpoint_captured', work_binding=member.work_binding,
-                payload=dict(cut_id=member.command.cut.cut_id, capture_id=member.command.capture_id,
-                    boundary_digest=member.boundary_digest, output_frontier=member.output_frontier())))
-
-    def _request_completed_material_capture(self, command):
-        from dataclasses import replace
-        from .chunk_completed_capture import capture_completed, attach_completed
-        from .snapshot import CheckpointSaver
-        with self._work_condition:
-            if self._cancel_event.is_set() or self._closed or self._storage_pause is not None:
-                raise _dataflow_error('FENCED', 'Physical Worker stopped completed-material capture admission')
-            old = self._checkpoint_command
-            if old is not None:
-                if replace(command, deadline_ms=old[0].deadline_ms) != old[0]:
-                    raise _dataflow_error('CAPACITY_PENDING', 'Physical Worker already owns another capture')
-                return
-            deadline = time.monotonic() + command.deadline_ms / 1000
-            handle = capture_completed(self, command, deadline=deadline)
-            try:
-                handle = attach_completed(self, handle)
-                self._frame_workspace.hold_capture(command.capture_id, handle.retained_bytes)
-            except BaseException:
-                handle.close_roots()
-                handle.services.store.close()
-                raise
-            self._checkpoint_command = command, deadline
-            self._checkpoint_handle = handle
-            self._checkpoint_retained_bytes = handle.retained_bytes
-            self._checkpoint_waiting = self._checkpoint_saved = False
-            if self._checkpoint_saver is None:
-                self._checkpoint_saver = CheckpointSaver(self._wake_checkpoint)
-            self._emit_checkpoint_captured_bundle(handle)
-            self._checkpoint_saver.submit(handle)
+    def _emit_checkpoint_captured(self, handle):
+        self._mailbox.send(self._event('checkpoint_captured', work_binding=handle.work_binding,
+            payload=dict(cut_id=handle.command.cut.cut_id, capture_id=handle.command.capture_id,
+                boundary_digest=handle.boundary_digest, output_frontier=handle.output_frontier())))
 
     def _receive_checkpoint_frontier(self, value):
         from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_frontier_command
@@ -1241,8 +1228,7 @@ class DataflowWorkerExecutor:
             raise _dataflow_error('CAPACITY_PENDING', 'Checkpoint handle still owns an actual save call')
         # Keep only the already bounded original identities for notification
         # retries. No released handle or material becomes a second authority.
-        released_members = tuple((member.command, member.work)
-                                 for member in (handle, *handle.completed_handles))
+        released_members = ((handle.command, handle.work),)
         handle.close_roots()
         handle.services.store.close()
         self._frame_workspace.release_capture(handle.command.capture_id)
@@ -1282,18 +1268,15 @@ class DataflowWorkerExecutor:
                     raise error
             else:
                 from demiflow.execution.contracts.dataflow_codec import encode_wire
-                members = (handle, *handle.completed_handles)
-                contributions = contribution if type(contribution) is tuple else (contribution,)
-                if len(contributions) != len(members):
-                    raise _dataflow_error('FENCED', 'Original saver changed its fixed unit membership')
-                # All writes have actually returned through their finally blocks.
-                self._snapshot_contributions[handle.command.cut.cut_id] = contributions[0]
+                from demiflow.execution.contracts.dataflow import CutContribution
+                if type(contribution) is not CutContribution:
+                    raise _dataflow_error('FENCED', 'Original saver must return one active-work contribution')
+                raw = encode_wire(contribution, type_name='CutContribution', bounds=handle.services.bounds)
+                self._snapshot_contributions[handle.command.cut.cut_id] = contribution
                 self._checkpoint_saved = True
-                for member, value in zip(members, contributions):
-                    raw = encode_wire(value, type_name='CutContribution', bounds=member.services.bounds)
-                    self._mailbox.send(self._event('checkpoint_saved', work_binding=member.work_binding,
-                        payload=dict(cut_id=member.command.cut.cut_id, capture_id=member.command.capture_id,
-                            boundary_digest=member.boundary_digest, contribution_wire=raw.decode())))
+                self._mailbox.send(self._event('checkpoint_saved', work_binding=handle.work_binding,
+                    payload=dict(cut_id=handle.command.cut.cut_id, capture_id=handle.command.capture_id,
+                        boundary_digest=handle.boundary_digest, contribution_wire=raw.decode())))
                 self._checkpoint_waiting = False
             with self._work_condition:
                 self._work_condition.notify_all()
@@ -1593,10 +1576,6 @@ class DataflowWorkerExecutor:
                     if self._checkpoint_receipt_prefix not in (None, command['next_prefix']):
                         raise _dataflow_error('FENCED', 'Repeated receipt changed its confirmed prefix')
                     self._checkpoint_receipt_prefix = command['next_prefix']
-                    if handle.completed_material is not None:
-                        self._request_checkpoint_release(handle.command.cut.cut_id, command['commit_id'])
-                        self._snapshot_contributions.pop(handle.command.cut.cut_id, None)
-                        return
                 elif released is not None and command['capture_id'] == released[0].capture_id:
                     old, work, commit, prefix, released_members = released
                     if (command.get('cut_id'), command.get('work_id'), command.get('assignment_epoch'),
