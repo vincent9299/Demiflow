@@ -192,10 +192,11 @@ EXECUTORS = {
 
 
 class _Report:
-    """The three mappings ``_Capture`` reads from the checked-execution context."""
+    """Passive identity bindings and the current admitted action."""
 
     def __init__(self):
-        self.source_bindings, self.operation_bindings, self.observations = {}, {}, {}
+        self.source_bindings, self.operation_bindings = {}, {}
+        self.active = None
 
 
 def _walk(source, plan, seen):
@@ -229,9 +230,8 @@ def report_for(source, plan, action_id, *, terminal=True):
     for index, (role, value) in enumerate(_walk(source, plan, {})):
         key = (action_id, 'report-' + role + '-' + str(index), index % 2)
         (report.source_bindings if role == 'source' else report.operation_bindings)[id(value)] = key
-        report.observations[key] = {'state': 'reused' if index % 3 == 1 else 'running'}
     if terminal:
-        report.observations[(action_id, action_id, 0)] = {'state': 'running'}
+        report.active = action_id
     return report
 
 

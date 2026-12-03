@@ -119,7 +119,7 @@ def test_coverage_is_stated_not_assumed(result):
     reported = [name for name, item in result['cases'].items() if item['ok'] and item['report_bindings']]
     assert reported and all(name.startswith('report/') for name in reported)
     assert {binding['mode'] for name in reported for binding in result['cases'][name]['report_bindings']} == {
-        'execute', 'reuse'}
+        'execute'}
     refused = {item['error'].split(': ', 1)[0] for item in result['cases'].values() if not item['ok']}
     assert {'DataflowError:BUDGET_EXCEEDED', 'DataflowError:INVALID_CONTRACT', 'DataflowError:RESOURCE_INFEASIBLE',
             'DataflowError:UNSUPPORTED_CAPABILITY'} <= refused

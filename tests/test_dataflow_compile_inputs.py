@@ -12,7 +12,7 @@ import pytest
 from demiflow import data
 from demiflow.execution.executors.dataflow_api import action_execution_inputs
 from demiflow.execution.pipeline import checked
-from demiflow.execution.contracts.dataflow import ActionExecutionInputs, ActionRequest
+from demiflow.execution.contracts.dataflow import ActionExecutionInputs, ActionRequest, WorkerHostRef
 from demiflow.execution.contracts.dataflow_codec import encode_wire
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileDefaults, CompileInputs, ReportBindings, compile_inputs
@@ -27,9 +27,13 @@ BOUNDS = resolve_runtime_policy({}, {}, provider='local')[1]
 
 def _request(dataset, kind='take', arguments=None, executor=None, action_id='inputs'):
     action = type('Action', (), {'action_id': action_id})()
+    # This DTO fixture exercises frozen compiler inputs only. It is never
+    # passed to the Driver as an admitted host; the public entry test below
+    # obtains and authenticates its actual host through RunContext.
+    host = WorkerHostRef('local', None, ('inputs', 1, 'fence', 'a' * 64), object())
     return ActionRequest(kind=kind, source=dataset._source, plan=dataset._plan,
                          arguments={'limit': 2} if arguments is None else arguments, sink=None, programs=(),
-                         provider='local', action=action, execution=action_execution_inputs(executor))
+                         worker_host_ref=host, action=action, execution=action_execution_inputs(executor))
 
 
 def _bytes(compiled):
@@ -159,7 +163,7 @@ def test_report_bindings_come_from_the_given_inputs_only():
     bound = lower_action(request, bounds=BOUNDS, inputs=CompileInputs(report=report))
     assert [b['report_node_id'] for b in bound.report_bindings] == [
         'report-source-0', 'report-operation-1', 'report-operation-2', 'inputs']
-    assert [b['mode'] for b in bound.report_bindings] == ['execute', 'reuse', 'execute', 'execute']
+    assert [b['mode'] for b in bound.report_bindings] == ['execute'] * 4
     occurrences = [node.occurrence_id for node in bound.graph.nodes]
     assert [b['occurrence_id'] for b in bound.report_bindings] == occurrences
     # An active report context is ignored when the caller says there is no report.
@@ -180,20 +184,21 @@ def test_report_questions_read_the_context_lazily():
             self.asked = []
 
         def __getattr__(self, name):
+            assert name in {'source_bindings', 'operation_bindings', 'active'}
             self.asked.append(name)
-            return {}
+            return None if name == 'active' else {}
     context = Context()
     bindings = ReportBindings(context)
     assert context.asked == []
     assert bindings.source(object()) is None and context.asked == ['source_bindings']
     assert bindings.operation(object()) is None and context.asked[-1] == 'operation_bindings'
-    assert bindings.observed(('a', 'a', 0)) is False and bindings.reused(('a', 'n', 0)) is False
-    assert context.asked == ['source_bindings', 'operation_bindings', 'observations', 'observations']
-    live = {'state': 'running'}
-    context.observations = {('a', 'n', 0): live}
-    assert bindings.reused(['a', 'n', 0]) is False
-    live['state'] = 'reused'                       # a later change is seen: the view is not a snapshot
-    assert bindings.reused(['a', 'n', 0]) is True
+    assert bindings.action('a') is None
+    assert context.asked == ['source_bindings', 'operation_bindings', 'active']
+    context.active = 'a'                          # admission after the view was constructed
+    assert bindings.action('a') == ('a', 'a', 0)
+    assert bindings.action('other-action') is None
+    context.active = None                        # completion is also seen without a snapshot
+    assert bindings.action('a') is None
 
 
 def test_action_execution_inputs_reject_invalid_values_and_freeze_limits():
