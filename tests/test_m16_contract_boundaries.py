@@ -685,3 +685,24 @@ def test_online_domain_shape_and_original_digest_validate_without_encoding(monke
     payload['root_identity']['unicode'] = 'changed'
     with pytest.raises(d.DataflowError, match='capability digest differs'):
         wire.validate_dataflow_record(payload, type_name='DomainProof', bounds=bounds())
+
+
+def test_worker_host_reference_retains_original_object_without_wire_authority():
+    binding = ('run', 1, 'fence', 'a' * 64)
+    control = object()
+    host = d.WorkerHostRef('local', None, binding, control)
+    other = d.WorkerHostRef('local', None, binding, control)
+    assert host.execution_binding is binding and host.control is control
+    assert host != other
+    request = make('ActionRequest', worker_host_ref=host)
+    assert request.worker_host_ref is host
+    assert 'provider' not in d.ActionRequest.__dataclass_fields__
+    assert 'worker_host_ref' not in d.ActionExecutionInputs.__dataclass_fields__
+    with pytest.raises(d.DataflowError, match='unknown wire type'):
+        wire.encode_wire(host, type_name='WorkerHostRef', bounds=bounds())
+    with pytest.raises(d.DataflowError, match='admitted WorkerHostRef'):
+        replace(request, worker_host_ref='local')
+    with pytest.raises(d.DataflowError, match='control object'):
+        replace(host, control='local')
+    with pytest.raises(d.DataflowError):
+        replace(host, execution_binding=('run', True, 'fence', 'a' * 64))

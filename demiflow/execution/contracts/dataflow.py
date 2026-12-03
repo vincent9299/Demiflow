@@ -3214,7 +3214,6 @@ class ActionExecutionInputs:
     native_resources_inherited: bool = False
     limits: Mapping[str, Json] | None = None
     explicit_limits: frozenset[str] = frozenset()
-    worker_host_ref: str | None = None
 
     def __post_init__(self):
         for name in ("workers", "memory_bytes", "batch_rows", "block_size", "partitions", "default_partitions"):
@@ -3223,8 +3222,6 @@ class ActionExecutionInputs:
                 _int(value, "ActionExecutionInputs." + name, minimum=0 if name == "batch_rows" else 1, maximum=CONTROL_INT_MAX)
         if self.worker_mode is not None:
             _enum(self.worker_mode, "ActionExecutionInputs.worker_mode", ("process", "thread"))
-        if self.worker_host_ref is not None:
-            _ident(self.worker_host_ref, "ActionExecutionInputs.worker_host_ref")
         _bool(self.worker_mode_explicit, "ActionExecutionInputs.worker_mode_explicit")
         _bool(self.native_resources_inherited, "ActionExecutionInputs.native_resources_inherited")
         if self.worker_mode_explicit and self.worker_mode is None:
@@ -3259,6 +3256,34 @@ def validate_take_all(max_rows, max_bytes):
         raise ValueError("Dataset.take_all max_bytes must be a positive integer")
 
 
+@dataclass(frozen=True, eq=False)
+class WorkerHostRef:
+    """Borrow the original admitted host; equal fields never create authority.
+
+    01 publishes one instance from 08's actual control after run admission.
+    03 verifies that same object and complete original execution binding before
+    borrowing the control. This local value has no wire or history format.
+    """
+    provider: Provider
+    deployment_ref: str | None
+    execution_binding: tuple[str, int, str, str]
+    control: object
+
+    def __post_init__(self):
+        _enum(self.provider, 'WorkerHostRef.provider', WORKER_PROVIDERS)
+        if self.deployment_ref is not None:
+            _ident(self.deployment_ref, 'WorkerHostRef.deployment_ref')
+        binding = self.execution_binding
+        if type(binding) is not tuple or len(binding) != 4:
+            raise _err('WorkerHostRef requires its original four-part execution binding')
+        _ident(binding[0], 'WorkerHostRef.run_id')
+        _int(binding[1], 'WorkerHostRef.attempt', minimum=1, maximum=CONTROL_INT_MAX)
+        _ident(binding[2], 'WorkerHostRef.fence')
+        _sha256(binding[3], 'WorkerHostRef.configuration_identity')
+        if self.control is None or type(self.control) in (str, bytes, bool, int, float, dict, list, tuple, MappingProxyType) or callable(self.control):
+            raise _err('WorkerHostRef requires the original admitted host control object')
+
+
 @dataclass(frozen=True)
 class ActionRequest:
     """Driver-local action declaration, execution inputs and observation endpoint."""
@@ -3268,7 +3293,7 @@ class ActionRequest:
     arguments: Mapping[str, Json]
     sink: Datasink | None
     programs: tuple[ActionProgram, ...]
-    provider: Provider
+    worker_host_ref: WorkerHostRef
     action: RunAction
     execution: ActionExecutionInputs = ActionExecutionInputs()
     observe: Callable[[ExecutionMetadata], None] | None = None
@@ -3287,7 +3312,8 @@ class ActionRequest:
         if self.sink is not None or self.programs:
             raise _err("Consumer actions cannot carry terminal sink or aggregate programs; declare operators")
         object.__setattr__(self, "programs", _tuple(self.programs, "ActionRequest.programs", lambda v, l: _is_action_program(v, l)))
-        _enum(self.provider, "ActionRequest.provider", WORKER_PROVIDERS)
+        if type(self.worker_host_ref) is not WorkerHostRef:
+            raise _err('ActionRequest requires its original admitted WorkerHostRef')
         if not isinstance(self.execution, ActionExecutionInputs):
             raise _err("ActionRequest.execution must be ActionExecutionInputs")
         if self.observe is not None and not callable(self.observe):
