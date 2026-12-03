@@ -99,12 +99,35 @@ class FixedKeyExclusion:
         return 1
 
     def close(self):
-        for scan in self.scans.values():
-            scan.close()
-        self.scans.clear()
+        """Keep failed scan/selection owners reachable for the original retry."""
+        failures = []
+        for source, scan in tuple(self.scans.items()):
+            try:
+                scan.close()
+            except BaseException as error:
+                failures.append(error)
+            else:
+                del self.scans[source]
         if self.selection is not None:
-            self.selection.close()
-        self.algorithm.close()
+            try:
+                self.selection.close()
+            except BaseException as error:
+                failures.append(error)
+            else:
+                self.selection = None
+        # The selected iterator borrows the algorithm's keys and payload.
+        # A stop request or failed generator close cannot release them early.
+        if self.selection is None and self.algorithm is not None:
+            try:
+                self.algorithm.close()
+            except BaseException as error:
+                failures.append(error)
+            else:
+                self.algorithm = None
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup('Original fixed-key owners have not all closed', failures)
 
     def finish_node(self, runner, occurrence):
         runner._finished_ports.update(e.edge_id for e in runner._incoming.get(occurrence, ()))

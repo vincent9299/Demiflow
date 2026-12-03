@@ -3634,37 +3634,72 @@ class WorkerGraphRunner:
             self._step_lock.release()
 
     def _close_business_roots(self):
-        """Close the original work roots after its real callback has exited."""
+        """Retry failed original owners while independently retiring healthy ones."""
         if getattr(self, '_business_roots_closed', False):
             return
-        for iterator in self._active_finishes.values():
-            iterator.close()
-        self._active_finishes.clear()
-        if self._fixed_key_exclusion is not None:
-            self._fixed_key_exclusion.close()
-        if self._join_probe is not None:
-            self._join_probe[3].close()
+        failures = []
+
+        def close(owner):
+            try:
+                owner.close()
+            except BaseException as error:
+                failures.append(error)
+                return False
+            return True
+
+        # A failed iterator still owns its input readers/spools. Keep those
+        # dependencies until its actual close succeeds, while other roots can
+        # retire independently. Successful iterators are never closed twice.
+        for key, iterator in tuple(self._active_finishes.items()):
+            if close(iterator):
+                del self._active_finishes[key]
+        for name in ('_fixed_key_exclusion', '_checkpoint_replay'):
+            owner = getattr(self, name, None)
+            if owner is not None and close(owner):
+                setattr(self, name, None)
+        if self._join_probe is not None and close(self._join_probe[3]):
             self._join_probe_values = self._join_probe = None
-        replay = getattr(self, '_checkpoint_replay', None)
-        if replay is not None:
-            replay.close()
-        self._finite_input.close()
-        output = getattr(self, '_chunk_output', None)
-        if output is not None:
-            output.close()
-        blocks = getattr(self, '_delivery_blocks', None)
-        if blocks is not None:
-            blocks.close()
+        if not self._active_finishes:
+            for name in ('_chunk_output', '_delivery_blocks'):
+                owner = getattr(self, name, None)
+                if owner is not None and close(owner):
+                    setattr(self, name, None)
+            reader = getattr(self, '_finite_input', None)
+            if reader is not None and close(reader):
+                self._finite_input = None
+            for key, stream in tuple(self._finite.items()):
+                if close(stream):
+                    del self._finite[key]
         with self._condition:
-            ingress = tuple(getattr(self, '_checkpoint_ingress', {}).values())
-        for item in ingress:
-            if item['borrowed'] is not None:
-                item['borrowed'].close()
+            ingress = tuple(getattr(self, '_checkpoint_ingress', {}).items())
+        for key, item in ingress:
+            if item['borrowed'] is None or close(item['borrowed']):
+                with self._condition:
+                    del self._checkpoint_ingress[key]
+        try:
+            self._close_queued_roots()
+        except BaseException as error:
+            failures.append(error)
+        terminal = getattr(self, '_terminal_blocks', None)
+        if (not self._active_finishes and not getattr(self, '_terminal_cleanup_closed', False)
+                and terminal is not None and close(terminal)):
+            # Finite stream cleanup may still query this original terminal's
+            # closed metadata. Keep that immutable shell, not another close.
+            self._terminal_cleanup_closed = True
+        self._frame_metadata_bytes = None
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup('Original business roots have not all closed', failures)
+        self._business_roots_closed = True
+
+    def _close_queued_roots(self):
+        """Return the original queue claim only as its actual roots retire."""
         with self._condition:
-            getattr(self, '_checkpoint_ingress', {}).clear()
-            self._frame_metadata_bytes = None
             from .receiver_admission import is_reserved
             queued_bytes = sum(value.queue_bytes for value in self._queue if is_reserved(value))
+            if queued_bytes:
+                self.e._frame_workspace.release_queue(queued_bytes)
             self._queue.clear()
             self._queue_metadata_bytes = 0
             self._frame_metadata_bytes = None
@@ -3673,12 +3708,6 @@ class WorkerGraphRunner:
                 admission.blocked.clear()
                 admission.completed.clear()
                 admission._retained_bytes = None
-        if queued_bytes:
-            self.e._frame_workspace.release_queue(queued_bytes)
-        self._terminal_blocks.close()
-        for stream in self._finite.values():
-            stream.close()
-        self._business_roots_closed = True
 
 
 def admit_checkpoint_metadata(size, bounds, **kwargs):
