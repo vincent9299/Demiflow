@@ -36,9 +36,17 @@ def test_actual_source_cursor_and_usage_survive_completion_without_ordinary_outp
             fence=run.fence, plan_id='a' * 64, plan_revision=1,
             lease=NS(allocation_id='allocation', boot_id='boot'))
         services = NS(bounds=bounds, assignment=assignment, work=work, store=store)
-        executor = NS(_input_specs=(), _output_specs=(NS(chunk_domain_id=reader.policy.domain_id),),
+        executor = NS(_input_specs=(), _output_specs=(NS(chunk_domain_id=reader.policy.domain_id, mode='memory_incremental'),),
             _readers={reader.split.split_id: reader.reader}, _kernels={}, _effect_refs=(),
             _node_specs={reader.split.source_id: NS(kind='source')})
+        # This source-only fixture supplies its finite preparation facts;
+        # production start_work derives them from the complete sealed plan.
+        from demiflow.execution.contracts.completion_bounds import CompletionMemberLimit as Limit, work_completion_format_bound
+        executor._completion_limits = dict(sources=Limit(1, reader.policy.source_cursor_metadata_bytes + 2, 512),
+            operator_states=Limit(0,0,0), channels=Limit(1,32768,64), buffers=Limit(0,0,0),
+            effects=Limit(0,0,0), sinks=Limit(0,0,0), boundary_ref=Limit(1,16384,32),
+            source_window_usage=Limit(2,256,32))
+        executor._completion_format = work_completion_format_bound(executor._completion_limits)
         def frame_call(function, *args, **kwargs):
             kwargs.pop('_frame_retained', None)
             return function(*args, **kwargs)

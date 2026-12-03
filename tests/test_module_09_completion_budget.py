@@ -1,0 +1,68 @@
+"""Complete passive member proof and original generation admission."""
+from dataclasses import replace
+from types import SimpleNamespace as NS
+
+import pytest
+
+from demiflow import data
+from demiflow.execution.contracts.dataflow import PartitionWork
+from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.completion_bounds import work_completion_format_bound
+from demiflow.execution.worker.completion_budget import (
+    work_completion_member_limits, admit_work_completion, validate_completion_members,
+)
+from test_module_09_chunk_input_proof import prepared, identity_row
+
+
+def work_for(g, p, stage):
+    part = stage.partitions[0]
+    return PartitionWork('demiflow.partition_work.v1',
+        compute_whole_work_id(g.action_id, p.plan_revision, stage.stage_id, part), stage.stage_id, part,
+        tuple(split.split_id for occ in stage.occurrences for index, split in
+            enumerate(s for s in p.splits if s.source_id == occ) if index % len(stage.partitions) == 0), ())
+
+
+def test_same_complete_graph_proves_all_stage_members_and_refuses_unknown_before_io(tmp_path, monkeypatch):
+    with prepared(tmp_path, data.range(8).map(identity_row), limits={
+        'memory_bytes': 1024**3, 'max_scratch_bytes': 512*1024**2, 'max_row_bytes': 128},
+        options={'max_active_workers': 3, 'default_partitions': 1}) as ex:
+        g, p = ex._graph, ex._physical
+        for stage in p.stages:
+            work = work_for(g, p, stage)
+            limits, proof = admit_work_completion(g, p, stage=stage, work=work, memory_bytes=p.bounds.max_resident_bytes)
+            assert set(limits) == {'sources','operator_states','channels','buffers','effects','sinks',
+                                   'boundary_ref','source_window_usage'}
+            assert limits['sources'].count == len(work.source_split_ids)
+            assert limits['boundary_ref'].count == 1
+            assert limits['effects'].count == 0
+            assert limits['source_window_usage'].count == (2 if work.source_split_ids else 0)
+            assert proof == work_completion_format_bound(limits)
+            assert proof.peak_bytes > proof.decoded_resident_bytes > proof.encoded_bytes
+            with pytest.raises(DataflowError, match='RESOURCE_INFEASIBLE'):
+                admit_work_completion(g, p, stage=stage, work=work, memory_bytes=proof.peak_bytes-1)
+            with pytest.raises(DataflowError, match='original whole stage'):
+                work_completion_member_limits(g, p, stage=stage, work=replace(work, stage_id='foreign'))
+        stage = next(s for s in p.stages if g.sources[0] in s.occurrences)
+        work = work_for(g, p, stage)
+        with pytest.raises(DataflowError, match='source membership'):
+            work_completion_member_limits(g, p, stage=stage, work=replace(work, source_split_ids=()))
+        monkeypatch.setattr('demiflow.execution.sources.chunk_metadata.source_chunk_metadata_bounds', lambda *a, **k: None)
+        assert work_completion_member_limits(g, p, stage=stage, work=work) is None
+        with pytest.raises(DataflowError, match='no complete original member proof'):
+            admit_work_completion(g, p, stage=stage, work=work, memory_bytes=p.bounds.max_resident_bytes)
+
+
+def test_actual_member_guard_rejects_effect_or_channel_growth_before_snapshot():
+    from demiflow.execution.contracts.completion_bounds import CompletionMemberLimit as Limit
+    limits = {name: Limit(0,0,0) for name in ('sources','operator_states','channels','buffers','effects')}
+    runner = NS(_work_binding=(NS(source_split_ids=()),1), _source_readers={},
+        e=NS(_kernels={}, _input_specs=(), _output_specs=(), _effect_refs=()))
+    validate_completion_members(runner, limits)
+    runner.e._effect_refs = (object(),)
+    with pytest.raises(DataflowError, match='pre-business member proof'):
+        validate_completion_members(runner, limits)
+    runner.e._effect_refs = ()
+    runner.e._input_specs = (object(),)
+    with pytest.raises(DataflowError, match='pre-business member proof'):
+        validate_completion_members(runner, limits)

@@ -397,6 +397,12 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
     from demiflow.execution.contracts.record_codec import metadata_bytes
     e, bounds = runner.e, runner.bounds
     work, _ = runner._work_binding
+    from .completion_budget import validate_completion_members
+    limits = e._completion_limits
+    if limits is None:
+        raise DataflowError('FENCED', 'Natural whole completion lacks its pre-business member proof')
+    validate_completion_members(runner, limits)
+    runner._frame_call(admit_workspace, e._completion_format.peak_bytes, bounds)
     if not runner._checkpoint_exact and (e._input_specs or e._output_specs):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Natural whole boundary lacks original exact stream evidence')
     replay = getattr(runner, '_checkpoint_replay', None)
@@ -438,6 +444,11 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
     for reader in runner._source_readers.values():
         reader.acknowledge_output()
     sources = tuple(capture_source_state(reader, bounds=bounds) for reader in runner._source_readers.values())
+    from demiflow.execution.contracts.checkpoint import cursor_json
+    for source in sources:
+        # 05's cursor grammar was proved before open. Recheck before any save
+        # or completion collection, including native provenance and refs.
+        document([cursor_json(source.cursor)], limits['sources'].encoded_bytes)
     if any(source.pending_records for source in sources):
         raise DataflowError('CAPACITY_PENDING', 'Natural whole source has an unprocessed pending record')
     if reason == 'source_exhausted' and any(not source.cursor.end_of_input for source in sources):
@@ -470,6 +481,8 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
             prefix=prefix, frontier=frontier, exact=exact, source_domain=source_domain, effects=e._effect_refs)))
     runner._frame_call(admit_workspace, retained, bounds)
     usage = runner._source_window.freeze()
+    if len(usage) > limits['source_window_usage'].count:
+        raise DataflowError('BUDGET_EXCEEDED', 'Completion source grants exceed their original member proof')
     from demiflow.execution.contracts.control_memory import owned_control_memory
     retained += owned_control_memory(usage, maximum=bounds.max_resident_bytes, unique=True, retained_only=True)
     runner._frame_call(admit_workspace, retained, bounds)
@@ -496,6 +509,9 @@ def persist_work_completion(runner, capture):
     if capture.work_binding != runner._work_binding:
         raise DataflowError('FENCED', 'Natural completion changed its original frozen work')
     services, bounds = runner.services, runner.bounds
+    from .completion_budget import validate_completion_members
+    from demiflow.execution.contracts.completion_bounds import validate_work_completion_limits
+    validate_completion_members(runner, runner.e._completion_limits)
     assignment, store = services.assignment, services.store
     lease, saved = assignment.lease, capture.saved
     if 'states' not in saved:
@@ -558,6 +574,7 @@ def persist_work_completion(runner, capture):
                   for channel, ref in refs.items()}, buffers=buffers, effects=capture.effects,
         sinks=saved['sinks'], completion_reason=capture.reason, boundary_ref=saved['boundary_ref'],
         source_window_usage=capture.source_window_usage)
+    validate_work_completion_limits(completion, runner.e._completion_limits, bounds=bounds)
     from demiflow.execution.contracts.control_memory import owned_control_memory
     completion_memory = owned_control_memory(completion, maximum=bounds.max_resident_bytes,
                                              unique=True, retained_only=True)

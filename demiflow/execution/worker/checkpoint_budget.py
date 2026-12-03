@@ -1293,3 +1293,7 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
             unit_memory, capture_metadata['all_local_bytes'])
     except (DataflowError, ValueError, OverflowError, RecoveryContractError, KeyError):
         return None
+
+
+# Complete mandatory whole handoff proof, shared by04/03 and live09.
+from .completion_budget import work_completion_member_limits, admit_work_completion

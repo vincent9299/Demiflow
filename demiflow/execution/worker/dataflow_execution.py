@@ -965,6 +965,12 @@ class DataflowWorkerExecutor:
             self._pending_work_command = None
             self._state = 'starting'
         parent = self._instance_services
+        self._completion_limits = self._completion_format = None
+        if work.chunk is None:
+            from .completion_budget import admit_work_completion
+            stage = next(value for value in self._physical.stages if value.stage_id == work.stage_id)
+            self._completion_limits, self._completion_format = admit_work_completion(
+                self._graph, self._physical, stage=stage, work=work, memory_bytes=self._frame_workspace.limit)
         diagnostics = getattr(parent, 'diagnostics', None)
         if diagnostics is not None:
             diagnostics.buffer.bind_epoch(epoch)
