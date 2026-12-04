@@ -1092,6 +1092,7 @@ def engine_owned_material_facts(journal, roots, *, bounds, deadline):
     from itertools import chain
     from dataclasses import replace
     from ..contracts.dataflow import _freeze_json
+    from ..contracts.bounded_values import copied
     from ..contracts.record_codec import admit_workspace, metadata_bytes
     from ..contracts.errors import UnprovenGC
     from .gc import _Trace, _TraceBudget
@@ -1125,7 +1126,10 @@ def engine_owned_material_facts(journal, roots, *, bounds, deadline):
             fact = {key: binding[key] for key in ('action_id', 'resource', 'fact')}
             retained += 4 * metadata_bytes(fact) + 512
             admit_workspace(retained, bounds, resident_bytes=bounds.max_resident_bytes // 4)
-            result.append(_freeze_json(fact, 'Original owned object material fact'))
+            # This is the journal's authenticated, closed JSON carrier, not a
+            # business tuple. The original codec freezes lists as tuples and
+            # mappings as proxies; admit both copies before thaw/freeze.
+            result.append(_freeze_json(copied(fact, bounds=lookup), 'Original owned object material fact'))
         return tuple(result)
     except _TraceBudget as exc:
         raise DataflowError(exc.code, str(exc)) from exc

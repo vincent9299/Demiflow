@@ -224,3 +224,29 @@ def test_original_reclamation_intent_rejects_incomplete_physical_version(tmp_pat
         binding['physical_version'] = version
         with pytest.raises(DataflowError, match='exact original physical version'):
             _owned_reclamation_intent(reference, binding, retiring_closure='original-owner')
+
+
+def test_actual_typed_root_projection_and_output_collector_preserve_registered_fact(tmp_path):
+    """Real sealed execution, original object registration and12's production caller."""
+    from demiflow.execution.contracts.record_codec import encode_frame
+    from demiflow.execution.storage import owned_content
+    from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA
+    from demiflow.execution.outputs.object_sink import ObjectRowsSink
+    from test_module_14_runtime_fixture import record
+    with original_body(tmp_path) as (execution, sink, raw, reference, binding):
+        run, store, bounds = execution._action.context, execution._store, execution._bounds
+        typed = owned_content.bind_engine_owned_content(run, store, action_id=execution._action.action_id,
+            resource=sink.resource, content_store=sink.store, object_ref=ObjectRef(**dict(reference.object_ref)),
+            fact=binding['fact'], bounds=bounds)
+        frame = encode_frame(record({'value':'ordinary business value'}, bounds, materials=(typed,)), bounds)
+        root = store.put(iter((frame,)),max_bytes=len(frame),media_type=MATERIAL_RECORDS_MEDIA)
+        facts = owned_content.engine_owned_material_facts(run.journal,(root,),bounds=bounds,deadline=execution._preparation_deadline)
+        assert len(facts) == 1 and facts[0]['fact'] == binding['fact']
+        assert facts[0]['action_id'] == execution._action.action_id
+        with pytest.raises(TypeError):facts[0]['fact']['bytes']=0
+        caller = ObjectRowsSink(execution._action, max_object_bytes=4096)
+        caller._write_parent = execution._action
+        caller._material_roots, caller._object_bounds = (root,), bounds
+        caller._object_deadline = execution._preparation_deadline
+        caller._collect_write_objects()
+        assert set(caller.objects.objects) == {reference.object_ref['sha256']}

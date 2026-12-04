@@ -295,7 +295,7 @@ _REF_FIELDS = {'digest', 'size_bytes', 'store_id', 'key', 'media_type'}
 _SINGLE_RECORD_MEDIA = {'application/x-demiflow-record-v1', 'application/x-demiflow-record-v3'}
 _LEAVES = {'application/octet-stream', 'application/vnd.demiflow.arrow-schema.v1',
     'application/vnd.demiflow.record-selection-bits.v1',
-    'application/vnd.demiflow.arrow-batch.v1', 'application/vnd.apache.arrow.stream',
+    'application/vnd.demiflow.arrow-batch.v1',
     'application/vnd.demiflow.mapped-arrow-batch.v1', 'application/vnd.demiflow.record.v3',
     'application/x-demiflow-program-payload-v3', 'text/x-python', 'text/plain'}
 _STRUCTURED = {'application/json',
@@ -638,15 +638,26 @@ class _Trace:
         self.check()
         if depth > min(64, self.bounds.max_depth):
             raise UnprovenGC('Root nesting exceeds trace budget')
-        if carrier == 'application/x-demiflow-participant-restore-index-v1':
+        if carrier in ('application/x-demiflow-participant-restore-index-v1',
+                       'application/x-demiflow-participant-restore-index-v2',
+                       'application/x-demiflow-cut-contribution-v4',
+                       'application/x-demiflow-cut-contribution-v6'):
             from ..contracts.record_codec import json_encoding_shape, admit_workspace
-            from ..contracts.restore_index import restore_index_roots
+            from ..contracts.restore_index import restore_index_roots, MEDIA, LEGACY_MEDIA, SCHEMA, LEGACY_SCHEMA
+            from ..contracts.chunk_restore import cut_contribution_roots, chunk_work_restore_roots
             # The original raw/decode and retained trace coexist with16's
             # mutable/frozen projections and canonical reference containers.
             tree, encoded, _ = json_encoding_shape(value, max_bytes=self.bounds.max_control_bytes)
             admit_workspace(6 * tree + 4 * encoded, self.bounds,
                             resident_bytes=self.bounds.max_resident_bytes // 2)
-            for ref in restore_index_roots(value, bounds=self.bounds):
+            if carrier in (MEDIA, LEGACY_MEDIA) and (type(value) is not dict
+                    or value.get('schema') != (SCHEMA if carrier == MEDIA else LEGACY_SCHEMA)):
+                from ..contracts.dataflow_errors import DataflowError
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Restore index media differs from its original schema version')
+            projection = (cut_contribution_roots if carrier.endswith('cut-contribution-v4')
+                          else chunk_work_restore_roots if carrier.endswith('cut-contribution-v6')
+                          else restore_index_roots)
+            for ref in projection(value, bounds=self.bounds):
                 self.check()
                 self.add(ref)
             return
@@ -1061,7 +1072,10 @@ class _Trace:
                 elif media == OWNED_CONTENT_MEDIA:
                     inspect_owned_content(self.journal, ref,
                         self.decode(self.read_control_material(store, ref)), check=self.check)
-                elif media == 'application/x-demiflow-participant-restore-index-v1':
+                elif media in ('application/x-demiflow-participant-restore-index-v1',
+                               'application/x-demiflow-participant-restore-index-v2',
+                               'application/x-demiflow-cut-contribution-v4',
+                               'application/x-demiflow-cut-contribution-v6'):
                     # Full original checksum/EOF precedes the16 closed grammar.
                     # Index access never grants permission to read work state.
                     self.value(self.decode(self.read_control_material(store, ref)),
@@ -1197,6 +1211,18 @@ class _Trace:
                     del single_raw
                     if media == MATERIAL_RECORDS_MEDIA and not sidecar:
                         raise UnprovenGC('Material record carrier has no typed material sidecar')
+                elif media == 'application/vnd.apache.arrow.stream':
+                    from .native_metadata import source_materials
+                    def original_chunks():
+                        for chunk in self._read(store, ref, max_bytes=max(1, ref.size_bytes), chunk_bytes=65536):
+                            self.check(len(chunk))
+                            yield chunk
+                    members = source_materials(original_chunks(), bounds=self.bounds)
+                    try:
+                        for member in members:
+                            self._material(member, ref.store_id)
+                    finally:
+                        members.close()
                 elif media in _STRUCTURED:
                     maximum = max(self.bounds.max_control_bytes, self.bounds.max_state_bytes,
                                   self.bounds.max_batch_bytes)

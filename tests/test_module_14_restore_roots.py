@@ -6,7 +6,7 @@ import time
 import pytest
 
 from demiflow.execution.contracts import dataflow as d, dataflow_codec as wire, state_codec
-from demiflow.execution.contracts.restore_index import MEDIA, encode_restore_index
+from demiflow.execution.contracts.restore_index import LEGACY_MEDIA as MEDIA, encode_restore_index
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.errors import UnprovenGC
@@ -102,14 +102,14 @@ def test_generic_json_cannot_claim_index_semantics_and_corruption_precedes_proje
 
 
 @pytest.mark.parametrize('media', ['application/x-demiflow-cut-contribution-v4', 'application/x-demiflow-cut-contribution-v6'])
-def test_unresolved_work_carrier_never_becomes_opaque_success(tmp_path, media):
-    """Fail closed until16 provides the original typed work-carrier root grammar."""
+def test_malformed_work_carrier_never_becomes_opaque_success(tmp_path, media):
+    """The new typed projection still rejects non-wire bytes without truncation."""
     with original_store(tmp_path) as (journal, store, bounds):
         value, *_ = materials(store, bounds)
         state = put(store, b'original work carrier', media)
         value['members'][0]['restore_ref'] = asdict(state)
         ref = put(store, encode_restore_index(value, bounds=bounds), MEDIA)
-        with pytest.raises(UnprovenGC, match='Unknown artifact carrier'):
+        with pytest.raises((UnprovenGC, DataflowError, ValueError)):
             gc._Trace(journal, bounds, typed_roots=True).walk(roots=(ref,))
         assert (store._objects / state.key).is_file()
 
@@ -122,3 +122,65 @@ def test_index_copy_workspace_is_admitted_before_provider_allocates(tmp_path, mo
             lambda *a, **kw: pytest.fail('projection copied before admission'))
         with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
             gc._Trace(journal, replace(bounds, max_resident_bytes=32768), typed_roots=True).value(value, carrier=MEDIA)
+
+
+@pytest.mark.parametrize('chunked', [False, True])
+def test_actual_driver_work_carriers_and_old_origin_survive_holds_then_final_gc(tmp_path, chunked):
+    """Use03's actual carrier producer and16's v2 schema over15's real ledger."""
+    from types import SimpleNamespace as NS
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from demiflow.execution.contracts.restore_index import MEDIA as V2_MEDIA
+    from demiflow.execution.contracts import local_boundary
+    with original_store(tmp_path) as (journal, store, bounds):
+        _, old_image_ref, state, leaf, _ = materials(store, bounds)
+        if chunked:
+            from test_module_16_fixtures import chunk, work as make_work, cut, frontier
+            original = chunk(input_ref=leaf, encoded_bytes=leaf.size_bytes)
+            work = replace(make_work(original), source_split_ids=())
+            request = cut(work, chunk_frontiers={original.domain_id:frontier()})
+            boundary_value = dict(schema=local_boundary.LOCAL_BOUNDARY_SCHEMA, cut_id=request.cut_id,
+                work_id=work.work_id, plan_revision=0, inputs=[], outputs=[], pending_inputs=[], gaps=[], state_ids=[])
+            boundary = put(store, local_boundary.encode_local_boundary(boundary_value, bounds=bounds), local_boundary.LOCAL_BOUNDARY_MEDIA)
+            contribution = d.CutContribution(request.cut_id, wire.compute_participant_id(work.stage_id, work.partition_id, work_id=work.work_id),
+                'boot', (), {'state':state}, {}, (), (), {}, False, schema='demiflow.dataflow_cut_contribution.v6',
+                work_id=work.work_id, allocation_id='allocation', assignment_epoch=1, chunk=original, local_boundary_ref=boundary)
+            image = d.RecoveryImage(identity(['real-image', chunked]), request, (contribution,), {}, (),
+                schema='demiflow.dataflow_recovery_image.v6', completed_work={},resume_work_ids=(work.work_id,),
+                material_roots=(leaf, state, boundary), evidence_refs=(), chunk_frontiers=request.chunk_frontiers)
+        else:
+            work = d.PartitionWork('demiflow.partition_work.v1', identity('real-work'), 'stage', 'p', (), ())
+            participant = wire.compute_participant_id(work.stage_id, work.partition_id)
+            request = d.CutRequest(identity('real-cut'), 1, 0, 0, (participant,), False,
+                schema='demiflow.dataflow_cut_request.v4',work_specs={work.work_id:work},
+                work_assignments={work.work_id:('allocation','boot',1)},chunk_frontiers={},handoff_completions={})
+            contribution = d.CutContribution(request.cut_id, participant, 'boot', (), {'state':state}, {}, (), (), {}, False,
+                schema='demiflow.dataflow_cut_contribution.v4', work_id=work.work_id,allocation_id='allocation',assignment_epoch=1)
+            image = d.RecoveryImage(identity(['real-image', chunked]), request, (contribution,), {}, (),
+                schema='demiflow.dataflow_recovery_image.v5', completed_work={}, resume_work_ids=(work.work_id,),
+                material_roots=(state,), evidence_refs=(), chunk_frontiers={})
+        driver = DataflowExecution.__new__(DataflowExecution)
+        driver._control_residency = None
+        driver._work_restore_refs = {}
+        driver._restore_image, driver._bounds, driver._store = image, bounds, store
+        driver._physical = NS(checkpoint_storage_bytes=None)
+        work_ref = driver._prepare_work_restore(work, None)
+        image_ref = put(store, wire.encode_wire(image,type_name='RecoveryImage',bounds=bounds),'application/x-demiflow-recovery-image-v3')
+        member = dict(participant_id=contribution.participant_id, work_id=work.work_id, stage_id=work.stage_id,
+            partition_id=work.partition_id, work_digest=identity('original-work-digest'), restore_ref=asdict(work_ref),
+            phase='parked', origin_commit_id=identity('old-origin'), origin_image_ref=asdict(old_image_ref), prior_assignment_epoch=1)
+        value = dict(schema='demiflow.participant_restore_index.v2',run_id='run',action_id='action',
+            plan_id=identity('plan'),plan_revision=0,commit_id=image.commit_id,image_ref=asdict(image_ref),members=[member])
+        index = put(store, encode_restore_index(value,bounds=bounds), V2_MEDIA)
+        expected = {index,image_ref,old_image_ref,work_ref,state,leaf}
+        if chunked:expected.add(boundary)
+        trace = gc._Trace(journal,bounds,typed_roots=True)
+        assert trace.walk(roots=(index,)) == {(r.store_id,r.digest) for r in expected}
+        for owner in ('launch','installed'):
+            journal.retain_artifact_closure('fence',index,owner=owner,operation_id=identity([owner,chunked]),bounds=bounds)
+        journal.release_artifact_closure('fence',index,owner='launch',operation_id=identity(['release-launch',chunked]))
+        assert all(journal.artifact_owners(r,limit=8)[0] for r in expected)
+        journal.release_artifact_closure('fence',index,owner='installed',operation_id=identity(['release-installed',chunked]))
+        store.close()
+        result=gc._collect(journal,'fence',bounds=bounds,deadline=time.monotonic()+10)
+        assert result['blocked'] is None
+        assert all(not (store._objects/r.key).exists() for r in expected)

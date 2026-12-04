@@ -16,7 +16,7 @@ from .io_pause import scratch_operation
 
 
 class KernelScratch:
-    def __init__(self, store, *, max_bytes, max_io_bytes, stage_id=None):
+    def __init__(self, store, *, max_bytes, max_io_bytes, stage_id=None, operation_id=None):
         if type(max_bytes) is not int or max_bytes <= 0 or type(max_io_bytes) is not int or max_io_bytes <= 0:
             raise ValueError('Scratch limits must be positive integers')
         if store._readonly:
@@ -29,7 +29,8 @@ class KernelScratch:
         self.lease = None
         self.begun = False
         self._file_slots = None
-        self.operation = store._staging_operation() if stage_id is None else stage_id
+        self._retryable = operation_id is not None
+        self.operation = operation_id or (store._staging_operation() if stage_id is None else stage_id)
         self.owner, self.path = staging_paths(store.root, store.store_id, self.operation)
         self._promoting = False
         self._entered = False
@@ -57,13 +58,31 @@ class KernelScratch:
     def _open(self):
         self.store._check_writer_open()
         original = getattr(self.store._journal, 'program_scratch_identity', lambda: None)()
-        self.lease = StagingLease.create(self.owner, original_program_owner=original)
+        if self._retryable:
+            from .operation_retry import operation_status, claim
+            status = operation_status(self.store, self.operation)
+            if status is not None and (status[3] is not None or status[4]):
+                raise DataflowError('FENCED', 'Published or settled scratch cannot reopen business I/O')
+            self.lease, _ = claim(self.store, self.operation, status)
+            if self.lease is None:
+                raise DataflowError('UNKNOWN_EFFECT', 'Original scratch needs physical reconciliation')
+        else:
+            self.lease = StagingLease.create(self.owner, original_program_owner=original)
         try:
             self.reserved = min(65536, self.maximum)
             self.store.artifact(ArtifactCommand(self.operation, 'begin_staging',
                 None, self.store.store_id, self.reserved))
             self.begun = True
-            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | (0 if self._retryable else os.O_EXCL) | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            observed = os.fstat(self.fd)
+            import stat
+            if not stat.S_ISREG(observed.st_mode) or observed.st_nlink != 1 or observed.st_size > self.maximum:
+                raise DataflowError('FENCED', 'Scratch retry lost original physical extent')
+            self.size = observed.st_size
+            if self.size > self.reserved:
+                from .staging import grow_staging
+                self.reserved = grow_staging(self.store, self.operation, reserved=self.reserved,
+                    required=self.size, maximum=self.maximum, spill_budget=self.store._bounds.max_spill_bytes)
             return self
         except BaseException as exc:
             # A definitive rejection owns no reservation. An unknown reply
@@ -201,6 +220,21 @@ class KernelScratch:
     def __exit__(self, kind, value, traceback):
         if self._promoting:
             return
+        if self._retryable and self.begun and self.lease is None:
+            from .operation_retry import operation_status, claim
+            self._file_slots = self.store.file_slots(self.store.SCRATCH_FILES)
+            self._file_slots.__enter__()
+            try:
+                status = operation_status(self.store, self.operation)
+                self.lease, _ = claim(self.store, self.operation, status)
+                if self.lease is None:
+                    self._release_file_slots()
+                    if status is not None and status[4]:
+                        return
+                    raise DataflowError('UNKNOWN_EFFECT', 'Scratch cleanup awaits original owner reconciliation')
+            except BaseException:
+                self._release_file_slots()
+                raise
         try:
             if self.fd is not None:
                 os.close(self.fd)
@@ -381,6 +415,7 @@ class ScratchStream:
         self._file = None
         self._retention = None
         self._position = 0
+        self._operation = store._staging_operation() if getattr(store, '_kernel_scope', None) is not None else None
         self.closed = False
 
     def _check(self):
@@ -411,7 +446,8 @@ class ScratchStream:
         if not raw:
             return 0
         if self._file is None:
-            file = self._store.scratch(max_bytes=self._maximum, max_io_bytes=self._io)
+            options = {} if self._operation is None else dict(operation_id=self._operation)
+            file = self._store.scratch(max_bytes=self._maximum, max_io_bytes=self._io, **options)
             file.__enter__()
             self._file = file
             self._retention = _ScratchRetention(file)

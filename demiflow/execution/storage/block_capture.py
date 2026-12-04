@@ -5,7 +5,7 @@ capture until its actual saver has finished. This object is neither a durable
 checkpoint nor a new material pin. Original capture/journal ownership must keep
 its referenced objects alive while the saver uses them.
 """
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 
 from demiflow.execution.contracts.dataflow import ArtifactRef, BlockPartition
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -49,14 +49,75 @@ class FrozenRecordBlocks:
     retained_bytes: int
     tail: FrozenTail | None = None
     native: tuple = ()  # Original immutable batch holders, each with its own close.
+    kernel_scope: object = None  # Attribution only; saver still needs original capture authority.
+    _native_revision: int = field(default=0, init=False, compare=False, repr=False)
+    _native_wakeup: object = field(default=None, init=False, compare=False, repr=False)
+    _native_account: object = field(default=None, init=False, compare=False, repr=False)
+    _native_bounds: object = field(default=None, init=False, compare=False, repr=False)
+
+    def __post_init__(self):
+        for hold in self.native:
+            hold.changed = self._native_changed
+        object.__setattr__(self, '_native_revision', int(bool(self.native)))
+
+    def _native_changed(self, hold):
+        object.__setattr__(self, '_native_revision', self._native_revision + 1)
+        if self._native_account is not None:
+            self._native_account(self, self.native_holdings(bounds=self._native_bounds))
+        if self._native_wakeup is not None:
+            self._native_wakeup()
+
+    def bind_native_wakeup(self, wakeup):
+        """Use the existing instance wakeup after capture ownership changes."""
+        if wakeup is not None and not callable(wakeup):
+            raise DataflowError('INVALID_CONTRACT', 'Native wakeup must be callable')
+        object.__setattr__(self, '_native_wakeup', wakeup)
+
+    def bind_native_accounting(self, account, *, bounds):
+        """Admit this capture's snapshot in its caller's original physical meter."""
+        if not callable(account):
+            raise DataflowError('INVALID_CONTRACT', 'Native account requires its original callback')
+        account(self, self.native_holdings(bounds=bounds))
+        object.__setattr__(self, '_native_account', account)
+        object.__setattr__(self, '_native_bounds', bounds)
+
+    def native_holdings(self, *, bounds):
+        """Pin this capture's actual live native parents at a monotonic revision.
+
+        A close during an active borrow retains that hold until the reader
+        exits. The caller charges and drops this short snapshot in its original
+        frame; captured bytes are never treated as a new storage authority.
+        """
+        from demiflow.execution.contracts.buffer_layout import NativeHoldingSnapshot, native_buffer_holding_facts
+        admit_workspace(self.retained_bytes + 512 + 256 * len(self.native), bounds)
+        values = []
+        for hold in self.native:
+            with hold.state.lock:
+                if hold.live and hold.state.batch is not None:
+                    values.append((hold.hold_id, native_buffer_holding_facts(hold.state.batch, bounds=bounds)))
+        return NativeHoldingSnapshot(self._native_revision, tuple(values))
 
     def close(self):
+        failure = None
         try:
             if self.tail is not None:
                 self.tail.prefix.close()
-        finally:
-            for hold in self.native:
+        except BaseException as exc:
+            failure = exc
+        for hold in self.native:
+            try:
                 hold.close()
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
+        if self._native_account is not None:
+            try:
+                self._native_account(self, self.native_holdings(bounds=self._native_bounds))
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
+        if failure is not None:
+            raise failure
 
 
 def forest_seal_storage_bound(*, bounds):
@@ -129,10 +190,15 @@ def capture_record_blocks(blocks, *, bounds, capture_limit=None):
     try:
         for hold in blocks._native_pending:
             native.append(hold.fork())
-        return FrozenRecordBlocks(blocks.partition_id, blocks.partitioned,
+        result = FrozenRecordBlocks(blocks.partition_id, blocks.partitioned,
             None if blocks._capture_budget is None else tuple(sorted(blocks._capture_budget.items())),
             None if blocks.columns is None else tuple(blocks.columns), tuple(sorted(blocks._layouts)),
-            forests, blocks.rows, blocks.bytes, retained, tail, tuple(native))
+            forests, blocks.rows, blocks.bytes, retained, tail, tuple(native),
+            getattr(blocks.store, '_kernel_scope', None))
+        if blocks._native_account is not None:
+            result.bind_native_accounting(blocks._native_account, bounds=bounds)
+        result.bind_native_wakeup(blocks._native_wakeup)
+        return result
     except BaseException:
         for hold in native:
             hold.close()
@@ -160,6 +226,11 @@ def restore_record_blocks(capture, *, services, frame_call, blocks_type):
         result = blocks_type(services, capture.partition_id, partitioned=capture.partitioned,
                             budget=budget, frame_call=frame_call)
     try:
+        if capture._native_account is not None:
+            result.bind_native_accounting(capture._native_account, bounds=services.bounds)
+        result.bind_native_wakeup(capture._native_wakeup)
+        if capture.kernel_scope is not None:
+            result.store = result.store.for_kernel_spill(capture.kernel_scope, bounds=services.bounds)
         for source in capture.forests:
             key = result._block(source.tag)
             forest = result.blocks[key][1]
@@ -172,7 +243,15 @@ def restore_record_blocks(capture, *, services, frame_call, blocks_type):
         result.rows, result.bytes = capture.rows, capture.size
         result._check_workspace(sum(h.state.retained for h in capture.native))
         for hold in capture.native:
-            result._native_pending.append(hold.fork())
+            borrowed = hold.fork()
+            try:
+                result._admit_native_hold(borrowed)
+            except BaseException:
+                borrowed.close()
+                raise
+            borrowed.changed = result._native_changed
+            result._native_pending.append(borrowed)
+            result._native_changed(borrowed)
         result._metadata_revision += 1
         result._admit_metadata()
         if capture.tail is not None:

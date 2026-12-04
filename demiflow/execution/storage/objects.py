@@ -68,6 +68,58 @@ def _no_symlink(path: Path) -> None:
             raise DataflowError("INVALID_CONTRACT", "artifact root contains a symlink: " + str(item))
 
 
+class _RunFileSlots:
+    """Cleanup-only view of the run's original physical file allowance."""
+
+    __slots__ = ('_directory', '_identity', '_state', '_limit')
+
+    def __init__(self, directory, bounds):
+        self._directory = Path(directory).absolute()
+        _no_symlink(self._directory)
+        observed = self._directory.lstat()
+        if not stat.S_ISDIR(observed.st_mode):
+            raise DataflowError('INVALID_CONTRACT', 'Original run directory is required')
+        self._identity = (observed.st_dev, observed.st_ino)
+        self._limit = _file_count(bounds.max_open_files)
+        # resolve() does not create the absent store. This is precisely the
+        # key used later by RunArtifactStore, not a synthetic store identity.
+        root = self._directory / '.dataflow-store'
+        _no_symlink(root)
+        self._state = _open_files(root)
+
+    @contextmanager
+    def file_slots(self, count):
+        """Hold count original FD slots until cleanup, including on failure."""
+        _file_count(count)
+        _no_symlink(self._directory / '.dataflow-store')
+        observed = self._directory.lstat()
+        if (not stat.S_ISDIR(observed.st_mode)
+                or (observed.st_dev, observed.st_ino) != self._identity):
+            raise DataflowError('FENCED', 'Original run directory identity changed')
+        state, limit = self._state, self._limit
+        with state.lock:
+            effective = min(limit, *state.limits) if state.limits else limit
+            if count > effective - state.used:
+                raise DataflowError('BUDGET_EXCEEDED', 'Run open file budget is insufficient')
+            state.used += count
+            state.limits[limit] = state.limits.get(limit, 0) + 1
+        try:
+            yield
+        finally:
+            _release_files(state, count, limit)
+
+
+def run_file_slots(directory, *, bounds):
+    """Borrow only file_slots(count) before or after the run store exists.
+
+    The existing, non-symlink run directory is authenticated at construction
+    and acquisition. No directory, store identity or body capability is made.
+    The returned view and active leases retain the same local FD ledger as a
+    later RunArtifactStore for this run, using the supplied original bounds.
+    """
+    return _RunFileSlots(directory, bounds)
+
+
 def _create_staging(path):
     return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
 
@@ -246,6 +298,10 @@ class RunArtifactStore:
         if command.kind not in {'inspect', 'settle_staging', 'release_staging',
                                 'unpin', 'release_closure', 'retire_scope'}:
             self._check_writer_open()
+        scope = getattr(self, '_kernel_scope', None)
+        if scope is not None and command.kind in {'begin_staging', 'grow_staging', 'prepare_staging', 'settle_staging', 'release_staging'}:
+            from dataclasses import replace
+            command = replace(command, kernel_scope=scope)
         return self._journal.artifact(command)
 
     def _check_writer_open(self):
@@ -367,6 +423,42 @@ class RunArtifactStore:
         view._writer_lease, view._writer_slot = None, False
         view.__dict__.pop('_arrow_payload_cache', None)
         return view
+
+    def for_kernel_spill(self, scope, *, bounds):
+        """Borrow this writer for one sealed, shared kernel spill attribution.
+
+        bounds may only narrow the original view. The original journal still
+        authenticates current work/capture and checks both quotas atomically;
+        this view creates no reservation, ledger, business authority or FD.
+        """
+        from copy import copy
+        from dataclasses import fields
+        from ..contracts.dataflow import Bounds
+        from ..contracts.kernel_spill import freeze_kernel_spill_scope
+        self._check_writer_open()
+        if self._readonly:
+            raise DataflowError('FENCED', 'Historical store cannot borrow kernel write authority')
+        if type(bounds) is not Bounds or any(getattr(bounds, f.name) > getattr(self._bounds, f.name) for f in fields(Bounds)):
+            raise DataflowError('BUDGET_EXCEEDED', 'Kernel view cannot widen original bounds')
+        value = freeze_kernel_spill_scope(scope, bounds=bounds)
+        old = getattr(self, '_kernel_scope', None)
+        if old is not None and old != value:
+            raise DataflowError('FENCED', 'Kernel view cannot change original attribution')
+        view = copy(self)
+        view._bounds, view._kernel_scope = bounds, value
+        view._writer_parent = getattr(self, '_writer_parent', self)
+        view._writer_lease, view._writer_slot = None, False
+        view.__dict__.pop('_arrow_payload_cache', None)
+        return view
+
+    def spill_usage(self, *, bounds, deadline):
+        """Read original deduplicated charges; overlapping categories grant no quota."""
+        from ..contracts.kernel_spill import freeze_spill_usage
+        scope = getattr(self, '_kernel_scope', None)
+        if scope is None or bounds != self._bounds:
+            raise DataflowError('INVALID_CONTRACT', 'Spill facts require the original kernel view and bounds')
+        return freeze_spill_usage(self._journal.kernel_spill_usage(
+            kernel_scope=scope, bounds=bounds, deadline=deadline), bounds=bounds)
 
     def for_checkpoint(self, cut_key):
         """Borrow a trusted driver view of the same candidate reservation."""
@@ -517,11 +609,18 @@ class RunArtifactStore:
     def _staging_operation(self) -> str:
         return secrets.token_hex(32)
 
-    def scratch(self, *, max_bytes, max_io_bytes, stage_id=None):
+    def scratch(self, *, max_bytes, max_io_bytes, stage_id=None, operation_id=None):
         """Borrow bounded random-access scratch from this store's authority."""
         from demiflow.execution.storage.scratch import KernelScratch
         self._check_writer_open()
-        return KernelScratch(self, max_bytes=max_bytes, max_io_bytes=max_io_bytes, stage_id=stage_id)
+        if operation_id is None and getattr(self, '_kernel_scope', None) is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Kernel scratch requires its original operation_id')
+        if operation_id is not None:
+            ArtifactCommand(operation_id, 'begin_staging', None, self.store_id, 1)
+            if stage_id is not None and stage_id != operation_id:
+                raise DataflowError('FENCED', 'Scratch retry changed its original operation')
+        return KernelScratch(self, max_bytes=max_bytes, max_io_bytes=max_io_bytes,
+                             stage_id=stage_id, operation_id=operation_id)
 
     def object_uri(self, ref: ArtifactRef) -> str:
         """Local business locator for an already authenticated run artifact."""
@@ -538,11 +637,27 @@ class RunArtifactStore:
             return None
 
     @store_operation
-    def put(self, chunks: Iterator[bytes], *, max_bytes: int, media_type: str) -> ArtifactRef:
+    def put(self, chunks: Iterator[bytes], *, max_bytes: int, media_type: str, operation_id=None) -> ArtifactRef:
+        """Publish bounded immutable bytes; operation_id resumes the same admission.
+
+        A kernel view requires a stable operation_id. Unknown outcomes retain
+        its original staging evidence and charge for retry or reconciliation.
+        """
         from .lease import shared_access
         self._check_writer_open()
+        if self._readonly:
+            raise DataflowError('FENCED', 'Historical artifact store is read-only')
         self.require_file_slots(self.PUT_FILES)
         with self.file_slots(1), shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required):
+            if operation_id is None and getattr(self, '_kernel_scope', None) is not None:
+                raise DataflowError('INVALID_CONTRACT', 'Kernel publication requires its original operation_id')
+            if operation_id is not None:
+                from .operation_retry import put
+                if type(max_bytes) is not int or not 0 < max_bytes <= self._bounds.max_spill_bytes:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Retry publication requires its bounded original extent')
+                ArtifactCommand(operation_id, 'begin_staging', None, self.store_id, min(max_bytes, 65536))
+                with self.file_slots(2):
+                    return put(self, chunks, max_bytes=max_bytes, media_type=media_type, operation_id=operation_id)
             return self._put(chunks, max_bytes=max_bytes, media_type=media_type)
 
     def _put(self, chunks, *, max_bytes, media_type):

@@ -131,8 +131,13 @@ class _ReplayLines:
         self._chunks.close()
 
 
-def read_document(ref, store, bounds, *, resident_bytes=None, retained=0, _maximum=None):
+def read_document(ref, store, bounds, *, resident_bytes=None, retained=0, _maximum=None,
+                  _workspace_bytes=None, _metadata_retained=0):
     """Bound existing artifact bytes before reading, including legacy stores."""
+    if _workspace_bytes is not None:
+        resident_bytes = min(bounds.max_resident_bytes if resident_bytes is None else resident_bytes,
+                             _workspace_bytes)
+    retained += _metadata_retained
     size = ref.size_bytes
     maximum = document_limit(bounds) if _maximum is None else min(_maximum, line_limit(bounds))
     if type(size) is not int or not 0 <= size <= maximum:

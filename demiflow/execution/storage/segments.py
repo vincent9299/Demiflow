@@ -12,6 +12,7 @@ from demiflow.execution.storage.scratch import ScratchStream
 from dataclasses import asdict
 from contextlib import nullcontext
 import json
+import hashlib
 
 from demiflow.execution.contracts.dataflow import ArtifactRef
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -27,6 +28,15 @@ _RECORD_LEAF_MEDIA = (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, FINITE_RECORDS_MEDI
 _LEAF_MEDIA = (*_RECORD_LEAF_MEDIA, ARROW_STREAM_MEDIA)
 SEGMENTS_MEDIA = 'application/x-demiflow-terminal-segments.v1'
 SCHEMA = 'demiflow.terminal-segments.v1'
+
+
+def _publication_operation(store, digest, media):
+    """Stable content operation for14's own writes inside a kernel view."""
+    scope = getattr(store, '_kernel_scope', None)
+    if scope is None:
+        return {}
+    from ..contracts.recovery_contract import identity
+    return dict(operation_id=identity(['kernel-publication-v1', scope['scope_id'], media, digest]))
 
 
 def record_tail_storage_bound(*, bounds):
@@ -107,15 +117,24 @@ def _fail(message):
     raise DataflowError('CORRUPT_ARTIFACT', message)
 
 
-def _read(store, ref, bounds, *, frame_call=None):
+def _read(store, ref, bounds, *, frame_call=None, workspace_bytes=None, retained=0):
     if ref.media_type != SEGMENTS_MEDIA or ref.size_bytes > bounds.max_control_bytes:
         _fail('terminal segment index is invalid or exceeds its bound')
     if frame_call is None:
         frame_call = lambda function, *args, **kwargs: function(*args, **kwargs)
     from demiflow.execution.storage.streams import read_document
     from demiflow.execution.contracts.record_codec import decode_metadata
-    raw = frame_call(read_document, ref, store, bounds, _maximum=bounds.max_control_bytes)
-    value = frame_call(decode_metadata, raw, bounds)
+    def call(function, *args, **kwargs):
+        def bounded(*, resident_bytes=None, retained=0):
+            window = min(bounds.max_resident_bytes,
+                         bounds.max_resident_bytes if workspace_bytes is None else workspace_bytes,
+                         bounds.max_resident_bytes if resident_bytes is None else resident_bytes)
+            return function(*args, **kwargs, resident_bytes=window, retained=retained + held)
+        return frame_call(bounded)
+    held = retained
+    raw = frame_call(read_document, ref, store, bounds, _maximum=bounds.max_control_bytes,
+                     _workspace_bytes=workspace_bytes, _metadata_retained=held)
+    value = call(decode_metadata, raw, bounds)
     del raw
     return _validate_index(value, bounds)
 
@@ -161,9 +180,45 @@ def _ref(entry):
     return ArtifactRef(**entry['ref'])
 
 
+def segment_traversal_workspace_bound(*, max_depth, bounds):
+    """Bound one closed segment page and its DFS stack, without loading roots.
+
+    max_depth is the caller's proved tree depth, within bounds.max_depth. The
+    returned bytes describe workspace, not permission to spend it. The caller
+    admits this amount in its original control/resident account before reading.
+    """
+    from demiflow.execution.contracts.record_codec import metadata_structure_bound, json_encoding_shape
+    if type(max_depth) is not int or not 0 <= max_depth <= bounds.max_depth:
+        raise DataflowError('INVALID_CONTRACT', 'Traversal depth exceeds original bound')
+    # Match the existing ArtifactRef and segment-index closed field limits.
+    ref = dict(digest='f' * 64, size_bytes=2**63 - 1, store_id='s' * 128,
+               key='\U0010ffff' * 1024, media_type='\U0010ffff' * 256)
+    entry = dict(ref=ref, rows=2**63 - 1, bytes=2**63 - 1, height=max_depth)
+    page = dict(schema=SCHEMA, height=max_depth, rows=2**63 - 1, bytes=2**63 - 1,
+                children=[entry] * max(2, max_depth + 1))
+    tree, encoded, _ = json_encoding_shape(page)
+    encoded = min(bounds.max_control_bytes, 3 * encoded)
+    # Alias-free bound: each decoded page and ancestor key can be distinct.
+    entry_bytes = metadata_structure_bound(entry)
+    stack = (2 * max_depth + 2) * (entry_bytes + 512 + (max_depth + 1) * 5120)
+    return stack + max(4 * encoded + 512, 2 * metadata_structure_bound(page) + 4 * encoded, tree) + 4096
+
+
 def tree_refs(store, root, bounds, *, leaves_only=False, frame_call=None, on_retained=None,
-              row_range=None, with_offsets=False):
-    """Depth-first bounded traversal, authenticates metadata and rejects cycles."""
+              row_range=None, with_offsets=False, workspace_bytes=None):
+    """Authenticate a bounded DFS using the caller's control/resident window.
+
+    workspace_bytes narrows that original window; it never raises max_state_bytes
+    or grants an account. frame_call admits every allocation with caller holdings.
+    """
+    # max_control_bytes limits the encoded page, checked by _read; decoded
+    # Python metadata and the live DFS stack spend the original resident grant.
+    # Equating those byte categories creates a new minimum control/state size.
+    maximum = bounds.max_resident_bytes
+    if workspace_bytes is None:
+        workspace_bytes = maximum
+    if type(workspace_bytes) is not int or not 0 < workspace_bytes <= maximum:
+        raise DataflowError('BUDGET_EXCEEDED', 'Traversal workspace exceeds original control/resident window')
     stack = [(root, None, frozenset(), 0)]
     visited = 0
     # There can be at most one nonempty segment per emitted row, plus empty
@@ -190,7 +245,10 @@ def tree_refs(store, root, bounds, *, leaves_only=False, frame_call=None, on_ret
                 _fail("range source requires an indexed row count")
             yield (ref, offset, expected["rows"]) if with_offsets else ref
             continue
-        node = _read(store, ref, bounds, frame_call=frame_call)
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        held = metadata_bytes((stack, ref, expected, ancestors, offset))
+        node = _read(store, ref, bounds, frame_call=frame_call,
+                     workspace_bytes=workspace_bytes, retained=held if on_retained is None else 0)
         if frame_call is not None:
             from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes
             frame_call(admit_workspace, 2 * metadata_bytes(node), bounds)
@@ -204,7 +262,7 @@ def tree_refs(store, root, bounds, *, leaves_only=False, frame_call=None, on_ret
         # sets before constructing the traversal's next stack slice.
         current = metadata_bytes((stack, node, ancestors, ref, expected))
         growth = len(children) * (512 + 128 * (len(ancestors) + 1))
-        if current + growth > min(bounds.max_state_bytes, bounds.max_resident_bytes):
+        if current + growth > workspace_bytes:
             raise DataflowError('BUDGET_EXCEEDED', 'terminal traversal metadata exceeds its original window')
         if frame_call is None:
             admit_workspace(current + growth, bounds)
@@ -219,16 +277,16 @@ def tree_refs(store, root, bounds, *, leaves_only=False, frame_call=None, on_ret
         del node, children, child
 
 
-def segment_refs(store, root, bounds, *, frame_call=None, on_retained=None):
+def segment_refs(store, root, bounds, *, frame_call=None, on_retained=None, workspace_bytes=None):
     try:
         yield from tree_refs(store, root, bounds, leaves_only=True,
-                            frame_call=frame_call, on_retained=on_retained)
+                            frame_call=frame_call, on_retained=on_retained, workspace_bytes=workspace_bytes)
     finally:
         if on_retained is not None:
             on_retained(0)
 
 
-def range_segments(store, root, bounds, *, start, end, frame_call=None, on_retained=None):
+def range_segments(store, root, bounds, *, start, end, frame_call=None, on_retained=None, workspace_bytes=None):
     """Seek a literal source by original row counts, skipping disjoint subtrees."""
     if type(start) is not int or type(end) is not int or not 0 <= start <= end < 2**63:
         _fail('segment range must be nonnegative and ordered')
@@ -236,7 +294,7 @@ def range_segments(store, root, bounds, *, start, end, frame_call=None, on_retai
         if start != end:
             yield from tree_refs(store, root, bounds, leaves_only=True,
                 frame_call=frame_call, on_retained=on_retained,
-                row_range=(start, end), with_offsets=True)
+                row_range=(start, end), with_offsets=True, workspace_bytes=workspace_bytes)
     finally:
         if on_retained is not None:
             on_retained(0)
@@ -288,6 +346,21 @@ class SegmentForest:
         self.roots = []
         self.rows = self.bytes = 0
         self._sealed = None
+        self._revision = 0
+
+    def metadata_facts(self, *, bounds):
+        """Return frozen revision, root count and retained bytes without a copy.
+
+        This observation of the existing forest grants no storage or memory.
+        The caller must charge its tiny snapshot in the original frame account.
+        """
+        from types import MappingProxyType
+        from demiflow.execution.contracts.record_codec import metadata_bytes, admit_workspace
+        if bounds != self.bounds:
+            raise DataflowError('INVALID_CONTRACT', 'Forest facts require original bounds')
+        admit_workspace(512, bounds)
+        return MappingProxyType(dict(revision=self._revision, root_count=len(self.roots),
+                                     metadata_bytes=metadata_bytes(self.roots)))
 
     def snapshot_state(self):
         """Freeze bounded roots/counts/seal without I/O; caller retains its charge.
@@ -383,6 +456,7 @@ class SegmentForest:
             raise DataflowError('INVALID_CONTRACT', 'Forest state restore requires a new empty forest')
         value = self._validated_state(state)
         self.roots, self.rows, self.bytes, self._sealed = (value[k] for k in ('roots','rows','bytes','sealed'))
+        self._revision += 1
 
     def restore(self, ref, *, rows, size):
         _entry(ref, rows=rows, size=size, height=0)
@@ -398,6 +472,7 @@ class SegmentForest:
                 _fail('restored terminal leaf differs from its manifest')
             self.roots = [_entry(ref, rows=rows, size=size, height=0)]
         self.rows, self.bytes, self._sealed = rows, size, ref
+        self._revision += 1
 
     def _put(self, children):
         if type(children) is not list or not 1 <= len(children) <= self.bounds.max_depth + 1:
@@ -429,7 +504,8 @@ class SegmentForest:
                 raw = json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
                 if len(raw) > self.bounds.max_control_bytes:
                     raise DataflowError('BUDGET_EXCEEDED', 'Segment index exceeds its original control bound')
-                ref = self.store.put(iter([raw]), max_bytes=len(raw), media_type=SEGMENTS_MEDIA)
+                ref = self.store.put(iter([raw]), max_bytes=len(raw), media_type=SEGMENTS_MEDIA,
+                    **_publication_operation(self.store, hashlib.sha256(raw).hexdigest(), SEGMENTS_MEDIA))
                 del raw
                 if self._metadata_context is not None:
                     self._frame_call(admit_workspace, 1024, self.bounds)
@@ -456,6 +532,7 @@ class SegmentForest:
         self.rows += rows
         self.bytes += ref.size_bytes
         self._sealed = None
+        self._revision += 1
 
     def seal(self):
         if any(type(v) is not int or not 0 <= v < 2**63 for v in (self.rows, self.bytes)):
@@ -463,17 +540,20 @@ class SegmentForest:
         if self._sealed is not None:
             return self._sealed
         if not self.roots:
-            ref = self.store.put(iter(()), max_bytes=1, media_type=RECORDS_MEDIA)
+            ref = self.store.put(iter(()), max_bytes=1, media_type=RECORDS_MEDIA,
+                **_publication_operation(self.store, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', RECORDS_MEDIA))
             self._sealed = ref
         else:
             self._sealed = _ref(self._put(self.roots))
+        self._revision += 1
         return self._sealed
 
 
 class _NativeBatchState:
-    def __init__(self, batch, size, retained):
+    def __init__(self, batch, bound, retained):
         import threading
-        self.batch, self.size, self.retained = batch, size, retained
+        self.batch, self.size, self.retained = batch, bound['storage_bytes'], retained
+        self.bound = bound
         self.rows = batch.num_rows
         self.owners, self.readers = 1, 0
         self.lock = threading.RLock()
@@ -485,15 +565,33 @@ class _NativeBatchState:
 
 class _NativeBatchHold:
     """One local borrow of the same immutable parent; no copied Arrow body."""
-    def __init__(self, state):
+    def __init__(self, state, changed=None):
+        import uuid
         self.state, self.closed = state, False
+        self.hold_id = uuid.uuid4().hex
+        self.readers = 0
+        self.changed = changed
 
-    def fork(self):
+    @property
+    def live(self):
+        return not self.closed or bool(self.readers)
+
+    def _changed(self):
+        if self.changed is not None:
+            self.changed(self)
+
+    def fork(self, changed=None):
         with self.state.lock:
             if self.closed or self.state.batch is None:
                 raise DataflowError('FENCED', 'Native prefix holder has closed')
             self.state.owners += 1
-            return _NativeBatchHold(self.state)
+            result = _NativeBatchHold(self.state, changed)
+            try:
+                self._changed()
+            except BaseException:
+                self.state.owners -= 1
+                raise
+            return result
 
     @contextmanager
     def borrow(self):
@@ -502,6 +600,7 @@ class _NativeBatchHold:
             if self.closed or state.batch is None:
                 raise DataflowError('FENCED', 'Native prefix holder has closed')
             state.readers += 1
+            self.readers += 1
             batch = state.batch
         try:
             yield batch
@@ -509,7 +608,10 @@ class _NativeBatchHold:
             del batch
             with state.lock:
                 state.readers -= 1
+                self.readers -= 1
                 state.release()
+                if self.closed and not self.readers:
+                    self._changed()
 
     def close(self):
         with self.state.lock:
@@ -517,6 +619,7 @@ class _NativeBatchHold:
                 self.closed = True
                 self.state.owners -= 1
                 self.state.release()
+                self._changed()
 
 
 class RecordBlocks:
@@ -536,6 +639,10 @@ class RecordBlocks:
         self._pending_resident = 0
         self._metadata_owners = []
         self._native_pending = []
+        self._native_holds = {}
+        self._native_revision = 0
+        self._native_wakeup = None
+        self._native_account = None
         self._metadata_revision = 0
         self._cached_metadata_revision = -1
         self._cached_metadata_bytes = 0
@@ -581,6 +688,7 @@ class RecordBlocks:
         self._tail = None
         self._tail_key = None
         self._tail_rows = self._tail_bytes = 0
+        self._tail_put_operation = None
         self._tail_materials = False
         self._tail_appended = False
         self._tail_close_failed = False
@@ -639,7 +747,7 @@ class RecordBlocks:
             if tag is not None:
                 values.append(tag.occurrence_id)
         return (len(self.blocks) * 1024 + metadata_bytes(values)
-                + sum(hold.state.retained for hold in self._native_pending))
+                + sum(hold.state.retained for hold in self._native_holds.values()))
 
     @contextmanager
     def hold_metadata(self, value):
@@ -730,15 +838,77 @@ class RecordBlocks:
             raise DataflowError('INVALID_CONTRACT', 'logical block count changed within an action')
         return key
 
-    def append_arrow_batch(self, batch, *, durable=True):
-        """Append one immutable native batch under the original finite workspace.
+    def bind_native_wakeup(self, wakeup):
+        """Bind the existing instance wakeup for actual local holding changes."""
+        if wakeup is not None and not callable(wakeup):
+            raise DataflowError('INVALID_CONTRACT', 'Native wakeup must be callable')
+        self._native_wakeup = wakeup
 
-        ``durable=False`` retains the full parent without IPC encoding or I/O;
-        capture forks that exact prefix and the original saver later flushes it.
-        The default preserves the existing immediate durable path and returns
-        its ArtifactRef. Memory append returns None, never a fake durable ref.
+    def bind_native_accounting(self, account, *, bounds):
+        """Bind account(owner, snapshot) to the original physical FrameWorkspace.
+
+        The callback admits additions before exposure and observes removals
+        after actual release. It owns the cross-owner span union; this store
+        grants no new budget. Binding also submits the current finite snapshot.
+        """
+        if bounds != self.bounds or not callable(account):
+            raise DataflowError('INVALID_CONTRACT', 'Native account requires original bounds and callback')
+        account(self, self.native_holdings(bounds=bounds))
+        self._native_account = account
+
+    def _admit_native_hold(self, hold):
+        if self._native_account is not None:
+            from demiflow.execution.contracts.buffer_layout import NativeHoldingSnapshot, native_buffer_holding_facts
+            current = self.native_holdings(bounds=self.bounds)
+            facts = native_buffer_holding_facts(hold.state.batch, bounds=self.bounds)
+            proposal = NativeHoldingSnapshot(self._native_revision + 1,
+                current.holdings + ((hold.hold_id, facts),))
+            self._native_account(self, proposal)
+
+    def _native_changed(self, hold):
+        if hold.live:
+            self._native_holds[hold.hold_id] = hold
+        else:
+            self._native_holds.pop(hold.hold_id, None)
+        self._native_revision += 1
+        self._metadata_revision += 1
+        if self._native_account is not None:
+            self._native_account(self, self.native_holdings(bounds=self.bounds))
+        if self._native_wakeup is not None:
+            self._native_wakeup()
+
+    def native_holdings(self, *, bounds):
+        """Return pinned original parents/layouts at this owner's current revision.
+
+        Each hold_id lasts for its actual borrow, including a reader surviving
+        close. Snapshot pins are short-lived caller workspace; no wire identity
+        or storage ownership is created. The original frame admits new holds.
+        """
+        from demiflow.execution.contracts.buffer_layout import NativeHoldingSnapshot, native_buffer_holding_facts
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        if bounds != self.bounds:
+            raise DataflowError('INVALID_CONTRACT', 'Native facts require original bounds')
+        # A pure projection: calling the aggregate meter here would recurse
+        # when that same meter is gathering its registered owners' snapshots.
+        # The caller precharges query metadata in its original frame window.
+        admit_workspace(512 + 256 * len(self._native_holds), bounds)
+        values = []
+        for hold in self._native_holds.values():
+            with hold.state.lock:
+                if hold.live and hold.state.batch is not None:
+                    values.append((hold.hold_id, native_buffer_holding_facts(hold.state.batch, bounds=bounds)))
+        return NativeHoldingSnapshot(self._native_revision, tuple(values))
+
+    def append_arrow_batch(self, batch, *, durable=True):
+        """Append one native batch using the codec's complete fixed IPC proof.
+
+        durable=False retains the full parent without body encoding or I/O;
+        capture forks that prefix. Saving uses the same proof and settles actual
+        encoded bytes. Failure preserves the original pending holding.
         """
         import pyarrow as pa
+        from dataclasses import replace
+        from demiflow.execution.contracts.buffer_layout import native_ipc_storage_bound, native_buffer_holding_facts
         if type(durable) is not bool or not isinstance(batch, pa.RecordBatch):
             raise DataflowError('INVALID_CONTRACT', 'Native append requires a batch and explicit durability')
         if self._append_failed:
@@ -747,59 +917,80 @@ class RecordBlocks:
             raise DataflowError('INVALID_CONTRACT', 'Native pending requires an original bounded aggregate workspace')
         if not durable and self.has_open_tail:
             raise DataflowError('CAPACITY_PENDING', 'Native memory append waits for the earlier Record tail')
-        # Schema serialization and IPC metadata sizing precede body encoding.
-        from demiflow.execution.contracts.record_schema import encode_schema
-        parent_bytes = batch.get_total_buffer_size()
-        self._check_workspace(parent_bytes + 4 * min(65536, self.bounds.max_control_bytes,
-                                                     self.bounds.max_batch_bytes))
-        schema_size = len(encode_schema(batch.schema, bounds=self.bounds))
-        size = pa.ipc.get_record_batch_size(batch) + schema_size + 8
-        rows = batch.num_rows
+        # Let the original aggregate meter narrow the codec's own pre-sizing
+        # admissions, before Arrow performs metadata or offset normalization.
+        def query(*, resident_bytes=None, retained=0):
+            free = min(self._workspace_limit or self.bounds.max_resident_bytes,
+                       self.bounds.max_resident_bytes if resident_bytes is None else resident_bytes) - retained
+            if free <= 0:
+                raise DataflowError('BUDGET_EXCEEDED', 'Native sizing exhausted original frame')
+            narrowed = replace(self.bounds, max_resident_bytes=free)
+            proof = native_ipc_storage_bound(batch, bounds=narrowed)
+            facts = native_buffer_holding_facts(batch, bounds=narrowed)
+            from demiflow.execution.contracts.source_native import source_rows_metadata
+            metadata_room = free - facts.backing_bytes - facts.layout_bytes
+            if metadata_room <= 0:
+                raise DataflowError('BUDGET_EXCEEDED', 'Source identity validation has no original workspace')
+            source_rows_metadata(batch, bounds=replace(narrowed, max_resident_bytes=metadata_room))
+            return proof, facts
+        bound, facts = self._index_call(query)
+        if bound is None:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Native batch has no fixed IPC format proof')
+        size, rows = bound['storage_bytes'], batch.num_rows
+        self._check_workspace(bound['sizing_workspace_bytes'])
+        retained = facts.backing_bytes + facts.layout_bytes + 512
         if (any(type(v) is not int or not 0 <= v < 2**63 for v in (rows, size, self.rows + rows, self.bytes + size))
-                or schema_size > self.bounds.max_control_bytes):
-            raise DataflowError('INVALID_CONTRACT', 'Arrow block metadata/counters exceed original bounds')
-        if (size > self.bounds.max_batch_bytes or self.rows + rows > self.bounds.max_output_rows
+                or size > self.bounds.max_batch_bytes or self.rows + rows > self.bounds.max_output_rows
                 or self.bytes + size > self.bounds.max_spill_bytes):
             raise DataflowError('BUDGET_EXCEEDED', 'terminal Arrow batch exceeds output allowance')
-        retained = parent_bytes + schema_size + 512
         if not durable:
             if len(self._native_pending) >= self.bounds.max_pending_events:
                 raise DataflowError('BUDGET_EXCEEDED', 'Native pending batches exceed original event bound')
-            # Both the live owner and the eventual saver need this full parent;
-            # no row slice or logical nbytes substitutes for physical holding.
             self._check_workspace(retained)
             self._block(None)
-            # Include the newly created forest shell in the same admission.
             self._check_workspace(retained)
-            hold = _NativeBatchHold(_NativeBatchState(batch, size, retained))
+            hold = _NativeBatchHold(_NativeBatchState(batch, bound, retained))
+            try:
+                self._admit_native_hold(hold)
+            except BaseException:
+                hold.close()
+                raise
+            hold.changed = self._native_changed
             self._native_pending.append(hold)
-            self._metadata_revision += 1
             self.rows += rows
             self.bytes += size
+            self._native_changed(hold)
             return None
         self.flush()
         key = self._block(None)
         self._admit_metadata(roots=1)
-        self._check_workspace(retained + size * 2 + 65536)
-        ref = self._put_native_batch(batch, size)
+        self._check_workspace(bound['save_workspace_bytes'])
+        ref = self._put_native_batch(batch, bound)
         self.blocks[key][1].append(ref, rows=rows)
         self._metadata_revision += 1
         self.rows += rows
-        self.bytes += size
+        self.bytes += ref.size_bytes
         return ref
 
-    def _put_native_batch(self, batch, size):
+    def _put_native_batch(self, batch, bound):
+        import hashlib
         import pyarrow as pa
+        from demiflow.execution.contracts.native_ipc import native_ipc_write_options
+        if hashlib.sha256(batch.schema.serialize()).hexdigest() != bound['schema_digest']:
+            raise DataflowError('FENCED', 'Native prefix schema changed after its size proof')
+        size = bound['storage_bytes']
         encoded = pa.allocate_buffer(size)
         with pa.FixedSizeBufferWriter(encoded) as stream:
-            with pa.ipc.new_stream(stream, batch.schema) as writer:
+            with pa.ipc.new_stream(stream, batch.schema, options=native_ipc_write_options()) as writer:
                 writer.write_batch(batch)
-            if stream.tell() != size:
-                raise DataflowError('CORRUPT_ARTIFACT', 'Native prefix encoding differs from its frozen extent')
-        chunks = (encoded.slice(start, min(65536, size - start)).to_pybytes()
-                  for start in range(0, size, 65536))
+            actual = stream.tell()
+            if not 0 <= actual <= size:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Native encoding exceeded its complete stream proof')
+        chunks = (encoded.slice(start, min(65536, actual - start)).to_pybytes()
+                  for start in range(0, actual, 65536))
         try:
-            return self.store.put(chunks, max_bytes=size, media_type=ARROW_STREAM_MEDIA)
+            return self.store.put(chunks, max_bytes=actual, media_type=ARROW_STREAM_MEDIA,
+                **_publication_operation(self.store, hashlib.sha256(memoryview(encoded)[:actual]).hexdigest(), ARROW_STREAM_MEDIA))
         finally:
             chunks.close()
 
@@ -807,10 +998,15 @@ class RecordBlocks:
         while self._native_pending:
             hold = self._native_pending[0]
             self._admit_metadata(roots=1)
-            self._check_workspace(2 * hold.state.size + 65536)
+            # The proof includes this original parent/layout; the pending
+            # owner already charges those bytes in retained_bytes. Other
+            # parents, frozen metadata and encoder/output peaks still coexist.
+            extra = hold.state.bound['save_workspace_bytes'] - (hold.state.retained - 512)
+            self._check_workspace(max(0, extra))
             with hold.borrow() as batch:
-                ref = self._put_native_batch(batch, hold.state.size)
+                ref = self._put_native_batch(batch, hold.state.bound)
                 self.blocks[(self.partition_id, -1)][1].append(ref, rows=hold.state.rows)
+            self.bytes -= hold.state.size - ref.size_bytes
             self._native_pending.pop(0)
             hold.close()
             self._metadata_revision += 1
@@ -999,7 +1195,12 @@ class RecordBlocks:
                 del chunk
         self._check_workspace(metadata=self.retained_bytes + 2048)
         media = MATERIAL_RECORDS_MEDIA if self._tail_materials else RECORDS_MEDIA
-        ref = self.store.put(chunks(), max_bytes=max(1, self._tail_bytes), media_type=media)
+        options = {}
+        if getattr(self.store, '_kernel_scope', None) is not None:
+            if self._tail_put_operation is None:
+                self._tail_put_operation = self.store._staging_operation()
+            options['operation_id'] = self._tail_put_operation
+        ref = self.store.put(chunks(), max_bytes=max(1, self._tail_bytes), media_type=media, **options)
         self._metadata_revision += 1
         self.blocks[self._tail_key][1].append(ref, rows=self._tail_rows)
         self._tail_appended = True
@@ -1019,6 +1220,7 @@ class RecordBlocks:
             raise
         self._tail = None
         self._tail_rows = self._tail_bytes = 0
+        self._tail_put_operation = None
         self._tail_materials = False
         self._tail_appended = False
 
@@ -1101,6 +1303,7 @@ class RecordBlocks:
             self.rows, self.bytes = manifest['rows'], manifest['bytes']
             self._tail_key = None
             self._tail_rows = self._tail_bytes = 0
+            self._tail_put_operation = None
             self._tail_materials = self._tail_appended = self._append_failed = False
             self._tail_close_failed = False
 
@@ -1204,8 +1407,13 @@ class RecordBlocks:
 
     def close(self):
         pending, self._native_pending = self._native_pending, []
+        failure = None
         for hold in pending:
-            hold.close()
+            try:
+                hold.close()
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
         self._metadata_revision += 1
         stream = self._tail
         if stream is not None:
@@ -1216,10 +1424,20 @@ class RecordBlocks:
                     stream.close(reconcile=self._reconcile_tail and not self._tail_close_failed)
                 else:
                     stream.close()  # The saver owns only a borrowed prefix.
-            except BaseException:
+            except BaseException as exc:
                 self._tail_close_failed = True
-                raise
-            self._tail = None
+                if failure is None:
+                    failure = exc
+            else:
+                self._tail = None
+        if self._native_account is not None:
+            try:
+                self._native_account(self, self.native_holdings(bounds=self.bounds))
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
+        if failure is not None:
+            raise failure
 
     def prepare_blocks(self):
         self.flush()
