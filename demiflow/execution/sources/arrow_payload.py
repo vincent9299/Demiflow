@@ -143,6 +143,12 @@ def fallback_row(batch, index):
     return batch.slice(index, 1).to_pylist()[0]
 
 
+# Yielded in place of a row when the owner account refused a new native
+# hold (CAPACITY_PENDING): nothing advanced, the same block is retried on the
+# next pull. Every layer passes it through without moving its position.
+NATIVE_PENDING = object()
+
+
 def native_source_rows(batch, *, reader, extra_fields=()):
     """Keep fixed Arrow parents in bounded, unbound native row layouts.
 
@@ -270,20 +276,43 @@ def native_source_rows(batch, *, reader, extra_fields=()):
                 layout = dict(schema='demiflow.buffer_layout.v1', records=records, values=current, buffers=spans)
                 validate_buffer_layout(layout, views, bounds=bounds, allow_unbound=True)
                 block = BufferBlock(layout, views, batch, backing)
-                # The block is a hold of this reader before any row of it is
-                # exposed; its workspace was admitted in the frame just above.
-                hold = reader._native_add(block, 'block', admitted=True)
-                reader._native_remove(block_hold)
-                block_hold = hold
-                reader._native_source_block = block
-                reader._native_source_hold = metadata + (0 if isinstance(reader, FileReader) else backing)
+                # The previous chunk's block is released by this reader first
+                # (its exposed rows are held by their downstream owners).
+                def release_previous():
+                    reader._native_source_block = previous_block
+                    reader._native_source_hold = previous_hold
+                reader._native_remove(block_hold, release_previous)
+                # The block is a hold before any row of it is exposed; its
+                # workspace was admitted in the frame just above. It stands for
+                # the block layout charge and the body: the reader's own
+                # backing, or for FileReader the decoder-held batch body that is
+                # already charged (it moves from the residual to this hold).
+                file_body = batch.get_total_buffer_size() if isinstance(reader, FileReader) else 0
+                def install():
+                    reader._native_source_block = block
+                    reader._native_source_hold = metadata + (0 if isinstance(reader, FileReader) else backing)
+                block_hold = None
+                while block_hold is None:
+                    try:
+                        block_hold = reader._native_add(block, 'block', admitted=True, install=install,
+                            represented=metadata + (file_body if isinstance(reader, FileReader) else backing),
+                            preinstalled=file_body)
+                    except DataflowError as error:
+                        if error.code != 'CAPACITY_PENDING':
+                            raise
+                        # Refused before exposure: no row of this block exists
+                        # yet; retry the same block after a real wake.
+                        yield NATIVE_PENDING
                 del current, records, layout
                 for index in range(size):
                     yield BufferRowRef(block, index)
                 del block
         finally:
-            reader._native_source_block = previous_block
-            reader._native_source_hold = previous_hold
-            reader._native_remove(block_hold)
+            def release():
+                reader._native_source_block = previous_block
+                reader._native_source_hold = previous_hold
+            if block_hold is None:
+                release()
+            reader._native_remove(block_hold, release)
 
     return rows()

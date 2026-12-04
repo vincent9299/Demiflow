@@ -170,7 +170,7 @@ def stage_literal(source, reference, *, source_id, store, bounds):
 
 class LiteralRows:
     """One owned source cursor; its buffer shares the original worker grant."""
-    def __init__(self, snapshot, reference, *, services, start, end, frame_call):
+    def __init__(self, snapshot, reference, *, services, start, end, frame_call, retention=None):
         from .chunk_metadata import source_control_integer
         for value, label in ((reference.count, 'Literal source count'), (start, 'Literal start'),
                              (end, 'Literal end')):
@@ -183,6 +183,8 @@ class LiteralRows:
         self._stream = self._segments = None
         self._index_bytes = 0
         self._metadata_bytes = 0
+        # Owner hook (Q3): residual growth is proposed before it takes effect.
+        self._retention = retention
         self._segment_index = self._segment_end = 0
         self._closed = False
 
@@ -197,8 +199,19 @@ class LiteralRows:
     def _call(self, function, *args, growth=False, **kwargs):
         return self._frame_call(function, *args, source_growth=growth, **kwargs)
 
+    def _retained(self, name, size):
+        old = getattr(self, name)
+        def mutate():
+            setattr(self, name, size)
+        def undo():
+            setattr(self, name, old)
+        if self._retention is None:
+            mutate()
+        else:
+            self._retention(mutate, undo)
+
     def _retain_index(self, size):
-        self._index_bytes = size
+        self._retained('_index_bytes', size)
 
     def _open(self):
         bounds, store = self.services.bounds, self.services.store
@@ -208,7 +221,7 @@ class LiteralRows:
         raw = self._call(read_document, ref, store, bounds, _maximum=bounds.max_control_bytes)
         manifest = self._call(decode_metadata, raw, bounds)
         del raw
-        self._metadata_bytes = metadata_bytes(manifest)
+        self._retained('_metadata_bytes', metadata_bytes(manifest))
         # The decoded declaration and its typed root coexist during conversion.
         root_bytes = metadata_bytes(manifest.get('data_ref')) if type(manifest) is dict else 0
         self._call(admit_workspace, root_bytes + 512, bounds)
@@ -220,7 +233,7 @@ class LiteralRows:
                 or manifest['items_digest'] != self.reference.items_digest):
             raise DataflowError('SOURCE_CHANGED', 'literal input manifest differs from its original declaration')
         del manifest
-        self._metadata_bytes = metadata_bytes((root, self.reference.count, self.reference.items_digest))
+        self._retained('_metadata_bytes', metadata_bytes((root, self.reference.count, self.reference.items_digest)))
         self._call(admit_workspace, 0, bounds)
         total, _ = block_totals(store, root, bounds, frame_call=self._call)
         from .chunk_metadata import source_control_integer

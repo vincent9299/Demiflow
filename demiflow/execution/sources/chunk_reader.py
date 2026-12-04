@@ -458,6 +458,10 @@ class SourceChunkReader:
         """The wrapped reader's NativeHoldingSnapshot (empty until set up)."""
         return self.reader.native_holdings
 
+    @property
+    def non_native_retained_bytes(self):
+        return self.reader.non_native_retained_bytes
+
     def bind_native_accounting(self, account, *, bounds):
         self.reader.bind_native_accounting(account, bounds=bounds)
 

@@ -142,8 +142,13 @@ def test_pinned_key_scan_keeps_holding_until_its_scan_closed():
     scan._previous_native_hold = 0
     released = []
     scan._current_hold = 'source-probe-1'
+    scan._probe_components = {'source-probe-1': 11}  # the live probe parent component
+    def remove(hold, uninstall=None):
+        released.append(hold)
+        if uninstall is not None:
+            uninstall()
     scan.reader = NS(_native_source_hold=11, _native_pending=None, _hydration_bytes=0, _pinned_scan=scan,
-                     _native_remove=released.append)
+                     _native_remove=remove)
     with pytest.raises(OSError):
         scan.close()
     assert scan._pending is not None and scan._admitted == 5 and scan.reader._native_source_hold == 11

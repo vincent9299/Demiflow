@@ -201,6 +201,11 @@ def _encoded_size(row: Any, *, max_bytes: int) -> int:
     return _typed_shape(row, max_bytes, need='encoded')[0]
 
 
+def _native_hold_pending():
+    from .arrow_payload import NATIVE_PENDING
+    return NATIVE_PENDING
+
+
 def _close_source_handles(reader, names):
     """Close this reader's bounded independent handles, keeping the first error.
 
@@ -265,6 +270,9 @@ class _BaseReader:
         self._native_revision = 0
         # hold_id -> the live original parent (Arrow batch or BufferBlock).
         self._native_holds = {}
+        self._native_represented = {}
+        self._held_pull = None
+        self._native_sampled = ((), 0)
         self._native_hold_sequence = 0
         self._native_parent_hold = None
         self._native_account = None
@@ -328,20 +336,49 @@ class _BaseReader:
         """Live source/probe hydration objects, excluding native_holdings."""
         return self._hydration_bytes
 
-    # -- M09-M16-PUBLIC-BACKING-HOLDING-FACTS: 16 NativeHoldingSnapshot ------
+    # -- M09-M16-PUBLIC-BACKING-HOLDING-FACTS / Q3: 16 NativeHoldingSnapshot --
+    @property
+    def non_native_retained_bytes(self) -> int:
+        """Every live resident charge of this reader not represented by holds.
+
+        Each hold records the exact part of this reader's own retained charge
+        that its real native body/layout facts stand for (the parent batch,
+        probe batch, or native block body and layout, including a FileReader
+        decoder-held batch). The residual is the rest: pending record,
+        hydration, decoder/stream buffers, literal index and metadata. It is a
+        sum of this reader's own components, never retained minus 16 facts,
+        and is non-negative by construction.
+        """
+        residual = self.retained_bytes - sum(self._native_represented.values())
+        if residual < 0:
+            raise DataflowError('INVALID_CONTRACT', 'Source native representation exceeds its retained charge')
+        return residual
+
     @property
     def native_holdings(self):
-        """16 NativeHoldingSnapshot(revision, ((hold_id, BufferHoldingFacts), ...)).
+        """16 NativeHoldingSnapshot(revision, holdings, non_native_retained_bytes).
 
-        Each live original parent (native batch remainder/slice parent, probe
-        batch, native source BufferBlock) is one hold for its actual borrow;
-        Arrow parents use 16 native_buffer_holding_facts (full body charge,
-        pinned), blocks the existing buffer_block_holding_facts. The revision
-        is this reader's local monotonic value, never compared across owners.
+        One complete sample: hold facts and the residual are taken together,
+        and any change of either advances this reader's local monotonic
+        revision, so one revision never carries two different values.
         """
+        # The snapshot shell and pins are short-lived caller workspace; they
+        # are admitted before facts are built (a plain check, as 14 does: the
+        # aggregate meter itself gathers these snapshots and must not recurse).
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        admit_workspace(512 + 256 * len(self._native_holds), self._services.bounds)
+        residual = self.non_native_retained_bytes
+        key = (tuple(self._native_holds), residual)
+        if key != self._native_sampled:
+            self._native_revision += 1
+            self._native_sampled = key
+        return self._native_snapshot(self._native_revision, residual)
+
+    def _native_snapshot(self, revision, residual, extra=()):
         from demiflow.execution.contracts.buffer_layout import NativeHoldingSnapshot
-        return NativeHoldingSnapshot(self._native_revision, tuple(
-            (hold_id, self._native_facts(value)) for hold_id, value in self._native_holds.items()))
+        return NativeHoldingSnapshot(revision, tuple(
+            (hold_id, self._native_facts(value)) for hold_id, value in self._native_holds.items()) + extra,
+            non_native_retained_bytes=residual)
 
     def _native_facts(self, value):
         from demiflow.execution.contracts.buffer_layout import (
@@ -353,10 +390,10 @@ class _BaseReader:
     def bind_native_accounting(self, account, *, bounds) -> None:
         """Bind account(owner, snapshot) of the original physical frame (09).
 
-        Additions are proposed through it before any reference is exposed and
-        a rejection changes no hold or revision; removals are reported after
-        the real release. Binding submits the current snapshot; None unbinds.
-        It creates no budget: the callback owns the cross-owner span union.
+        Additions and residual growth are proposed as the complete next
+        snapshot before they take effect (a rejection changes no hold,
+        residual or revision); decreases are reported after the real release.
+        Binding submits the current snapshot; None unbinds. No budget is made.
         """
         if (account is not None and not callable(account)) or bounds != self._services.bounds:
             raise DataflowError('INVALID_CONTRACT', 'Native account requires original bounds and callback')
@@ -370,44 +407,102 @@ class _BaseReader:
             raise DataflowError('INVALID_CONTRACT', 'Native wakeup must be callable')
         self._native_wakeup = wakeup
 
-    def _native_add(self, value, kind, *, admitted=False):
+    def _native_add(self, value, kind, *, represented, install=None, preinstalled=0, admitted=False):
         """Admit one new live parent before it is exposed; return its hold_id.
 
-        With a bound physical account, the proposed next snapshot is admitted
-        there (a rejection leaves this reader unchanged). Otherwise the full
-        parent goes through the original frame decode admission, unless the
-        caller already admitted it in that same frame.
+        ``represented`` is the part of this reader's retained charge that the
+        hold's facts stand for once ``install`` ran; ``preinstalled`` is the
+        part of it already charged (it moves from residual to the hold). The
+        complete proposed snapshot goes to the bound account first; without
+        an account the full parent passes the original frame admission.
         """
-        from demiflow.execution.contracts.buffer_layout import NativeHoldingSnapshot
         hold_id = 'source-%s-%d' % (kind, self._native_hold_sequence + 1)
         facts = self._native_facts(value)
+        residual = self.non_native_retained_bytes - preinstalled
+        if residual < 0 or preinstalled > represented:
+            raise DataflowError('INVALID_CONTRACT', 'Source native hold claims more than its charge')
         if self._native_account is not None:
-            current = self.native_holdings
-            self._native_account(self, NativeHoldingSnapshot(self._native_revision + 1,
-                                                             current.holdings + ((hold_id, facts),)))
+            self._native_account(self, self._native_snapshot(self._native_revision + 1, residual,
+                                                             ((hold_id, facts),)))
         elif not admitted:
             self._admit_decode(facts.backing_bytes + facts.layout_bytes)
+        if install is not None:
+            install()
         self._native_hold_sequence += 1
         self._native_holds[hold_id] = value
+        self._native_represented[hold_id] = represented
         self._native_revision += 1
-        self._native_notify(report=False)
+        actual = self.non_native_retained_bytes
+        self._native_sampled = (tuple(self._native_holds), actual)
+        self._native_notify(report=actual != residual)
         return hold_id
 
-    def _native_remove(self, hold_id):
+    def _native_remove(self, hold_id, uninstall=None):
         """Report one hold's real release (after it happened)."""
-        if hold_id is None or self._native_holds.pop(hold_id, None) is None:
+        if hold_id is None or hold_id not in self._native_holds:
             return
+        del self._native_holds[hold_id]
+        del self._native_represented[hold_id]
+        if uninstall is not None:
+            uninstall()
         self._native_revision += 1
+        self._native_sampled = (tuple(self._native_holds), self.non_native_retained_bytes)
         self._native_notify()
 
     def _native_changed(self):
         """Slice handoff / acknowledgement: same parents, new local revision."""
         self._native_revision += 1
+        self._native_sampled = (tuple(self._native_holds), self.non_native_retained_bytes)
         self._native_notify()
+
+    def _residual_change(self, mutate, undo):
+        """Apply one residual change; growth is proposed first and rolled back.
+
+        The complete next snapshot (same holds, new residual) is proposed to
+        the bound account before the grown state is observable; a rejection
+        restores the old state. A decrease is reported after it happened.
+        """
+        before = self.non_native_retained_bytes
+        mutate()
+        after = self.non_native_retained_bytes
+        if after == before:
+            return
+        if after > before and self._native_account is not None:
+            try:
+                self._native_account(self, self._native_snapshot(self._native_revision + 1, after))
+            except BaseException:
+                undo()
+                raise
+            self._native_revision += 1
+            self._native_sampled = (tuple(self._native_holds), after)
+            self._native_notify(report=False)
+            return
+        self._native_revision += 1
+        self._native_sampled = (tuple(self._native_holds), after)
+        self._native_notify()
+
+    def _native_sync(self):
+        """Report a residual change that took effect inside a provider (14
+        stream buffers) or a release, after it happened, at a step boundary."""
+        if self._native_account is None and self._native_wakeup is None:
+            return
+        key = (tuple(self._native_holds), self.non_native_retained_bytes)
+        if key != self._native_sampled:
+            self._native_revision += 1
+            self._native_sampled = key
+            self._native_notify()
+
+    def _set_hydration(self, size):
+        old = self._hydration_bytes
+        def mutate():
+            self._hydration_bytes = size
+        def undo():
+            self._hydration_bytes = old
+        self._residual_change(mutate, undo)
 
     def _native_notify(self, *, report=True):
         if report and self._native_account is not None:
-            self._native_account(self, self.native_holdings)
+            self._native_account(self, self._native_snapshot(self._native_revision, self._native_sampled[1]))
         if self._native_wakeup is not None:
             self._native_wakeup()
 
@@ -632,6 +727,12 @@ class _BaseReader:
         self._split = split
 
     def next_record(self) -> SourcePoll:
+        try:
+            return self._next_record()
+        finally:
+            self._native_sync()
+
+    def _next_record(self) -> SourcePoll:
         self._check_open()
         if self._chunk_detached or self._chunk_setup_pending:
             raise DataflowError('FENCED', 'Detached source cannot pull or write pending material')
@@ -668,7 +769,18 @@ class _BaseReader:
         self._pending = ()
         self._pending_record = None
         validate_source_control(self._snapshot, self._offset, self._next_sequence, advance=1)
-        result = self._advance()
+        before = self._pull_state()
+        if self._held_pull is not None:
+            # A row whose publication the owner account refused: reuse it with
+            # its post-pull position instead of pulling the source again.
+            result, after = self._held_pull
+            self._held_pull = None
+            self._restore_pull_state(after)
+        else:
+            result = self._advance()
+            if result is _native_hold_pending():
+                return SourcePoll('pending', None, 1)
+            after = self._pull_state()
         validate_source_control(self._snapshot, self._offset, self._next_sequence)
         if result is None:
             self._eoi = True
@@ -693,18 +805,43 @@ class _BaseReader:
                 self._literal_frame_call(admit_workspace, 2 * native + 512, self._services.bounds)
             record = Record(record_id, position, None, row, encoded_bytes, sequence, self._schema_ref,
                             material_refs=self._material_refs)
-        if self._snapshot.replay != "attempt_only":
-            # Keep one bounded in-flight row. Persist it only if a snapshot
-            # precedes its downstream acknowledgement, not on every seek read.
-            self._pending_record = record
-        self._next_sequence += 1
-        # Some immutable sources prove exhaustion from the sealed split alone.
-        # Do not require a post-checkpoint pull merely to discover that the last
-        # published row was already the end. Keep its pending replay reference
-        # until the normal downstream acknowledgement, even with EOI known.
-        if self._at_known_end():
-            self._eoi = True
+        previous = (self._pending_record, self._next_sequence, self._eoi)
+        def publish():
+            if self._snapshot.replay != "attempt_only":
+                # Keep one bounded in-flight row. Persist it only if a snapshot
+                # precedes its downstream acknowledgement, not on every seek read.
+                self._pending_record = record
+            self._next_sequence += 1
+            # Some immutable sources prove exhaustion from the sealed split alone.
+            # Do not require a post-checkpoint pull merely to discover that the last
+            # published row was already the end. Keep its pending replay reference
+            # until the normal downstream acknowledgement, even with EOI known.
+            if self._at_known_end():
+                self._eoi = True
+        def unpublish():
+            self._pending_record, self._next_sequence, self._eoi = previous
+        # Q3: the pending record is residual growth, proposed before exposure.
+        # A refusal restores the pre-pull cursor (a capture then re-reads this
+        # row) and keeps the pulled row for the next attempt.
+        try:
+            self._residual_change(publish, unpublish)
+        except BaseException:
+            self._restore_pull_state(before)
+            self._held_pull = (result, after)
+            raise
         return SourcePoll("record", record, 0)
+
+    _PULL_ATTRS = ('_offset', '_next_sequence', '_eoi', '_index', '_value', '_record_index',
+                   '_file_index', '_row_offset', '_fragment_id', '_spool_index', '_last_key',
+                   '_decoded_row_bytes', '_material_refs', '_schema_ref')
+
+    def _pull_state(self):
+        from copy import copy
+        return {name: copy(getattr(self, name)) for name in self._PULL_ATTRS if hasattr(self, name)}
+
+    def _restore_pull_state(self, state):
+        for name, value in state.items():
+            setattr(self, name, value)
 
     def _check_replayed(self, record):
         """A restored pending frame must be this split's original next record.
@@ -780,6 +917,7 @@ class _BaseReader:
             self._native_released()
         self._pending = tuple(ref for ref in self._pending
             if ref.media_type != "application/vnd.demiflow.source-pending.v3")
+        self._native_sync()
 
     def snapshot(self) -> SourceCursor:
         capture = capture_source_state(self, bounds=self._services.bounds)
@@ -819,8 +957,8 @@ class _BaseReader:
         if self._native_holds:
             # Cleanup finished: every original parent reference is released.
             self._native_holds.clear()
-            self._native_revision += 1
-            self._native_notify()
+            self._native_represented.clear()
+        self._native_sync()
         self._replay_pending.clear()
         self._pending = ()
         self._schema_ref = None
@@ -884,7 +1022,8 @@ class ItemsReader(_BaseReader):
                 raise DataflowError('INCOMPATIBLE_HISTORY' if restoring else 'INVALID_CONTRACT',
                                     'items cursor outside split range')
             self._literal_rows = LiteralRows(self._snapshot, reference, services=self._services,
-                start=self._index, end=self._end, frame_call=self._literal_frame_call)
+                start=self._index, end=self._end, frame_call=self._literal_frame_call,
+                retention=self._residual_change)
             self._rows = self._literal_rows
             return
         if isinstance(plan, ItemsSource):
@@ -1103,7 +1242,12 @@ class FileReader(_BaseReader):
         return self.buffered_bytes + self.pending_record_bytes
 
     def _hold_decode(self, size):
-        self._decode_hold = size
+        old = self._decode_hold
+        def mutate():
+            self._decode_hold = size
+        def undo():
+            self._decode_hold = old
+        self._residual_change(mutate, undo)
 
     def _format_io(self):
         from demiflow.execution.contracts.record_codec import resident_limit
@@ -1512,6 +1656,8 @@ class FileReader(_BaseReader):
             if self._iter is None:
                 self._open_file(skip=0)
             row = next(self._iter, _EOF)
+            if row is _native_hold_pending():
+                return row  # refused native hold: nothing advanced, retried
             if row is None:
                 raise DataflowError('INVALID_CONTRACT', 'File source produced a None row')
             if row is not _EOF:
@@ -1743,10 +1889,11 @@ class LanceReader(_BaseReader):
             self._schema_ref = self._schemas.put(parent.schema)
             # A new live parent is admitted (physical account or original
             # frame) before any reference to it is exposed or counted held.
-            self._native_parent_hold = self._native_add(parent, 'parent')
+            def install():
+                self._native_batch_hold = backing
+            self._native_parent_hold = self._native_add(parent, 'parent', represented=backing, install=install)
             self._batch_remainder, self._native_parent = item, parent
             self._batch_fetched = None
-            self._native_batch_hold = backing
         fragment, offset, batch = self._batch_remainder
         size = min(max_rows, batch.num_rows, 65536, window)
         piece = batch.slice(0, size)
@@ -1881,6 +2028,9 @@ class LanceReader(_BaseReader):
             index = 0
             for batch in _iter_vector(exact, batch_size=batch_rows):
                 for row in rows(batch, 0, index):
+                    if row is _native_hold_pending():
+                        yield 0, index, row
+                        continue
                     following = source_control_integer(index, 'Lance row_offset', advance=1)
                     yield 0, index, row
                     index = following
@@ -1889,6 +2039,9 @@ class LanceReader(_BaseReader):
             row_offset = 0
             for batch in scan_batches():
                 for row in rows(batch, 0, row_offset):
+                    if row is _native_hold_pending():
+                        yield 0, row_offset, row
+                        continue
                     following = source_control_integer(row_offset, 'Lance row_offset', advance=1)
                     yield 0, row_offset, row
                     row_offset = following
@@ -1903,6 +2056,9 @@ class LanceReader(_BaseReader):
             row_offset = 0
             for batch in scan_batches([fragment]):
                 for row in rows(batch, fragment_id, row_offset):
+                    if row is _native_hold_pending():
+                        yield fragment_id, row_offset, row
+                        continue
                     following = source_control_integer(row_offset, 'Lance row_offset', advance=1)
                     yield fragment_id, row_offset, row
                     row_offset = following
@@ -1914,6 +2070,8 @@ class LanceReader(_BaseReader):
         item = next(self._rows, None)
         if item is None:
             return None
+        if item[2] is _native_hold_pending():
+            return item[2]
         fragment_id, row_offset, row = item
         following = source_control_integer(row_offset, 'Lance row_offset', advance=1)
         position = {"version": self._version, "fragment_id": fragment_id, "row_offset": row_offset}
@@ -2454,6 +2612,7 @@ class PinnedKeyScan:
         self._replay = source_control_integer(reader._next_sequence, 'Pinned key replay sequence')
         self._pending = None
         self._current_parent = self._current_hold = None
+        self._probe_components = {}
         reader._pinned_scan = self
         self._scan = self._batches()
 
@@ -2471,7 +2630,6 @@ class PinnedKeyScan:
                     backing = batch.get_total_buffer_size()
                     if backing > self.reader._services.bounds.max_batch_bytes:
                         raise DataflowError('BUDGET_EXCEEDED', 'decoded key projection exceeds its batch window')
-                    self.reader._native_source_hold = self._previous_native_hold + backing
                     following = source_control_integer(offset, 'Lance row_offset', advance=batch.num_rows)
                     yield int(fragment.fragment_id), offset, batch
                     offset = following
@@ -2485,7 +2643,11 @@ class PinnedKeyScan:
         self._scan.close()
         hold, self._current_hold = self._current_hold, None
         self._pending = self._admitted = self._current_parent = None
-        self.reader._native_remove(hold)
+        components = self._probe_components
+        def uninstall():
+            components.pop(hold, None)
+            self.reader._native_source_hold = self._previous_native_hold + sum(components.values())
+        self.reader._native_remove(hold, uninstall)
         self.reader._native_pending = None
         self.reader._hydration_bytes = 0
         if self.reader._pinned_scan is self:
@@ -2553,8 +2715,19 @@ class PinnedKeyScan:
             self.reader._schema_ref = self.reader._schemas.put(batch.select(self.columns).schema)
             # The scanner workspace was admitted above; the live parent is now
             # proposed as a hold before any projection or probe slice exists.
-            hold = self.reader._native_add(batch, 'probe', admitted=True)
-            self.reader._native_remove(self._current_hold)
+            backing = batch.get_total_buffer_size()
+            components = self._probe_components
+            def install_new():
+                components['pending'] = backing
+                self.reader._native_source_hold = self._previous_native_hold + sum(components.values())
+            hold = self.reader._native_add(batch, 'probe', represented=backing, install=install_new,
+                                           admitted=True)
+            components[hold] = components.pop('pending')
+            old = self._current_hold
+            def uninstall():
+                components.pop(old, None)
+                self.reader._native_source_hold = self._previous_native_hold + sum(components.values())
+            self.reader._native_remove(old, uninstall)
             self._current_parent, self._current_hold = batch, hold
             self._pending = (frag, start, batch, 0)
             new = frag, start, self._projection(batch)
@@ -2651,7 +2824,7 @@ class PinnedKeyScan:
                                      reader._services)
                 # The hydrated table is live temporary source holding until its
                 # rows were handed over; it is published as hydration_bytes.
-                reader._hydration_bytes = table.get_total_buffer_size()
+                reader._set_hydration(table.get_total_buffer_size())
                 reader._schema_ref = reader._schemas.put(table.schema)
                 ordinal = 0
                 for batch in table.to_batches():
@@ -2671,10 +2844,10 @@ class PinnedKeyScan:
                         yield box.pop()
                         ordinal += 1
                 table = batch = None
-                reader._hydration_bytes = 0
+                reader._set_hydration(0)
         finally:
             # Exit (or close) of this generator ends every temporary hydration.
-            reader._hydration_bytes = 0
+            reader._set_hydration(0)
 
 def _take_pinned(dataset, columns, row_ids, services):
     services.check_stop()

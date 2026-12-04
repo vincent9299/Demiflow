@@ -13,6 +13,11 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.sources import snapshots as source
 from demiflow.execution.sources.source_readers import capture_source_state, persist_source_state
 from test_module_05_native_followthrough import fixture, collect
+from test_module_05_native_residual import snapshot16_double  # noqa: F401
+
+# Q3: until 16 commits the required non_native_retained_bytes, every snapshot
+# here uses the test-only double of the frozen 16 value (module evidence only).
+pytestmark = pytest.mark.usefixtures('snapshot16_double')
 
 _SOURCE_OPENINGS = []
 
