@@ -265,6 +265,11 @@ def test_real_dataset_literal_original_ack_gc_and_resume(tmp_path,monkeypatch):
             with RunContext.start(tmp_path/'run',limits=limits) as run:
                 reference=run.ref
                 data.from_items(rows).take_all(max_rows=1_000_000, max_bytes=1024**3)
+    # RunContext may finish the original quarantined close after the action's
+    # first close returns. Read the actual final owner after that run drain;
+    # a cached early observation is not the physical GC completion result.
+    assert first['execution']._control_physically_closed
+    first['gc'] = getattr(first['execution'], '_published_gc', None)
     assert boundary and first['gc']['blocked'] is None and first['gc']['removed']>=1
     assert not first['execution']._store.inspect(first['orphan'])
     assert all(first['execution']._store.inspect(ref) for ref in first['refs'])
