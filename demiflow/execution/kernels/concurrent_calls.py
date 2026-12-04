@@ -197,7 +197,9 @@ class _CallHoldings:
                     changed.append((record, remove))
             count = len(self.roots) - bool(old) + bool(records)
             size = self.index.size + 256 * count if count else 0
-            if size > self.limit and not actual_output:
+            # A producer can already have violated its bound. Retiring an
+            # actual root must still be allowed while other roots exceed it.
+            if records and size > self.limit and not actual_output:
                 raise DataflowError('BUDGET_EXCEEDED', 'Invocation native holdings exceed original physical window')
         except BaseException:
             for record, remove in reversed(changed):

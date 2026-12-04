@@ -96,3 +96,23 @@ def test_timeout_keeps_real_input_and_restore_checks_all_roots_before_adoption()
         release.set();calls.close(timeout=2)
         assert calls.retained_bytes==0
     finally:release.set();calls.close(timeout=2)
+
+
+def test_returned_oversize_output_remains_charged_until_its_real_owner_closes():
+    bounds = make_bounds(max_resident_bytes=4 << 20)
+    block, rows = native_rows(bounds)
+    small = rec({'body': 'small'})
+    admitted = _CallHoldings(bounds, bounds.max_resident_bytes)
+    admitted.replace(('input',0),(small,))
+    calls = ConcurrentCalls(1,check_stop=lambda:None,bounds=bounds,resident_limit=admitted.size)
+    try:
+        list(calls.submit(lambda _: iter((rows[0],)),scope=lambda _:'a'*64,input=small))
+        with pytest.raises(DataflowError, match='Actual invocation output'):
+            list(calls.poll(wait_for=True))
+        assert calls.retained_bytes > calls._holdings.limit
+        assert calls._holdings.roots[('producer',0)][0] is rows[0]
+        assert calls._holdings.index.backing_bytes > 0
+        calls.close(timeout=2)
+        assert calls.retained_bytes == 0
+    finally:
+        calls.close(timeout=2)
