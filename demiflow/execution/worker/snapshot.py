@@ -118,9 +118,8 @@ class FrozenTerminalOutputs:
 
     @property
     def retained_bytes(self):
-        charge = self.blocks.retained_bytes
-        if self.native_workspace is not None:
-            charge = self.native_workspace.non_native_bytes(self.blocks, charge)
+        charge = (self.blocks.retained_bytes if self.native_workspace is None else
+                  self.native_workspace.provider_extra_bytes(self.blocks))
         return charge + self.metadata_bytes
 
     def close(self):
@@ -366,6 +365,9 @@ class SnapshotHandle:
 
     def frame_call(self, function, *args, retained=0, _frame_retained=0, **kwargs):
         self.check_deadline()
+        if self.workspace is not None:
+            from .frame_workspace import original_growth_peak
+            args, _frame_retained = original_growth_peak(function, args, _frame_retained)
         return function(*args, resident_bytes=stage_resident_bytes(self.services.assignment),
                         retained=self.retained_bytes + self.retained_control_bytes + retained + max(0, _frame_retained)
                         + (1024 if self.save_roots else 0), **kwargs)
@@ -509,7 +511,7 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
 
 def persist_work_completion(runner, capture):
     """Save only its frozen state; retries cannot reenter a user snapshot hook."""
-    from demiflow.execution.contracts.dataflow import WorkCompletion, WORK_COMPLETION_SCHEMA_V4, WORK_COMPLETION_MEDIA
+    from demiflow.execution.contracts.dataflow import WorkCompletion, WORK_COMPLETION_SCHEMA_V5, WORK_COMPLETION_MEDIA
     from demiflow.execution.contracts.dataflow_codec import encode_wire
     from demiflow.execution.contracts.checkpoint import cursor_json
     from demiflow.execution.contracts.record_codec import metadata_bytes
@@ -580,7 +582,7 @@ def persist_work_completion(runner, capture):
             store=store, bounds=bounds)
     from .terminal_stop import terminal_stop_for_completion, validate_terminal_completion, completion_satisfactions
     terminal_stop = terminal_stop_for_completion(runner, capture.reason)
-    completion = WorkCompletion(schema=WORK_COMPLETION_SCHEMA_V4, run_id=assignment.run_id,
+    completion = WorkCompletion(schema=WORK_COMPLETION_SCHEMA_V5, run_id=assignment.run_id,
         action_id=assignment.action_id, attempt=assignment.attempt, fence=assignment.fence, plan_id=assignment.plan_id,
         plan_revision=assignment.plan_revision, stage_id=work.stage_id, partition_id=work.partition_id,
         work_id=work.work_id, participant_id=compute_participant_id(work.stage_id, work.partition_id),
@@ -933,8 +935,8 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     from demiflow.execution.contracts.control_memory import owned_control_memory
     usage_retained = owned_control_memory(source_usage, maximum=bounds.max_resident_bytes,
                                          unique=True, retained_only=True)
-    retained = (context_bytes + usage_retained + prepared_sink_bytes + sum(len(raw) for raw in images.values()) + len(frontier) + e._frame_workspace.non_native_bytes(terminal, terminal.retained_bytes)
-                + sum(e._frame_workspace.non_native_bytes(value, value.retained_bytes) for _, value in finite)
+    retained = (context_bytes + usage_retained + prepared_sink_bytes + sum(len(raw) for raw in images.values()) + len(frontier) + e._frame_workspace.provider_extra_bytes(terminal)
+                + sum(e._frame_workspace.provider_extra_bytes(value) for _, value in finite)
                 + sum(value.retained_bytes for value in sources) + sum(gap.retained_bytes for gap in gaps)
                 + sum(value.retained_bytes for value in (chunk_input, chunk_output, chunk_retained) if value is not None)
                 + metadata_bytes(dict(inputs=inputs, outputs=outputs, prefix=prefix, pending_inputs=pending_inputs, finite_gaps=finite_gaps,
@@ -1270,3 +1272,18 @@ class CheckpointSaver:
                     or self._pending is not None or self._running is not None):
                 raise DataflowError('FENCED', 'Checkpoint completion still has an original live saver')
             self._completed = None
+
+
+def capture_extra_bytes(capture, workspace):
+    """Only14's complete owner is in the native account; local capture shells
+    and11's explicit descriptor-only gap projection remain separate charges.
+    """
+    from demiflow.execution.storage.block_capture import FrozenRecordBlocks
+    from demiflow.execution.exchange.gap_capture import GapCapture
+    from .chunk_snapshot import CapturedChunkInput, CapturedChunkOutput, CapturedSourceRetained
+    if isinstance(capture, FrozenRecordBlocks):
+        return workspace.provider_extra_bytes(capture)
+    if isinstance(capture, (GapCapture, CapturedChunkInput, CapturedChunkOutput,
+                            CapturedSourceRetained, FrozenTerminalOutputs, _CompletionTerminalCapture)):
+        return capture.retained_bytes
+    raise DataflowError('INVALID_CONTRACT', 'Unknown original capture holding projection')

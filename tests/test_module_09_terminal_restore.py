@@ -57,10 +57,20 @@ def terminal_owner(store, *, chunked=False, mutation=None):
     runner._checkpoint_window = None
     runner._checkpoint_metadata_bytes = runner._wake_generation = 0
     runner._condition, runner._queue = threading.Condition(), deque()
-    runner._peer = NS(retained_bytes=0)
+    from demiflow.execution.contracts.buffer_layout import NativeHoldingSnapshot
+    class EmptyPeer:
+        """Test-only closed Q3 owner: no transport bodies in this restore fixture."""
+        retained_bytes = 0
+    runner._peer = EmptyPeer()
+    runner.e._frame_workspace.account_native(runner._peer, NativeHoldingSnapshot(0, (),
+        non_native_retained_bytes=0), bounds=limits)
     runner._terminal_blocks = TerminalBlocks(runner.services, work.partition_id,
         budget={'schema': TERMINAL_WORKSPACE, 'resident_bytes': limits.max_resident_bytes},
         frame_call=runner._frame_call)
+    from functools import partial
+    runner._terminal_blocks.bind_frame_accounting(runner._frame_call, metadata_accounted=True)
+    runner._terminal_blocks.bind_native_accounting(partial(runner.e._frame_workspace.account_native,
+        bounds=limits), bounds=limits)
     return runner, ref, manifest
 
 

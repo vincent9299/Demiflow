@@ -72,7 +72,7 @@ class ChunkOutput:
         from demiflow.execution.contracts.dataflow_codec import _project_payload
         result = self._holding.physical_size if self.records else 0
         if self._blocks is not None:
-            result += self.runner.e._frame_workspace.non_native_bytes(self._blocks, self._blocks.retained_bytes)
+            result += self.runner.e._frame_workspace.provider_extra_bytes(self._blocks)
         if self._sealed is not None:
             root = self._sealed['root_ref']
             result += metadata_bytes(_project_payload(root, type(root).__name__, bounds=self.runner.bounds)) + 256
@@ -286,6 +286,11 @@ def capture_chunk_completion(runner, *, reason):
         if not runner._whole_drained():
             raise DataflowError('CAPACITY_PENDING', 'Chunk still owns input, callbacks or uncollected results')
         runner._inputs_sealed = True
+    from demiflow.execution.contracts.record_codec import admit_workspace
+    # This is the same pre-business proof consumed by03/04, not a sample of
+    # the smaller completion produced by this particular invocation.
+    proof = runner.e._completion_format
+    runner._frame_call(admit_workspace, proof.peak_bytes, runner.bounds)
     assignment, output = runner.e.assignment, runner._chunk_output
     terminal = runner._terminal_spec is not None
     if output is None and not terminal:
@@ -296,7 +301,7 @@ def capture_chunk_completion(runner, *, reason):
     channels = {} if terminal else {output.spec.channel_id: output.seal()}
     sinks = runner._terminal_manifests(final=False, retained=(work.chunk,)) if terminal else {}
     lease = assignment.lease
-    completion = WorkCompletion(schema='demiflow.work_completion.v4', run_id=assignment.run_id,
+    completion = WorkCompletion(schema='demiflow.work_completion.v5', run_id=assignment.run_id,
         action_id=assignment.action_id, attempt=assignment.attempt, fence=assignment.fence,
         plan_id=assignment.plan_id, plan_revision=assignment.plan_revision, stage_id=work.stage_id,
         partition_id=work.partition_id, work_id=work.work_id,
@@ -314,7 +319,7 @@ def capture_chunk_completion(runner, *, reason):
                                 unique=True, retained_only=True)
     runner._frame_call(admit_workspace, 4 * held, runner.bounds)
     raw = encode_wire(completion, type_name='WorkCompletion', bounds=runner.bounds)
-    if len(raw) > policy.max_chunk_metadata_bytes:
+    if len(raw) > min(policy.max_chunk_metadata_bytes, proof.encoded_bytes):
         raise DataflowError('BUDGET_EXCEEDED', 'Chunk completion exceeds its original metadata proof')
     owner = identity(['work-completion-owner-v1', assignment.run_id, assignment.action_id,
                       lease.allocation_id, lease.boot_id, work.work_id, epoch])

@@ -37,7 +37,7 @@ def test_same_complete_graph_proves_all_stage_members_and_refuses_unknown_before
             assert limits['boundary_ref'].count == 1
             assert limits['effects'].count == 0
             assert limits['source_window_usage'].count == (2 if work.source_split_ids else 0)
-            assert proof == work_completion_format_bound(limits, schema='demiflow.work_completion.v4')
+            assert proof == work_completion_format_bound(limits, schema='demiflow.work_completion.v5')
             assert proof.peak_bytes > proof.decoded_resident_bytes > proof.encoded_bytes
             with pytest.raises(DataflowError, match='RESOURCE_INFEASIBLE'):
                 admit_work_completion(g, p, stage=stage, work=work, memory_bytes=proof.peak_bytes-1)
@@ -85,7 +85,7 @@ def test_source_cursor_does_not_replace_the_original_stop_boundary_proof():
     limits = _member_limits(graph,stages=(stage,),exchanges=(),sources=(source,),splits=(split,),
         bounds=services.bounds,stage=stage,partition='p',snapshot=boundary)
     assert limits['sources'].count == limits['work_satisfactions'].count == 1
-    assert work_completion_format_bound(limits, schema='demiflow.work_completion.v4') is not None
+    assert work_completion_format_bound(limits, schema='demiflow.work_completion.v5') is not None
     # A missing boundary cannot be repaired using the unrelated SourceSnapshot.
     assert _member_limits(graph,stages=(stage,),exchanges=(),sources=(source,),splits=(split,),
         bounds=services.bounds,stage=stage,partition='p',snapshot=None) is None

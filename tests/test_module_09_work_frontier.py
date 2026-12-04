@@ -90,7 +90,7 @@ def test_real03_authorizes_real09_report_and09_installs_same_original_proof():
         kernel=e._node_specs[occurrence].kernel),),edges=(edge,),sources=(),terminals=())
     e._event=lambda kind,*,payload,work_binding:NS(kind=kind,payload=payload,
         allocation_id=e.assignment.lease.allocation_id,boot_id=e.assignment.lease.boot_id,
-        assignment_epoch=epoch)
+        assignment_epoch=epoch,work_id=work.work_id,run_id=e.assignment.run_id)
     reserve=[];sent=[]
     def send(command):
         sent.append(command);e.receive(command)
@@ -98,6 +98,7 @@ def test_real03_authorizes_real09_report_and09_installs_same_original_proof():
     driver=NS(_bounds=r.bounds,_graph=e._graph,
         _physical=NS(stages=e.assignment.stages,exchanges=(),plan_revision=e.assignment.plan_revision),
         _phase_work_assignments={work.work_id:(e.assignment.lease.allocation_id,e.assignment.lease.boot_id,epoch)},
+        _started_works={work.work_id},_terminal_frontier_requests={},
         _work_satisfactions={},_control_residency=NS(reserve_retained=lambda *a,**k:reserve.append(a)),
         _run_id=lambda:e.assignment.run_id,_cancelled=False,_publication_stopping=False,_state='running')
     publish_frontiers(r)

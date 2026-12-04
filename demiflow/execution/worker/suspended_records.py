@@ -96,13 +96,13 @@ class SuspendedNative:
         if incoming and self.workspace is not None:
             self.revision += 1
             exceeded = self.workspace.account_native(self, NativeHoldingSnapshot(self.revision,
-                tuple((str(key), facts) for key, facts in (self.values | incoming).items())),
+                tuple((str(key), facts) for key, facts in (self.values | incoming).items()), non_native_retained_bytes=0),
                 bounds=self.bounds, actual=True)
         self.values = incoming
         if self.workspace is not None:
             self.revision += 1
             self.workspace.account_native(self, NativeHoldingSnapshot(self.revision,
-                tuple((str(key), facts) for key, facts in self.values.items())),
+                tuple((str(key), facts) for key, facts in self.values.items()), non_native_retained_bytes=0),
                 bounds=self.bounds, actual=True)
         if exceeded:
             raise DataflowError('BUDGET_EXCEEDED', 'Actual suspended native output exceeds original physical window')

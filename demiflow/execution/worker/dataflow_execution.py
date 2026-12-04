@@ -374,7 +374,7 @@ class DataflowWorkerExecutor:
                 self._prepare_execution_slots(assignment, graph)
                 self._prepare_transport(assignment)
                 from ..hosts.managed_http_child import bind_instance_processes
-                self._process_owner = bind_instance_processes(assignment=assignment,
+                self._process_owner = bind_instance_processes(assignment=assignment, graph=graph,
                     constants=self._instance_services.constants, journal=self._instance_services.journal,
                     check_stop=self._instance_services.check_stop, file_slots=self._instance_store.file_slots,
                     control_memory=self._frame_workspace.hold_child_control)
@@ -1016,11 +1016,15 @@ class DataflowWorkerExecutor:
             self._physical_composition, stage_id=work.stage_id)
         parent = self._instance_services
         self._completion_limits = self._completion_format = None
+        stage = next(value for value in self._physical.stages if value.stage_id == work.stage_id)
         if work.chunk is None:
             from .completion_budget import admit_work_completion
-            stage = next(value for value in self._physical.stages if value.stage_id == work.stage_id)
             self._completion_limits, self._completion_format = admit_work_completion(
                 self._graph, self._physical, stage=stage, work=work, memory_bytes=self._frame_workspace.business_limit)
+        else:
+            from .checkpoint_budget import admit_chunk_completion
+            self._completion_format = admit_chunk_completion(self._graph, self._physical,
+                stage=stage, memory_bytes=self._frame_workspace.business_limit)
         diagnostics = getattr(parent, 'diagnostics', None)
         if diagnostics is not None:
             diagnostics.buffer.bind_epoch(epoch)

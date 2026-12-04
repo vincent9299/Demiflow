@@ -22,7 +22,8 @@ def test_partial_source_acquisition_keeps_failed_borrow_and_closes_independent_h
         runner.services = NS(work=source)
         executor = runner.e
         executor.assignment = NS(lease=NS(allocation_id='source', boot_id='source-boot',
-            stage_id=source.stage_id, partition_ids=(source.partition_id,)))
+            stage_id=source.stage_id, partition_ids=(source.partition_id,)),
+            stages=(NS(stage_id=source.stage_id, partitions=(source.partition_id,)),))
         executor._physical = NS(chunk_policies={reader.policy.domain_id: reader.policy})
         chunks = []
         for _ in range(3):
@@ -125,7 +126,7 @@ def test_output_parent_retains_real_scratch_prefix_until_failed_close_retries(tm
         row = record({'id': 1}, port._bounds)
         encoded = encode_frame(row, port._bounds)
         blocks.append(row, encoded)
-        runner = NS(bounds=port._bounds)
+        runner = NS(bounds=port._bounds, e=NS())
         output = NS(_closed=False, _sealed=None, _blocks=blocks, _held=0,
                     rows=blocks.rows, bytes=blocks.bytes, records=(),
                     max_frame_bytes=port._bounds.max_batch_bytes, runner=runner)

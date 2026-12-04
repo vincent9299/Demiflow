@@ -1282,14 +1282,14 @@ class ChunkSnapshotOverhead:
 
 
 def _whole_capture_component(graph, stages, stage, *, exchanges, sources, splits,
-                             policy, bounds, snapshot):
+                             policy, bounds, snapshot, chunk_policies=None):
     """Original whole-member grammar, without another global cut or grant."""
     from .completion_budget import _member_limits
     from demiflow.execution.contracts.completion_bounds import work_completion_format_bound
     from demiflow.execution.contracts.record_codec import _json_shape
     proofs = [work_completion_format_bound(_member_limits(graph, stages=stages,
         exchanges=exchanges, sources=sources, splits=splits, bounds=bounds, stage=stage,
-        partition=partition, policy=policy, snapshot=snapshot), schema='demiflow.work_completion.v4')
+        partition=partition, policy=policy, snapshot=snapshot, chunk_policies=chunk_policies), schema='demiflow.work_completion.v5')
         for partition in stage.partitions]
     if snapshot is None or any(proof is None for proof in proofs):
         return None
@@ -1373,7 +1373,7 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
                         for split in splits)))
             if domain_format is None:
                 return None
-            domain_frame, domain_body, domain_codec, _ = domain_format
+            domain_frame, domain_body, domain_codec, domain_layout = domain_format
             stage_rows = {stage.stage_id: windows[stage.stage_id].admission_units * max(
                 entry.terminal_rows + sum(item.rows for item in entry.outputs)
                 for entry in windows[stage.stage_id].entries.values()) for stage in local_stages}
@@ -1389,30 +1389,29 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
             if input_bytes > cp.max_input_bytes:
                 return None
             transfers = [checkpoint_transfer_metadata_bound(spec=spec, store_id=policy.store_id,
-                row_count=max(row_totals)) for spec in exchanges
+                row_count=max(row_totals), layout_bytes=max(row_totals) * domain_layout.encoded_bytes,
+                layout_memory=max(row_totals) * domain_layout.metadata_bytes) for spec in exchanges
                 if edges[spec.edge_id].producer in cp.occurrences]
             if not transfers or any(value is None for value in transfers):
                 return None
-            # Every new completion carries the v4 array, including []. Each
-            # possible local authorization contains two projections of the
-            # same complete boundary plus closed identities/ports. Use the
-            # original passive boundary proof, never a live sample or cursor.
-            satisfaction_count = sum(node.kernel.kind in ('LimitOp', 'take') for node in graph.nodes)
-            satisfaction_bytes, satisfaction_memory = 2, 64
-            if satisfaction_count:
-                snapshots = work_snapshot_bounds(graph, stages, exchanges=exchanges, splits=splits,
-                    policy=policy, bounds=bounds, chunk_policies=policies, sources=sources)
-                if snapshots is None or any(stage.stage_id not in snapshots for stage in local_stages):
-                    return None
-                local_wire = max(snapshots[stage.stage_id].local_bytes for stage in local_stages)
-                local_memory = max(snapshots[stage.stage_id].local_memory for stage in local_stages)
-                satisfaction_bytes += satisfaction_count * (8193 + 2 * local_wire)
-                satisfaction_memory += satisfaction_count * (16384 + 4 * local_memory)
+            # Include each possible target's full v2/v3 provenance grammar,
+            # including downstream origins and every original consumer edge.
+            from .completion_budget import satisfaction_member_limit
+            satisfaction_limits = [satisfaction_member_limit(graph, stages=stages,
+                exchanges=exchanges, sources=sources, splits=splits, bounds=bounds,
+                stage=stage, policy=policy, chunk_policies=policies) for stage in local_stages]
+            if any(value is None for value in satisfaction_limits):
+                return None
+            satisfaction_bytes = max(2 + value.count * (value.encoded_bytes + 1) for value in satisfaction_limits)
+            satisfaction_memory = max(64 + value.count * (2048 * value.nodes + 8 * value.encoded_bytes)
+                                      for value in satisfaction_limits)
             metadata = chunk_metadata_bounds(cp, source_cursor_bytes=max(value[0] for value in source_bounds),
-                transfer_bytes=max(value[0] for value in transfers), input_refs=1, channels=1,
-                buffers=0, effects=0, sinks=1, bounds=bounds,
+                transfer_bytes=max(value[0] for value in transfers),
+                input_refs=max(1, max(sum(edges[spec.edge_id].consumer in stage.occurrences for spec in exchanges) for stage in local_stages)),
+                channels=max(sum(edges[spec.edge_id].producer in stage.occurrences for spec in exchanges) for stage in local_stages),
+                buffers=0, effects=0, sinks=max(sum(node.kind == 'terminal' and node.occurrence_id in stage.occurrences for node in graph.nodes) for stage in local_stages), bounds=bounds,
                 source_cursor_memory=max(source_memory), transfer_memory=max(value[1] for value in transfers),
-                completion_schema='demiflow.work_completion.v4',
+                completion_schema='demiflow.work_completion.v5',
                 work_satisfactions_bytes=satisfaction_bytes, work_satisfactions_memory=satisfaction_memory)
             if metadata is None:
                 return None
@@ -1452,7 +1451,7 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
             return None
         whole = {stage.stage_id: _whole_capture_component(graph, stages, stage,
             exchanges=exchanges, sources=sources, splits=splits, policy=policy, bounds=bounds,
-            snapshot=snapshots.get(stage.stage_id)) for stage in outside}
+            snapshot=snapshots.get(stage.stage_id), chunk_policies=policies) for stage in outside}
         composed = compose_capture_metadata_bounds(components, whole_units=whole, bounds=bounds)
         if composed is None:
             return None
@@ -1494,3 +1493,103 @@ from .completion_budget import work_completion_member_limits, admit_work_complet
 # Public original owner query used by 04; implementation is beside its actual
 # Worker binding consumer, not duplicated in the compiler.
 from .physical_composition import physical_instance_overhead
+
+
+def chunk_completion_bound(graph, physical, *, stage):
+    """Public pure v5 chunk handoff proof, including full codec coexistence.
+
+    Invalid identities are errors; an unavailable owner format is None. The
+    source-head work remains a whole completion. Independent chunk kernels
+    have no persisted operator images/effects; unsupported state has no proof.
+    """
+    from ..contracts.dataflow import DataflowGraph, PhysicalDataflow, StageSpec
+    from ..contracts.dataflow_errors import DataflowError
+    from ..contracts.completion_bounds import CompletionFormatBound
+    from ..contracts.chunk_bounds import chunk_metadata_bounds
+    from ..sources.chunk_metadata import source_chunk_metadata_bounds, source_control_memory_bound
+    from ..exchange.gap_capture import checkpoint_transfer_metadata_bound
+    from .completion_budget import satisfaction_member_limit
+    if (type(graph) is not DataflowGraph or type(physical) is not PhysicalDataflow or type(stage) is not StageSpec
+            or stage not in physical.stages or graph.dag_id != physical.dag_id):
+        raise DataflowError('FENCED', 'Chunk completion requires its exact sealed graph and stage')
+    policies = _chunk_policies(graph, physical.stages, physical.exchanges, physical.splits,
+        bounds=physical.bounds, chunk_policy=None, chunk_policies=physical.chunk_policies)
+    if policies is None:
+        raise DataflowError('INVALID_CONTRACT', 'Chunk completion has malformed original domain membership')
+    matches = [cp for cp in policies.values() if set(stage.occurrences) <= set(cp.occurrences)]
+    if len(matches) != 1:
+        raise DataflowError('FENCED', 'Chunk completion stage has no unique original domain')
+    cp, bounds = matches[0], physical.bounds
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    if any(occ not in nodes for occ in stage.occurrences):
+        raise DataflowError('FENCED', 'Chunk completion stage changed original occurrences')
+    local = [nodes[occ] for occ in stage.occurrences]
+    if any(node.kind == 'source' or node.kernel.state != 'none' or node.kernel.effect != 'pure'
+           for node in local if node.kind != 'terminal'):
+        return None
+    sources = {source.source_id: source for source in physical.sources}
+    splits = [split for split in physical.splits if split.split_id in cp.source_split_ids]
+    if len(splits) != len(cp.source_split_ids) or any(split.source_id not in sources for split in splits):
+        raise DataflowError('FENCED', 'Chunk completion changed original source membership')
+    cursors = [source_chunk_metadata_bounds(sources[s.source_id], s, bounds=bounds) for s in splits]
+    memory = [source_control_memory_bound(sources[s.source_id], s, bounds=bounds) for s in splits]
+    if not cursors or any(value is None for value in (*cursors, *memory)):
+        return None
+    edges = {edge.edge_id: edge for edge in graph.edges}
+    if any(spec.edge_id not in edges for spec in physical.exchanges):
+        raise DataflowError('FENCED', 'Chunk completion has a foreign exchange')
+    specs = [spec for spec in physical.exchanges if edges[spec.edge_id].producer in cp.occurrences]
+    windows = checkpoint_work_windows(graph, physical.stages, exchanges=physical.exchanges,
+        splits=physical.splits, sources=physical.sources, policy=physical.policy, bounds=bounds,
+        chunk_policies=policies)
+    if windows is None or stage.stage_id not in windows:
+        return None
+    row_limit = max([cp.max_rows, *(windows[s.stage_id].admission_units * max(
+        (entry.terminal_rows + sum(out.rows for out in entry.outputs) for entry in windows[s.stage_id].entries.values()), default=0)
+        for s in physical.stages if set(s.occurrences) <= set(cp.occurrences))])
+    row_format = checkpoint_row_format_bound(graph, exchanges=physical.exchanges,
+        sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=bounds)
+    if row_format is None:
+        return None
+    layout = row_format[3]
+    transfers = [checkpoint_transfer_metadata_bound(spec=spec, store_id=physical.policy.store_id,
+        row_count=row_limit, layout_bytes=row_limit * layout.encoded_bytes,
+        layout_memory=row_limit * layout.metadata_bytes) for spec in specs]
+    if not transfers or any(value is None for value in transfers):
+        return None
+    satisfaction = satisfaction_member_limit(graph, stages=physical.stages, exchanges=physical.exchanges,
+        sources=physical.sources, splits=physical.splits, bounds=bounds, stage=stage,
+        policy=physical.policy, chunk_policies=policies)
+    if satisfaction is None:
+        return None
+    sat_wire = 2 + satisfaction.count * (satisfaction.encoded_bytes + 1)
+    sat_memory = 64 + satisfaction.count * (2048 * satisfaction.nodes + 8 * satisfaction.encoded_bytes)
+    inputs = [spec for spec in specs if edges[spec.edge_id].consumer in stage.occurrences]
+    outputs = [spec for spec in specs if edges[spec.edge_id].producer in stage.occurrences]
+    metadata = chunk_metadata_bounds(cp, source_cursor_bytes=max(value[0] for value in cursors),
+        source_cursor_memory=max(memory), transfer_bytes=max(value[0] for value in transfers),
+        transfer_memory=max(value[1] for value in transfers), input_refs=max(1, len(inputs)),
+        channels=len(outputs), buffers=0, effects=0, sinks=sum(node.kind == 'terminal' for node in local),
+        source_window_grants=0, bounds=bounds, completion_schema='demiflow.work_completion.v5',
+        work_satisfactions_bytes=sat_wire, work_satisfactions_memory=sat_memory)
+    if metadata is None:
+        return None
+    encoded, resident = metadata['work_completion'], metadata['work_completion_memory']
+    # Same real codec layers as16's whole proof: DTO/projection/validation/
+    # parse/freeze/traversal and four simultaneous encoded representations.
+    peak = 6 * resident + 4 * encoded
+    if peak >= 2**63:
+        return None
+    return CompletionFormatBound(encoded, resident, peak, peak)
+
+
+def admit_chunk_completion(graph, physical, *, stage, memory_bytes):
+    """Validate the same public proof before work opens any real business IO."""
+    from ..contracts.dataflow_errors import DataflowError
+    proof = chunk_completion_bound(graph, physical, stage=stage)
+    if proof is None:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk completion has no complete original member proof')
+    if (proof.encoded_bytes > min(physical.bounds.max_control_bytes, physical.bounds.max_state_bytes)
+            or proof.peak_bytes > min(memory_bytes, physical.bounds.max_resident_bytes)):
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Chunk completion cannot fit its original control and physical workspace')
+    return proof

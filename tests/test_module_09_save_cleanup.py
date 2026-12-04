@@ -87,7 +87,14 @@ def test_failed_temporary_close_retains_original_handle_memory_and_real_scratch(
             allow_close.set()
             handle.close_roots()
             assert not handle.save_roots and dependencies == ['original-capture']
-            assert files[0].fd is None and workspace.query() == before
+            assert files[0].fd is None
+            # The test itself still holds the closed writer and its residual
+            # metadata. Q3 releases it only after this last real reference.
+            assert workspace.query() < before
+            writers.clear()
+            import gc
+            gc.collect()
+            assert workspace.query() == before
             # A successful independent close was never retried.
             if failed_owner == 'iterator':
                 assert calls.count('writer') == 1

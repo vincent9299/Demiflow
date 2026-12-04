@@ -454,7 +454,7 @@ class _SpoolHolding:
         values = self.blocks if blocks is None else blocks
         snapshot = NativeHoldingSnapshot(self.native_revision + 1, tuple(
             ('block-' + str(key), buffer_block_holding_facts(block))
-            for key, (block, _) in values.items()))
+            for key, (block, _) in values.items()), non_native_retained_bytes=0)
         exceeded = self.native_workspace.account_native(self, snapshot, bounds=self.bounds, actual=actual)
         self.native_revision += 1
         return exceeded

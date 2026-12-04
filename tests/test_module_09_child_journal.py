@@ -46,7 +46,7 @@ def client(*, maximum=8):
         return NS(operation_id=event.operation_id, status='ok', payload=result)
     root = WorkerJournalClient(transport=NS(request=request), lease=lease, bounds=bounds, action_id='action')
     root._grant_doc = dict(run_id='run', attempt=1, fence='fence', scope_id='scope')
-    root._grant_assignment = NS(stages=(NS(stage_id=lease.stage_id, occurrences=('c'*64,)),))
+    root._grant_assignment = NS(stages=(make('StageSpec',stage_id=lease.stage_id,partitions=lease.partition_ids,occurrences=('c'*64,)),))
     work = PartitionWork('demiflow.partition_work.v1', 'a'*64, lease.stage_id, lease.partition_ids[0], (), ())
     view = root.bind_work(work, assignment_epoch=1)
     return root, view, work, events, failures

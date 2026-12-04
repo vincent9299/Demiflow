@@ -138,7 +138,8 @@ def test_source_already_accepted_material_is_saved_by_its_actual_publisher(tmp_p
         runner.services = NS(work=source)
         e = runner.e
         e.assignment = NS(lease=NS(allocation_id='source', boot_id='source-boot',
-                                   stage_id=source.stage_id, partition_ids=(source.partition_id,)))
+                                   stage_id='original-birth-stage', partition_ids=('birth-partition',)),
+                          stages=(NS(stage_id=source.stage_id, partitions=(source.partition_id,)),))
         e._physical = NS(chunk_policies={reader.policy.domain_id: reader.policy},
                          checkpoint_storage_bytes=reader.services.bounds.max_spill_bytes)
         advance_source_chunk(runner, reader.split.source_id, reader.split.split_id,
@@ -190,7 +191,7 @@ def test_partial_output_snapshot_keeps_only_the_fixed_original_prefix(tmp_path):
         from test_runtime_v3_x import make_bounds
         bounds = make_bounds()
         rows = tuple(clone_record(record({'id': i}, bounds), sequence=i) for i in range(3))
-        runner = NS(bounds=bounds, services=NS(work=NS(partition_id='p')))
+        runner = NS(bounds=bounds, services=NS(work=NS(partition_id='p')), e=NS())
         output = NS(_closed=False, _sealed=None, _blocks=None, _held=1024,
                     rows=2, bytes=sum(r.encoded_bytes for r in rows[:2]), records=rows[:2],
                     max_frame_bytes=bounds.max_batch_bytes, runner=runner)

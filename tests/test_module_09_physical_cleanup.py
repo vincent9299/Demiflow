@@ -200,7 +200,9 @@ def test_real_save_exit_is_required_before_capture_roots_or_store_close():
                 services=NS(store=NS(close=lambda: retired.append('capture-store'))),
                 command=NS(capture_id='capture'))
     worker._checkpoint_saver, worker._checkpoint_handle = Saver(), handle
-    worker._frame_workspace = NS(release_capture=lambda _: retired.append('window'))
+    from demiflow.execution.worker.frame_workspace import FrameWorkspace
+    worker._frame_workspace = FrameWorkspace(4 << 20, lambda _: None)
+    worker._frame_workspace.release_capture = lambda _: retired.append('window')
     try:
         with pytest.raises(DataflowError, match='real save still running'):
             worker.close()

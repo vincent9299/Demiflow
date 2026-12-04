@@ -15,23 +15,33 @@ def receive_terminal_stop(runner, command):
     with runner._condition:
         if runner.e._work_binding != runner._work_binding:
             raise DataflowError('FENCED', 'Terminal stop lost its original active work')
+        if getattr(runner.e, '_state', None) in ('failed', 'load_failed'):
+            raise DataflowError('FENCED', 'Failed work cannot accept success authority')
+        if getattr(runner.e, '_cancel_event', None) is not None and runner.e._cancel_event.is_set():
+            raise DataflowError('FENCED', 'Cancelled work cannot accept success authority')
         work, epoch = runner._work_binding
         value = validate_terminal_stop_owner(command, assignment=runner.e.assignment,
             work=work, assignment_epoch=epoch, bounds=runner.bounds)
         facts = value['satisfaction']
-        multi = facts['schema'] == 'demiflow.work_satisfaction.v2'
-        scoped = facts['schema'] in ('demiflow.work_satisfaction.v1', 'demiflow.work_satisfaction.v2')
-        occurrence = facts['occurrence_id'] if scoped else facts['terminal_id']
-        terminal = next((node for node in runner.e._graph.nodes if node.occurrence_id == occurrence), None)
-        local = scoped and facts['kind'] == 'local_limit'
-        expected = (None if terminal is None else terminal.kernel.configuration.get('limit') if local
-                    else terminal.kernel.configuration.get('arguments', {}).get('limit'))
-        if (terminal is None or terminal.kernel.kind != ('LimitOp' if local else 'take')
-                or not local and terminal.kind != 'terminal' or expected != facts['limit']
-                or not scoped and work.chunk is not None and work.chunk.domain_id != facts['domain_id']):
-            raise DataflowError('FENCED', 'Terminal stop differs from the original sealed terminal or domain')
-        if local and runner._metrics.get(occurrence, {}).get('rows_output') != facts['accepted_rows']:
-            raise DataflowError('FENCED', 'Limit authorization differs from actual original accepted rows')
+        downstream = facts['schema'] == 'demiflow.work_satisfaction.v3'
+        if downstream:
+            from .downstream_stop import validate_downstream_stop
+            validate_downstream_stop(runner, facts)
+            multi, local, occurrence = True, False, None
+        else:
+            multi = facts['schema'] in ('demiflow.work_satisfaction.v2', 'demiflow.work_satisfaction.v3')
+            scoped = facts['schema'] in ('demiflow.work_satisfaction.v1', 'demiflow.work_satisfaction.v2')
+            occurrence = facts['occurrence_id'] if scoped else facts['terminal_id']
+            terminal = next((node for node in runner.e._graph.nodes if node.occurrence_id == occurrence), None)
+            local = scoped and facts['kind'] == 'local_limit'
+            expected = (None if terminal is None else terminal.kernel.configuration.get('limit') if local
+                        else terminal.kernel.configuration.get('arguments', {}).get('limit'))
+            if (terminal is None or terminal.kernel.kind != ('LimitOp' if local else 'take')
+                    or not local and terminal.kind != 'terminal' or expected != facts['limit']
+                    or not scoped and work.chunk is not None and work.chunk.domain_id != facts['domain_id']):
+                raise DataflowError('FENCED', 'Terminal stop differs from the original sealed terminal or domain')
+            if local and runner._metrics.get(occurrence, {}).get('rows_output') != facts['accepted_rows']:
+                raise DataflowError('FENCED', 'Limit authorization differs from actual original accepted rows')
         stops = getattr(runner, '_terminal_stops', None)
         if stops is None:
             stops = runner._terminal_stops = {}
@@ -41,6 +51,13 @@ def receive_terminal_stop(runner, command):
             if previous != value:
                 raise DataflowError('FENCED', 'Terminal stop changed its original authorization')
             return
+        if downstream:
+            ports = {(p['occurrence_id'], p['input_port']) for p in facts['affected_inputs']}
+            prior_ports = {(p['occurrence_id'], p['input_port']) for old, _ in stops.values()
+                if old['satisfaction']['schema'] == 'demiflow.work_satisfaction.v3'
+                for p in old['satisfaction']['affected_inputs']}
+            if ports & prior_ports:
+                raise DataflowError('FENCED', 'New downstream identity cannot expand an original stop permission')
         if len(stops) >= min(runner.bounds.max_nodes, runner.bounds.max_pending_events):
             raise DataflowError('BUDGET_EXCEEDED', 'Satisfaction set exceeds original graph/control bounds')
         if multi and local:
@@ -64,7 +81,10 @@ def receive_terminal_stop(runner, command):
         pending = getattr(runner, '_authorized_closes', None)
         if pending is None:
             pending = runner._authorized_closes = set()
-        pending.add(occurrence)
+        if downstream:
+            pending.add(tuple((port['occurrence_id'], port['input_port']) for port in facts['affected_inputs']))
+        else:
+            pending.add(occurrence)
         runner._idle_sent = False
         runner._wake_generation += 1
         runner._condition.notify_all()
@@ -74,6 +94,9 @@ def terminal_stop_for_completion(runner, reason):
     """Recheck the actual original binding before capture or completion IO."""
     if reason != 'terminal_satisfied':
         return None
+    if (getattr(runner.e, '_state', None) in ('failed', 'load_failed')
+            or getattr(runner.e, '_cancel_event', None) is not None and runner.e._cancel_event.is_set()):
+        raise DataflowError('FENCED', 'Stopped work cannot produce a successful terminal completion')
     value = getattr(runner, '_terminal_stop', None)
     if value is None:
         raise DataflowError('FENCED', 'Terminal completion requires its original explicit authorization')
@@ -91,7 +114,7 @@ def completion_satisfaction(stop):
 def completion_satisfactions(runner):
     from ..contracts.work_satisfaction import freeze_work_satisfactions
     values = [value['satisfaction'] for value, _ in getattr(runner, '_terminal_stops', {}).values()
-              if value['satisfaction']['schema'] == 'demiflow.work_satisfaction.v2']
+              if value['satisfaction']['schema'] in ('demiflow.work_satisfaction.v2', 'demiflow.work_satisfaction.v3')]
     return freeze_work_satisfactions(sorted(values, key=lambda item: item['satisfaction_id']), bounds=runner.bounds)
 
 
@@ -101,9 +124,19 @@ def authorized_ports(runner, field='affected_inputs'):
             for port in value['satisfaction'].get(field, ())}
 
 
-def permit_logical_close(runner, occurrence):
+def permit_logical_close(runner, occurrence, *, ports=None):
     node = runner.e._node_specs.get(occurrence)
     if node is None or node.kernel.kind not in ('LimitOp', 'take'):
+        return True
+    # A target may itself contain another Limit which has not reached its
+    # local count. Downstream authority closes only its explicitly covered
+    # inputs; it must not invent a local Limit report or wait for one.
+    covered = {p['input_port'] for value, _ in getattr(runner, '_terminal_stops', {}).values()
+        if value['satisfaction']['schema'] == 'demiflow.work_satisfaction.v3'
+        for p in value['satisfaction']['affected_inputs'] if p['occurrence_id'] == occurrence}
+    requested = ({edge.input_port for edge in runner._incoming.get(occurrence, ())}
+                 if ports is None else set(ports))
+    if requested and requested <= covered:
         return True
     if any(value['satisfaction'].get('occurrence_id', value['satisfaction'].get('terminal_id')) == occurrence
            for value, _ in getattr(runner, '_terminal_stops', {}).values()):
@@ -125,7 +158,12 @@ def apply_authorized_closes(runner):
     # not close a source, invoke a kernel or manufacture input_drained.
     pending = getattr(runner, '_authorized_closes', set())
     for occurrence in tuple(pending):
-        runner._close_inputs(occurrence)
+        if type(occurrence) is tuple:
+            from .downstream_stop import close_authorized_ports
+            if not close_authorized_ports(runner, occurrence):
+                continue
+        else:
+            runner._close_inputs(occurrence)
         pending.remove(occurrence)
 
 
@@ -174,7 +212,7 @@ def validate_satisfaction_boundary(runner, inputs):
     from ..contracts.dataflow import thaw_json
     for stop, _ in stops.values():
         facts = stop['satisfaction']
-        if facts['schema'] == 'demiflow.work_satisfaction.v2':
+        if facts['schema'] in ('demiflow.work_satisfaction.v2', 'demiflow.work_satisfaction.v3'):
             expected = facts['boundary_frontier']['inputs']
             for previous in expected:
                 current = actual.get(previous['input_id'])

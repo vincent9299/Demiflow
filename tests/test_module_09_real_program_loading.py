@@ -85,3 +85,19 @@ def test_actual_loading_provider_consumes_09_original_window(env,monkeypatch):
         load_bound_programs(assignment,store=env.store,bounds=bounds,grant=dict(grant,grant_id='changed'),
             deadline=deadline,cache=str(env.run_dir / "code-cache"),check_stop=lambda:None)
     assert len(seen)==1
+
+    # Actual08 process owner now receives the same already authenticated graph
+    # after06 real reconstruction. This does not allocate or execute a child.
+    import asyncio
+    from types import SimpleNamespace as NS
+    from demiflow.execution.hosts.managed_http_child import bind_instance_processes
+    from demiflow.execution.worker.frame_workspace import FrameWorkspace
+    frame=FrameWorkspace(bounds.max_resident_bytes,lambda _:None)
+    args=dict(assignment=assignment,constants={},journal=NS(),check_stop=lambda:None,
+        file_slots=env.store.file_slots,control_memory=frame.hold_child_control)
+    before=frame.query()
+    with pytest.raises(DataflowError,match='sealed graph'):bind_instance_processes(**args)
+    owner=bind_instance_processes(graph=graph,**args)
+    assert frame.query()<before and owner.assignment is assignment
+    asyncio.run(owner.close(shutdown_timeout_s=1))
+    assert frame.query()==before

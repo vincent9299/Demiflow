@@ -2872,12 +2872,14 @@ class WorkerGraphRunner:
                     _frame_source_reader_growth=None, _frame_check_stop=None, _frame_checkpoint_reader=None,
                     _frame_optional_capture=False, _frame_block_rows=0, **kwargs):
         """Original peer ACKs release codec room; never add another grant."""
+        from .frame_workspace import original_growth_peak
+        args, _frame_retained = original_growth_peak(function, args, _frame_retained)
         deadline = time.monotonic() + self.bounds.timeout_ms / 1000
         while True:
             (self.services.check_stop if _frame_check_stop is None else _frame_check_stop)()
             with self._condition:
                 generation = self._wake_generation
-                peer_bytes = self._peer.retained_bytes
+                peer_bytes = self.e._frame_workspace.provider_bytes(self._peer)
             kernel_bytes = WorkerGraphRunner._retained_kernel_bytes(self)
             reader = getattr(self, '_finite_input', None)
             reader_bytes = reader.retained_bytes if reader is not None else 0
@@ -2885,16 +2887,11 @@ class WorkerGraphRunner:
                 # _ReplayLines' proposed peak already includes its old buffer,
                 # new storage, held chunk and extracted line. Count it once.
                 reader_bytes -= reader.buffered_bytes
-            source_bytes = sum(getattr(source, 'retained_bytes', 0)
-                               for source in self._source_readers.values())
-            # A frame codec counts its own input Record. Other source splits'
-            # suspended pending records remain distinct retained owners.
-            for source in self._source_readers.values():
-                pending = source.pending_record
-                if pending is not None and any(value is pending for value in args):
-                    source_bytes -= getattr(source, 'pending_inline_bytes', 0)
-            if _frame_source_reader_growth is not None:
-                source_bytes -= _frame_source_reader_growth.buffered_bytes
+            # 05/11 snapshots already own their complete body/layout and
+            # residual. Do not subtract native facts from historical totals.
+            for provider in self._source_readers.values():
+                self.e._frame_workspace.provider_extra_bytes(provider)
+            source_bytes = 0
             replay = getattr(self, '_checkpoint_replay', None)
             replay_bytes = replay.retained_bytes if replay is not None else 0
             if replay is not None and _frame_checkpoint_reader is replay:
@@ -2903,12 +2900,13 @@ class WorkerGraphRunner:
                 replay_bytes -= replay._yielded_bytes  # The codec already measures its actual Record argument.
             restored_bytes = (self._checkpoint_window.restored_metadata_bytes
                               if self._checkpoint_window is not None else 0)
-            retained = (restored_bytes + peer_bytes + kernel_bytes + reader_bytes + source_bytes + _frame_retained
+            retained = (restored_bytes + kernel_bytes + reader_bytes + source_bytes + _frame_retained
                         + self._checkpoint_metadata_bytes + replay_bytes)
             completion_capture = getattr(self, '_completion_capture', None)
             if completion_capture is not None:
                 retained += completion_capture.retained
-            retained += sum(self.e._frame_workspace.non_native_bytes(root, root.retained_bytes)
+            from .snapshot import capture_extra_bytes
+            retained += sum(capture_extra_bytes(root, self.e._frame_workspace)
                             for root in getattr(self, '_capture_cleanup_roots', ()))
             delivery = getattr(self, '_active_delivery', None)
             if delivery is not None:
@@ -2954,13 +2952,26 @@ class WorkerGraphRunner:
             retained += WorkerGraphRunner._retained_frame_control_bytes(self)
             terminal = getattr(self, '_terminal_blocks', None)
             if terminal is not None and terminal._workspace_limit is not None:
-                retained += self.e._frame_workspace.non_native_bytes(terminal, terminal.retained_bytes)
+                retained += self.e._frame_workspace.provider_extra_bytes(terminal)
             workspace = self.e._frame_workspace
             workspace.observe_business(retained)
+            call_args = args
+            if _frame_source_reader_growth is not None:
+                #05's explicit growth port defines this integer peak as old
+                #buffer + proposed increment. Its complete current snapshot
+                #already owns that exact buffer. This is not old retained
+                #minus native facts, and never discounts an unknown codec.
+                from demiflow.execution.contracts.record_codec import admit_workspace
+                buffered = _frame_source_reader_growth.buffered_bytes
+                if (function is not admit_workspace or not args or type(args[0]) is not int
+                        or type(buffered) is not int or not 0 <= buffered <= args[0]
+                        or not any(_frame_source_reader_growth is source for source in self._source_readers.values())):
+                    raise DataflowError('INVALID_CONTRACT', 'Source growth lacks its exact original buffer basis')
+                call_args = (args[0] - buffered, *args[1:])
             try:
                 from demiflow.execution.contracts.record_codec import codec_workspace_scope
-                with codec_workspace_scope(lambda peak, held, maximum: workspace.claim('business', peak, held, maximum)):
-                    return function(*args, resident_bytes=workspace.business_limit, retained=retained, **kwargs)
+                with codec_workspace_scope(lambda peak, held, maximum, *, native_basis: workspace.claim('business', peak, held, maximum, native_basis=native_basis)):
+                    return function(*call_args, resident_bytes=workspace.business_limit, retained=retained, **kwargs)
             except DataflowError as exc:
                 if _frame_block_rows > 1 and exc.code == 'BUDGET_EXCEEDED':
                     # No body/lease was published: seal a smaller original
@@ -4237,9 +4248,9 @@ class WorkerGraphRunner:
             self._close_inputs(occ)
         return
 
-    def _close_inputs(self, occurrence):
+    def _close_inputs(self, occurrence, *, ports=None):
         from .terminal_stop import permit_logical_close
-        if not permit_logical_close(self, occurrence):
+        if not permit_logical_close(self, occurrence, ports=ports):
             return
         active = getattr(self, '_active_outputs', {}).get(occurrence)
         if active is not None:
@@ -4275,6 +4286,8 @@ class WorkerGraphRunner:
         from .terminal_stop import authorized_ports
         permitted = authorized_ports(self)
         for edge in self._incoming.get(occurrence, ()):
+            if ports is not None and edge.input_port not in ports:
+                continue
             if edge.producer not in self.e._node_specs and (edge.consumer, edge.input_port) not in permitted:
                 continue
             if edge.edge_id in self._closed_inputs:

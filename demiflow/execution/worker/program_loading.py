@@ -36,6 +36,7 @@ def release_program_roots(executor):
     """Called only after every business/child/capture/store owner really exits."""
     from copy import copy
     from types import MappingProxyType
+    executor._frame_workspace.release_business_roots()
     # Do not mutate a borrowed RuntimeServices value or its immutable mappings.
     # The closed executor keeps only metadata ports for its final receipt.
     services = copy(executor._instance_services)

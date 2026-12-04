@@ -23,19 +23,19 @@ def test_parent_union_across_work_and_capture_and_last_release():
     left=native_buffer_holding_facts(batch.slice(0,1),bounds=bounds)
     right=native_buffer_holding_facts(batch.slice(999,1),bounds=bounds)
     assert left.parent_spans==right.parent_spans
-    frame.update_native_holdings('source-work1',NativeHoldingSnapshot(1,(('source',left),)))
+    frame.update_native_holdings('source-work1',NativeHoldingSnapshot(1,(('source',left),), non_native_retained_bytes=0))
     one=frame.native_bytes
-    frame.update_native_holdings('output-work2',NativeHoldingSnapshot(1,(('output',right),)))
+    frame.update_native_holdings('output-work2',NativeHoldingSnapshot(1,(('output',right),), non_native_retained_bytes=0))
     assert frame._native.body_bytes==left.backing_bytes
     assert frame.native_bytes-one==right.layout_bytes+1024
-    frame.update_native_holdings('capture-old',NativeHoldingSnapshot(3,(('saved',left),)))
+    frame.update_native_holdings('capture-old',NativeHoldingSnapshot(3,(('saved',left),), non_native_retained_bytes=0))
     assert frame._native.body_bytes==left.backing_bytes
-    frame.update_native_holdings('source-work1',NativeHoldingSnapshot(2,()))
+    frame.update_native_holdings('source-work1',NativeHoldingSnapshot(2,(), non_native_retained_bytes=0))
     frame.retire_native_owner('source-work1')
-    frame.update_native_holdings('output-work2',NativeHoldingSnapshot(2,()))
+    frame.update_native_holdings('output-work2',NativeHoldingSnapshot(2,(), non_native_retained_bytes=0))
     frame.retire_native_owner('output-work2')
     assert frame._native.body_bytes==left.backing_bytes
-    frame.update_native_holdings('capture-old',NativeHoldingSnapshot(4,()))
+    frame.update_native_holdings('capture-old',NativeHoldingSnapshot(4,(), non_native_retained_bytes=0))
     frame.retire_native_owner('capture-old')
     assert frame.native_bytes==0 and frame.query()==frame.limit
     assert 'native' in wake
@@ -45,27 +45,27 @@ def test_copy_is_charged_and_bad_revision_does_not_change_owner():
     bounds,frame,_,batch=setup()
     original=native_buffer_holding_facts(batch,bounds=bounds)
     copied=native_buffer_holding_facts(pa.record_batch([pa.array(batch.column(0).to_pylist())],names=['x']),bounds=bounds)
-    first=NativeHoldingSnapshot(2,(('live',original),))
+    first=NativeHoldingSnapshot(2,(('live',original),), non_native_retained_bytes=0)
     frame.update_native_holdings('source-work1',first)
     held=frame.native_bytes
     frame.update_native_holdings('source-work1',first)
     assert frame.native_bytes==held
-    for owner,value in [('unknown',first),('source-work1',NativeHoldingSnapshot(1,())),
-                        ('source-work1',NativeHoldingSnapshot(2,())),
-                        ('source-work1',NativeHoldingSnapshot(3,(('live',copied),)))]:
+    for owner,value in [('unknown',first),('source-work1',NativeHoldingSnapshot(1,(), non_native_retained_bytes=0)),
+                        ('source-work1',NativeHoldingSnapshot(2,(), non_native_retained_bytes=0)),
+                        ('source-work1',NativeHoldingSnapshot(2,(('live',copied),), non_native_retained_bytes=0))]:
         with pytest.raises(DataflowError,match='owner|revision|hold_id'):
             frame.update_native_holdings(owner,value)
         assert frame.native_bytes==held
     with pytest.raises(DataflowError,match='last actual release'):
         frame.retire_native_owner('source-work1')
-    frame.update_native_holdings('output-work2',NativeHoldingSnapshot(1,(('copy',copied),)))
+    frame.update_native_holdings('output-work2',NativeHoldingSnapshot(1,(('copy',copied),), non_native_retained_bytes=0))
     assert frame._native.body_bytes==original.backing_bytes+copied.backing_bytes
 
 
 def test_one_byte_short_rejects_before_exposure_and_retry_keeps_revision():
     bounds,frame,_,batch=setup()
     facts=native_buffer_holding_facts(batch,bounds=bounds)
-    snapshot=NativeHoldingSnapshot(1,(('proposed',facts),))
+    snapshot=NativeHoldingSnapshot(1,(('proposed',facts),), non_native_retained_bytes=0)
     proposed=frame._native.prepare('source-work1',snapshot)
     needed=frame._used()+proposed[-1]
     frame.limit=needed-1
@@ -93,8 +93,8 @@ def test_original14_capture_uses_same_physical_parent_account_until_last_exit():
     live.append_arrow_batch(batch.slice(1,2),durable=False)
     captured=capture_record_blocks(live,bounds=bounds)
     assert frame._native.body_bytes==batch.get_total_buffer_size()
-    assert frame.non_native_bytes(live,live.retained_bytes)<live.retained_bytes
-    assert frame.non_native_bytes(captured,captured.retained_bytes)<captured.retained_bytes
+    assert frame.provider_extra_bytes(live)<live.retained_bytes
+    assert frame.provider_extra_bytes(captured)<captured.retained_bytes
     live.close()
     assert frame._native.body_bytes==batch.get_total_buffer_size()
     captured.close()
@@ -107,9 +107,9 @@ def test_original14_capture_uses_same_physical_parent_account_until_last_exit():
 def test_last_actual_release_can_fund_removal_at_full_window():
     bounds,frame,_,batch=setup()
     facts=native_buffer_holding_facts(batch,bounds=bounds)
-    frame.update_native_holdings('source-work1',NativeHoldingSnapshot(1,(('live',facts),)))
+    frame.update_native_holdings('source-work1',NativeHoldingSnapshot(1,(('live',facts),), non_native_retained_bytes=0))
     frame.limit=frame._used()
-    frame.update_native_holdings('source-work1',NativeHoldingSnapshot(2,()))
+    frame.update_native_holdings('source-work1',NativeHoldingSnapshot(2,(), non_native_retained_bytes=0))
     assert frame._native.body_bytes==0
 
 

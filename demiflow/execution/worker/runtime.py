@@ -273,6 +273,9 @@ class WorkerRuntime:
                                    lambda: self._execute(kind, payload, now_ms))
 
     def _execute(self, kind, payload, now_ms):
+        if kind in ('VerifyArtifactAndCapabilities', 'Restore', 'Activate'):
+            from .physical_binding import install_physical_binding
+            install_physical_binding(self, payload.get('physical_binding'), first=kind == 'VerifyArtifactAndCapabilities')
         if kind == "VerifyArtifactAndCapabilities":
             self._verify(payload["artifact_manifest_ref"])
             require_capabilities(self.capabilities, payload["required_capabilities"])
@@ -1325,7 +1328,7 @@ class WorkerJournalClient:
     def child_process_intent(self, *, intent_id, occurrence_id):
         """Record one actual creation intent before 08 opens any physical tree."""
         self._check_child_work(occurrence_id)
-        self._child_payload('child_process_intent', intent_id, occurrence_id=occurrence_id)
+        operation, payload = self._child_payload('child_process_intent', intent_id, occurrence_id=occurrence_id)
         root = self._root
         with self._child_serial():
             with root._lock:
@@ -1341,12 +1344,13 @@ class WorkerJournalClient:
                     candidate = {**root._child_controls, intent_id: prior}
                     self._admit_child_controls(candidate)
                     root._child_controls = candidate
-            reply = self._child_request('child_process_intent', intent_id, occurrence_id=occurrence_id)
+            reply = self._request('child_process_intent', operation, payload)
             if not isinstance(reply, Mapping) or reply != {'intent_id': intent_id}:
                 raise DataflowError('UNKNOWN_EFFECT', 'Child creation intent has no matching durable receipt')
             with root._lock:
                 root._child_controls[intent_id] = {**prior, 'intent_ack': True}
-            return reply
+            from types import MappingProxyType
+            return MappingProxyType(payload)
 
     def _install_child_reply(self, intent_id, reply, *, birth, occurrence_id):
         from demiflow.execution.contracts.worker_process import (
