@@ -25,7 +25,7 @@ from ray.exceptions import GetTimeoutError, RayActorError, ActorDiedError
 from .capacity import _check_deadline
 
 from .contracts import (
-    ResourceError, identifier, spec_hash, validate_observation,
+    ResourceError, identifier, spec_hash, validate_observation, document,
 )
 
 
@@ -61,8 +61,11 @@ def _actor_state(actor_id, *, deadline):
             'State': ActorTableData.ActorState.Name(item.state)}
 
 
-class RayResourceProvider:
-    def __init__(self, control, *, provision_timeout_s=30, device_pool=None, allocation_reader=None):
+from .placement_facts import WorkerAuthorityFacts, running_observation
+
+
+class RayResourceProvider(WorkerAuthorityFacts):
+    def __init__(self, control, *, provision_timeout_s=30, device_pool=None, allocation_reader=None, child_inventory=None):
         # Duck-typed execution-side connector: host_class()/launch_spec()/adopt()
         # /close(). Keeping it injected means resources/ never imports execution.
         self._control = control
@@ -79,6 +82,36 @@ class RayResourceProvider:
         self._deaths = {}
         self._actor_clusters = {}
         self._pending_lookup = None
+        self._placement_host_ids = frozenset()
+        self._work_authorities = {}
+        self._placement_effective = {}
+        self._process_units = {}
+        self._child_inventory=child_inventory
+
+    def verifies_running_observation(self, scope_id, allocation_id, boot_id, observation, *, work_authority):
+        """Use the original validated actor and provider mapping without new RPC."""
+        identifier(scope_id)
+        if not running_observation(allocation_id, boot_id, observation, work_authority=work_authority):
+            return False
+        entry = self._actors.get(allocation_id)
+        if entry is None or allocation_id not in self._validated or allocation_id in self._deaths:
+            return False
+        actor, original, owner = entry
+        if (owner != scope_id or original['boot_id'] != boot_id
+                or observation['provider_uid'] != 'ray-' + original['spec_hash'][:32]):
+            raise ResourceError('FENCED', 'Ray observation differs from its original actor birth')
+        if observation['effective_resources'] != self._placement_effective.get(allocation_id):
+            return False
+        if self._control._actors.get(allocation_id) is not actor:
+            return False
+        return not work_authority or self._work_authorized(scope_id, allocation_id, boot_id, observation)
+
+    def worker_argv(self, host_id):
+        """Return this observed Ray deployment's original bootstrap argv."""
+        import sys
+        if host_id not in self._placement_host_ids:
+            raise ResourceError('FENCED', 'Worker host is outside the original observed Ray deployment')
+        return (sys.executable, '-B', '-m', 'demiflow.execution.hosts.dataflow_worker_host')
 
     def _lookup_actor(self, name, *, namespace, deadline):
         """Bound waiting on Core's synchronous lookup, retaining its real owner.
@@ -229,6 +262,8 @@ class RayResourceProvider:
         return 0 if reader is None else reader(host_id)
 
     def device_host_feasible(self, host_id, profile):
+        if host_id not in self._placement_host_ids:
+            raise ResourceError('FENCED', 'Device host is outside the original observed Ray deployment')
         reader = getattr(self._control, 'device_host_feasible', None)
         return not profile.requests.get('accelerators') if reader is None else reader(host_id, profile)
 
@@ -238,11 +273,34 @@ class RayResourceProvider:
                      ray_namespace=ray.get_runtime_context().namespace,
                      ray_cluster_id=ray._private.worker.global_worker.node.cluster_id.hex(),
                      expected_spec_hash=expected['spec_hash'], expected_boot_id=expected['boot_id'])
+        unit=self._process_units.get(allocation_id)
+        if unit is not None:
+            value.update(process_unit=unit['fact'],node_id=unit['node_id'])
         binding = expected.get('accelerator_binding') or {}
         actual_uuids = [d['uuid'] for d in binding.get('devices', ())]
         if actual_uuids and actual_uuids != value.get('device_ids'):
             value['physical_gpu_uuids'] = actual_uuids
         return value
+
+    def _remember_process_unit(self, allocation_id, live):
+        fact=live.get('process_unit')
+        if fact is None:
+            return  # Historical actors remain unproved at physical cleanup.
+        fields={'schema','host_id','machine_id','host_boot_id','pid_namespace','process','unit','evidence_ref'}
+        if (type(fact) is not dict or fact.keys()!=fields or fact['schema']!='demiflow.allocation_process_unit.v1'
+                or type(live.get('node_id')) is not str or fact['host_id']!='ray-'+live['node_id']
+                or type(fact['process']) is not dict or fact['process'].keys()!={'pid','start'}
+                or type(fact['unit']) is not dict or fact['unit'].keys()!={'device','inode'}
+                or type(fact['process']['pid']) is not int or fact['process']['pid']<=0
+                or type(fact['process']['start']) is not str or not fact['process']['start'].isascii()
+                or not fact['process']['start'].isdecimal()
+                or any(type(fact['unit'][key]) is not int or fact['unit'][key]<int(key=='inode') for key in ('device','inode'))
+                or any(type(fact[key]) is not str or not fact[key] for key in ('machine_id','host_boot_id','pid_namespace','evidence_ref'))):
+            raise ResourceError('ARTIFACT_MISMATCH','Ray process unit is not the original closed physical fact')
+        document(fact,4096)
+        original=dict(fact=fact,node_id=live['node_id'],spec_hash=live['spec_hash'],boot_id=live['boot_id'])
+        if self._process_units.setdefault(allocation_id,original)!=original:
+            raise ResourceError('ARTIFACT_MISMATCH','Ray process unit changed after its original birth')
 
     def _finish_present(self, allocation_id, immutable_spec, normalized, actor, expected, *, deadline):
         scope_id = immutable_spec['scope_id']
@@ -266,6 +324,7 @@ class RayResourceProvider:
             # Do not kill a different actor merely because its name collided.
             raise ResourceError('ARTIFACT_MISMATCH', 'named actor spec_hash/boot differs',
                                 allocation_id=allocation_id)
+        self._remember_process_unit(allocation_id,live)
         self._owned.add(allocation_id)
         verifier = getattr(self._control, 'validate_device_binding', None)
         if allocation_id not in self._validated and verifier is not None:
@@ -298,6 +357,7 @@ class RayResourceProvider:
         placement = self._actor_placement(allocation_id, actor, live, deadline=deadline)
         _check_deadline(deadline)
         self._actors[allocation_id] = (actor, live, scope_id)
+        self._placement_effective[allocation_id] = dict(effective)
         if allocation_id not in self._validated:
             self._control.adopt(allocation_id, actor)
             self._validated.add(allocation_id)
@@ -399,7 +459,7 @@ class RayResourceProvider:
         original = {'proof': proof, 'scope_id': scope_id, 'boot_id': expected['boot_id'],
                     'provider_uid': 'ray-' + expected['spec_hash'][:32]}
         previous = self._deaths.setdefault(allocation_id, original)
-        if previous != original:
+        if any(previous[key]!=value for key,value in original.items()):
             raise ResourceError('ARTIFACT_MISMATCH', 'Original Ray death proof changed')
         return proof
 
@@ -414,13 +474,27 @@ class RayResourceProvider:
 
     def _confirmed_dead(self, allocation_id, *, deadline):
         proof = self._deaths[allocation_id]['proof']
+        original=self._process_units.get(allocation_id)
+        probe=getattr(self._control,'observe_process_unit',None)
+        # ActorDiedError proves only the actor. Missing/legacy/unknown subtree
+        # coverage retains every original capacity/device/control obligation.
+        if not self._deaths[allocation_id].get('unit_released',False):
+            coverage=(self._child_inventory(self._deaths[allocation_id]['scope_id'],allocation_id)
+                      if self._child_inventory is not None else None)
+            empty=coverage=={'coverage':'complete_v3','total_count':0}
+            if not empty and (original is None or probe is None or not probe(allocation_id,original,deadline=deadline)):
+                return self._unconfirmed(allocation_id)
+            self._deaths[allocation_id]['unit_released']=True
         # Keep the proof and every original handle through partial cleanup.
         self._release_devices(allocation_id, proof, deadline=deadline)
         self._control.close(allocation_id)
         self._actors.pop(allocation_id, None)
         self._validated.discard(allocation_id)
+        self._work_authorities.pop(allocation_id, None)
+        self._placement_effective.pop(allocation_id, None)
         self._owned.discard(allocation_id)
         self._actor_clusters.pop(allocation_id, None)
+        self._process_units.pop(allocation_id,None)
         return {'allocation_id': allocation_id, 'cleanup': 'CONFIRMED',
                 'evidence_ref': proof, 'observed_at_ms': _now_ms()}
 
@@ -450,6 +524,8 @@ class RayResourceProvider:
         if not info or info.get('ActorID') != actor_id or info.get('Name') != self._actor_name(allocation_id):
             return None, False
         if info.get('State') == 'DEAD':
+            self._remember_process_unit(allocation_id,dict(spec_hash=expected_hash,boot_id=expected_boot,
+                process_unit=placement.get('process_unit'),node_id=placement.get('node_id')))
             self._remember_dead(allocation_id, actor_id, {'spec_hash': expected_hash, 'boot_id': expected_boot},
                                 cluster, scope_id=scope_id)
             return None, True
@@ -464,11 +540,20 @@ class RayResourceProvider:
         live = ray.get(actor.identity.remote(), timeout=_remaining(deadline))
         if live.get('spec_hash') != expected_hash or live.get('boot_id') != expected_boot:
             return None, False
+        self._remember_process_unit(allocation_id,live)
         entry = (actor, live, scope_id)
         self._actors[allocation_id] = entry
         self._actor_clusters[allocation_id] = cluster
         self._owned.add(allocation_id)  # Ownership only; never business-binding admission.
         return entry, False
+
+    def verify_child_process_fact(self, allocation, **kwargs):
+        """Delegate one original node-bound child probe through the host connector."""
+        original=self._process_units.get(allocation['allocation_id'])
+        verify=getattr(self._control,'verify_child_process_fact',None)
+        if original is None or verify is None:
+            raise ResourceError('OUTCOME_UNKNOWN','Original Ray child observation domain is unavailable')
+        return verify(allocation,original=original,**kwargs)
 
     def ensure_absent(self, exact_identity, terminate_deadline_ms):
         if type(terminate_deadline_ms) is not int or terminate_deadline_ms <= 0:

@@ -39,27 +39,53 @@ def select_pipeline_environment(names,environment:Mapping[str,str]|None=None,*,r
 __all__=["LANCE_STORAGE_CREDENTIAL_ENV_NAMES","missing_required_environment_names","pipeline_environment_names","prompt_environment_names","select_pipeline_environment"]
 
 
-def allocation_environment(assignment, *, store, bounds):
+def allocation_environment(assignment, *, store, bounds, deadline, control_memory):
+    """Inspect eligible declarations inside the original admitted loading window.
+
+    deadline is the caller's same absolute monotonic cutoff; control_memory
+    borrows its original account and returns a releasable hold, never a grant.
+    """
     from demiflow.execution.operator_bindings.dataflow_model_factory import native_environment_names
     from demiflow.execution.operator_bindings.deployment import environment_preflight_allowed
     from demiflow.execution.seal.plan import load_sealed_dataflow, verify_dataflow_program
     from demiflow.execution.contracts.recovery_contract import document
+    from .endpoints import _startup_remaining
+    _startup_remaining(deadline)
     graph, physical, pin = load_sealed_dataflow(assignment.sealed,
         action_id=assignment.action_id, store=store, bounds=bounds)
     if physical.plan_id != assignment.plan_id or physical.plan_revision != assignment.plan_revision:
         raise DataflowError('FENCED', 'Native environment assignment differs from its sealed plan')
     owned = {occ for stage in assignment.stages for occ in stage.occurrences}
+    selected = tuple(node for node in graph.nodes if node.occurrence_id in owned
+        and node.program_ref is not None and environment_preflight_allowed(node.kernel))
     names = set()
-    for node in graph.nodes:
-        # Only the operator owner decides which verified declarations are safe
-        # to inspect. Ineligible payloads are never deserialized for preflight.
-        if (node.occurrence_id not in owned or node.program_ref is None
-                or not environment_preflight_allowed(node.kernel)):
-            continue
-        program = verify_dataflow_program(node.program_ref,
-            expected_pin=pin['programs'][node.occurrence_id], store=store, bounds=bounds)
-        if program.kind == 'callable':
-            names.update(native_environment_names(program.value))
+    if selected:
+        from demiflow.execution.seal.plan import program_loading_bound
+        proof = program_loading_bound(graph, assignment.stages,
+            constants_ref=assignment.sealed.constants_ref, bounds=bounds)
+        if proof is None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Environment preflight lacks its original loading proof')
+        loading_bytes = proof['loading_bytes']
+        if type(loading_bytes) is not int or not 0 < loading_bytes <= bounds.max_resident_bytes:
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Environment loading proof exceeds the original window')
+        _startup_remaining(deadline)
+        held = control_memory(loading_bytes)
+        if held is None:
+            raise DataflowError('CAPACITY_PENDING', 'Environment loading awaits original control credit', retryable=True)
+        program = None
+        try:
+            for node in selected:
+                _startup_remaining(deadline)
+                program = verify_dataflow_program(node.program_ref,
+                    expected_pin=pin['programs'][node.occurrence_id], store=store, bounds=bounds,
+                    loading_bytes=loading_bytes, deadline=deadline)
+                if program.kind == 'callable':
+                    names.update(native_environment_names(program.value))
+                program = None
+            _startup_remaining(deadline)
+        finally:
+            program = None
+            held.release()
     if len(names) > 128:
         raise DataflowError('BUDGET_EXCEEDED', 'Native environment name count exceeds allocation bound')
     values = select_pipeline_environment(sorted(names), required_names=names)

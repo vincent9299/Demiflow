@@ -31,6 +31,30 @@ class _OriginalCollectorProbe:
         return self.descriptor.store_domains
 
 
+@dataclass(frozen=True, eq=False)
+class _OriginalDriverProbe:
+    """An actual current Driver observer, without worker or reclamation rights."""
+    actual_provider: object
+    provider: str
+    host_id: str
+    origin: tuple
+    store_id: str
+
+
+def _check_driver_probe(host, store, *, deadline):
+    from .store_capabilities import _driver_provider_identity, collector_host_id
+    if (host.store_id != store.store_id
+            or _driver_provider_identity(host.actual_provider, deadline=deadline)
+            != (host.provider, host.host_id, host.origin)):
+        raise DataflowError('FENCED', 'Publication observer lost its original Driver identity')
+    if store.reclamation_binding is not None:
+        binding = store.reclamation_binding
+        if (binding['root_identity']['provider_id'] != host.provider
+                or collector_host_id(binding, deadline=deadline) != host.host_id):
+            raise DataflowError('FENCED', 'Publication observer differs from its original collector binding')
+    return host.host_id
+
+
 def _check_collector_probe(host, store, *, deadline):
     from .store_capabilities import collector_host_id
     from ..storage.lease import validate_reclamation_binding
@@ -82,6 +106,11 @@ def execute_probe(request, *, root, store_id, host_id, deadline, limits=None):
                     raise DataflowError('INVALID_CONTRACT', 'Runtime probe accepts no claimed revision')
                 from ..seal.program_identity import platform_identity
                 result = dict(runtime_revision=platform_identity())
+            elif kind == 'browser_network':
+                if type(payload) is not dict or payload:
+                    raise DataflowError('INVALID_CONTRACT', 'Browser probe accepts no claimed capability')
+                from .browser_capability import probe_browser_network
+                result = dict(browser_network=probe_browser_network(store=store, bounds=bounds, deadline=deadline))
             elif kind == 'shared_memory':
                 if type(payload) is not dict or payload:
                     raise DataflowError('INVALID_CONTRACT', 'Host shared-memory probe accepts no declarations')
@@ -214,6 +243,11 @@ def invoke_probe(host, request, *, store, bounds, deadline, provider=None, retai
         reply = execute_probe(request, root=store.root, store_id=store.store_id,
                               host_id=actual, deadline=deadline)
         _check_collector_probe(host, store, deadline=deadline)
+    elif type(host) is _OriginalDriverProbe:
+        actual = _check_driver_probe(host, store, deadline=deadline)
+        reply = execute_probe(request, root=store.root, store_id=store.store_id,
+                              host_id=actual, deadline=deadline)
+        _check_driver_probe(host, store, deadline=deadline)
     elif host.provider == 'local':
         if host.host_id != 'local':
             raise DataflowError('FENCED', 'Local proof cannot authenticate another host identity')

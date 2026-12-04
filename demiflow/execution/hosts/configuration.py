@@ -92,6 +92,8 @@ def driver_resources(action: "RunAction", policy: RuntimePolicy, *, deployment, 
         sessions, hosts, argv = topology
         provider = NativeWorkerProvider(sessions, argv, hosts=hosts, deployment_ref=deployment.reference,
                                         control_timeout_ms=policy.control_timeout_ms)
+        from .child_facts import register_provider
+        register_provider(host,provider)
         return ResourceManager(provider, state, bounds=ManagerBounds()), None, 0
     from demiflow.execution.hosts.devices import device_configuration
     devices, device_topology = device_configuration(policy.provider)
@@ -123,8 +125,12 @@ def driver_resources(action: "RunAction", policy: RuntimePolicy, *, deployment, 
             DataflowRayConnector(command_timeout_s=policy.control_timeout_ms / 1000.0,
                                  device_topology=device_topology), device_pool=devices,
             allocation_reader=state.read_allocation_identity)
+        if bounds is not None:
+            provider._child_inventory=lambda scope,allocation: state.child_process_inventory(scope,allocation,bounds=bounds)
     else:
         raise DataflowError("INVALID_CONTRACT", "unsupported provider: " + str(policy.provider))
+    from .child_facts import register_provider
+    register_provider(host,provider)
     return ResourceManager(provider, state, bounds=ManagerBounds()), job_resources, job_gpu
 
 def original_job_resources(run, scope_id):
@@ -192,6 +198,9 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
             collector = _OriginalCollectorProbe(descriptor, store.reclamation_binding)
     verified = []
     for host in hosts:
+        from .browser_capability import observe_browser_network
+        host = replace(host, browser_network=observe_browser_network(host, store=store,
+            bounds=bounds, deadline=deadline, provider=provider))
         if host.provider == 'ray_core':
             from .domain_probe import invoke_probe, request
             observed = invoke_probe(host, request('runtime', {}, bounds), store=store,
@@ -210,6 +219,10 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
         _prepare_host_domain(collector.descriptor, probe=collector, store=store, bounds=bounds,
             deadline=deadline, provider=provider, read_domain_proof=read_domain_proof,
             record_domain_proof=record_domain_proof, shared_memory=False)
+    if policy.provider == 'ray_core' and provider is not None:
+        # Keep the original bounded host inventory for passive bootstrap
+        # queries. Looking up argv must neither call Ray nor observe new hosts.
+        provider._placement_host_ids = frozenset(host.host_id for host in verified)
     return tuple(verified)
 
 
@@ -553,6 +566,143 @@ def verify_external_content_domain(host, *, declaration, challenge_ref, store, b
         challenge_digest=challenge_ref.sha256, namespace_digest=namespace, durable=True)
 
 
+def _publication_observer(store, *, deadline, provider):
+    """Identify the current participant without manufacturing an executable host."""
+    from .store_capabilities import collector_host_id, _driver_provider_identity
+    from .domain_probe import _OriginalCollectorProbe, _OriginalDriverProbe, _check_driver_probe
+    from ..seal.program_identity import platform_identity
+    if provider is not None:
+        kind, host_id, origin = _driver_provider_identity(provider, deadline=deadline)
+        observer = _OriginalDriverProbe(provider, kind, host_id, origin, store.store_id)
+        _check_driver_probe(observer, store, deadline=deadline)
+        return observer
+    binding = store.reclamation_binding
+    actual = collector_host_id(binding, deadline=deadline)
+    descriptor = HostDescriptor(host_id=actual, provider=binding['root_identity']['provider_id'],
+        runtime_revision=platform_identity(), store_domains=(store.store_id,),
+        logical_resources={}, isolation_capabilities=())
+    return _OriginalCollectorProbe(descriptor, binding)
+
+
+def current_publication_host(*, worker_host, deadline):
+    """Observe this Driver through its run's original admitted Worker host.
+
+    ``worker_host`` is borrowed from the live RunContext, not reconstructed
+    from a provider name. The returned host ID is a physical observation only;
+    the journal still authenticates the original scope, target and domain proof.
+    This neither allocates a provider nor requires artifact GC capability.
+    ``deadline`` is the caller's original finite monotonic deadline.
+    """
+    from ..contracts.dataflow import WorkerHostRef
+    from .domain_probe import remaining
+    from .pipeline_deployment import PipelineWorkerDeployment, resolve_run_worker
+    from .native_deployment import NativeWorkerDeployment
+    if (type(deadline) not in (int, float) or not math.isfinite(deadline)
+            or deadline <= 0):
+        raise DataflowError('INVALID_CONTRACT', 'Driver observation requires its original finite deadline')
+    remaining(deadline)
+    if type(worker_host) is not WorkerHostRef:
+        raise DataflowError('FENCED', 'Publication requires the original admitted Worker host')
+    worker_host.__post_init__()
+    control = worker_host.control
+    if worker_host.provider == 'ray_core':
+        from .ray_connection import validate_ray_connection
+        connection = validate_ray_connection(control)
+        if connection.deployment is None:
+            if worker_host.deployment_ref is not None:
+                raise DataflowError('FENCED', 'Publication connection lost its original deployment')
+        elif (type(connection.deployment) is not PipelineWorkerDeployment
+                or connection.deployment.provider != 'ray_core'
+                or resolve_run_worker(worker_host.deployment_ref) is not connection.deployment):
+            raise DataflowError('FENCED', 'Publication connection differs from its original deployment')
+        import ray
+        host_id = 'ray-' + ray.get_runtime_context().get_node_id()
+        validate_ray_connection(connection)
+    else:
+        original = resolve_run_worker(worker_host.deployment_ref)
+        provider = ('native_remote' if type(original) is NativeWorkerDeployment
+                    else original.provider if type(original) is PipelineWorkerDeployment else None)
+        if control is not original or provider != worker_host.provider:
+            raise DataflowError('FENCED', 'Publication differs from the original installed Worker host')
+        if provider == 'local':
+            host_id = 'local'
+        elif provider == 'native_remote':
+            from demiflow.resources.process_observation import machine_identity
+            host_id = identity(['demiflow-native-host-v1', machine_identity()])
+        else:
+            raise DataflowError('FENCED', 'Publication has no original installed Worker host')
+    remaining(deadline)
+    return host_id
+
+
+def verify_external_publication_domain(*, declaration, challenge_ref, store, bounds, deadline, provider=None):
+    """Prove this actual Driver can read the originally declared persistent root.
+
+    The original installed provider identifies the participant. An existing
+    collector binding is additionally checked, but is not a prerequisite for
+    ordinary publication. The nonce and full content proof remain external.
+    """
+    observer = _publication_observer(store, deadline=deadline, provider=provider)
+    return verify_external_content_domain(observer, declaration=declaration,
+        challenge_ref=challenge_ref, store=store, bounds=bounds, deadline=deadline, provider=provider)
+
+
+def _publication_worker_host(store, *, worker_host, deadline):
+    from .store_capabilities import collector_host_id
+    host_id = current_publication_host(worker_host=worker_host, deadline=deadline)
+    binding = store.reclamation_binding
+    if binding is not None:
+        if (binding['root_identity']['provider_id'] != worker_host.provider
+                or collector_host_id(binding, deadline=deadline) != host_id):
+            raise DataflowError('FENCED', 'Publication observer differs from its original collector binding')
+    return host_id
+
+
+def verify_owned_content_domain(*, resource, store, bounds, deadline, provider=None, worker_host=None):
+    """Observe the actual Driver and one registered run object's physical root.
+
+    No new nonce is written: the original charged owner marker is inspected.
+    Pass either the original admitted ``worker_host`` or installed ``provider``;
+    conflicting inputs are rejected. Both paths preserve the caller's finite
+    deadline, namespace/FD checks and optional original collector binding.
+    The returned proof grants no GC authority. Registration, typed material
+    ownership and reclamation remain with 14/15.
+    """
+    import hashlib
+    from .domain_probe import _check_collector_probe, _check_driver_probe, _OriginalDriverProbe, remaining
+    from .store_capabilities import owned_content_namespace
+    from ..storage.object_resources import owner_bytes
+    from ..contracts.record_codec import admit_workspace
+    if provider is not None and worker_host is not None:
+        raise DataflowError('INVALID_CONTRACT', 'Publication requires one original host authority')
+    if worker_host is not None:
+        host_id = _publication_worker_host(store, worker_host=worker_host, deadline=deadline)
+    else:
+        observer = _publication_observer(store, deadline=deadline, provider=provider)
+        host_id = observer.host_id
+    admit_workspace(8192, bounds)
+    # Root + marker remain open while a second no-follow walk checks the path.
+    with store.file_slots(4):
+        namespace = owned_content_namespace(resource, deadline=deadline)
+    if worker_host is not None:
+        if _publication_worker_host(store, worker_host=worker_host, deadline=deadline) != host_id:
+            raise DataflowError('FENCED', 'Publication observer lost its original Driver identity')
+    else:
+        check = _check_driver_probe if type(observer) is _OriginalDriverProbe else _check_collector_probe
+        check(observer, store, deadline=deadline)
+    remaining(deadline)
+    return DomainProof(host_id=host_id, store_id=resource['root_id'],
+        challenge_digest=hashlib.sha256(owner_bytes(resource)).hexdigest(),
+        namespace_digest=namespace, durable=True)
+
+
+def verify_child_process_fact(*, worker_host, allocation, intent_id, birth=None, exit_proof=None, bounds, deadline):
+    """Verify original child birth/tree exit through the admitted provider connection."""
+    from .child_facts import verify_child_process_fact as verify
+    return verify(worker_host=worker_host,allocation=allocation,intent_id=intent_id,birth=birth,
+                  exit_proof=exit_proof,bounds=bounds,deadline=deadline)
+
+
 def resolve_data_location(ref: "ArtifactRef", *, host: "HostDescriptor", store: "ArtifactStore") -> DataLocation:
     identifier(ref.digest)
     if store.store_id not in host.store_domains:
@@ -564,23 +714,23 @@ def resolve_data_location(ref: "ArtifactRef", *, host: "HostDescriptor", store: 
     return DataLocation(domain=store.store_id, temporary_locator=temporary_locator, durable_ref=ref)
 
 
-def driver_control_raw_window(policy):
-    """Original carrier's indivisible driver receive window, before any read.
 
-    Local process reads grow in original 64 KiB pieces. Native and Ray pulls
-    transfer one original bounded aggregate and must reserve it before pulling.
-    Same-process delivery transfers already immutable objects without a raw copy.
-    """
-    if policy.provider == 'local':
-        if policy.worker_mode == 'thread':
-            return 0
-        from .worker_bootstrap import _CONTROL_READ_CHUNK
-        return _CONTROL_READ_CHUNK + 4
-    if policy.provider == 'native_remote':
-        from .remote_session import MAX_FRAME_BYTES, MAX_WORKER_CONTROL_BYTES
-        return MAX_FRAME_BYTES + MAX_WORKER_CONTROL_BYTES
-    if policy.provider == 'ray_core':
-        from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
-        # One original pending mailbox pull can coexist with its K3 reply.
-        return 2 * MAX_DOCUMENT_BYTES
-    raise DataflowError('UNSUPPORTED_CAPABILITY', 'Unknown original control carrier')
+def instance_control_requirements(graph, stages, *, bounds):
+    """Project08's actual physical lifecycle costs without probing a host."""
+    from .instance_control import instance_control_requirements as project
+    return project(graph, stages, bounds=bounds)
+
+
+def control_carrier_requirements(execution, *, bounds):
+    """Expose the passive original transport specification to 04/03 callers."""
+    from .control_carrier import control_carrier_requirements as project
+    return project(execution, bounds=bounds)
+
+
+def driver_control_raw_window(policy):
+    """Read the same original transport specification used by passive planning."""
+    from .control_carrier import requirements
+    value = requirements(policy.provider, policy.worker_mode)
+    if value is None:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Unknown original control carrier')
+    return value['raw_window_bytes']

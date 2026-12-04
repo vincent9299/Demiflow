@@ -39,6 +39,111 @@ class DataflowRayConnector(_RayControlConnector):
         super().__init__(**kwargs)
         self._environments = {}
         self._device_topology = device_topology
+        self._physical_probes = {}
+        self._probe_accounts = None
+        import threading
+        self._physical_probe_lock = threading.RLock()
+
+    def bind_probe_accounts(self, *, file_slots, control_memory, max_bytes):
+        """Borrow the original active driver's accounts without granting capacity."""
+        from .physical_probe import ProbeAccounts
+        accounts = ProbeAccounts(file_slots, control_memory, max_bytes)
+        if (type(max_bytes) is not int or not 0 < max_bytes < 2**63):
+            raise DataflowError('INVALID_CONTRACT', 'Physical probe requires finite available control bytes')
+        prior = self._probe_accounts
+        if prior is not None and (prior.file_slots != file_slots or prior.control_memory != control_memory):
+            raise DataflowError('FENCED', 'Physical probe cannot replace its original accounts')
+        # Availability changes while this same account retains an unknown
+        # future. Refresh only the admission ceiling; never replace its hold.
+        self._probe_accounts = accounts
+
+    def _physical_probe(self, allocation_id, operation, args, kwargs, *, node_id, deadline):
+        """Keep one exact task and its original accounts through unknown results."""
+        from .domain_probe import remaining
+        if not self._physical_probe_lock.acquire(timeout=remaining(deadline) / 1000):
+            raise DataflowError('DEADLINE_EXCEEDED', 'Original physical observation is still owned')
+        try:
+            return self._physical_probe_until(allocation_id, operation, args, kwargs, node_id=node_id, deadline=deadline)
+        finally:
+            self._physical_probe_lock.release()
+
+    def _physical_probe_until(self, allocation_id, operation, args, kwargs, *, node_id, deadline):
+        """Serialize submissions so concurrent child verification keeps one owner."""
+        import json
+        from ..contracts.recovery_contract import identity, document
+        from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+        from .domain_probe import remaining
+        from .physical_probe import reserve, observe, WIRE_BYTES, REPLY_BYTES
+        from ..contracts.control_memory import json_memory
+        remaining(deadline)
+        value = [operation, args, kwargs, node_id]
+        prior = self._physical_probes.get(allocation_id)
+        if prior is None:
+            held, peak = reserve(self._probe_accounts, value)
+            try:
+                raw = document(value, maximum=WIRE_BYTES)
+                key = identity(value)
+                pending = dict(key=key, future=None, held=held)
+                self._physical_probes[allocation_id] = pending
+                pending['future'] = ray.remote(num_cpus=0, memory=peak, max_retries=0)(observe).options(
+                    scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)).remote(
+                        raw, request_id=key, node_id=node_id, deadline_ms=remaining(deadline))
+                prior = pending
+            except BaseException:
+                # A missing returned ObjectRef does not prove submission had
+                # no effect. Keep that owner; only pre-submission failures refund.
+                if allocation_id not in self._physical_probes:
+                    held.close()
+                raise
+        if prior['future'] is None:
+            raise DataflowError('UNKNOWN_EFFECT', 'Original physical probe submission is unconfirmed')
+        try:
+            raw = ray.get(prior['future'], timeout=remaining(deadline) / 1000)
+        except GetTimeoutError:
+            return None
+        except Exception:
+            return None  # No normal reader-close proof; no replacement task.
+        if type(raw) is not bytes or len(raw) > REPLY_BYTES:
+            raise DataflowError('INVALID_CONTRACT', 'Physical observation reply exceeds its original bound')
+        result = json.loads(raw)
+        if (type(result) is not dict or result.keys() != {'request_id', 'closed', 'result'}
+                or result['request_id'] != prior['key'] or result['closed'] is not True):
+            raise DataflowError('FENCED', 'Physical observation reply differs from its original task')
+        json_memory(value, maximum=self._probe_accounts.max_bytes)
+        same = prior['key'] == identity(value)
+        observation = result['result'] if same else None
+        # Drop the ObjectRef, raw envelope and decoded wrapper before returning
+        # their receive credit or recursively starting a different observation.
+        prior['future'] = None
+        del raw, result
+        held = prior.pop('held')
+        del self._physical_probes[allocation_id]
+        del prior
+        held.close()
+        if not same:
+            return self._physical_probe_until(allocation_id, operation, args, kwargs, node_id=node_id, deadline=deadline)
+        return observation
+
+    def observe_process_unit(self, allocation_id, original, *, deadline):
+        """Require actual original-node unit release, even after the actor died."""
+        value=self._physical_probe(allocation_id,'unit',[original['fact']],
+            dict(spec_hash=original['spec_hash'],boot_id=original['boot_id']),node_id=original['node_id'],deadline=deadline)
+        return value is not None and value.get('released') is True
+
+    def verify_child_process_fact(self, allocation, *, original, intent_id, birth=None, exit_proof=None, bounds, deadline):
+        """Read physical child evidence on the same original Ray node."""
+        from dataclasses import asdict
+        from ..contracts.worker_process import encode_child_process_fact
+        from .domain_probe import remaining
+        body=dict(intent_id=intent_id,birth=encode_child_process_fact(birth,bounds=bounds) if birth is not None else None,
+            exit_proof=encode_child_process_fact(exit_proof,bounds=bounds) if exit_proof is not None else None,
+            remaining_s=remaining(deadline) / 1000)
+        # Only the original allocation identity projection travels to the node.
+        original_allocation={k:allocation[k] for k in ('scope_id','allocation_id','document')}
+        result=self._physical_probe(allocation['allocation_id'],'child',
+            [original['fact'],original_allocation,body,asdict(bounds)],{},node_id=original['node_id'],deadline=deadline)
+        if result!={'verified':True}:
+            raise DataflowError('UNKNOWN_EFFECT','Original Ray child physical evidence is unconfirmed')
 
     def device_host_capacity(self, host_id):
         return 0 if self._device_topology is None else self._device_topology.capacity(host_id)
@@ -107,6 +212,10 @@ class RayHostEndpoint(_EndpointBase):
         if not _RAY_AVAILABLE:
             raise DataflowError("UNSUPPORTED_CAPABILITY", "Ray Core provider requires the ray package")
         super().__init__(lease, services=services)
+        if self._control_residency is not None:
+            self._connector.bind_probe_accounts(file_slots=services.store.file_slots,
+                control_memory=self._control_residency.acquire,
+                max_bytes=services.bounds.max_resident_bytes)
         self._argv = (sys.executable, "-B", "-m", 'demiflow.execution.hosts.dataflow_worker_host')
         self._pending_pull = None
         self._pending_control_bytes = None
@@ -135,7 +244,6 @@ class RayHostEndpoint(_EndpointBase):
                 raise DataflowError('UNKNOWN_EFFECT', 'Ray transport response is not confirmed') from error
         import json
         from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES, document
-        from demiflow.execution.contracts.dataflow_failures import restore_failure
         admission = residency.frame_admission(object())
         if not admission.reserve_pull(MAX_DOCUMENT_BYTES):
             raise DataflowError('BUDGET_EXCEEDED', 'Ray transport response lacks original receive room')
@@ -157,7 +265,7 @@ class RayHostEndpoint(_EndpointBase):
         del raw
         admission.drained(0)
         if 'error' in response:
-            raise restore_failure(response['error'])
+            raise self._consume_control_failure(response)
         result = response['result']
         if result is None or type(result) is bool:
             residency.finish_frame(response)
@@ -294,8 +402,11 @@ class RayHostEndpoint(_EndpointBase):
         original = self._assignment
         if self._assignment is None:
             from demiflow.execution.hosts.environment import allocation_environment
+            if self._control_residency is None:
+                raise DataflowError('UNKNOWN_EFFECT', 'Environment preflight has no original control account')
             environment = allocation_environment(assignment, store=self._services.store,
-                                                 bounds=self._services.bounds)
+                bounds=self._services.bounds, deadline=deadline,
+                control_memory=lambda size: self._control_residency.acquire(size, lane='control'))
             _startup_remaining(deadline)
             self._connector.stage_environment(self._allocation_id, environment)
         try:
@@ -319,6 +430,10 @@ class RayHostEndpoint(_EndpointBase):
             'resource_directory': str(self._services.action.context.directory / 'worker-cache' / self._allocation_id)}
         _, grant, manifest_ref = self._build_launch(assignment, deadline=deadline)
         self._activate_assignment(assignment, grant, manifest_ref, deadline=deadline)
+
+    def _renewal_roundtrip(self, pending, *, deadline):
+        from .lease_renewal import future_roundtrip
+        return future_roundtrip(self, pending, deadline=deadline, ray_backend=True)
 
     def _send_k3_until(self, kind: str, payload: dict, *, deadline, progress=None) -> dict:
         if self._pending_k3_command is not None:
@@ -408,10 +523,9 @@ class RayHostEndpoint(_EndpointBase):
             progress(self, deadline)
         self._accept_final_observations(result)
         if "error" in result:
-            from demiflow.execution.contracts.dataflow_failures import restore_failure
-            self._finish_control_frame(result)
+            failure = self._consume_control_failure(result)
             self._pending_k3_command = None
-            raise restore_failure(result["error"])
+            raise failure
         if kind in ("Drain", "Quiesce", "Cancel"):
             self._record_transport_close(result.get('receipt'))
             self._cleanup_completed = True
@@ -452,7 +566,12 @@ class RayHostEndpoint(_EndpointBase):
                 admission.drained(0)
             pending['result'] = result
         self._accept_final_observations(pending['result'])
-        self._finish_control_frame(pending['result'])
+        if 'error' in pending['result']:
+            self._consume_control_failure(pending['result'])
+        elif 'receipt' in pending['result']:
+            self._finish_control_frame(pending['result'])
+        else:
+            raise DataflowError('INVALID_CONTRACT', 'Late Ray K3 response has no original result')
         self._pending_k3_command = None
 
     def _begin_stop_until(self, kind, payload, *, deadline):
@@ -561,7 +680,8 @@ class RayHostEndpoint(_EndpointBase):
             events.append(self._events.popleft())
         if len(events) < max_events:
             room = max_events - len(events)
-            batch = self._pull_ready(limit=room, start=start)
+            batch = tuple(event for event in self._pull_ready(limit=room, start=start)
+                          if not self._consume_host_confirmation(event))
             events.extend(batch[:room])
             # The caller can shrink its window while a read is in flight.
             # Retain the bounded remainder in this same endpoint, in order.

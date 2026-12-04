@@ -52,17 +52,19 @@ class _BoundedFile:
             self._check()
             if type(value) not in (bytes, bytearray, memoryview):
                 raise TypeError('Temporary payload write requires bytes')
-            if self._stream.tell() + len(value) > self._maximum:
-                raise _error('Temporary payload exceeds its original admitted extent')
-            view = memoryview(value)
-            count = 0
-            while count < len(view):
-                self._check()
-                written = self._stream.write(view[count:count + self._io])
-                if not written:
-                    raise OSError('Incomplete temporary payload write')
-                count += written
-            return count
+            # Buffer lengths can count multi-byte elements or array rows.
+            # Account and slice the original contiguous bytes without a copy.
+            with memoryview(value) as original, original.cast('B') as view:
+                if self._stream.tell() + len(view) > self._maximum:
+                    raise _error('Temporary payload exceeds its original admitted extent')
+                count = 0
+                while count < len(view):
+                    self._check()
+                    written = self._stream.write(view[count:count + self._io])
+                    if not written:
+                        raise OSError('Incomplete temporary payload write')
+                    count += written
+                return count
 
     def writelines(self, values):
         for value in values:

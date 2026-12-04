@@ -120,7 +120,7 @@ def test_whole_dispatch_refuses_unlicensed_inputs_before_binding_or_send():
     endpoint = object.__new__(_EndpointBase)
     endpoint._lease = lease
     endpoint._assignment = SimpleNamespace(action_id='action', plan_revision=1,
-        lease=lease, source_splits=())
+        lease=lease, source_splits=(), stages=(SimpleNamespace(stage_id='stage',partitions=('partition',)),))
     endpoint._activated = True
     endpoint._cleanup_completed = endpoint._closed_flag = endpoint._stopping = False
     endpoint._work_binding = endpoint._last_released_work = None
@@ -292,12 +292,15 @@ def test_launch_requires_explicit_canonical_host_source_evidence():
     from demiflow.execution.hosts.worker_bootstrap import _validate_v3_launch
     endpoint = _stop_endpoint(_EndpointBase, 'allocation', None)
     config = dict(entrypoint='dataflow_worker_v3', code_pin='a' * 64, assignment={},
-        store_id='store', reclamation_binding=None, host_id='local', source_domains=['domain'],
+        store_id='store', reclamation_binding=None, host_id='local', source_domains=['domain'], store_domains=['store'],
         bounds=asdict(endpoint._services.bounds))
     _validate_v3_launch({'dataflow_v3': config})
-    for domains in (None, ['domain', 'domain'], ['z', 'a'], [True]):
-        with pytest.raises(DataflowError, match='source domains'):
-            _validate_v3_launch({'dataflow_v3': {**config, 'source_domains': domains}})
+    for field in ('source_domains', 'store_domains'):
+        for domains in (None, ['domain', 'domain'], ['z', 'a'], [True]):
+            with pytest.raises(DataflowError, match=field):
+                _validate_v3_launch({'dataflow_v3': {**config, field: domains}})
+    with pytest.raises(DataflowError, match='no original host domain proof'):
+        _validate_v3_launch({'dataflow_v3': {**config, 'store_domains': []}})
 
 
 def test_explicit_zero_scratch_does_not_invent_or_require_a_positive_domain(tmp_path):

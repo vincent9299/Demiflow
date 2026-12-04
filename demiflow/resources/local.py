@@ -14,6 +14,7 @@ from .contracts import (
 )
 from .process_observation import require_pidfds, unit_stopped, visibility
 from .process_unit import _live, process_identity
+from .placement_facts import WorkerAuthorityFacts, running_observation
 
 PAGE_SIZE = 64
 # One process looks for physically exited units at most this often while it waits.
@@ -61,7 +62,7 @@ def _provider_uid(identity):
     return "local-" + spec_hash(identity)[:32]
 
 
-class LocalResourceProvider:
+class LocalResourceProvider(WorkerAuthorityFacts):
     def __init__(self, pool, unit, *, control=None, device_pool=None):
         self.pool = pool
         self.unit = unit
@@ -76,11 +77,61 @@ class LocalResourceProvider:
         self._spawned = {}
         self._observe_after = 0.0
         self._holders = None
+        self._work_authorities = {}
+
+    def verifies_running_observation(self, scope_id, allocation_id, boot_id, observation, *, work_authority):
+        """Check the original process, capacity binding and inherited control peer."""
+        identifier(scope_id)
+        if not running_observation(allocation_id, boot_id, observation, work_authority=work_authority):
+            return False
+        if not self.owns_running_process(scope_id, allocation_id, observation):
+            return False
+        # Capacity records are atomically replaced and bounded on read. A
+        # passive placement query must not wait for a writer's ledger lock.
+        reservation = self.pool._read(allocation_id)
+        if (reservation is None or reservation['state'] != 'BOUND'
+                or reservation['effective'] != observation['effective_resources']):
+            return False
+        verifier = getattr(self._control, 'verifies_running_observation', None)
+        if verifier is None or not verifier(self, scope_id, allocation_id, boot_id, observation,
+                                            work_authority=work_authority):
+            return False
+        return not work_authority or self._work_authorized(scope_id, allocation_id, boot_id, observation)
 
     def device_authority(self):
         if self._device_pool is None:
             return None
         return self._device_pool.authority()
+
+    def worker_argv(self, host_id):
+        """Return the original local bootstrap argv without launching a worker."""
+        if host_id != 'local':
+            raise ResourceError('FENCED', 'Worker host is outside the original local deployment')
+        return (sys.executable, '-B', '-m', 'demiflow.execution.hosts.worker_bootstrap')
+
+    def device_host_feasible(self, host_id, profile):
+        """Check original static device inventory; busy reservations are irrelevant."""
+        from .contracts import ResourceProfile
+        if host_id != 'local':
+            raise ResourceError('FENCED', 'Device host is outside the original local deployment')
+        if type(profile) is not ResourceProfile:
+            raise ResourceError('INVALID_SPEC', 'Device feasibility requires the original ResourceProfile')
+        accelerators = profile.requests.get('accelerators', ())
+        requirements = profile.requirements or {}
+        memory = requirements.get('accelerator_memory_bytes')
+        if memory is not None and (type(memory) is not int or memory <= 0 or not accelerators):
+            raise ResourceError('INVALID_SPEC', 'Device memory requires positive bytes and accelerator demand')
+        if not accelerators:
+            return True
+        if self._device_pool is None:
+            return False
+        try:
+            self._device_pool.evaluate([dict(item) for item in accelerators], device_memory_bytes=memory)
+        except ResourceError as error:
+            if error.code in ('UNSATISFIABLE_CONSTRAINT', 'UNSUPPORTED_CAPABILITY'):
+                return False
+            raise
+        return True
 
     def released_device_seconds(self, allocation_id, spec_hash, device_type):
         if self._device_pool is None:
@@ -450,6 +501,7 @@ class LocalResourceProvider:
         return {"allocations": allocations, "next_page_token": next_token, "sampled_at_ms": _now_ms()}
 
     def _close_confirmed_control(self, allocation_id):
+        self._work_authorities.pop(allocation_id, None)
         if self._control is None:
             return
         try:

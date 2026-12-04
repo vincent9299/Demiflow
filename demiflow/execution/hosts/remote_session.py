@@ -344,7 +344,7 @@ def _challenge_answer(nonce, operation_id, payload):
 
 _RESOURCE_OPERATIONS = frozenset((
     "describe_host", "describe_and_normalize", "ensure_present", "inspect", "ensure_absent", "finish_attempt",
-    "transport_reader",
+    "transport_reader", "verify_child_process", "probe_unit_exit",
 ))
 _WORKER_CONTROL_OPERATIONS = frozenset(("worker_send", "worker_pull"))
 
@@ -504,6 +504,14 @@ class HostSession:
             # a completed rejection is distinct from a lost response.
             return dict(host_id=self.observation.host_id, complete=False, code=reply['body']['code'])
         return self._bound_result(reply, run)
+
+    def verify_child_process(self, body, *, deadline):
+        """Observe one original child through this authenticated run controller."""
+        return self._resource('verify_child_process',body,deadline)
+
+    def probe_unit_exit(self, body, *, deadline):
+        """Read the original allocation's whole-unit exit on its admitted host."""
+        return self._resource('probe_unit_exit',body,deadline)
 
     def _bound_result(self, reply, run):
         result = reply["body"]

@@ -24,8 +24,7 @@ def original_state(tmp_path):
     def connection():
         yield db
 
-    state = object.__new__(RunResourceState)
-    state.journal = SimpleNamespace(_connection=connection)
+    state = RunResourceState(SimpleNamespace(_connection=connection))
     try:
         yield state, db, observation
     finally:

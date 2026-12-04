@@ -10,15 +10,34 @@ from pathlib import Path
 
 from .contracts import ResourceError, identifier
 from .local import LocalResourceProvider, _now_ms, _provider_uid
-from .capacity import _check_deadline
-from .process_unit import process_identity, birth_start, _save
+from .capacity import _check_deadline, write_envelope
+from .process_observation import unit_lock_status
+from .process_unit import ManagedProcessUnit, process_identity, birth_start, _save
 
 
 class ThreadResourceProvider(LocalResourceProvider):
     def __init__(self, pool, root, *, control):
-        super().__init__(pool, None, control=control)
-        self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
+        super().__init__(pool, ManagedProcessUnit(root), control=control)
+        self.root = self.unit.root
+
+    def verifies_running_observation(self, scope_id, allocation_id, boot_id, observation, *, work_authority):
+        """Check the original live thread unit and its exact capacity reservation."""
+        from .placement_facts import running_observation
+        identifier(scope_id)
+        if not running_observation(allocation_id, boot_id, observation, work_authority=work_authority):
+            return False
+        record = self._read(scope_id, allocation_id)
+        unit = self._control.units.get(allocation_id)
+        if record is None or unit is None or not unit.thread.is_alive() or unit._stop_sent:
+            return False
+        if record['boot_id'] != boot_id or observation['provider_uid'] != _provider_uid(record['identity']):
+            raise ResourceError('FENCED', 'Thread observation differs from its original birth')
+        reservation = self.pool._read(allocation_id)
+        if (record.get('cleanup') == 'CONFIRMED' or record['effective'] != observation['effective_resources']
+                or reservation is None or reservation['state'] != 'BOUND'
+                or reservation['effective'] != record['effective'] or unit.unit_fd is None):
+            return False
+        return not work_authority or self._work_authorized(scope_id, allocation_id, boot_id, observation)
 
     def _path(self, scope, allocation):
         identifier(scope); identifier(allocation)
@@ -54,7 +73,7 @@ class ThreadResourceProvider(LocalResourceProvider):
             phase, freshness = 'TERMINATED', 'FRESH'
         elif unit is not None and unit.thread.is_alive():
             phase, freshness = 'RUNNING', 'FRESH'
-        elif birth_start(identity['pid']) != identity['start']:
+        elif birth_start(identity['pid']) != identity['start'] and self._unit_released(record):
             phase, freshness = 'TERMINATED', 'FRESH'
         else:
             phase, freshness = 'RUNNING', 'STALE_UNKNOWN'
@@ -63,6 +82,19 @@ class ThreadResourceProvider(LocalResourceProvider):
             cleanup=record.get('cleanup', 'NONE'))
         result['boot_id'] = record['boot_id']
         return result
+
+    def _unit_released(self, record):
+        expected = record['identity']['unit']
+        if type(expected) is not dict:
+            # A historical thread label says nothing about descendants which
+            # may have inherited the hosting process's allocation. Only an
+            # already frozen CONFIRMED record can bypass physical observation.
+            return False
+        path = self._path(record['scope_id'], record['allocation_id']).parent / 'unit.lock'
+        try:
+            return unit_lock_status(path, expected) == 'released'
+        except OSError:
+            return False
 
     def ensure_present(self, allocation_id, immutable_spec, *, deadline):
         _check_deadline(deadline, required=True)
@@ -89,24 +121,32 @@ class ThreadResourceProvider(LocalResourceProvider):
             raise
         _check_deadline(deadline)
         launch = self._control.launch_spec(allocation_id)
-        identity = {**process_identity(os.getpid()), 'unit': 'thread-' + allocation_id}
         path = self._path(scope, allocation_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        parent_identity = process_identity(os.getpid())
+        unit_fd, physical_unit = self.unit.acquire_unit(scope, allocation_id,
+            immutable_spec['spec_hash'], deadline=deadline)
+        identity = {**parent_identity, 'unit': physical_unit}
         record = {'scope_id': scope, 'allocation_id': allocation_id,
                   'spec_hash': immutable_spec['spec_hash'], 'boot_id': launch['boot_id'],
                   'identity': identity, 'effective': effective, 'cleanup': 'NONE'}
-        _save(path, record)
-        envelope = self._envelope(allocation_id, immutable_spec['spec_hash'], effective,
-                                  normalized.get('control_reserved'))
         try:
+            _save(path, record)
+            envelope = self._envelope(allocation_id, immutable_spec['spec_hash'], effective,
+                                      normalized.get('control_reserved'))
+            envelope_path = path.parent / 'envelope.json'
+            write_envelope(envelope_path, envelope)
             self.pool.bind_identity(allocation_id, identity, deadline=deadline)
             _check_deadline(deadline)
+            self._control.start(allocation_id, spec_hash=immutable_spec['spec_hash'],
+                envelope=envelope, unit_fd=unit_fd, envelope_path=str(envelope_path))
         except BaseException:
-            # No start was attempted; preserve this positive fact even when
-            # the same deadline leaves no time to settle the ledger yet.
-            _save(path, {**record, 'cleanup': 'CONFIRMED'})
+            if self._control.units.get(allocation_id) is None:
+                os.close(unit_fd)
+                # No thread was installed, so no child could inherit this FD.
+                # Still require its original inode before freezing exit proof.
+                if self._unit_released(record):
+                    _save(path, {**record, 'cleanup': 'CONFIRMED'})
             raise
-        self._control.start(allocation_id, spec_hash=immutable_spec['spec_hash'], envelope=envelope)
         return self._view(record)
 
     def observe_unit_exit(self, scope_id, allocation_id):
@@ -163,7 +203,10 @@ class ThreadResourceProvider(LocalResourceProvider):
             confirmed = (unit is None and exact_identity.get('boot_id') is None
                          and exact_identity.get('provider_uid') is None
                          and (reservation is None or reservation['state'] == 'RESERVED'
-                              and reservation['identity'] is None))
+                               and reservation['identity'] is None))
+            if confirmed:
+                physical = self.unit.inspect(scope, allocation)
+                confirmed = physical['phase'] == 'REQUESTED' and physical['observation'] == 'FRESH'
             identity = None
         else:
             identity = record['identity']
@@ -175,9 +218,10 @@ class ThreadResourceProvider(LocalResourceProvider):
             elif unit is not None:
                 if unit.spec_hash != record['spec_hash'] or unit.launch['boot_id'] != record['boot_id']:
                     raise ResourceError('ARTIFACT_MISMATCH', 'Original thread unit identity changed')
-                confirmed = unit.shutdown(timeout_ms=max(0, int((deadline - time.monotonic()) * 1000)))
+                confirmed = (unit.shutdown(timeout_ms=max(0, int((deadline - time.monotonic()) * 1000)))
+                             and self._unit_released(record))
             elif birth_start(identity['pid']) != identity['start']:
-                confirmed = True  # The actual hosting process no longer exists.
+                confirmed = self._unit_released(record)
         if confirmed:
             if record is not None and record.get('cleanup') != 'CONFIRMED':
                 _save(self._path(scope, allocation), {**record, 'cleanup': 'CONFIRMED'})
@@ -188,6 +232,7 @@ class ThreadResourceProvider(LocalResourceProvider):
             if reservation is not None and reservation['state'] != 'RELEASED':
                 self.pool.release(allocation, {'confirmed': True, 'identity': identity, 'evidence_ref': evidence}, deadline=deadline)
             self._control.retire(allocation)
+            self._work_authorities.pop(allocation, None)
         return {'allocation_id': allocation, 'cleanup': 'CONFIRMED' if confirmed else 'UNCONFIRMED',
                 'evidence_ref': evidence if confirmed else self._evidence(scope, allocation),
                 'observed_at_ms': _now_ms()}

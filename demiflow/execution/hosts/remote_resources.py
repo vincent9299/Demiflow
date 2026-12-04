@@ -529,7 +529,8 @@ class RemoteResources:
             if context is not None:
                 raise DataflowError("INVALID_CONTRACT", "This fixed resource entry has no Worker control connector")
             return None
-        allowed = {"entrypoint", "bounds", "limits", "code_pin", "assignment", "recovery_image_ref"}
+        allowed = {"entrypoint", "bounds", "limits", "code_pin", "assignment", "recovery_image_ref",
+                   "source_domains", "store_domains", "reclamation_binding"}
         required = allowed - {"recovery_image_ref"}
         if (type(context) is not dict or not required <= context.keys() or context.keys() - allowed
                 or context["entrypoint"] != "dataflow_worker_v3"):
@@ -575,6 +576,47 @@ class RemoteResources:
                     "data_ipv4": address, "transport_domain": self.transport_domain}
         provider = self._provider(deadline)
         scope = _identifier(body.get("scope_id") if type(body) is dict else None)
+        if operation=='probe_unit_exit':
+            from demiflow.resources.process_observation import unit_lock_status
+            from demiflow.resources.process_unit import _live
+            from demiflow.resources.local import _provider_uid
+            _fields(body,('scope_id','allocation_id','worker_boot_id','provider_uid','complete_zero'))
+            if type(body['complete_zero']) is not bool:
+                raise DataflowError('INVALID_CONTRACT','Original unit coverage must be explicit')
+            allocation=_identifier(body['allocation_id'])
+            _,record=self._record(scope,allocation)
+            if record is None or record['worker_boot']!=body['worker_boot_id']:
+                raise DataflowError('FENCED','Original unit probe lost its native Worker binding')
+            if record['state']=='never_admitted' and body['provider_uid'] is None:
+                return {'confirmed':True}
+            directory=self.unit.directory(scope,allocation)
+            physical=_read_record(directory/'process.json')
+            if physical is None:
+                return {'confirmed':False}
+            original=physical['identity']
+            if physical['spec_hash']!=record['spec_hash'] or body['provider_uid']!=_provider_uid(original):
+                raise DataflowError('FENCED','Original unit probe differs from its provider birth')
+            gone=not _live(original['pid'],original['start'])
+            released=gone and (body['complete_zero'] or unit_lock_status(directory/'unit.lock',original['unit'])=='released')
+            return {'confirmed':released}
+        if operation == 'verify_child_process':
+            from ..contracts.dataflow import Bounds
+            from ..contracts.worker_process import decode_child_process_fact, child_process_birth_digest
+            from .child_facts import verify_local_child
+            _fields(body,('scope_id','allocation_id','worker_boot_id','provider_uid','intent_id','birth','exit_proof','bounds'))
+            allocation=_identifier(body['allocation_id'])
+            _,record=self._record(scope,allocation)
+            if record is None or record['worker_boot']!=body['worker_boot_id']:
+                raise DataflowError('FENCED','Child probe lost the original native Worker birth')
+            observed=self._observe(provider,scope,allocation,record)
+            if observed['provider_uid']!=body['provider_uid']:
+                raise DataflowError('FENCED','Child probe differs from its original native provider birth')
+            fact_bounds=Bounds(**body['bounds'])
+            birth=decode_child_process_fact(body['birth'],bounds=fact_bounds) if body['birth'] is not None else None
+            proof=decode_child_process_fact(body['exit_proof'],bounds=fact_bounds) if body['exit_proof'] is not None else None
+            verify_local_child(self.unit,dict(scope_id=scope,allocation_id=allocation,document=observed),
+                intent_id=body['intent_id'],birth=birth,exit_proof=proof,bounds=fact_bounds,deadline=deadline)
+            return dict(verified=True,intent_id=body['intent_id'],birth_digest=child_process_birth_digest(birth) if birth is not None else None)
         if operation == "describe_and_normalize":
             _fields(body, ("scope_id", "request"))
             parsed = self._request(scope, body["request"])

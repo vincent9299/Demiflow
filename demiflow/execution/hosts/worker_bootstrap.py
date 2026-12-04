@@ -304,7 +304,10 @@ def _run_v3_worker(launch_spec, sock):
                 except queue.Empty:
                     continue
                 try:
-                    if runtime.handle_socket_command(message, bounds=bounds, send=send):
+                    if message.get('type') == 'lease_control':
+                        from .lease_renewal import application_reply
+                        send(application_reply(runtime, message['command'], bounds=bounds))
+                    elif runtime.handle_socket_command(message, bounds=bounds, send=send):
                         stop.set()
                 finally:
                     commands.task_done()
@@ -385,15 +388,18 @@ def _validate_v3_launch(launch_spec):
     validate_reclamation_binding(v3['reclamation_binding'], store_id=v3['store_id'])
     from demiflow.execution.contracts.dataflow import Bounds
     from demiflow.execution.contracts.recovery_contract import identifier
-    domains = v3.get('source_domains')
     bounds = Bounds(**v3['bounds'])
-    if (type(domains) is not list or len(domains) > bounds.max_nodes
-            or any(type(domain) is not str for domain in domains)
-            or domains != sorted(set(domains))):
-        raise DataflowError('INVALID_CONTRACT', 'v3 launch lacks canonical original source domains')
     identifier(v3['host_id'])
-    for domain in domains:
-        identifier(domain)
+    for field in ('source_domains', 'store_domains'):
+        domains = v3.get(field)
+        if (type(domains) is not list or len(domains) > bounds.max_nodes
+                or any(type(domain) is not str for domain in domains)
+                or domains != sorted(set(domains))):
+            raise DataflowError('INVALID_CONTRACT', 'v3 launch lacks canonical original '+field)
+        for domain in domains:
+            identifier(domain)
+    if v3['store_id'] not in v3['store_domains']:
+        raise DataflowError('FENCED', 'v3 launch store has no original host domain proof')
 
 
 def main():

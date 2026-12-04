@@ -6,6 +6,7 @@ resource grants, control protocol, journal RPC and snapshots remain unchanged.
 from concurrent.futures import Future, TimeoutError
 from contextvars import Context, copy_context
 from queue import Queue, Full
+import os
 import sys
 import threading
 import time
@@ -15,8 +16,15 @@ from demiflow.execution.hosts.endpoints import _EndpointBase, _startup_deadline,
 from demiflow.execution.worker.runtime import validate_worker_launch
 
 
+def _member_pending(thread):
+    # Registration precedes start at some call sites. Only a started, finished
+    # thread proves exit; an unstarted member can still execute in this unit.
+    return thread.ident is None or thread.is_alive()
+
+
 class _ThreadUnit:
-    def __init__(self, launch, *, spec_hash, envelope, context=None):
+    def __init__(self, launch, *, spec_hash, envelope, context=None,
+                 unit_fd=None, envelope_path=None, autostart=True):
         from demiflow.resources.contracts import decode_allocation_envelope
         self.launch = launch
         self.spec_hash = spec_hash
@@ -29,22 +37,28 @@ class _ThreadUnit:
         self.cleanup_error = None
         self._close_future = None
         self._stop_sent = False
+        self.unit_fd = unit_fd
+        self.envelope_path = envelope_path
+        info = None if unit_fd is None else os.fstat(unit_fd)
+        self.unit_identity = None if info is None else (info.st_dev, info.st_ino)
         self.thread = threading.Thread(target=(context or Context()).run, args=(self._run,),
                                        name='demiflow-thread-host', daemon=True)
-        self.thread.start()
+        if autostart:
+            self.thread.start()
 
     def _track(self, thread):
         with self.owned_lock:
             # Dead threads have positive exit evidence and need not accumulate
             # across task/actor rotations inside one long-lived allocation.
-            self.owned = {t for t in self.owned if t.is_alive()}
+            self.owned = {t for t in self.owned if _member_pending(t)}
             self.owned.add(thread)
 
     def _run(self):
         from demiflow.resources.capacity import allocation_envelope
         from demiflow.execution.hosts.dataflow_worker_host import HostedDataflowWorker
         try:
-            with allocation_envelope(self.envelope, track_thread=self._track):
+            with allocation_envelope(self.envelope, track_thread=self._track,
+                                     unit_fd=self.unit_fd, envelope_path=self.envelope_path):
                 self.host = HostedDataflowWorker(self.launch, self.spec_hash, self.launch['boot_id'])
                 self.ready.set_result(None)
                 while True:
@@ -87,6 +101,9 @@ class _ThreadUnit:
 
     def shutdown(self, *, timeout_ms):
         deadline = time.monotonic() + timeout_ms / 1000
+        if self.thread.ident is None and not self.thread.is_alive():
+            self._release_unit()
+            return True
         if not self.ready.done():
             try:
                 self.ready.result(timeout=max(0, deadline-time.monotonic()))
@@ -109,10 +126,11 @@ class _ThreadUnit:
                 with self.owned_lock:
                     owned = tuple(self.owned)
                 for thread in owned:
-                    if thread is not threading.current_thread():
+                    if thread.ident is not None and thread is not threading.current_thread():
                         thread.join(timeout=max(0, deadline-time.monotonic()))
-                if any(thread.is_alive() for thread in owned):
-                    return False
+                with self.owned_lock:
+                    if any(_member_pending(thread) for thread in self.owned):
+                        return False
             else:
                 self.cleanup_error = None
         if not self._stop_sent and self.thread.is_alive():
@@ -125,9 +143,23 @@ class _ThreadUnit:
         with self.owned_lock:
             owned = tuple(self.owned)
         for thread in owned:
-            if thread is not threading.current_thread():
+            if thread.ident is not None and thread is not threading.current_thread():
                 thread.join(timeout=max(0, deadline-time.monotonic()))
-        return not self.thread.is_alive() and all(not t.is_alive() for t in owned)
+        with self.owned_lock:
+            stopped = not self.thread.is_alive() and not any(_member_pending(t) for t in self.owned)
+            if stopped:
+                self._release_unit()
+        return stopped
+
+    def _release_unit(self):
+        if self.unit_fd is not None:
+            info = os.fstat(self.unit_fd)
+            if (info.st_dev, info.st_ino) != self.unit_identity:
+                raise DataflowError('UNKNOWN_EFFECT', 'Original thread allocation descriptor changed')
+            # Do not LOCK_UN: descendants share this open file description.
+            # Closing this owner's descriptor preserves their original lock.
+            os.close(self.unit_fd)
+            self.unit_fd = None
 
 
 class DataflowThreadConnector:
@@ -153,14 +185,20 @@ class DataflowThreadConnector:
     def launch_spec(self, allocation_id):
         return self._staged[allocation_id]
 
-    def start(self, allocation_id, *, spec_hash, envelope):
+    def start(self, allocation_id, *, spec_hash, envelope, unit_fd=None, envelope_path=None):
         if allocation_id in self.units:
             original = self.units[allocation_id]
-            if original.spec_hash != spec_hash or original.envelope != envelope:
+            if (original.spec_hash != spec_hash or original.envelope != envelope
+                    or unit_fd is not None and original.unit_fd != unit_fd):
                 raise DataflowError('FENCED', 'thread allocation resources changed after start')
             return
-        self.units[allocation_id] = _ThreadUnit(self._staged[allocation_id],
-                                              spec_hash=spec_hash, envelope=envelope, context=self._contexts[allocation_id])
+        unit = _ThreadUnit(self._staged[allocation_id], spec_hash=spec_hash, envelope=envelope,
+                           context=self._contexts[allocation_id], unit_fd=unit_fd,
+                           envelope_path=envelope_path, autostart=False)
+        # Retain the exact physical owner even if starting the thread fails or
+        # its reply is interrupted after the thread has actually started.
+        self.units[allocation_id] = unit
+        unit.thread.start()
 
     def _host(self, allocation_id):
         unit = self.units[allocation_id]
@@ -185,8 +223,10 @@ class DataflowThreadConnector:
         unit = self.units.get(allocation_id)
         if unit is not None:
             with unit.owned_lock:
-                if unit.thread.is_alive() or any(thread.is_alive() for thread in unit.owned):
+                if unit.thread.is_alive() or any(_member_pending(thread) for thread in unit.owned):
                     raise DataflowError('FENCED', 'cannot retire a live thread host or owned thread')
+            if getattr(unit, 'unit_fd', None) is not None:
+                raise DataflowError('FENCED', 'cannot retire a thread allocation still holding its unit')
         self.units.pop(allocation_id, None)
         self._staged.pop(allocation_id, None)
         self._contexts.pop(allocation_id, None)
@@ -220,6 +260,10 @@ class ThreadHostEndpoint(_EndpointBase):
         _, grant, manifest_ref = self._build_launch(assignment, deadline=deadline)
         self._activate_assignment(assignment, grant, manifest_ref, deadline=deadline)
 
+    def _renewal_roundtrip(self, pending, *, deadline):
+        from .lease_renewal import future_roundtrip
+        return future_roundtrip(self, pending, deadline=deadline, ray_backend=False)
+
     def _send_k3_until(self, kind, payload, *, deadline, progress=None):
         _startup_remaining(deadline)
         cleanup = kind in ('Drain', 'Quiesce', 'Cancel')
@@ -251,10 +295,10 @@ class ThreadHostEndpoint(_EndpointBase):
             self._frame_admission.admit_owned_reply(result)
         self._accept_final_observations(result)
         if 'error' in result:
+            failure = self._consume_control_failure(result)
             if cleanup:
                 self._cleanup_future = None
-            from demiflow.execution.contracts.dataflow_failures import restore_failure
-            raise restore_failure(result['error'])
+            raise failure
         if kind in ('Drain', 'Quiesce', 'Cancel'):
             self._record_transport_close(result.get('receipt'))
             self._cleanup_completed = True
@@ -320,6 +364,10 @@ class ThreadHostEndpoint(_EndpointBase):
         validate_transport_business_command(command, bounds=self._services.bounds)
         if command.get('kind') == 'receipt':
             self.preflight_receipt(command)
+        prior_unknown = self._activity_send_unknown
+        changes_activity = command.get('kind') == 'assign_work' or 'activity_generation' in command
+        if changes_activity:
+            self._activity_send_unknown = True
         if command.get('kind') == 'assign_work':
             # The host control thread carries the original allocation context.
             if self._pending_work_send is None:
@@ -328,6 +376,10 @@ class ThreadHostEndpoint(_EndpointBase):
         else:
             host.receive(command)
         self._activity_generation = command.get('activity_generation', getattr(self, '_activity_generation', 0))
+        published = command.get('kind') == 'assign_work' or 'activity_generation' in command
+        if published:
+            self._sent_activity_generation = self._activity_generation
+        self._activity_send_unknown = prior_unknown and not published
 
     def poll(self, *, max_events, deadline_ms):
         if self._pending_work_send is not None:
@@ -344,7 +396,8 @@ class ThreadHostEndpoint(_EndpointBase):
             for event in self._connector.pull(self._allocation_id, limit=max_events-len(events),
                     admission=None if self._control_residency is None else self._control_residency.admit_event):
                 self._check_event_identity(event)
-                events.append(event)
+                if not self._consume_host_confirmation(event):
+                    events.append(event)
         return tuple(events)
 
     def deliver_reply(self, reply):
@@ -362,5 +415,14 @@ def live_thread_units(provider):
     for unit in units:
         with unit.owned_lock:
             owned = tuple(unit.owned)
-        live |= unit.thread.is_alive() or any(thread.is_alive() for thread in owned)
+        live |= unit.thread.is_alive() or any(_member_pending(thread) for thread in owned)
+        if not live and getattr(unit, 'unit_identity', None) is not None:
+            from pathlib import Path
+            from demiflow.resources.process_observation import unit_lock_status
+            device, inode = unit.unit_identity
+            try:
+                live |= unit_lock_status(Path(unit.envelope_path).parent / 'unit.lock',
+                                         {'device': device, 'inode': inode}) != 'released'
+            except OSError:
+                live = True
     return live

@@ -118,6 +118,7 @@ class ManagedFitHost:
         root = self._directory(key)
         location = root / 'launch.json'
         launch = dict(work_dir=str(root), action=self.action.action_id, occurrence=self.occurrence,
+                      loading_bytes=min(resources['memory_bytes'],self.services.bounds.max_resident_bytes),
                       request_key=request_key, request=request.to_dict(), binding=binding.to_dict(),
                       max_rss_bytes=self.run.limits['max_rss_bytes'], cancel_grace_s=self.run.limits['cancel_grace_s'],
                       bounds=asdict(self.services.bounds), store_root=str(self.services.store.root),
@@ -128,10 +129,12 @@ class ManagedFitHost:
             raw = read_metadata(location, 1024 * 1024)
             previous = json.loads(raw)
             launch['deadline_unix'] = previous['deadline_unix']
+            launch['loading_deadline'] = previous['loading_deadline']
             if launch != previous:
                 raise ValueError("Original managed launch changed")
         else:
             launch['deadline_unix'] = min(self.run.deadline, time.time() + self.services.bounds.timeout_ms / 1000)
+            launch['loading_deadline'] = time.monotonic() + max(0., launch['deadline_unix'] - time.time())
             raw = document(launch)
             atomic_bytes(location, raw)
         digest = hashlib.sha256(raw).hexdigest()

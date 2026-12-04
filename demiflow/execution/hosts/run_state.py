@@ -74,9 +74,24 @@ def _merge_cleanup(old, new):
 
 
 class RunResourceState:
+    # Class-level ports borrow the journal's transaction without managing it.
+    from .resource_facts import (
+        read_worker_resource_fact as _read_worker_resource_fact,
+        bind_request_sender_fact as _bind_request_sender_fact,
+        request_sender_facts_page as _request_sender_facts_page,
+        require_gc_resource_cleanup as _require_gc_resource_cleanup,
+    )
+    read_worker_resource_fact = staticmethod(_read_worker_resource_fact)
+    bind_request_sender_fact = staticmethod(_bind_request_sender_fact)
+    request_sender_facts_page = staticmethod(_request_sender_facts_page)
+    require_gc_resource_cleanup = staticmethod(_require_gc_resource_cleanup)
+
     def __init__(self, journal, *, event_window=1024, operation_retention_ms=3600000,
                  claim_lease_ms=30000, page_size=64, max_allocations=4096,
-                 max_operations=4096, cleanup_scope=None, operation_scope=None):
+                 max_operations=4096, cleanup_scope=None, operation_scope=None, max_document_bytes=MAX_DOCUMENT_BYTES):
+        if type(max_document_bytes) is not int or not 0 < max_document_bytes <= MAX_DOCUMENT_BYTES:
+            raise ResourceError('INVALID_SPEC', 'Resource reads require a positive original document bound')
+        self.max_document_bytes = max_document_bytes
         self.journal = journal
         self.event_window = event_window
         self.operation_retention_ms = operation_retention_ms
@@ -97,6 +112,19 @@ class RunResourceState:
             return self.journal.resource_owner()
         except ExecutionConflict as error:
             raise ResourceError('FENCED', str(error)) from error
+
+    def runtime_revision(self) -> str:
+        """Return the original run's platform revision after checking its owner."""
+        before = self.resource_owner()
+        original = self.journal.recovery_identity()
+        after = self.resource_owner()
+        if (before != after or type(original) is not dict or original.get('run_id') != before[0]
+                or type(original.get('platform_revision')) is not str):
+            raise ResourceError('FENCED', 'Runtime revision has no matching original resource owner')
+        try:
+            return identifier(original['platform_revision'])
+        except ResourceError as error:
+            raise ResourceError('FENCED', 'Original platform revision is invalid') from error
 
     def _check_cleanup_scope(self, scope_id):
         if self.cleanup_only and scope_id != self.cleanup_scope:
@@ -134,12 +162,14 @@ class RunResourceState:
 
     def _document_column(self, name, *, bounded=None):
         bounded = self.cleanup_only if bounded is None else bounded
-        return f'substr(CAST({name} AS BLOB),1,{MAX_DOCUMENT_BYTES + 1})' if bounded else name
+        return f'substr(CAST({name} AS BLOB),1,{self.max_document_bytes + 1})' if bounded else name
 
     def _read_document(self, raw, *, bounded=None):
         bounded = self.cleanup_only if bounded is None else bounded
-        if bounded and len(raw) > MAX_DOCUMENT_BYTES:
+        if bounded and len(raw) > self.max_document_bytes:
             raise ResourceError('QUOTA_EXCEEDED', 'original resource control document exceeds byte budget')
+        from demiflow.resources.recovery_workspace import admit_document
+        admit_document(len(raw))
         return json.loads(raw)
 
     @staticmethod
@@ -189,15 +219,120 @@ class RunResourceState:
                 return None
             return self._scope_row(db, scope_id, bounded=True)
 
-    def unfinished_scopes(self, run_id, *, after=''):
+    def unfinished_scopes(self, run_id, *, after='', include_closed=False):
         """One bounded original-Journal page; never scan deployment-wide pools."""
         identifier(run_id)
+        if type(include_closed) is not bool:
+            raise ResourceError('INVALID_SPEC','Closed-scope observation requires an explicit boolean')
         with self.journal._connection() as db:
             if not self._tables_exist(db):
                 return []
-            rows = db.execute("SELECT scope_id FROM resource_scopes WHERE run_id=? AND state!='CLOSED' "
-                              "AND scope_id>? ORDER BY scope_id LIMIT 64", (run_id, after)).fetchall()
+            rows = db.execute("SELECT scope_id FROM resource_scopes WHERE run_id=? "+
+                              ("" if include_closed else "AND state!='CLOSED' ")+
+                              "AND scope_id>? ORDER BY scope_id LIMIT ?", (run_id, after, self.page_size)).fetchall()
             return [self._scope_row(db, row[0], bounded=True) for row in rows]
+
+    def recovery_document_bytes(self, run_id):
+        """Inspect only lengths before reading any original recovery documents.
+
+        One scalar per table, independent of inventory cardinality. The run
+        lease fences these rows; new bounded cleanup facts get their own room.
+        None proves the original run has no resource scope, including closed.
+        """
+        identifier(run_id)
+        with self.journal._connection() as db:
+            if not self._tables_exist(db) or db.execute(
+                    'SELECT 1 FROM resource_scopes WHERE run_id=? LIMIT 1', (run_id,)).fetchone() is None:
+                return None
+            size = db.execute('SELECT MAX(length(CAST(document AS BLOB))) FROM execution_state').fetchone()[0] or 0
+            for table, fields in (
+                    ('resource_scopes', ('document','close_document')),
+                    ('resource_allocations', ('spec','effective','document')),
+                    ('resource_intents', ('document',)),
+                    ('resource_operations', ('receipt',))):
+                if db.execute('SELECT 1 FROM sqlite_master WHERE name=?', (table,)).fetchone() is None:
+                    continue
+                for field in fields:
+                    clause = ('run_id=?' if table == 'resource_scopes' else
+                              'scope_id IN (SELECT scope_id FROM resource_scopes WHERE run_id=?)')
+                    value = db.execute('SELECT MAX(length(CAST('+field+' AS BLOB))) FROM '+
+                                       table+' WHERE '+clause, (run_id,)).fetchone()[0]
+                    size = max(size, value or 0)
+            if size > MAX_DOCUMENT_BYTES:
+                raise ResourceError('QUOTA_EXCEEDED', 'Original recovery document exceeds resource format')
+            return min(MAX_DOCUMENT_BYTES, max(2048, size + 2048))
+
+    def child_process_page(self, scope_id, allocation_id, *, after=None, limit=32, bounds):
+        """Borrow the journal's original complete-count page after scope checking."""
+        identifier(scope_id);identifier(allocation_id)
+        self._check_cleanup_scope(scope_id)
+        before=self.resource_owner()
+        row=self.read_cleanup_allocation(scope_id,allocation_id)
+        from demiflow.resources.recovery_workspace import reader_bounds
+        bounds = reader_bounds(bounds)
+        page=self.journal.request_child_process_page(before[2],allocation_id=allocation_id,
+            after=after,limit=limit,bounds=bounds)
+        if before!=self.resource_owner():
+            raise ResourceError('FENCED','Original child inventory owner changed during observation')
+        from .resource_children import validate_page
+        return validate_page(page,row,bounds=bounds,limit=limit,run_id=before[0],after=after)
+
+    def child_process_inventory(self, scope_id, allocation_id, *, bounds, deadline=None):
+        """Validate all bounded original pages before classifying child coverage."""
+        from .resource_children import inventory
+        return inventory(self,scope_id,allocation_id,bounds=bounds,deadline=deadline)
+
+    def record_unit_exit_verification(self, scope_id, allocation_id, verification, *, bounds):
+        """Append the original physical exit verification under the current fence.
+
+        Provider IO and the complete census must already have returned. This
+        writes only the observation extension, never birth/cleanup/spec history.
+        The caller holds the original run recovery lease; 15 checks the exact
+        same inventory revision/digest again before returning any request quota.
+        """
+        from demiflow.resources.contracts import validate_unit_exit_verification
+        from ..contracts.dataflow import thaw_json
+        self._check_cleanup_scope(scope_id)
+        run_id, attempt, fence = self.resource_owner()
+        with self.journal.execution_guard(fence) as db:
+            row = self._allocation_row(db, allocation_id)
+            observation = row['document']
+            value = validate_unit_exit_verification(verification, bounds=bounds, run_id=run_id,
+                scope_id=scope_id, allocation_id=allocation_id, boot_id=observation.get('boot_id'),
+                spec_hash=row['spec_hash'], fence=fence)
+            if (row['scope_id'] != scope_id or row['cleanup'] != 'CONFIRMED' or value is None
+                    or value['prior_attempt'] >= attempt
+                    or value['exit_evidence_ref'] != observation.get('evidence_ref')):
+                raise ResourceError('FENCED', 'Whole-unit verification differs from its original retired allocation')
+            old = observation.get('unit_exit_verification')
+            if old == value:
+                return value
+            if old is not None and old['fence'] == fence:
+                raise ResourceError('FENCED', 'Original recovery verification changed within its fence')
+            observation['unit_exit_verification'] = thaw_json(value)
+            validate_observation(observation)
+            db.execute('UPDATE resource_allocations SET document=? WHERE allocation_id=?',
+                       (document(observation).decode(), allocation_id))
+            return value
+
+    def allocation_ids_page(self, scope_id, *, after='', limit=32):
+        """Enumerate original allocation keys including already-confirmed history."""
+        identifier(scope_id)
+        self._check_cleanup_scope(scope_id)
+        if type(limit) is not int or not 1<=limit<=32:
+            raise ResourceError('INVALID_SPEC','Invalid original allocation page limit')
+        if after: identifier(after)
+        with self.journal._connection() as db:
+            rows=db.execute('SELECT typeof(allocation_id),length(CAST(allocation_id AS BLOB)),'
+                'substr(CAST(allocation_id AS BLOB),1,257) FROM resource_allocations '
+                'WHERE scope_id=? AND allocation_id>? ORDER BY allocation_id LIMIT ?',
+                (scope_id,after,limit)).fetchall()
+        result=[]
+        for kind,size,raw in rows:
+            if kind!='text' or size>256:
+                raise ResourceError('ARTIFACT_MISMATCH','Original allocation identity exceeds its bound')
+            result.append(identifier(raw.decode('utf-8')))
+        return tuple(result)
 
     def cleanup_complete(self, scope_id):
         self._check_cleanup_scope(scope_id)

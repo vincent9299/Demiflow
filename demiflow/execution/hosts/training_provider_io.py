@@ -49,15 +49,21 @@ class ProviderCalls:
             if time.monotonic() >= deadline:
                 raise TimeoutError("Original provider call has not returned")
             yield
-        while not _TRANSPORT_LIMIT.acquire(blocking=False):
+        while True:
             if time.monotonic() >= deadline:
                 raise TimeoutError("Training provider transport capacity exhausted")
+            if _TRANSPORT_LIMIT.acquire(blocking=False):
+                break
             yield
         completion = Future()
         self.outstanding = completion
         try:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Provider operation expired before authorization")
             if before_start is not None:
                 before_start()  # Driver thread, after capacity and immediately before transport.
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Provider operation expired before transport")
             threading.Thread(name='demiflow-fit-provider', daemon=True, target=_invoke,
                              args=(completion, getattr(self.provider,method), args, deadline)).start()
         except BaseException:
@@ -103,6 +109,23 @@ def job_provider_binding(manager, profile, authority):
             raise DataflowError('RESOURCE_INFEASIBLE', 'Managed job requires a device authority')
         binding['device_authority'] = identity(grant)
     return binding
+
+
+def job_scratch_capacity(manager):
+    """Return the original job capacity domain's declared scratch ceiling or None.
+
+    This passive fact excludes current contention and never creates a capacity
+    or device pool. A present value must be a finite nonnegative int63.
+    """
+    from demiflow.resources.local import LocalResourceProvider
+    from demiflow.resources.contracts import ResourceError
+    provider = manager.provider
+    if type(provider) is not LocalResourceProvider:
+        raise ResourceError('UNSUPPORTED_CAPABILITY', 'Job has no original local capacity domain')
+    value = provider.pool.capacity.get('scratch_bytes')
+    if value is not None and (type(value) is not int or not 0 <= value < 2**63):
+        raise ResourceError('INVALID_SPEC', 'Original job scratch capacity is invalid')
+    return value
 
 
 def released_gpu_seconds(provider, key, spec_hash):
