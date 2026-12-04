@@ -26,6 +26,15 @@ def member_work(ex, candidate):
 
 
 def prepare(ex):
+    binding = _prepare(ex)
+    # The original encoder/projection/writer calls returned successfully.
+    # Their temporary copies are gone; the complete index and its real
+    # custody stay in _restore_indexes and independent storage holds.
+    ex._control_residency.finish_control_step()
+    return binding
+
+
+def _prepare(ex):
     image = ex._restore_image
     if image is None or image.cut.final:
         return None

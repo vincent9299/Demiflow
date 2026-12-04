@@ -23,6 +23,7 @@ def test_assignment_carries_all_and_only_selected_composition_stages(monkeypatch
     from demiflow.execution.action_driver import dataflow
     first,second,outside=(_whole_stage(name,1,1) for name in ('first','second','outside'))
     stages=(first,second,outside);ex=_whole_driver(stages)
+    ex._control_residency.finish_control_step=lambda:None
     ex._graph.nodes=tuple(NS(occurrence_id=stage.occurrences[0],kernel=NS(configuration={})) for stage in stages)
     ex._physical.plan_id='original-plan'
     selected={'stage_ids':('first','second')}
@@ -157,13 +158,14 @@ def test_multiple_limit_completion_requires_exact_original_authorization_set(mon
     completion=NS(schema='demiflow.work_completion.v4',completion_reason='source_exhausted',
         action_id='action',plan_id=ex._physical.plan_id,plan_revision=1,work_id=work.work_id,
         assignment_epoch=values[0]['assignment_epoch'],work_satisfactions=values)
-    # The real 16 format workspace is larger than this original 1 MiB
-    # fixture for two facts. Keep that rejection, then isolate the 03 exact
-    # set comparison with a test-only validator at the declared public port.
+    # The closed-field proof now fits the unchanged original 1 MiB fixture.
+    # Exercise the real validator, including its independent budget refusal.
+    validate_completion(ex,completion)
+    original_bounds=ex._bounds
+    ex._bounds=replace(original_bounds,max_resident_bytes=1)
     with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
         validate_completion(ex,completion)
-    monkeypatch.setattr(work_satisfaction,'validate_work_completion_satisfactions',
-        lambda completion,values,*,bounds:values)
+    ex._bounds=original_bounds
     validate_completion(ex,completion)
     completion.work_satisfactions=values[:1]
     with pytest.raises(DataflowError,match='authorization set'):validate_completion(ex,completion)
@@ -555,9 +557,10 @@ def test_two_gap_fragments_keep_distinct_registration_and_seal_only_actual_adopt
         send_business=sent.append,flush_business=lambda:None)
     owner=cut.work_assignments[work.work_id]
     boundary_digest=boundary['gaps'][0]['downstream_boundary']
-    def register(cut_id,*,logical_unit,works,assignments,completed,role,gap_binding):
+    def register(cut_id,*,logical_unit,works,assignments,completed,material_only,gap_binding):
         assert cut_id==cut.cut_id and works=={work.work_id:work} and assignments=={work.work_id:owner}
-        assert not completed and role=='material_only'
+        assert not completed and material_only is True
+        role='material_only'
         key=identity(['original-gap-range',gap_binding['start_range']])
         previous=registered.setdefault(key,gap_binding)
         assert previous==gap_binding
@@ -610,10 +613,13 @@ def test_two_gap_fragments_keep_distinct_registration_and_seal_only_actual_adopt
         return
     with pytest.raises(DataflowError,match='CAPACITY_PENDING'):advance()
     first_key,=registered
+    assert not installed and not sent
+    with pytest.raises(DataflowError,match='CAPACITY_PENDING'):advance()
     assert len(installed)==len(sent)==1 and not sealed
     received(first_key)
     with pytest.raises(DataflowError,match='material has not arrived'):advance()
     available.append(second)
+    with pytest.raises(DataflowError,match='CAPACITY_PENDING'):advance()
     with pytest.raises(DataflowError,match='CAPACITY_PENDING'):advance()
     assert len(registered)==len(installed)==2 and not sealed
     second_key,=set(registered)-{first_key}
@@ -690,6 +696,7 @@ def test_confirmed_probe_uses_real_driver_and_same_close_service_without_resourc
             assert publication['manifest']['total_rows']==1 and work_outputs==()
             calls.append('read-original')
         def close(self):calls.append('reader-close')
+        def drain_releases(self):calls.append('reader-drain')
     monkeypatch.setattr(coordinator,'DataflowCheckpointCoordinator',Coordinator)
     monkeypatch.setattr(terminals,'TerminalSubscription',TerminalReader)
     monkeypatch.setattr(dataflow_stage_facts,'confirmed_write_receipts',lambda *a,**kw:{})
@@ -709,6 +716,10 @@ def test_confirmed_probe_uses_real_driver_and_same_close_service_without_resourc
             result.start();result.start()
             assert calls.count('read-original')==1 and result._terminal_result.rows==1
             assert result._terminal_result.completion=='terminal_satisfied' and not result._scope_open
+            monkeypatch.setattr(result,'_renew_workers',forbidden)
+            status=result.pump(deadline_ms=1)
+            assert status.state=='succeeded' and status.confirmed_rows==1
+            assert calls.count('reader-drain')==1 and result._scheduler is None
             result.close();result.close()
         else:assert result is None
     assert calls.count('service-close')==calls.count('coordinator-close')==calls.count('store-close')==1

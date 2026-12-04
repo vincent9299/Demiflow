@@ -38,8 +38,10 @@ def test_replay_fixture_original_tight_budget_is_not_silently_expanded(tmp_path)
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     # This explicit 4 MiB row / 32 MiB state / 64 MiB control declaration
     # exceeds 256 MiB after the complete mandatory fixed-instance inventory.
-    with pytest.raises(DataflowError, match='resident budget'):
+    with pytest.raises(DataflowError, match='resident budget|Original control reservation') as error:
         with prepared(tmp_path,data.range(2).map(identity_row),
                 limits={'memory_bytes':256*1024**2},
                 options={'max_active_workers':1,'default_partitions':1}):
             pytest.fail('Original complete floor must remain refused')
+
+    assert error.value.code == 'RESOURCE_INFEASIBLE'

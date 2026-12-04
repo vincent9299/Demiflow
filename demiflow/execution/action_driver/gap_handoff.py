@@ -82,6 +82,11 @@ class GapHandoff:
                 self.fragments[registration.capture_id] = dict(identity=identity, coverage=remaining,
                     command=command, endpoint=endpoint, delivery_id=delivery['delivery_id'],
                     installed=False, adoption=None, adopted=None, released=False)
+                # One new selection per control turn. Registration's temporary
+                # validation/encoding copies exit before the next selection;
+                # the frozen original command remains in fragments. Retrying
+                # preserves its identity and first deadline, never the copies.
+                raise DataflowError('CAPACITY_PENDING', 'Original gap selection registered; continue control pumping')
             members = []
             for key, fragment in self.fragments.items():
                 if fragment['identity'] != identity:

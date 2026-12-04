@@ -1640,66 +1640,7 @@ class DataflowExecution:
                     'Continuing this action needs original logical work recovery evidence. Start a new run.')
             self._restore_node_metrics(self._restore_image)
             self._last_checkpoint_rows, self._last_checkpoint_outputs = self._checkpoint_frontiers()
-            # Validate all actor images before ANY participant executes again.
-            # A completed final result is safe to read without recreating actors.
-            from demiflow.execution.contracts import state_codec
-            from demiflow.execution.storage.streams import read_kernel_image
-            from ..contracts.dataflow_codec import compute_participant_id
-            from demiflow.execution.contracts.recovery_contract import identity
-            partitions = {compute_participant_id(stage.stage_id, partition): partition
-                          for stage in self._physical.stages for partition in stage.partitions}
-            if self._restore_image.schema == 'demiflow.dataflow_recovery_image.v6':
-                partitions = {item.participant_id: self._restore_image.cut.work_specs[item.work_id].partition_id
-                              for item in self._restore_image.contributions}
-            transforms = {n.occurrence_id for n in self._graph.nodes if n.kind == "transform"}
-            terminal_inputs = {edge.edge_id for edge in self._graph.edges
-                               if edge.consumer in self._graph.terminals}
-            from demiflow.execution.checkpoint.residency import participants_for
-            residency = self._checkpoint.residency or {}
-            retired = set(residency.get('completed_stages', ()))
-            if residency.get('phase_complete'):
-                retired.update(residency['active_stages'])
-            retired_ids = set(participants_for(self._physical, retired))
-            if residency.get('schema') in ('demiflow.durable_residency.v2', 'demiflow.durable_residency.v3'):
-                from demiflow.execution.checkpoint.residency import member_partitions, participant_ids
-                parts = member_partitions(self._physical, residency, 'completed')
-                if residency['phase_complete']:
-                    parts |= member_partitions(self._physical, residency, 'active')
-                retired_ids = set(participant_ids(self._physical, parts))
-            for contribution in self._restore_image.contributions:
-                if (contribution.completion_ref is not None
-                        and self._restore_image.completed_work.get(contribution.work_id)
-                            == contribution.completion_ref):
-                    # A v7 natural completion can retain actual operator state
-                    # as evidence. Its work is already complete, so this state
-                    # is never hydrated or required to resume an actor.
-                    continue
-                # Older iterator-close cuts can mark the terminal's input
-                # closed while a finite kernel still has an unproduced suffix.
-                # This is not evidence of satisfying the declared action: the
-                # completed/limit-satisfied branch above already handled that.
-                # Refuse before any participant starts, rather than replaying
-                # these closures as proof of a new final publication.
-                frontier_ref = contribution.operator_states.get(identity(
-                    ['worker-frontier', partitions[contribution.participant_id]]))
-                if frontier_ref is not None:
-                    frontier = json.loads(b''.join(self._store.read(
-                        frontier_ref, max_bytes=self._bounds.max_state_bytes)))
-                    if terminal_inputs.intersection(frontier.get('closed_inputs', ())):
-                        raise DataflowError('INCOMPATIBLE_HISTORY',
-                            'incomplete action closed its terminal input without satisfying its declared demand')
-                if contribution.participant_id in retired_ids:
-                    continue  # Its original ACKed output is restored, not its actor.
-                for occ, ref in contribution.operator_states.items():
-                    if occ not in transforms or ref is None:
-                        continue
-                    image = state_codec.loads(read_kernel_image(self._store, ref, self._bounds,
-                        occurrence=occ, partition=partitions[contribution.participant_id]),
-                        max_bytes=self._bounds.max_state_bytes)
-                    for state in [image.get('state'), *(image.get('worker_states') or [])]:
-                        if state and state.get("mode") == "nonrecoverable":
-                            raise DataflowError("INCOMPATIBLE_HISTORY", "actor state cannot resume: " + state["reason"],
-                                                context={"occurrence_id": occ})
+            self._verify_restored_actor_images()
         # Only the authenticated final-result branch above may bypass this
         # gate. An old run without kernel images still has no proof that its
         # paid calls used stable work identities; never infer that version
@@ -1736,10 +1677,78 @@ class DataflowExecution:
         self._configure_phases()
         if self._durable_residency is None:
             self._restore_completed_channels()
+        # Recovery verification and channel restoration returned; their decode
+        # buffers are gone. Keep actual restored maps and all independent
+        # owners before admitting K1's original physical binding workspace.
+        if self._control_residency is not None:
+            self._control_residency.finish_control_step()
         self._launch_phase()
         self._started = True
         self._state = "running"
         self._checkpoint_at = time.monotonic()
+
+    def _verify_restored_actor_images(self):
+        """Validate original images in a temporary scope before K1 admission."""
+        # Validate all actor images before ANY participant executes again.
+        # A completed final result is safe to read without recreating actors.
+        from demiflow.execution.contracts import state_codec
+        from demiflow.execution.storage.streams import read_kernel_image
+        from ..contracts.dataflow_codec import compute_participant_id
+        from demiflow.execution.contracts.recovery_contract import identity
+        partitions = {compute_participant_id(stage.stage_id, partition): partition
+                      for stage in self._physical.stages for partition in stage.partitions}
+        if self._restore_image.schema == 'demiflow.dataflow_recovery_image.v6':
+            partitions = {item.participant_id: self._restore_image.cut.work_specs[item.work_id].partition_id
+                          for item in self._restore_image.contributions}
+        transforms = {n.occurrence_id for n in self._graph.nodes if n.kind == "transform"}
+        terminal_inputs = {edge.edge_id for edge in self._graph.edges
+                           if edge.consumer in self._graph.terminals}
+        from demiflow.execution.checkpoint.residency import participants_for
+        residency = self._checkpoint.residency or {}
+        retired = set(residency.get('completed_stages', ()))
+        if residency.get('phase_complete'):
+            retired.update(residency['active_stages'])
+        retired_ids = set(participants_for(self._physical, retired))
+        if residency.get('schema') in ('demiflow.durable_residency.v2', 'demiflow.durable_residency.v3'):
+            from demiflow.execution.checkpoint.residency import member_partitions, participant_ids
+            parts = member_partitions(self._physical, residency, 'completed')
+            if residency['phase_complete']:
+                parts |= member_partitions(self._physical, residency, 'active')
+            retired_ids = set(participant_ids(self._physical, parts))
+        for contribution in self._restore_image.contributions:
+            if (contribution.completion_ref is not None
+                    and self._restore_image.completed_work.get(contribution.work_id)
+                        == contribution.completion_ref):
+                # A v7 natural completion can retain actual operator state
+                # as evidence. Its work is already complete, so this state
+                # is never hydrated or required to resume an actor.
+                continue
+            # Older iterator-close cuts can mark the terminal's input
+            # closed while a finite kernel still has an unproduced suffix.
+            # This is not evidence of satisfying the declared action: the
+            # completed/limit-satisfied branch above already handled that.
+            # Refuse before any participant starts, rather than replaying
+            # these closures as proof of a new final publication.
+            frontier_ref = contribution.operator_states.get(identity(
+                ['worker-frontier', partitions[contribution.participant_id]]))
+            if frontier_ref is not None:
+                frontier = json.loads(b''.join(self._store.read(
+                    frontier_ref, max_bytes=self._bounds.max_state_bytes)))
+                if terminal_inputs.intersection(frontier.get('closed_inputs', ())):
+                    raise DataflowError('INCOMPATIBLE_HISTORY',
+                        'incomplete action closed its terminal input without satisfying its declared demand')
+            if contribution.participant_id in retired_ids:
+                continue  # Its original ACKed output is restored, not its actor.
+            for occ, ref in contribution.operator_states.items():
+                if occ not in transforms or ref is None:
+                    continue
+                image = state_codec.loads(read_kernel_image(self._store, ref, self._bounds,
+                    occurrence=occ, partition=partitions[contribution.participant_id]),
+                    max_bytes=self._bounds.max_state_bytes)
+                for state in [image.get('state'), *(image.get('worker_states') or [])]:
+                    if state and state.get("mode") == "nonrecoverable":
+                        raise DataflowError("INCOMPATIBLE_HISTORY", "actor state cannot resume: " + state["reason"],
+                                            context={"occurrence_id": occ})
 
     def _assert_source_window_recovery(self):
         """Authenticate selected progress and run custody before any source lease.
@@ -2292,6 +2301,13 @@ class DataflowExecution:
         if self._cancelled:
             return ExecutionStatus(state='cancelled', pending_events=0, confirmed_rows=self._confirmed_rows)
         self._check_stop()
+        if self._confirmed_readonly:
+            # A final ACK retains its sealed physical plan for authenticating
+            # output, but grants no scheduler, workers or new checkpoint work.
+            if (self._state != 'succeeded' or self._terminal_result is None
+                    or self._scheduler is not None or self._scope_open):
+                raise DataflowError('FENCED', 'Read-only pump lost its original final-result boundary')
+            return ExecutionStatus(state=self._state, pending_events=0, confirmed_rows=self._confirmed_rows)
         if self._state == "succeeded" and self._physical is None:
             return ExecutionStatus(state=self._state, pending_events=0, confirmed_rows=self._confirmed_rows)
         if self._waiting_for_fit and not self._stopping:
@@ -3658,6 +3674,17 @@ class DataflowExecution:
                 capture_id = (capture.registrations[contribution.work_id].capture_id
                               if capture is not None else None)
                 targets.append((endpoint, contribution, capture_id))
+        if capture is not None:
+            # Selected material has its own registered capture and real body
+            # holds, even when it shares the business work's physical worker.
+            # Freeze every original receipt before ACK, then use the identical
+            # command afterward. No material receipt advances business state.
+            for capture_id, fragment in sorted(capture.gaps.fragments.items()):
+                work_id = fragment['identity'][0]
+                contribution = next((value for _, value, _ in targets if value.work_id == work_id), None)
+                if contribution is None or fragment['adopted'] is None:
+                    raise DataflowError('FENCED', 'Material receipt lacks its original saved/adopted work boundary')
+                targets.append((fragment['endpoint'], contribution, capture_id))
         return tuple(targets)
 
     def _publication_receipt(self, image, contribution, *, capture_id, proof=None):
