@@ -86,7 +86,8 @@ def test_legacy_no_child_marker_requires_actual_unit_evidence(original,monkeypat
 def test_actual_m08_recovery_appends_unit_proof_before_original_share_gate(original,tmp_path,child_count,legacy):
     """Real process/unit lock +08 recovery/SQL projection +15 census gate."""
     import os,subprocess,sys,time
-    from contextlib import nullcontext
+    from contextlib import contextmanager
+    from demiflow.execution.scheduler.control_budget import ControlBudget
     from demiflow.execution.hosts.execution_recovery import recover_execution_resources
     from demiflow.execution.hosts.run_state import RunResourceState
     from demiflow.resources.process_unit import ManagedProcessUnit,_save,process_identity
@@ -96,11 +97,12 @@ def test_actual_m08_recovery_appends_unit_proof_before_original_share_gate(origi
     root=journal.directory.with_name(journal.directory.name+'-driver-resources')
     unit=ManagedProcessUnit(root/'units')
     fd,inode=unit.acquire_unit(SCOPE,'a','b'*64,deadline=time.monotonic()+3)
-    parent=subprocess.Popen([sys.executable,'-c','import time;time.sleep(.1)'])
+    complete_zero=child_count==0 and not legacy
+    parent=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)' if complete_zero else 'import time;time.sleep(.1)'],pass_fds=(fd,))
     physical={**process_identity(parent.pid),'unit':inode}
-    child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)'],pass_fds=(fd,))
+    child=(None if complete_zero else subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)'],pass_fds=(fd,)))
     _save(unit.directory(SCOPE,'a')/'process.json',dict(spec_hash='b'*64,identity=physical))
-    parent.wait(timeout=3)
+    if not complete_zero:parent.wait(timeout=3)
     try:
         with journal.execution_guard('fence') as db:
             # Upgrade the test's minimal original resource rows to 08's native
@@ -125,15 +127,28 @@ def test_actual_m08_recovery_appends_unit_proof_before_original_share_gate(origi
         if not legacy or child_count:
             assert census['member_digest']==proof['member_digest'] and census['inventory_revision']==proof['inventory_revision']
         check=lambda:journal.request_senders_exited(run_id='run',prior_attempt=1,bounds=service._bounds)
+        budget=ControlBudget(capacity_bytes=service._bounds.max_resident_bytes,completion_bytes=1<<20)
+        files=0
+        @contextmanager
+        def file_slots(count):
+            nonlocal files
+            assert files+count<=8
+            files+=count
+            try:yield
+            finally:files-=count
         def recover():
             return recover_execution_resources(journal,journal.recovery_identity(),'next',deadline=time.monotonic()+3,
-                file_slots=lambda count:nullcontext(),control_memory=lambda count,**kw:nullcontext(),max_bytes=service._bounds.max_resident_bytes)
+                file_slots=file_slots,control_memory=lambda count:budget.acquire(('original-recovery',),count),
+                max_bytes=service._bounds.max_resident_bytes)
         before=state.read_cleanup_allocation(SCOPE,'a')['document']
         assert not check()
-        # Parent has died but the original unit is held by a real descendant.
+        # A complete zero census still has its live original parent. Nonzero
+        # or legacy unknown has a dead parent and a real descendant unit hold.
         with pytest.raises(ResourceError):recover()
         assert not check() and state.read_cleanup_allocation(SCOPE,'a')['document']==before
-        child.terminate();child.wait(timeout=3);os.close(fd);fd=None
+        assert files==0 and not any(budget.usage().values())
+        process=parent if complete_zero else child
+        process.terminate();process.wait(timeout=3);os.close(fd);fd=None
         recover()
         after=state.read_cleanup_allocation(SCOPE,'a')['document']
         verified=after.pop('unit_exit_verification')
@@ -142,7 +157,8 @@ def test_actual_m08_recovery_appends_unit_proof_before_original_share_gate(origi
         assert verified['evidence_kind']==('physical_unit_exit' if child_count or legacy else 'complete_zero_intents')
         assert check()
         recover() # Exact recovery retry remains idempotent in original resource row.
-        assert check()
+        assert check() and files==0 and not any(budget.usage().values())
     finally:
-        if child.poll() is None:child.terminate();child.wait(timeout=3)
+        for process in (parent,child):
+            if process is not None and process.poll() is None:process.terminate();process.wait(timeout=3)
         if fd is not None:os.close(fd)
