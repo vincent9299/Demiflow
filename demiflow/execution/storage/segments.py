@@ -962,7 +962,10 @@ class RecordBlocks:
             if free <= 0:
                 raise DataflowError('BUDGET_EXCEEDED', 'Native sizing exhausted original frame')
             narrowed = replace(self.bounds, max_resident_bytes=free)
-            proof = native_ipc_storage_bound(batch, bounds=narrowed)
+            proof = native_ipc_storage_bound(batch, bounds=self.bounds,
+                resident_bytes=min(self._workspace_limit or self.bounds.max_resident_bytes,
+                    self.bounds.max_resident_bytes if resident_bytes is None else resident_bytes),
+                retained=retained)
             facts = native_buffer_holding_facts(batch, bounds=narrowed)
             from demiflow.execution.contracts.source_native import source_rows_metadata
             metadata_room = free - facts.backing_bytes - facts.layout_bytes
@@ -974,7 +977,8 @@ class RecordBlocks:
         if bound is None:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Native batch has no fixed IPC format proof')
         size, rows = bound['storage_bytes'], batch.num_rows
-        self._check_workspace(bound['sizing_workspace_bytes'])
+        # 16 already admitted sizing, including the original native basis,
+        # before Arrow allocated. An opaque second admission loses that basis.
         retained = facts.backing_bytes + facts.layout_bytes + 512
         if (any(type(v) is not int or not 0 <= v < 2**63 for v in (rows, size, self.rows + rows, self.bytes + size))
                 or size > self.bounds.max_batch_bytes or self.rows + rows > self.bounds.max_output_rows
@@ -1010,7 +1014,8 @@ class RecordBlocks:
         self.flush()
         key = self._block(None)
         self._admit_metadata(roots=1)
-        self._check_workspace(bound['save_workspace_bytes'])
+        if self._resident_projection.account is None:
+            self._check_workspace(bound['save_workspace_bytes'])
         ref = self._put_native_batch(batch, bound)
         self.blocks[key][1].append(ref, rows=rows)
         self._metadata_revision += 1
@@ -1022,6 +1027,9 @@ class RecordBlocks:
         import hashlib
         import pyarrow as pa
         from demiflow.execution.contracts.native_ipc import native_ipc_write_options
+        if self._resident_projection.account is not None:
+            from demiflow.execution.contracts.native_ipc import admit_native_ipc_save
+            self._index_call(admit_native_ipc_save, batch, bound, bounds=self.bounds)
         if hashlib.sha256(batch.schema.serialize()).hexdigest() != bound['schema_digest']:
             raise DataflowError('FENCED', 'Native prefix schema changed after its size proof')
         size = bound['storage_bytes']
@@ -1048,8 +1056,9 @@ class RecordBlocks:
             # The proof includes this original parent/layout; the pending
             # owner already charges those bytes in retained_bytes. Other
             # parents, frozen metadata and encoder/output peaks still coexist.
-            extra = hold.state.bound['save_workspace_bytes'] - (hold.state.retained - 512)
-            self._check_workspace(max(0, extra))
+            if self._resident_projection.account is None:
+                extra = hold.state.bound['save_workspace_bytes'] - (hold.state.retained - 512)
+                self._check_workspace(max(0, extra))
             with hold.borrow() as batch:
                 ref = self._put_native_batch(batch, hold.state.bound)
                 self.blocks[(self.partition_id, -1)][1].append(ref, rows=hold.state.rows)
