@@ -31,6 +31,7 @@ from demiflow.data import datasink as _sink_declarations
 from demiflow.data import sources as _source_nodes
 from demiflow.data import training as _training_declarations
 from demiflow.execution.sources import literal_source as _literal_declarations
+from demiflow.execution.outputs import dataflow_handles as _materialized_declarations
 from demiflow.lance import model as _write_declarations
 from demiflow.operators.request_client import RequestClient as _RequestClient
 

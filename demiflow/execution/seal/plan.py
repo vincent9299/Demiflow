@@ -277,6 +277,8 @@ def _stage_one_program(declaration: ProgramDeclaration, *, store, bounds: Bounds
     kind = _program_kind(declaration)
     value = _program_value(declaration)
     if kind == 'source':
+        from demiflow.execution.sources.declarations import passive_source_declaration
+        value = passive_source_declaration(value)
         from demiflow.execution.sources.literal_source import literal_reference
         literal = literal_reference(value, bounds)
         if literal is not None:
