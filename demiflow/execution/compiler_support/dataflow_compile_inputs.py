@@ -33,22 +33,14 @@ class CompileAction:
     def __post_init__(self):
         from demiflow.data.plan import LogicalPlan
         from demiflow.data.sources import SourcePlan
-        from demiflow.execution.contracts.dataflow import (
-            _ACTION_KINDS, _enum, _ident, _json_map, thaw_json, validate_take, validate_take_all,
-        )
+        from demiflow.execution.contracts.dataflow import validate_compile_action_fields
         from demiflow.execution.contracts.dataflow_errors import DataflowError
         if not isinstance(self.source, SourcePlan) or type(self.plan) is not LogicalPlan:
             raise DataflowError('INVALID_CONTRACT', 'CompileAction requires a SourcePlan and LogicalPlan')
-        _enum(self.kind, 'CompileAction.kind', _ACTION_KINDS)
-        _ident(self.action_id, 'CompileAction.action_id')
-        object.__setattr__(self, 'arguments', _json_map(thaw_json(self.arguments), 'CompileAction.arguments'))
-        try:
-            if self.kind == 'take':
-                validate_take(self.arguments.get('limit', 20), self.arguments.get('format', 'rows'))
-            elif self.kind == 'take_all':
-                validate_take_all(self.arguments.get('max_rows'), self.arguments.get('max_bytes'))
-        except ValueError as exc:
-            raise DataflowError('INVALID_CONTRACT', str(exc)) from exc
+        # Pass the original container directly: even the first traversal must
+        # be governed by the codec owner's depth, node and document limits.
+        object.__setattr__(self, 'arguments', validate_compile_action_fields(
+            kind=self.kind, action_id=self.action_id, arguments=self.arguments))
 
 
 @dataclass(frozen=True)

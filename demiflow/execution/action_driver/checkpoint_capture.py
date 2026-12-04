@@ -26,16 +26,29 @@ def downstream_stage_order(graph, physical, stage_ids):
 
 class CaptureRound:
     """Only volatile orchestration; 13/15 still own registration and publication."""
-    def __init__(self, execution, works, owners, *, completed=None, residency=None, chunk_frontiers=None, final=False):
+    def __init__(self, execution, works, owners, *, completed=None, residency=None, residency_inputs=None, chunk_frontiers=None, final=False):
         self.execution = execution
+        control = getattr(execution, '_control_residency', None)
+        if control is not None:
+            # Each local unit can retain one request over the same original
+            # membership. Include both that worst-case membership product and
+            # the fixed routing/index containers before begin records a cut.
+            # Payloads received later still use the original event admission.
+            control.reserve_retained((works, owners, completed or {}, residency,
+                chunk_frontiers, residency_inputs, getattr(execution._restore_image, 'completed_work', {})),
+                copies=16 + 2 * len(works))
         execution._freeze_capture_progress()
         self.chunk = chunk_frontiers is not None
         completed = completed or {}
         self.registrations, self.captured, self.saved, self.released = {}, {}, set(), set()
         self.boundary_digests = {}
+        self.input_boundaries = {}
         self.completed = {}
         self.inline_completed = {}
         self.saver_requests = {}
+        self.capture_commands = {}
+        from .gap_handoff import GapHandoff
+        self.gaps = GapHandoff(self)
         self.completion_frontiers = dict(getattr(execution._restore_image, 'completed_work', {}))
         self.completion_frontiers.update(completed)
         self.sent = set()
@@ -60,7 +73,14 @@ class CaptureRound:
             inherited = execution._checkpoint.confirmed_chunk_sources(works, chunk_frontiers)
             for work, owner, value in inherited:
                 global_works[work.work_id], global_owners[work.work_id] = work, owner
+            if execution._durable_residency is not None:
+                residency_inputs = execution._durable_metadata_inputs(False,
+                    owners=global_owners, works=global_works, chunk_frontiers=chunk_frontiers)
+        from .chunk_domains import memory_retirement_facts
+        retirements = memory_retirement_facts(execution) if self.chunk else ()
         self.cut = execution._checkpoint.begin(final=final, residency=residency,
+            **({'memory_retirements': retirements} if retirements else {}),
+            **({'residency_inputs': residency_inputs} if residency_inputs is not None else {}),
             participants=tuple(participant(w) for w in global_works.values()),
             work_specs=global_works, work_assignments=global_owners, completed_work={},
             chunk_frontiers=chunk_frontiers or {}, handoff_completions=handoffs if self.chunk else {},
@@ -83,6 +103,15 @@ class CaptureRound:
             self.groups[anchor] = tuple(members)
             for key in members:
                 self.anchor_by_work[key] = anchor
+
+    def control_state(self):
+        """Closed value projection of this driver's retained capture metadata."""
+        return (self.cut, tuple((key, value.capture_id, value.request)
+                    for key, value in self.registrations.items()),
+                self.captured, self.saved, self.released, self.boundary_digests, self.input_boundaries,
+                self.completed, self.inline_completed, self.saver_requests, self.capture_commands,
+                self.completion_frontiers, self.sent, self.registered,
+                self.anchor_by_work, self.groups, self.work_order, self.downstream, self.gaps.control_state())
 
     def _register(self, anchor):
         """Freeze this unit only when its downstream boundary is available."""
@@ -151,6 +180,8 @@ class CaptureRound:
         e = self.execution
         if e._cancelled or e._publication_stopping:
             return  # Late original receipts must not admit another local save.
+        for receiver_id, producer_id in tuple(self.gaps.waiting):
+            self._forward(receiver_id, producer_id)
         for work_id, event in self.completed.items():
             if work_id in self.saved:
                 if work_id not in self.released:
@@ -194,10 +225,21 @@ class CaptureRound:
             if work_id not in self.sent:
                 registration = self.registrations[work_id]
                 allocation, _, epoch = registration.request.work_assignments[work_id]
-                deadline = max(1, int((e._checkpoint_deadline - time.monotonic()) * 1000))
-                e._endpoints[allocation].request_capture(checkpoint_capture_command(registration.request,
-                    capture_id=registration.capture_id, role='business', work_id=work_id,
-                    assignment_epoch=epoch, deadline_ms=deadline, gap_binding=None, bounds=e._bounds))
+                command = self.capture_commands.get(work_id)
+                if command is None:
+                    deadline = max(1, int((e._checkpoint_deadline - time.monotonic()) * 1000))
+                    command = checkpoint_capture_command(registration.request,
+                        capture_id=registration.capture_id, role='business', work_id=work_id,
+                        assignment_epoch=epoch, deadline_ms=deadline, gap_binding=None, bounds=e._bounds)
+                    if e._control_residency is not None:
+                        e._control_residency.reserve_retained(command, copies=2)
+                    self.capture_commands[work_id] = command
+                try:
+                    e._endpoints[allocation].request_capture(command)
+                except DataflowError as error:
+                    if error.code != 'CAPACITY_PENDING':
+                        raise
+                    continue  # Original ACK/control events must keep progressing.
                 self.sent.update(members)
             # Independent partitions are dispatched in this same original
             # control turn. Only a real downstream capture blocks its producer;
@@ -228,6 +270,8 @@ class CaptureRound:
 
     def observe(self, event):
         e = self.execution
+        if self.gaps.observe(event):
+            return
         registration = self.registrations.get(event.work_id)
         if (registration is None or event.payload['cut_id'] != self.cut.cut_id
                 or event.payload['capture_id'] != registration.capture_id):
@@ -236,22 +280,26 @@ class CaptureRound:
             if event.work_id in self.captured:
                 facts = e._checkpoint.observe_captured(event)
                 if (facts['output_frontier'] != self.captured[event.work_id]
-                        or facts['boundary_digest'] != self.boundary_digests[event.work_id]):
+                        or facts['boundary_digest'] != self.boundary_digests[event.work_id]
+                        or facts.get('input_boundary') != self.input_boundaries.get(event.work_id)):
                     raise DataflowError('FENCED', 'Capture changed after its original fixed frontier')
                 e._seal_captured_source_window(event, facts)
                 return
             facts = e._checkpoint.observe_captured(event)
             self.captured[event.work_id] = facts['output_frontier']
             self.boundary_digests[event.work_id] = facts['boundary_digest']
+            if 'input_boundary' in facts:
+                self.input_boundaries[event.work_id] = facts['input_boundary']
             e._seal_captured_source_window(event, facts)
-            # Both arrival orders are handled. No frontier is inferred from a
-            # mutable endpoint, and zero-output producers are sent too.
+            # Retain the authenticated coordinates, then let this received
+            # event's decode/handler workspace retire. The original advance()
+            # turn forwards both arrival orders (including zero output) before
+            # new business dispatch, without co-resident event/capture copies.
             for producer_id in self.captured.keys() | self.completion_frontiers.keys():
-                self._forward(event.work_id, producer_id)
+                self._queue_forward(event.work_id, producer_id)
             for receiver_id in self.captured:
                 if receiver_id != event.work_id:
-                    self._forward(receiver_id, event.work_id)
-            self.advance()
+                    self._queue_forward(receiver_id, event.work_id)
         elif event.kind == 'checkpoint_saved':
             value = decode_checkpoint_saved(event, bounds=e._bounds)
             if event.work_id in self.saved:
@@ -275,9 +323,16 @@ class CaptureRound:
             if previous is not None and decode_checkpoint_completed(previous, bounds=e._bounds) != ref:
                 raise DataflowError('FENCED', 'Unused capture changed its original completion')
             self.completed[event.work_id] = event
-            self.advance()
         else:
             raise DataflowError('INVALID_CONTRACT', 'Unexpected business capture event')
+
+    def _queue_forward(self, receiver_id, producer_id):
+        if self.chunk or receiver_id == producer_id:
+            return
+        pair = receiver_id, producer_id
+        if pair not in self.gaps.waiting:
+            self.gaps._hold(pair)
+            self.gaps.waiting.add(pair)
 
     def _forward(self, receiver_id, producer_id):
         if self.chunk or receiver_id == producer_id:
@@ -292,6 +347,7 @@ class CaptureRound:
         edges = [edge for edge in e._physical.exchanges if edge.mode != 'finite_sealed'
                  and receiver.partition_id in edge.consumer_partitions]
         if not edges:
+            self.gaps.waiting.discard((receiver_id, producer_id))
             return
         producer = e._works.get(producer_id)
         if producer is not None:
@@ -316,15 +372,29 @@ class CaptureRound:
                 raise DataflowError('FENCED', 'Completed frontier has no original sealed work coordinates')
         if not any(partition in edge.producer_partitions
                    and receiver.partition_id in exchange_stream_targets(edge, partition) for edge in edges):
+            self.gaps.waiting.discard((receiver_id, producer_id))
             return
         allocation, _, epoch = self.cut.work_assignments[receiver_id]
         frontier = ({'completion_ref': artifact_reference_fields(self.completion_frontiers[producer_id])}
                     if producer_id in self.completion_frontiers
                     else {'output_frontier': thaw_json(self.captured[producer_id])})
+        boundary = self.input_boundaries.get(receiver_id)
+        if boundary is not None:
+            try:
+                saver_sets = self.gaps.saver_sets(receiver_id, partition, edges)
+            except DataflowError as error:
+                if error.code not in ('CAPACITY_PENDING', 'UNKNOWN_EFFECT'):
+                    raise
+                self.gaps._hold((receiver_id, producer_id))
+                self.gaps.waiting.add((receiver_id, producer_id))
+                return
+            frontier.update(schema='demiflow.checkpoint_frontier_control.v2', saver_sets=saver_sets)
         e._endpoints[allocation].send_checkpoint_frontier(dict(kind='checkpoint_frontier',
             cut_id=self.cut.cut_id, capture_id=self.registrations[receiver_id].capture_id,
             work_id=receiver_id, assignment_epoch=epoch, **frontier))
+        self.gaps.waiting.discard((receiver_id, producer_id))
 
     @property
     def all_released(self):
-        return self.registered == self.groups.keys() and self.released == self.registrations.keys()
+        return (self.registered == self.groups.keys() and self.released == self.registrations.keys()
+                and self.gaps.all_released and not self.gaps.waiting)

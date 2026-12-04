@@ -12,19 +12,27 @@ from demiflow.execution.outputs.training_publication import confirm_table_consum
 
 
 class FitDependencies:
-    def __init__(self, *, action, services, graph, physical, sealed, scheduler, check_stop):
+    def __init__(self, *, action, services, graph, physical, sealed, scheduler, check_stop, deadline):
         self.action, self.services = action, services
         self.graph, self.physical, self.sealed = graph, physical, sealed
         self.scheduler, self.check_stop = scheduler, check_stop
+        self.deadline = deadline
+        self._check_deadline()
         self.deployment = resolve_training_deployment(action.context)
         _, _, code = load_sealed_dataflow(sealed, action_id=action.action_id,
                                            store=services.store, bounds=services.bounds)
         self.pins = code['programs']
+        self._check_deadline()
         self.owners = {o: s.stage_id for s in physical.stages for o in s.occurrences}
         self.sources = set(graph.sources)
         self.controls, self.results, self.bindings = {}, {}, {}
         self.fixed = {}
         bind_action_deployment(action, self.deployment.project_id, self.deployment.binding)
+
+    def _check_deadline(self):
+        self.check_stop()
+        if time.monotonic() >= self.deadline:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Fit admission exceeded the original action deadline')
 
     def verify_initial_replay(self):
         """Prove existing jobs from sealed direct inputs before any row replay."""
@@ -46,6 +54,7 @@ class FitDependencies:
         return bool(controls)
 
     def _control(self, job, parents, image):
+        self._check_deadline()
         conf = job.configuration
         schemas = {'train': conf['train_schema'], **conf['monitor_schemas']}
         fixed, parent = {}, thaw_record_value(conf['parent'])
@@ -86,7 +95,9 @@ class FitDependencies:
             from demiflow.execution.hosts.training_host import ManagedFitHost
             provider = ManagedFitHost(action=self.action, services=self.services, scheduler=self.scheduler,
                          sealed=self.sealed, occurrence=job.occurrence_id, binding=binding,
-                         job_resources=self.services.job_resources, timeout_ms=self.services.policy.control_timeout_ms)
+                         job_resources=self.services.job_resources, timeout_ms=self.services.policy.control_timeout_ms,
+                         deadline=self.deadline)
+        self._check_deadline()
         runtime = FitRuntime(self.action, job.occurrence_id, request, binding, provider)
         if parent:
             runtime.retain_parent(**parent)
@@ -203,19 +214,18 @@ class FitDependencies:
                                       write_occurrence=occurrence)
 
     def cancel(self):
+        from .dataflow import _retain_cleanup_error
         failure = None
         for runtime in self.controls.values():
             try:
                 runtime.cancel()
             except BaseException as exc:
-                if failure is None:
-                    failure = exc
-                elif exc is not failure:
-                    failure.add_note('Fit cancellation also failed: ' + str(exc))
+                failure = _retain_cleanup_error(failure, exc, 'Fit cancellation also failed: ')
         if failure is not None:
             raise failure
 
     def drain_cancel(self, deadline):
+        from .dataflow import _retain_cleanup_error
         pending = list(self.controls.values())
         while pending:
             remaining_controls, failure = [], None
@@ -225,10 +235,7 @@ class FitDependencies:
                         remaining_controls.append(runtime)
                 except BaseException as exc:
                     remaining_controls.append(runtime)
-                    if failure is None:
-                        failure = exc
-                    elif exc is not failure:
-                        failure.add_note('Fit cancellation also failed: ' + str(exc))
+                    failure = _retain_cleanup_error(failure, exc, 'Fit cancellation also failed: ')
             # Provider errors are not permission to replay its request. All
             # siblings got this round; retain every original runtime for close.
             if failure is not None:
@@ -242,15 +249,13 @@ class FitDependencies:
             time.sleep(min(.05, remaining))
 
     def release(self):
+        from .dataflow import _retain_cleanup_error
         failure = None
         for key in self.results:
             try:
                 self.controls[key].release_active()
             except BaseException as exc:
-                if failure is None:
-                    failure = exc
-                elif exc is not failure:
-                    failure.add_note('Fit release also failed: ' + str(exc))
+                failure = _retain_cleanup_error(failure, exc, 'Fit release also failed: ')
         if failure is not None:
             raise failure
 

@@ -6,7 +6,7 @@ snapshot; only an actual consumer frontier can mark a delivery consumed.
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
-from demiflow.execution.checkpoint.residency import DURABLE_SCHEMA as SCHEMA, PARTITION_SCHEMA, member_partitions
+from demiflow.execution.checkpoint.residency import DURABLE_SCHEMA as SCHEMA, PARTITION_SCHEMA, WORK_SCHEMA, member_partitions
 from demiflow.execution.scheduler.residency import partition_phases, choose_durable_phase
 
 
@@ -39,7 +39,7 @@ class DurableResidency:
         self.schema = (PARTITION_SCHEMA if any(set(parts) != {
             part for sid in group for part in members[sid]} for group, parts in phases) else SCHEMA)
         if prior is not None:
-            if prior['schema'] != self.schema:
+            if prior['schema'] not in (self.schema, WORK_SCHEMA):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'cannot reinterpret finite phase history as parked streaming')
             exchange.restore_parked_channels(prior, image=image,
                 assert_recovered_custody=assert_recovered_custody)
@@ -96,12 +96,12 @@ class DurableResidency:
     def launched(self, endpoints, by_partition, *, active_work_assignments):
         assignments = []
         for endpoint in endpoints.values():
-            binding = endpoint._work_binding
+            binding = endpoint.logical_worker_identity[1]
             if binding is None or binding[0] not in active_work_assignments:
                 continue
             work, owner = active_work_assignments[binding[0]]
-            if (not endpoint._work_started or work.work_id != binding[0]
-                    or owner != (endpoint._allocation_id, endpoint._boot_id, binding[1])
+            if (not endpoint.binding_snapshot().work_started or work.work_id != binding[0]
+                    or owner != (*endpoint.worker_identity, binding[1])
                     or by_partition.get(work.partition_id) is not endpoint):
                 raise DataflowError('FENCED', 'Parked inputs require their actual started work and epoch')
             assignments.append((endpoint, {work.partition_id}))
@@ -111,7 +111,7 @@ class DurableResidency:
         if not active_sources and not self.can_drain_in_place(
                 active_work_assignments=active_work_assignments, completed_work_ids=self._confirmed_work_ids):
             for endpoint, _ in assignments:
-                work_id, epoch = endpoint._work_binding
+                work_id, epoch = endpoint.logical_worker_identity[1]
                 endpoint.send_business({'kind': 'park', 'work_id': work_id, 'assignment_epoch': epoch})
 
     def can_drain_in_place(self, *, active_work_assignments, completed_work_ids):
@@ -181,16 +181,21 @@ class DurableResidency:
             waiting_for=self._parked_work_ready)
         return selected == self.active_index
 
-    def metadata(self, phase_done, satisfied_splits):
-        from demiflow.execution.checkpoint.residency import durable_metadata
-        return durable_metadata(self._physical, schema=self.schema, epoch=self.epoch,
-            active_stages=self.groups[self.active_index], active_partitions=self.partition_groups[self.active_index],
-            visited=self.visited, completed=self.completed - set(self.partition_groups[self.active_index]),
-            phase_done=phase_done,
-            finite_seals=self._exchange.finite_seals, satisfied_splits=satisfied_splits,
-            deliveries=self._exchange.parked_snapshot(), edge_eoi=self._exchange.edge_eoi,
-            satisfied_inputs=self._exchange.satisfied_inputs, bounds=self._bounds)
+    def metadata_inputs(self, phase_done, satisfied_splits, *, active_work_assignments,
+                        completed_work_ids, chunk_frontiers, confirmed_image):
+        """Project original unconfirmed work membership for 13's same-cut builder.
 
+        WAIT_RELEASE/completed-but-unACKed members still belong to this window;
+        they are never promoted to completed_work_ids. Only the original ACK
+        supplies that set. 13 creates and validates the cut before formatting.
+        """
+        return dict(schema=WORK_SCHEMA,
+            epoch=0 if confirmed_image is None else confirmed_image.cut.sequence,
+            active_work_assignments=dict(active_work_assignments),
+            completed_work_ids=frozenset(completed_work_ids), chunk_frontiers=dict(chunk_frontiers),
+            phase_done=phase_done, finite_seals=self._exchange.finite_seals,
+            satisfied_splits=satisfied_splits, deliveries=self._exchange.parked_snapshot(),
+            edge_eoi=self._exchange.edge_eoi, satisfied_inputs=self._exchange.satisfied_inputs)
 
     def committed(self, image, phase_done, *, residency, active_work_assignments, keep_current=False):
         if keep_current and (phase_done or not self.can_continue_after_cut(image,

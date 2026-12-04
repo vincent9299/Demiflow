@@ -77,9 +77,11 @@ def test_finite_drain_requires_original_input_and_no_absent_incremental_peer(mis
 def test_finite_launch_keeps_idle_shell_out_of_original_exchange_controls():
     state = residency()
     messages, assigned = [], []
-    active = SimpleNamespace(_work_binding=('active-work', 3), _work_started=True,
-        _allocation_id='original-allocation', _boot_id='original-boot', send_business=messages.append)
-    spare = SimpleNamespace(_work_binding=None, send_business=lambda command: pytest.fail('idle business control'))
+    active = SimpleNamespace(logical_worker_identity=(('original-allocation', 'original-boot'), ('active-work', 3)),
+        worker_identity=('original-allocation', 'original-boot'),
+        binding_snapshot=lambda: SimpleNamespace(work_started=True), send_business=messages.append)
+    spare = SimpleNamespace(logical_worker_identity=(('spare', 'boot'), None),
+        send_business=lambda command: pytest.fail('idle business control'))
 
     def launch(assignments, by_partition, edges):
         assigned.extend(assignments)

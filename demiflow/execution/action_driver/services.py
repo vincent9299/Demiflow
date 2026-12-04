@@ -99,11 +99,21 @@ def _domain_proof_callbacks(action, store, bounds, *, deadline):
 
 
 def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: Bounds,
-                         exchange_shared_min_bytes: int = 1 << 20, deadline=None) -> DriverServices:
+                         deployment, exchange_shared_min_bytes: int = 1 << 20, deadline=None,
+                         purpose='execute') -> DriverServices:
+    """Assemble original owners for execution or confirmed-result verification.
+
+    confirmed_results opens only the original store and action journal service.
+    Its resources field is absent (None), hosts are empty and it cannot grant
+    work; 13 must still authenticate a final result before 03 exposes a reader.
+    """
+    from .dataflow import _retain_cleanup_error
     if not isinstance(policy, RuntimePolicy):
         raise DataflowError("INVALID_CONTRACT", "policy must be a RuntimePolicy")
     if not isinstance(bounds, Bounds):
         raise DataflowError("INVALID_CONTRACT", "bounds must be a Bounds")
+    if purpose not in ('execute', 'confirmed_results'):
+        raise DataflowError('INVALID_CONTRACT', 'Unknown driver service purpose')
     if type(exchange_shared_min_bytes) is not int or not 0 < exchange_shared_min_bytes < 2**63:
         raise DataflowError('INVALID_CONTRACT', 'exchange_shared_min_bytes must be a positive int63')
     if deadline is None:
@@ -116,6 +126,12 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
                              journal=port, bounds=bounds)
     journal_service = None
     try:
+        if purpose == 'confirmed_results':
+            journal_service = DriverJournalService(action, store=store, bounds=bounds)
+            return DriverServices(action=action, journal_service=journal_service, store=store,
+                resources=None, policy=policy, bounds=bounds, hosts=(),
+                clock_ms=lambda: int(time.time() * 1000),
+                exchange_shared_min_bytes=exchange_shared_min_bytes)
         from demiflow.execution.hosts.configuration import store_reclamation_binding
         from demiflow.execution.contracts.recovery_contract import identity
         from demiflow.execution.contracts.dataflow import thaw_json
@@ -125,7 +141,7 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
             _, physical, _ = load_dataflow(run.directory, action.action_id, store=store, bounds=bounds)
             policy = replace(policy, worker_mode=physical.policy.worker_mode)
         resources, job_resources, job_gpu = driver_resources(action, policy,
-            deployment=run.worker_host.control, store=store, bounds=bounds, deadline=deadline)
+            deployment=deployment, store=store, bounds=bounds, deadline=deadline)
         binding = store_reclamation_binding(store, provider=resources.provider)
         binding_key = identity(['artifact-reclamation-binding-v1', store.store_id])
         original_binding = run.journal.source_binding(binding_key)
@@ -141,7 +157,7 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
                 try:
                     final.close()
                 except BaseException as cleanup:
-                    failure.add_note('Replacement store cleanup also failed: ' + str(cleanup))
+                    _retain_cleanup_error(failure, cleanup, 'Replacement store cleanup also failed: ')
                 raise
             store = final
         from demiflow.execution.hosts.endpoints import _startup_remaining
@@ -169,7 +185,7 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
             try:
                 close()
             except BaseException as cleanup:
-                failure.add_note('Driver service cleanup also failed: ' + str(cleanup))
+                _retain_cleanup_error(failure, cleanup, 'Driver service cleanup also failed: ')
         raise
 
 

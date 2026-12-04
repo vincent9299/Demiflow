@@ -42,6 +42,9 @@ def initialize(ex):
 def _restore_domains(ex, image):
     """Restore bounded positions from 13's exact ACK, without old physical owners."""
     completed = ex._checkpoint.confirmed_chunk_completions(image)
+    members = ex._checkpoint.recovery_members(image, bounds=ex._bounds,
+        deadline=time.monotonic() + ex._bounds.timeout_ms / 1000)
+    _hold(ex, members, copies=2)
     for domain, frontier in image.chunk_frontiers.items():
         state = ex._chunk_domains[domain]
         state.update(source_cursors={cursor.split_id: cursor for cursor in frontier.source_cursors},
@@ -50,6 +53,15 @@ def _restore_domains(ex, image):
             source_closed=all(cursor.end_of_input for cursor in frontier.source_cursors), finished=frontier.finished)
         works = [work for work in image.cut.work_specs.values() if work.chunk is not None and work.chunk.domain_id == domain]
         works.extend(work for work in frontier.ready_work if work.chunk.domain_id == domain)
+        for member in members:
+            original = member['work']
+            if original.chunk is None or original.chunk.domain_id != domain:
+                continue
+            same = [work for work in works if work.work_id == original.work_id]
+            if any(work != original for work in same):
+                raise DataflowError('FENCED', 'Chunk recovery changed its authenticated original member')
+            if not same:
+                works.append(original)
         from demiflow.execution.checkpoint.chunk_inheritance import identity_work
         works.extend(identity_work(completed[key]) for key in (*frontier.completed, *frontier.retained_deliveries)
                      if key not in image.cut.work_specs)
@@ -112,16 +124,25 @@ def _scope_store(ex, chunk):
     return ex._store.scoped(scope, bounds=ex._bounds)
 
 
-def _decode(ex, event, *, name):
+def _decode(ex, event, *, name, completion_work=None):
     from demiflow.execution.contracts.chunk_control import decode_chunk_event
     value = decode_chunk_event(event, bounds=ex._bounds)
     if type(value) is ArtifactRef:
+        if completion_work is not None:
+            ex._control_residency.check_completion(completion_work,
+                owner=(event.allocation_id, event.boot_id, event.assignment_epoch), encoded_bytes=value.size_bytes)
+            raw = b''.join(ex._store.read(value, max_bytes=ex._bounds.max_control_bytes))
+            return decode_wire(raw, type_name=name, bounds=ex._bounds), value
         port = ex._control_residency.event_port(event) if ex._control_residency is not None else None
         if port is not None:
             port.reserve_raw(value.size_bytes)
         raw = b''.join(ex._store.read(value, max_bytes=ex._bounds.max_control_bytes))
         return (decode_wire if port is None else port.decode_wire)(raw, type_name=name, bounds=ex._bounds), value
-    return value, sha256(encode_wire(value, type_name=name, bounds=ex._bounds)).hexdigest()
+    raw = encode_wire(value, type_name=name, bounds=ex._bounds)
+    if completion_work is not None:
+        ex._control_residency.check_completion(completion_work,
+            owner=(event.allocation_id, event.boot_id, event.assignment_epoch), encoded_bytes=len(raw))
+    return value, sha256(raw).hexdigest()
 
 
 def _work(ex, chunk, *, previous_stage, producer_partition, root):
@@ -151,7 +172,7 @@ def _source_accept(ex, entry):
     chunk, ref = entry['chunk'], entry['source_ref']
     work_id, (allocation, boot, epoch) = entry['source_owner']
     endpoint = ex._endpoints[allocation]
-    if endpoint._boot_id != boot:
+    if endpoint.worker_identity[1] != boot:
         raise DataflowError('FENCED', 'Source custody changed its original physical birth')
     command = dict(schema='demiflow.source_chunk_accepted.v1', kind='source_chunk_accepted',
         work_id=work_id, assignment_epoch=epoch,
@@ -206,7 +227,7 @@ def accept_ready(ex, event):
         from demiflow.execution.contracts.transport import endpoint_from_document
         block = chunk.input_ref
         if (getattr(block, 'peer', None) is None
-                or endpoint_from_document(block.peer['producer']) != ex._endpoints[event.allocation_id]._transport_endpoint
+                or endpoint_from_document(block.peer['producer']) != ex._endpoints[event.allocation_id].binding_snapshot().installed_transport
                 or (block.row_count, block.encoded_bytes) != (chunk.row_count, chunk.encoded_bytes)):
             raise DataflowError('FENCED', 'Source ready differs from its actual physical outbox')
     work = _work(ex, chunk, previous_stage=source.stage_id, producer_partition=source.partition_id, root=chunk.input_ref)
@@ -244,10 +265,10 @@ def register_input(ex, work, lease, epoch):
         raise DataflowError('FENCED', 'Chunk input lost its original ready work')
     allocation, boot, producer_work, producer_epoch, partition = entry['producer']
     producer, receiver = ex._endpoints[allocation], ex._endpoints[lease.allocation_id]
-    if producer._boot_id != boot:
+    if producer.worker_identity[1] != boot:
         raise DataflowError('FENCED', 'Chunk producer differs from original body owner')
     block, = work.input_refs
-    spec, = (spec for spec in receiver._assignment.inputs if spec.chunk_domain_id == work.chunk.domain_id)
+    spec, = (spec for spec in receiver.execution_view().assignment.inputs if spec.chunk_domain_id == work.chunk.domain_id)
     payload = dict(delivery_id=block.block_id, producer_partition=partition, target_partition=work.partition_id,
         edge_id=spec.edge_id, route_epoch=spec.route_epoch, block=transfer_document(block, bounds=ex._bounds),
         first_route_sequence=0 if block.row_count else None, last_route_sequence=block.row_count - 1 if block.row_count else None)
@@ -271,9 +292,9 @@ def bind_input(ex, work, lease, epoch):
     allocation, boot, producer_work, producer_epoch, partition = entry['producer']
     producer, receiver = ex._endpoints[allocation], ex._endpoints[lease.allocation_id]
     block, = work.input_refs
-    if producer._boot_id != boot or endpoint_from_document(block.peer['producer']) != producer._transport_endpoint:
+    if producer.worker_identity[1] != boot or endpoint_from_document(block.peer['producer']) != producer.binding_snapshot().installed_transport:
         raise DataflowError('FENCED', 'Ready input lost its actual original physical producer')
-    spec, = (spec for spec in receiver._assignment.inputs if spec.chunk_domain_id == work.chunk.domain_id)
+    spec, = (spec for spec in receiver.execution_view().assignment.inputs if spec.chunk_domain_id == work.chunk.domain_id)
     deadline = ex._policy.control_timeout_ms
     source, destination = producer.transport_endpoint(deadline_ms=deadline), receiver.transport_endpoint(deadline_ms=deadline)
     shared = producer.bind_transport_reader(destination, reader_endpoint=receiver, deadline_ms=deadline)
@@ -356,7 +377,9 @@ def dispatch_ready(ex, ready, *, frontiers, startup_deadline):
         return False
     ex._activate(lease, stage, deadline_ms=_startup_remaining(startup_deadline))
     endpoint = ex._endpoints[lease.allocation_id]
-    ex._dispatch_work(lease, stage, work, chunk_frontiers=frontiers, startup_deadline=startup_deadline)
+    if ex._dispatch_work(lease, stage, work, chunk_frontiers=frontiers, startup_deadline=startup_deadline) is False:
+        ex._scheduler.enqueue(ready)
+        return False
     selected_state['active'][position] = entry
     del selected_state['ready'][position]
     ex._await_work_starts((work.work_id,), deadline=startup_deadline)
@@ -375,6 +398,77 @@ def advance(ex, domain_id):
         return
     _retire_confirmed_memory(ex, domain_id)
     _retire_confirmed_durable(ex, domain_id)
+    progress = ex._terminal.publication_progress()
+    if progress is not None:
+        publication_state, _ = _publication_owner(ex, progress[0])
+        publication_state['head_output_rows'] = progress[1]
+    drained = ex._terminal.poll_drained_work()
+    if drained is not None:
+        publication_state, entry = _publication_owner(ex, drained)
+        position = publication_state['next_delivery']
+        if publication_state['completed'].get(position) is not entry:
+            raise DataflowError('FENCED', 'Terminal consumption crossed an original source hole')
+        entry['terminal_rows'] = publication_state['head_output_rows']
+        publication_state['retained'][position] = publication_state['completed'].pop(position)
+        chunk = entry['chunk']
+        publication_state['next_delivery'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split
+                                  else (chunk.split_ordinal, chunk.chunk_ordinal + 1))
+        publication_state['head_output_rows'] = 0
+        _retire_confirmed_memory(ex, chunk.domain_id)
+    if (ex._terminal.publication_progress() is None or ex._terminal.continuation_pending()) and not ex._terminal.replay_pending:
+        entry = state['completed'].get(state['next_delivery'])
+        if entry is not None:
+            value = entry['completion']
+            (sink_id, ref), = value.sinks.items()
+            port = ex._control_residency.retained_port() if ex._control_residency is not None else None
+            if port is not None:
+                port.reserve_raw(ref.size_bytes)
+            raw = b''.join(ex._store.read(ref, max_bytes=ex._bounds.max_control_bytes))
+            manifest = json.loads(raw) if port is None else port.decode(raw)
+            ex._terminal.append_publication(dict(work_id=value.work_id,
+                chunk=_project_payload(value.chunk, 'WorkChunk', bounds=ex._bounds), manifest=manifest),
+                work=entry['work'], action_id=ex._action.action_id, sink_id=sink_id,
+                start_row=state['head_output_rows'])
+    state['finished'] = (state['source_closed'] and state['next_delivery'][0] == len(
+        ex._physical.chunk_policies[domain_id].source_split_ids)
+        and not state['ready'] and not state['active'] and not state['completed'])
+    # Durable W awaits a real ACK; memory W instead awaits actual peer/work
+    # release and can circulate without one. Its separate original custody
+    # window requests a cut only when real metadata/source capacity fills.
+    # A full durable W cannot wait for a row/timer trigger larger than W.
+    # Request only genuinely new consumed progress; an ACKed prefix waiting
+    # for its last physical holder must not start another capture/release loop.
+    policy = ex._physical.chunk_policies[domain_id]
+    latest = None if ex._restore_image is None else ex._restore_image.chunk_frontiers.get(domain_id)
+    confirmed = (0, 0) if latest is None else (latest.next_split_ordinal, latest.next_chunk_ordinal)
+    # Let already-admitted work finish while it can still free its execution
+    # slot. Pressure means the entire W is now consumed but awaiting this ACK,
+    # not merely that a producer has filled W ahead of its live consumers.
+    if (policy.handoff_mode == 'durable_incremental'
+            and len(state['retained']) >= policy.max_pending_chunks
+            and not any(state[role] for role in ('ready', 'active', 'completed'))
+            and state['next_delivery'] > confirmed):
+        ex.request_checkpoint()
+    selected = next_phase(ex)
+    if (selected is not None and ex._durable_residency is not None
+            and selected != ex._durable_residency.active_index):
+        if (not ex._phase_work_assignments and ex._restore_image is not None
+                and not any(state[name] for name in ('ready', 'active', 'completed', 'retained'))
+                and state['stages'][0] in ex._phases[selected]):
+            # The exact consumed ACK and 15's settlement already authorize
+            # this empty original phase to leave. Capturing it again would
+            # invent a participant and spend another P for no new progress.
+            ex._retire_phase(ex._restore_image, chunk_next=selected)
+            return
+        ex.request_checkpoint()
+    # Retained output remains in W until the original ACK and actual body exit.
+
+
+def dispatch_pending(ex):
+    """Authorize ready chunks only after this turn's checkpoint decision."""
+    if (ex._cut is not None or ex._checkpoint_requested or ex._stopping
+            or ex._cancelled or ex._publication_future is not None):
+        return
     from demiflow.execution.contracts.dataflow import ReadyWork
     # Feed the one bounded scheduler queue across domains. A blocked domain
     # cannot hide another domain's head, and no local ready-min becomes a head.
@@ -409,66 +503,6 @@ def advance(ex, domain_id):
         if not dispatch_ready(ex, ready, frontiers=frontiers,
                 startup_deadline=_startup_deadline(ex._policy.control_timeout_ms)):
             break
-    progress = ex._terminal.publication_progress()
-    if progress is not None:
-        publication_state, _ = _publication_owner(ex, progress[0])
-        publication_state['head_output_rows'] = progress[1]
-    drained = ex._terminal.poll_drained_work()
-    if drained is not None:
-        publication_state, entry = _publication_owner(ex, drained)
-        position = publication_state['next_delivery']
-        if publication_state['completed'].get(position) is not entry:
-            raise DataflowError('FENCED', 'Terminal consumption crossed an original source hole')
-        entry['terminal_rows'] = publication_state['head_output_rows']
-        publication_state['retained'][position] = publication_state['completed'].pop(position)
-        chunk = entry['chunk']
-        publication_state['next_delivery'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split
-                                  else (chunk.split_ordinal, chunk.chunk_ordinal + 1))
-        publication_state['head_output_rows'] = 0
-    if (ex._terminal.publication_progress() is None or ex._terminal.continuation_pending()) and not ex._terminal.replay_pending:
-        entry = state['completed'].get(state['next_delivery'])
-        if entry is not None:
-            value = entry['completion']
-            (sink_id, ref), = value.sinks.items()
-            port = ex._control_residency.retained_port() if ex._control_residency is not None else None
-            if port is not None:
-                port.reserve_raw(ref.size_bytes)
-            raw = b''.join(ex._store.read(ref, max_bytes=ex._bounds.max_control_bytes))
-            manifest = json.loads(raw) if port is None else port.decode(raw)
-            ex._terminal.append_publication(dict(work_id=value.work_id,
-                chunk=_project_payload(value.chunk, 'WorkChunk', bounds=ex._bounds), manifest=manifest),
-                work=entry['work'], action_id=ex._action.action_id, sink_id=sink_id,
-                start_row=state['head_output_rows'])
-    state['finished'] = (state['source_closed'] and state['next_delivery'][0] == len(
-        ex._physical.chunk_policies[domain_id].source_split_ids)
-        and not state['ready'] and not state['active'] and not state['completed'])
-    # A full original W cannot wait for a row/timer trigger larger than W.
-    # Request only genuinely new consumed progress; an ACKed prefix waiting
-    # for its last physical holder must not start another capture/release loop.
-    policy = ex._physical.chunk_policies[domain_id]
-    latest = None if ex._restore_image is None else ex._restore_image.chunk_frontiers.get(domain_id)
-    confirmed = (0, 0) if latest is None else (latest.next_split_ordinal, latest.next_chunk_ordinal)
-    # Let already-admitted work finish while it can still free its execution
-    # slot. Pressure means the entire W is now consumed but awaiting this ACK,
-    # not merely that a producer has filled W ahead of its live consumers.
-    if (len(state['retained']) >= policy.max_pending_chunks
-            and not any(state[role] for role in ('ready', 'active', 'completed'))
-            and state['next_delivery'] > confirmed):
-        ex.request_checkpoint()
-    selected = next_phase(ex)
-    if (selected is not None and ex._durable_residency is not None
-            and selected != ex._durable_residency.active_index):
-        if (not ex._phase_work_assignments and ex._restore_image is not None
-                and not any(state[name] for name in ('ready', 'active', 'completed', 'retained'))
-                and state['stages'][0] in ex._phases[selected]):
-            # The exact consumed ACK and 15's settlement already authorize
-            # this empty original phase to leave. Capturing it again would
-            # invent a participant and spend another P for no new progress.
-            ex._retire_phase(ex._restore_image, chunk_next=selected)
-            return
-        ex.request_checkpoint()
-    # Retained output remains in W until the original ACK and actual body exit.
-
 
 def next_phase(ex):
     """Select an existing sealed group with actual ready input; grant nothing."""
@@ -496,8 +530,8 @@ def next_phase(ex):
                       if work.partition_id in members)
         if target == residency.active_index:
             return target
-        source_live = any(endpoint._work_binding is not None
-            and endpoint._assignment.lease.stage_id == state['stages'][0]
+        source_live = any(endpoint.logical_worker_identity[1] is not None
+            and endpoint.execution_view().assignment.lease.stage_id == state['stages'][0]
             for endpoint in ex._endpoints.values())
         count = sum(len(state[role]) for role in ('ready', 'active', 'completed', 'retained'))
         if source_live and count < ex._physical.chunk_policies[domain].max_pending_chunks and not state['source_closed']:
@@ -572,7 +606,18 @@ def _retire_confirmed_durable(ex, domain_id):
     if not wanted:
         return
     from demiflow.execution.storage.gc import collect_retired_chunks
-    result = collect_retired_chunks(ex._action, bounds=ex._bounds)
+    try:
+        result = collect_retired_chunks(ex._action, bounds=ex._bounds, cursor=ex._chunk_gc_cursor)
+    except BaseException as error:
+        try:
+            ex._action.context.request_material_gc(ex._bounds)
+        except BaseException as cleanup:
+            from .dataflow import _retain_cleanup_error
+            _retain_cleanup_error(error, cleanup)
+        raise
+    ex._chunk_gc_cursor = result['next_cursor']
+    if result['blocked'] is not None:
+        ex._action.context.request_material_gc(ex._bounds)
     settled = state.setdefault('settled_scopes', set())
     settled.intersection_update(wanted)
     settled.update(scope for scope in result['settled_scopes'] if scope in wanted)
@@ -588,6 +633,8 @@ def _retire_confirmed_durable(ex, domain_id):
         for key in members:
             work = ex._works.pop(key)
             ex._pending_completions.pop(key, None)
+            if ex._control_residency is not None:
+                ex._control_residency.retire_completion(key)
             ex._phase_work_assignments.pop(key, None)
             ex._work_restore_refs.pop(key, None)
             ex._started_works.discard(key)
@@ -601,8 +648,8 @@ def _retire_confirmed_durable(ex, domain_id):
         state['released_position'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split
                                       else (chunk.split_ordinal, chunk.chunk_ordinal + 1))
         for endpoint in ex._endpoints.values():
-            binding = endpoint._work_binding
-            if binding is None or endpoint._assignment.lease.stage_id != state['stages'][0]:
+            binding = endpoint.logical_worker_identity[1]
+            if binding is None or endpoint.execution_view().assignment.lease.stage_id != state['stages'][0]:
                 continue
             work_id, epoch = binding
             source = ex._works[work_id]
@@ -614,7 +661,150 @@ def _retire_confirmed_durable(ex, domain_id):
             endpoint.flush_business()
 
 
+def memory_retirement_facts(ex):
+    """Borrow the original unconfirmed custody window for the same next cut."""
+    for state in ex._chunk_domains.values():
+        _hold(ex, state.get('memory_retirements', {}), copies=2)
+    values = tuple(slot['fact'] for state in ex._chunk_domains.values()
+                   for slot in state.get('memory_retirements', {}).values())
+    return values
+
+
 def _retire_confirmed_memory(ex, domain_id):
+    """Return execution W on actual release while retaining unACKed custody."""
+    policy = ex._physical.chunk_policies[domain_id]
+    if policy.handoff_mode != 'memory_incremental':
+        return
+    # Cold restored/previously ACKed ranges keep their original retirement
+    # path. A new unconfirmed range below never manufactures that ACK.
+    _retire_acked_memory(ex, domain_id)
+    state = ex._chunk_domains[domain_id]
+    slots = state.setdefault('memory_retirements', {})
+    while state['released_position'] < state['next_delivery']:
+        position = state['released_position']
+        entry = state['retained'].get(position)
+        if entry is None:
+            raise DataflowError('FENCED', 'Memory W lost its original consumed head')
+        members = tuple(key for key, work in ex._works.items() if work.chunk is not None
+            and (work.chunk.domain_id, work.chunk.split_ordinal, work.chunk.chunk_ordinal) == (domain_id, *position))
+        if not members or any(key not in ex._pending_completions or not ex._pending_completions[key]['released']
+                              for key in members):
+            return  # Actual work release, not terminal satisfaction, frees W.
+        slot = slots.get(position)
+        if slot is None:
+            count = sum(len(s.get('memory_retirements', {})) for s in ex._chunk_domains.values())
+            if count >= ex._bounds.max_pending_events:
+                ex.request_checkpoint()
+                return  # Original custody metadata remains bounded.
+            custody = ex._terminal.output_custody(entry['completion'].work_id)
+            if custody is None or not custody['complete']:
+                return
+            ex._exchange.release_chunk_material(domain_id=domain_id, position=position)
+            if not ex._exchange.can_cut(domain_id=domain_id, position=position):
+                return
+            original = entry['source_owner']
+            if original is None or entry['source_hold'] is None:
+                raise DataflowError('FENCED', 'Unconfirmed memory retirement lacks original source custody')
+            source_id, owner = original
+            source = ex._works.get(source_id)
+            if (source is None or ex._phase_work_assignments.get(source_id) != owner
+                    or entry['chunk'].start_cursor.split_id not in source.source_split_ids):
+                raise DataflowError('FENCED', 'Memory retirement changed its original source work')
+            try:
+                terminal = entry['completion']
+                terminal_work = ex._works[terminal.work_id]
+                terminal_owner = ex._phase_work_assignments[terminal.work_id]
+                if ex._pending_completions[terminal.work_id]['completion'] != terminal:
+                    raise DataflowError('FENCED', 'Retirement changed its actual terminal completion')
+                terminal_binding = dict(zip(('allocation_id', 'boot_id', 'assignment_epoch'), terminal_owner))
+                _hold(ex, (custody, entry['chunk'], original, members, terminal_work, terminal,
+                           terminal_binding), copies=8)
+                from ..contracts.memory_retirement import MemoryRetirementFact, SCHEMA
+                fact = MemoryRetirementFact(SCHEMA, ex._action.action_id, ex._physical.plan_id,
+                    ex._physical.plan_revision, domain_id, entry['chunk'], entry['completion'].work_id,
+                    source_id, *owner, entry['source_hold'],
+                    entry['source_ref'] if type(entry['source_ref']) is ArtifactRef else None, custody,
+                    terminal_work=terminal_work, terminal_completion=terminal,
+                    terminal_binding=terminal_binding, bounds=ex._bounds)
+                # These are original holders transferred from the retiring work
+                # maps, not new completion or source authority. No root is dropped.
+                slot = dict(fact=fact, chunk=entry['chunk'], work=entry['work'], completion=entry['completion'],
+                    source_ref=entry['source_ref'],
+                    source_hold=entry['source_hold'], completions=tuple(ex._pending_completions[key] for key in members),
+                    members=members, scheduler_retired=False, source_hold_released=False)
+                _hold(ex, slot)
+            except DataflowError as error:
+                if error.code not in ('BUDGET_EXCEEDED', 'CAPACITY_PENDING'):
+                    raise
+                ex.request_checkpoint()
+                return  # Retain this original W/custody; an actual cut can free metadata.
+            slots[position] = slot
+        if slot['members'] != members:
+            raise DataflowError('FENCED', 'Memory retirement retry changed its original work set')
+        if not slot['scheduler_retired']:
+            ex._scheduler.retire_memory_releases(work_ids=members)
+            slot['scheduler_retired'] = True
+        fact = slot['fact']
+        endpoint = ex._endpoints.get(fact.allocation_id)
+        if (endpoint is not None and endpoint.worker_identity == (fact.allocation_id, fact.boot_id)
+                and endpoint.logical_worker_identity[1] == (fact.source_work_id, fact.assignment_epoch)):
+            endpoint.send_business(dict(schema='demiflow.source_chunk_consumed.v1', kind='source_chunk_consumed',
+                work_id=fact.source_work_id, assignment_epoch=fact.assignment_epoch, domain_id=domain_id,
+                split_ordinal=fact.chunk.split_ordinal, through_chunk_ordinal=fact.chunk.chunk_ordinal))
+            endpoint.flush_business()
+        elif not state['source_closed']:
+            raise DataflowError('FENCED', 'Memory source W notice lost its original live work')
+        for key in members:
+            work = ex._works.pop(key)
+            ex._pending_completions.pop(key)
+            if ex._control_residency is not None:
+                ex._control_residency.retire_completion(key)
+            ex._phase_work_assignments.pop(key)
+            ex._work_restore_refs.pop(key, None)
+            ex._started_works.discard(key)
+            from ..contracts.chunk_checkpoint import participant
+            ex._contributions.pop(participant(work), None)
+        state['retained'].pop(position)
+        if state['last_ready'] is not None and state['last_ready']['position'] == position:
+            state['last_ready'] = None
+        chunk = fact.chunk
+        state['released_position'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split
+                                      else (chunk.split_ordinal, chunk.chunk_ordinal + 1))
+
+
+def acknowledge_memory_retirements(ex, image):
+    """Only a real same-cut durable output can retire the transferred holders."""
+    for domain, state in ex._chunk_domains.items():
+        slots = state.get('memory_retirements', {})
+        frontier = image.chunk_frontiers.get(domain)
+        if frontier is None:
+            continue
+        for position, slot in tuple(slots.items()):
+            fact = slot['fact']
+            if position >= frontier.released_position:
+                continue
+            outputs = [out for out in image.drained_outputs if out.domain_id == domain
+                       and out.sink_id == fact.output_custody['sink_id']]
+            split = fact.chunk.start_cursor.split_id
+            if not any(split in out.start_cursors and split in out.end_cursors
+                    and out.start_cursors[split].next_sequence <= fact.chunk.start_cursor.next_sequence
+                    and out.end_cursors[split].next_sequence >= fact.chunk.end_cursor.next_sequence for out in outputs):
+                raise DataflowError('FENCED', 'ACK omits the original retired memory output range')
+            for item in slot['completions']:
+                if not item['hold_released']:
+                    ex._release_completion_custody(item)
+            if type(slot['source_ref']) is ArtifactRef and not slot['source_hold_released']:
+                reply = _scope_store(ex, fact.chunk).release_closure(slot['source_ref'], owner=slot['source_hold'])
+                if reply.present is not None or reply.charged_bytes:
+                    raise DataflowError('UNKNOWN_EFFECT', 'ACKed memory source custody remains owned')
+                slot['source_hold_released'] = True
+            for key in slot['members']:
+                if ex._control_residency is not None:
+                    ex._control_residency.retire_completion(key)
+            del slots[position]
+
+
+def _retire_acked_memory(ex, domain_id):
     """Return W only after original ACK custody and real published-body exit."""
     policy = ex._physical.chunk_policies[domain_id]
     image = ex._restore_image
@@ -661,9 +851,9 @@ def _retire_confirmed_memory(ex, domain_id):
         source, = sources
         allocation, boot, epoch = ex._phase_work_assignments[source.work_id]
         endpoint = ex._endpoints[allocation]
-        if endpoint._boot_id != boot:
+        if endpoint.worker_identity[1] != boot:
             raise DataflowError('FENCED', 'Source consumed notice crossed its original physical birth')
-        if endpoint._work_binding == (source.work_id, epoch):
+        if endpoint.logical_worker_identity[1] == (source.work_id, epoch):
             endpoint.send_business(dict(schema='demiflow.source_chunk_consumed.v1', kind='source_chunk_consumed',
                 work_id=source.work_id, assignment_epoch=epoch, domain_id=domain_id,
                 split_ordinal=chunk.split_ordinal, through_chunk_ordinal=chunk.chunk_ordinal))
@@ -673,6 +863,8 @@ def _retire_confirmed_memory(ex, domain_id):
         for key in members:
             ex._works.pop(key)
             ex._pending_completions.pop(key)
+            if ex._control_residency is not None:
+                ex._control_residency.retire_completion(key)
             ex._phase_work_assignments.pop(key)
             ex._work_restore_refs.pop(key, None)
             ex._started_works.discard(key)
@@ -696,9 +888,16 @@ def release_source_custody(ex):
     for state in ex._chunk_domains.values():
         entries = [entry for name in ('ready', 'active', 'completed', 'retained')
                    for entry in state[name].values()]
+        entries.extend(state.get('memory_retirements', {}).values())
         if state['last_ready'] is not None:
             entries.append(state['last_ready'])
         for entry in entries:
+            for item in entry.get('completions', ()):
+                if not item['hold_released']:
+                    try:
+                        ex._release_completion_custody(item)
+                    except BaseException as exc:
+                        failure = _retain_cleanup_error(failure, exc, 'Memory completion custody cleanup also failed: ')
             ref, owner = entry['source_ref'], entry['source_hold']
             if (type(ref) is not ArtifactRef or (ref, owner) in seen
                     or entry.get('source_hold_released', False)):
@@ -723,17 +922,23 @@ def accept_completion(ex, event):
             or event.work_id not in ex._started_works):
         raise DataflowError('FENCED', 'Chunk completion lacks its actual original dispatched finish')
     if work.chunk is not None:
-        value, ref = _decode(ex, event, name='WorkCompletion')
+        value, ref = _decode(ex, event, name='WorkCompletion', completion_work=work)
         domain = work.chunk.domain_id
     else:
         domain, = (domain for domain, state in ex._chunk_domains.items() if work.stage_id == state['stages'][0])
         ref = event.payload_ref
         if type(ref) is not ArtifactRef:
             raise DataflowError('FENCED', 'Source work completion requires its original reliable evidence')
-        port = ex._control_residency.event_port(event) if ex._control_residency is not None else None
-        if port is not None: port.reserve_raw(ref.size_bytes)
+        if ex._control_residency is None:
+            raise DataflowError('FENCED', 'Source completion lost its original whole reservation')
+        ex._control_residency.check_completion(work, owner=owner, encoded_bytes=ref.size_bytes)
         raw = b''.join(ex._store.read(ref, max_bytes=ex._bounds.max_control_bytes))
-        value = (decode_wire if port is None else port.decode_wire)(raw, type_name='WorkCompletion', bounds=ex._bounds)
+        value = decode_wire(raw, type_name='WorkCompletion', bounds=ex._bounds)
+        from ..worker.checkpoint_budget import work_completion_member_limits
+        from ..contracts.control_memory import validate_work_completion_limits
+        stage = next(stage for stage in ex._physical.stages if stage.stage_id == work.stage_id)
+        validate_work_completion_limits(value, work_completion_member_limits(
+            ex._graph, ex._physical, stage=stage, work=work), bounds=ex._bounds)
     if (type(value) is not WorkCompletion or
             (value.run_id, value.action_id, value.attempt, value.fence, value.plan_id, value.plan_revision,
              value.work_id, value.stage_id, value.partition_id, value.chunk, value.allocation_id,
@@ -741,6 +946,8 @@ def accept_completion(ex, event):
              ex._fence(), ex._physical.plan_id, ex._physical.plan_revision, work.work_id, work.stage_id,
              work.partition_id, work.chunk, *owner) or value.operator_states or value.effects or value.buffers):
         raise DataflowError('FENCED', 'Chunk completion differs from its original independent work')
+    from .work_satisfaction import validate_completion
+    validate_completion(ex, value)
     policy, state = ex._physical.chunk_policies[domain], ex._chunk_domains[domain]
     if work.chunk is None:
         split_ordinals = {policy.source_split_ids.index(key) for key in work.source_split_ids
@@ -779,6 +986,7 @@ def accept_completion(ex, event):
         if work.chunk is not None and type(ref) is ArtifactRef:
             item['transfer_operation_id'] = reply.operation_id
     ex._pending_completions[work.work_id] = item
+    ex._control_residency.adopt_completion(work.work_id)
     if work.chunk is None:
         state['source_closed'] = all(cursor.end_of_input for cursor in state['source_cursors'].values())
         ex._checkpoint.observe_source_eoi(value.sources)
@@ -806,7 +1014,8 @@ def capture_frontiers(ex):
 
 def start_capture(ex):
     """Use the one original coordinator and per-unit saver for a nonempty cut."""
-    if not ex._checkpoint_requested or ex._stopping:
+    if (not (ex._checkpoint_requested or ex._stopping)
+            or ex._cancelled or ex._publication_stopping):
         return
     if any(not item['released'] for key, item in ex._pending_completions.items()
            if key in ex._phase_work_assignments):
@@ -824,3 +1033,79 @@ def start_capture(ex):
                                     chunk_frontiers=capture_frontiers(ex))
     ex._cut = ex._capture_round.cut
     ex._capture_round.advance()
+
+
+def terminal_satisfaction(ex):
+    """Freeze only actual accepted take ranges in the original retained window.
+
+    A finished work, source EOI, cancellation or local Limit is not this fact.
+    The current partial reader and accepted predecessors come from 12; a fully
+    ACKed but physically retained predecessor comes from that exact ACK.
+    """
+    from ..contracts.terminal_prefix import freeze_terminal_prefix, SATISFACTION_SCHEMA
+    declaration = ex._action.declaration
+    if (declaration.get('kind') != 'take' or ex._limit is None
+            or declaration.get('arguments', {}).get('limit') != ex._limit
+            or ex._terminal_seen != ex._limit):
+        raise DataflowError('FENCED', 'Terminal satisfaction lacks its original actual take count')
+    terminals = [(node, policy) for node in ex._graph.nodes if node.occurrence_id in ex._graph.terminals
+                 for policy in ex._physical.chunk_policies.values() if node.occurrence_id in policy.occurrences]
+    if len(terminals) != 1:
+        raise DataflowError('FENCED', 'Terminal satisfaction requires its unique original output domain')
+    node, policy = terminals[0]
+    sink_id = node.kernel.configuration.get('sink_id', node.kernel.kind)
+    state = ex._chunk_domains[policy.domain_id]
+    image = ex._restore_image
+    previous = None if image is None else image.chunk_frontiers.get(policy.domain_id)
+    retired = state.get('memory_retirements', {})
+    _hold(ex, (retired, state['retained'], state['completed']), copies=3)
+    entries = {**retired, **state['retained'], **state['completed']}
+    ranges = []
+    for position, entry in sorted(entries.items()):
+        if position < state['released_position'] and position not in retired:
+            raise DataflowError('FENCED', 'Terminal retained window precedes its actual release position')
+        work, completion = entry['work'], entry['completion']
+        ref = completion.sinks.get(sink_id)
+        if ref is None:
+            raise DataflowError('FENCED', 'Terminal work lacks its original output carrier')
+        custody = ex._terminal.output_custody(work.work_id)
+        if custody is None:
+            if previous is None or work.work_id not in previous.retained_deliveries:
+                # Later ready/completed output that the terminal never accepted
+                # contributes no range and cannot authorize any stop.
+                if position >= state['next_delivery']:
+                    break
+                raise DataflowError('FENCED', 'Terminal prefix lost original unconfirmed custody')
+            # Already accepted by the exact prior ACK, but still in this
+            # original physical window. Read only its authenticated manifest.
+            from ..storage.reading import read_sink_json
+            from ..outputs.manifests import MANIFEST_MEDIA, validate_work_manifest
+            port = ex._control_residency.retained_port()
+            port.reserve_raw(ref.size_bytes)
+            manifest = read_sink_json(ex._store, ref, max_bytes=ex._bounds.max_control_bytes,
+                                      media_type=MANIFEST_MEDIA)
+            validate_work_manifest(manifest, action_id=ex._action.action_id, sink_id=sink_id,
+                                   expected_work=work, bounds=ex._bounds)
+            start = end = total = manifest['total_rows']
+        else:
+            if (custody['work_id'] != work.work_id or custody['domain_id'] != policy.domain_id
+                    or custody['sink_id'] != sink_id
+                    or (custody['chunk']['split_ordinal'], custody['chunk']['chunk_ordinal']) != position):
+                raise DataflowError('FENCED', 'Terminal custody differs from the original work and output')
+            start, end = custody['consumed_range']
+            total = custody['total_rows']
+        ranges.append(dict(work_id=work.work_id, split_ordinal=work.chunk.split_ordinal,
+            chunk_ordinal=work.chunk.chunk_ordinal, last_in_split=work.chunk.last_in_split,
+            start=start, end=end, total_rows=total, data_ref=asdict(ref)))
+        if end < total:
+            break
+    value = dict(schema=SATISFACTION_SCHEMA, action_id=ex._action.action_id,
+        plan_id=ex._physical.plan_id, plan_revision=ex._physical.plan_revision,
+        domain_id=policy.domain_id, sink_id=sink_id, terminal_id=node.occurrence_id,
+        action_kind='take', limit=ex._limit, accepted_rows=ex._terminal_seen, satisfied=True, ranges=ranges)
+    if (sum(item['end'] - item['start'] for item in ranges) != ex._terminal_seen - ex._confirmed_rows
+            or ranges and (ranges[0]['split_ordinal'], ranges[0]['chunk_ordinal']) !=
+                (min(retired) if retired else state['released_position'])):
+        raise DataflowError('FENCED', 'Terminal prefix omits actual consumption or its original retained head')
+    _hold(ex, value, copies=3)
+    return freeze_terminal_prefix(value, bounds=ex._bounds)
