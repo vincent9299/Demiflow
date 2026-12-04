@@ -227,18 +227,19 @@ def test_material_capture_saves_selected_rows_without_business_callbacks_and_ret
     executor._request_checkpoint_capture(f.wire)
     assert not notices and executor._checkpoint_handle is None
     executor._pump_checkpoint()
-    handle = executor._checkpoint_handle
+    state = executor._material_captures.pending[f.command.capture_id]
+    handle = state.handle
     assert handle.command.cut is None and not handle.images and not handle.source_captures
     assert scopes[0][1]['checkpoint_capture_id'] == f.command.capture_id
     assert gap_control.decode_checkpoint_capture_installed(notices[-1],
         command=f.command, bounds=f.bounds)['capture_id'] == f.command.capture_id
     if late:
         until = time.monotonic() + 2
-        while not executor._checkpoint_waiting and time.monotonic() < until:
+        while not state.waiting and time.monotonic() < until:
             executor._checkpoint_dirty.wait(.01)
             executor._checkpoint_dirty.clear()
             executor._pump_checkpoint()
-        assert executor._checkpoint_waiting == 'gap' and not executor._checkpoint_saved
+        assert state.waiting == 'gap' and not state.saved
         assert not entered.is_set()
         executor._capture_delivery_gap(f.value, None)
         executor._pump_checkpoint()
@@ -247,12 +248,12 @@ def test_material_capture_saves_selected_rows_without_business_callbacks_and_ret
     executor._work_binding = None  # Original handle remains bound after logical release.
     proceed.set()
     until = time.monotonic() + 3
-    while not executor._checkpoint_saved and time.monotonic() < until:
+    while not state.saved and time.monotonic() < until:
         executor._checkpoint_dirty.wait(.01)
         executor._checkpoint_dirty.clear()
         executor._pump_checkpoint()
     executor._checkpoint_saver.stop(deadline=time.monotonic()+2)
-    assert executor._checkpoint_saved
+    assert state.saved
     saved = handle.saved['gap']
     assert saved['coverage'] == f.command.gap_binding['start_range']
     assert persist_snapshot(handle) is saved
@@ -260,25 +261,31 @@ def test_material_capture_saves_selected_rows_without_business_callbacks_and_ret
     executor._request_checkpoint_capture(f.wire)
     assert notices[-1].kind == 'checkpoint_gap_saved'
     assert control.decode_checkpoint_gap_saved(notices[-1], bounds=f.bounds)['gap'] == saved
-    executor._checkpoint_release_requested = '9'*64
+    receipt = dict(kind='receipt', cut_id=f.command.cut_id, capture_id=f.command.capture_id,
+        work_id=f.work.work_id, assignment_epoch=2, commit_id='9'*64, next_prefix=None)
+    assert executor._material_captures.receipt(receipt)
     old_close = f.store.close
     def fail_close():
         raise OSError('original store close pending')
     f.store.close = fail_close
     with pytest.raises(OSError, match='close pending'):
-        executor._release_checkpoint_handle()
-    assert executor._checkpoint_handle is handle
+        executor._material_captures.release()
+    assert state.handle is handle
     assert executor._frame_workspace.query() < f.bounds.max_resident_bytes
     assert not any(n.kind == 'checkpoint_released' for n in notices)
     f.store.close = old_close
-    executor._release_checkpoint_handle()
+    executor._material_captures.release()
     assert notices[-1].kind == 'checkpoint_released'
     assert notices[-1].work_id == f.work.work_id and notices[-1].assignment_epoch == 2
-    assert executor._checkpoint_handle is None and len(closed) == 1
-    assert executor._frame_workspace.query() == f.bounds.max_resident_bytes
+    assert not executor._material_captures.pending and len(closed) == 1
+    executor._material_captures.receipt(receipt)
+    assert notices[-1].kind == 'checkpoint_released'
+    assert executor._frame_workspace.query() < f.bounds.max_resident_bytes
     with pytest.raises(DataflowError, match='Retired capture'):
         executor._request_checkpoint_capture(f.wire)
     assert len(scopes) == 1
+    executor._material_captures.close()
+    assert executor._frame_workspace.query() == f.bounds.max_resident_bytes
 
 
 def test_captured_event_uses_same_frozen_input_ranges_without_new_business_reads():
@@ -334,3 +341,81 @@ def test_range_identity_versions_and_original_material_retry():
     bad=replace(other,capture_id=retry.capture_id)
     with pytest.raises(DataflowError):
         control.validate_checkpoint_capture_owner(bad,assignment=f.assignment,work=f.work,assignment_epoch=2)
+
+
+def test_two_selected_captures_coexist_with_business_wait_on_one_real_saver():
+    f = fixture()
+    notices, saves, closed = [], [], []
+    f.store.allocation_scope_id = None
+    f.store.with_journal = lambda journal: f.store
+    f.store.scoped = lambda *args, **kwargs: f.store
+    f.store.close = lambda: closed.append(True)
+    services = NS(bounds=f.bounds, assignment=f.assignment, store=f.store, journal=object(),
+        work=f.work, assignment_epoch=2)
+    e = DataflowWorkerExecutor(services=services, mailbox=NS(send=notices.append))
+    e.assignment = f.assignment
+    e._physical, e._graph = NS(), NS()
+    e._frame_workspace = FrameWorkspace(f.bounds.max_resident_bytes, lambda why: None)
+    runner = NS(e=e, services=services, bounds=f.bounds, _work_binding=(f.work, 2),
+        _condition=threading.RLock(), _frame_call=frame_call, _step_lock=threading.Lock(),
+        _inputs_sealed=True, wake=lambda: None,
+        _checkpoint_ingress={'original': dict(payload=f.value, borrowed=None, processing=False)})
+    e._runner, e._work_binding = runner, runner._work_binding
+    # The business lane's already fixed image stays waiting for its original
+    # fragments. The actual 11 selection, 09 handles/saver and 16 codecs below
+    # do all material I/O; this lane must not be replaced or recaptured.
+    business_handle = business(f)
+    business_handle.gap_handoff = None
+    business_handle.gaps[0].adopt(f.value, None)
+    runner._checkpoint_ingress.clear()  # Business already consumed the original delivery.
+    e._checkpoint_handle = business_handle
+    entered, proceed = threading.Event(), threading.Event()
+    original_read = f.store.read
+    def read(*args, **kwargs):
+        saves.append(threading.get_ident())
+        entered.set()
+        assert proceed.wait(3)
+        yield from original_read(*args, **kwargs)
+    f.store.read = read
+    e._request_checkpoint_capture(f.wire)
+    e._pump_checkpoint()
+    assert entered.wait(1)
+    saver = e._checkpoint_saver
+    selection = thaw_json(f.selected)
+    selection['blocks'][0]['rows'] = [[3, 4]]
+    second = range_command(f, selection)
+    wire = control.checkpoint_capture_command(None, capture_id=second.capture_id, role='material_only',
+        work_id=f.work.work_id, assignment_epoch=2, deadline_ms=10000,
+        gap_binding=None, native_binding=thaw_json(second.native_binding), bounds=f.bounds)
+    e._request_checkpoint_capture(wire)
+    e._pump_checkpoint()
+    assert e._checkpoint_handle is business_handle
+    assert e._checkpoint_saver is saver and len(e._material_captures.pending) == 2
+    assert all(s.handle is not None for s in e._material_captures.pending.values())
+    deadline = e._material_captures.pending[second.capture_id].deadline
+    e._request_checkpoint_capture(dict(wire, deadline_ms=20000))
+    assert e._material_captures.pending[second.capture_id].deadline == deadline
+    proceed.set()
+    until = time.monotonic() + 3
+    while not all(s.saved for s in e._material_captures.pending.values()) and time.monotonic() < until:
+        e._checkpoint_dirty.wait(.01)
+        e._checkpoint_dirty.clear()
+        e._pump_checkpoint()
+    assert all(s.saved for s in e._material_captures.pending.values())
+    saver.stop(deadline=time.monotonic() + 2)
+    assert len(saves) == 2 and len(set(saves)) == 1
+    assert {n.payload['capture_id'] for n in notices if n.kind == 'checkpoint_gap_saved'} == {
+        f.command.capture_id, second.capture_id}
+    assert e._checkpoint_handle is business_handle and not e._checkpoint_saved
+    for state in tuple(e._material_captures.pending.values()):
+        receipt = dict(kind='receipt', cut_id=state.command.cut_id, capture_id=state.command.capture_id,
+            work_id=f.work.work_id, assignment_epoch=2, commit_id='9'*64, next_prefix=None)
+        assert e._material_captures.receipt(receipt)
+        e._material_captures.release()
+        assert e._checkpoint_handle is business_handle
+    assert len(closed) == 2 and not e._material_captures.pending
+    for receipt, work in e._material_captures.released.values():
+        assert e._material_captures.receipt(receipt)
+    e._material_captures.close()
+    business_handle.gaps[0].close()
+    assert e._frame_workspace.query() == f.bounds.max_resident_bytes

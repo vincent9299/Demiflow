@@ -98,6 +98,8 @@ class DataflowWorkerExecutor:
         self._storage_pause = None
         self._storage_last_resume = None
         self._checkpoint_command = None
+        from .material_capture import MaterialCaptures
+        self._material_captures = MaterialCaptures(self)
         self._checkpoint_saver_sets_required = False
         self._checkpoint_completion_waiter = None
         self._checkpoint_completed = None
@@ -1301,6 +1303,8 @@ class DataflowWorkerExecutor:
         from demiflow.execution.contracts.checkpoint_control import (
             decode_checkpoint_capture_command, validate_checkpoint_capture_owner)
         command = decode_checkpoint_capture_command(value, bounds=self._instance_services.bounds)
+        if command.role == 'material_only':
+            return self._material_captures.request(command)
         requires_sets = value.get('schema') == 'demiflow.checkpoint_capture_control.v2'
         from dataclasses import replace
         from demiflow.execution.contracts.chunk_checkpoint import CUT_SCHEMA
@@ -1452,10 +1456,12 @@ class DataflowWorkerExecutor:
         self._checkpoint_submitted_generation = self._checkpoint_generation
         self._checkpoint_submitted_memory = self._checkpoint_memory_generation
         with self._work_condition:
-            if self._storage_pause is None:
-                self._checkpoint_saver.submit(handle)
-            else:
+            if self._storage_pause is not None:
                 self._checkpoint_waiting = 'storage'
+            elif self._checkpoint_saver.busy:
+                self._checkpoint_waiting = 'saver'
+            else:
+                self._checkpoint_saver.submit(handle)
         if command.role == 'business':
             runner.captured_progress()
         return True
@@ -1550,11 +1556,12 @@ class DataflowWorkerExecutor:
 
     def _capture_delivery_gap(self, payload, borrowed):
         with self._control_lock:
-            handle = self._checkpoint_handle
-            if handle is None or self._checkpoint_saved:
-                return
-            gaps = tuple(gap for gap in handle.gaps if all(payload[name] == gap.stream[name]
-                         for name in ('edge_id', 'producer_partition', 'target_partition', 'route_epoch')))
+            handles = self._material_captures.handles()
+            if self._checkpoint_handle is not None and not self._checkpoint_saved:
+                handles += (self._checkpoint_handle,)
+            gaps = tuple(gap for handle in handles for gap in handle.gaps
+                if all(payload[name] == gap.stream[name] for name in
+                    ('edge_id', 'producer_partition', 'target_partition', 'route_epoch')))
         for gap in gaps:
             hold = None if borrowed is None else borrowed.retain()
             try:
@@ -1620,15 +1627,7 @@ class DataflowWorkerExecutor:
             if accepted is not None and not self._checkpoint_saved and time.monotonic() >= accepted[1]:
                 raise _dataflow_error('DEADLINE_EXCEEDED',
                     'Original checkpoint capture or save has not left its bounded resource wait')
-        if (accepted is not None and accepted[0].role == 'material_only'
-                and self._checkpoint_handle is None):
-            runner = getattr(self, '_runner', None)
-            if runner is not None and runner._step_lock.acquire(blocking=False):
-                try:
-                    with self._frame_workspace.business_scope():
-                        self._capture_checkpoint_at_boundary(runner)
-                finally:
-                    runner._step_lock.release()
+        self._material_captures.install()
         saver = self._checkpoint_saver
         if saver is None:
             return
@@ -1636,7 +1635,10 @@ class DataflowWorkerExecutor:
         if finished is not None:
             handle, contribution, error = finished
             self._emit_gap_adoptions(handle)
-            if error is not None:
+            if handle.command.role == 'material_only':
+                with self._work_condition:
+                    self._material_captures.complete(handle, contribution, error)
+            elif error is not None:
                 if getattr(error, 'code', None) == 'CAPACITY_PENDING' and not handle.save_roots:
                     self._checkpoint_waiting = ('memory' if error.context.get('checkpoint_memory_pending') else 'gap')
                 else:
@@ -1644,9 +1646,7 @@ class DataflowWorkerExecutor:
             else:
                 from demiflow.execution.contracts.dataflow_codec import encode_wire
                 from demiflow.execution.contracts.dataflow import CutContribution
-                if handle.command.role == 'material_only':
-                    self._emit_checkpoint_gap_saved(handle, contribution)
-                elif type(contribution) is not CutContribution:
+                if type(contribution) is not CutContribution:
                     raise _dataflow_error('FENCED', 'Original saver must return one active-work contribution')
                 else:
                     raw = encode_wire(contribution, type_name='CutContribution', bounds=handle.services.bounds)
@@ -1658,12 +1658,14 @@ class DataflowWorkerExecutor:
                 self._checkpoint_waiting = False
             with self._work_condition:
                 self._work_condition.notify_all()
+        self._material_captures.release()
         with self._work_condition:
+            self._material_captures.schedule()
             if self._checkpoint_handle is not None:
                 self._emit_gap_adoptions(self._checkpoint_handle)
             if (self._checkpoint_waiting and not saver.busy and not self._cancel_event.is_set()
                     and self._storage_pause is None
-                    and (self._checkpoint_waiting == 'storage' or self._checkpoint_generation > self._checkpoint_submitted_generation
+                    and (self._checkpoint_waiting in ('storage', 'saver') or self._checkpoint_generation > self._checkpoint_submitted_generation
                          or self._checkpoint_waiting == 'memory' and
                          self._checkpoint_memory_generation > self._checkpoint_submitted_memory)):
                 self._checkpoint_waiting = False
@@ -1680,6 +1682,9 @@ class DataflowWorkerExecutor:
                 accepted = self._checkpoint_command
                 if accepted is not None and not self._checkpoint_saved and not self._checkpoint_cleanup:
                     due = accepted[1] if due is None else min(due, accepted[1])
+                material_due = None if self._checkpoint_cleanup else self._material_captures.due()
+                if material_due is not None:
+                    due = material_due if due is None else min(due, material_due)
                 with self._work_condition:
                     self._work_condition.wait_for(
                         lambda: (self._pending_work_command is not None and not self._cancel_event.is_set()
@@ -1818,9 +1823,7 @@ class DataflowWorkerExecutor:
         with self._work_condition:
             if self._storage_pause is not None:
                 return  # Do not start cleanup storage I/O during a pause.
-            if (self._checkpoint_command is not None
-                    and self._checkpoint_command[0].role == 'material_only'
-                    and self._checkpoint_handle is None):
+            if self._material_captures.needs_receiver():
                 return  # Accepted selection must install before this receiver disappears.
             binding = self._work_binding
             pending = self._pending_work_command
@@ -1961,6 +1964,8 @@ class DataflowWorkerExecutor:
             from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_receipt
             command = decode_checkpoint_receipt(command, bounds=self._instance_services.bounds)
             with self._control_lock:
+                if self._material_captures.receipt(command):
+                    return
                 handle, released = self._checkpoint_handle, self._checkpoint_released
                 if handle is not None and command['capture_id'] == handle.command.capture_id:
                     if (command.get('cut_id'), command.get('work_id'), command.get('assignment_epoch')) != (
@@ -2351,6 +2356,10 @@ class DataflowWorkerExecutor:
             # completion consumer before retiring capture roots, while leaving
             # transport ACK/release processing on the service thread alive.
             self._checkpoint_cleanup = True
+            try:
+                self._material_captures.close()
+            except BaseException as exc:
+                errors.append(exc)
             handle = self._checkpoint_handle
             if handle is not None:
                 try:

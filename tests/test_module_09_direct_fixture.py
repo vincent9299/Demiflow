@@ -23,8 +23,12 @@ def direct_runner():
     runner.e=SimpleNamespace(_work_binding=binding,_cancel_event=Event(),_cancel_reason=None,
         _graph=SimpleNamespace(edges=[SimpleNamespace(edge_id='edge', consumer='consumer', input_port='main')]),
         _mailbox=SimpleNamespace(cancel_pending=lambda:None),
-        _frame_workspace=SimpleNamespace(business_scope=nullcontext))
-    runner.bounds=SimpleNamespace(timeout_ms=2000)
+        _frame_workspace=None)
+    from dataclasses import replace
+    from test_runtime_v3_x import make_bounds
+    from demiflow.execution.worker.frame_workspace import FrameWorkspace
+    runner.bounds=replace(make_bounds(), timeout_ms=2000)
+    runner.e._frame_workspace=FrameWorkspace(runner.bounds.max_resident_bytes, lambda why: None)
     runner.services=SimpleNamespace(check_stop=lambda:None)
     runner._business_owner=runner._busy_owner=None
     runner._source_readers={}

@@ -26,7 +26,7 @@ def test_completed_chunk_cannot_reopen_a_worker_business_capture(monkeypatch):
     from demiflow.execution.contracts.chunk_checkpoint import CUT_SCHEMA
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     bounds = resolve_runtime_policy({}, {}, provider='local')[1]
-    command = NS(work_id='completed', cut=NS(schema=CUT_SCHEMA,
+    command = NS(role='business', work_id='completed', cut=NS(schema=CUT_SCHEMA,
                                          handoff_completions={'completed': object()}))
     monkeypatch.setattr(checkpoint_control, 'decode_checkpoint_capture_command',
                         lambda value, *, bounds: command)
@@ -90,7 +90,7 @@ def test_capture_cleanup_retries_failed_root_without_releasing_aliases_twice():
                 raise RuntimeError('original root remains held')
     failed, success = Root('failed', True), Root('success')
     handle = SimpleNamespace(chunk_input=failed, chunk_output=success, chunk_retained=success,
-        gaps=(success,), terminal_blocks=None, finite_blocks=(('same', success),), closed_roots=set())
+        gaps=(success,), terminal_blocks=None, finite_blocks=(('same', success),), source_captures=(), closed_roots=set())
     with pytest.raises(RuntimeError, match='remains held'):
         SnapshotHandle.close_roots(handle)
     assert calls == ['failed', 'success']

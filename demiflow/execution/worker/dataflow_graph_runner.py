@@ -4863,12 +4863,39 @@ class WorkerGraphRunner:
                 self._receiver_admission = None
                 del admission
         from .snapshot import capture_completion_state, persist_work_completion
+        deadline = time.monotonic() + self.bounds.timeout_ms / 1000
         with self.e._frame_workspace.business_scope():
             if capture is None:
                 capture = capture_completion_state(self, reason=reason, channels=channels, frontier=frontier,
                     source_chunk=source_chunk)
                 self._completion_capture = capture
-            result = persist_work_completion(self, capture)
+            while True:
+                if self.e._cancel_event.is_set():
+                    raise DataflowError('CANCELLED', 'Natural completion stopped with its original frozen owners')
+                if time.monotonic() >= deadline:
+                    raise DataflowError('DEADLINE_EXCEEDED', 'Natural completion exceeded its original writer deadline')
+                self.services.check_stop()
+                try:
+                    result = persist_work_completion(self, capture)
+                    break
+                except DataflowError as failure:
+                    peak = failure.context.get('native_workspace_bytes')
+                    limit = failure.context.get('resident_limit_bytes')
+                    overlap = failure.context.get('checkpoint_workspace_bytes', 0)
+                    terminal = getattr(self, '_terminal_capture', None)
+                    if (failure.code != 'CAPACITY_PENDING' or not failure.retryable
+                            or peak is None or limit is None or not overlap or peak - overlap > limit
+                            or terminal is not None and terminal.save_roots):
+                        raise
+                    # The pure writer has unwound and its temporary storage
+                    # owners closed. Keep the same frozen snapshot and saved
+                    # prefix; no user snapshot/callback may run again. The
+                    # business scope and immutable roots remain fully charged.
+                    import traceback
+                    traceback.clear_frames(failure.__traceback__)
+                with self._condition:
+                    if not self.e._cancel_event.is_set():
+                        self._condition.wait(.01)
         # The reliable closure now owns the saved facts. Drop actual image
         # roots before publishing newly available memory to the active saver.
         del capture, channels, frontier

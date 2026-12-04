@@ -40,8 +40,16 @@ class FrameWorkspace:
         """Register an original physical lifetime before its first exposed hold."""
         with self._lock:
             if self._used() + 512 > self.limit:
-                raise DataflowError('CAPACITY_PENDING', 'Native owner awaits original physical workspace')
+                raise self._native_capacity_pending(self._used() + 512)
             self._native.register(owner, bounds)
+
+    def _native_capacity_pending(self, needed):
+        """Describe only proven removable checkpoint overlap, under the lock."""
+        checkpoint = sum(self._capture.values()) + self._save_peak
+        return DataflowError('CAPACITY_PENDING', 'Native holding awaits original physical workspace',
+            retryable=bool(checkpoint and needed - checkpoint <= self.limit),
+            context={'native_workspace_bytes': needed, 'resident_limit_bytes': self.limit,
+                     'checkpoint_workspace_bytes': checkpoint})
 
     def update_native_holdings(self, owner, snapshot, *, actual=False):
         """Admit proposed additions before exposure; report removals after exit.
@@ -57,7 +65,7 @@ class FrameWorkspace:
             needed = self._used() - self._native_total() + self._native.admission_size(update, basis)
             exceeded = needed > self.limit
             if exceeded and not actual:
-                raise DataflowError('CAPACITY_PENDING', 'Native holding awaits original physical workspace')
+                raise self._native_capacity_pending(needed)
             self._native.commit(update)
             self._generation += 1
         self._wake('native')
