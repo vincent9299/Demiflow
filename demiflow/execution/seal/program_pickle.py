@@ -64,6 +64,9 @@ def load_payload(chunks, *, store, payload_ref, bounds):
 
     Writable stores use their existing journal-owned KernelScratch. Historical
     read-only stores borrow only the current allocation's local scratch/FDs.
+    The admitted input iterator is closed before its scratch is released,
+    including failed admission or copying. A cleanup failure never replaces
+    the original load failure; successful decoding returns the sealed object.
     """
     from contextlib import contextmanager
     import os
@@ -80,13 +83,39 @@ def load_payload(chunks, *, store, payload_ref, bounds):
     if maximum <= 0:
         raise DataflowError('CORRUPT_ARTIFACT', 'Program payload has no sealed bytes')
     window = min(bounds.max_resident_bytes, maximum)
+    chunks = iter(chunks)
+    reader_closed = False
+
+    @contextmanager
+    def reader_scope():
+        # Inner scopes close before the scratch owner can settle. The outer
+        # scope also handles admission failures before a scratch exists.
+        nonlocal reader_closed
+        failure = None
+        try:
+            yield
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            if not reader_closed:
+                reader_closed = True
+                close = getattr(chunks, 'close', None)
+                if close is not None:
+                    try:
+                        close()
+                    except BaseException as cleanup:
+                        if failure is None:
+                            raise
+                        failure.add_note('Program reader cleanup also failed: ' + str(cleanup))
+
     @contextmanager
     def material():
         check_deadline()
         if store.readonly:
             from demiflow.resources.capacity import allocation_temporary_file
             with allocation_temporary_file(max_bytes=maximum, max_io_bytes=window, store=store,
-                                           deadline_ms=bounds.timeout_ms) as stream:
+                                           deadline_ms=bounds.timeout_ms) as stream, reader_scope():
                 stream.writelines(chunks)
                 if stream.tell() != maximum:
                     raise DataflowError('CORRUPT_ARTIFACT', 'Program payload extent differs from its sealed reference')
@@ -96,7 +125,7 @@ def load_payload(chunks, *, store, payload_ref, bounds):
             files = store.file_window(maximum=bounds.max_open_files)
             store.require_file_slots(files.scratch_files + files.read_files,
                                      maximum=bounds.max_open_files)
-            with store.scratch(max_bytes=maximum, max_io_bytes=window) as scratch:
+            with store.scratch(max_bytes=maximum, max_io_bytes=window) as scratch, reader_scope():
                 position = 0
                 for raw in chunks:
                     view = memoryview(raw)
@@ -113,7 +142,7 @@ def load_payload(chunks, *, store, payload_ref, bounds):
                     stream.seek(0)
                     yield stream
     try:
-        with material() as stream:
+        with reader_scope(), material() as stream:
             # The iterator may spend the last of its deadline authenticating
             # its final chunk. Never execute pickle code after that cutoff.
             check_deadline()

@@ -11,6 +11,34 @@ from demiflow.execution.contracts.recovery_contract import document
 from demiflow.execution.seal import plan as seal
 from test_runtime_v3_d import ACTION, env, compile_programs, current_program_bounds, _stage_graph
 from test_work_completion_contract import make_physical
+from demiflow.data.datasink import Datasink
+
+
+class DeclarationSink(Datasink):
+    """Pure declaration fixture: membership checking cannot execute a writer."""
+    def __init__(self, path):
+        self.path = str(path)
+
+    def recovery_identity(self):
+        return {'path': self.path}
+
+    def write(self, blocks, context):
+        raise AssertionError('membership checking executed a writer')
+
+
+class DeclarationCounter:
+    """Shared actor declaration, independent of retired execution test helpers."""
+    def __init__(self, log):
+        self.log, self.count = str(log), 0
+
+    async def __call__(self, row):
+        raise AssertionError('membership checking executed an actor')
+
+    def snapshot_state(self):
+        return {'count': self.count}
+
+    def restore_state(self, value):
+        self.count = value['count']
 
 
 def prepared(env):
@@ -68,7 +96,6 @@ def _compile_declaration_case(env, variant):
     from demiflow.data.aggregate import Count
     from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
     from demiflow.planning.dataflow_compile import lower_action
-    from test_graph_custom_write import Callback
     from test_training_dataflow_plan import recipe
     from demiflow.lance.model import LanceWriteSpec
     import pyarrow as pa
@@ -80,7 +107,7 @@ def _compile_declaration_case(env, variant):
     elif variant == 'reduce':
         ds = ds.reduce_by_key('x', _reduce_row)
     elif variant == 'datasink':
-        ds = ds.write(Callback(env.run_dir / 'never-written'), mode='append')
+        ds = ds.write(DeclarationSink(env.run_dir / 'never-written'), mode='append')
     elif variant in ('native_write', 'selected_write'):
         ds = ds.write(LanceWriteSpec(str(env.run_dir / 'never-created.lance'),
             mode='create', schema=pa.schema([('x', pa.string())])), mode='create',
@@ -90,8 +117,7 @@ def _compile_declaration_case(env, variant):
     elif variant == 'builtin':
         ds = ds.select_columns(['x']).limit(1)
     elif variant == 'shared':
-        from test_dataflow_shared_actor import Counter
-        actor = Counter(env.run_dir / 'never-started')
+        actor = DeclarationCounter(env.run_dir / 'never-started')
         ds = ds.map(actor).map(actor)
     bounds = current_program_bounds(env.action)
     request = CompileAction(kind='take', source=ds._source, plan=ds._plan,
