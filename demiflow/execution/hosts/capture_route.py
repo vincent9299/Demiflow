@@ -42,8 +42,14 @@ def pump(endpoint, *, deadline):
 
 def await_installed(endpoint, capture_id):
     state = endpoint._capture_confirmations[capture_id]
-    while not state['installed']:
+    # Capturing may need ACKs in the driver's original event queue. Never
+    # block that control loop here; retain the command/deadline and retry
+    # after it has processed those events. Completion is an alternate actual
+    # outcome, not evidence that a new capture was installed.
+    if not state['installed'] and not state.get('completed'):
         pump(endpoint, deadline=state['deadline'])
+    if not state['installed'] and not state.get('completed'):
+        raise DataflowError('CAPACITY_PENDING', 'Original capture installation awaits control progress', retryable=True)
 
 
 def observe(endpoint, event):

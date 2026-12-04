@@ -1185,7 +1185,7 @@ class _EndpointBase:
             self._capture_confirmations[value.capture_id] = dict(installed=False,
                 deadline=_startup_deadline(value.deadline_ms), adoptions={}, work=work)
         state = self._capture_confirmations[value.capture_id]
-        if state['installed']:
+        if state['installed'] or state.get('completed'):
             return
         _startup_remaining(state['deadline'])
         self.send_business(command)
@@ -1239,6 +1239,11 @@ class _EndpointBase:
         if (event.kind in {'checkpoint_captured', 'checkpoint_saved', 'checkpoint_completed'} and capture.role != 'business'
                 or event.kind == 'checkpoint_gap_saved' and capture.role != 'material_only'):
             raise DataflowError('FENCED', 'Checkpoint event exceeds its registered capture role')
+        if event.kind == 'checkpoint_completed':
+            # The typed original completion is validated above. Preserve the
+            # event for03 adoption; it resolves this request without inventing
+            # a newly installed capture or a gap-saver authority.
+            self._capture_confirmations[capture.capture_id]['completed'] = True
 
     def acknowledge_checkpoint_release(self, event) -> None:
         """Retire routing only after the original Worker reports actual release."""

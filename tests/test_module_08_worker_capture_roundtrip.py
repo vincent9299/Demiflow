@@ -18,7 +18,8 @@ from demiflow.execution.worker.frame_workspace import FrameWorkspace
 
 
 @pytest.mark.parametrize('late', [False, True])
-def test_original_endpoint_waits_for_real_material_installation_and_retains_release(late):
+@pytest.mark.parametrize('deferred', [False, True])
+def test_original_endpoint_waits_for_real_material_installation_and_retains_release(late, deferred):
     f = worker_cases.fixture()
     closed = []
     f.store.allocation_scope_id = None
@@ -55,14 +56,29 @@ def test_original_endpoint_waits_for_real_material_installation_and_retains_rele
     endpoint._events = deque()
     endpoint.send_business = executor.receive
     endpoint.flush_business = endpoint.deliver_pending_journal_replies = lambda: None
+    pulls = []
     def pull(allocation_id, *, limit, admission):
         assert allocation_id == endpoint._allocation_id and admission is None
+        pulls.append(True)
+        if deferred and len(pulls) == 1:
+            return ()  # Original business safe point has not run yet.
         executor._pump_checkpoint()
         return tuple(notices.popleft() for _ in range(min(limit, len(notices))))
     endpoint._connector = NS(pull=pull)
     try:
+        if deferred:
+            from demiflow.execution.contracts.dataflow_errors import DataflowError
+            with pytest.raises(DataflowError, match='awaits control progress'):
+                endpoint.request_capture(f.wire)
+            pending = endpoint._capture_confirmations[f.command.capture_id]
+            assert not pending['installed'] and executor._checkpoint_handle is None
+            deadline = pending['deadline']
         endpoint.request_capture(f.wire)
         key = f.command.capture_id
+        if deferred:
+            assert endpoint._capture_confirmations[key] is pending
+            assert pending['deadline'] == deadline
+
         assert endpoint._capture_confirmations[key]['installed']
         assert executor._checkpoint_handle is not None
         if late:
