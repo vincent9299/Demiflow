@@ -191,11 +191,12 @@ def _native(kind, bounds=None):
     if kind == 'slice':
         return pa.record_batch({'value': list(range(1000))}).slice(100, 3)
     if kind == 'source_metadata':
-        from demiflow.execution.contracts.source_native import SourceNativeIdentity, SOURCE_ROWS_KEY, encode_source_rows
+        from demiflow.execution.contracts.source_native import SourceNativeIdentity
+        from demiflow.execution.outputs.arrow_rows import source_batch_leaf
         from demiflow.execution.contracts.recovery_contract import identity
         batch = pa.record_batch({'value': [1, 2, 3]})
         identities = tuple(SourceNativeIdentity(identity(['source-row', i]), {'offset': i}, i, None, ()) for i in range(3))
-        return batch.replace_schema_metadata({SOURCE_ROWS_KEY: encode_source_rows(identities, bounds=bounds)})
+        return source_batch_leaf(batch, identities, bounds=bounds)
     return pa.record_batch({'value': [1, 2, 3]})
 
 
@@ -354,22 +355,30 @@ def test_public_native_snapshots_feed_actual_frame_union_and_final_release(tmp_p
 
 def test_source_native_schema_and_typed_material_are_real_gc_dependencies(tmp_path):
     import pyarrow as pa
-    from demiflow.execution.contracts.source_native import SourceNativeIdentity, encode_source_rows, SOURCE_ROWS_KEY
+    from demiflow.execution.contracts.source_native import SourceNativeIdentity
+    from demiflow.execution.outputs.arrow_rows import source_batch_leaf, PublishedArrowRows
     from demiflow.execution.contracts.recovery_contract import identity
     from demiflow.execution.storage.record_schema import RecordSchemas
     from demiflow.execution.outputs.terminal_blocks import TerminalBlocks
     from demiflow.execution.storage import gc
     with original_store(tmp_path) as (journal, store, bounds):
         batch = pa.record_batch({'value': [1]})
-        schema = RecordSchemas(store=store, bounds=bounds).put(batch.schema)
+        schemas = RecordSchemas(store=store, bounds=bounds)
+        schema = schemas.put(batch.schema)
         material = store.put(iter([b'original-source-material']), max_bytes=24, media_type='application/octet-stream')
         ident = SourceNativeIdentity(identity('source-record'), {'position':0}, 0, schema, (material,))
-        batch = batch.replace_schema_metadata({SOURCE_ROWS_KEY:encode_source_rows((ident,), bounds=bounds)})
+        batch = source_batch_leaf(batch, (ident,), bounds=bounds)
         live = TerminalBlocks(SimpleNamespace(store=store, bounds=bounds), 'p')
         try:
             leaf = live.append_arrow_batch(batch)
             reached = gc._Trace(journal, bounds, typed_roots=True).walk(roots=(leaf,))
             assert reached == {(r.store_id,r.digest) for r in (leaf,schema,material)}
+            schemas.clear_cache()
+            reader = PublishedArrowRows(leaf, rows=1, first=None, schema_ref=schema, schemas=schemas)
+            record = reader.record()
+            assert (record.record_id, record.sequence, record.schema_ref, record.material_refs) == (
+                ident.record_id, ident.sequence, ident.schema_ref, ident.material_refs)
+            assert record.source_position == ident.source_position and record.inline == {'value': 1}
         finally:
             live.close()
 
@@ -404,10 +413,10 @@ def test_failed_native_save_keeps_original_capture_then_retry_saves_dictionary(t
 def test_source_native_empty_batch_keeps_original_schema_and_zero_rows(tmp_path):
     import pyarrow as pa
     from demiflow.execution.outputs.terminal_blocks import TerminalBlocks
-    from demiflow.execution.contracts.source_native import encode_source_rows, SOURCE_ROWS_KEY
+    from demiflow.execution.outputs.arrow_rows import source_batch_leaf
     with original_store(tmp_path) as (_, store, bounds):
         batch = pa.record_batch([pa.array([], type=pa.int64())], names=['x'])
-        batch = batch.replace_schema_metadata({SOURCE_ROWS_KEY:encode_source_rows((),bounds=bounds)})
+        batch = source_batch_leaf(batch, (), bounds=bounds)
         live = TerminalBlocks(SimpleNamespace(store=store, bounds=bounds), 'p')
         try:
             ref = live.append_arrow_batch(batch)
