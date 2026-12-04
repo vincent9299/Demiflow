@@ -1459,7 +1459,11 @@ def frame_parts(record, bounds, *, resident_bytes=None, target=None, raw=None, r
     if size > line_limit(bounds): _frame_budget_error('record JSONL frame exceeds its frame bound')
     native = _record_native_bytes(record, bounds)
     native += record_material_resident_bytes(record)
-    _admit(retained + native + len(raw) + meta_memory + 4096, resident_limit(bounds, resident_bytes), retained=retained,
+    # At most two escape replacements and the previous yielded fragment
+    # coexist. Small documents never allocate a full 512-byte slice.
+    escape_workspace = 1024 + 6 * min(512, len(raw))
+    _admit(retained + native + len(raw) + meta_memory + escape_workspace,
+           resident_limit(bounds, resident_bytes), retained=retained,
            native_basis=_native_basis(record.inline,bounds,maximum=resident_limit(bounds,resident_bytes)))
     suffix = b'",' + document(metadata, bounds.max_control_bytes)[1:] + (b'\n' if newline else b'')
     return size, _RecordFrameParts(record, bounds, raw, suffix, size, native, meta_memory)
@@ -1469,8 +1473,14 @@ def encode_frame(record, bounds, *, resident_bytes=None, target=None, retained=0
     try:
         # Fragments already own the measured body/metadata and encoded document.
         # Escaped pieces and the joined frame coexist until the iterator closes.
-        _admit(retained + 3 * size + chunks._native + chunks._metadata + 4096,
-               resident_limit(bounds, resident_bytes), retained=retained, native_basis=_native_basis(record.inline,bounds,maximum=resident_limit(bounds,resident_bytes)))
+        # Join materializes one bounded fragment list plus the final bytes.
+        # Include the still-held source document and each fragment's header
+        # and list slot instead of charging a full escape buffer per tiny row.
+        fragments = 2 + (len(chunks._raw) + 511) // 512
+        workspace = (2 * size + len(chunks._raw) + 64 * fragments + 1024
+                     + chunks._native + chunks._metadata)
+        _admit(retained + workspace, resident_limit(bounds, resident_bytes), retained=retained,
+               native_basis=_native_basis(record.inline,bounds,maximum=resident_limit(bounds,resident_bytes)))
         return b''.join(chunks)
     finally:
         chunks.close()
