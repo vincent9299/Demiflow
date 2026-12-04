@@ -16,7 +16,7 @@ from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.hosts.endpoints import _EndpointBase
 from demiflow.execution.scheduler.placement import DataflowScheduler
 from demiflow.planning.dataflow_chunks import _compile_chunk_candidate
-from test_checkpoint_work_window import prepared
+from test_runtime_v3_real_seams import prepared
 from test_chunk_physical_candidate import LIMITS
 from test_runtime_v3_e import ResourceObservations
 
@@ -29,8 +29,11 @@ def actual_memory_plan(tmp_path, monkeypatch):
         whole = original(*args, **kwargs)
         return _compile_chunk_candidate(args[0], whole, hosts=kwargs['hosts'], source_domains=kwargs['source_domains'])
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', choose)
-    with prepared(tmp_path, data.range(8).select_columns(['id']), limits=LIMITS,
-                  options={'max_active_workers': 3, 'default_partitions': 1}) as ex:
+    with prepared(tmp_path, data.range(8).select_columns(['id']), kind='take_all',
+                  arguments={'max_rows': 100, 'max_bytes': 1048576}, limits={'checkpoint_rows': 2, 'max_scratch_bytes': 64 * 1024**2,
+                      'max_state_bytes': 1024**2, 'max_control_bytes': 1024**2,
+                      'max_row_bytes': 4096, 'max_batch_bytes': 4096, **LIMITS},
+                  options={'fusion': False, 'max_active_workers': 3, 'default_partitions': 1}) as (ex, _):
         p = ex._physical
         cp, = p.chunk_policies.values()
         assert cp.handoff_mode == 'memory_incremental'

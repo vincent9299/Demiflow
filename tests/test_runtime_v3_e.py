@@ -52,11 +52,13 @@ def inspection_run(directory):
 @contextmanager
 def runtime(tmp_path, *, kind='take_all'):
     with inspection_run(tmp_path/'run') as run:
-        source, plan = ItemsSource(items=({'x': 1}, {'x': 2})), LogicalPlan()
+        dataset = data.from_items([{'x': 1}, {'x': 2}])
+        source, plan = dataset._source, dataset._plan
         arguments = {'max_rows': 128, 'max_bytes': 1 << 20} if kind == 'take_all' else {}
         declaration = API.declare_action_v3(source, plan, kind=kind, arguments=arguments, sink_declaration=None)
         with run.action(declaration) as action:
-            request = dto.ActionRequest(kind, source, plan, arguments, None, (), 'local', action)
+            request = API.make_action_request(dataset._executor, source, plan,
+                                               kind=kind, arguments=arguments)
             policy, bounds = resolve_runtime_policy({}, run.limits, provider='local')
             deadline = time.monotonic() + min(bounds.timeout_ms, policy.control_timeout_ms) / 1000
             host = admitted_worker_host(request)
@@ -378,18 +380,22 @@ def test_e015(tmp_path, monkeypatch):
         monkeypatch.setattr(run, 'action', action)
         source, plan = ItemsSource(items=()), LogicalPlan()
         request = API.make_action_request(NS(NAME='local'), source, plan, kind='take', arguments={})
-        assert request.provider == 'local' and len(calls) == 1
+        assert request.worker_host_ref is run.worker_host
+        assert admitted_worker_host(request).provider == 'local' and len(calls) == 1
         monkeypatch.setattr(API, 'current_action', lambda: request.action)
         reused = API.make_action_request(NS(NAME='local'), source, plan, kind='run', arguments={})
         assert reused.action is request.action and len(calls) == 1
-        ray = API.make_action_request(NS(NAME='ray'), source, plan, kind='take', arguments={})
-        assert ray.provider == 'ray_core'
+        # An adapter name cannot replace this run's already admitted host.
+        with pytest.raises(DataflowError, match='executor conflicts'):
+            API.make_action_request(NS(NAME='ray'), source, plan, kind='take', arguments={})
         with pytest.raises(DataflowError): API.make_action_request(NS(NAME='local'), source, plan, kind='bad', arguments={})
 
 
 def test_e016(tmp_path, monkeypatch):
     calls, native = [], API.execute_action
-    def execute(request, **kwargs): calls.append(request.provider); return native(request, **kwargs)
+    def execute(request, **kwargs):
+        calls.append(admitted_worker_host(request).provider)
+        return native(request, **kwargs)
     monkeypatch.setattr(API, 'execute_action', execute)
     with RunContext.start(tmp_path/'run'):
         assert data.from_items([{'x':1}, {'x':2}]).count().take_all(max_rows=1, max_bytes=1 << 20) == [{'count': 2}]
@@ -534,12 +540,12 @@ def test_two_live_leases_rotate_through_eight_sealed_work_bindings():
     assert len(resources.applied) == 2 and scheduler._resident_used == scheduler._cumulative_cost == 32
 
 
-def test_unknown_retirement_replays_same_mutation_without_releasing_resident_or_work():
+def test_unknown_retirement_preserves_resident_and_phase_evidence_until_original_confirmation():
     scheduler = new_scheduler()
     resources = scheduler._resources
     lease = place(scheduler, make_work())
     work = make_logical_work()
-    scheduler.assign_work(lease, work.work)
+    epoch = scheduler.assign_work(lease, work.work)
     original = resources.apply
     calls = []
 
@@ -551,13 +557,20 @@ def test_unknown_retirement_replays_same_mutation_without_releasing_resident_or_
         return {'desired_revision': len(resources.applied)}
 
     resources.apply = lose_receipt
+    with pytest.raises(DataflowError, match='original logical release'):
+        scheduler.retire_worker(lease, deadline_ms=100)
+    assert not calls and scheduler._allocation_by_work[work.operation_id] == lease.allocation_id
+    scheduler.complete(work.work.work_id, assignment_epoch=epoch, completion_ref=_ref())
     with pytest.raises(DataflowError, match='retirement remains unconfirmed'):
         scheduler.retire_worker(lease, deadline_ms=100)
-    assert scheduler._resident_used == 16 and scheduler._allocation_by_work[work.operation_id] == lease.allocation_id
+    assert scheduler._resident_used == 16 and lease.allocation_id in scheduler.leases
+    assert work.operation_id in scheduler.released_work_ids
     scheduler.retire_worker(lease, deadline_ms=50)
     assert len(calls) == 2 and calls[0] == calls[1]
     assert not scheduler.leases and not scheduler._allocation_by_work and scheduler._resident_used == 0
-    assert work.operation_id not in scheduler._released_for_phase
+    assert work.operation_id in scheduler.released_work_ids  # Physical exit is not a phase ACK.
+    scheduler.complete_phase(commit_id='a' * 64, completed_work_ids=(work.operation_id,))
+    assert work.operation_id not in scheduler.released_work_ids
 
 
 @pytest.mark.parametrize('failure', ['before_accept', 'after_accept', 'second_activate'])

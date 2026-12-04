@@ -18,6 +18,8 @@ from demiflow.data.sources import ItemsSource
 from demiflow.execution.contracts.dataflow import Record, thaw_record_value
 from demiflow.execution.contracts.dataflow import WorkerLease, RuntimeServices
 from demiflow.execution.contracts.dataflow_codec import compute_graph_digest, compute_physical_digest
+from demiflow.execution.contracts.recovery_contract import identity
+from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
 from demiflow.execution.action_driver.dataflow import DataflowExecution
 from demiflow.execution.executors.dataflow_api import declare_action_v3, make_action_request
 from demiflow.execution.sources.materialized_input import build_input_handle
@@ -38,18 +40,20 @@ class PreparationOnly(Exception):
 
 
 @contextmanager
-def prepared(tmp_path, dataset, *, kind="take", arguments=None):
+def prepared(tmp_path, dataset, *, kind="take", arguments=None, limits=None, options=None):
     # An intentionally preparation-only run must never be marked succeeded.
     with pytest.raises(PreparationOnly):
         with local_capacity_domain(str(tmp_path / "capacity"), scratch_bytes=1 << 30), \
-                RunContext.start(tmp_path / "run", execution=ExecutionConfig(workers=4, partitions=4)) as run:
+                RunContext.start(tmp_path / "run", limits=limits,
+                                 execution=ExecutionConfig(workers=(options or {}).get('max_active_workers', 4),
+                                     partitions=(options or {}).get('default_partitions', 4))) as run:
             arguments = arguments or {"limit": 1}
             declaration = declare_action_v3(dataset._source, dataset._plan,
                 kind=kind, arguments=arguments, sink_declaration=None)
             with run.action(declaration):
                 request = make_action_request(dataset._executor, dataset._source, dataset._plan,
                                               kind=kind, arguments=arguments)
-                policy, bounds = resolve_runtime_policy({}, run.limits, provider="local")
+                policy, bounds = resolve_runtime_policy(options or {}, run.limits, provider="local")
                 deadline = time.monotonic() + min(bounds.timeout_ms, policy.control_timeout_ms) / 1000
                 host = admitted_worker_host(request)
                 services = make_driver_services(request.action, policy=policy, bounds=bounds,
@@ -57,8 +61,22 @@ def prepared(tmp_path, dataset, *, kind="take", arguments=None):
                 execution = DataflowExecution(request, services=services)
                 execution._preparation_deadline = deadline
                 try:
-                    execution.prepare()
-                    yield execution, services
+                    # These local test sources have explicit deployment access.
+                    # Passive compilation names the occurrences without opening
+                    # their iterators; the normal driver still verifies access.
+                    compiled = lower_action(request, bounds=bounds, inputs=compile_inputs(request,
+                        report_bindings=request.action.compilation_context().report_bindings,
+                        control_declarations=run.control_declarations,
+                        node_groups=run.execution.node_groups))
+                    access = {}
+                    for source_id in compiled.graph.sources:
+                        domain, hosts = identity(['m07-source-fixture', source_id]), ['local']
+                        access[source_id] = dict(domain_id=domain, host_ids=hosts,
+                            binding_digest=identity([source_id, domain, hosts]))
+                    with local_capacity_domain(str(tmp_path / "capacity"), scratch_bytes=1 << 30,
+                                               source_access_bindings=access):
+                        execution.prepare()
+                        yield execution, services
                 finally:
                     execution.close()
                 raise PreparationOnly()
@@ -143,10 +161,11 @@ def test_nested_literal_input_budget_is_checked_before_copy():
         InputMaterializedHandle([{"nested": {"wide": "x" * 10000}}], format="items", max_bytes=1024)
 
 
-def reader_services(ex, services):
+def reader_services(ex, services, *, occurrence_id=None):
     # This test exercises loading/reader/kernel contracts directly. It does not
     # claim this lease was allocated by a host or verified by a worker transport.
-    stage = ex._physical.stages[0]
+    stage = (ex._physical.stages[0] if occurrence_id is None else
+             next(stage for stage in ex._physical.stages if occurrence_id in stage.occurrences))
     lease = WorkerLease("reader-test", "reader-boot", stage.stage_id, stage.partitions,
                         "local", "reader-test", ex._sealed.code_pin_ref, 2**62)
     assignment = ex._assignment(lease, stage)
@@ -155,10 +174,15 @@ def reader_services(ex, services):
     programs = {node.occurrence_id: verify_dataflow_program(node.program_ref,
                 expected_pin=pin["programs"][node.occurrence_id], store=services.store,
                 bounds=services.bounds) for node in ex._graph.nodes if node.program_ref}
-    return RuntimeServices(services.store, services.journal_service, services.bounds,
+    runtime = RuntimeServices(services.store, services.journal_service, services.bounds,
                            assignment, lambda: int(time.time() * 1000), lambda: None, {}, programs,
                            host_source_domains=tuple(sorted({split.required_domain for split in ex._physical.splits})),
-                           host_store_domains=(services.store.store_id,))
+                           host_store_domains=(services.store.store_id,),
+                           request_bindings=assignment.request_bindings)
+    if occurrence_id is not None:
+        runtime = runtime.with_work(ex._initial_work(stage, stage.partitions[0]),
+            assignment_epoch=1, journal=runtime.journal, store=runtime.store)
+    return runtime
 
 
 
@@ -217,7 +241,8 @@ def test_real_reader_and_callable_kernel_receive_sealed_parameters(tmp_path):
         reader = _open_reader(ex._physical.sources[0], ex._physical.splits[0],
                                     cursor=None, services=runtime, owners=source_owners)
         node = next(node for node in ex._graph.nodes if node.kind == "transform")
-        kernel = make_kernel(node.kernel, services=runtime, partition_id="test-partition")
+        runtime = reader_services(ex, services, occurrence_id=node.occurrence_id)
+        kernel = make_kernel(node.kernel, services=runtime, partition_id=runtime.work.partition_id)
         try:
             kernel.start()
             poll = reader.next_record()
@@ -280,7 +305,8 @@ def test_real_source_kernel_exchange_codec_roundtrip(tmp_path):
         reader = _open_reader(ex._physical.sources[0], ex._physical.splits[0],
                                     cursor=None, services=runtime, owners=source_owners)
         node = next(node for node in ex._graph.nodes if node.kind == "transform")
-        kernel = make_kernel(node.kernel, services=runtime, partition_id="partition")
+        runtime = reader_services(ex, services, occurrence_id=node.occurrence_id)
+        kernel = make_kernel(node.kernel, services=runtime, partition_id=runtime.work.partition_id)
         try:
             kernel.start()
             source = reader.next_record().record
@@ -308,8 +334,8 @@ def test_two_real_local_allocations_share_manager_and_close_confirmed(tmp_path):
         ex._scope_open = True
         try:
             for stage in ex._physical.stages[:2]:
-                work = ex._initial_work(stage, stage.partitions[0])
-                lease = ex._scheduler.place(work, prepare=ex._prepare_launch, host_id="local", deadline_ms=ex._policy.control_timeout_ms)
+                (_, demand), = ex._instance_demands((stage,), members={stage.partitions[0]})
+                lease = ex._scheduler.place(demand, prepare=ex._prepare_launch, host_id="local", deadline_ms=ex._policy.control_timeout_ms)
                 assert ex._endpoints[lease.allocation_id]._manager is services.resources
             snapshot = services.resources.get(scope)
             assert len(snapshot["allocations"]) == 2
@@ -413,7 +439,8 @@ def test_real_local_host_verifies_loads_and_activates_map_program(tmp_path):
         ex._scope_open = True
         transform = next(node for node in ex._graph.nodes if node.kind == "transform")
         stage = next(stage for stage in ex._physical.stages if transform.occurrence_id in stage.occurrences)
-        lease = ex._scheduler.place(ex._initial_work(stage, stage.partitions[0]),
+        (_, demand), = ex._instance_demands((stage,), members={stage.partitions[0]})
+        lease = ex._scheduler.place(demand,
                                    prepare=ex._prepare_launch, host_id="local", deadline_ms=ex._policy.control_timeout_ms)
         endpoint = ex._endpoints[lease.allocation_id]
         ex._activate(lease, stage, deadline_ms=ex._policy.control_timeout_ms)
@@ -522,8 +549,17 @@ def test_real_sort_spill_preserves_typed_records_and_provenance(tmp_path):
             # the resident ceiling. The input is still within max_row_bytes.
             small = replace(runtime, bounds=replace(runtime.bounds, max_resident_bytes=64))
             from demiflow.execution.contracts.dataflow_errors import DataflowError
-            with pytest.raises(DataflowError, match="single sort frame"):
+            with pytest.raises(DataflowError, match="ordering lacks space for run metadata") as denied:
                 build_sort_runs(iter(records), spec=spec, services=small)
+            assert denied.value.code == 'RESOURCE_INFEASIBLE'
+            # Keep the original single-frame refusal as well: a valid metadata
+            # window does not authorize a frame larger than its explicit slot.
+            from demiflow.execution.kernels.ordering import sort_windows
+            _, _, window = sort_windows(runtime)
+            with pytest.raises(DataflowError, match="single sort frame|encoded record exceeds") as denied:
+                build_sort_runs(iter(records), spec=spec, services=runtime,
+                                window=replace(window, frame_bytes=64))
+            assert denied.value.code == 'BUDGET_EXCEEDED'
             files_before = runtime.store.open_file_slots
             with pytest.raises(DataflowError) as denied:
                 list(merge_sort_runs(runs + runs, spec=spec,
@@ -577,7 +613,9 @@ def test_real_join_kernel_uses_same_row_codec_on_write_and_read(tmp_path):
                     assert poll.status == "record"
                     rows.append(poll.record)
                 sources.append(iter(rows))
-            spec = next(n.kernel for n in ex._graph.nodes if n.kind == "relational")
+            node = next(n for n in ex._graph.nodes if n.kind == "relational")
+            spec = node.kernel
+            runtime = reader_services(ex, services, occurrence_id=node.occurrence_id)
             rows = [_materialize_row(r, store=runtime.store, bounds=runtime.bounds, assignment=getattr(runtime, 'assignment', None)) for r in join_partitions(
                 sources[0], sources[1], spec=spec, services=runtime)]
             assert len(rows) == 2

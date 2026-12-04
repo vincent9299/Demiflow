@@ -311,6 +311,19 @@ def test_shared_publication_selection_keeps_every_occurrence_minimum_and_target(
         PublicationReservation(graph, stages, bounds, declared=7 << 20, checkpoint_workspace_bytes=2 << 20)
 
 
+def test_unrelated_terminal_does_not_extend_v2_publication_residency():
+    graph, stages, bounds = publication_graph()
+    ordinary = replace(graph.nodes[0].kernel, configuration={})
+    graph = NS(nodes=(*graph.nodes, NS(kind='terminal', occurrence_id='collect', kernel=ordinary)))
+    stages = (*stages, NS(stage_id='ordinary', occurrences=('collect',)))
+    reservation = PublicationReservation(graph, stages, bounds, declared=11 << 20,
+                                         checkpoint_workspace_bytes=2 << 20)
+    assert reservation.bytes == 6 << 20 and reservation.base == 3 << 20
+    assert reservation.reserved(('ordinary',)) == 5 << 20
+    assert reservation.reserved(('publish',)) == 11 << 20
+    assert reservation.reserved((), publishing=True) == 11 << 20
+
+
 def test_real_run_public_binding_is_unique_under_concurrency_and_closed_gate(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from demiflow.execution.pipeline.run_context import RunContext

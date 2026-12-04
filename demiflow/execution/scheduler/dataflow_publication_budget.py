@@ -70,9 +70,9 @@ def driver_workspace_bytes(graph):
 class PublicationReservation:
     """Pure interpretation of one sealed reservation; owns no allocation.
 
-    v2 reserves native conversion beside every live terminal stage. Earlier
-    finite stages may use that space only while no terminal is resident. The
-    scheduler retains those stages until its original physical-exit proof.
+    v2 reserves native conversion beside stages owning that workspace. Other
+    stages may use that space only while no publication stage is resident.
+    The scheduler retains those stages until its original physical-exit proof.
     """
     def __init__(self, graph, stages, bounds, *, declared=None, checkpoint_workspace_bytes=None):
         # None denotes the legacy format, never evidence of a new zero grant.
@@ -90,9 +90,10 @@ class PublicationReservation:
         checkpoint = checkpoint_workspace_bytes or 0
         for node in graph.nodes:
             workspace_bytes(node.kernel.configuration)
+        # Only occurrences holding this publication workspace govern its phase.
+        # An independent collect terminal has no S and cannot turn a v2 grant
+        # into an always-resident v1 reservation.
         terminals = [n for n in graph.nodes if FIELD in n.kernel.configuration]
-        if not any(n.kind != 'terminal' for n in terminals):
-            terminals = [n for n in graph.nodes if n.kind == 'terminal']
         self.bytes = max((workspace_bytes(n.kernel.configuration) for n in terminals), default=0)
         self.scoped = bool(self.bytes) and all(phased(n.kernel.configuration) for n in terminals)
         occurrences = {n.occurrence_id for n in terminals}
