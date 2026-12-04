@@ -258,6 +258,61 @@ def finite_spool_input_bound(*, rows: int, record_bytes: int, material_bytes: in
     return result
 
 
+def finite_spool_storage_proof(*, rows, record_bytes, material_bytes, segment_rows,
+                               memory_bytes, bounds):
+    """Prove the existing spool, including complete inputs larger than RAM.
+
+    memory_bytes is the original retained port window (P), not a storage
+    permission or the algorithm's E. The result includes the additional
+    shared codec peak; the caller compares it with its original P/C windows.
+    record_bytes/material_bytes have exactly finite_spool_input_bound's closed
+    no-material Record grammar. Unknown grammar is None, never a sampled row.
+    Byte boundaries and memory pressure may seal every individual row, so
+    segment_count is rows, regardless of the average or segment_rows.
+
+    This query does not enable spill. Execution also needs the original
+    kernel's jointly charged storage share, including algorithm scratch.
+    """
+    from types import MappingProxyType
+    from demiflow.execution.contracts.dataflow import Bounds
+    from demiflow.execution.contracts.record_codec import metadata_bytes, json_metadata_memory_bound
+    if (type(bounds) is not Bounds or type(rows) is not int or not 0 <= rows <= CONTROL_INT_MAX
+            or any(type(value) is not int or not 0 < value <= CONTROL_INT_MAX
+                   for value in (record_bytes, material_bytes, segment_rows, memory_bytes))):
+        return None
+    if record_bytes > bounds.max_batch_bytes or memory_bytes >= bounds.max_resident_bytes:
+        return None
+    complete = finite_spool_input_bound(rows=rows, record_bytes=record_bytes,
+        material_bytes=material_bytes, segment_rows=segment_rows, bounds=bounds)
+    if complete <= memory_bytes:
+        return MappingProxyType(dict(resident_bytes=complete, storage_bytes=0, segment_count=0))
+    receipt = metadata_bytes(ArtifactRef('f' * 64, CONTROL_INT_MAX,
+        's' * 128, '\U0010ffff' * 1024, RECORD_MEDIA_TYPE))
+    # Every published segment retains its original receipt. A failed put
+    # retains the same memory segment and its full receipt reserve.
+    descriptors = 1536 + rows * (receipt + 64)
+    if descriptors + material_bytes + 80 + receipt > memory_bytes:
+        return None
+    count = min(rows, segment_rows)
+    segment = min(bounds.max_batch_bytes, count * record_bytes)
+    # Complete fragments already include a list envelope per row. This
+    # therefore bounds all real segment headers/commas even at one row/segment.
+    stable = rows * record_bytes
+    # put's original staging reservation is capped by its exact max_bytes.
+    # The unpublished segment can coexist with all stable/captured material.
+    storage = stable + segment
+    codec = max(state_codec.embedded_records_workspace_bound([], max_bytes=bounds.max_batch_bytes,
+        record_count=count, record_bytes=record_bytes, record_memory_bytes=material_bytes),
+        2 * segment + 128 * count,
+        json_metadata_memory_bound(segment) + count * (
+            material_bytes + json_metadata_memory_bound(record_bytes) + 512))
+    resident = memory_bytes + codec
+    if (max(resident, storage) > CONTROL_INT_MAX or resident > bounds.max_resident_bytes
+            or storage > bounds.max_spill_bytes):
+        return None
+    return MappingProxyType(dict(resident_bytes=resident, storage_bytes=storage, segment_count=rows))
+
+
 class _FiniteWindowServices:
     """Narrow one original working grant without copying its service owners."""
     __slots__ = ('_original', 'bounds', 'sealed_bounds', 'measured_workspace')
