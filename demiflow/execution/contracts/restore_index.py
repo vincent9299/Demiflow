@@ -12,11 +12,16 @@ from .terminal_prefix import _copy
 from .bounded_values import copied_metadata
 
 LEGACY_SCHEMA = 'demiflow.participant_restore_index.v1'
-SCHEMA = 'demiflow.participant_restore_index.v2'
+SCHEMA_V2 = 'demiflow.participant_restore_index.v2'
+SCHEMA = 'demiflow.participant_restore_index.v3'
 LEGACY_BINDING_SCHEMA = 'demiflow.participant_restore_binding.v1'
-BINDING_SCHEMA = 'demiflow.participant_restore_binding.v2'
+BINDING_SCHEMA_V2 = 'demiflow.participant_restore_binding.v2'
+BINDING_SCHEMA = 'demiflow.participant_restore_binding.v3'
 LEGACY_MEDIA = 'application/x-demiflow-participant-restore-index-v1'
-MEDIA = 'application/x-demiflow-participant-restore-index-v2'
+MEDIA_V2 = 'application/x-demiflow-participant-restore-index-v2'
+MEDIA = 'application/x-demiflow-participant-restore-index-v3'
+_VERSIONS = {LEGACY_SCHEMA: (LEGACY_BINDING_SCHEMA, LEGACY_MEDIA),
+             SCHEMA_V2: (BINDING_SCHEMA_V2, MEDIA_V2), SCHEMA: (BINDING_SCHEMA, MEDIA)}
 _IDENTITY = {'run_id', 'action_id', 'plan_id', 'plan_revision', 'commit_id', 'image_ref'}
 _MEMBER = {'participant_id', 'work_id', 'stage_id', 'partition_id', 'work_digest', 'restore_ref'}
 
@@ -41,21 +46,27 @@ def _identity(value):
 def validate_restore_index_shape(value):
     from .dataflow_codec import _validate_payload
     _fields(value, {'schema', 'members'} | _IDENTITY)
-    if value['schema'] not in (LEGACY_SCHEMA,SCHEMA):
+    if value['schema'] not in _VERSIONS:
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown participant restore index version')
     _identity(value)
     if type(value['members']) is not list or len(value['members']) > 16384:
         raise DataflowError('INVALID_CONTRACT', 'Restore index requires a bounded original member array')
     keys, works = [], set()
     for member in value['members']:
-        _fields(member, _MEMBER | ({'phase','origin_commit_id','origin_image_ref','prior_assignment_epoch'} if value['schema']==SCHEMA else set()))
-        if value['schema']==SCHEMA:
+        _fields(member, _MEMBER | ({'phase','origin_commit_id','origin_image_ref','prior_assignment_epoch'} if value['schema'] != LEGACY_SCHEMA else set()))
+        if value['schema'] != LEGACY_SCHEMA:
             if member['phase'] not in ('resume','parked'):
                 raise DataflowError('INVALID_CONTRACT','Unknown recovery member phase')
             _digest(member['origin_commit_id']);_uint(member['prior_assignment_epoch'],positive=True)
             _validate_payload(member['origin_image_ref'],'ArtifactRef')
-            if member['origin_image_ref']['media_type']!='application/x-demiflow-recovery-image-v3':
+            expected_media = ('application/x-demiflow-recovery-member-origin-v1'
+                if value['schema'] == SCHEMA and member['phase'] == 'parked'
+                else 'application/x-demiflow-recovery-image-v3')
+            if member['origin_image_ref']['media_type'] != expected_media:
                 raise DataflowError('INVALID_CONTRACT','Recovery origin requires its original image')
+            if value['schema'] == SCHEMA and member['phase'] == 'resume' and (
+                    member['origin_image_ref'] != value['image_ref'] or member['origin_commit_id'] != value['commit_id']):
+                raise DataflowError('FENCED', 'Resumed member must name the current original image and commit')
             if member['origin_commit_id']==value['commit_id'] and member['origin_image_ref']!=value['image_ref']:
                 raise DataflowError('FENCED','Same original commit changed its recovery image')
         for name in ('participant_id', 'stage_id', 'partition_id'):
@@ -83,6 +94,9 @@ def restore_index_format_bound(value, *, bounds):
     """Size this bounded metadata projection before encoding; no state reads."""
     from .dataflow_codec import _Projection
     value = freeze_restore_index(value, bounds=bounds)
+    if value['schema'] == SCHEMA:
+        from .control_json import control_document_format_bound
+        return dict(member_count=len(value['members']), **control_document_format_bound(value, bounds=bounds))
     projection = _Projection(bounds, emit=False, exact_only=True)
     projection.json(value, 1)
     resident = 2048 * projection.nodes + 8 * projection.size
@@ -102,15 +116,17 @@ def encode_restore_index(value, *, bounds):
 def validate_restore_index_binding_shape(value):
     from .dataflow_codec import _validate_payload
     _fields(value, {'schema', 'index_ref', 'member_count', 'encoded_bytes', 'decoded_upper_bytes', 'load_peak_bytes'} | _IDENTITY)
-    if value['schema'] not in (LEGACY_BINDING_SCHEMA,BINDING_SCHEMA):
+    if value['schema'] not in {v[0] for v in _VERSIONS.values()}:
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown physical restore binding version')
     _identity(value)
     _validate_payload(value['index_ref'], 'ArtifactRef')
     for name in ('member_count', 'encoded_bytes', 'decoded_upper_bytes', 'load_peak_bytes'):
         _uint(value[name], positive=name != 'member_count')
-    if (value['index_ref']['media_type'] != (MEDIA if value['schema']==BINDING_SCHEMA else LEGACY_MEDIA) or value['index_ref']['size_bytes'] != value['encoded_bytes']
-            or value['decoded_upper_bytes'] < 8 * value['encoded_bytes']
-            or value['load_peak_bytes'] < 6 * value['decoded_upper_bytes'] + 4 * value['encoded_bytes']):
+    if (value['index_ref']['media_type'] != next(media for schema, media in _VERSIONS.values() if schema == value['schema']) or value['index_ref']['size_bytes'] != value['encoded_bytes']
+            or (value['schema'] != BINDING_SCHEMA and (
+                value['decoded_upper_bytes'] < 8 * value['encoded_bytes']
+                or value['load_peak_bytes'] < 6 * value['decoded_upper_bytes'] + 4 * value['encoded_bytes']))
+            or value['load_peak_bytes'] < value['decoded_upper_bytes'] + value['encoded_bytes']):
         raise DataflowError('INVALID_CONTRACT', 'Physical restore binding lacks its complete original loading proof')
     return value
 
@@ -129,7 +145,7 @@ def restore_index_binding(value, *, index_ref, bounds):
     from dataclasses import asdict
     value = freeze_restore_index(value, bounds=bounds)
     proof = restore_index_format_bound(value, bounds=bounds)
-    return freeze_restore_index_binding(dict(schema=BINDING_SCHEMA if value['schema']==SCHEMA else LEGACY_BINDING_SCHEMA,
+    return freeze_restore_index_binding(dict(schema=_VERSIONS[value['schema']][0],
         **{name: value[name] for name in _IDENTITY}, index_ref=asdict(index_ref), **proof), bounds=bounds)
 
 
@@ -142,7 +158,7 @@ def decode_restore_index(raw, *, binding, bounds):
         raise DataflowError('CORRUPT_ARTIFACT', 'Restore index differs from its authenticated original reference')
     value = _decode_control_document(raw, bounds=bounds, resident_bytes=binding['load_peak_bytes'])
     value = freeze_restore_index(value, bounds=bounds)
-    if ((value['schema']==SCHEMA)!=(binding['schema']==BINDING_SCHEMA)
+    if (_VERSIONS[value['schema']][0] != binding['schema']
             or any(value[name] != binding[name] for name in _IDENTITY)):
         raise DataflowError('FENCED', 'Restore index changed its original recovery identity')
     actual = restore_index_format_bound(value, bounds=bounds)
@@ -180,7 +196,7 @@ def restore_index_roots(value, *, bounds):
     refs = [ArtifactRef(**dict(value['image_ref']))]
     for member in value['members']:
         refs.append(ArtifactRef(**dict(member['restore_ref'])))
-        if value['schema']==SCHEMA: refs.append(ArtifactRef(**dict(member['origin_image_ref'])))
+        if value['schema'] != LEGACY_SCHEMA: refs.append(ArtifactRef(**dict(member['origin_image_ref'])))
     return canonical_recovery_roots(refs, ())[0]
 
 # Public storage projections share the original carrier grammar.
@@ -215,7 +231,9 @@ def freeze_recovery_members(values, *, bounds):
                 or contribution.participant_id!=participant or contribution.work_id!=work.work_id
                 or contribution.assignment_epoch!=member['assignment_epoch'] or contribution.chunk!=work.chunk
                 or contribution.completion_ref is not None
-                or member['origin_image_ref'].media_type!='application/x-demiflow-recovery-image-v3'):
+                or member['origin_image_ref'].media_type not in (
+                    ('application/x-demiflow-recovery-image-v3', 'application/x-demiflow-recovery-member-origin-v1')
+                    if member['phase'] == 'parked' else ('application/x-demiflow-recovery-image-v3',))):
             raise DataflowError('FENCED','Recovery member changed original work, phase, epoch or origin')
         keys.append((participant,work.work_id));result.append(MappingProxyType(dict(member)))
     if keys!=sorted(set(keys)) or len({k[1] for k in keys})!=len(keys):

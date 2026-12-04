@@ -150,9 +150,9 @@ def test_restore_v2_origin_phase_roots_and_historical_bytes():
     oldindex=dict(schema=ri.LEGACY_SCHEMA,run_id='run',action_id='action',plan_id='a'*64,plan_revision=1,
         commit_id='b'*64,image_ref=asdict(current),members=[original])
     oldraw=ri.encode_restore_index(oldindex,bounds=B)
-    value=dict(oldindex,schema=ri.SCHEMA,members=[dict(original,phase='parked',origin_commit_id='c'*64,origin_image_ref=asdict(old),prior_assignment_epoch=3)])
+    value=dict(oldindex,schema=ri.SCHEMA_V2,members=[dict(original,phase='parked',origin_commit_id='c'*64,origin_image_ref=asdict(old),prior_assignment_epoch=3)])
     raw=ri.encode_restore_index(value,bounds=B)
-    indexref=d.ArtifactRef(hashlib.sha256(raw).hexdigest(),len(raw),'run','index',ri.MEDIA)
+    indexref=d.ArtifactRef(hashlib.sha256(raw).hexdigest(),len(raw),'run','index',ri.MEDIA_V2)
     binding=ri.restore_index_binding(value,index_ref=indexref,bounds=B)
     assert ri.decode_restore_index(raw,binding=binding,bounds=B)['members'][0]['phase']=='parked'
     assert set(ri.restore_index_roots(value,bounds=B))=={current,old,restore}
@@ -271,10 +271,10 @@ def test_new_restore_assignment_preserves_index_roots_and_original_k3_purpose():
     from demiflow.execution.contracts.worker import worker_restore_payload,validate_payload
     _,a,_=physical_pair()
     image=make('ArtifactRef',media_type='application/x-demiflow-recovery-image-v3')
-    value=dict(schema=ri.SCHEMA,run_id=a.run_id,action_id=a.action_id,plan_id=a.plan_id,
+    value=dict(schema=ri.SCHEMA_V2,run_id=a.run_id,action_id=a.action_id,plan_id=a.plan_id,
         plan_revision=a.plan_revision,commit_id='b'*64,image_ref=asdict(image),members=[])
     raw=ri.encode_restore_index(value,bounds=B)
-    r=d.ArtifactRef(hashlib.sha256(raw).hexdigest(),len(raw),'run','index',ri.MEDIA)
+    r=d.ArtifactRef(hashlib.sha256(raw).hexdigest(),len(raw),'run','index',ri.MEDIA_V2)
     binding=ri.restore_index_binding(value,index_ref=r,bounds=B)
     a=replace(a,restore_refs=(),restore_index=binding)
     frame=json.loads(wire.encode_wire(a,type_name='WorkerAssignment',bounds=B))

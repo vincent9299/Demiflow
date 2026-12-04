@@ -400,7 +400,8 @@ def validate_checkpoint_capture_owner(command, *, assignment, work, assignment_e
             raise DataflowError('FENCED', 'Material capture differs from original native work and edge binding')
         expected = checkpoint_gap_capture_key(root, **coordinates,
             **{name: gap[name] for name in ('edge_id', 'producer_partition', 'target_partition', 'route_epoch', 'downstream_boundary')},
-            work_id=work.work_id, allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=assignment_epoch)
+            work_id=work.work_id, allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=assignment_epoch,
+            start_range=gap['start_range'] if binding['schema'] == 'demiflow.checkpoint_capture.v2' else None)
         if expected != command.capture_id:
             raise DataflowError('FENCED', 'Material capture differs from its registered original identity')
         return

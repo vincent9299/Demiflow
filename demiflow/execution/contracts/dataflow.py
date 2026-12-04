@@ -644,13 +644,38 @@ def _value_ports(owner, job_type, schema_name):
         object.__setattr__(owner, name, tuple(value))
     expected_schema = schema_name + (".v4" if owner.jobs else ".v3")
     current_physical = schema_name == 'demiflow.physical_dataflow' and owner.schema in (schema_name + '.v5', schema_name + '.v6', schema_name + '.v7', schema_name + '.v8', schema_name + '.v9')
-    if (owner.schema != expected_schema and not current_physical) or bool(owner.jobs) != bool(owner.value_edges):
+    current_graph = schema_name == 'demiflow.dataflow_graph' and owner.schema == schema_name + '.v5'
+    if (owner.schema != expected_schema and not current_physical and not current_graph) or bool(owner.jobs) != bool(owner.value_edges):
         raise _err("value ports require a training graph and its original format")
 
 
 @dataclass(frozen=True)
+class ProgramLoadFacts:
+    """Authenticated loading materials and an optional trusted decoder proof.
+
+    The graph artifact authenticates these facts. Only the program owner can
+    establish a profile's ABI/helper semantics or actual shared lifetime; this
+    passive value grants neither resources nor execution permission.
+    """
+    schema: str
+    manifest_ref: ArtifactRef
+    mode: str
+    payload_ref: ArtifactRef | None
+    source_refs: Mapping[str, ArtifactRef]
+    shared_owner: str | None
+    decoder_profile: str | None
+    retained_bytes: int | None
+    decode_peak_bytes: int | None
+
+    def __post_init__(self):
+        from .program_loading import validate_program_load_facts
+        validate_program_load_facts(self)
+        object.__setattr__(self, 'source_refs', MappingProxyType(dict(self.source_refs)))
+
+
+@dataclass(frozen=True)
 class DataflowGraph:
-    schema: Literal["demiflow.dataflow_graph.v3", "demiflow.dataflow_graph.v4"]
+    schema: Literal["demiflow.dataflow_graph.v3", "demiflow.dataflow_graph.v4", "demiflow.dataflow_graph.v5"]
     action_id: str
     dag_id: str
     nodes: tuple[GraphNode, ...]
@@ -660,6 +685,7 @@ class DataflowGraph:
 
     jobs: tuple[FitJobNode, ...] = ()
     value_edges: tuple[ValueEdge, ...] = ()
+    program_loads: Mapping[str, ProgramLoadFacts] | None = None
 
     def __post_init__(self):
         _value_ports(self, FitJobNode, "demiflow.dataflow_graph")
@@ -669,6 +695,8 @@ class DataflowGraph:
         object.__setattr__(self, "edges", _tuple(self.edges, "DataflowGraph.edges", lambda v, l: _is_graph_edge(v, l)))
         object.__setattr__(self, "terminals", _str_tuple(self.terminals, "DataflowGraph.terminals"))
         object.__setattr__(self, "sources", _str_tuple(self.sources, "DataflowGraph.sources"))
+        from .program_loading import freeze_graph_program_loads
+        object.__setattr__(self, 'program_loads', freeze_graph_program_loads(self))
 
 
 def _is_graph_node(value, label):
@@ -3646,6 +3674,17 @@ class ArtifactStore(Protocol):
 
 @runtime_checkable
 class SourceReader(Protocol):
+    def bind_native_accounting(self, account, *, bounds: Bounds) -> None:
+        """Bind nullable account(owner, snapshot) and submit the current holdings.
+
+        New holdings are admitted before mutation; a rejected admission leaves
+        the original revision unchanged. Releases report only after real release.
+        The callback uses the original account and never grants another budget.
+        """
+        ...
+    def bind_native_wakeup(self, wakeup) -> None:
+        """Bind a nullable no-argument notification for real changes on this reader."""
+        ...
     @property
     def pending_native(self) -> 'SourceNativePending | None':
         """Borrow original unacknowledged batch/probe slice; never a consumption ACK."""
@@ -3806,6 +3845,17 @@ class ControlTransport(Protocol):
 
 @runtime_checkable
 class ActionHandle(Protocol):
+    @property
+    def execution(self):
+        """Borrow the same original execution object; this property is read-only."""
+        ...
+    def advance(self, deadline_ms: int):
+        """Pump within a nonnegative integer millisecond deadline and return its status.
+
+        Closed handles start no work. Preserve the original pump exception for
+        close to handle through the same execution's cleanup responsibility.
+        """
+        ...
     def rows(self) -> Iterator[Record]: ...
     def result(self) -> TerminalResult: ...
     def close(self) -> None: ...

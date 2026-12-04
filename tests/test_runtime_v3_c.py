@@ -161,7 +161,7 @@ def _min(spec):
         return None
     if kind in ("refs", "dtos", "strs", "strs_nested", "texts", "profiles"):
         return ()
-    if kind in ("imap", "fmap", "refmap", "jmapmap"):
+    if kind in ("imap", "fmap", "refmap", "source_refmap", "jmapmap"):
         return {}
     raise AssertionError("unhandled spec kind " + kind)
 
@@ -210,6 +210,11 @@ def make(type_name, **overrides):
     else:
         kwargs = _nonwire(type_name)
     kwargs.update(overrides)
+    if type_name == 'ProgramLoadFacts':
+        if 'manifest_ref' not in overrides:
+            kwargs['manifest_ref'] = dataclasses.replace(aref(), media_type='application/x-demiflow-program-v4')
+        if 'payload_ref' not in overrides:
+            kwargs['payload_ref'] = aref()
     if type_name == 'WorkChunk' and not overrides:
         kwargs['end_cursor'] = dataclasses.replace(kwargs['start_cursor'], end_of_input=True)
         kwargs['last_in_split'] = True

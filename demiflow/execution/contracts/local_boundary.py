@@ -1195,13 +1195,23 @@ def checkpoint_capture_key(cut_key, *, plan_revision, stage_id, partition_id):
 
 def checkpoint_gap_capture_key(cut_key, *, plan_revision, stage_id, partition_id, edge_id,
         producer_partition, target_partition, route_epoch, downstream_boundary,
-        work_id, allocation_id, boot_id, assignment_epoch):
-    """Derive a material-only capture key, bound to the original edge and receiver work."""
+        work_id, allocation_id, boot_id, assignment_epoch, start_range=None):
+    """Identify an exact material segment; None only recomputes historical v1 keys."""
     unit = checkpoint_logical_unit_id(plan_revision=plan_revision, stage_id=stage_id, partition_id=partition_id)
-    return identity(['checkpoint-gap-capture-v1', _digest(cut_key), unit, _id(edge_id),
+    value = ['checkpoint-gap-capture-v1', _digest(cut_key), unit, _id(edge_id),
                      _id(producer_partition), _id(target_partition), _uint(route_epoch),
                      _digest(downstream_boundary), _digest(work_id), _id(allocation_id), _id(boot_id),
-                     _uint(assignment_epoch, positive=True)])
+                     _uint(assignment_epoch, positive=True)]
+    if start_range is not None:
+        from .bounded_values import limits
+        budget = _Budget(limits())
+        original = budget.copy(start_range)
+        coverage = _coverage(original, budget)
+        if coverage['kind'] != 'edge' or coverage['through_route'] or not coverage['blocks'] or coverage != original:
+            _fail('gap identity requires nonempty canonical original block coverage')
+        value[0] = 'checkpoint-gap-capture-v2'
+        value.append(coverage)
+    return identity(value)
 
 
 def checkpoint_closed_key(action_id, cut_id):
@@ -1257,7 +1267,7 @@ def decode_checkpoint_capture_binding(value, *, bounds):
     original = budget.copy(value)
     _fields(original, ('schema', 'cut_key', 'cut_id', 'unit_id', 'plan_revision', 'role',
                        'request_digest', 'works', 'completed', 'gap'))
-    if original['schema'] != 'demiflow.checkpoint_capture.v1':
+    if original['schema'] not in ('demiflow.checkpoint_capture.v1', 'demiflow.checkpoint_capture.v2'):
         _fail('unsupported capture binding schema')
     for key in ('cut_key', 'cut_id', 'unit_id', 'request_digest'):
         _digest(original[key])
@@ -1317,4 +1327,6 @@ def decode_checkpoint_capture_binding(value, *, bounds):
         coverage = _coverage(gap['start_range'], budget)
         if coverage['kind'] != 'edge' or coverage != gap['start_range']:
             _fail('gap registration requires canonical original block coverage')
+        if original['schema'] == 'demiflow.checkpoint_capture.v2' and (coverage['through_route'] or not coverage['blocks']):
+            _fail('v2 gap registration requires a nonempty exact original range')
     return _freeze(original)

@@ -488,13 +488,21 @@ def test_source_restore_parses_contribution_and_frontier_from_one_original_frame
         participant_id=wire.compute_participant_id(source.stage_id, source.partition_id))
     window = frontier(source_cursors=contribution.sources)
     raw = encode_chunk_restore(contribution, window, work=source, bounds=bounds())
-    original, parsed = json.loads, []
+    from demiflow.execution.contracts.control_json import _Parser
+    original, parsed, passes = json.loads, [], []
+    run = _Parser.run
+    def parse_once(self):
+        if self.emit:
+            passes.append(self.raw)
+        return run(self)
     def observe(value, *args, **kwargs):
         parsed.append(value)
         return original(value, *args, **kwargs)
     monkeypatch.setattr(json, 'loads', observe)
+    monkeypatch.setattr(_Parser, 'run', parse_once)
     assert decode_chunk_restore(raw, work=source, bounds=bounds()) == (contribution, window)
-    assert len(parsed) == 1 and parsed[0].encode('utf-8') == raw
+    assert passes == [raw]
+    assert parsed and all(value.startswith(b'"') and len(value) < len(raw) for value in parsed)
     with pytest.raises(d.DataflowError, match='FENCED'):
         decode_chunk_restore(raw, work=replace(source, work_id='f' * 64), bounds=bounds())
 

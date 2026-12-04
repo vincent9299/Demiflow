@@ -39,7 +39,7 @@ from .write_result import WriteResult
 from demiflow.resources.contracts import ResourceProfile, ResourceError
 
 from .dataflow import CONTROL_INT_MAX
-from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
+from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, ProgramLoadFacts, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
 from .dataflow import JOURNAL_EVENT_KINDS, NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS, PartitionWork, RECOVERY_IMAGE_SCHEMA, WorkCompletion, canonical_recovery_roots
 from .dataflow import WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3, CUT_CONTRIBUTION_SCHEMA_V7, RECOVERY_IMAGE_SCHEMA_V7
 from .dataflow import RunResult, _validate_result_write_receipts, WorkChunk, ChunkFrontier, ChunkPolicy, DrainedDomainOutput
@@ -57,7 +57,7 @@ from .request_shares import (QuotaGrant, ShareWait, RequestIdentity, RequestShar
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
 from .dataflow import WORK_COMPLETION_SCHEMA_V4
 
-_WIRE_VERSIONS = {f"demiflow.runtime_wire.v{version}": version for version in range(3, 13)}
+_WIRE_VERSIONS = {f"demiflow.runtime_wire.v{version}": version for version in range(3, 14)}
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _IDENT = re.compile(r"[A-Za-z0-9_.:\-]{1,128}\Z")
@@ -319,6 +319,12 @@ _WIRE_TYPES = {
     "ValueEdge": (ValueEdge, (
         ("producer", _I), ("output_port", _I), ("consumer", _I), ("input_port", _I),
         ("kind", _e({"fixed_dataset", "model_manifest"})), ("step", _oi(1, maximum=CONTROL_INT_MAX)),
+    )),
+    "ProgramLoadFacts": (ProgramLoadFacts, (
+        ("schema", ("lit", "demiflow.program_load_facts.v1")), ("manifest_ref", _R),
+        ("mode", _e({"pickle", "thread_live"})), ("payload_ref", _OR),
+        ("source_refs", ("source_refmap",)), ("shared_owner", _OI), ("decoder_profile", _OI),
+        ("retained_bytes", _oi(maximum=CONTROL_INT_MAX)), ("decode_peak_bytes", _oi(maximum=CONTROL_INT_MAX)),
     )),
     "DataflowGraph": (DataflowGraph, (
         ("schema", ("lit", "demiflow.dataflow_graph.v3")), ("action_id", _I), ("dag_id", _S),
@@ -700,7 +706,14 @@ def _validate_field(value, spec, label, *, wire_schema=None, _history=False):
         _validate_map(value, label, lambda v, l: _check_int(v, l, 0))
     elif kind == "fmap":
         _validate_map(value, label, _check_finite_nonneg)
-    elif kind == "refmap":
+    elif kind == "source_refmap":
+        if type(value) is not dict:
+            raise _err(label + " must be an original source mapping")
+        for key, ref in value.items():
+            _check_text(key, label + " source name", 4096)
+            if not key: raise _err("Empty source name")
+            _validate_payload(ref, "ArtifactRef", wire_schema=wire_schema)
+    elif kind in ("refmap", "source_refmap"):
         _validate_map(value, label, lambda v, l: _validate_payload(v, "ArtifactRef", wire_schema=wire_schema, _history=_history))
     elif kind == "jmapmap":
         _validate_map(value, label, _validate_jmap)
@@ -895,6 +908,9 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
             schema, extra = _V4_FIELDS[type_name]
             return (('schema', ('lit', schema)), *original[1:], *extra)
         return original
+    if type_name == 'DataflowGraph' and payload.get('schema') == 'demiflow.dataflow_graph.v5':
+        return (('schema', ('lit', payload['schema'])), *original[1:],
+                *_V4_FIELDS['DataflowGraph'][1], ('program_loads', ('dtomap', 'ProgramLoadFacts')))
     if type_name=='ArtifactCommand' and payload.get('kernel_scope') is not None:
         return (*original,('kernel_scope',_JM))
     if type_name=='PhysicalDataflow' and payload.get('schema')=='demiflow.physical_dataflow.v9':
@@ -1134,6 +1150,10 @@ def _check_runtime_value_budget(payload, type_name, bounds):
 
 
 def _frame_schema(type_name, payload):
+    if (type_name == "ProgramLoadFacts"
+            or type_name == "DataflowGraph" and payload.get("schema") == "demiflow.dataflow_graph.v5"
+            or type_name == "WorkerAssignment" and (payload.get("restore_index") or {}).get("schema") == "demiflow.participant_restore_binding.v3"):
+        return "demiflow.runtime_wire.v13"
     if (type_name=='ArtifactCommand' and payload.get('kernel_scope') is not None
             or type_name=='WorkerEvent' and payload.get('kind')=='artifact'
             and (payload.get('payload') or {}).get('kernel_scope') is not None):
@@ -1648,9 +1668,41 @@ def _cross_finitescope(p):
         raise _err("FiniteScope.membership must be unique")
 
 
+def _cross_program_load(p):
+    if (p['manifest_ref']['media_type'] != 'application/x-demiflow-program-v4'
+            or (p['mode'] == 'pickle') != (p['payload_ref'] is not None)):
+        raise _err('Loading mode or original manifest/payload differs')
+    if p['shared_owner'] is not None:
+        _check_sha(p['shared_owner'], 'Original shared owner')
+    if p['decoder_profile'] is None:
+        if p['retained_bytes'] is not None or p['decode_peak_bytes'] is not None:
+            raise _err('Unknown decoder cannot claim a memory proof')
+    elif p['retained_bytes'] is None or p['decode_peak_bytes'] is None or p['decode_peak_bytes'] < p['retained_bytes']:
+        raise _err('Decoder peak must include its returned program')
+
+
 def _cross_graph(p):
-    if bool(p.get('jobs')) != bool(p.get('value_edges')) or bool(p.get('jobs')) != (p['schema'] == 'demiflow.dataflow_graph.v4'):
+    if bool(p.get('jobs')) != bool(p.get('value_edges')) or (p['schema'] != 'demiflow.dataflow_graph.v5' and bool(p.get('jobs')) != (p['schema'] == 'demiflow.dataflow_graph.v4')):
         raise _err('Value ports require their original training graph format')
+    if p['schema'] == 'demiflow.dataflow_graph.v5':
+        programs = [n for n in (*p['nodes'], *p['jobs']) if n['program_ref'] is not None]
+        if len({n['occurrence_id'] for n in (*p['nodes'], *p['jobs'])}) != len(p['nodes']) + len(p['jobs']):
+            raise _err('Graph program occurrences are not unique')
+        if set(p['program_loads']) != {n['occurrence_id'] for n in programs} or any(
+                p['program_loads'][n['occurrence_id']]['manifest_ref'] != n['program_ref'] for n in programs):
+            raise _err('Graph loading facts differ from original program membership')
+        from .dataflow import shared_binding
+        for node in programs:
+            config = node['configuration'] if 'configuration' in node else node['kernel']['configuration']
+            shared = shared_binding(config, node['occurrence_id'])
+            fact = p['program_loads'][node['occurrence_id']]
+            if fact['shared_owner'] != (None if shared is None else shared['owner']):
+                raise _err('Loading facts changed the original shared owner')
+            if shared is not None:
+                for member in shared['members']:
+                    other = p['program_loads'].get(member)
+                    if other is None or any(other[key] != fact[key] for key in ('shared_owner', 'mode', 'payload_ref')):
+                        raise _err('Shared loading facts changed original members or payload')
 
 
 def _cross_physical(p):
@@ -2318,6 +2370,7 @@ _CROSS_VALIDATORS = {
     'RequestShareCancel': lambda p: _cross_request_wait(p, 'cancel'),
     'ResidencyPlan': lambda p: _cross_residency(p),
     'DomainProof': _cross_domainproof,
+    'ProgramLoadFacts': _cross_program_load,
     'DataflowGraph': _cross_graph,
     'PhysicalDataflow': _cross_physical,
     'WorkerLease': _cross_workerlease,
@@ -2400,7 +2453,7 @@ def _construct_field(value, spec, label, *, wire_schema=None):
         return None if value is None else _construct_payload(value, "ArtifactRef", wire_schema=wire_schema)
     if kind == "refs":
         return tuple(_construct_payload(v, "ArtifactRef", wire_schema=wire_schema) for v in value)
-    if kind == "refmap":
+    if kind in ("refmap", "source_refmap"):
         return {k: _construct_payload(v, "ArtifactRef", wire_schema=wire_schema) for k, v in value.items()}
     if kind == "dto":
         return _construct_payload(value, spec[1], wire_schema=wire_schema)
@@ -2602,7 +2655,7 @@ class _Projection:
             return artifact(value, depth)
         if kind == 'refs':
             return self.sequence(value, artifact, depth)
-        if kind == 'refmap':
+        if kind in ('refmap', 'source_refmap'):
             return self.plain_map(value, artifact, depth)
         if kind == 'chunkchannels':
             from demiflow.resources.contracts import _plain_mapping
@@ -2971,45 +3024,28 @@ def recovery_image_roots(image, *, bounds: Bounds) -> tuple[tuple[ArtifactRef, .
 
 
 def _decode_control_document(raw, *, bounds, resident_bytes=None, retained=0):
-    """Parse original bounded control bytes once, preserving every closed-key check.
-
-    Callers validate their own envelope and nested registered types afterwards.
-    Measured callers admit both parsing and frozen-value construction peaks.
-    """
+    """Decode with the same preallocated lifecycle proof used by format queries."""
     _check_bounds(bounds)
-    if type(raw) is not bytes:
-        raise _err("decode_wire requires bytes")
-    if len(raw) > bounds.max_control_bytes:
-        raise _budget_err("wire frame exceeds control byte budget")
-    _scan_depth(raw, bounds.max_depth)
-    measured = resident_bytes is not None or retained != 0
-    if measured:
-        from .record_codec import _admit, raw_workspace, resident_limit
-        if type(retained) is not int or retained < 0 or (resident_bytes is not None
-                and (type(resident_bytes) is not int or resident_bytes < 1)):
-            raise _err('Wire workspace requires original nonnegative retained bytes and positive capacity')
-        maximum = resident_limit(bounds, resident_bytes)
-        # The strict duplicate-key hook temporarily owns a list of (key,value)
-        # pairs alongside each dict: 56-byte pair + two list-pointer slots,
-        # and one 64-byte list shell. Tokens inside strings only overcount.
-        hooks = 72 * raw.count(b':') + 64 * raw.count(b'{')
-        _admit(retained + raw_workspace(raw, typed=False) + hooks, maximum, retained=retained)
-    try:
-        text = raw.decode("utf-8")
-        frame = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
-    except (UnicodeError, ValueError, OverflowError) as exc:
-        raise _err('Control document is not valid UTF-8 JSON') from exc
-    if measured:
-        import sys
-        from .control_memory import json_memory
-        # Parsed JSON, constructor kwargs/maps, DTO/frozen containers, and the
-        # temporary freeze builders may coexist. Each uses the same closed
-        # structural ceiling (including independently counted leaves); two
-        # encoded identity buffers cover constructors' canonical validations.
-        tree = json_memory(frame, maximum=maximum)
-        _admit(retained + 3 * len(raw) + sys.getsizeof(text) + 4 * tree,
-               maximum, retained=retained)
-    return frame
+    from .record_codec import resident_limit
+    from .control_json import decode_control_document
+    if type(retained) is not int or retained < 0 or (resident_bytes is not None
+            and (type(resident_bytes) is not int or resident_bytes < 1)):
+        raise _err('Wire workspace requires original retained bytes and positive capacity')
+    return decode_control_document(raw, bounds=bounds,
+        maximum=resident_limit(bounds, resident_bytes), retained=retained)
+
+
+def wire_decode_format_bound(value, *, type_name, bounds):
+    """Pure full decode/validation/freeze proof for this original wire value.
+
+    The caller separately accounts already retained objects and IO buffers.
+    This proof uses the exact same representation algorithm as decode_wire.
+    """
+    from .control_json import control_document_format_bound
+    payload = _project_payload(value, type_name, bounds=bounds)
+    _validate_payload(payload, type_name)
+    return control_document_format_bound(dict(schema=_frame_schema(type_name, payload),
+        type=type_name, payload=payload), bounds=bounds)
 
 
 def decode_wire(raw: bytes, *, type_name: str, bounds: Bounds, resident_bytes=None, retained=0) -> object:
@@ -3211,7 +3247,7 @@ def wire_artifact_roots(frame: dict, *, type_name: str, bounds: Bounds) -> tuple
         elif kind == 'refs':
             for item in value:
                 record(item)
-        elif kind == 'refmap':
+        elif kind in ('refmap', 'source_refmap'):
             for item in value.values():
                 record(item)
         elif kind in ('dto', 'opt_dto'):
@@ -3288,6 +3324,7 @@ def _identity_project(value):
                      and value.schema not in ('demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'))
             and not (isinstance(value, (WorkerAssignment, RecoveryImage)) and field.name == "model_bindings"
                      and value.model_bindings is None)
+            and not (isinstance(value, DataflowGraph) and field.name == 'program_loads')
             and not (isinstance(value, (PhysicalDataflow, DataflowGraph)) and field.name in {"jobs", "value_edges"}
                      and not value.jobs and value.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8','demiflow.physical_dataflow.v9'))
             and not (isinstance(value, PhysicalDataflow) and field.name == 'chunk_policies'
