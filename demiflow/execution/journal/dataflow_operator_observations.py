@@ -199,9 +199,9 @@ def restore_node_metrics(image, *, action_id, graph, physical, store, bounds, co
                 raw = b''.join(chunks)
             frontier = port.decode(raw)
             if type(frontier) is not dict or frontier.get('schema') not in (
-                    'demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
+                    'demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'unknown worker completion frontier')
-            if frontier['schema'] in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
+            if frontier['schema'] in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
                 from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
                 worker_frontier_roots(frontier, bounds=bounds)
             metrics = frontier.get('metrics', {})

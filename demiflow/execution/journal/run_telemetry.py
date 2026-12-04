@@ -646,9 +646,9 @@ def committed_graph_metrics(graph, physical, image, store, *, bounds, live_rows=
                                         maximum=bounds.max_resident_bytes, unique=True)
         frontier = read_json_artifact(store, ref, max_bytes=bounds.max_state_bytes,
                                      bounds=bounds, retained=retained)
-        if frontier.get('schema') not in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
+        if frontier.get('schema') not in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
             raise DataflowError('CORRUPT_ARTIFACT', 'graph contribution has an unknown frontier')
-        if frontier['schema'] in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
+        if frontier['schema'] in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
             from ..contracts.worker_frontier import worker_frontier_roots
             worker_frontier_roots(frontier, bounds=bounds)
         for occurrence in occurrences:
