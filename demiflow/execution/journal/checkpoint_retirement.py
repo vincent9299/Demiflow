@@ -9,7 +9,7 @@ import json
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.local_boundary import (
-    checkpoint_capture_key, checkpoint_closed_key, checkpoint_gap_capture_key,
+    checkpoint_capture_key, checkpoint_closed_key,
     checkpoint_storage_key, decode_checkpoint_capture_binding,
     decode_checkpoint_storage_binding,
 )
@@ -27,11 +27,8 @@ def _capture_exit(db, resources, root, cut_key, key, raw, bounds):
     if capture['role'] == 'business':
         expected = checkpoint_capture_key(cut_key, **coordinates)
     else:
-        work, = capture['works']
-        expected = checkpoint_gap_capture_key(cut_key, **coordinates,
-            **{k: capture['gap'][k] for k in ('edge_id', 'producer_partition', 'target_partition',
-                                             'route_epoch', 'downstream_boundary')},
-            **{k: work[k] for k in ('work_id', 'allocation_id', 'boot_id', 'assignment_epoch')})
+        from .capture_identity import gap_key
+        expected = gap_key(capture, stage_id=unit['stage_id'], partition_id=unit['partition_id'])
     if key != expected:
         raise DataflowError('FENCED', 'Retired capture key differs from its immutable registration')
     for work in capture['works']:

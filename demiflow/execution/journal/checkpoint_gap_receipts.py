@@ -12,7 +12,7 @@ def validate_saved(root, capture, key, event, *, bounds):
     """
     from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_gap_saved
     from demiflow.execution.contracts.dataflow_codec import encode_wire, runtime_scope_id
-    from demiflow.execution.contracts.local_boundary import checkpoint_gap_capture_key
+    from .capture_identity import gap_key
     saved=decode_checkpoint_gap_saved(event,bounds=bounds)
     owner,=capture['works']
     unit=next((item for item in root['logical_units'] if item['unit_id']==capture['unit_id']),None)
@@ -24,10 +24,7 @@ def validate_saved(root, capture, key, event, *, bounds):
                tuple(owner[name] for name in ('work_id','allocation_id','boot_id','assignment_epoch'))):
         raise DataflowError('FENCED','Gap saver receipt differs from its original owner and cut')
     gap=capture['gap']
-    expected=checkpoint_gap_capture_key(capture['cut_key'],plan_revision=root['plan_revision'],
-        stage_id=unit['stage_id'],partition_id=unit['partition_id'],
-        **{name:gap[name] for name in ('edge_id','producer_partition','target_partition','route_epoch','downstream_boundary')},
-        **{name:owner[name] for name in ('work_id','allocation_id','boot_id','assignment_epoch')})
+    expected=gap_key(capture,stage_id=unit['stage_id'],partition_id=unit['partition_id'])
     expected_stream=dict(kind='edge',**{name:gap[name] for name in
         ('edge_id','producer_partition','target_partition','route_epoch')})
     if (expected!=key or (saved['cut_id'],saved['capture_id'],saved['boundary_digest'])!=

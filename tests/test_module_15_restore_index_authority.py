@@ -16,6 +16,7 @@ def original(tmp_path):
     service,journal=_service(tmp_path)
     service._action.context.started=time.monotonic()
     service._action.context.deadline=time.time()+30
+    service._action.context.check_stop=lambda: None  # Component context; no run lifecycle is exercised here.
     service._action.context.limits={**journal.recovery_identity()['limits'],'timeout_s':30}
     lease=service._leases['a']
     service.register_worker(lease,(),business_enabled=False,program_loading=True)
@@ -49,6 +50,47 @@ def event(service,binding,**changes):
     value=WorkerEvent('demiflow.dataflow_event.v3','check_grant',operation,'run',1,'fence','a','boot-a',0,
         runtime_scope_id(binding['plan_id'],1),1,None,payload)
     return replace(value,**{**changes,'payload':thaw_json(value.payload)})
+
+
+def add_parked_member(index,version):
+    """Test-only 13 projection: 16 codec remains real, refs confer no read."""
+    index['schema']='demiflow.participant_restore_index.'+version
+    index['members']=[dict(participant_id='parked',work_id='e'*64,stage_id='stage',partition_id='p0',
+        work_digest='f'*64,restore_ref=asdict(ArtifactRef('1'*64,10,'store','1'*64,
+            'application/x-demiflow-cut-contribution-v4')),phase='parked',origin_commit_id='2'*64,
+        origin_image_ref=asdict(ArtifactRef('3'*64,10,'store','3'*64,
+            'application/x-demiflow-recovery-member-origin-v1' if version=='v3'
+            else 'application/x-demiflow-recovery-image-v3')),prior_assignment_epoch=2)]
+
+
+@pytest.mark.parametrize('version',('v1','v2','v3'))
+def test_versioned_binding_media_and_exact_purpose_keep_original_ack(original,version):
+    from demiflow.execution.contracts.restore_index import encode_restore_index
+    service,journal,lease,args,_=original
+    index=args['coordinator'].project_restore_index(args['image'],image_ref=args['image_ref'],restore_refs={})
+    add_parked_member(index,version)
+    if version=='v1':
+        for key in ('phase','origin_commit_id','origin_image_ref','prior_assignment_epoch'):
+            index['members'][0].pop(key)
+    raw=encode_restore_index(index,bounds=service._bounds)
+    ref=ArtifactRef(hashlib.sha256(raw).hexdigest(),len(raw),'store',hashlib.sha256(raw).hexdigest(),
+        'application/x-demiflow-participant-restore-index-'+version)
+    binding=service.bind_worker_restore_index(lease,**{**args,'index_ref':ref})
+    assert binding['schema']=='demiflow.participant_restore_binding.'+version
+    assert service.dispatch(event(service,binding)).status=='ok'
+    # Merely possessing an origin or business ref cannot reuse index authority.
+    changed=thaw_json(binding);changed['index_ref']=index['members'][0]['restore_ref']
+    assert service.dispatch(event(service,changed)).status=='error'
+    if version=='v3':
+        changed=thaw_json(binding);changed['index_ref']=index['members'][0]['origin_image_ref']
+        assert service.dispatch(event(service,changed)).status=='error'
+        with pytest.raises(DataflowError):
+            service.bind_worker_restore_index(lease,**{**args,'index_ref':replace(ref,
+                media_type='application/x-demiflow-participant-restore-index-v2')})
+    with journal._connection() as db:
+        assert db.execute('SELECT commit_id,status FROM runtime_commits').fetchall()==[('d'*64,'acked')]
+    service.retire_worker_restore_index(lease,binding=binding)
+    assert service.dispatch(event(service,binding)).error_code=='FENCED'
 
 
 def test_index_read_exact_retry_activation_and_permanent_retirement(original):
@@ -101,9 +143,14 @@ def test_closed_loading_does_not_reopen(original):
 
 
 def test_index_binding_budget_rejects_without_publishing_partial_authority(original):
+    from demiflow.execution.contracts.restore_index import restore_index_format_bound
     service,_,lease,args,_=original
     original_bounds=service._bounds
-    service._bounds=replace(original_bounds,max_resident_bytes=100000)
+    index=args['coordinator'].project_restore_index(args['image'],image_ref=args['image_ref'],restore_refs={})
+    required=restore_index_format_bound(index,bounds=original_bounds)['load_peak_bytes']
+    #16's revised copy lifecycle reduced the bound. Test one byte below its
+    # actual proof instead of assuming an obsolete fixed 100000-byte floor.
+    service._bounds=replace(original_bounds,max_resident_bytes=min(100000,required-1))
     try:
         with pytest.raises(DataflowError,match='BUDGET_EXCEEDED'):
             service.bind_worker_restore_index(lease,**args)
@@ -130,6 +177,7 @@ def test_actual_m13_projection_to_m15_authorized_index(tmp_path):
     service,journal=_service(tmp_path)
     service._action.context.started=time.monotonic()
     service._action.context.deadline=time.time()+30
+    service._action.context.check_stop=lambda: None
     service._action.context.limits={**journal.recovery_identity()['limits'],'timeout_s':30}
     # Use the coordinator's actual current action with the original journal.
     coordinator._action=service._action
@@ -157,7 +205,7 @@ def test_actual_m13_projection_to_m15_authorized_index(tmp_path):
         decoded=decode_restore_index(b''.join(store.read(ref,max_bytes=ref.size_bytes)),binding=binding,bounds=physical.bounds)
         assert decoded['members'][0]['work_id']==work.work_id
         assert decoded['members'][0]['restore_ref']==asdict(state)
-        assert decoded['schema']=='demiflow.participant_restore_index.v2'
+        assert decoded['schema']=='demiflow.participant_restore_index.v3'
         assert decoded['members'][0]['phase']=='resume'
         assert decoded['members'][0]['origin_image_ref']==asdict(image_ref)
         assert decoded['members'][0]['prior_assignment_epoch']==2
@@ -227,10 +275,11 @@ def test_index_pending_authorization_keeps_original_purpose(original):
     service.retire_worker_restore_index(lease,binding=binding)
 
 
-def test_actual_m09_index_client_install_and_m15_io_retirement(original,tmp_path,monkeypatch):
+@pytest.mark.parametrize('version',('v2','v3'))
+def test_actual_m09_index_client_install_and_m15_io_retirement(original,tmp_path,monkeypatch,version):
     import threading
     from test_module_15_typed_closures import stored,put
-    from demiflow.execution.contracts.restore_index import encode_restore_index,MEDIA
+    from demiflow.execution.contracts.restore_index import encode_restore_index
     from demiflow.execution.worker.runtime import WorkerJournalClient
     from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
     from demiflow.execution.worker.frame_workspace import FrameWorkspace
@@ -238,7 +287,9 @@ def test_actual_m09_index_client_install_and_m15_io_retirement(original,tmp_path
     service,journal,lease,args,_=original
     with stored(tmp_path/'materials') as (_,store,bounds):
         projected=args['coordinator'].project_restore_index(args['image'],image_ref=args['image_ref'],restore_refs={})
-        ref=put(store,encode_restore_index(projected,bounds=bounds),MEDIA)
+        add_parked_member(projected,version)
+        ref=put(store,encode_restore_index(projected,bounds=bounds),
+            'application/x-demiflow-participant-restore-index-'+version)
         from demiflow.execution.contracts.restore_index import restore_index_binding
         from demiflow.execution.action_driver import restore_index as driver_index
         binding=restore_index_binding(projected,index_ref=ref,bounds=bounds)
@@ -269,6 +320,7 @@ def test_actual_m09_index_client_install_and_m15_io_retirement(original,tmp_path
         monkeypatch.setattr(store,'read_into',exact_read)
         receipt=executor.restore(restore_index=binding)
         assert receipt==(ref.digest,) and len(reads)==len(calls)==1
+        assert binding['schema']=='demiflow.participant_restore_binding.'+version
         assert driver_index.retire_loading(driver,lease,binding)
         assert not driver_index.retire_loading(driver,lease,binding)
         retained=executor._frame_workspace.query()
@@ -283,11 +335,12 @@ def test_actual_m09_index_client_install_and_m15_io_retirement(original,tmp_path
 
 
 def test_parked_contract_through_driver_install_and_retire(tmp_path,monkeypatch):
-    """M09-PHYSICAL-RESTORE-INDEX v2 public recovery_members contract double.
+    """Q13-01 / M09-PHYSICAL-RESTORE-INDEX v3 recovery_members contract double.
 
     Native ACK identities and all 15/14/03/09 operations are real. The public
-    13 member provider injects authenticated images; this is NOT full original
-    native-state recovery or a physical process bootstrap integration proof.
+    13 member provider injects authenticated images. The component supplies
+    original plan identity, without 06 compilation or physical startup. This
+    is NOT full original native-state recovery or process bootstrap evidence.
     """
     import json
     import threading
@@ -304,10 +357,20 @@ def test_parked_contract_through_driver_install_and_retire(tmp_path,monkeypatch)
     from demiflow.execution.worker.restore_index import release_restore_index, require_indexed_work
     from demiflow.execution.storage.gc import material_closure_members
     from test_module_13_native_fixture import _bound_worker
-    from test_checkpoint_capture_registration import _coordinator
+    from test_runtime_v3_d import make_graph,make_physical
+    from test_module_13_input_gap_contracts import bare
     with _bound_worker(tmp_path) as (store,service,lease,work,_,_):
         action=service._action;run=action.context
-        owner=_coordinator(store,service,work,partitions=(work.partition_id,'partition-2'))
+        graph=make_graph(action.action_id,kinds=('terminal',))
+        physical=make_physical(action.action_id,graph,store,plan_revision=0,
+            partitions=(work.partition_id,'partition-2'),bounds=service._bounds)
+        physical=replace(physical,stages=(replace(physical.stages[0],stage_id=work.stage_id),))
+        from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
+        physical=replace(physical,plan_id=compute_physical_digest(physical))
+        owner,_=bare(physical,store);owner._action=action;owner._fence=run.fence
+        run.journal.bind_source(run.fence,action.action_id+'-dataflow-sealed',
+            dict(schema='demiflow.dataflow_seal.v4',run_id=run.ref.run_id,
+                action_id=action.action_id,plan_id=physical.plan_id))
         physical=owner._physical;bounds=physical.bounds
         owner._last_image_origin=(run.ref.run_id,run.attempt,run.fence)
         native=CommitCoordinator(action)
@@ -342,6 +405,20 @@ def test_parked_contract_through_driver_install_and_retire(tmp_path,monkeypatch)
             return image,contribution
         first,old=ack(1,work)
         old_member,=owner.recovery_members(first,bounds=bounds,deadline=time.monotonic()+20)
+        from demiflow.execution.contracts.recovery_member_origin import encode_recovery_member_origin, MEDIA as ORIGIN_MEDIA
+        from types import MappingProxyType
+        old_image=old_member['origin_image_ref']
+        # Only the public 13 member provider is a double: supply the newly
+        # frozen minimal-origin contract, never reinterpret a legacy image ref.
+        origin=dict(schema='demiflow.recovery_member_origin.v1',run_id=run.ref.run_id,
+            action_id=action.action_id,plan_id=physical.plan_id,plan_revision=physical.plan_revision,
+            origin_commit_id=first.commit_id,origin_sequence=1,origin_cut_id=first.cut.cut_id,
+            origin_image_digest=old_image.digest,participant_id=old_member['participant_id'],
+            work=work,assignment_epoch=1,contribution=old)
+        origin_raw=encode_recovery_member_origin(origin,bounds=bounds)
+        origin_ref=store.put(iter((origin_raw,)),max_bytes=len(origin_raw),media_type=ORIGIN_MEDIA)
+        old_member=MappingProxyType(dict(old_member,origin_image_ref=origin_ref))
+        projected[:]=[old_member]
         current_work=replace(work,partition_id='partition-2',
             work_id=compute_whole_work_id(action.action_id,physical.plan_revision,work.stage_id,'partition-2'))
         image,_=ack(2,current_work,(old,),(old_member['origin_image_ref'],))
@@ -355,10 +432,12 @@ def test_parked_contract_through_driver_install_and_retire(tmp_path,monkeypatch)
             _store=store,_action=action,_attempt=lambda:run.attempt,_prepare_work_restore=restore_ref,
             _control_residency=NS(reserve_retained=retained),_services=NS(journal_service=service),_endpoints={})
         binding=driver_index.prepare(driver)
+        assert binding['schema']=='demiflow.participant_restore_binding.v3'
         state=driver._restore_indexes[image.commit_id]
         assert {m['phase'] for m in state['index']['members']}=={'parked','resume'}
         roots=set(material_closure_members(run,bounds,(state['index_ref'],)))
         assert {state['index_ref'],state['image_ref'],old_member['origin_image_ref'],*state['refs'].values()} <= roots
+        assert old_image not in roots
         loading=replace(lease,allocation_id='loading-instance',boot_id='loading-boot')
         service.register_worker(loading,(),business_enabled=False,program_loading=True)
         driver_index.bind_loading(driver,loading,binding)

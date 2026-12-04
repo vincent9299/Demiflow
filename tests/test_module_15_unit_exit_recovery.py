@@ -112,6 +112,10 @@ def test_actual_m08_recovery_appends_unit_proof_before_original_share_gate(origi
                 db.execute('ALTER TABLE resource_allocations ADD COLUMN '+name+' DEFAULT '+default)
             for name,default in [('desired_revision','1'),('observed_revision','1'),('close_document','NULL')]:
                 db.execute('ALTER TABLE resource_scopes ADD COLUMN '+name+' DEFAULT '+default)
+            # Build 08's remaining empty native tables before recovery. Its
+            # new bounded preflight reads intents/operations as well as births.
+            # Do not fabricate observations or alter the original unit proof.
+            RunResourceState._ensure_tables(db)
             db.execute("UPDATE resource_scopes SET document=json_set(document,'$.provider_binding.provider','local')")
             db.execute("UPDATE resource_allocations SET document=json_set(document,'$.provider_uid',?)",(_provider_uid(physical),))
         service,journal,proof=recovery(original,child_count=child_count,legacy=legacy,record_birth=False)
@@ -128,6 +132,8 @@ def test_actual_m08_recovery_appends_unit_proof_before_original_share_gate(origi
             assert census['member_digest']==proof['member_digest'] and census['inventory_revision']==proof['inventory_revision']
         check=lambda:journal.request_senders_exited(run_id='run',prior_attempt=1,bounds=service._bounds)
         budget=ControlBudget(capacity_bytes=service._bounds.max_resident_bytes,completion_bytes=1<<20)
+        from itertools import count
+        holds=count()
         files=0
         @contextmanager
         def file_slots(count):
@@ -138,7 +144,7 @@ def test_actual_m08_recovery_appends_unit_proof_before_original_share_gate(origi
             finally:files-=count
         def recover():
             return recover_execution_resources(journal,journal.recovery_identity(),'next',deadline=time.monotonic()+3,
-                file_slots=file_slots,control_memory=lambda count:budget.acquire(('original-recovery',),count),
+                file_slots=file_slots,control_memory=lambda size:budget.acquire(('original-recovery',next(holds)),size),
                 max_bytes=service._bounds.max_resident_bytes)
         before=state.read_cleanup_allocation(SCOPE,'a')['document']
         assert not check()

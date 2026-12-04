@@ -1905,7 +1905,7 @@ class RunJournal:
         from demiflow.execution.contracts.dataflow import thaw_json
         from demiflow.execution.contracts.dataflow_errors import DataflowError
         from demiflow.execution.contracts.local_boundary import (
-            checkpoint_capture_key, checkpoint_gap_capture_key, decode_checkpoint_capture_binding)
+            checkpoint_capture_key, decode_checkpoint_capture_binding)
         from demiflow.execution.contracts.recovery_contract import document
         value = decode_checkpoint_capture_binding(binding, bounds=bounds)
         raw = document(thaw_json(value)).decode()
@@ -1920,12 +1920,8 @@ class RunJournal:
             if value['role'] == 'business':
                 expected = checkpoint_capture_key(cut_key, **coordinates)
             else:
-                work, = value['works']
-                gap = value['gap']
-                expected = checkpoint_gap_capture_key(cut_key, **coordinates,
-                    **{key: gap[key] for key in ('edge_id', 'producer_partition', 'target_partition',
-                                                  'route_epoch', 'downstream_boundary')},
-                    **{key: work[key] for key in ('work_id', 'allocation_id', 'boot_id', 'assignment_epoch')})
+                from .capture_identity import gap_key
+                expected = gap_key(value, stage_id=unit['stage_id'], partition_id=unit['partition_id'])
             if expected != capture_key:
                 raise DataflowError('FENCED', 'Capture key differs from its immutable original scope')
             old = db.execute('SELECT document,checkpoint_cut_key FROM runtime_sources WHERE action_id=?',
@@ -1934,6 +1930,8 @@ class RunJournal:
                 if old != (raw, cut_key):
                     raise DataflowError('FENCED', 'Immutable checkpoint capture changed')
                 return
+            if value['role'] == 'material_only' and value['schema'] != 'demiflow.checkpoint_capture.v2':
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'New material capture requires its versioned selected range')
             rows = db.execute('SELECT document FROM runtime_sources WHERE checkpoint_cut_key=?',
                               (cut_key,)).fetchall()
             limit = min(bounds.max_control_bytes, bounds.max_state_bytes)
