@@ -119,6 +119,8 @@ def native_variant(operation, declaration, *, bounds=None) -> DomainVariant | No
         from demiflow.execution.operator_bindings.dataflow_search import budget_projection
         from demiflow.execution.operator_bindings.search_state import semantic_state
         name = 'resource_effect'
+        from .process_lifecycle import declaration_requirements
+        configuration['process_lifecycle'] = [dict(item) for item in declaration_requirements(declaration, bounds=bounds)]
         state = semantic_state(declaration.constructor_args[0])
         configuration['resource_budget'] = budget_projection(declaration.constructor_args[0], bounds)
         if declaration.constructor_args[0].request_policy_ref is not None:
@@ -205,6 +207,10 @@ def collect_fixed_residency(operation, *, concurrency):
     actor = target.__self__ if type(target) is types.MethodType else target
     if actor is None or type(actor) in (types.FunctionType, types.BuiltinFunctionType):
         return 0
+    from demiflow.collect.operators import SearchWeb
+    if type(actor) is SearchWeb:
+        from demiflow.collect.search_contract import search_facts
+        return search_facts(actor, concurrency=concurrency)['reserved_bytes']
     from demiflow.operators.lookup import LanceLookup
     if type(actor) is LanceLookup:
         return operator_instance_resident_bytes(operation) + 2 * concurrency * actor.max_bytes
@@ -323,4 +329,10 @@ def declaration_facts(operation, *, bounds, concurrency):
                                             if resource_count else None),
                 request_resource_bytes=resource_bytes,
                 response_record_facts=record_facts, additional_instance_bytes=record_facts[0] + resource_bytes)
+    from .dataflow_search import NativeSearchCall
+    if declaration is not None and declaration.target is NativeSearchCall:
+        from demiflow.collect.search_contract import search_facts
+        network = search_facts(declaration.constructor_args[0], concurrency=concurrency).get('browser_network')
+        if network is not None:
+            facts['browser_network'] = network
     return facts

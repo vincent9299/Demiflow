@@ -351,9 +351,16 @@ def operator_declaration_facts(operation, *, bounds, concurrency):
     from .model_declaration_facts import model_definition
     model = model_definition(operation, declaration=declaration)
     variant = facts['variant']
+    from .process_lifecycle import declaration_requirements
+    children = declaration_requirements(declaration, bounds=bounds)
+    children = None if children is None else [dict(item) for item in children]
+    configuration = dict(variant.configuration) if variant is not None else {}
+    configuration['process_lifecycle'] = children
+    if model is not None:
+        model['configuration']['process_lifecycle'] = children
     return {**facts, 'schema': 'demiflow.operator_declaration_facts.v1',
         'domain': facts['model'] or (variant.name if variant is not None else None),
-        'configuration': dict(variant.configuration) if variant is not None else {},
+        'configuration': configuration, 'process_lifecycle': children,
         'resident_bytes': total, 'instance_share_bytes': share,
         'call_workspace_bytes': per_call,
         'output_growth_bytes': declared_output_growth(operation, row_bytes=bounds.max_row_bytes),

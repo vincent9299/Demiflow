@@ -112,3 +112,36 @@ def test_prediction_cache_projects_same_normalized_options_and_original_code(tmp
     assert operation_identity(replace(operation, cache=None)) == {
         'prediction':{key:value for key,value in sealed['prediction'].items() if key != 'cache'}}
     assert not directory.exists()
+
+
+def test_browser_capability_and_two_child_cost_reach_original_compiler(tmp_path):
+    from demiflow.collect import SearchConfig
+    from demiflow.collect.session import WebSession
+    from demiflow.collect.search_contract import search_facts
+    from demiflow.planning.dataflow_compile import compile_kernel_spec
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    _, bounds = resolve_runtime_policy({}, {}, provider='local')
+    config = SearchConfig(engines=({'name':'google','backend':'browser'},), workers=1,
+                          language='en', max_bytes=65536)
+    web = WebSession(cache_path=tmp_path/'not-opened.sqlite', search=config)
+    operation = data.from_items([{'q':[]}]).map_search_web(requests='q',output='found',
+        session=web,query_concurrency=1,concurrency=1,queue_depth=1)._plan.operations[-1]
+    actor = operation.callable.target
+    facts = operator_declaration_facts(operation,bounds=bounds,concurrency=1)
+    assert facts['browser_network'] == 'isolated_http_v1'
+    assert facts['resident_bytes'] >= search_facts(actor)['reserved_bytes'] > config.browser['max_rss_bytes']
+    doubled = operator_declaration_facts(operation,bounds=bounds,concurrency=2)
+    assert doubled['resident_bytes'] - facts['resident_bytes'] >= 8 * config.max_bytes
+    from demiflow.execution.contracts.dataflow_errors import DataflowRecoveryError
+    # The real default browser reservation exceeds the default run window;
+    # keep that rejection rather than enlarge the budget for a green test.
+    with pytest.raises(DataflowRecoveryError,match='fixed residency'):
+        compile_kernel_spec(operation,program_ref=None,bounds=bounds)
+    from demiflow.execution.compiler_support.dataflow_native import operator_execution_fields
+    from dataclasses import replace
+    from demiflow.execution.contracts.dataflow import KernelSpec
+    # Query04's actual passive field consumer; no launch/placement claim here.
+    kernel = replace(make('KernelSpec'), kind='MapOp', configuration={'concurrency':1})
+    fields, _ = operator_execution_fields(kernel,operation=operation,facts=facts)
+    assert fields['browser_network'] == 'isolated_http_v1'
+    assert not (tmp_path/'not-opened.sqlite').exists()

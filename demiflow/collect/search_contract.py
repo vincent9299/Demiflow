@@ -36,21 +36,32 @@ def session_declaration(session):
     return declaration
 
 
-def search_facts(actor):
+def search_facts(actor, *, concurrency=1):
+    if type(concurrency) is not int or not 0 < concurrency < 2**63:
+        raise RecoveryContractError('Search needs its actual finite callback concurrency')
     declaration=actor.recovery_identity()
     config=actor.session.search_config
     if config is not None:
         if config.workers>8 or len(config.engines)>32 or len(config.networks)>16 or config.max_bytes>4*1024**2 or config.max_results>500 or config.retries>3:
             raise RecoveryContractError('Search resource declaration exceeds native source bounds')
-        if any(source.get('backend')=='browser' for source in config.source_configs()):
-            raise RecoveryContractError('Native Dataset search currently admits HTTP adapter sources; browser execution has a separate retained runtime')
-        reserved=32*1024**2+config.workers*8*1024**2+actor.query_concurrency*len(config.engines)*8*config.max_bytes
+        reserved=32*1024**2+config.workers*8*1024**2+concurrency*actor.query_concurrency*len(config.engines)*8*config.max_bytes
     else:
         maximum=actor.session.options.get('max_bytes',2*1024**2)
         if type(maximum) is not int or not 1<=maximum<=4*1024**2:
             raise RecoveryContractError('Search response bound exceeds native source budget')
-        reserved=16*1024**2+actor.query_concurrency*8*maximum
-    return dict(native=declaration, effects=['network','source_response'],
+        reserved=16*1024**2+concurrency*actor.query_concurrency*8*maximum
+    requirements = {}
+    if config is not None and any(source.get('backend') == 'browser' for source in config.source_configs()):
+        requirements = {'browser_network': 'isolated_http_v1'}
+        # The original sender remains alive beside its isolated renderer. The
+        # domain declaration reserves the browser tree, bounded paused request
+        # documents and response/base64/JSON copies on both guarded pipes before
+        # either process starts. Host process accounting additionally admits its
+        # real pipe windows; these costs do not grant any memory themselves.
+        reserved += config.workers * (config.browser['max_rss_bytes'] +
+            config.browser['max_total_bytes'] +
+            (32 + 8 * config.browser['max_requests']) * config.max_bytes)
+    return dict(**requirements, native=declaration, effects=['network','source_response'],
                 resources=[dict(kind='network',source='native_search',config=declaration['session'])],
                 reserved_bytes=reserved)
 
