@@ -2539,7 +2539,8 @@ class WorkerGraphRunner:
 
     def _whole_drained(self):
         from .whole_inputs import whole_inputs_pending
-        if whole_inputs_pending(self):
+        from .work_frontier import frontier_authorizations_pending
+        if whole_inputs_pending(self) or frontier_authorizations_pending(self):
             return False
         if (getattr(self, '_delivery_blocks', None) or getattr(self, '_active_delivery', None) is not None
                 or getattr(self, '_active_kernel', None) is not None

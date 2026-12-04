@@ -31,7 +31,7 @@ def receive_work_frontier(runner, command):
                 runner.e._mailbox.send(event)
             return
         if len(requests) >= runner.bounds.max_pending_events or getattr(runner, '_inputs_sealed', False):
-            raise DataflowError('CAPACITY_PENDING', 'Frontier request has no original pending control slot')
+            raise DataflowError('CAPACITY_PENDING', 'Frontier request has no original pending control slot', retryable=True)
         from ..contracts.control_memory import owned_control_memory
         size = owned_control_memory(value, maximum=runner.bounds.max_control_bytes)
         if not runner.e._frame_workspace.hold_queue(size):
@@ -180,3 +180,29 @@ def release_frontiers(runner):
     requests.clear()
     reports.clear()
     getattr(runner, '_frontier_notices', {}).clear()
+
+
+def frontier_authorizations_pending(runner):
+    """An admitted request owns a control handoff until its exact authority.
+
+    Ordinary independent branches keep running. Natural completion must not
+    seal inputs while 03 still owes the response to an already admitted query.
+    """
+    requests = getattr(runner, '_frontier_requests', {})
+    if not requests:
+        return False
+    from ..contracts.work_satisfaction import work_frontier_request_identity
+    settled = set()
+    for control, _ in getattr(runner, '_terminal_stops', {}).values():
+        fact = control['satisfaction']
+        if fact.get('kind') not in ('downstream_satisfied', 'action_take'):
+            continue
+        key = work_frontier_request_identity(action_id=fact['action_id'], plan_id=fact['plan_id'],
+            plan_revision=fact['plan_revision'], work_id=fact['work_id'], assignment_epoch=fact['assignment_epoch'],
+            **({'affected_inputs':fact['affected_inputs']} if fact['kind']=='downstream_satisfied'
+               else {'limit':fact['limit']}))
+        request = requests.get(key)
+        if request is not None and request[1] is not None and (
+                request[1].payload['boundary_frontier'] == fact['boundary_frontier']):
+            settled.add(key)
+    return not requests.keys() <= settled
