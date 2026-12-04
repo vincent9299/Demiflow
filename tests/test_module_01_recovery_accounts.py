@@ -83,12 +83,13 @@ def test_completion_peak_rebind_keeps_cleanup_account_and_actual_holds(tmp_path)
     from demiflow.execution.action_driver.control_residency import bind_control_budget
     from demiflow.execution.contracts.control_layout import freeze_control_layout
     from demiflow.execution.hosts.configuration import control_carrier_requirements
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
     from demiflow.execution.scheduler.driver_control import bind_run_control, control_budget_layout
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
-    with RunContext.start(tmp_path / 'run') as run:
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig()) as run:
         budget = run._driver_control_budget
         policy, bounds = resolve_runtime_policy({}, run.limits, provider='local')
-        carrier = control_carrier_requirements(policy, bounds=bounds)
+        carrier = control_carrier_requirements(run.execution, bounds=bounds)
         options = dict(capacity_bytes=32 << 20, raw_window_bytes=carrier['raw_window_bytes'],
             operation_bytes=carrier['operation_bytes'],
             completion_peak_bytes=12 << 20, control_retained_bytes=8 << 20)
@@ -100,7 +101,7 @@ def test_completion_peak_rebind_keeps_cleanup_account_and_actual_holds(tmp_path)
         physical = SimpleNamespace(policy=policy, bounds=bounds, control_layout=layout)
         reservation = SimpleNamespace(base=options['capacity_bytes'], operation_bytes=0)
         optional = budget.acquire(('diagnostic',), 128, lane='optional')
-        assert bind_control_budget(run, physical=physical, actual_policy=policy,
+        assert bind_control_budget(run, physical=physical, actual_execution=run.execution,
             reservation=reservation) is budget
         assert budget.capacities['completion'] == control_budget_layout(**options)['completion_bytes'] == 12 << 20
         assert budget.capacities['control'] >= 8 << 20 and not optional.released
