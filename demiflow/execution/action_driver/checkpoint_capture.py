@@ -46,6 +46,7 @@ class CaptureRound:
         self.completed = {}
         self.inline_completed = {}
         self.saver_requests = {}
+        self.capture_commands = {}
         from .gap_handoff import GapHandoff
         self.gaps = GapHandoff(self)
         self.completion_frontiers = dict(getattr(execution._restore_image, 'completed_work', {}))
@@ -108,7 +109,7 @@ class CaptureRound:
         return (self.cut, tuple((key, value.capture_id, value.request)
                     for key, value in self.registrations.items()),
                 self.captured, self.saved, self.released, self.boundary_digests, self.input_boundaries,
-                self.completed, self.inline_completed, self.saver_requests,
+                self.completed, self.inline_completed, self.saver_requests, self.capture_commands,
                 self.completion_frontiers, self.sent, self.registered,
                 self.anchor_by_work, self.groups, self.work_order, self.downstream, self.gaps.control_state())
 
@@ -224,10 +225,21 @@ class CaptureRound:
             if work_id not in self.sent:
                 registration = self.registrations[work_id]
                 allocation, _, epoch = registration.request.work_assignments[work_id]
-                deadline = max(1, int((e._checkpoint_deadline - time.monotonic()) * 1000))
-                e._endpoints[allocation].request_capture(checkpoint_capture_command(registration.request,
-                    capture_id=registration.capture_id, role='business', work_id=work_id,
-                    assignment_epoch=epoch, deadline_ms=deadline, gap_binding=None, bounds=e._bounds))
+                command = self.capture_commands.get(work_id)
+                if command is None:
+                    deadline = max(1, int((e._checkpoint_deadline - time.monotonic()) * 1000))
+                    command = checkpoint_capture_command(registration.request,
+                        capture_id=registration.capture_id, role='business', work_id=work_id,
+                        assignment_epoch=epoch, deadline_ms=deadline, gap_binding=None, bounds=e._bounds)
+                    if e._control_residency is not None:
+                        e._control_residency.reserve_retained(command, copies=2)
+                    self.capture_commands[work_id] = command
+                try:
+                    e._endpoints[allocation].request_capture(command)
+                except DataflowError as error:
+                    if error.code != 'CAPACITY_PENDING':
+                        raise
+                    continue  # Original ACK/control events must keep progressing.
                 self.sent.update(members)
             # Independent partitions are dispatched in this same original
             # control turn. Only a real downstream capture blocks its producer;

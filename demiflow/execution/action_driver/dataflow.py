@@ -2205,9 +2205,12 @@ class DataflowExecution:
                 raise
             else:
                 self._drain_worker_observations(endpoint)
-            endpoint.retire_receive_buffers(deadline_ms=self._policy.control_timeout_ms)
+            # Drain settles business callbacks; only the original scheduler
+            # can join the physical instance and confirm its actual exit.
+            # Receive ownership must survive until that confirmation exists.
             self._scheduler.retire_worker(self._scheduler.leases[allocation_id],
                                           deadline_ms=self._policy.control_timeout_ms)
+            endpoint.retire_receive_buffers(deadline_ms=self._policy.control_timeout_ms)
             self._services.journal_service.retire_worker(endpoint.execution_view().assignment.lease)
             # The provider has now joined/retired this physical host. Sibling
             # Drain progress must not poll its already removed connector unit.
