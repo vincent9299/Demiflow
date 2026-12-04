@@ -76,10 +76,16 @@ def test_failed_owner_guard_preserves_durable_owner_and_releases_entry_lock(tmp_
     import os
 
     visited = []
-    monkeypatch.setattr(gc, 'finish_run_gc', lambda run: visited.append('gc'))
+    monkeypatch.setattr(gc, 'finish_run_gc', lambda journal, fence, *, bounds, deadline: visited.append('gc'))
     with pytest.raises(RecoveryContractError, match='cleanup remains unconfirmed'):
         with RunContext.start(tmp_path / 'run') as run:
-            run._published_gc_guard_failed = True
+            worker = threading.Thread(target=lambda: None)
+            worker.start()
+            worker.join(5)
+            def unconfirmed():
+                raise RecoveryContractError('cleanup remains unconfirmed')
+            run.request_material_gc(run._run_control_bounds)
+            run.quarantine_worker(worker, check_complete=unconfirmed)
     assert visited == [] and run._lease is None and not run.active
     # There is no live controller to retain the entry lock. The original
     # durable owner is still present for the next fenced recovery attempt.
@@ -114,7 +120,7 @@ def test_failed_host_confirmation_never_starts_material_gc(tmp_path, monkeypatch
     from demiflow.execution.storage import gc
 
     visited = []
-    monkeypatch.setattr(gc, 'finish_run_gc', lambda run: visited.append('gc'))
+    monkeypatch.setattr(gc, 'finish_run_gc', lambda journal, fence, *, bounds, deadline: visited.append('gc'))
     def failed_confirmation():
         raise RuntimeError('host exit unknown')
     with pytest.raises(RuntimeError, match='host exit unknown'):
@@ -129,12 +135,13 @@ def test_unknown_material_cleanup_retains_original_owner(tmp_path, monkeypatch, 
     from demiflow.execution.journal.run_reader import read_maintenance_owner
     from demiflow.execution.storage import gc
 
-    def unknown(*args):
+    def unknown(*args, **kwargs):
         raise RuntimeError('original material cleanup unknown')
 
     with pytest.raises(RuntimeError, match='original material cleanup unknown'):
         with RunContext.start(tmp_path / 'run') as run:
             if phase == 'collection':
+                run.request_material_gc(run._run_control_bounds)
                 monkeypatch.setattr(gc, 'finish_run_gc', unknown)
             else:
                 monkeypatch.setattr(run.journal, 'clean_orphans', unknown)
@@ -146,26 +153,38 @@ def test_unknown_material_cleanup_retains_original_owner(tmp_path, monkeypatch, 
 def test_optional_gc_deferral_does_not_release_an_original_pending_intent(tmp_path):
     import time
     from demiflow.execution.journal.run_reader import gc_object_page, read_maintenance_owner
-    from demiflow.execution.storage.gc import defer_run_gc
-    from demiflow.execution.storage.lease import exclusive_access, protocol_identity
-    from test_runtime_v3_artifact_accounting import consumed, store_fixture
 
-    with store_fixture(tmp_path) as (run, store, port):
-        ref = store.put(iter((b'pending original collection',)), max_bytes=64,
-                        media_type='application/octet-stream')
-        before = consumed(run)
-        store.close()
-        candidate, = gc_object_page(run.journal, after=('', ''))
-        path = store._object_path(ref)
-        stat = path.stat()
-        with exclusive_access(store.root, protocol_identity(store.root)):
-            run.journal.prepare_dataflow_gc(run.fence, store_id=ref.store_id,
-                digest=ref.digest, size=ref.size_bytes, charge_id=candidate['charge_id'],
-                inode=(stat.st_dev, stat.st_ino))
-        assert run.journal.pending_dataflow_gc()
-        defer_run_gc(run, port._bounds)
-        run.deadline = time.time() + 3
-    assert run._published_gc_result['deferred'] is True
+    from demiflow.execution.storage.lease import exclusive_access, protocol_identity
+    from demiflow.execution.storage.staging import DriverArtifactPort
+    from demiflow.execution.storage.objects import RunArtifactStore
+    def consumed(run):
+        with run.journal._connection() as db:
+            return db.execute("SELECT consumed FROM runtime_budgets WHERE name='artifact_staging_bytes'").fetchone()[0]
+
+    with pytest.raises(RecoveryContractError, match='Run GC remains pending'):
+        with RunContext.start(tmp_path / 'run') as run:
+            with run.action({'kind': 'run'}) as action:
+                port = DriverArtifactPort(action, bounds=run._run_control_bounds)
+                store = RunArtifactStore(root=run.directory / '.dataflow-store', store_id='original-store',
+                                         journal=port, bounds=run._run_control_bounds)
+                try:
+                    ref = store.put(iter((b'pending original collection',)), max_bytes=64,
+                                    media_type='application/octet-stream')
+                    before = consumed(run)
+                finally:
+                    store.close()
+                action.complete({'done': True})
+            candidate, = gc_object_page(run.journal, after=('', ''))
+            path = store._object_path(ref)
+            stat = path.stat()
+            with exclusive_access(store.root, protocol_identity(store.root)):
+                run.journal.prepare_dataflow_gc(run.fence, store_id=ref.store_id,
+                    digest=ref.digest, size=ref.size_bytes, charge_id=candidate['charge_id'],
+                    inode=(stat.st_dev, stat.st_ino))
+            assert run.journal.pending_dataflow_gc()
+            run.request_material_gc(run._run_control_bounds)
+            run.deadline = time.time() + 3
+    assert run._material_gc_result['deferred'] is True
     assert run.journal.pending_dataflow_gc()
     assert read_maintenance_owner(run.journal, run.fence)
     assert path.read_bytes() == b'pending original collection'
@@ -205,7 +224,7 @@ def test_finished_cleanup_thread_still_requires_its_original_result(tmp_path, mo
     from demiflow.execution.storage import gc
 
     visited = []
-    monkeypatch.setattr(gc, 'finish_run_gc', lambda run: visited.append('gc'))
+    monkeypatch.setattr(gc, 'finish_run_gc', lambda journal, fence, *, bounds, deadline: visited.append('gc'))
     worker = threading.Thread(target=lambda: None)
     worker.start()
     worker.join(5)
@@ -230,19 +249,24 @@ def test_successful_cleanup_result_does_not_replace_action_completion(tmp_path):
     assert run.journal.execution_status()['status'] == 'failed'
 
 
-def test_local_entry_defaults_belong_to_the_implicit_run_ceiling():
-    from demiflow.execution.pipeline.local_kernel import local_execution
-    from demiflow.execution.pipeline.run_context import current_run
+def test_local_entry_defaults_belong_to_the_run_ceiling(monkeypatch):
+    from demiflow.execution.checkpoint import history
+    from demiflow.execution.pipeline.run_context import ExecutionConfig, current_run
     from demiflow.planning.dataflow_policy import execution_limits
 
-    with local_execution(worker_mode='thread') as session:
+    # This entry-only check never leases source credit; 13 authentication is
+    # a separate provider contract, not part of configuration-default testing.
+    monkeypatch.setattr(history, 'capture_run_source_recovery',
+                        lambda run, *, bounds: object(), raising=False)
+    with RunContext.start(execution=ExecutionConfig(worker_mode='thread')) as session:
         run = current_run()
-        assert session._executor.execution_config == run.execution
-        assert run.execution.batch_rows == execution_limits()['batch_rows']
+        assert session.default_executor.execution_config == run.execution
+        assert run.execution.batch_rows is None
         assert run.limits['batch_rows'] == execution_limits()['batch_rows']
     with pytest.raises(ValueError, match='batch_rows exceeds'):
-        with local_execution(worker_mode='thread', batch_rows=execution_limits()['batch_rows'] + 1):
-            pytest.fail('Implicit entry enlarged the run ceiling')
+        with RunContext.start(execution=ExecutionConfig(
+                worker_mode='thread', batch_rows=execution_limits()['batch_rows'] + 1)):
+            pytest.fail('Execution configuration enlarged the run ceiling')
 
 
 def test_implicit_scope_borrows_the_selected_canonical_port_without_closing_it(tmp_path, monkeypatch):

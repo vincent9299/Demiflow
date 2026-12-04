@@ -124,8 +124,8 @@ class ExecutionConfig:
             _name(self.worker_host_ref, field_name='worker_host_ref')
         if self.worker_mode is not None and self.worker_mode not in ('process', 'thread'):
             raise ValueError('worker_mode must be process or thread')
-        if self.worker_host_ref is not None and self.worker_mode == 'thread':
-            raise ValueError('A deployed Worker host requires process mode')
+        # A versioned reference can select an installed local deployment too.
+        # Its carrier is checked after 08 resolves the original host on entry.
 
         planning = parse_platform_planning_policy(self.planning)
         if self.workers is not None and self.workers > planning.max_parallelism:
@@ -235,11 +235,14 @@ class ExecutionConfig:
         This includes attempt-local diagnostics and the transport threshold,
         unlike ``durable_value``. No grant, secret, or live executor is encoded.
         """
-        return {**self.durable_value(), 'schema': _DEPLOYMENT_SCHEMA,
+        value = {**self.durable_value(), 'schema': _DEPLOYMENT_SCHEMA,
                 'diagnostics': [list(item) for item in self.diagnostics],
                 'diagnostics_root': str(self.diagnostics_root) if self.diagnostics_root is not None else None,
                 'diagnostic_buffer_bytes': self.diagnostic_buffer_bytes,
                 'exchange_shared_min_bytes': self.exchange_shared_min_bytes}
+        from demiflow.execution.contracts.recovery_contract import document
+        document(value, 65536)
+        return value
 
     @classmethod
     def from_deployment_value(cls, value):

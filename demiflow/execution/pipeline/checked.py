@@ -1,4 +1,4 @@
-"""Shared consumption scope and optional native observations.
+"""Shared native consumption scope and required action receipts.
 
 Only NativeExecution owns managed admission. This module never interprets an
 old authoring report, rewrites a plan, or binds a second executable contract.
@@ -6,7 +6,6 @@ old authoring report, rewrites a plan, or binds a second executable contract.
 from contextlib import contextmanager
 from contextvars import ContextVar
 import json
-import threading
 from pathlib import Path
 
 from demiflow.data.runtime_contract import RuntimeContractError
@@ -24,7 +23,7 @@ def _equal(actual, expected, label):
 
 
 class _ExecutionObservations:
-    def __init__(self, *, nodes, edges, actions, operators, source_root, limits, record, check_stop, observe=None, resource_root=None, work_root=None, report_digest=None, targets=None):
+    def __init__(self, *, nodes, edges, actions, operators, source_root, limits, record, check_stop, resource_root=None, work_root=None, report_digest=None, targets=None):
         self.nodes = {n['id']: n for n in nodes}
         self.parents = {n['id']: [] for n in nodes}
         for edge in sorted(edges, key=lambda e: e['port']):
@@ -41,17 +40,8 @@ class _ExecutionObservations:
         self.active = None
         self.operation_id = None
         self.instances = {}
-        self.observe = observe
         self.operation_bindings = {}
         self.source_bindings = {}
-        self.observations = {}
-        self.occurrences = {}
-        self.matching_action = None
-        self.observation_lock = threading.RLock()
-        self.last_flush = 0.0
-        self.node_flushed = {}
-        self.actor_bindings, self.actor_states = {}, {}
-        self.node_actors = {}
         self.values = {}
 
     @property
@@ -62,26 +52,6 @@ class _ExecutionObservations:
             return self._limits
         from demiflow.execution.contracts.dataflow import PAYLOAD_FIELDS
         return {**self._limits, **{name: run.limits[name] for name in PAYLOAD_FIELDS}}
-
-    from demiflow.execution.journal.dataflow_operator_observations import match_observation as _match
-
-    from demiflow.execution.journal.dataflow_operator_observations import bind_observation_scope
-
-    from demiflow.execution.journal.dataflow_operator_observations import progress
-
-    from demiflow.execution.journal.dataflow_operator_observations import rows
-
-    from demiflow.execution.journal.dataflow_operator_observations import duration
-
-    from demiflow.execution.journal.dataflow_operator_observations import group_duration
-
-    from demiflow.execution.journal.dataflow_operator_observations import actor_created
-
-    from demiflow.execution.journal.dataflow_operator_observations import actor_lifecycle
-
-    from demiflow.execution.journal.dataflow_operator_observations import worker_actor_lifecycle
-
-    from demiflow.execution.journal.dataflow_operator_observations import flush_observations
 
     @contextmanager
     def bind_context(self):
@@ -108,8 +78,6 @@ class _Consumption:
         if self.owner is not None:
             self.owner.handles[id(handle)] = self.identity
             self.owner.record(self.identity, 'materialized', {'rows': handle.row_count})
-            counters = {} if handle.row_count is None else {'rows_output': handle.row_count}
-            self.owner.progress((self.identity, self.identity, 0), calls=1, **counters)
         self.completed = True
 
     def ran(self, result):
@@ -118,8 +86,6 @@ class _Consumption:
             rows = result.committed_output_rows
             self.owner.record(self.identity, 'consumed',
                 {'rows': rows, 'completion': result.completion})
-            counters = {} if rows is None else {'rows_output': rows}
-            self.owner.progress((self.identity, self.identity, 0), calls=1, **counters)
         self.completed = True
 
     def consumed(self, *, rows=None):
@@ -128,8 +94,6 @@ class _Consumption:
             raise RuntimeContractError('Invalid consumed row count')
         if self.owner is not None:
             self.owner.record(self.identity, 'consumed', {'rows': rows})
-            counters = {} if rows is None else {'rows_output': rows}
-            self.owner.progress((self.identity, self.identity, 0), calls=1, **counters)
         self.completed = True
 
 

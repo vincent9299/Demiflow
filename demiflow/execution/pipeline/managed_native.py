@@ -15,21 +15,26 @@ from pathlib import Path
 from demiflow.execution.pipeline.checked import _ExecutionObservations, _Consumption, _equal
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
 
 from demiflow.execution.contracts.pipeline import NATIVE_SUBMISSION_FORMAT as FORMAT
 from demiflow.execution.contracts.pipeline import NATIVE_SEQUENCE_SUBMISSION_FORMAT, validate_action_permissions
 
 
 def capture_managed_pipeline(entry, arguments, *, limits, explicit_limits=None, inherited_native_resources=None, on_compiled=None):
-    from demiflow.execution.pipeline.local_kernel import local_execution
-    def construct():
-        with local_execution(worker_mode='thread', partitions=1, batch_rows=limits['batch_rows'],
-                block_size=limits['batch_rows'], memory_bytes=limits['memory_bytes'],
-                inherited_native_resources=inherited_native_resources):
-            return entry(**arguments)
+    """Compile a managed entry using the canonical runtime configuration type.
+
+    ``limits`` and ``inherited_native_resources`` come from the trusted host's
+    admission. The original capture owner receives their provenance separately
+    from the configuration; neither value creates a run or grants resources.
+    """
+    execution = ExecutionConfig(workers=4, worker_mode='thread', partitions=1,
+        batch_rows=limits['batch_rows'], block_size=limits['batch_rows'],
+        memory_bytes=limits['memory_bytes'], native_resources=inherited_native_resources)
     try:
-        return capture_pipeline(construct, {}, on_compiled=on_compiled,
-                                _submission=True, limits=limits, explicit_limits=explicit_limits)
+        return capture_pipeline(entry, arguments, on_compiled=on_compiled,
+            _submission=True, limits=limits, explicit_limits=explicit_limits,
+            execution=execution, _inherited_native_resources=execution.native_resources)
     except DataflowError as exc:
         # Host inspection returns a bounded admission rejection. It has not
         # started data/model execution; do not lose it as a worker crash.
@@ -157,8 +162,6 @@ class _NativeCheckedAction(_Consumption):
         # consumer. Product telemetry does not copy its entire row collection.
         rows = len(value) if isinstance(value, list) else None
         self.owner.record(self.identity, 'consumed', {'rows': rows})
-        self.owner.progress((self.identity, self.identity, 0), calls=1,
-                            **({} if rows is None else {'rows_output': rows}))
         self.completed = True
         if self.owner.sequence is not None:
             self.owner.values[self.owner.permission['declaration_ref']] = value
@@ -178,7 +181,7 @@ class _NativeCheckedAction(_Consumption):
 
 
 class NativeExecution(_ExecutionObservations):
-    """Attach native admission to the existing checked observation/receipt sink."""
+    """Bind sealed native admission and required action receipts to one scope."""
     def __init__(self, *, contract, **kwargs):
         validate_native_submission(contract, limits=kwargs['limits'])
         self.contract = contract
@@ -214,12 +217,8 @@ class NativeExecution(_ExecutionObservations):
             self.permission = permission
         action_id = self.actions[self.position]
         from demiflow.execution.pipeline.run_context import current_run
-        self.active = self.matching_action = action_id
+        self.active = action_id
         self.operation_id = identity([current_run().ref.run_id, action_id, 1])
-        self.observations.clear()
-        self.occurrences.clear()
-        for node in (self.nodes if self.sequence is None else (action_id,)):
-            self._match(node)
         self.record(action_id, 'intent', dict(kind=kind, operation_id=self.operation_id))
         value = _NativeCheckedAction(self, action_id, source, plan)
         try:
@@ -227,10 +226,8 @@ class NativeExecution(_ExecutionObservations):
             if not value.completed:
                 raise DataflowError('INVALID_CONTRACT', 'Native action returned without a receipt')
             self.position += 1
-            self.flush_observations(final=True, succeeded=True)
         except BaseException as exc:
             self.record(action_id, 'failed', dict(type=type(exc).__name__, message=str(exc)[:2048]))
-            self.flush_observations(final=True)
             raise
         finally:
             self.active = self.operation_id = None
@@ -281,20 +278,17 @@ class NativeExecution(_ExecutionObservations):
                 (permission_refs or {}).get(node.occurrence_id, node.occurrence_id),
             report_occurrence=0, logical_node_id=node.semantic_id, mode='execute')
             for node in (*compiled.graph.nodes, *compiled.graph.jobs))
-        if self.sequence is not None:
-            for binding in bindings:
-                key = (request.action.action_id, binding['report_node_id'], 0)
-                if key not in self.observations:
-                    self._match(binding['report_node_id'])
         return replace(compiled, report_bindings=bindings)
 
 
 
-def capture_pipeline(entry, arguments, *, on_compiled=None, limits=None, explicit_limits=None, _submission=False) -> "CapturedAction":
+def capture_pipeline(entry, arguments, *, on_compiled=None, limits=None, explicit_limits=None,
+                     execution: ExecutionConfig | None = None, _submission=False,
+                     _inherited_native_resources=None) -> "CapturedAction":
     """Compile the exact first action request from a trusted callable and kwargs.
 
-    The same make_action_request/resolve_action_runtime/lower_action functions
-    are used by execution. No placeholder receipt, source snapshot, physical
+    The original capture owner resolves passive compile inputs and uses the
+    same native lowerer as execution. No placeholder receipt, source snapshot, physical
     placement, worker or completion fact is produced. The returned graph covers
     one action, never a claim about the rest of an arbitrary Python program.
     Optional host callback ``on_compiled(CompilationProvenance)`` runs once after
@@ -302,14 +296,32 @@ def capture_pipeline(entry, arguments, *, on_compiled=None, limits=None, explici
     only bounded, process-local origin links; it never changes sealed identity.
     Budget exhaustion is reported as unavailable provenance. Callback errors
     propagate (capture context still resets); no success is fabricated.
+    ``execution`` supplies the same immutable deployment declarations used by
+    RunContext, without opening that context. The host-only inherited native
+    values must match this configuration and remain separate provenance for
+    the original compiler; they never grant runtime admission.
     """
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     if not callable(entry) or type(arguments) is not dict:
         raise TypeError('capture_pipeline requires a callable and keyword arguments')
     if on_compiled is not None and not callable(on_compiled):
         raise TypeError('on_compiled must be a callable or None')
+    if execution is not None and type(execution) is not ExecutionConfig:
+        raise TypeError('capture execution must be an ExecutionConfig')
+    options = {}
+    if execution is not None:
+        from demiflow.planning.dataflow_policy import execution_limits, PREFLIGHT_BOUNDS
+        execution.validate_run_ceiling(execution_limits(limits), PREFLIGHT_BOUNDS)
+        options['execution'] = execution
+    if _inherited_native_resources is not None:
+        from demiflow.planning.dataflow_policy import parse_native_resources
+        inherited = parse_native_resources(_inherited_native_resources)
+        if execution is None or execution.native_resources != inherited:
+            raise ValueError('Inherited native resources must match the capture configuration')
+        options['inherited_native_resources'] = execution.native_resources
     from demiflow.execution.executors.plan_capture import capture_scope, _Captured
-    with capture_scope(on_compiled, limits=limits, explicit_limits=explicit_limits, submission=_submission) as capture:
+    with capture_scope(on_compiled, limits=limits, explicit_limits=explicit_limits,
+                       submission=_submission, **options) as capture:
         try:
             returned = entry(**arguments)
         except _Captured:

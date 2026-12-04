@@ -58,13 +58,15 @@ def test_run_retains_original_ray_job_until_real_drain_and_gc(tmp_path, monkeypa
 
     real_recovery = execution_recovery.recover_execution_resources
     recovered = []
-    def observe_recovery(journal, configuration, fence, *, preserve_jobs, deadline):
+    def observe_recovery(journal, configuration, fence, *, preserve_jobs, deadline,
+                         file_slots, control_memory, max_bytes):
         # Connection admission precedes original Ray recovery, while no action
         # is authorized yet. Real recovery still receives the original deadline.
         assert ray.is_initialized()
         recovered.append(ray.get_runtime_context().get_job_id())
         return real_recovery(journal, configuration, fence,
-                             preserve_jobs=preserve_jobs, deadline=deadline)
+                             preserve_jobs=preserve_jobs, deadline=deadline,
+                             file_slots=file_slots, control_memory=control_memory, max_bytes=max_bytes)
     monkeypatch.setattr(execution_recovery, 'recover_execution_resources', observe_recovery)
     try:
         with pipeline_worker_binding(original):
@@ -73,7 +75,7 @@ def test_run_retains_original_ray_job_until_real_drain_and_gc(tmp_path, monkeypa
             for stage in ('owner', 'gc'):
                 with monkeypatch.context() as patch:
                     if stage == 'gc':
-                        def failed_gc(run):
+                        def failed_gc(journal, fence, *, bounds, deadline):
                             raise RuntimeError('material GC unconfirmed')
                         patch.setattr(gc, 'finish_run_gc', failed_gc)
                     with pytest.raises((RecoveryContractError, RuntimeError), match='unconfirmed'):
@@ -82,8 +84,14 @@ def test_run_retains_original_ray_job_until_real_drain_and_gc(tmp_path, monkeypa
                             assert host.control.deployment is original
                             witness = Witness.remote()
                             assert ray.get(witness.ping.remote(), timeout=5) == 'original-job-alive'
+                            run.request_material_gc(run._run_control_bounds)
                             if stage == 'owner':
-                                run._published_gc_guard_failed = True
+                                done = threading.Thread(target=lambda: None)
+                                done.start()
+                                done.join(5)
+                                def unconfirmed():
+                                    raise RecoveryContractError('Original owner unconfirmed')
+                                run.quarantine_worker(done, check_complete=unconfirmed)
                     assert run._lease is None and run._worker_host_scope is not None
                     assert ray.get_runtime_context().get_job_id() == host.control.job_id
                     assert ray.get(witness.ping.remote(), timeout=2) == 'original-job-alive'
