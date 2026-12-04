@@ -947,7 +947,11 @@ def test_whole_completion_can_share_original_pending_map_with_inline_chunk():
     from demiflow.execution.contracts.dataflow import ArtifactRef, PartitionWork
     from demiflow.execution.contracts.dataflow_codec import encode_wire
     from demiflow.execution.contracts.recovery_contract import identity
+    from dataclasses import replace
     value, physical = _completed_whole_fixture()
+    from demiflow.execution.contracts.local_boundary import COMPLETED_BOUNDARY_MEDIA
+    boundary = ArtifactRef(identity('completed-boundary'), 1, 'store', 'boundary', COMPLETED_BOUNDARY_MEDIA)
+    value = replace(value, schema='demiflow.work_completion.v3', source_window_usage=(), boundary_ref=boundary)
     bounds = physical.bounds
     work = PartitionWork('demiflow.partition_work.v1', value.work_id, value.stage_id,
         value.partition_id, (), ())
@@ -1605,7 +1609,7 @@ def _whole_driver(stages, exchanges=()):
     execution._node_metrics = {}
     execution._control_residency = SimpleNamespace(reserve_retained=lambda value, **kwargs: None)
     execution._physical = SimpleNamespace(stages=tuple(stages), splits=(),
-        exchanges=tuple(exchanges), plan_revision=1, chunk_policies={})
+        exchanges=tuple(exchanges), plan_revision=1, chunk_policies={}, native_call_schema=None)
     execution._restore_image = None
     execution._track_input_progress = False
     execution._whole_pending = {part: stage.stage_id for stage in stages for part in stage.partitions}

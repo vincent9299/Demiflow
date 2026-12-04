@@ -549,8 +549,8 @@ class DataflowExecution:
         pending = workers.keys() - self._idle
         proofs = getattr(self, '_checkpoint_finite_wait', {})
         if pending and all(key in proofs and proofs[key] == (
-                workers[key]._activity_generation, workers[key]._boot_id,
-                workers[key]._work_binding) for key in pending):
+                workers[key]._activity_generation, workers[key].worker_identity[1],
+                workers[key].logical_worker_identity[1]) for key in pending):
             self._checkpoint_wait_at = now
 
     def _clear_checkpoint_wait(self):
