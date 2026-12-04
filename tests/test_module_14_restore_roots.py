@@ -129,7 +129,7 @@ def test_actual_driver_work_carriers_and_old_origin_survive_holds_then_final_gc(
     """Use03's actual carrier producer and16's v2 schema over15's real ledger."""
     from types import SimpleNamespace as NS
     from demiflow.execution.action_driver.dataflow import DataflowExecution
-    from demiflow.execution.contracts.restore_index import MEDIA as V2_MEDIA
+    from demiflow.execution.contracts.restore_index import MEDIA_V2 as V2_MEDIA
     from demiflow.execution.contracts import local_boundary
     with original_store(tmp_path) as (journal, store, bounds):
         _, old_image_ref, state, leaf, _ = materials(store, bounds)

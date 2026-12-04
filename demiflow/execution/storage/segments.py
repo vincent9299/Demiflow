@@ -136,6 +136,10 @@ def _read(store, ref, bounds, *, frame_call=None, workspace_bytes=None, retained
                      _workspace_bytes=workspace_bytes, _metadata_retained=held)
     value = call(decode_metadata, raw, bounds)
     del raw
+    # Validate child refs only after admitting the decoded page and its
+    # temporary typed-reference workspace in the same caller window.
+    from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes
+    call(admit_workspace, 2 * metadata_bytes(value), bounds)
     return _validate_index(value, bounds)
 
 
@@ -184,8 +188,10 @@ def segment_traversal_workspace_bound(*, max_depth, bounds):
     """Bound one closed segment page and its DFS stack, without loading roots.
 
     max_depth is the caller's proved tree depth, within bounds.max_depth. The
-    returned bytes describe workspace, not permission to spend it. The caller
-    admits this amount in its original control/resident account before reading.
+    returned bytes describe the worst structure, not a minimum allocation for
+    every traversal. A caller can instead use tree_refs' incremental admission
+    in its original frame/control/resident window; small pages need not retain
+    every possible largest page and stack at once.
     """
     from demiflow.execution.contracts.record_codec import metadata_structure_bound, json_encoding_shape
     if type(max_depth) is not int or not 0 <= max_depth <= bounds.max_depth:
@@ -249,9 +255,6 @@ def tree_refs(store, root, bounds, *, leaves_only=False, frame_call=None, on_ret
         held = metadata_bytes((stack, ref, expected, ancestors, offset))
         node = _read(store, ref, bounds, frame_call=frame_call,
                      workspace_bytes=workspace_bytes, retained=held if on_retained is None else 0)
-        if frame_call is not None:
-            from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes
-            frame_call(admit_workspace, 2 * metadata_bytes(node), bounds)
         if expected is not None and any(node[k] != expected[k] for k in ('rows', 'bytes', 'height')):
             _fail('terminal index counters disagree with its parent')
         children = node['children']
@@ -260,21 +263,25 @@ def tree_refs(store, root, bounds, *, leaves_only=False, frame_call=None, on_ret
         from demiflow.execution.contracts.record_codec import metadata_bytes, admit_workspace
         # Reserve the actual live tree plus child entries and copied ancestor
         # sets before constructing the traversal's next stack slice.
-        current = metadata_bytes((stack, node, ancestors, ref, expected))
+        current = metadata_bytes((stack, node, ancestors, ref, expected, offset))
         growth = len(children) * (512 + 128 * (len(ancestors) + 1))
         if current + growth > workspace_bytes:
             raise DataflowError('BUDGET_EXCEEDED', 'terminal traversal metadata exceeds its original window')
         if frame_call is None:
             admit_workspace(current + growth, bounds)
         else:
-            frame_call(admit_workspace, current + growth, bounds)
-        if not leaves_only:
-            yield ref
+            # on_retained already charged the existing stack in this frame.
+            # Admit only the page/growth which coexist with that holding.
+            frame_call(admit_workspace, current + growth - (held if on_retained is not None else 0), bounds)
         position = offset + node["rows"]
         for child in reversed(children):
             position -= child["rows"]
             stack.append((_ref(child), child, ancestors | {key}, position))
         del node, children, child
+        if on_retained is not None:
+            on_retained(metadata_bytes((stack, ref, expected, ancestors, offset, key, position)))
+        if not leaves_only:
+            yield ref
 
 
 def segment_refs(store, root, bounds, *, frame_call=None, on_retained=None, workspace_bytes=None):

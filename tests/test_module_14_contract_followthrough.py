@@ -144,28 +144,34 @@ def test_native_terminal_capture_saves_exact_prefix_using_registered_checkpoint_
 
 
 def test_program_loader_consumes_actual_writable_store_and_closes_scratch(tmp_path):
-    import pickle
-    from demiflow.execution.seal.program_pickle import load_payload
+    from demiflow.execution.seal.program_pickle import load_payload, stage_payload
+    from demiflow.execution.seal.plan import PAYLOAD_MEDIA
     with original_store(tmp_path) as (journal, store, bounds):
         value = {'original': [1, 2, 3]}
-        ref = put(store, pickle.dumps(value))
+        proof = {}
+        ref = stage_payload(value, store=store, bounds=bounds, media_type=PAYLOAD_MEDIA, proof=proof)
         slots, charged = store.open_file_slots, journal.storage_usage()
         assert load_payload(store.read(ref, max_bytes=ref.size_bytes), store=store,
-                            payload_ref=ref, bounds=bounds) == value
+                            payload_ref=ref, bounds=bounds, loading_bytes=65536,
+                            deadline=time.monotonic() + 10, proof=proof) == value
         assert store.open_file_slots == slots and journal.storage_usage() == charged
         assert not journal.pending_dataflow_staging('fence')
 
 
-@pytest.mark.parametrize('case', ['original', 'corrupt', 'no_allocation', 'insufficient_scratch'])
+@pytest.mark.parametrize('case', ['original', 'corrupt', 'no_allocation', 'insufficient_scratch',
+                                 'insufficient_loading', 'deadline'])
 def test_program_loader_readonly_view_uses_bounded_local_scratch_and_no_store_write(tmp_path, case):
-    import pickle
-    from demiflow.execution.seal.program_pickle import load_payload
+    from demiflow.execution.seal.program_pickle import load_payload, stage_payload
+    from demiflow.execution.seal.plan import PAYLOAD_MEDIA
     from demiflow.execution.storage.objects import readonly_run_store
     from demiflow.resources.capacity import allocation_envelope
 
     with original_store(tmp_path) as (journal, writer, bounds):
         value = {'original': [1, 2, 3]}
-        ref = put(writer, pickle.dumps(value))
+        proof = {}
+        ref = stage_payload(value, store=writer, bounds=bounds, media_type=PAYLOAD_MEDIA, proof=proof)
+        loading_bytes = 3 * ref.size_bytes + proof['decode_peak_bytes'] - 1 if case == 'insufficient_loading' else 65536
+        deadline = time.monotonic() + (-1 if case == 'deadline' else 10)
         if case == 'corrupt':
             path = writer.root / writer.store_id / 'objects' / ref.digest
             path.write_bytes(b'x' * ref.size_bytes)
@@ -184,12 +190,15 @@ def test_program_loader_readonly_view_uses_bounded_local_scratch_and_no_store_wr
             with scope:
                 if case == 'original':
                     assert load_payload(reader.read(ref, max_bytes=ref.size_bytes), store=reader,
-                                        payload_ref=ref, bounds=bounds) == value
+                                        payload_ref=ref, bounds=bounds, loading_bytes=loading_bytes,
+                                        deadline=deadline, proof=proof) == value
                 else:
                     with pytest.raises(DataflowError) as failed:
                         load_payload(reader.read(ref, max_bytes=ref.size_bytes), store=reader,
-                                     payload_ref=ref, bounds=bounds)
-                    assert failed.value.code == ('CORRUPT_ARTIFACT' if case == 'corrupt' else 'RESOURCE_INFEASIBLE')
+                                     payload_ref=ref, bounds=bounds, loading_bytes=loading_bytes,
+                                     deadline=deadline, proof=proof)
+                    assert failed.value.code == ({'corrupt': 'CORRUPT_ARTIFACT', 'deadline': 'DEADLINE_EXCEEDED'}
+                                                 .get(case, 'RESOURCE_INFEASIBLE'))
             assert reader.readonly
             assert reader.open_file_slots == slots and journal.storage_usage() == charged
             assert journal.path.read_bytes() == before

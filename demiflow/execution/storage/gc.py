@@ -301,7 +301,8 @@ _LEAVES = {'application/octet-stream', 'application/vnd.demiflow.arrow-schema.v1
 _STRUCTURED = {'application/json',
     'application/x-demiflow-worker-assignment-v3', 'application/x-demiflow-recovery-image-v3',
     'application/x-demiflow-graph-v3', 'application/x-demiflow-physical-v3',
-    'application/x-demiflow-program-v3', 'application/x-demiflow-code-pin-v3',
+    'application/x-demiflow-program-v3', 'application/x-demiflow-program-v4',
+    'application/x-demiflow-code-pin-v3',
     'application/x-demiflow-bridge-v3', 'application/x-demiflow-constants-v3',
     'application/vnd.demiflow.source-manifest.v3',
     'application/x-demiflow-record-v3', 'application/x-demiflow-record-v1',
@@ -309,6 +310,17 @@ _STRUCTURED = {'application/json',
     'application/x-demiflow-aggregate-result-v3', 'application/x-demiflow-sink-manifest-v3',
     'application/x-demiflow-sink-publication-v3', 'application/x-demiflow-terminal-segments.v1',
     'application/vnd.demiflow.segment.v3', 'application/vnd.demiflow.seal.v3'}
+# Media registration belongs to storage; closed fields and root semantics stay
+# with16. Keep explicit historical pairs even when16's current constants move.
+_RESTORE_INDEX_SCHEMAS = {
+    f'application/x-demiflow-participant-restore-index-v{version}':
+    f'demiflow.participant_restore_index.v{version}' for version in (1, 2, 3)
+}
+_MEMBER_ORIGIN_MEDIA = 'application/x-demiflow-recovery-member-origin-v1'
+_RESTORE_ROOT_MEDIA = frozenset(_RESTORE_INDEX_SCHEMAS) | {
+    _MEMBER_ORIGIN_MEDIA, 'application/x-demiflow-cut-contribution-v4',
+    'application/x-demiflow-cut-contribution-v6',
+}
 _TUPLE_HEADER = getsizeof(())
 _REFERENCE_SLOT_BYTES = getsizeof((None,)) - _TUPLE_HEADER
 
@@ -638,20 +650,29 @@ class _Trace:
         self.check()
         if depth > min(64, self.bounds.max_depth):
             raise UnprovenGC('Root nesting exceeds trace budget')
-        if carrier in ('application/x-demiflow-participant-restore-index-v1',
-                       'application/x-demiflow-participant-restore-index-v2',
-                       'application/x-demiflow-cut-contribution-v4',
-                       'application/x-demiflow-cut-contribution-v6'):
+        if carrier == _MEMBER_ORIGIN_MEDIA:
+            from dataclasses import replace
+            from ..contracts.recovery_member_origin import recovery_member_origin_roots
+            #16 decodes the original bytes into its typed work/contribution
+            # DTOs. Do not substitute a JSON dict for that public contract or
+            # reserialize it, and never interpret provenance digests as refs.
+            self._admit_decode(value)
+            projection_bounds = replace(self.bounds, max_resident_bytes=self.bounds.max_resident_bytes // 2)
+            for ref in recovery_member_origin_roots(value, bounds=projection_bounds):
+                self.check()
+                self.add(ref)
+            return
+        if carrier in _RESTORE_ROOT_MEDIA:
             from ..contracts.record_codec import json_encoding_shape, admit_workspace
-            from ..contracts.restore_index import restore_index_roots, MEDIA, LEGACY_MEDIA, SCHEMA, LEGACY_SCHEMA
+            from ..contracts.restore_index import restore_index_roots
             from ..contracts.chunk_restore import cut_contribution_roots, chunk_work_restore_roots
             # The original raw/decode and retained trace coexist with16's
             # mutable/frozen projections and canonical reference containers.
             tree, encoded, _ = json_encoding_shape(value, max_bytes=self.bounds.max_control_bytes)
             admit_workspace(6 * tree + 4 * encoded, self.bounds,
                             resident_bytes=self.bounds.max_resident_bytes // 2)
-            if carrier in (MEDIA, LEGACY_MEDIA) and (type(value) is not dict
-                    or value.get('schema') != (SCHEMA if carrier == MEDIA else LEGACY_SCHEMA)):
+            if carrier in _RESTORE_INDEX_SCHEMAS and (type(value) is not dict
+                    or value.get('schema') != _RESTORE_INDEX_SCHEMAS[carrier]):
                 from ..contracts.dataflow_errors import DataflowError
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Restore index media differs from its original schema version')
             projection = (cut_contribution_roots if carrier.endswith('cut-contribution-v4')
@@ -666,7 +687,8 @@ class _Trace:
             for ref in source_manifest_material_refs(value, bounds=self.bounds):
                 self.add(ref)
             return
-        if carrier in ('application/x-demiflow-program-v3', 'application/x-demiflow-code-pin-v3',
+        if carrier in ('application/x-demiflow-program-v3', 'application/x-demiflow-program-v4',
+                       'application/x-demiflow-code-pin-v3',
                        'application/x-demiflow-bridge-v3', 'application/x-demiflow-constants-v3'):
             from demiflow.execution.seal.plan import sealed_material_refs
             for ref in sealed_material_refs(value, media_type=carrier, bounds=self.bounds):
@@ -932,10 +954,8 @@ class _Trace:
         if media_type == 'application/vnd.demiflow.completed_boundary.v1':
             from ..exchange.dataflow_channels import completed_boundary_material_refs
             refs = completed_boundary_material_refs(carrier, bounds=self.bounds)
-        elif media_type in ('application/vnd.demiflow.segment.v3', 'application/vnd.demiflow.seal.v3'):
-            refs = channel_material_refs(carrier, media_type=media_type, bounds=self.bounds)
         else:
-            refs = channel_material_refs(carrier, media_type=media_type)
+            refs = channel_material_refs(carrier, media_type=media_type, bounds=self.bounds)
         for ref in refs:
             self.add(ref)
 
@@ -1072,14 +1092,13 @@ class _Trace:
                 elif media == OWNED_CONTENT_MEDIA:
                     inspect_owned_content(self.journal, ref,
                         self.decode(self.read_control_material(store, ref)), check=self.check)
-                elif media in ('application/x-demiflow-participant-restore-index-v1',
-                               'application/x-demiflow-participant-restore-index-v2',
-                               'application/x-demiflow-cut-contribution-v4',
-                               'application/x-demiflow-cut-contribution-v6'):
+                elif media in _RESTORE_ROOT_MEDIA:
                     # Full original checksum/EOF precedes the16 closed grammar.
                     # Index access never grants permission to read work state.
-                    self.value(self.decode(self.read_control_material(store, ref)),
+                    raw = self.read_control_material(store, ref)
+                    self.value(raw if media == _MEMBER_ORIGIN_MEDIA else self.decode(raw),
                                carrier=media, store_id=ref.store_id)
+                    del raw
                 elif media == WORK_CHUNK_MEDIA:
                     from ..contracts.dataflow_codec import decode_wire
                     raw = self.read_control_material(store, ref)
@@ -1118,10 +1137,12 @@ class _Trace:
                 elif media in (CHANNEL_COMPLETION_MEDIA, 'application/vnd.demiflow.channel_completion.v1',
                                'application/vnd.demiflow.channel_completion.v2',
                                'application/vnd.demiflow.channel_completion.v3',
-                               'application/vnd.demiflow.channel_completion.v4', STATE_MEDIA_TYPE,
+                               'application/vnd.demiflow.channel_completion.v4',
+                               'application/vnd.demiflow.channel_completion.v5', STATE_MEDIA_TYPE,
                                'application/vnd.demiflow.channel_state.v4',
                                'application/vnd.demiflow.channel_state.v5',
                                'application/vnd.demiflow.channel_state.v6',
+                               'application/vnd.demiflow.channel_state.v7',
                                'application/vnd.demiflow.segment.v3', 'application/vnd.demiflow.seal.v3',
                                'application/vnd.demiflow.completed_boundary.v1'):
                     self.channel_evidence(self.read_control_material(store, ref), media_type=media)
