@@ -28,6 +28,9 @@ COMPLETED_BOUNDARY_SCHEMA = 'demiflow.completed_boundary.v1'
 COMPLETED_BOUNDARY_MEDIA = 'application/vnd.demiflow.completed_boundary.v1'
 COMPLETED_SOURCE_BOUNDARY_SCHEMA = 'demiflow.completed_source_boundary.v1'
 COMPLETED_SOURCE_BOUNDARY_MEDIA = 'application/vnd.demiflow.completed_source_boundary.v1'
+COMPLETED_SOURCE_BOUNDARY_SCHEMA_V2 = 'demiflow.completed_source_boundary.v2'
+COMPLETED_SOURCE_BOUNDARY_MEDIA_V2 = 'application/vnd.demiflow.completed_source_boundary.v2'
+COMPLETED_SOURCE_BOUNDARY_MEDIA_TYPES = (COMPLETED_SOURCE_BOUNDARY_MEDIA, COMPLETED_SOURCE_BOUNDARY_MEDIA_V2)
 LOGICAL_FRONTIER_SCHEMA_V2 = 'demiflow.logical_output_frontier.v2'
 _MAX_INT = 2**63 - 1
 _REF_KEYS = {'store_id', 'key', 'digest', 'size_bytes', 'media_type'}
@@ -1014,18 +1017,62 @@ def decode_completed_source_boundary(value, *, bounds):
     """
     budget = _Budget(bounds)
     original = budget.copy(value)
-    _fields(original, {'schema', 'work_id', 'domain_id', 'source_cursor'})
-    if original['schema'] != COMPLETED_SOURCE_BOUNDARY_SCHEMA:
+    stopped = original.get('schema') == COMPLETED_SOURCE_BOUNDARY_SCHEMA_V2
+    _fields(original, {'schema', 'work_id', 'domain_id', 'source_cursor'} |
+            ({'completion_reason', 'satisfaction_ids'} if stopped else set()))
+    if original['schema'] not in (COMPLETED_SOURCE_BOUNDARY_SCHEMA, COMPLETED_SOURCE_BOUNDARY_SCHEMA_V2):
         _fail('unsupported completed source boundary schema')
+    if stopped:
+        if original['completion_reason'] != 'terminal_satisfied':
+            _fail('source stop boundary requires its explicit completion reason')
+        ids = budget.items(original['satisfaction_ids'])
+        if not ids or list(ids) != sorted(set(ids)):
+            _fail('source stop boundary requires canonical original satisfaction IDs')
+        for value in ids: _digest(value)
     _digest(original['work_id'])
     _digest(original['domain_id'])
     cursor = _cursor(original['source_cursor'], budget)
-    if not cursor['end_of_input']:
+    if not stopped and not cursor['end_of_input']:
         _fail('completed source boundary requires its actual EOF cursor')
     result = dict(original, source_cursor=cursor)
     if result != original:
         _fail('completed source boundary is not in its unique canonical form')
     return _freeze(result)
+
+
+def source_completion_satisfaction_ids(completion):
+    """Require v5 directed-stop proof for a real non-EOF source completion.
+
+    This is a closed-format check. 11 authenticates the sealed source/domain;
+    13 still proves original authority, complete demand and current-cut drain.
+    """
+    from .dataflow import SourceCursor, thaw_json
+    from .checkpoint import cursor_json
+    get = (lambda key: completion[key]) if isinstance(completion, Mapping) else (lambda key: getattr(completion, key))
+    if get('schema') != 'demiflow.work_completion.v5' or get('completion_reason') != 'terminal_satisfied':
+        _fail('source stop requires its original v5 completion')
+    sources = get('sources')
+    if len(sources) != 1:
+        _fail('source stop requires its original single source cursor')
+    cursor = cursor_json(sources[0]) if type(sources[0]) is SourceCursor else thaw_json(sources[0])
+    facts = get('work_satisfactions')
+    ids = []
+    for fact in facts or ():
+        if fact['schema'] != 'demiflow.work_satisfaction.v3' or fact['kind'] != 'downstream_satisfied':
+            _fail('source stop requires original directed downstream authorization')
+        matched = [entry for entry in fact['boundary_frontier']['inputs']
+            if entry['stream']['kind'] == 'source' and entry['stream']['split_id'] == cursor['split_id']
+            and entry['port'] in fact['affected_inputs']]
+        if len(matched) != 1:
+            _fail('source stop authorization omits its original source input')
+        before = matched[0]['cursor']
+        if (before['next_sequence'] > cursor['next_sequence'] or
+                before['next_sequence'] == cursor['next_sequence'] and thaw_json(before) != cursor):
+            _fail('source stop authorization exceeds its actual source cursor')
+        ids.append(fact['satisfaction_id'])
+    if not ids or ids != sorted(set(ids)):
+        _fail('source stop requires canonical original authorization identities')
+    return tuple(ids)
 
 
 def completed_source_boundary_roots(value, *, bounds):

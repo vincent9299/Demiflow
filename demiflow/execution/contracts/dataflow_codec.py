@@ -1824,10 +1824,10 @@ def _cross_workcompletion(p):
             p['schema'] not in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4,WORK_COMPLETION_SCHEMA_V5) or p['completion_reason'] != 'terminal_satisfied'):
         raise _err('Terminal stop proof requires its current completion and original reason')
     chunk = p.get('chunk')
-    from .local_boundary import COMPLETED_SOURCE_BOUNDARY_MEDIA
+    from .local_boundary import COMPLETED_SOURCE_BOUNDARY_MEDIA, COMPLETED_SOURCE_BOUNDARY_MEDIA_V2, COMPLETED_SOURCE_BOUNDARY_MEDIA_TYPES
     source_boundary = (p['schema'] in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4,WORK_COMPLETION_SCHEMA_V5)
                        and p.get('boundary_ref') is not None
-                       and p['boundary_ref']['media_type'] == COMPLETED_SOURCE_BOUNDARY_MEDIA)
+                       and p['boundary_ref']['media_type'] in COMPLETED_SOURCE_BOUNDARY_MEDIA_TYPES)
     whole_boundary = (p['schema'] == WORK_COMPLETION_SCHEMA_V2
                       or p['schema'] in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4,WORK_COMPLETION_SCHEMA_V5) and chunk is None and not source_boundary)
     if whole_boundary:
@@ -1846,10 +1846,16 @@ def _cross_workcompletion(p):
         raise _err('Whole source exhaustion requires actual source EOF cursors')
     if p['operator_states'] and not whole_boundary:
         raise _err('Finished work cannot carry resumable operator state')
-    if source_boundary and (chunk is not None or p['completion_reason'] != 'source_exhausted'
-            or len(sources) != 1 or not sources[0]['end_of_input'] or p['operator_states']
-            or p['channels'] or p['buffers'] or p['effects'] or p['sinks']):
-        raise _err('Completed source boundary requires one actual EOF source and no ordinary work output/state')
+    if source_boundary:
+        if (chunk is not None or len(sources) != 1 or p['operator_states']
+                or p['channels'] or p['buffers'] or p['effects'] or p['sinks']):
+            raise _err('Completed source boundary requires one source and no ordinary work output/state')
+        if p['boundary_ref']['media_type'] == COMPLETED_SOURCE_BOUNDARY_MEDIA:
+            if p['completion_reason'] != 'source_exhausted' or not sources[0]['end_of_input']:
+                raise _err('Historical source boundary requires actual EOF')
+        else:
+            from .local_boundary import source_completion_satisfaction_ids
+            source_completion_satisfaction_ids(p)
     for value in p['channels'].values():
         if chunk is None:
             if set(value) != {'kind', 'state_ref'} or value['kind'] != 'whole_frontier':
@@ -1925,7 +1931,7 @@ def _cross_cutcontribution(p):
         from .local_boundary import LOCAL_BOUNDARY_MEDIA_V3
         if (completion['media_type'] != WORK_COMPLETION_MEDIA or boundary is None
                 or boundary['media_type'] != LOCAL_BOUNDARY_MEDIA_V3
-                or len(p['sources']) != 1 or not p['sources'][0]['end_of_input']
+                or len(p['sources']) != 1
                 or p['channels'] or p['buffers'] or p['effects'] or p['sinks']):
             raise _err('Completed source contribution requires one EOF cursor and original completion/local v3 evidence')
     if schema == 'demiflow.dataflow_cut_contribution.v5' or chunk_version and boundary is not None:

@@ -1124,6 +1124,55 @@ def retained_records_bytes(records, bounds):
     return total
 
 
+def record_holding_components(records, *, bounds):
+    """Return native facts and complete ordinary bytes for these original rows.
+
+    Only exact BufferRowRef formula terms are represented by native facts;
+    Record shells, body-fact caches, identity fields and field maps stay in the
+    residual. Ordinary business arrays receive no alias-based discount. The
+    caller owns the returned pins and adds its own containers/metadata.
+    """
+    from .buffer_layout import BufferRowRef, buffer_block_holding_facts
+    from .dataflow import Record
+    if type(records) not in (tuple, list) or len(records) > bounds.max_pending_events:
+        _frame_budget_error('record holdings exceed the original row bound')
+    facts, residual = {}, sys.getsizeof(records)
+    for record in records:
+        if type(record) is not Record:
+            _frame_budget_error('record holdings require original Records')
+        size = retained_record_bytes(record, bounds)
+        if type(record.inline) is BufferRowRef:
+            row = record.inline
+            fact = buffer_block_holding_facts(row.block)
+            # These exact terms were included by retained_record_bytes above.
+            # The body charge respects an original transport borrow; layout
+            # remains native even when that body charge is zero.
+            size -= fact.body_charge + fact.layout_bytes
+            if row.field_map is not None:
+                size += metadata_bytes(row.field_map)
+            facts[fact.identity] = fact
+        if size < 0:
+            _fail('INVALID_CONTRACT', 'Record holding terms exceed original formula')
+        residual += size
+    return tuple(facts.values()), residual
+
+
+def arrow_row_hydration_bound(batch, index, *, bounds):
+    """Prove ordinary Arrow row conversion before to_pylist allocates it.
+
+    Supported primitive/list/struct row_upper includes at least 16 encoded
+    bytes per scalar and 32 per container. json_metadata_memory_bound charges
+    every byte as a possible node, including Unicode and map keys. Three such
+    trees cover Arrow's Python row, the immutable Record body and conversion
+    workspace; a fixed 64 KiB covers scalar/array wrappers. Unsupported types
+    are refused here, never hydrated first and measured afterwards.
+    """
+    upper = row_upper(batch, index)
+    if upper is None:
+        _fail('UNSUPPORTED_CAPABILITY', 'Source capture has no bounded Arrow hydration proof')
+    return 65536 + 3 * json_metadata_memory_bound(upper)
+
+
 def retained_record_suffix_sizes(records, bounds):
     """Keep every full native parent charged until its last pending row exits."""
     from .buffer_layout import BufferRowRef

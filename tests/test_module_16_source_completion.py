@@ -184,7 +184,7 @@ def test_source_contribution_saved_event_uses_original_owner_decoder():
         decode_checkpoint_saved(replace(restored, boot_id='other-boot'), bounds=bounds())
 
 
-@pytest.mark.parametrize('kind', ['missing_source', 'two_sources', 'not_eof', 'state', 'channels',
+@pytest.mark.parametrize('kind', ['missing_source', 'two_sources', 'state', 'channels',
                                   'buffers', 'effects', 'sinks', 'missing_boundary', 'whole_boundary',
                                   'wrong_completion_media', 'old_schema'])
 def test_source_completed_contribution_refuses_incomplete_or_mixed_roles_at_both_entries(kind):
@@ -212,3 +212,24 @@ def test_source_completed_contribution_refuses_incomplete_or_mixed_roles_at_both
         payload[key] = changed
     with pytest.raises(d.DataflowError):
         wire.validate_dataflow_record(payload, type_name='CutContribution', bounds=bounds())
+
+
+def test_current_source_stop_roundtrip_keeps_non_eof_and_original_authorization():
+    from test_module_13_downstream_satisfaction import scenario, r4_provider
+    owner, cut, value, graph, fact, entry = scenario(r4_provider.__wrapped__())
+    value = replace(value, boundary_ref=replace(value.boundary_ref,
+        media_type=local.COMPLETED_SOURCE_BOUNDARY_MEDIA_V2))
+    raw = wire.encode_wire(value, type_name='WorkCompletion', bounds=owner._physical.bounds)
+    restored = wire.decode_wire(raw, type_name='WorkCompletion', bounds=owner._physical.bounds)
+    assert restored == value and not restored.sources[0].end_of_input
+    assert local.source_completion_satisfaction_ids(restored) == (fact['satisfaction_id'],)
+    for change in (dict(boundary_ref=replace(value.boundary_ref,media_type=local.COMPLETED_SOURCE_BOUNDARY_MEDIA)),
+                   dict(schema=d.WORK_COMPLETION_SCHEMA_V4), dict(work_satisfactions=()),
+                   dict(sources=(replace(value.sources[0], next_sequence=0),))):
+        with pytest.raises(d.DataflowError): replace(value, **change)
+    # v6 is a reference-bearing cut envelope; 11/13 authenticate its completion
+    # and source boundary together, including the unchanged historical EOF rule.
+    envelope = source_contribution()
+    envelope = replace(envelope,sources=(replace(envelope.sources[0],end_of_input=False),))
+    assert wire.decode_wire(wire.encode_wire(envelope,type_name='CutContribution',bounds=bounds()),
+        type_name='CutContribution',bounds=bounds()) == envelope

@@ -1562,10 +1562,10 @@ class WorkCompletion:
             from .work_satisfaction import validate_work_completion_satisfaction
             object.__setattr__(self, 'work_satisfaction',
                 validate_work_completion_satisfaction(self, self.work_satisfaction))
-        from .local_boundary import COMPLETED_SOURCE_BOUNDARY_MEDIA
+        from .local_boundary import COMPLETED_SOURCE_BOUNDARY_MEDIA, COMPLETED_SOURCE_BOUNDARY_MEDIA_V2, COMPLETED_SOURCE_BOUNDARY_MEDIA_TYPES
         source_boundary = (self.schema in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4,WORK_COMPLETION_SCHEMA_V5)
                            and type(self.boundary_ref) is ArtifactRef
-                           and self.boundary_ref.media_type == COMPLETED_SOURCE_BOUNDARY_MEDIA)
+                           and self.boundary_ref.media_type in COMPLETED_SOURCE_BOUNDARY_MEDIA_TYPES)
         whole_boundary = (self.schema == WORK_COMPLETION_SCHEMA_V2
                           or self.schema in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4,WORK_COMPLETION_SCHEMA_V5) and self.chunk is None
                           and not source_boundary)
@@ -1623,10 +1623,16 @@ class WorkCompletion:
         object.__setattr__(self, 'buffers', _ref_tuple(self.buffers, 'WorkCompletion.buffers'))
         object.__setattr__(self, 'effects', _ref_tuple(self.effects, 'WorkCompletion.effects'))
         object.__setattr__(self, 'sinks', _ref_map(self.sinks, 'WorkCompletion.sinks'))
-        if source_boundary and (self.chunk is not None or self.completion_reason != 'source_exhausted'
-                or len(self.sources) != 1 or not self.sources[0].end_of_input
-                or self.operator_states or self.channels or self.buffers or self.effects or self.sinks):
-            raise _err('Completed source boundary requires one actual EOF source and no ordinary work output/state')
+        if source_boundary:
+            if (self.chunk is not None or len(self.sources) != 1 or self.operator_states
+                    or self.channels or self.buffers or self.effects or self.sinks):
+                raise _err('Completed source boundary requires one source and no ordinary work output/state')
+            if self.boundary_ref.media_type == COMPLETED_SOURCE_BOUNDARY_MEDIA:
+                if self.completion_reason != 'source_exhausted' or not self.sources[0].end_of_input:
+                    raise _err('Historical source boundary requires actual EOF')
+            else:
+                from .local_boundary import source_completion_satisfaction_ids
+                source_completion_satisfaction_ids(self)
 
 
 def _chunk_output(value, chunk):
@@ -2071,9 +2077,9 @@ class CutContribution:
             if (self.completion_ref.media_type != WORK_COMPLETION_MEDIA
                     or type(self.local_boundary_ref) is not ArtifactRef
                     or self.local_boundary_ref.media_type != LOCAL_BOUNDARY_MEDIA_V3
-                    or len(self.sources) != 1 or not self.sources[0].end_of_input
+                    or len(self.sources) != 1
                     or self.channels or self.buffers or self.effects or self.sinks):
-                raise _err('Completed source contribution requires one EOF cursor and original completion/local v3 evidence')
+                raise _err('Completed source contribution requires one actual cursor and original completion/local v3 evidence')
         if self.schema == 'demiflow.dataflow_cut_contribution.v5' or chunk_version and self.local_boundary_ref is not None:
             from .local_boundary import LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_MEDIA_V3
             allowed_media = ((LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_MEDIA_V3)
