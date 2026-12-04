@@ -7,7 +7,7 @@ from demiflow.execution.contracts.dataflow_codec import runtime_scope_id
 from demiflow.execution.contracts.local_boundary import checkpoint_gap_capture_key
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
-from test_release_work_authority import _bound_worker
+from test_module_13_native_fixture import _bound_worker
 from test_checkpoint_capture_registration import _root,_capture
 from test_d14_gap_capture import capture,FakeStore,stream,frontier,BOUNDARY,frame_call
 from test_d11_transports import record

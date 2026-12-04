@@ -139,7 +139,7 @@ def test_inspect_is_readonly_and_keeps_historical_fields(tmp_path):
 
 def test_recovery_restriction_requires_original_work_occurrence(tmp_path):
     from types import SimpleNamespace
-    from test_release_work_authority import _bound_worker
+    from test_module_13_native_fixture import _bound_worker
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     with _bound_worker(tmp_path, configure=lambda service: setattr(service, '_recovery_policy', SimpleNamespace(required_recovery='attempt_only'))) as (_, service, _, _, view, _):
         key = service._action.action_id + '-state-recovery-restriction'
@@ -152,7 +152,7 @@ def test_recovery_restriction_requires_original_work_occurrence(tmp_path):
 
 
 def test_bound_window_cannot_change_after_worker_admission(tmp_path):
-    from test_release_work_authority import _bound_worker
+    from test_module_13_native_fixture import _bound_worker
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     with _bound_worker(tmp_path, configure=lambda service: service.bind_bounds(replace(service._bounds, max_pending_events=2))) as (_, service, _, _, _, _):
         assert service._queue.maxsize == 2

@@ -7,7 +7,7 @@ from types import MappingProxyType
 import pytest
 
 from demiflow.data.plan import CallableSpec
-from demiflow.execution.contracts.dataflow import GraphNode, NativeJournalCommand
+from demiflow.execution.contracts.dataflow import GraphNode, NativeJournalCommand, thaw_json
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity, RecoveryContractError
 from demiflow.execution.operator_bindings.dataflow_model_factory import PromptFactory, RoutedPromptFactory
@@ -48,6 +48,22 @@ def node_for(declaration, bounds):
                      kernel, None, '0')
 
 
+def seal_original_store(action, store, bounds):
+    """Real 06 seal for this component's artifact and owned-content identity."""
+    from test_runtime_v3_d import make_graph, make_physical
+    from demiflow.execution.contracts.dataflow_codec import compute_graph_digest, compute_physical_digest
+    from demiflow.execution.seal.plan import seal_dataflow
+    graph = make_graph(action.action_id, kinds=('terminal',))
+    graph = replace(graph, nodes=(replace(graph.nodes[0], kernel=replace(
+        graph.nodes[0].kernel, kind='take_all')),), sources=())
+    graph = replace(graph, dag_id=compute_graph_digest(graph))
+    physical = make_physical(action.action_id, graph, store, partitions=('p0',), bounds=bounds)
+    physical = replace(physical, schema='demiflow.physical_dataflow.v5',
+                       policy=replace(physical.policy, store_id=store.store_id))
+    physical = replace(physical, plan_id=compute_physical_digest(physical))
+    seal_dataflow(action, graph, physical, store=store)
+
+
 @contextmanager
 def image_fixture(tmp_path, *, grant='exact'):
     with RunContext.start(tmp_path / 'run') as run:
@@ -57,6 +73,7 @@ def image_fixture(tmp_path, *, grant='exact'):
             store = RunArtifactStore(root=run.directory / '.dataflow-store',
                                      store_id=policy.store_id, journal=port, bounds=bounds)
             try:
+                seal_original_store(action, store, bounds)
                 declaration = image_declaration(tmp_path / 'objects')
                 node = node_for(declaration, bounds)
                 raw = picture()
@@ -97,7 +114,7 @@ def image_fixture(tmp_path, *, grant='exact'):
 
                 sinks = {'output': BlockSink(action, 'rows')}
                 def bind(specs, watermark):
-                    outputs = bind_object_outputs(action, sinks, specs, watermark, store=store)
+                    outputs = bind_object_outputs(action, sinks, specs, watermark, store=store, bounds=bounds)
                     def writer(publish):
                         def received(value):
                             assert active
@@ -270,12 +287,14 @@ def test_effect_watermark_is_sealed_at_original_detach_and_prepare_points(tmp_pa
 
 
 def test_owned_material_hold_releases_only_after_original_last_owner(tmp_path):
-    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.contracts.dataflow_codec import decode_record_material_reference
     from demiflow.execution.storage.gc import material_closure_members
     from demiflow.execution.contracts.recovery_contract import identity
     with image_fixture(tmp_path) as f:
         reply = f['handler'](f['command'], f['request'])
-        ref = ArtifactRef(**dict(reply.value['material_ref']))
+        material = decode_record_material_reference(thaw_json(reply.value['material_ref']))
+        from test_module_15_typed_closures import record_leaf
+        ref = record_leaf(f['store'], 'original received image', materials=(material,))
         value = ObjectRef(**reply.value['value'])
         members = material_closure_members(f['run'], f['bounds'], (ref,))
         assert members == (ref,)
@@ -293,19 +312,28 @@ def test_owned_material_hold_releases_only_after_original_last_owner(tmp_path):
 
 @pytest.mark.parametrize('damage', ['missing', 'bytes', 'unregistered'])
 def test_owned_material_closure_refuses_unproved_content(tmp_path, damage):
-    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.contracts.dataflow_codec import decode_record_material_reference
     from demiflow.execution.storage.gc import material_closure_members
     from demiflow.objects import _local_path
-    with image_fixture(tmp_path) as f:
+    checked = False
+    # Corrupt owned bodies also keep cleanup unconfirmed; no missing-file refund.
+    with pytest.raises(DataflowError), image_fixture(tmp_path) as f:
         reply = f['handler'](f['command'], f['request'])
-        ref = ArtifactRef(**dict(reply.value['material_ref']))
+        material = decode_record_material_reference(thaw_json(reply.value['material_ref']))
+        from test_module_15_typed_closures import record_leaf
+        ref = record_leaf(f['store'], 'original received image', materials=(material,))
         path = _local_path(reply.value['value']['uri'])
         if damage == 'missing':
             path.unlink()
         elif damage == 'bytes':
             path.write_bytes(b'x' * len(f['raw']))
         else:
+            from demiflow.execution.journal.owned_content_facts import reference_identity
             with f['run'].journal.execution_guard(f['run'].fence) as db:
-                db.execute('UPDATE runtime_artifacts SET material_digest=NULL WHERE material_digest=?', (ref.digest,))
+                db.execute('UPDATE runtime_artifacts SET external_binding=NULL WHERE external_identity=?',
+                    (reference_identity(material),))
         with pytest.raises(DataflowError, match='material|content|closure|checksum'):
             material_closure_members(f['run'], f['bounds'], (ref,))
+        checked = True
+    assert checked
+    assert f['run'].journal.storage_usage() >= len(f['raw'])

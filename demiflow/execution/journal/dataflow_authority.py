@@ -528,6 +528,9 @@ class DriverJournalService:
                    'business_enabled': business_enabled, 'program_loading': program_loading,
                    'action_id': self._action.action_id, 'boot_id': lease.boot_id, 'fence': self._fence}
         occurrences = frozenset(occurrences)
+        # Versioned metadata on the original binding, not an additional grant.
+        # Legacy rows remain usable for cleanup but cannot invent spill scope.
+        binding['kernel_scope_authority'] = dict(version=1, stage_id=lease.stage_id)
         with self._lock:
             if len(self._leases) >= self._bounds.max_partitions and lease.allocation_id not in self._leases:
                 raise DataflowError('BUDGET_EXCEEDED', 'Worker authority table exceeds bound')
@@ -545,6 +548,8 @@ class DriverJournalService:
                 previous = db.execute('SELECT revision, document FROM runtime_worker_bindings WHERE allocation_id=?',
                                       (lease.allocation_id,)).fetchone()
                 old = json.loads(previous[1]) if previous is not None else None
+                if old is not None and old['work_id'] is not None and 'kernel_scope_authority' not in old:
+                    binding.pop('kernel_scope_authority')
                 if old is not None and any(binding[key] != old[key] for key in ('action_id', 'boot_id', 'fence')):
                     raise DataflowError('FENCED', 'Registration changed the original worker birth')
                 if old is not None and 'restore_index' in old:

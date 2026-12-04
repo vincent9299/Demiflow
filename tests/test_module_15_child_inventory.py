@@ -237,7 +237,8 @@ def test_resource_sender_same_transaction_and_v3_zero_coverage(original):
     assert not prior_senders_exited(journal,run_id='run',prior_attempt=1,bounds=service._bounds)
 
 
-def test_actual_m08_guardian_birth_ack_and_subtree_exit_use_original_m15(original,tmp_path,monkeypatch):
+@pytest.mark.parametrize('lost_birth_ack', [False, True])
+def test_actual_m08_guardian_birth_ack_and_subtree_exit_use_original_m15(original,tmp_path,monkeypatch,lost_birth_ack):
     """Real 08 provider/evidence and 15 transactions; only transport is direct."""
     import asyncio, os, sys, time
     from contextlib import contextmanager
@@ -278,6 +279,8 @@ def test_actual_m08_guardian_birth_ack_and_subtree_exit_use_original_m15(origina
                                                 intent_id=intent_id,occurrence_id=occurrence_id)
         def child_process_birth(self,*,intent_id,birth):
             assert not marker.exists()
+            if lost_birth_ack:
+                raise TimeoutError('original durable birth ACK unknown')
             raw=contract.encode_child_process_fact(birth,bounds=service._bounds)
             reply=service.child_process_birth(event(service,work,'child_process_birth',intent_id,birth=raw),
                                                intent_id=intent_id,birth=birth)
@@ -301,6 +304,16 @@ def test_actual_m08_guardian_birth_ack_and_subtree_exit_use_original_m15(origina
     async def execute():
         control=_OwnedProcessControl(constants={},occurrence_id=OCC,check=service._check_model_admission,
             assignment=assignment,journal=OriginalJournal(),file_slots=files,control_memory=memory)
+        if lost_birth_ack:
+            with pytest.raises(TimeoutError,match='birth ACK unknown'):
+                await control.spawn_ipc([sys.executable,'-B','-c',
+                    'import pathlib; pathlib.Path(__import__(\"sys\").argv[1]).touch()',str(marker)],
+                    cwd=str(tmp_path),env=dict(os.environ),shutdown_timeout_s=2,limit=64,deadline=time.monotonic()+5)
+            await control.close(None,shutdown_timeout_s=2)
+            member=page(service,journal)['members'][0]
+            assert member['birth'] is None and member['exit_proof']['kind']=='tree_exited'
+            assert not marker.exists() and holds==dict(files=0,memory=0)
+            return
         handle=await control.spawn_ipc([sys.executable,'-B','-c',
             'import sys,pathlib; pathlib.Path(sys.argv[1]).touch(); print(sys.stdin.readline().strip(),flush=True)',str(marker)],
             cwd=str(tmp_path),env=dict(os.environ),shutdown_timeout_s=2,limit=64,deadline=time.monotonic()+5)

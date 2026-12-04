@@ -14,13 +14,12 @@ def test_actual_write_ack_projects_original_scope_effect_without_target_io(tmp_p
     import pyarrow as pa
     import lance
     from demiflow import data
-    from demiflow.execution.pipeline.run_context import RunContext
-    from demiflow.execution.pipeline.local_kernel import local_execution
+    from demiflow.execution.pipeline.run_context import RunContext, ExecutionConfig
     from demiflow.lance.model import LanceWriteSpec
     target = LanceWriteSpec(str(tmp_path / 'rows.lance'), mode='create', commit_scope=scope_kind,
                            schema=pa.schema([('id', pa.int64())]))
-    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 512*1024**2}) as run, local_execution(
-            workers=3, worker_mode='thread', batch_rows=2, memory_bytes=512*1024**2):
+    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 512*1024**2}, execution=ExecutionConfig(
+            workers=3, worker_mode='thread', batch_rows=2, memory_bytes=512*1024**2)) as run:
         result = data.range(5).write(target, mode='create').run()
         occurrence, = result.write_receipts
         receipt = result.write_receipts[occurrence]
