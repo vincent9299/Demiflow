@@ -122,7 +122,14 @@ class SealReadBudget:
 
     def read_json(self, store, ref, *, media_type, max_bytes):
         raw = self.read_bytes(store, ref, media_type=media_type, max_bytes=max_bytes)
-        _scan_depth(raw, self.bounds.max_depth)
+        # A program manifest is an original recovery document, not a runtime
+        # wire frame. Its identity already has the recovery contract's depth
+        # 32/node 65536 limits (document starts at depth zero). Applying the
+        # graph/wire depth here rejects ordinary original callable identities.
+        # Keep that original format limit; do not replace or enlarge Bounds.
+        program = media_type in ('application/x-demiflow-program-v4',
+                                 'application/x-demiflow-program-v3')
+        _scan_depth(raw, 33 if program else self.bounds.max_depth)
         hooks = 72 * raw.count(b':') + 64 * raw.count(b'{')
         self.check(raw_workspace(raw, typed=False) + hooks)
         try:
@@ -131,6 +138,10 @@ class SealReadBudget:
         except (ValueError, UnicodeError) as exc:
             raise DataflowError('CORRUPT_ARTIFACT', 'Sealed artifact is not strict JSON') from exc
         self.check(len(raw) + self.measure(value))
-        _measure_document(value, self.bounds)
+        if program:
+            from demiflow.execution.contracts.recovery_contract import document
+            document(value, min(max_bytes, self.bounds.max_control_bytes))
+        else:
+            _measure_document(value, self.bounds)
         self.check()
         return value

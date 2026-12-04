@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from functools import partial
 import json
+import time
 
 from demiflow.execution.contracts.dataflow import ProgramDeclaration
 from demiflow.execution.contracts.recovery_contract import identity
@@ -33,4 +34,6 @@ def stage_callable(spec, *, store, bounds):
 def worker_loader(fixture, spec):
     ref, manifest = stage_callable(spec, store=fixture.store, bounds=fixture.bounds)
     return partial(verify_dataflow_program, ref, expected_pin=manifest['code_identity'],
-                   store=fixture.store, bounds=fixture.bounds)
+                   store=fixture.store, bounds=fixture.bounds,
+                   loading_bytes=fixture.bounds.max_resident_bytes,
+                   deadline=time.monotonic() + fixture.bounds.timeout_ms / 1000)

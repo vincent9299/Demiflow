@@ -174,6 +174,6 @@ def load_private_payload(store, ref, *, loading_bytes, deadline, proof, source_p
     buffer = bytearray(ref.size_bytes)
     store.read_into(ref, buffer)
     check_window(loading_bytes, deadline)
-    return decode(bytes(buffer), loading_bytes=loading_bytes - 3 * ref.size_bytes, deadline=deadline,
+    return decode(buffer, loading_bytes=loading_bytes - 3 * ref.size_bytes, deadline=deadline,
                   retained_bytes=proof['retained_bytes'], decode_peak_bytes=proof['decode_peak_bytes'], source_paths=source_paths, expected_pin=expected_pin, occurrence_id=occurrence_id,
                     shared_members=shared_members, identities_out=identities_out)

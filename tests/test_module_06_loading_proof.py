@@ -356,7 +356,7 @@ def test_public_loader_exact_window_and_original_stage_order(env):
     from test_runtime_v3_c import make
     from demiflow.execution.seal import plan as seal
     from demiflow.execution.seal.loading import program_retained_bound
-    from demiflow.execution.contracts.record_codec import json_metadata_memory_bound
+    from demiflow.execution.contracts.control_memory import json_memory
     bounds = current_program_bounds(env.action)
     graph = seal.stage_dataflow_programs(compile_programs(env.action, bounds=bounds),
         action=env.action, store=env.store, bounds=bounds)
@@ -368,7 +368,7 @@ def test_public_loader_exact_window_and_original_stage_order(env):
     kept, retained = [], 0
     for fact in graph.program_loads.values():
         manifest = seal._read_json(env.store, fact.manifest_ref, max_bytes=bounds.max_control_bytes, media_type=seal.PROGRAM_MEDIA)
-        exact = (4096 + 4 * fact.manifest_ref.size_bytes + 3 * json_metadata_memory_bound(fact.manifest_ref.size_bytes)
+        exact = (4096 + 4 * fact.manifest_ref.size_bytes + 3 * json_memory(manifest, maximum=2**63-1)
                  + fact.decode_peak_bytes + 3 * fact.payload_ref.size_bytes)
         with pytest.raises(DataflowError) as failure:
             seal.verify_dataflow_program(fact.manifest_ref, expected_pin=manifest['code_identity'],
@@ -395,3 +395,155 @@ def test_shared_function_globals_and_large_unused_slots_are_preserved():
     assert result[1]() == 1 and result[0]() == 1 and result[1]() == 2
     assert len(result[2]) == 20 and len(type(result[2][0]).__slots__) == 200
     assert retained >= sum(type(value).__basicsize__ for value in result[2])
+
+
+def test_private_large_unicode_preserves_original_single_buffer_peak(tmp_path):
+    import tracemalloc
+    from test_runtime_v3_artifact_accounting import store_fixture
+    from demiflow.execution.seal.program_pickle import load_private_payload
+    value = 'a' * (4 << 20)
+    raw, retained, peak = codec.encode(value, maximum=2**31)
+    proof = dict(decoder_profile=codec.PROFILE, retained_bytes=retained, decode_peak_bytes=peak)
+    with store_fixture(tmp_path, ceiling=8 << 20) as (_, store, _):
+        ref = store.put([raw], max_bytes=len(raw), media_type='application/octet-stream')
+        tracemalloc.start()
+        try:
+            loaded = load_private_payload(store, ref, loading_bytes=3*len(raw)+peak,
+                                           deadline=time.monotonic()+30, proof=proof)
+            _, measured_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+    assert loaded == value
+    assert measured_peak < len(raw) * 2.5
+
+
+def test_captured_business_module_keeps_globals_and_verified_file_location(tmp_path):
+    import types
+    original = types.ModuleType('passive_business')
+    original.__file__ = '/original/project/rules.py'
+    exec('counter=0\ndef change():\n global counter\n counter+=1\ndef location(): return __file__\n', original.__dict__)
+    raw, retained, peak = codec.encode(original, maximum=32 * 1024**2)
+    mounted = tmp_path / 'mounted-rules.py'
+    loaded = codec.decode(raw, loading_bytes=peak, deadline=time.monotonic()+30,
+                         retained_bytes=retained, decode_peak_bytes=peak,
+                         source_paths={'passive_business': mounted})
+    assert loaded.change.__globals__ is loaded.__dict__
+    loaded.change()
+    assert loaded.counter == 1
+    assert loaded.location() == loaded.__file__ == str(mounted)
+    assert original.counter == 0 and original.__file__ == '/original/project/rules.py'
+
+
+def test_runtime_annotations_preserve_union_generic_alias_and_none_type():
+    from typing import Any
+    namespace = {'Any': Any}
+    exec('def transform(value: str | None, rows: list[dict[str, Any]], pair: tuple[int, ...]) -> type(None):\n return value or "empty"\n', namespace)
+    original = namespace['transform']
+    raw, retained, peak = codec.encode(original, maximum=32 * 1024**2)
+    loaded = codec.decode(raw, loading_bytes=peak, deadline=time.monotonic()+30,
+                         retained_bytes=retained, decode_peak_bytes=peak)
+    assert loaded.__annotations__ == original.__annotations__
+    assert loaded(None, [], ()) == 'empty'
+    calls = []
+    class ActiveMeta(type):
+        def __hash__(self):
+            calls.append('hash')
+            return 1
+    class Active(metaclass=ActiveMeta):
+        pass
+    with pytest.raises(DataflowError, match='unproved'):
+        codec.encode(list[Active], maximum=32 * 1024**2)
+    assert calls == []
+
+
+def test_noquota_request_client_real_staging_and_loading_remain_passive(env, monkeypatch):
+    from demiflow import RequestClient
+    from test_request_client_resource import fetch
+    from test_runtime_v3_d import compile_programs, current_program_bounds
+    from test_runtime_v3_c import make
+    from demiflow.execution.seal import plan as seal
+    bounds = current_program_bounds(env.action)
+    client = RequestClient('policy')
+    declaration = CallableSpec.create(fetch, fn_kwargs={'client': client})
+    compiled = compile_programs(env.action, specs=(declaration,), bounds=bounds)
+    def forbidden(*a, **kw):
+        pytest.fail('loading invoked a request client constructor/reducer')
+    monkeypatch.setattr(RequestClient, '__reduce__', forbidden)
+    monkeypatch.setattr(RequestClient, '__init__', forbidden)
+    graph = seal.stage_dataflow_programs(compiled, action=env.action, store=env.store, bounds=bounds)
+    constants = seal.resolve_execution_constants(graph, action=env.action, store=env.store, bounds=bounds)
+    stages = (make('StageSpec', occurrences=tuple(n.occurrence_id for n in graph.nodes)),)
+    proof = seal.program_loading_bound(graph, stages, constants_ref=constants, bounds=bounds)
+    assert proof is not None
+    node, = (n for n in graph.nodes if n.kind == 'transform')
+    manifest = seal._read_json(env.store, node.program_ref, media_type=seal.PROGRAM_MEDIA, max_bytes=bounds.max_control_bytes)
+    loaded = seal.verify_dataflow_program(node.program_ref, expected_pin=manifest['code_identity'],
+        store=env.store, bounds=bounds, loading_bytes=proof['loading_bytes'], deadline=time.monotonic()+30)
+    rebuilt = loaded.value.call_kwargs['client']
+    assert type(rebuilt) is RequestClient and rebuilt.policy_ref == 'policy' and rebuilt._runtime is None
+    with pytest.raises(DataflowError, match='current work'):
+        rebuilt.stream('GET', 'https://example.invalid')
+    client._runtime = object()
+    with pytest.raises(DataflowError, match='bound request client'):
+        codec.encode(client, maximum=32 * 1024**2)
+
+
+def test_program_reader_keeps_original_recovery_depth_limit(env):
+    import json
+    from demiflow.execution.seal.read_budget import SealReadBudget
+    from demiflow.execution.seal import plan as seal
+    from test_runtime_v3_d import make_bounds
+    bounds = make_bounds()
+    assert bounds.max_depth == 8
+    nested = None
+    for _ in range(34):
+        nested = [nested]
+    raw = json.dumps({'code_identity': nested}).encode()
+    ref = env.store.put([raw], max_bytes=len(raw), media_type=seal.PROGRAM_MEDIA)
+    with pytest.raises(DataflowError, match='depth budget'):
+        SealReadBudget(bounds, deadline=time.monotonic()+30).read_json(env.store, ref,
+            media_type=seal.PROGRAM_MEDIA, max_bytes=bounds.max_control_bytes)
+
+
+@pytest.mark.parametrize('opaque', [False, True], ids=['function-slots', 'sealed-private-class'])
+def test_original_large_private_declaration_loads_in_original_small_bounds(env, opaque):
+    # Isolate the real 06 boundary from lane K's unmigrated work-binding
+    # fixture. Preserve D's original data, checkpoint and resident budgets.
+    from test_runtime_v3_d import compile_programs, make_bounds
+    from demiflow.execution.seal import plan as seal
+    bounds = replace(make_bounds(), max_state_bytes=9661)
+    lookup = 'x' * (128 * 1024)
+    count = [0]
+    def lookup_row(row):
+        count[0] += 1
+        return {'count': count[0], 'size': len(lookup)}
+    class Lookup:
+        def __init__(self, lookup):
+            self.size, self.count = len(lookup), 0
+        def __call__(self, row):
+            self.count += 1
+            return {'count': self.count, 'size': self.size}
+    declaration = CallableSpec.create(Lookup, fn_constructor_args=[lookup]) if opaque else CallableSpec.create(lookup_row)
+    graph = seal.stage_dataflow_programs(compile_programs(env.action, specs=(declaration,), bounds=bounds, batch_rows=2),
+        action=env.action, store=env.store, bounds=bounds)
+    node, = (n for n in graph.nodes if n.kind == 'transform')
+    fact = graph.program_loads[node.occurrence_id]
+    assert fact.payload_ref.size_bytes > bounds.max_state_bytes
+    manifest = seal._read_json(env.store, node.program_ref, media_type=seal.PROGRAM_MEDIA, max_bytes=bounds.max_control_bytes)
+    loaded = seal.verify_dataflow_program(node.program_ref, expected_pin=manifest['code_identity'],
+        store=env.store, bounds=bounds, loading_bytes=bounds.max_resident_bytes, deadline=time.monotonic()+30)
+    first = loaded.value.instantiate()
+    other = loaded.load_private().instantiate()
+    assert [first({}), first({}), other({})] == [{'count': n, 'size': len(lookup)} for n in (1, 2, 1)]
+    assert bounds.max_depth == 8 and bounds.max_resident_bytes == 1 << 24
+
+
+def test_original_f7_process_fixture_is_a_passive_supported_function(tmp_path):
+    from pathlib import Path
+    from test_code_pin_serialization import _crash_hook
+    hook, marker = _crash_hook(tmp_path)
+    raw, retained, peak = codec.encode(hook, maximum=32 * 1024**2)
+    loaded = codec.decode(raw, loading_bytes=peak, deadline=time.monotonic()+30,
+                         retained_bytes=retained, decode_peak_bytes=peak)
+    assert loaded.__globals__['kill_owned_worker'].__globals__['Path'] is Path
+    assert not marker.exists()  # The crash fixture was never activated.

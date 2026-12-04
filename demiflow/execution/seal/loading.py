@@ -11,13 +11,20 @@ from .program_codec import PROFILE, LIVE_PROFILE
 
 def identity_workspace(code_identity, sources):
     """Bound closed identity copies and source authentication before validation."""
+    from demiflow.execution.contracts.control_memory import json_memory
     encoded = len(document(code_identity))
     # Compare the original manifest pin to the pin in the authenticated passive
     # payload. Reuse that sealed dependency closure; do not rediscover imports
     # or invoke source/sink identity callbacks while loading. Source validation
     # streams bytes; its last input chunk and one 64KiB file chunk may coexist.
-    return 3 * json_metadata_memory_bound(encoded) + 4 * encoded + 4096 + max(
-        (2 * ref.size_bytes + 131072 for ref in sources.values()), default=0)
+    return 3 * json_memory(code_identity, maximum=2**63-1) + 4 * encoded + 4096 + max(
+        (max(2 * ref.size_bytes + 131072, 1024**2) for ref in sources.values()), default=0)
+
+
+def manifest_workspace(ref, manifest):
+    """Bound the actual authenticated JSON shape, retaining all identity roots."""
+    from demiflow.execution.contracts.control_memory import json_memory
+    return 4096 + 4 * ref.size_bytes + 3 * json_memory(manifest, maximum=2**63-1)
 
 
 def source_refs(manifest):

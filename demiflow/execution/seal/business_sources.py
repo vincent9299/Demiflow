@@ -644,17 +644,30 @@ def _bytecode_import_names(function):
             level, fromlist = fromlist, instruction.argval if instruction.opname in ('LOAD_CONST', 'LOAD_SMALL_INT') else None
 
 
-def _file_import_chain(name, roots, *, require_origin=False):
+def _file_import_chain(name, roots, *, require_origin=False, workspace_bytes=None, deadline=None):
     """Follow Python file/package precedence without invoking import hooks."""
     from importlib.machinery import EXTENSION_SUFFIXES
     parts = name.split('.')
     if parts[0] == 'demiflow' or parts[0] in sys.stdlib_module_names:
         return
     for index, part in enumerate(parts):
+        if deadline is not None:
+            from time import monotonic
+            if monotonic() >= deadline:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Source lookup exceeded original deadline')
+        root_bytes = (sum(512 * (len(str(root)) + len(name)) + 4096 for root in roots)
+                      if workspace_bytes is not None and isinstance(roots, (list, tuple)) else 0)
+        namespace_bytes = 0
         if not part.isidentifier():
             return
         namespaces = []
         for root in roots:
+            if workspace_bytes is not None:
+                temporary = 512 * (len(str(root)) + len(name)) + 4096
+                if root_bytes + namespace_bytes + temporary > workspace_bytes:
+                    raise DataflowError('RESOURCE_INFEASIBLE', 'Source lookup exceeds its original workspace')
+            if deadline is not None and monotonic() >= deadline:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Source lookup exceeded original deadline')
             stem = root / part
             directory = stem.is_dir()
             bases = (stem / '__init__', stem) if directory else (stem,)
@@ -664,6 +677,8 @@ def _file_import_chain(name, roots, *, require_origin=False):
             if file is None:
                 if directory:
                     namespaces.append(stem)
+                    if workspace_bytes is not None:
+                        namespace_bytes += temporary
                 continue
             source = _business_source_path(file, file)
             if source is None:

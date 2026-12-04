@@ -587,7 +587,7 @@ def _program_material_refs(manifest):
                 or loading['payload_ref'] != manifest.get('payload_ref')
                 or loading['source_refs'] != expected_sources
                 or loading['shared_owner'] != manifest.get('shared_actor', {}).get('owner')):
-            raise DataflowError('CORRUPT_ARTIFACT', 'Loading projection changes original program materials')
+            raise DataflowError('INVALID_CONTRACT', 'Loading projection changes original program materials')
         if loading['decoder_profile'] is None:
             if loading['retained_bytes'] is not None or loading['decode_peak_bytes'] is not None:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Unknown loading profile cannot claim a byte bound')
@@ -611,7 +611,13 @@ def sealed_material_refs(value, *, media_type, bounds):
     from demiflow.execution.contracts.dataflow import _ident, _sha256
     from demiflow.execution.contracts.dataflow_codec import _check_bounds, _measure_document
     _check_bounds(bounds)
-    _measure_document(value, bounds)
+    if media_type in (PROGRAM_MEDIA, LEGACY_PROGRAM_MEDIA):
+        # Preserve the original recovery document's structural contract, not
+        # the distinct graph/wire carrier depth. Resident/byte admission stays
+        # in the caller's original SealReadBudget.
+        document(value, bounds.max_control_bytes)
+    else:
+        _measure_document(value, bounds)
     if type(value) is not dict:
         raise DataflowError('CORRUPT_ARTIFACT', 'Sealed material carrier must be an object')
     if media_type in (PROGRAM_MEDIA, LEGACY_PROGRAM_MEDIA):
@@ -692,17 +698,17 @@ def verify_dataflow_program(ref: ArtifactRef, *, expected_pin, store, bounds: Bo
     read_budget = SealReadBudget(replace(bounds, max_resident_bytes=min(bounds.max_resident_bytes, loading_bytes)), deadline=deadline)
     manifest = read_budget.read_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=PROGRAM_MEDIA)
     if identity(manifest.get('code_identity')) != identity(expected_pin):
-        raise DataflowError('CODE_MISMATCH', 'Program code pin differs from the sealed expectation')
+        raise DataflowError('INVALID_CONTRACT', 'Program code pin differs from the sealed expectation')
     sealed_material_refs(manifest, media_type=PROGRAM_MEDIA, bounds=bounds)
     facts = facts_from_manifest(ref, manifest, bounds=bounds)
     if facts.decoder_profile != (LIVE_PROFILE if facts.mode == 'thread_live' else PROFILE):
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Program has no supported bounded decoder profile')
-    from demiflow.execution.contracts.record_codec import json_metadata_memory_bound
-    manifest_workspace = 4096 + 4 * ref.size_bytes + 3 * json_metadata_memory_bound(ref.size_bytes)
-    read_budget.check(manifest_workspace + facts.decode_peak_bytes)
+    from .loading import manifest_workspace
+    manifest_bytes = manifest_workspace(ref, manifest)
+    read_budget.check(manifest_bytes + facts.decode_peak_bytes)
     proof = dict(manifest['loading'])
     proof['decode_peak_bytes'] -= identity_workspace(manifest['code_identity'], facts.source_refs)
-    check_window(loading_bytes, deadline, required=manifest_workspace + facts.decode_peak_bytes + (0 if facts.payload_ref is None else 3 * facts.payload_ref.size_bytes))
+    check_window(loading_bytes, deadline, required=manifest_bytes + facts.decode_peak_bytes + (0 if facts.payload_ref is None else 3 * facts.payload_ref.size_bytes))
     kind, code_identity = manifest['kind'], manifest['code_identity']
     shared_sources = manifest.get('shared_sources')
     mounted = {}
@@ -731,9 +737,16 @@ def verify_dataflow_program(ref: ArtifactRef, *, expected_pin, store, bounds: Bo
         path = path or mounted.get(name)
         if path is None:
             from .business_sources import _file_import_chain, _relative_member
-            roots = [Path(entry).absolute() for entry in sys.path if type(entry) is str]
+            def roots():
+                for entry in sys.path:
+                    if type(entry) is not str:
+                        continue
+                    check_window(loading_bytes, deadline)
+                    if 512 * (len(entry) + len(name)) + 4096 > 1024**2:
+                        raise DataflowError('RESOURCE_INFEASIBLE', 'Source lookup path exceeds original workspace')
+                    yield Path(entry).absolute()
             package, separator, member = name.partition(':')
-            path = next((file for candidate, file in _file_import_chain(package, roots, require_origin=True)
+            path = next((file for candidate, file in _file_import_chain(package, roots(), require_origin=True, workspace_bytes=1024**2, deadline=deadline)
                          if candidate == package), None)
             if path is not None and separator:
                 path = path.parent / _relative_member(member)
@@ -781,7 +794,12 @@ def verify_dataflow_program(ref: ArtifactRef, *, expected_pin, store, bounds: Bo
                                              'available_bytes': bounds.max_resident_bytes})
             try:
                 if private:
-                    return load_private_payload(store, payload_ref, loading_bytes=loading_bytes, deadline=deadline, proof=proof, source_paths=source_paths,
+                    # The original program and manifest still have owners
+                    # while its private copy is being reconstructed.
+                    remaining = loading_bytes - manifest_bytes - facts.retained_bytes
+                    check_window(loading_bytes, deadline, required=manifest_bytes + facts.retained_bytes
+                                 + 3 * payload_ref.size_bytes + proof['decode_peak_bytes'])
+                    return load_private_payload(store, payload_ref, loading_bytes=remaining, deadline=deadline, proof=proof, source_paths=source_paths,
                         expected_pin=code_identity, occurrence_id=occurrence, shared_members=shared_members, identities_out=loaded_identities)
                 return load_payload(read_sealed_chunks(store, payload_ref, media_type=PAYLOAD_MEDIA),
                                     store=store, payload_ref=payload_ref, bounds=bounds, loading_bytes=loading_bytes, deadline=deadline, proof=proof, source_paths=source_paths,

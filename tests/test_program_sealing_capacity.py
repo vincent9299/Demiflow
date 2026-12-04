@@ -2,6 +2,7 @@
 from dataclasses import replace
 
 import cloudpickle
+import time
 import pytest
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -41,11 +42,14 @@ def test_program_staging_counts_both_physical_copies_and_bounds_io(tmp_path, mon
 
         monkeypatch.setattr(KernelScratch, 'append', observed_append)
         monkeypatch.setattr(port, 'artifact', observed_artifact)
-        ref = program_pickle.stage_payload(payload, store=store, media_type='application/x-program', bounds=bounds)
+        proof = {}
+        ref = program_pickle.stage_payload(payload, store=store, media_type='application/x-program', bounds=bounds, proof=proof)
         assert writes and max(writes) <= 8192 and sum(writes) == ref.size_bytes
         assert coexistence and max(total for total, _ in coexistence) >= 2 * ref.size_bytes
         assert consumed(run) == ref.size_bytes
-        assert cloudpickle.loads(b''.join(store.read(ref, max_bytes=ref.size_bytes))) == payload
+        assert program_pickle.load_private_payload(store, ref,
+            loading_bytes=store._bounds.max_resident_bytes,
+            deadline=time.monotonic() + store._bounds.timeout_ms / 1000, proof=proof) == payload
         assert store.open_file_slots == original_files
         assert not list((store.root / store.store_id / 'staging').iterdir())
 
@@ -212,6 +216,8 @@ def test_passive_program_requirement_verifies_manifest_without_executing_payload
         pin = {'source': 'sealed-test-program'}
         manifest = dict(schema=plan.PROGRAM_SCHEMA, kind='callable', occurrence_id=identity('original'),
             code_identity=pin, payload_ref=artifact_reference_fields(payload))
+        from demiflow.execution.seal.loading import manifest_loading
+        manifest['loading'] = manifest_loading(manifest, {})
         if fault == 'kind': manifest['kind'] = 'unknown'
         if fault == 'occurrence': manifest['occurrence_id'] = 'foreign'
         if fault == 'media': manifest['payload_ref']['media_type'] = 'application/unknown'

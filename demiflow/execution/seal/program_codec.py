@@ -16,7 +16,8 @@ import pickletools
 import sys
 import time
 import types
-from pathlib import PurePath
+import typing
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath, PosixPath, WindowsPath
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 # Fixed engine declarations initialize with the decoder module, just like its
@@ -30,9 +31,10 @@ from demiflow.data import sources as _source_nodes
 from demiflow.data import training as _training_declarations
 from demiflow.execution.sources import literal_source as _literal_declarations
 from demiflow.lance import model as _write_declarations
+from demiflow.operators.request_client import RequestClient as _RequestClient
 
-PROFILE = 'demiflow.program.recipe.cpython311.64.arrow25.v1'
-LIVE_PROFILE = 'demiflow.program.live.cpython311.64.arrow25.v1'
+PROFILE = 'demiflow.program.recipe.cpython311.64.arrow25.v2'
+LIVE_PROFILE = 'demiflow.program.live.cpython311.64.arrow25.v2'
 SCHEMA = 'demiflow.program_recipe.v1'
 _CODE = ('co_argcount', 'co_posonlyargcount', 'co_kwonlyargcount', 'co_nlocals',
          'co_stacksize', 'co_flags', 'co_code', 'co_consts', 'co_names',
@@ -44,6 +46,24 @@ _OPS = frozenset(('PROTO FRAME STOP MARK NONE NEWTRUE NEWFALSE BININT BININT1 '
     'EMPTY_LIST APPEND APPENDS EMPTY_DICT SETITEM SETITEMS EMPTY_SET ADDITEMS '
     'FROZENSET MEMOIZE BINGET LONG_BINGET').split())
 _ATOMS = (type(None), bool, int, float, str, bytes)
+_TYPE_CONSTANTS = {'NoneType': type(None), 'EllipsisType': type(Ellipsis),
+                   'NotImplementedType': type(NotImplemented), 'Any': typing.Any,
+                   **{'pathlib.' + value.__name__: value for value in
+                      (Path, PurePath, PurePosixPath, PureWindowsPath, PosixPath, WindowsPath)}}
+
+
+def _annotation(value):
+    """Check operands before stdlib union equality/hash can call user hooks."""
+    if value is typing.Any or type(value) is type:
+        return value
+    if type(value) in (types.UnionType, types.GenericAlias):
+        if type(value) is types.GenericAlias:
+            _annotation(value.__origin__)
+        for item in value.__args__:
+            if item is not Ellipsis:
+                _annotation(item)
+        return value
+    _fail('Annotation requires an unproved metaclass or hash callback')
 
 
 def _fail(message, code='UNSUPPORTED_CAPABILITY'):
@@ -218,6 +238,12 @@ def recipe(value, *, maximum, allow_live=False):
             record = ('atom', value)
         elif value is Ellipsis:
             record = ('ellipsis',)
+        elif any(value is item for item in _TYPE_CONSTANTS.values()):
+            record = ('type_constant', next(name for name, item in _TYPE_CONSTANTS.items() if value is item))
+        elif kind in (types.UnionType, types.GenericAlias):
+            _annotation(value)
+            record = (('union', child(value.__args__)) if kind is types.UnionType else
+                      ('generic_alias', child(value.__origin__), child(value.__args__)))
         elif kind in (list, tuple, set, frozenset):
             size += 512 * len(value)
             if size > maximum:
@@ -241,6 +267,7 @@ def recipe(value, *, maximum, allow_live=False):
                     if type(const) is types.CodeType:
                         globals_used(const)
             globals_used(value.__code__)
+            globals_used = None  # Release the recursive helper and its frame.
             group = id(value.__globals__)
             if group not in namespaces:
                 namespace = {}
@@ -293,14 +320,30 @@ def recipe(value, *, maximum, allow_live=False):
             elif value.__name__.startswith('demiflow.'):
                 record = ('module_reference', value.__name__)
             else:
-                namespace = {k: v for k, v in vars(value).items() if not k.startswith('__')}
-                record = ('module', value.__name__, child(namespace))
+                group = id(vars(value))
+                if group not in namespaces:
+                    namespace = {}
+                    namespaces[group] = (namespace, child(namespace))
+                namespace, namespace_index = namespaces[group]
+                for name, item in vars(value).items():
+                    if name not in namespace and (not name.startswith('__') or
+                            name in ('__name__', '__package__', '__file__', '__path__')):
+                        namespace[name] = item
+                        nodes[namespace_index][1].append((child(name), child(item)))
+                record = ('module', value.__name__, namespace_index)
         elif isinstance(value, PurePath):
             record = ('path', str(value))
         elif kind is bytearray:
             record = ('bytearray', bytes(value))
         elif kind is range:
             record = ('range', value.start, value.stop, value.step)
+        elif kind is _RequestClient:
+            if value._runtime is not None:
+                _fail('A bound request client cannot become a program declaration', 'INVALID_CONTRACT')
+            # This platform declaration has a reducer for ordinary pickle.
+            # Copy only its passive policy, never invoke that reducer or carry
+            # a live resource binding into the loading phase.
+            record = ('request_client', value._policy_ref)
         elif (arrow := _arrow_record(value, child)) is not None:
             record = arrow
         else:
@@ -312,6 +355,7 @@ def recipe(value, *, maximum, allow_live=False):
         return index
 
     root = add(value)
+    add = None  # Do not leave a recursive closure retaining the whole recipe.
     return (SCHEMA, root, nodes)
 
 
@@ -337,17 +381,37 @@ def _primitive(raw, *, maximum):
     # closed producer uses dense MEMOIZE only (no attacker-sized PUT index).
     if 4096 + 16 * len(raw) > maximum:
         _fail('Program recipe parsing exceeds its original window', 'RESOURCE_INFEASIBLE')
-    memo = count = 0
-    for op, arg, _position in pickletools.genops(raw):
+    memo = count = position = 0
+    view = memoryview(raw)
+    while position < len(view):
+        info = pickletools.code2op.get(chr(view[position]))
+        position += 1
         count += 1
-        if op.name not in _OPS or op.name == 'PROTO' and arg != 4:
+        if info is None or info.name not in _OPS:
             _fail('Program payload is not the closed passive recipe format')
-        if op.name in ('BINGET', 'LONG_BINGET') and not 0 <= arg < memo:
+        width = None if info.arg is None else info.arg.n
+        argument = None
+        if width is not None:
+            prefix = width if width >= 0 else {-2: 1, -3: 4, -4: 4, -5: 8}[width]
+            if position + prefix > len(view):
+                _fail('Truncated program opcode header', 'CORRUPT_ARTIFACT')
+            argument = int.from_bytes(view[position:position + prefix], 'little')
+            position += prefix
+            if width < 0:
+                position += argument
+                if position > len(view):
+                    _fail('Program literal exceeds its authenticated extent', 'CORRUPT_ARTIFACT')
+        if info.name == 'PROTO' and argument != 4:
+            _fail('Program payload is not the closed passive recipe format')
+        if info.name in ('BINGET', 'LONG_BINGET') and not 0 <= argument < memo:
             _fail('Program recipe memo reference is invalid', 'CORRUPT_ARTIFACT')
-        if op.name == 'MEMOIZE':
+        if info.name == 'MEMOIZE':
             memo += 1
-        if op.name == 'FRAME' and arg > len(raw):
+        if info.name == 'FRAME' and argument > len(view) - position:
             _fail('Program recipe frame exceeds its authenticated extent', 'CORRUPT_ARTIFACT')
+        if info.name == 'STOP' and position != len(view):
+            _fail('Program has trailing bytes after its passive envelope', 'CORRUPT_ARTIFACT')
+    del view
     # Every opcode contributes at most one primitive object/container slot,
     # plus stack and memo entries. 512 covers their CPython-3.11 allocated
     # headers/table capacity, 16*N covers decoded Unicode and encoded copies.
@@ -373,16 +437,20 @@ def _analyse_document(value, *, metadata, maximum):
     nodes = value[2]
     retained = 4096
     if value[3] is not None:
-        from demiflow.execution.contracts.record_codec import json_metadata_memory_bound
+        from demiflow.execution.contracts.record_codec import raw_workspace
         if type(value[3]) is not bytes:
             _fail('Invalid original program identities', 'CORRUPT_ARTIFACT')
-        retained += json_metadata_memory_bound(len(value[3]))
+        # Scan the original identity bytes before JSON parsing, so a wide
+        # string is charged as a string, not as one object per encoded byte.
+        # Include duplicate-key hook pairs and the original encoded pin.
+        retained += raw_workspace(value[3], typed=False) + 72 * value[3].count(b':') + 64 * value[3].count(b'{')
     arities = {'atom': 2, 'ellipsis': 1, 'list': 2, 'tuple': 2, 'set': 2,
         'frozenset': 2, 'dict': 2, 'mapping': 2, 'code': 2, 'reference': 3,
         'function': 10, 'cell': 2, 'class': 6, 'staticmethod': 2, 'classmethod': 2,
         'property': 5, 'partial': 5, 'method': 3, 'module': 3,
         'module_reference': 2, 'path': 2, 'bytearray': 2, 'range': 4, 'object': 4,
-        'enum': 3, 'live_resource': 2, 'arrow_schema': 3, 'arrow_field': 5, 'arrow_type': 3}
+        'enum': 3, 'live_resource': 2, 'arrow_schema': 3, 'arrow_field': 5, 'arrow_type': 3,
+        'type_constant': 2, 'union': 2, 'generic_alias': 3, 'request_client': 2}
     if len(nodes) > 100000:
         _fail('Program recipe exceeds its structural limit', 'CORRUPT_ARTIFACT')
     layouts, visiting = {}, set()
@@ -447,6 +515,11 @@ def _analyse_document(value, *, metadata, maximum):
             retained += layout(record[1])[1] + 128 * len(entries(record[2]))
         elif tag == 'function':
             retained += 128 * len(entries(record[8]))
+        elif tag in ('union', 'generic_alias'):
+            # Union construction copies/deduplicates argument vectors. Every
+            # intermediate vector is bounded by the same original arguments.
+            retained += 1024 * len(entries(record[-1]))
+            layout_workspace = max(layout_workspace, 1024 * len(entries(record[-1])))
         elif tag in ('arrow_schema', 'arrow_field', 'arrow_type'):
             # C++ schema/struct vectors and metadata are copied per owner,
             # even when several recipe instructions share one input list/map.
@@ -475,7 +548,11 @@ def _analyse_document(value, *, metadata, maximum):
                 retained += (field.bit_length() + 7) // 8 * 4
         if retained + metadata + layout_workspace > maximum:
             _fail('Program reconstruction exceeds its original window', 'RESOURCE_INFEASIBLE')
-    return retained, retained + metadata + layout_workspace
+    result = retained, retained + metadata + layout_workspace
+    # Recursive local functions otherwise form a GC cycle that retains the
+    # parsed body into the next decode pass. Release it synchronously.
+    layout = record_at = entries = atom = None
+    return result
 
 
 def decode(raw, *, loading_bytes, deadline, retained_bytes, decode_peak_bytes, source_paths=None,
@@ -502,12 +579,22 @@ def decode(raw, *, loading_bytes, deadline, retained_bytes, decode_peak_bytes, s
         if identities_out is not None:
             identities_out.update(identities)
     values, active, pending = {}, set(), []
+    module_namespaces = {}
+    for index, record in enumerate(nodes):
+        if record[0] == 'module':
+            namespace = record[2]
+            if namespace in module_namespaces:
+                _fail('Two module owners share an invalid namespace', 'CORRUPT_ARTIFACT')
+            module_namespaces[namespace] = index
 
     def get(index):
         check_window(loading_bytes, deadline)
         if type(index) is not int or not 0 <= index < len(nodes):
             _fail('Invalid program object reference', 'CORRUPT_ARTIFACT')
         if index in values:
+            return values[index]
+        if index in module_namespaces:
+            get(module_namespaces[index])
             return values[index]
         if index in active:
             _fail('Program contains an unsupported immutable construction cycle')
@@ -519,10 +606,38 @@ def decode(raw, *, loading_bytes, deadline, retained_bytes, decode_peak_bytes, s
                 _fail('Invalid passive program atom', 'CORRUPT_ARTIFACT')
         elif tag == 'ellipsis':
             result = Ellipsis
+        elif tag == 'type_constant':
+            if type(args[0]) is not str or args[0] not in _TYPE_CONSTANTS:
+                _fail('Invalid builtin annotation constant', 'CORRUPT_ARTIFACT')
+            result = _TYPE_CONSTANTS[args[0]]
+        elif tag in ('union', 'generic_alias'):
+            operands = get(args[-1])
+            if type(operands) is not tuple or not operands:
+                _fail('Invalid passive annotation operands', 'CORRUPT_ARTIFACT')
+            for operand in operands:
+                if operand is not Ellipsis:
+                    _annotation(operand)
+            if tag == 'generic_alias':
+                result = types.GenericAlias(_annotation(get(args[0])), operands)
+            else:
+                result = operands[0]
+                for operand in operands[1:]:
+                    # The explicit builtin slot cannot invoke a metaclass's
+                    # __or__ override; operands were checked before hashing.
+                    slot = types.UnionType if type(result) is types.UnionType else types.GenericAlias if type(result) is types.GenericAlias else type
+                    result = slot.__or__(result, operand)
+                    if result is NotImplemented:
+                        _fail('Unsupported passive union operand')
         elif tag in ('list', 'dict', 'set', 'cell', 'module'):
             result = {'list': list, 'dict': dict, 'set': set,
                       'cell': types.CellType, 'module': lambda: types.ModuleType(args[0])}[tag]()
             values[index] = result
+            if tag == 'module':
+                namespace = args[1]
+                if type(namespace) is not int or not 0 <= namespace < len(nodes) or nodes[namespace][0] != 'dict':
+                    _fail('Module namespace is not passive storage', 'CORRUPT_ARTIFACT')
+                values[namespace] = result.__dict__
+                pending.append((namespace, 'dict', nodes[namespace][1:]))
             pending.append((index, tag, args))
         elif tag in ('tuple', 'frozenset'):
             result = (tuple if tag == 'tuple' else frozenset)(
@@ -656,6 +771,14 @@ def decode(raw, *, loading_bytes, deadline, retained_bytes, decode_peak_bytes, s
             if any(type(a) is not int for a in args):
                 _fail('Invalid range instruction', 'CORRUPT_ARTIFACT')
             result = range(*args)
+        elif tag == 'request_client':
+            from demiflow.execution.contracts.request_shares import request_policy_ref_set
+            if type(args[0]) is not str:
+                _fail('Invalid passive request policy', 'CORRUPT_ARTIFACT')
+            request_policy_ref_set(args[0])
+            result = object.__new__(_RequestClient)
+            _RequestClient._policy_ref.__set__(result, args[0])
+            _RequestClient._runtime.__set__(result, None)
         else:
             _fail('Unsupported program reconstruction instruction')
         values[index] = result
@@ -681,8 +804,16 @@ def decode(raw, *, loading_bytes, deadline, retained_bytes, decode_peak_bytes, s
             value.cell_contents = get(args[0])
         elif tag == 'module':
             value.__dict__.update(get(args[1]))
+            if source_paths is not None and args[0] in source_paths:
+                value.__dict__['__file__'] = str(source_paths[args[0]])
+                if '__path__' in value.__dict__:
+                    value.__dict__['__path__'] = [str(source_paths[args[0]].parent)]
         elif tag == 'function':
             value.__globals__.update(get(args[1]))
+            if source_paths is not None and args[5] in source_paths:
+                value.__globals__['__file__'] = str(source_paths[args[5]])
+                if '__path__' in value.__globals__:
+                    value.__globals__['__path__'] = [str(source_paths[args[5]].parent)]
             value.__kwdefaults__ = get(args[3])
             value.__module__, value.__qualname__ = args[5:7]
             value.__dict__.update(get(args[7]))
@@ -706,6 +837,7 @@ def decode(raw, *, loading_bytes, deadline, retained_bytes, decode_peak_bytes, s
         elif tag == 'partial':
             value.__setstate__((get(args[0]), get(args[1]), get(args[2]), get(args[3])))
         check_window(loading_bytes, deadline)
+    get = None  # Only the returned program keeps roots, not a helper GC cycle.
     return result
 
 
