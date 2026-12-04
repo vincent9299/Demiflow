@@ -15,7 +15,7 @@ from demiflow.execution.outputs.lance_sink import LanceSink
 from demiflow.execution.outputs.object_sink import ObjectRowsSink, object_rows_for_write_scope
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.lance.model import LanceWriteSpec
-from test_write_object_commit import child, bounds_for
+from test_write_object_commit import child, owned_material_stand_in, write_scope
 from _publication_consumer_fixtures import protocol_action
 
 root, window = Path(sys.argv[1]), sys.argv[2]
@@ -29,7 +29,7 @@ def cut(name, commit_id):
         os._exit(73)
 protocol.fault_point = objects.fault_point = cut
 
-with run_scope as run:
+with owned_material_stand_in(), run_scope as run:
     with protocol_action(run) as parent:
         owner = ObjectRowsSink(parent, rows_sink=BlockSink(parent),
             object_specs={str(root / 'assets'): 4096})
@@ -43,8 +43,7 @@ with run_scope as run:
             print('PRODUCER', flush=True)
             reference = owner.objects.stage(b'owned object survives process loss')
             block = pa.Table.from_pylist([{'object': reference}])
-            sink = object_rows_for_write_scope(parent, scope, native,
-                blocks_factory=lambda bounds: iter((block,)), bounds=bounds_for(parent))
+            sink = write_scope(parent, scope, native, [reference])
             fact = coordinator.commit(1, outputs={'lance': (sink, iter((block,)))},
                                       position=SourcePosition('fixed', 1))
         else:

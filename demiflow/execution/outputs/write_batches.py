@@ -293,9 +293,13 @@ class GraphWriteBatches:
                                 finally:
                                     source.close()
                             blocks = completed(blocks)
-                    from .object_sink import object_rows_for_write_scope
+                    from .object_sink import object_rows_for_write_scope, write_scope_deadline
+                    from demiflow.execution.contracts.dataflow import ArtifactRef
+                    # This fixed batch's own typed root, before selection or
+                    # column projection, is the material basis of this scope.
                     sink = object_rows_for_write_scope(self.action, scope, sink,
-                        blocks_factory=input_blocks, bounds=bounds,
+                        material_roots=() if target is None else (ArtifactRef(**target),),
+                        bounds=bounds, deadline=write_scope_deadline(self.run, bounds),
                         status=fact['status'] if fact is not None else None)
                     try:
                         fact = coordinator.commit(1, outputs={sink_id: (sink, blocks)},

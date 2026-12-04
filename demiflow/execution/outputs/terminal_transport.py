@@ -5,9 +5,88 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.transport import validate_transfer_payload
 
 
+class PeerReadGroup:
+    """Consecutive queued blocks of one original producer, read as one peer batch.
+
+    The group keeps the read's original absolute deadline. The grouped peer read
+    is built immediately before the first member is taken, from the time then
+    remaining, and the deadline is checked again before every later member, so
+    no member ever gets more time than the original read had left. The read
+    stays lazy: a member's backing is taken only when that member is opened.
+    A group lives for one read call; a member it never opened is not read by it.
+    """
+    def __init__(self, payloads, *, bounds, exchange, receiver, transport, store, deadline):
+        self.blocks = [TerminalLiveBlock(payload, bounds=bounds, exchange=exchange, receiver=receiver,
+                                         transport=transport, store=store, group=self)
+                       for payload in payloads]
+        self._bounds, self._receiver, self._transport = bounds, receiver, transport
+        self._deadline = deadline
+        self._next = 0
+        self._admit = None
+        self._source = None
+        self._closed = False
+
+    @staticmethod
+    def key(payload):
+        """Same original producer endpoint, partition, edge and route epoch."""
+        block = payload.get('block') if isinstance(payload, dict) else None
+        peer = block.get('peer') if isinstance(block, dict) else None
+        if peer is None:
+            return None
+        import json
+        return (json.dumps(peer['producer'], sort_keys=True), payload['producer_partition'],
+                payload['edge_id'], payload['route_epoch'])
+
+    def _frame_call(self, function, size, bounds, **kwargs):
+        return self._admit(function, size, bounds, **kwargs)
+
+    def member(self, payload):
+        """The prepared block for the next queued payload, or None if out of order."""
+        if not self._closed and self._next < len(self.blocks) and self.blocks[self._next].payload is payload:
+            return self.blocks[self._next]
+        return None
+
+    def take(self, block, admit):
+        if self._closed or self._next >= len(self.blocks) or self.blocks[self._next] is not block:
+            raise DataflowError('INTERNAL_PROTOCOL', 'Terminal peer group was read out of order')
+        remaining = int((self._deadline - time.monotonic()) * 1000)
+        if remaining <= 0:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Terminal block read deadline expired')
+        if self._source is None:
+            from demiflow.execution.exchange.dataflow_transport import read_peer_many
+            pending = self.blocks[self._next:]
+            # Built only now: the exchange starts its own countdown at the
+            # first take, from the time the original read still has.
+            self._source = read_peer_many([item.block.peer for item in pending], bounds=self._bounds,
+                receiver=self._receiver, transport=self._transport, deadline_ms=remaining,
+                release_callbacks=[item._release for item in pending], frame_call=self._frame_call)
+        self._admit = admit
+        try:
+            borrowed = next(self._source)
+        except BaseException:
+            # A failed or timed-out member ends the group. Members already
+            # taken keep their own borrow; later ones are read on their own.
+            self.close()
+            raise
+        finally:
+            self._admit = None
+        self._next += 1
+        return borrowed
+
+    def close(self):
+        self._closed = True
+        source, self._source = self._source, None
+        if source is not None:
+            source.close()
+        for block in self.blocks[self._next:]:
+            block._group = None
+
+
 class TerminalLiveBlock:
-    def __init__(self, payload, *, bounds, exchange, receiver, transport, store):
+    def __init__(self, payload, *, bounds, exchange, receiver, transport, store, group=None):
         self.payload = payload
+        # The same-peer read group this block belongs to during one read call.
+        self._group = group
         self.block = validate_transfer_payload(payload, terminal=True)
         self.bounds, self.exchange = bounds, exchange
         self.receiver, self.transport, self.store = receiver, transport, store
@@ -67,13 +146,19 @@ class TerminalLiveBlock:
             def admit_read(function, size, bounds, **kwargs):
                 workspace(size + 1024)
                 return function(size, bounds, **kwargs)
-            window = read_peer_many((block.peer,), bounds=self.bounds, receiver=self.receiver,
-                transport=self.transport, deadline_ms=remaining, release_callbacks=(self._release,),
-                frame_call=admit_read)
-            try:
-                self._borrowed = next(window)
-            finally:
-                window.close()
+            group, self._group = self._group, None
+            if group is not None:
+                # Blocks of one original producer are read through one grouped
+                # peer read, in order and still one borrow at a time.
+                self._borrowed = group.take(self, admit_read)
+            else:
+                window = read_peer_many((block.peer,), bounds=self.bounds, receiver=self.receiver,
+                    transport=self.transport, deadline_ms=remaining, release_callbacks=(self._release,),
+                    frame_call=admit_read)
+                try:
+                    self._borrowed = next(window)
+                finally:
+                    window.close()
             self._borrow_taken = True
             body = self._borrowed.body
             if self._borrowed.format == 'records':

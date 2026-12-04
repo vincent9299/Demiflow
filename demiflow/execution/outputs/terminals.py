@@ -544,7 +544,10 @@ class TerminalSubscription:
         from .manifests import WORK_SCHEMA
         if publication['manifest'].get('schema') == WORK_SCHEMA:
             from .drained import admit
-            current.update(manifest=publication['manifest'], range_start=start_row)
+            # The authenticated original chunk (its domain position and
+            # continuous source range) stays with the output it produced.
+            current.update(manifest=publication['manifest'], range_start=start_row,
+                           chunk=publication['chunk'])
             try:
                 admit(self, current)
             except BaseException:
@@ -606,10 +609,52 @@ class TerminalSubscription:
         self._publication = None
         return work
 
-    def prepare_drained_output(self, *, domain_id, sink_id, start_cursors, end_cursors, completion, cut_id, confirmed_work=None):
+    def output_custody(self, work_id):
+        """Read-only fact of what this terminal holds for one original work's output.
+
+        Returns None when nothing unconfirmed of that work is held here: it was
+        never accepted, or its whole range was retired by a real ACK. Otherwise
+        the frozen result names the original work and its domain position, the
+        original chunk with its continuous source range, the range actually
+        consumed and not yet acknowledged, the original output manifest and who
+        holds it now: ``reader`` while this terminal still reads it,
+        ``accepted`` once the fully consumed work was taken over here, and the
+        prepared cut ranges that already fixed part of it. This proves only this
+        terminal's custody. It releases nothing, acknowledges nothing and is
+        not a confirmation.
+        """
+        from copy import deepcopy
+        from types import MappingProxyType
+        if type(work_id) is not str or not work_id:
+            raise DataflowError('INVALID_CONTRACT', 'Output custody requires an original work id')
+        current = self._publication
+        entries = [*self._accepted_outputs]
+        if current is not None:
+            entries.append(current)
+        entry = next((item for item in entries if item['work_id'] == work_id and 'manifest' in item), None)
+        if entry is None:
+            return None
+        prepared = tuple(sorted((key[0], start, end) for key, pending in self._prepared_outputs.items()
+                                for work, start, end in pending['coverage'] if work == work_id))
+        manifest = entry['manifest']
+        return MappingProxyType(dict(
+            work_id=work_id, domain_id=manifest['chunk']['domain_id'],
+            chunk=MappingProxyType(deepcopy(dict(manifest['chunk']))),
+            source=deepcopy(entry['chunk']),
+            sink_id=manifest['sink_id'], total_rows=entry['total'],
+            consumed_range=(entry['range_start'], entry['consumed']),
+            read_rows=entry['read'], end_of_output=entry['eof'],
+            complete=entry['eof'] and entry['consumed'] == entry['total'],
+            manifest=deepcopy(manifest),
+            held='reader' if entry is current else 'accepted',
+            prepared=prepared))
+
+    def prepare_drained_output(self, *, domain_id, sink_id, start_cursors, end_cursors, completion, cut_id,
+                               confirmed_work=None, terminal_prefix=None):
         from .drained import prepare
         return prepare(self, domain_id=domain_id, sink_id=sink_id, start_cursors=start_cursors,
-                       end_cursors=end_cursors, completion=completion, cut_id=cut_id, confirmed_work=confirmed_work)
+                       end_cursors=end_cursors, completion=completion, cut_id=cut_id, confirmed_work=confirmed_work,
+                       terminal_prefix=terminal_prefix)
 
     def acknowledge_drained_output(self, output):
         from .drained import acknowledge
@@ -709,6 +754,7 @@ class TerminalSubscription:
         from demiflow.execution.contracts.record_codec import decode_document, metadata_bytes, retained_record_bytes
         from demiflow.execution.contracts.buffer_layout import BufferRowRef
         records = []
+        peer_group = None
         byte_window = min(self._bounds.max_batch_bytes, self._bounds.max_resident_bytes)
         # Two different facts. ``admitted`` is the logical encoded window that
         # bounds how much one read may take over. ``held_bytes`` is what the
@@ -723,16 +769,20 @@ class TerminalSubscription:
             value, key = record.inline, None
             if type(value) is BufferRowRef:
                 native = value.block
-                key = (id(native), id(native.owner))
+                # The contracts module's read-only holding projection: backing,
+                # layout shell and a stable identity for counting a block once.
+                from demiflow.execution.contracts.buffer_layout import buffer_block_holding_facts
+                facts = buffer_block_holding_facts(native)
+                key = (facts.identity, id(native.owner))
                 if key in shared:
-                    amount -= native.resident_bytes + native._layout_resident_bytes
+                    amount -= facts.backing_bytes + facts.layout_bytes
                 else:
                     borrowed = getattr(block, '_borrowed', None)
                     if (borrowed is not None and self._transport is not None
                             and getattr(borrowed.body, 'owner', None) is native.owner):
                         # These rows are views of that borrow. It stays in
                         # transport.retained_bytes until its last view exits.
-                        amount -= min(native.resident_bytes, borrowed.held_bytes)
+                        amount -= min(facts.backing_bytes, borrowed.held_bytes)
                 if value.field_map is not None:
                     amount += metadata_bytes(value.field_map)
             return amount, key
@@ -861,10 +911,27 @@ class TerminalSubscription:
                         self._acknowledge_arrow(header)
                     break
                 if 'block' in self._queue[0]:
-                    from .terminal_transport import TerminalLiveBlock
+                    from .terminal_transport import TerminalLiveBlock, PeerReadGroup
                     if self._live_block is None:
-                        self._live_block = TerminalLiveBlock(self._queue[0], bounds=self._bounds,
-                            exchange=self._exchange, receiver=self._receiver,
+                        head = self._queue[0]
+                        member = peer_group.member(head) if peer_group is not None else None
+                        if member is None and PeerReadGroup.key(head) is not None:
+                            from demiflow.execution.exchange.dataflow_transport import MAX_PEER_BATCH
+                            if peer_group is not None:
+                                peer_group.close()
+                            # Consecutive head blocks of the same original
+                            # producer form one grouped peer read.
+                            group_key, members = PeerReadGroup.key(head), []
+                            for queued in self._queue:
+                                if len(members) >= MAX_PEER_BATCH or PeerReadGroup.key(queued) != group_key:
+                                    break
+                                members.append(queued)
+                            peer_group = PeerReadGroup(members, bounds=self._bounds, exchange=self._exchange,
+                                receiver=self._receiver, transport=self._transport, store=self._store,
+                                deadline=deadline)
+                            member = peer_group.member(head)
+                        self._live_block = member if member is not None else TerminalLiveBlock(
+                            head, bounds=self._bounds, exchange=self._exchange, receiver=self._receiver,
                             transport=self._transport, store=self._store)
                     block = self._live_block
                     # Frame decode inside peek is admitted on top of the rows
@@ -906,6 +973,10 @@ class TerminalSubscription:
             after_read(self)
             return tuple(records)
         finally:
+            if peer_group is not None:
+                # The group ends with this read; members it never opened keep
+                # their queue position and are read by a later call.
+                peer_group.close()
             if self._live_block is not None:
                 self._live_block.report()
             self.drain_releases()

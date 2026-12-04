@@ -16,9 +16,15 @@ def terminal_boundary_evidence(boundary, contribution, *, work, graph, store, bo
     nodes = {node.occurrence_id: node for node in graph.nodes}
     result, seen = {}, set()
     for output in boundary['outputs']:
-        if output['occurrence_id'] not in graph.terminals:
+        node = nodes.get(output['occurrence_id'])
+        if node is None:
+            raise DataflowError('FENCED', 'Terminal boundary names an occurrence outside its original sealed graph')
+        # Every sealed terminal node is an output owner here, including an
+        # internal material terminal that is not one of the action's user
+        # outputs. An ordinary channel output is not a terminal publication.
+        if node.kind != 'terminal':
             continue
-        spec = nodes[output['occurrence_id']].kernel
+        spec = node.kernel
         sink_id = spec.configuration.get('sink_id', spec.kind)
         if sink_id in seen or output['partition_id'] != work.partition_id:
             raise DataflowError('FENCED', 'Terminal boundary repeats or changes its original work publication')
@@ -47,7 +53,7 @@ def completed_terminal_evidence(completion, *, graph, physical, store, bounds):
     stage = next(stage for stage in physical.stages if stage.stage_id == completion.stage_id)
     expected = {node.kernel.configuration.get('sink_id', node.kernel.kind)
                 for node in graph.nodes if node.occurrence_id in stage.occurrences
-                and node.occurrence_id in graph.terminals}
+                and node.kind == 'terminal'}
     if expected != set(completion.sinks):
         raise DataflowError('FENCED', 'Completed sinks differ from the original sealed terminal work')
     result = {}

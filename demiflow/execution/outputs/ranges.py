@@ -37,8 +37,9 @@ def _native_arrow(ref, rows, *, store, bounds, schema_ref):
     result.validate(full=True)
     if result.num_rows != rows:
         raise DataflowError('CORRUPT_ARTIFACT', 'Output Arrow rows differ from their original descriptor')
-    if b'demiflow.result.positions.v1' in (result.schema.metadata or {}):
-        return None  # The ordinary Record reader authenticates original lineage.
+    if (b'demiflow.result.positions.v1' in (result.schema.metadata or {})
+            or b'demiflow.source.rows.v1' in (result.schema.metadata or {})):
+        return None  # The ordinary Record reader authenticates original lineage/identity.
     schema = RecordSchemas(store=store, bounds=bounds).read(ArtifactRef(**schema_ref)) if schema_ref is not None else None
     if schema is None:
         raise DataflowError('CORRUPT_ARTIFACT', 'Native output Arrow schema differs from its descriptor')
@@ -95,7 +96,13 @@ def _slice_leaf(ref, rows, start, end, *, store, bounds, schema_ref):
             blocks.append_arrow_batch(native.slice(start, end-start))
             return blocks.manifest_partitions()[0]
         first = reader.peek_unit()
-        if isinstance(first, PublishedArrowRows):
+        if isinstance(first, PublishedArrowRows) and first.identities is not None:
+            # A boundary slice of a source identity leaf keeps the same rows'
+            # original identities; nothing is renumbered.
+            from .arrow_rows import source_batch_leaf
+            blocks.append_arrow_batch(source_batch_leaf(first.batch.slice(start, end-start),
+                first.identities[start:end], bounds=bounds))
+        elif isinstance(first, PublishedArrowRows):
             lineage = first.lineage
             packed = pack_result(first.batch.slice(start, end-start), first.positions.slice(start, end-start),
                 source_id=lineage['source'], split_id=lineage['split'], version=lineage['version'],

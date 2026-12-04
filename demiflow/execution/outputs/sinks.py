@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import os
 from collections.abc import Mapping
 from demiflow.data.datasink import Datasink, WriteContext
 from demiflow.execution.contracts.dataflow import ArtifactRef, DriverServices, KernelSpec
@@ -13,6 +14,21 @@ from demiflow.execution.storage.state_artifacts import atomic_bytes
 from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields as _artifact_json, decode_sink_reference as _artifact_from_json
 from demiflow.execution.contracts.dataflow_codec import _COMBINED_SCHEMA, _PUBLICATION_SCHEMA
 _DURABLE_METHODS = ("prepare", "commit", "inspect", "abort")
+
+
+def write_external_content_declarations(spec: KernelSpec):
+    """Project sealed material-target stores without constructing a target.
+
+    14 uses this during ordinary preparation; 15 uses the same projection when
+    authenticating the original scope. Domain paths and provider declarations
+    belong to the approved target adapter, not the common write machinery.
+    """
+    if type(spec) is not KernelSpec:
+        raise DataflowError('INVALID_CONTRACT', 'Write declaration requires its sealed KernelSpec')
+    if spec.kind != 'WriteOp' or spec.configuration.get('target_kind') != 'material_batch':
+        return ()
+    from demiflow.collect.document_library_target import external_content_declarations
+    return external_content_declarations(spec.configuration.get('target'))
 
 
 def describe_sink_program(target, *, describe_code):
@@ -117,6 +133,97 @@ class _CallbackSink(Datasink):
     def abort(self, prepared, context):
         # No private staging was created. An unknown external effect is never undone.
         return None
+
+
+def _staging_participants(sink):
+    """Platform sinks under ``sink`` that own a receipt marker with atomic staging."""
+    from .target_residency import OwnedTarget
+    from .object_sink import ObjectRowsSink, ObjectSink
+    from .block_sink import BlockSink
+    from .lance_sink import LanceSink, _BatchSink
+    from .material_batches import MaterialBatchSink
+    if type(sink) is OwnedTarget:
+        return _staging_participants(sink.native)
+    if type(sink) is ObjectRowsSink:
+        found = _staging_participants(sink.rows)
+        for child in sink.object_sinks.values():
+            found += _staging_participants(child)
+        return found
+    if type(sink) in (_BatchSink, MaterialBatchSink):
+        native = getattr(sink, 'native', None)
+        return _staging_participants(native) if native is not None else []
+    # Only these platform adapters have a managed marker; a custom sink's own
+    # ``_marker`` attribute is never executed.
+    return [sink] if type(sink) in (BlockSink, LanceSink, ObjectSink, _DataflowArtifactSink) else []
+
+
+def _declared_sink_ids(sink):
+    """Every identity this sink's own receipts may carry; empty when it declares none.
+
+    A wrapper answers with its row sink's identity and with the identity it
+    was given itself, but never with its placeholder for a row sink that has
+    none. A file sink's receipts always name ``file``.
+    """
+    from .target_residency import OwnedTarget
+    from .object_sink import ObjectRowsSink
+    from .file_sink import FileSink
+    if type(sink) is OwnedTarget:
+        return _declared_sink_ids(sink.native)
+    if type(sink) is ObjectRowsSink:
+        found = _declared_sink_ids(sink.rows)
+        if getattr(sink.rows, 'sink_id', None) is not None or sink.sink_id != 'output':
+            found = found | {sink.sink_id}
+        return found
+    if type(sink) is FileSink:
+        return {'file'}
+    declared = getattr(sink, 'sink_id', None) or getattr(sink, '_sink_id', None)
+    return set() if declared is None else {declared}
+
+
+def settle_publication_staging(sink, prepared, receipt, context) -> None:
+    """Settle this sink's own removed atomic staging after a confirmed publication.
+
+    The same original prepared descriptor, receipt and context are checked
+    first. Then every managed atomic temporary of this publication is really
+    cleaned: a leftover staging file is removed and its registration released
+    through the original run ledger. Returning means every such responsibility
+    has ended. A removal that fails, a symlink, or a release that does not
+    confirm raises the original error: the prepared descriptor and receipt are
+    untouched and the same call is repeated. Nothing
+    is published or aborted, and no durable receipt or material is removed. A
+    sink without managed temporaries is a no-op. Composite and owned targets
+    are resolved here.
+    """
+    from demiflow.execution.contracts.recovery_contract import validate_receipt
+    if not isinstance(prepared, Mapping):
+        raise DataflowError('INVALID_CONTRACT', 'Staging settlement requires the original prepared descriptor')
+    sink_id = receipt.get('sink_id') if isinstance(receipt, Mapping) else None
+    validate_receipt(dict(receipt) if isinstance(receipt, Mapping) else receipt, context, sink_id)
+    declared = _declared_sink_ids(sink)
+    if declared and sink_id not in declared:
+        raise DataflowError('INVALID_CONTRACT', 'Staging settlement receipt belongs to another sink')
+    for participant in _staging_participants(sink):
+        marker = participant._marker(context)
+        staging = marker.with_name(marker.name + '.staging')
+        run = getattr(participant, 'run', None)
+        if run is None:
+            run = participant._action.context
+        if any(part.is_symlink() for part in (staging, *staging.parents)):
+            # Never followed or removed: this is not the file this sink wrote.
+            raise RecoveryContractError('Publication staging path contains a symlink')
+        if staging.exists():
+            # The receipt is confirmed, so this is only the leftover atomic
+            # temporary of this same publication. Its removal is the real
+            # cleanup; a removal that fails propagates and nothing is settled.
+            staging.unlink()
+            descriptor = os.open(staging.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        # The original ledger releases only a file that is really gone and
+        # raises its own retryable error otherwise. Nothing is skipped here.
+        run.release_temporaries([staging])
 
 
 def publication_has_no_lookup(sink, prepared):
@@ -473,13 +580,17 @@ class _DataflowArtifactSink(Datasink):
 
     def commit(self, prepared, context: WriteContext):
         existing = self.inspect(prepared, context)
-        if existing is not None:
-            return existing
-        receipt = self._expected_receipt(prepared, context)
-        raw = document(receipt, self._bounds.max_control_bytes)
         marker = self._marker(context)
         run = self._action.context
         staging = marker.with_name(marker.name + '.staging')
+        if existing is not None:
+            # A previous atomic publication may have returned before its
+            # original temporary registration was settled. Retry only that
+            # absence-checked cleanup, never publication or preparation.
+            run.release_temporaries([staging])
+            return existing
+        receipt = self._expected_receipt(prepared, context)
+        raw = document(receipt, self._bounds.max_control_bytes)
         checkpoint = getattr(self, '_checkpoint', None)
         if checkpoint is None:
             # The final file and its atomic staging file are both charged to
@@ -490,12 +601,11 @@ class _DataflowArtifactSink(Datasink):
             run.allocate_artifact(marker, commit_id=context.commit_id, size=len(raw))
         # A checkpoint cut reserved these exact immutable bytes at prepare.
         atomic_bytes(marker, raw)
-        if checkpoint is not None:
-            run.release_temporaries([staging])
-        else:
-            # The rename is confirmed: only the vanished staging file's bytes
-            # are settled; a failed write above keeps both reservations.
-            run.reserve_artifact_bytes(staging, 0)
+        # The original ledger selects ordinary versus checkpoint settlement.
+        # A reopened base sink no longer carries the preparing store's Python
+        # view, but its immutable reservation still belongs to that same cut.
+        # Only actual absence permits release; a failed rename keeps the charge.
+        run.release_temporaries([staging])
         return receipt
 
     def abort(self, prepared, context: WriteContext):
@@ -508,24 +618,62 @@ class _DataflowArtifactSink(Datasink):
         if reply.present is not None or reply.charged_bytes != 0:
             raise DataflowError('UNKNOWN_EFFECT', 'Publication material release is not confirmed')
 
-def chunk_terminal_supported(graph):
+_CHUNK_CONSUMERS = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'})
+
+
+def chunk_terminal_supported(graph, *, occurrences=None):
     """Prove that the existing consumer can accept ordered chunk row output.
 
-    Whole-result aggregators and native target finalizers are domain boundaries.
+    ``occurrences=None`` asks about the whole graph and its one terminal. A
+    tuple names one domain's exact ordered members in the original graph; the
+    answer is then about that domain's own end and how its output leaves the
+    domain. Only delivery into one of the six consumer terminals is
+    implemented: a domain ending anywhere else is legal but unsupported and
+    answers False. Whole-result aggregators and native target finalizers are
+    domain boundaries; a whole write is never turned into a per-chunk commit.
     This passive statement does not enable chunk execution or publish a result.
     """
-    terminals = [node for node in graph.nodes if node.kind == 'terminal']
-    return (not graph.jobs and len(terminals) == 1
-            and terminals[0].kernel.kind in {'take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'})
+    if occurrences is None:
+        terminals = [node for node in graph.nodes if node.kind == 'terminal']
+        return (not graph.jobs and len(terminals) == 1
+                and terminals[0].kernel.kind in _CHUNK_CONSUMERS)
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    if (type(occurrences) is not tuple or not occurrences
+            or any(type(item) is not str for item in occurrences)
+            or len(set(occurrences)) != len(occurrences)
+            or any(item not in nodes for item in occurrences)):
+        raise DataflowError('INVALID_CONTRACT', 'Chunk domain members must be exact occurrences of the original graph')
+    position = {item: index for index, item in enumerate(occurrences)}
+    inside = [(edge.producer, edge.consumer) for edge in graph.edges
+              if edge.producer in position and edge.consumer in position]
+    if any(position[producer] >= position[consumer] for producer, consumer in inside):
+        raise DataflowError('INVALID_CONTRACT', 'Chunk domain members are not in their original graph order')
+    if graph.jobs:
+        return False
+    feeding = {producer for producer, _ in inside}
+    ends = [item for item in occurrences if item not in feeding]
+    if len(ends) != 1:
+        return False
+    end = nodes[ends[0]]
+    # The domain's output leaves through the consumer terminal itself. An end
+    # that hands off to another stage, a write or an aggregator has no
+    # implemented domain delivery here.
+    if any(edge.producer == end.occurrence_id for edge in graph.edges):
+        return False
+    return end.kind == 'terminal' and end.kernel.kind in _CHUNK_CONSUMERS
 
 
 def publication_storage_bound(graph, stages, *, bounds):
-    """Bound new publication bytes from one immutable terminal capture.
+    """Bound new publication bytes from one immutable capture of every terminal.
 
     Original output bodies remain under their existing owners. Native targets
     own additional preparation and cannot obtain a guessed allowance here.
-    One ordinary terminal partition has one writer even when upstream work is
+    Each ordinary terminal partition has one writer even when upstream work is
     placed elsewhere. Upstream channel/gap space belongs to its own owners.
+    Every legal terminal of the complete graph contributes its own writers'
+    tail, forest index, partition manifest, schema and publication envelope.
+    Receipts are committed one sink after another, so every sink keeps its
+    receipt while only one atomic temporary exists at a time.
     """
     from demiflow.execution.storage.block_capture import (
         forest_seal_storage_bound, record_tail_storage_bound,
@@ -539,10 +687,16 @@ def publication_storage_bound(graph, stages, *, bounds):
     # Publication serializes the same bounded Record/material-reference
     # grammar for every upstream adapter. External bodies keep their original
     # material owner; 09 separately requires a complete upstream shape proof.
-    if len(terminals) != 1 or terminals[0].kernel.kind not in ordinary:
+    if not terminals or any(node.kernel.kind not in ordinary for node in terminals):
         return None
-    owners = [stage for stage in stages if terminals[0].occurrence_id in stage.occurrences]
-    if len(owners) != 1:
+    owned = []
+    for terminal in terminals:
+        owners = [stage for stage in stages if terminal.occurrence_id in stage.occurrences]
+        if len(owners) > 1 or (len(terminals) == 1 and not owners):
+            return None
+        if owners:
+            owned.append(owners[0])
+    if not owned:
         return None
     # These readers create no BlockPartition tag and these adapters preserve
     # that fact. Project only this forest-cardinality fact into 14's query;
@@ -560,15 +714,14 @@ def publication_storage_bound(graph, stages, *, bounds):
                                           and node.kernel.kind != 'RandomShuffleOp')
     single_forest = all(keeps_one_forest(node) for node in graph.nodes)
     forest_bounds = replace(bounds, max_partitions=1) if single_forest else bounds
-    # One frozen TerminalBlocks writer's bounded current tail and forest index,
-    # one partition manifest, one publication
-    # envelope, one existing native receipt with its atomic temporary. Schema
-    # bytes use RecordSchemas' original bounded encoding if newly encountered.
-    writers = len(owners[0].partitions)
-    return (writers * (record_tail_storage_bound(bounds=bounds)
-                      + forest_seal_storage_bound(bounds=forest_bounds) + bounds.max_control_bytes
-                      + min(65536, bounds.max_control_bytes, bounds.max_batch_bytes))
-            + bounds.max_control_bytes + 2 * MAX_DOCUMENT_BYTES)
+    # Per frozen TerminalBlocks writer: its bounded current tail and forest
+    # index, one partition manifest and newly encountered schema bytes in
+    # RecordSchemas' original bounded encoding. Per terminal: one publication
+    # envelope and its receipt. Once for the cut: one atomic temporary.
+    writer = (record_tail_storage_bound(bounds=bounds) + forest_seal_storage_bound(bounds=forest_bounds)
+              + bounds.max_control_bytes + min(65536, bounds.max_control_bytes, bounds.max_batch_bytes))
+    return (sum(len(stage.partitions) for stage in owned) * writer
+            + len(owned) * (bounds.max_control_bytes + MAX_DOCUMENT_BYTES) + MAX_DOCUMENT_BYTES)
 
 
 def completion_business_minimum(*, bounds):
@@ -801,6 +954,14 @@ def _publication_blocks(window, manifest, *, store, bounds, batch_rows, publicat
                             value.validate(full=True)
                             if value.num_rows != count or expected is None:
                                 raise DataflowError('INVALID_CONTRACT', 'native segment differs from row count or schema')
+                            leaf_metadata = value.schema.metadata or {}
+                            if b'demiflow.source.rows.v1' in leaf_metadata:
+                                # A source identity leaf's body is the business
+                                # batch; its identity label is engine metadata
+                                # and never part of the published schema.
+                                value = value.replace_schema_metadata({key: item
+                                    for key, item in leaf_metadata.items()
+                                    if key != b'demiflow.source.rows.v1'} or None)
                             if output_schema is not None:
                                 from .output_schema import project_batch
                                 value = project_batch(value, output_schema, bounds,

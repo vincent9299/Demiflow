@@ -1,5 +1,5 @@
 """Native material sidecars on real records, publication and the original GC."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 import hashlib
@@ -140,7 +140,7 @@ def test_batch_output_preserves_distinct_material_inputs(tmp_path, monkeypatch):
         return [{"batch_rows": len(columns["i"])}]
 
     monkeypatch.setattr(kernels, "_output_record", output)
-    with RunContext.start(tmp_path / "run"), _local_execution(worker_mode="thread", partitions=1):
+    with RunContext.start(tmp_path / "run", execution=ExecutionConfig(worker_mode="thread", partitions=1)):
         dataset = data.from_items([{"i": 1}, {"i": 2}]).map(build).map_batches(reduce_batch, batch_size=2)
         assert dataset.take_all(max_rows=8, max_bytes=1024**2) == [{"batch_rows": 2}]
         assert len(produced) == 2 and outputs == [produced]
@@ -171,28 +171,29 @@ def test_normal_sdk_preserves_native_sidecar_through_exchange_and_publication(tm
     monkeypatch.setattr(kernels, "_output_record", output)
     run_path = tmp_path / "run"
     failed_run = pytest.raises(PreparationOnly) if corruption else nullcontext()
-    with failed_run, RunContext.start(run_path, limits={"timeout_s": 30}) as run:
+    with failed_run, RunContext.start(run_path, limits={"timeout_s": 30},
+            execution=ExecutionConfig(workers=2, worker_mode="thread", partitions=1)) as run:
         from demiflow.planning.dataflow_policy import resolve_runtime_policy
         policy, _ = resolve_runtime_policy({}, run.limits, provider="local")
         fake = ArtifactRef(digest(UNOWNED), len(UNOWNED), policy.store_id, digest(UNOWNED), "application/octet-stream")
         rows = [{"i": i, "forged": asdict(fake), "fake_json": json.dumps(asdict(fake))} for i in range(3)]
-        with _local_execution(workers=2, worker_mode="thread", partitions=1):
-            query = data.from_items(rows).map(build).repartition(2).map(consume)
-            action = lambda: query.take_all(max_rows=10, max_bytes=1024**2)
-            if corruption:
-                with pytest.raises(DataflowError, match="record material closure"):
-                    action()
-                from demiflow.execution.storage.state_artifacts import StateArtifacts
-                for entry in run.journal.execution_commits("action-1"):
-                    if entry["status"] == "acked":
-                        state = StateArtifacts(run).read(entry["prepared"]["state"]["dataflow-cut-v3"])
-                        assert not state["cut"]["final"]
-                raise PreparationOnly()
-            else:
-                assert sorted(action(), key=lambda row: row["i"]) == rows
-                assert run.journal.execution_commits("action-1")[-1]["status"] == "acked"
-                assert downstream and all(refs == (emitted["ref"],) for refs in downstream)
-                protected = _Trace(run.journal, emitted["bounds"]).walk()
-                assert (emitted["ref"].store_id, emitted["ref"].digest) in protected
-                assert (emitted["orphan"].store_id, emitted["orphan"].digest) not in protected
-                assert b"".join(emitted["store"].read(emitted["ref"], max_bytes=len(BODY))) == BODY
+        query = data.from_items(rows).map(build).repartition(2).map(consume)
+        action = lambda: query.take_all(max_rows=10, max_bytes=1024**2)
+        if corruption:
+            with pytest.raises(DataflowError) as failure:
+                action()
+            assert failure.value.code == 'CORRUPT_ARTIFACT'
+            from demiflow.execution.storage.state_artifacts import StateArtifacts
+            for entry in run.journal.execution_commits("action-1"):
+                if entry["status"] == "acked":
+                    state = StateArtifacts(run).read(entry["prepared"]["state"]["dataflow-cut-v3"])
+                    assert not state["cut"]["final"]
+            raise PreparationOnly()
+        else:
+            assert sorted(action(), key=lambda row: row["i"]) == rows
+            assert run.journal.execution_commits("action-1")[-1]["status"] == "acked"
+            assert downstream and all(refs == (emitted["ref"],) for refs in downstream)
+            protected = _Trace(run.journal, emitted["bounds"]).walk()
+            assert (emitted["ref"].store_id, emitted["ref"].digest) in protected
+            assert (emitted["orphan"].store_id, emitted["orphan"].digest) not in protected
+            assert b"".join(emitted["store"].read(emitted["ref"], max_bytes=len(BODY))) == BODY

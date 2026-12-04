@@ -336,8 +336,9 @@ def test_result_marker_bytes_are_reserved_before_the_atomic_write(tmp_path):
     # Final file and staging file are charged first, while no marker exists yet;
     # only the vanished staging bytes are settled after the confirmed rename.
     assert calls == [('allocate', marker.name, 'commit-1', len(raw), True, False),
-                     ('reserve', marker.name + '.staging', 0, False)]
-    assert sink.commit(prepared, context) == receipt and len(calls) == 2
+                     ('release', [marker.name + '.staging'])]
+    assert sink.commit(prepared, context) == receipt
+    assert calls[-1] == ('release', [marker.name + '.staging']) and len(calls) == 3
 
 
 def test_oversized_damaged_marker_is_unresolved_and_read_only_to_its_bound(tmp_path, monkeypatch):

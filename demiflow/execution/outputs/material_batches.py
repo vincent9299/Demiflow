@@ -90,6 +90,19 @@ class MaterialBatchSink(Datasink):
 
     def prepare(self, rows, context):
         """Use original selected rows; no-effect never invokes the target factory."""
+        if self.native is not None:
+            from demiflow.execution.storage.owned_content import bind_external_publication_content
+
+            def bind(content_store):
+                return bind_external_publication_content(content_store, action=self.scope,
+                    parent_action_id=self.parent_action_id, occurrence=self.declaration['node_id'],
+                    target_identity=self.declaration['target'], artifact_store=self.store,
+                    bounds=self.bounds)
+
+            # The domain adapter creates its own exact declared content store.
+            # This original per-prepare binding is never acquired by history
+            # construction, inspection, or an empty/finish no-effect scope.
+            self.native.bind_external_content(bind)
         return dict(native=self.native.prepare(rows, context) if self.native is not None else None,
                     **{key: self.declaration[key] for key in ('reference', 'request_key', 'no_effect')})
 

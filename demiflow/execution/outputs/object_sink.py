@@ -41,6 +41,8 @@ class ObjectSink(Datasink):
         owner = object_action_id or action.action_id
         if owner not in {action.action_id, action.action_id + '-stream'}:
             raise RecoveryContractError('Object owner must be the action or its native stream child')
+        # The action under whose directory this root physically lives.
+        self.owner_action_id = owner
         self.root=Path(self.resource['physical_root'])/owner/sink_id
         self.store = LocalObjectStore(self.root)
         if self.store.directory != self.root:
@@ -65,16 +67,26 @@ class ObjectSink(Datasink):
         self._record_object(fact['sha256'], fact)
         return reference.to_dict()
 
-    def stage_material(self, raw, *, store):
-        """Return original business reference and its typed material dependency."""
-        from dataclasses import asdict
-        from demiflow.execution.storage.owned_content import bind_owned_content
-        value = self.stage(raw, admitted=True)
-        sha = value['sha256']
-        fact = dict(path=object_name(self.resource, self.root / sha[:2] / sha),
-                    bytes=len(raw), sha256=sha)
-        ref = bind_owned_content(self.run, store, fact=fact)
-        return {'value': value, 'material_ref': asdict(ref)}
+    def stage_material(self, raw, *, store, bounds):
+        """Return original business reference and its typed material dependency.
+
+        The new body is registered as run-owned content through the storage
+        module's engine-owned binding, with this sink's own namespace, the
+        fact its staging registered and the original ObjectRef; no root is
+        guessed from a business URI. The reply keeps its ``value`` /
+        ``material_ref`` shape. A registration that does not confirm raises:
+        the paid result and its storage charge stay, nothing is re-requested.
+        """
+        from demiflow.execution.contracts.dataflow_codec import encode_record_material_reference
+        from demiflow.execution.storage.owned_content import bind_engine_owned_content
+        reference, fact = stage_object(self.run, raw, root=self.root, resource=self.resource,
+            store=self.store, maximum=self.maximum, synced=self._synced_directories, admitted=True)
+        self._record_object(fact['sha256'], fact)
+        # The registration is bound to the original sealed dataflow action,
+        # also when the root physically lives under its native stream child.
+        material = bind_engine_owned_content(self.run, store, action_id=self.action.action_id,
+            resource=self.resource, content_store=self.store, object_ref=reference, fact=fact, bounds=bounds)
+        return {'value': reference.to_dict(), 'material_ref': encode_record_material_reference(material)}
 
     def reference_name(self, path, sha, *, register=False):
         """Verify an owned output reference and optionally adopt its receipt."""
@@ -228,7 +240,7 @@ class ObjectRowsSink(Datasink):
     def __init__(self, action, *, object_specs=None, rows_sink=None, input_factory=None,
                  object_action_id=None, effect_watermark=None, **object_limits):
         self._write_scope = None
-        self._object_blocks = None
+        self._material_roots = None
         self.rows = rows_sink or BlockSink(action,'rows')
         self.sink_id=getattr(rows_sink,'sink_id','output')
         self.input_factory=input_factory
@@ -317,7 +329,7 @@ class ObjectRowsSink(Datasink):
     def prepare(self, blocks, context):
         # Row production may stage real objects; both descriptors become durable
         # in one existing prepared record before either publication receipt.
-        if self._object_blocks is not None:
+        if self._material_roots is not None:
             self._collect_write_objects()
         if self.input_factory is not None:blocks=self.input_factory(context)
         rows = self.rows.prepare(blocks, context)
@@ -425,62 +437,64 @@ class ObjectRowsSink(Datasink):
             close()
 
     def _collect_write_objects(self):
+        """Register this write scope's own objects from its original typed material roots.
+
+        The storage module projects the registered facts of the pre-projection
+        input roots; no row, Arrow value or URI-shaped business field is
+        searched. Only a fact of this original parent and one of its own object
+        sinks is registered here. The read is bounded by the original object
+        count, memory and deadline; it grants no owner and no credit.
+        """
         from dataclasses import replace
         from demiflow.execution.contracts.record_codec import metadata_bytes, admit_workspace
-        # Reserve collection, bounded tree traversal, one object verification
-        # buffer and one original artifact-page serialization before input read.
+        from demiflow.execution.storage.owned_content import engine_owned_material_facts
+        # Reserve collection, bounded trace, one object verification buffer and
+        # one original artifact-page serialization before the roots are read.
         reserved = 512 * 1024 + 2 * metadata_bytes(
             {root: store.recovery_identity() for root, store in self.object_sinks.items()})
         bounds = self._object_bounds
         admit_workspace(reserved + 1024, bounds, resident_bytes=bounds.max_resident_bytes)
-        scan_bounds = replace(bounds, max_resident_bytes=bounds.max_resident_bytes - reserved)
-        stream = self._object_blocks(scan_bounds)
+        trace_bounds = replace(bounds, max_resident_bytes=bounds.max_resident_bytes - reserved)
+        run = self.objects.run
+        facts = engine_owned_material_facts(run.journal, self._material_roots, bounds=trace_bounds,
+                                            deadline=self._object_deadline)
         queued = 0
-        try:
-            for block in stream:
-                self.objects.run.check_stop()
-                for reference in _block_object_references(block, scan_bounds):
-                    if self._collect_reference(reference):
-                        queued += 1
-                    # Bound all roots together, not 256 retained facts per root.
-                    if queued >= 128:
-                        for store in self.object_sinks.values():
-                            if store.objects:
-                                store._flush_page()
-                        queued = 0
-        finally:
-            close = getattr(stream, 'close', None)
-            if close is not None:
-                close()
+        for fact in facts:
+            run.check_stop()
+            if self._collect_fact(fact):
+                queued += 1
+            # Bound all roots together, not 256 retained facts per root.
+            if queued >= 128:
+                for store in self.object_sinks.values():
+                    if store.objects:
+                        store._flush_page()
+                queued = 0
 
-    def _collect_reference(self, value):
-        from demiflow.objects import ObjectRef, _local_path
-        from urllib.parse import urlsplit
-        try:
-            reference = ObjectRef(**value)
-        except (TypeError, ValueError) as exc:
-            raise RecoveryContractError('Invalid original object reference') from exc
-        if urlsplit(reference.uri).scheme != 'file':
-            return False
-        path = _local_path(reference.uri)
+    def _collect_fact(self, registered):
+        from demiflow.execution.contracts.dataflow import thaw_json
+        registered = thaw_json(registered)
+        if type(registered) is not dict or set(registered) != {'action_id', 'resource', 'fact'}:
+            raise RecoveryContractError('Invalid original owned object material fact')
+        if registered['action_id'] != self._write_parent.action_id:
+            return False  # Another action's body does not acquire this parent's authority.
+        fact = registered['fact']
         for store in self.object_sinks.values():
-            if not path.is_relative_to(store.root):
+            if store.resource != registered['resource']:
                 continue
             if store.resource not in store.run.journal.object_roots():
                 raise RecoveryContractError('Object reference lacks its registered run namespace')
-            expected = store.root / reference.sha256[:2] / reference.sha256
-            if path != expected:
+            sha = fact['sha256']
+            expected = store.root / sha[:2] / sha
+            if fact['path'] != object_name(store.resource, expected):
                 raise RecoveryContractError('Object reference differs from its original root')
-            name = object_name(store.resource, path)
             from demiflow.execution.journal.artifact_facts import artifact_registration
-            with artifact_registration(store.run.journal, name) as size:
-                if size is None:
+            with artifact_registration(store.run.journal, fact['path']) as size:
+                if size is None or size != fact['bytes']:
                     raise RecoveryContractError('Object reference lacks original artifact ownership')
-            fact = dict(path=name, bytes=size, sha256=reference.sha256)
             verify_object(fact, root=store.root, resource=store.resource, store=store.store, maximum=store.maximum)
-            store._record_object(reference.sha256, fact)
+            store._record_object(sha, dict(fact))
             return True
-        return False  # External references do not acquire this parent's authority.
+        return False  # A root outside this parent's sinks is not part of this publication.
 
 
 _OBJECT_WRITE_SCHEMA = 'demiflow.object-write.v1'
@@ -503,12 +517,15 @@ def _check_write_scope(parent, scope):
         raise RecoveryContractError('Objects require the original parent write scope')
 
 
-def object_rows_for_write_scope(parent, scope, rows_sink, *, blocks_factory=None,
-                                bounds=None, prepared=None, status=None):
+def object_rows_for_write_scope(parent, scope, rows_sink, *, material_roots=None,
+                                bounds=None, deadline=None, prepared=None, status=None):
     """Reuse original object ownership inside one native write commit.
 
-    Historical ACKs keep their exact native shape. A prepared object envelope
-    reconstructs only its original participants; live bindings cannot repair it.
+    A new write hands over the typed material roots of its own pre-projection
+    input (the batch or whole manifest roots) with the original bounds and
+    deadline; its objects come from those roots' registered facts. Historical
+    ACKs keep their exact native shape. A prepared object envelope reconstructs
+    only its original participants; live bindings cannot repair it.
     """
     _check_write_scope(parent, scope)
     if prepared is not None:
@@ -529,9 +546,11 @@ def object_rows_for_write_scope(parent, scope, rows_sink, *, blocks_factory=None
             return rows_sink
         if status is not None:
             raise UnresolvedCommit('Unconfirmed original write lacks prepared object evidence')
-        if (not callable(blocks_factory) or bounds is None or len(stores) > 64
+        from demiflow.execution.contracts.dataflow import ArtifactRef
+        if (type(material_roots) is not tuple or any(type(root) is not ArtifactRef for root in material_roots)
+                or bounds is None or type(deadline) not in (int, float) or len(stores) > 64
                 or any(type(store) is not ObjectSink for store in stores.values())):
-            raise RecoveryContractError('Object write requires its bounded original input and stores')
+            raise RecoveryContractError('Object write requires its bounded original material roots and stores')
         specs = {root: store.maximum for root, store in stores.items()}
         first = next(iter(stores.values()))
         sink = ObjectRowsSink(parent, object_specs=specs, rows_sink=rows_sink,
@@ -543,7 +562,7 @@ def object_rows_for_write_scope(parent, scope, rows_sink, *, blocks_factory=None
                     or root in registered and registered[root] != store.resource):
                 raise RecoveryContractError('Object write changed its original registered root')
             store._effect_watermark = original._effect_watermark
-        sink._object_blocks, sink._object_bounds = blocks_factory, bounds
+        sink._material_roots, sink._object_bounds, sink._object_deadline = material_roots, bounds, deadline
     sink._write_scope = parent.action_id, scope.action_id
     sink._write_parent, sink._write_action = parent, scope
     # Original no-effect adapters can inspect their receipt before commit;
@@ -573,51 +592,21 @@ def inspect_write_preparation(action, rows_sink, prepared, context, *, parent_ac
     return rows_sink.inspect(prepared, context)
 
 
-def _block_object_references(block, bounds):
-    """Walk Arrow structure without expanding rows, binary values or whole lists."""
-    import pyarrow as pa
-    from demiflow.execution.contracts.record_codec import _MAX_DEPTH, _MAX_NODES
-    if not isinstance(block, (pa.Table, pa.RecordBatch)):
-        raise RecoveryContractError('Object publication requires original bounded Arrow blocks')
-    if block.get_total_buffer_size() > bounds.max_resident_bytes:
-        raise RecoveryContractError('Object input exceeds the original publication workspace')
-
-    def walk(value, depth, remaining):
-        remaining[0] -= 1
-        if depth > _MAX_DEPTH or remaining[0] < 0:
-            raise RecoveryContractError('Object reference structure exceeds original row bounds')
-        if not value.is_valid:
-            return
-        kind = value.type
-        if pa.types.is_struct(kind):
-            if len(kind) == 2 and set(kind.names) == {'uri', 'sha256'}:
-                fields = {name: value[name] for name in ('uri', 'sha256')}
-                if all(pa.types.is_string(item.type) or pa.types.is_large_string(item.type)
-                       for item in fields.values()):
-                    if any(not item.is_valid for item in fields.values()):
-                        raise RecoveryContractError('Object reference has a null identity')
-                    if len(fields['uri'].as_buffer()) > 8192 or len(fields['sha256'].as_buffer()) != 64:
-                        raise RecoveryContractError('Object reference exceeds bounded identity')
-                    yield {name: item.as_py() for name, item in fields.items()}
-                    return
-            for field in kind:
-                yield from walk(value[field.name], depth + 1, remaining)
-        elif (pa.types.is_list(kind) or pa.types.is_large_list(kind)
-              or pa.types.is_fixed_size_list(kind)):
-            for child in value.values:
-                yield from walk(child, depth + 1, remaining)
-    for index in range(block.num_rows):
-        remaining = [_MAX_NODES]
-        for column in block.columns:
-            yield from walk(column[index], 0, remaining)
+def write_scope_deadline(run, bounds):
+    """The monotonic deadline one write scope's material read may use."""
+    import time
+    now = time.monotonic()
+    return now + min(run.deadline - time.time(), run.limits['timeout_s'] - (now - run.started),
+                     bounds.timeout_ms / 1000)
 
 
-def bind_object_outputs(action, sinks, passive_specs, effect_watermark, *, store):
+def bind_object_outputs(action, sinks, passive_specs, effect_watermark, *, store, bounds):
     """Bind finite object destinations before the original row participant.
 
-    Trusted assembly binds ``action`` and ``sinks``. The domain sees only a
-    root-to-received-byte writer mapping, never a participant or run owner.
-    Existing object query consumers keep the original action.object_sinks.
+    Trusted assembly binds ``action``, ``sinks``, the artifact ``store`` and
+    the same original ``bounds``. The domain sees only a root-to-received-byte
+    writer mapping, never a participant or run owner. Existing object query
+    consumers keep the original action.object_sinks.
     """
     from functools import partial
     from collections.abc import Mapping
@@ -634,7 +623,7 @@ def bind_object_outputs(action, sinks, passive_specs, effect_watermark, *, store
     owner.sink_id = key
     sinks[key] = owner
     action.object_sinks = owner.object_sinks
-    return {root: partial(sink.stage_material, store=store)
+    return {root: partial(sink.stage_material, store=store, bounds=bounds)
             for root, sink in owner.object_sinks.items()}
 
 
