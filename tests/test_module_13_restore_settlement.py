@@ -14,6 +14,45 @@ from test_module_13_terminal_prefix import setup
 from test_module_13_native_fixture import _bound_worker
 
 
+def test_projected_index_holds_actual_typed_image_and_work_roots(tmp_path):
+    """13's ACK trust boundary + real index bytes, 14 typed traversal and 15 holds."""
+    from demiflow.execution.contracts.dataflow import CutContribution, CutRequest
+    from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+    from demiflow.execution.contracts.restore_index import encode_restore_index, MEDIA
+    from demiflow.execution.storage.gc import material_closure_members
+    from test_d14_boundary_proof import fixture
+    with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
+        physical = fixture()[3]
+        participant = compute_participant_id(work.stage_id, work.partition_id)
+        cut = CutRequest(identity('index-cut'), 1, physical.plan_revision, 1, (participant,), False,
+            schema='demiflow.dataflow_cut_request.v4', work_specs={work.work_id:work},
+            work_assignments={work.work_id:(lease.allocation_id,lease.boot_id,3)},
+            chunk_frontiers={}, handoff_completions={})
+        value = CutContribution(cut.cut_id, participant, lease.boot_id, (), {}, {}, (), (), {}, False,
+            schema='demiflow.dataflow_cut_contribution.v4', work_id=work.work_id,
+            allocation_id=lease.allocation_id, assignment_epoch=3)
+        image = RecoveryImage(identity('index-commit'), cut, (value,), {}, (),
+            schema='demiflow.dataflow_recovery_image.v5', completed_work={},
+            resume_work_ids=(work.work_id,), material_roots=(), evidence_refs=(), chunk_frontiers={})
+        owner,_ = bare(physical, store)
+        owner._action, owner._last_image = service._action, image
+        owner._fence = service._fence
+        def save(value, kind, media):
+            raw = encode_wire(value, type_name=kind, bounds=physical.bounds)
+            return store.put(iter((raw,)), max_bytes=len(raw), media_type=media)
+        image_ref = save(image, 'RecoveryImage', 'application/x-demiflow-recovery-image-v3')
+        work_ref = save(value, 'CutContribution', 'application/x-demiflow-cut-contribution-v4')
+        index = owner.project_restore_index(image, image_ref=image_ref, restore_refs={work.work_id:work_ref})
+        raw = encode_restore_index(index, bounds=physical.bounds)
+        index_ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=MEDIA)
+        assert set(material_closure_members(service._action.context, physical.bounds, (index_ref,))) == {
+            index_ref, image_ref, work_ref}
+        receipt = store.retain_closure(index_ref, owner='original-index')
+        assert receipt.present is True and receipt.charged_bytes == 0
+        released = store.release_closure(index_ref, owner='original-index')
+        assert released.present is None and released.charged_bytes == 0
+
+
 def original(journal, context):
     prototype,cut,completions,_ = setup()
     store=FakeStore();owner,_=bare(prototype._physical,store)

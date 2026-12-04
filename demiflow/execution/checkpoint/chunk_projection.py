@@ -192,6 +192,16 @@ def project_candidate(coordinator, pending, *, store):
                 for document in state[field]:
                     chunk = decode_wire_document(thaw_json(document), type_name='WorkChunk', bounds=bounds)
                     key = _position(chunk)
+                    retired = next((fact for fact in pending.memory_retirements
+                                    if _position(fact.chunk) == key), None)
+                    if retired is not None:
+                        if (field != 'retained_chunks' or not _same_range(retired.chunk, chunk)
+                                or retired.source_work_id != work_id):
+                            _fail('retired source differs from its original captured range', 'FENCED')
+                        # Its output is proved before commit. Do not reopen a
+                        # retired input; preserve the frozen boundary until the
+                        # actual drained output has been validated and held.
+                        continue
                     if key in source_chunks and source_chunks[key] != chunk:
                         _fail('source owners disagree on one saved source range')
                     if chunk.start_cursor.split_id not in work.source_split_ids:

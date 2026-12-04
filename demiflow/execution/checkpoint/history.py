@@ -370,7 +370,8 @@ def _source_recovery_commits(context, snapshot, state, bounds):
         _source_recovery_put(state, live, 'generation', generation, bounds)
         from demiflow.execution.seal.sealed_plans import load_execution_plan
         sealed = load_execution_plan(context.directory, action_id,
-            bounds=_source_recovery_workspace_bounds(state, bounds), deadline=state['deadline'])
+            bounds=_source_recovery_workspace_bounds(state, bounds), deadline=state['deadline'],
+            purpose='confirmed_results')
         _source_recovery_put(state, live, 'plan', sealed, bounds)
         physical = sealed['physical']
         image = _checkpoint_image_from_fact(context.journal, context.directory, action_id, live.get('latest'),
@@ -536,13 +537,21 @@ def _source_recovery_disposed(context, kind, row, state, bounds, page):
             proof = published[1:]
             if proof[0] != row['bytes']:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Original private publication changed its confirmed byte count')
-            # 12's original publication proof may name a binary native block.
-            # A JSON reader cannot authenticate it, and the public checksum
-            # verifier does not yet accept this remaining window/deadline.
-            # Keep the source gate closed rather than report valid bytes as
-            # corrupt or read an unadmitted body under an independent budget.
-            raise DataflowError('INCOMPATIBLE_HISTORY',
-                'Original private publication lacks bounded byte verification; confirmed outputs remain readable')
+            # Publication may name native binary bytes. Authenticate those
+            # exact bytes without decoding a body or starting another budget.
+            from pathlib import Path
+            from demiflow.execution.storage.artifact_proof import verify_artifact
+            relative = Path(row['path'])
+            if relative.is_absolute() or '..' in relative.parts:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Original private publication escapes its run')
+            workspace = _source_recovery_workspace_bounds(state, bounds, page)
+            result = verify_artifact(context, context.directory / relative, proof[0], proof[1],
+                bounds=workspace, retained=0, deadline=state['deadline'])
+            if result is not None:
+                raise DataflowError('UNKNOWN_EFFECT', 'Original binary proof did not confirm successful verification')
+            # This also checks the original absolute cutoff after a cache hit.
+            _source_recovery_workspace_bounds(state, bounds, page)
+            return True
         if proof[0] != row['bytes']:
             raise DataflowError('CORRUPT_ARTIFACT', 'Original private artifact changed its confirmed byte count')
         _source_recovery_carrier(context.directory, dict(path=row['path'], bytes=proof[0], sha256=proof[1]),

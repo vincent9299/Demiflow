@@ -75,6 +75,18 @@ def confirmed_work(coordinator, keys, sink):
 def validate(coordinator, output, cut, completions, *, store, confirmed=False):
     if type(output) is not DrainedDomainOutput or output.cut_id != cut.cut_id:
         _fail('Drained output differs from its original frozen cut')
+    pending = getattr(coordinator, '_pending', {}).get(cut.cut_id)
+    if not confirmed and pending is not None and any(
+            (f.domain_id, f.output_custody['sink_id']) == (output.domain_id, output.sink_id)
+            for f in pending.memory_retirements):
+        from .memory_retirement import validate as validate_memory
+        return validate_memory(coordinator, pending, output, store=store)
+    policy = coordinator._physical.chunk_policies.get(output.domain_id)
+    if (confirmed and policy is not None and policy.handoff_mode == 'memory_incremental'
+            and output.completion != 'terminal_satisfied'):
+        from .memory_retirement import is_retired_prefix, verify_confirmed
+        if is_retired_prefix(cut, completions, output):
+            return verify_confirmed(coordinator, cut, output, completions=completions, store=store)
     terminal = output.completion == 'terminal_satisfied'
     original_prefix = None
     if terminal:
@@ -197,7 +209,8 @@ def terminal_members(coordinator, cut, completions, prefix, *, confirmed=False):
         starts.setdefault(chunk.start_cursor.split_id, chunk.start_cursor)
         ends[chunk.end_cursor.split_id] = chunk.end_cursor
         if value.completion_reason == 'terminal_satisfied':
-            validate_terminal_completion_stop(value, prefix, bounds=bounds)
+            from .satisfaction import validate as validate_satisfaction
+            validate_satisfaction(coordinator, value, prefix=prefix)
         values.append((work, value.sinks[prefix['sink_id']]))
         previous = chunk
     # Upstream early exits must carry the same actual stop authorization too.
@@ -205,7 +218,10 @@ def terminal_members(coordinator, cut, completions, prefix, *, confirmed=False):
         belongs = (value.chunk is not None and value.chunk.domain_id == policy.domain_id
                    or value.chunk is None and {cursor.split_id for cursor in value.sources} & set(policy.source_split_ids))
         if value.completion_reason == 'terminal_satisfied' and belongs:
-            validate_terminal_completion_stop(value, prefix, bounds=bounds)
+            from .satisfaction import validate as validate_satisfaction
+            facts = getattr(value, 'work_satisfaction', None)
+            validate_satisfaction(coordinator, value,
+                prefix=None if facts is not None and facts['kind'] == 'local_limit' else prefix)
     return tuple(values), starts, ends
 
 
@@ -242,12 +258,19 @@ def validate_outputs(coordinator, cut, completions, outputs, *, store, confirmed
     for value in completions.values():
         if value.completion_reason != 'terminal_satisfied':
             continue
+        from .satisfaction import validate as validate_satisfaction
+        satisfaction = validate_satisfaction(coordinator, value)
+        if satisfaction is not None and satisfaction['kind'] == 'local_limit':
+            continue  # Original work completion, never a whole-action take.
         from demiflow.execution.contracts.terminal_prefix import terminal_satisfaction_digest
-        matches = [prefix for prefix in prefixes if value.terminal_stop_digest ==
-            terminal_satisfaction_digest(prefix, bounds=coordinator._physical.bounds)]
+        matches = [prefix for prefix in prefixes if (
+            satisfaction is not None and satisfaction['occurrence_id'] == prefix['terminal_id']
+            and (value.chunk is None or value.chunk.domain_id == prefix['domain_id'])) or (
+            satisfaction is None and value.terminal_stop_digest ==
+            terminal_satisfaction_digest(prefix, bounds=coordinator._physical.bounds))]
         if len(matches) != 1:
             _fail('Early completion lacks its exact accepted terminal prefix')
-        validate_terminal_completion_stop(value, matches[0], bounds=coordinator._physical.bounds)
+        validate_satisfaction(coordinator, value, prefix=matches[0])
     return covered
 
 

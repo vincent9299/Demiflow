@@ -215,7 +215,7 @@ class _PendingCut:
                  "completion_contributions", "owned_refs", "uncertain_refs", "pending_receipts",
                  "storage_key", "logical_units", "captures", "capture_plans", "initial_request",
                  "saved_captures", "publication_store", "captured_events", "driver_completed", "completed_captures",
-                 "gap_saved", "gap_adopted", "gap_saver_sets", "local_boundaries", "boundary_digests", "chunk_projection", "drained_outputs", "preparation_uncertain")
+                 "gap_saved", "gap_adopted", "gap_saver_sets", "local_boundaries", "boundary_digests", "chunk_projection", "drained_outputs", "preparation_uncertain", "memory_retirements")
 
     def __init__(self, request: CutRequest):
         self.request = request
@@ -247,6 +247,7 @@ class _PendingCut:
         self.chunk_projection = None
         self.drained_outputs = ()
         self.preparation_uncertain = False
+        self.memory_retirements = ()
 
 
 @dataclass(frozen=True)
@@ -807,8 +808,14 @@ class DataflowCheckpointCoordinator:
             if pending.chunk_projection is None:
                 pending.chunk_projection = project_candidate(self, pending, store=pending.publication_store)
             projection, result = pending.chunk_projection, []
+            from .memory_retirement import plans as memory_plans
+            result.extend(memory_plans(self, pending))
+            retired_keys = {(item['domain_id'], item['sink_id']) for item in result}
             terminal_key = None
             if terminal_prefix is not None:
+                if isinstance(terminal_prefix, Mapping) and (terminal_prefix.get('domain_id'), terminal_prefix.get('sink_id')) in retired_keys:
+                    raise DataflowError('INCOMPATIBLE_HISTORY',
+                        'Retired memory and a partial terminal prefix need their combined original range proof')
                 from .drained import qualify_terminal
                 prefix, facts, starts, ends = qualify_terminal(self, projection.request,
                     projection.completions, terminal_prefix)
@@ -827,7 +834,7 @@ class DataflowCheckpointCoordinator:
                 sinks = {sink for key in frontier.retained_deliveries
                          for sink in projection.completions[key].sinks}
                 for sink in sorted(sinks):
-                    if (domain, sink) == terminal_key:
+                    if (domain, sink) == terminal_key or (domain, sink) in retired_keys:
                         continue
                     facts, starts, ends = members(self, projection.request, projection.completions, domain, sink)
                     result.append(dict(domain_id=domain, sink_id=sink, start_cursors=starts, end_cursors=ends,
@@ -968,7 +975,8 @@ class DataflowCheckpointCoordinator:
     # -- D002 -------------------------------------------------------------
     def begin(self, *, final: bool, work_specs, work_assignments, completed_work,
               chunk_frontiers, handoff_completions, participants=None, residency=None, logical_units=None,
-              checkpoint_storage_bytes=None, inherited_sources=(), residency_inputs=None) -> CutRequest:
+              checkpoint_storage_bytes=None, inherited_sources=(), residency_inputs=None,
+              memory_retirements=()) -> CutRequest:
         """Freeze a candidate's actual work membership and original owner triples.
 
         Current callers supply every work map, including empty whole-work maps.
@@ -977,6 +985,10 @@ class DataflowCheckpointCoordinator:
         cut whose entire work set was already confirmed.
         Historical participant-only cuts remain readable through the historical
         decoders; they do not authorize a new execution candidate.
+        Memory retirements are original 03/12 local custody facts for W already
+        released before ACK. Their source member still captures (or inherits an
+        authenticated source boundary); retired compute work never recaptures.
+        The candidate must durably cover these ranges before it can commit.
         """
         with self._lock:
             self._check_open()
@@ -991,6 +1003,8 @@ class DataflowCheckpointCoordinator:
             if any(not isinstance(value, Mapping) for value in
                    (work_specs, work_assignments, completed_work, chunk_frontiers, handoff_completions)):
                 raise DataflowError('INVALID_CONTRACT', 'Cut requires all explicit logical work maps')
+            if type(memory_retirements) not in (tuple, list):
+                raise DataflowError('INVALID_CONTRACT', 'Memory retirements require a bounded original fact sequence')
             from demiflow.execution.contracts.chunk_checkpoint import CUT_SCHEMA, participant
             chunk_cut = bool(self._physical.chunk_policies)
             selected = ((tuple(participant(work) for work in work_specs.values()) if chunk_cut else self._participants)
@@ -1025,6 +1039,9 @@ class DataflowCheckpointCoordinator:
                     raise DataflowError('INVALID_CONTRACT', 'Residency has two competing membership sources')
                 residency = self._durable_metadata(request, residency_inputs)
             pending = _PendingCut(request)
+            if memory_retirements:
+                from .memory_retirement import register
+                pending.memory_retirements = register(self, request, memory_retirements)
             if inherited_sources:
                 if not chunk_cut:
                     raise DataflowError('FENCED', 'Inherited chunk sources require their explicit cut')
@@ -1983,10 +2000,23 @@ class DataflowCheckpointCoordinator:
             pending.captured_events[event.work_id] = event
             return facts
 
-    def _boundary_graph(self):
+    def _boundary_graph(self, *, retained=()):
         """Query the original 06 seal, never a currently edited business graph."""
+        from dataclasses import replace
         from demiflow.execution.seal.sealed_plans import load_execution_plan
-        sealed = load_execution_plan(self._action.context.directory, self._action.action_id)
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        bounds = self._physical.bounds
+        held = owned_control_memory((self._physical, self._last_image, self._pending_control_values(), retained),
+            maximum=bounds.max_resident_bytes, unique=True)
+        if held >= bounds.max_resident_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Boundary plan proof has no remaining control workspace')
+        remaining = replace(bounds, max_resident_bytes=bounds.max_resident_bytes-held)
+        deadline = time.monotonic() + bounds.timeout_ms / 1000
+        wall_deadline = getattr(self._action.context, 'deadline', None)
+        if wall_deadline is not None:
+            deadline = min(deadline, time.monotonic() + max(0, wall_deadline-time.time()))
+        sealed = load_execution_plan(self._action.context.directory, self._action.action_id,
+            bounds=remaining, deadline=deadline, purpose='confirmed_results')
         if sealed['physical'] != self._physical:
             raise DataflowError('FENCED', 'Boundary proof differs from the original sealed physical plan')
         return sealed['graph']
@@ -2128,6 +2158,8 @@ class DataflowCheckpointCoordinator:
                     contribution.effects, contribution.sinks)
                 or not matches_completion_lane(value, contribution)):
             raise DataflowError('CORRUPT_ARTIFACT', 'Completed boundary differs from its original authenticated contribution')
+        from .satisfaction import validate as validate_satisfaction
+        validate_satisfaction(self, value)
         return value
 
     def _completed_local_boundary(self, contribution, completion, graph):
@@ -2294,7 +2326,8 @@ class DataflowCheckpointCoordinator:
                 captures, p.capture_plans, p.saved_captures, p.captured_events,
                 p.local_boundaries, p.boundary_digests, p.driver_completed, p.completed_captures,
                 p.completion_contributions, p.gap_saved, p.gap_adopted, p.gap_saver_sets,
-                p.pending_receipts, p.logical_units, p.digests, p.boots, holds, p.uncertain_refs, p.drained_outputs, p.residency, projected))
+                p.pending_receipts, p.logical_units, p.digests, p.boots, holds, p.uncertain_refs,
+                p.drained_outputs, p.memory_retirements, p.residency, projected))
         return tuple(result)
 
     def _whole_input_facts(self, work, *, retained=()):
@@ -2449,6 +2482,8 @@ class DataflowCheckpointCoordinator:
                     != (value.allocation_id, value.boot_id, value.assignment_epoch)
                 or {cursor.split_id for cursor in value.sources} != set(work.source_split_ids)):
             raise DataflowError('FENCED', 'Completion differs from its frozen work and original run authority')
+        from .satisfaction import validate as validate_satisfaction
+        validate_satisfaction(self, value, require=True)
         deferred_terminal = (request.schema == 'demiflow.dataflow_cut_request.v5'
             and value.schema == 'demiflow.work_completion.v3'
             and value.completion_reason == 'terminal_satisfied' and value.terminal_stop_digest is not None)
@@ -2749,6 +2784,9 @@ class DataflowCheckpointCoordinator:
             self._verify_model_bindings(model_bindings, contributions, work_specs=request.work_specs)
             source_vector = self._merge_source_vector(contributions)
             if chunk_cut:
+                from .memory_retirement import compact as compact_memory
+                projection = compact_memory(self, pending, projection)
+                request, contributions = projection.request, projection.contributions
                 image = make_image(projection, commit_id='0' * 64, source_vector=source_vector,
                     confirmed={}, model_bindings=model_bindings, bounds=self._physical.bounds,
                     drained_outputs=pending.drained_outputs)

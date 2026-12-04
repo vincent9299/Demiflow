@@ -50,14 +50,80 @@ def test_private_json_expired_deadline_never_opens_its_carrier(monkeypatch):
             bounds=bounds(), deadline=time.monotonic() - 1, max_bytes=100)
 
 
-def test_private_publication_is_not_misread_as_json_or_falsely_disposed(monkeypatch):
+@pytest.mark.parametrize('failure', [None, 'unknown', 'deadline', 'budget'])
+def test_private_publication_uses_remaining_binary_proof_window(tmp_path, monkeypatch, failure):
+    from demiflow.execution.storage import artifact_proof
     monkeypatch.setattr(history, '_source_recovery_carrier', lambda *a, **k: pytest.fail('binary treated as JSON'))
     row = dict(path='materializations/action/output/part.pkl', bytes=123,
         reference_commit_id='commit', commit_id='commit')
-    state = dict(states={}, private_refs={row['path']: ('commit', 123, 'a' * 64)})
-    with pytest.raises(DataflowError, match='INCOMPATIBLE_HISTORY.*bounded byte verification'):
-        history._source_recovery_disposed(NS(), 'private_artifacts', row, state, bounds(), ())
+    state = dict(states={}, private_refs={row['path']: ('commit', 123, 'a' * 64)},
+        deadline=time.monotonic() + 30, live_image={'original': 'x' * 2048})
+    context, calls = NS(directory=tmp_path), []
+    def verify(run, path, size, sha256, *, bounds, retained, deadline):
+        calls.append((run, path, size, sha256, bounds, retained, deadline))
+        if failure == 'unknown':
+            raise OSError('original read still unknown')
+    monkeypatch.setattr(artifact_proof, 'verify_artifact', verify)
+    b = bounds()
+    if failure == 'budget':
+        b = replace(b, max_resident_bytes=1024)
+    if failure == 'deadline':
+        state['deadline'] = time.monotonic() - 1
+    if failure:
+        with pytest.raises(OSError if failure == 'unknown' else DataflowError):
+            history._source_recovery_disposed(context, 'private_artifacts', row, state, b, ())
+        assert bool(calls) == (failure == 'unknown')
+    else:
+        assert history._source_recovery_disposed(context, 'private_artifacts', row, state, b, ()) is True
+        run, path, size, digest, workspace, retained, deadline = calls[0]
+        assert run is context and path == tmp_path / row['path']
+        assert (size, digest) == (123, 'a' * 64)
+        assert 0 < workspace.max_resident_bytes < b.max_resident_bytes // 16
+        assert retained == 0 and deadline == state['deadline']
     assert state['private_refs'][row['path']] == ('commit', 123, 'a' * 64)
+
+
+def test_actual_binary_publication_checks_bytes_and_retry_without_decoding(tmp_path):
+    import hashlib
+    from demiflow.execution.storage.artifact_proof import ArtifactProofs
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    raw = b'\x80\x04\xff\x00' * 32768
+    path = tmp_path / 'materializations/action/output/part.pkl'
+    path.parent.mkdir(parents=True)
+    path.write_bytes(raw)
+    row = dict(path=path.relative_to(tmp_path).as_posix(), bytes=len(raw),
+        reference_commit_id='commit', commit_id='commit')
+    verifier = ArtifactProofs()
+    context = NS(directory=tmp_path, artifact_proof_verifier=lambda: verifier)
+    state = dict(states={}, private_refs={row['path']: ('commit', len(raw), hashlib.sha256(raw).hexdigest())},
+        deadline=time.monotonic() + 30, live_image={'original': 'x' * 4096})
+    assert history._source_recovery_disposed(context, 'private_artifacts', row, state, bounds(), ())
+    path.write_bytes(b'x' * len(raw))
+    with pytest.raises(RecoveryContractError):
+        history._source_recovery_disposed(context, 'private_artifacts', row, state, bounds(), ())
+    path.write_bytes(raw)
+    assert history._source_recovery_disposed(context, 'private_artifacts', row, state, bounds(), ())
+
+
+def test_boundary_graph_authentication_requests_only_confirmed_plan(monkeypatch):
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from demiflow.execution.seal import sealed_plans
+    from test_d14_boundary_proof import fixture
+    _, _, graph, physical, _, _, _ = fixture()
+    calls = []
+    def load(directory, action_id, **kw):
+        calls.append((directory, action_id, kw))
+        return dict(graph=graph, physical=physical)
+    monkeypatch.setattr(sealed_plans, 'load_execution_plan', load)
+    coordinator = object.__new__(DataflowCheckpointCoordinator)
+    coordinator._action = NS(context=NS(directory='/original', deadline=time.time()+30), action_id='action')
+    coordinator._physical = physical
+    coordinator._last_image, coordinator._pending = None, {}
+    assert coordinator._boundary_graph() is graph
+    directory, action, kw = calls[0]
+    assert (directory, action, kw['purpose']) == ('/original', 'action', 'confirmed_results')
+    assert 0 < kw['bounds'].max_resident_bytes < physical.bounds.max_resident_bytes
+    assert 0 < kw['deadline']-time.monotonic() <= 30
 
 
 def test_actual_large_native_fact_is_rejected_before_decoding_at_remaining_window(env, monkeypatch):

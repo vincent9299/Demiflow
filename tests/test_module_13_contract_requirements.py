@@ -170,6 +170,59 @@ def test_bad_receipt_never_settles_or_confirms(monkeypatch):
     assert not any(x[0] in ('settle', 'confirm') for x in log)
 
 
+@pytest.mark.parametrize('direct_verifier', [False, True], ids=['actual_run_port', 'actual_14_component'])
+def test_native_publication_staging_unknown_keeps_receipt_for_retry(env, monkeypatch, direct_verifier):
+    """Real 12 cleanup must block ACK until its own original temporary settles."""
+    from pathlib import Path
+    from demiflow.execution.checkpoint import commit as native
+    from demiflow.execution.outputs.block_sink import BlockSink
+    from demiflow.execution.storage.artifact_proof import ArtifactProofs
+    from demiflow.execution.contracts.recovery_contract import SourcePosition
+    sink, calls, staging = BlockSink(env.action, 'sink'), [], []
+    verifier = ArtifactProofs()
+    if direct_verifier:
+        # Exercise actual 12 cleanup independently of the still migrating 01
+        # verifier wrapper. The other parameter uses that unmodified run port.
+        monkeypatch.setattr(env.run, 'artifact_proof_verifier', lambda: verifier)
+    original = sink.commit
+    def publish(prepared, context):
+        calls.append(context.commit_id)
+        return original(prepared, context)
+    monkeypatch.setattr(sink, 'commit', publish)
+    def after_receipt(point, commit_id):
+        if point == 'after_sink_receipt':
+            marker = sink.root / (commit_id + '.json')
+            path = marker.with_name(marker.name + '.staging')
+            path.write_bytes(marker.read_bytes())
+            staging.append(path)
+    unlink = Path.unlink
+    def unavailable(path, *args, **kw):
+        if path in staging:
+            raise OSError('original publication staging still owned')
+        return unlink(path, *args, **kw)
+    owner = CommitCoordinator(env.action)
+    try:
+        with monkeypatch.context() as failure:
+            failure.setattr(native, 'fault_point', after_receipt)
+            failure.setattr(Path, 'unlink', unavailable)
+            with pytest.raises((OSError, DataflowError, RecoveryContractError)):
+                owner.commit(1, outputs={'sink':(sink, ({'x':1},))}, position=SourcePosition('input', 1))
+        fact = env.run.journal.execution_commit(calls[0])
+        assert fact['status'] == 'prepared' and set(fact['receipts']) == {'sink'}
+        result, = owner.recover({'sink':sink})
+        assert result['status'] == 'acked' and len(calls) == 1
+        assert all(not path.exists() for path in staging)
+        with env.run.journal._connection() as db:
+            assert db.execute("SELECT 1 FROM runtime_artifacts WHERE path LIKE '%.staging'").fetchone() is None
+    finally:
+        for path in staging:
+            unlink(path, missing_ok=True)
+            env.run.release_temporaries([path])
+        with monkeypatch.context() as cleanup:
+            cleanup.setattr(env.run, 'artifact_proof_verifier', lambda: verifier)
+            owner.recover({'sink':sink})
+
+
 def test_inheritance_keeps_exact_public_admission_threshold():
     from demiflow.execution.contracts.control_memory import owned_control_memory
     ref = ArtifactRef('e' * 64, 128, 'run', 'e' * 64, WORK_COMPLETION_MEDIA)
