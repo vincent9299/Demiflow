@@ -180,8 +180,7 @@ REAL_SHARED_ONLY = 29_000_000  # any fails (parking ineligible), shared fits
 
 def test_real_private_prompt_downstream_makes_source_to_limit_shared_only(tmp_path):
     """Fully real: the nonrecoverable private-journal prompt blocks parking; only shared fits."""
-    from d11_scenario import compile_limit_private_prompt
-    from demiflow.planning.dataflow_place import validate_physical_dataflow
+    from d11_scenario import compile_limit_private_prompt, validate_candidate
     graph, physical = compile_limit_private_prompt(tmp_path, REAL_SHARED_ONLY, shared=True)
     assert _modes(physical) == [('memory_incremental', 'same_host_shared'),
                                 ('memory_incremental', 'any'), ('memory_incremental', 'any')]
@@ -193,7 +192,7 @@ def test_real_private_prompt_downstream_makes_source_to_limit_shared_only(tmp_pa
                                           bounds=physical.bounds)
     assert candidate.backing_bytes == 1 << 20 and candidate.consumer_materialization_bytes == 0
     assert candidates.native_floor(limit, [candidate], physical.bounds) <= window < limit.kernel.configuration['codec_min_bytes']
-    validate_physical_dataflow(graph, physical)
+    validate_candidate(graph, physical)
 
 
 @pytest.mark.parametrize('case', ['plain_host', 'too_small'])
@@ -219,8 +218,7 @@ def _bound():
 
 
 def test_stub_source_shared_only_feasible_seals_native_edge_and_net_window(monkeypatch):
-    from d11_scenario import compile_range_unparkable
-    from demiflow.planning.dataflow_place import validate_physical_dataflow
+    from d11_scenario import compile_range_unparkable, validate_candidate
     graph, physical = compile_range_unparkable(37000, shared=True, monkeypatch=monkeypatch, bound=_bound())
     assert _modes(physical) == [('memory_incremental', 'same_host_shared'), ('memory_incremental', 'any')]
     limit = next(node for node in graph.nodes if node.kernel.kind == 'LimitOp')
@@ -236,7 +234,7 @@ def test_stub_source_shared_only_feasible_seals_native_edge_and_net_window(monke
     floor = candidates.native_floor(limit, [candidate], physical.bounds)
     assert floor == config['codec_min_bytes'] - removable + shells
     assert floor <= window < config['codec_min_bytes']
-    validate_physical_dataflow(graph, physical)
+    validate_candidate(graph, physical)
 
 
 @pytest.mark.parametrize('case', ['plain_host', 'projection', 'no_native_bound', 'too_small', 'wide_window'])
