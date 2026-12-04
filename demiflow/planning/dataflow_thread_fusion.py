@@ -5,10 +5,9 @@ or timed batch flushes. Logical state/recovery/effect declarations remain intact
 """
 from dataclasses import replace
 from ..resources.contracts import ResourceProfile
+from .dataflow_registry import terminal_registry
 
-_TERMINALS = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches',
-    'count', 'columns', 'schema', 'size_bytes', 'materialize', 'run_stream', 'run',
-    'write_lance', 'write_file'})
+_TERMINALS = frozenset(terminal_registry())
 
 
 def _overlapping_calls(kernel):

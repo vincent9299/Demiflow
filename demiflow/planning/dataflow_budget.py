@@ -124,9 +124,43 @@ def _finite_input_kernel_proof(kernel, inputs, selected, *, bounds, policy):
             or any(type(value) is not int or not 0 <= value < 2**63 for value in proof.values())
             or not 0 < proof['resident_bytes'] <= working):
         raise _error('INVALID_CONTRACT', 'Finite input owner returned an invalid residency proof')
-    # No independent kernel-spool storage grant exists on the first candidate.
-    # Original durable producer quotas cannot be spent a second time here.
-    return proof if proof['storage_bytes'] == 0 else None
+    # Storage is one peak shared by all finite ports of this logical work.
+    # The caller must seal it on StageSpec and charge simultaneous work in the
+    # original solver; a proof alone does not grant the runtime any storage.
+    return proof if proof['storage_bytes'] <= bounds.max_spill_bytes else None
+
+
+def bind_finite_spill(graph, stages, exchanges, snapshots, splits, *, bounds, policy):
+    """Seal only proved, independent finite-spool shares on current grants.
+
+    Reliable finite/durable inputs keep their existing exchange ownership;
+    this projection grants no second spool to an adopted input. Recompute
+    after every grant or handoff change, including optional workspace slack.
+    """
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    modes = {edge.edge_id: edge.mode for edge in exchanges}
+    incoming = {occ: [] for occ in nodes}
+    for edge in graph.edges:
+        incoming[edge.consumer].append(edge)
+    result = []
+    for stage in stages:
+        shares = {}
+        for occurrence in stage.occurrences:
+            kernel = nodes[occurrence].kernel
+            edges = incoming[occurrence]
+            if (len(stage.occurrences) != 1 or not edges or not kernel.inputs
+                    or any(port.requirement != 'finite_complete' for port in kernel.inputs)
+                    or any(modes[edge.edge_id] != 'memory_incremental' for edge in edges)):
+                continue
+            proof = complete_input_residency(graph, occurrence, stage, snapshots, splits,
+                                             bounds=bounds, policy=policy)
+            if proof is None:
+                raise _error('RESOURCE_INFEASIBLE', 'Finite memory candidate lacks its original work/storage proof')
+            if proof['storage_bytes']:
+                shares[occurrence] = proof['storage_bytes']
+        # None on a historical/ordinary stage carries no independent permit.
+        result.append(replace(stage, kernel_spill_bytes=shares or None))
+    return tuple(result)
 
 
 def complete_input_floor_graph(graph, floor_graph, snapshots, splits, *, bounds, policy):
@@ -249,7 +283,7 @@ def payload_workspace(bounds: Bounds, *, metadata_bytes=0) -> int:
 
 
 def default_profile(operation: LogicalOp | None, *, bounds: Bounds, state="none",
-                     codec_workspace=True, concurrency=None) -> ResourceProfile:
+                     codec_workspace=True, concurrency=None, additional_instance_bytes=0) -> ResourceProfile:
     # The run memory budget covers admitted data, separately from process RSS.
     # Reserve the same working set used by physical residency, not a fixed
     # per-stage 64 MiB allowance multiplied by pipeline length.
@@ -265,7 +299,10 @@ def default_profile(operation: LogicalOp | None, *, bounds: Bounds, state="none"
         working_set += bounds.max_state_bytes * owners
         minimum += bounds.max_state_bytes * owners
     from demiflow.execution.compiler_support.dataflow_native import collect_fixed_residency
-    fixed = collect_fixed_residency(operation, concurrency=concurrency)
+    fixed = collect_fixed_residency(operation, bounds=bounds, concurrency=concurrency)
+    if type(additional_instance_bytes) is not int or additional_instance_bytes < 0:
+        raise _error('INVALID_CONTRACT', 'Additional instance bytes must be a finite nonnegative fact')
+    fixed += additional_instance_bytes
     if fixed > bounds.max_resident_bytes:
         from ..execution.contracts.dataflow_errors import DataflowRecoveryError
         raise DataflowRecoveryError("RESOURCE_INFEASIBLE",
@@ -508,7 +545,7 @@ def codec_window(kernel, operation, bounds, *, explicit_limits=frozenset()):
         # A platform actor that bounds what it appends reserves that bound
         # instead of a full output row; the kernel holds every output to it.
         from demiflow.execution.compiler_support.dataflow_native import declared_output_growth
-        growth = declared_output_growth(operation, row_bytes=bounds.max_row_bytes) if operation is not None else None
+        growth = declared_output_growth(operation, bounds=bounds, concurrency=calls) if operation is not None else None
         call_input = bounds.max_row_bytes
         call_output = bounds.max_row_bytes if growth is None else min(bounds.max_row_bytes, growth)
         minimum -= calls * (bounds.max_batch_bytes + bounds.max_row_bytes) - (
@@ -586,13 +623,14 @@ def minimum_workspace_graph(graph, bounds, *, allow_measured_terminal=False, mea
 
 
 def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bounds, source_domains=None,
-                             source_snapshots=()):
+                             source_snapshots=(), instance_overheads=None):
     """Expand optional codec capacity inside each selected co-resident group.
 
     A worker in a phased group need not share its slack with unrelated phases.
     Publication is a single driver grant, shared across the phases that use it.
     """
     from fractions import Fraction
+    instance_overheads = instance_overheads or {}
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation, graph_workspace_bytes
     from demiflow.execution.contracts.relational_region import MEASURED_KINDS, owns_member_windows
     reservation = PublicationReservation(floor_graph, stages, bounds)
@@ -627,15 +665,15 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
                 values[occ] = target - minimum
         extras[stage.stage_id] = values
 
-    from .dataflow_place import _source_hosts, _isolation_tokens, _resident_replicas, _source_widths
+    from .dataflow_place import _source_hosts, _host_profile_capable, _resident_replicas, _source_widths
     source_widths = _source_widths(stages, source_snapshots)
     eligible_hosts = {}
     for stage in stages:
         eligible = tuple(host for host in _source_hosts(hosts, stage.occurrences, source_domains)
-            if set(_isolation_tokens(stage.profile)) <= set(host.isolation_capabilities)
+            if _host_profile_capable(stage.profile, host)
             and stage.profile.requests['cpu_millis'] <= host.logical_resources.get(
                 'cpu_millis', host.logical_resources.get('cpu', 0) * 1000)
-            and max(stage.resident_bytes, stage.profile.requests['memory_bytes'])
+            and max(stage.resident_bytes, stage.profile.requests['memory_bytes']) + instance_overheads.get(stage.stage_id, 0)
                 <= host.logical_resources.get('memory_bytes', 0))
         if not eligible:
             raise _error('RESOURCE_INFEASIBLE', 'No source-capable host can hold the original stage floor')
@@ -650,7 +688,8 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
             if count != min(len(stage.partitions), stage.replica_target):
                 raise _error('INVALID_CONTRACT', 'Whole codec slack requires finalized actual replica targets')
             return count
-        footprint = sum(max(s.resident_bytes, s.profile.requests['memory_bytes']) * replicas(s) for s in group)
+        footprint = sum((max(s.resident_bytes, s.profile.requests['memory_bytes'])
+                         + instance_overheads.get(s.stage_id, 0)) * replicas(s) for s in group)
         # Aggregate cluster headroom may strand an indivisible worker. Only
         # grow optional windows from room safe under any existing placement.
         smallest_host = min(int(host.logical_resources.get('memory_bytes', 0))

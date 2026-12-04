@@ -39,29 +39,30 @@ def finite_input_residency(spec, *, input_bounds, bounds, memory_bytes, policy):
                  memory_bytes=memory_bytes, policy=policy)
 
 
-def checkpoint_storage_requirement(graph, stages, *, bounds, exchanges=(), residency=None,
+def checkpoint_storage_requirement(graph, stages, *, bounds, sources, exchanges=(), residency=None,
                                    policy=None, splits=()):
     """Ask the checkpoint owner for a passive storage bound, or no proof.
 
-    Only declared graph, placement and limits cross this compile boundary.
+    Only the declared graph, original source snapshots, placement and limits
+    cross this compile boundary; native formats cannot be inferred from kind.
     No coordinator, run journal, store or worker is created by this query.
     """
     from demiflow.execution.checkpoint.coordinator import checkpoint_storage_bound
     return checkpoint_storage_bound(graph, stages, bounds=bounds,
-        exchanges=exchanges, residency=residency, policy=policy, splits=splits)
+        exchanges=exchanges, residency=residency, policy=policy, splits=splits, sources=sources)
 
 
-def checkpoint_capture_memory(graph, stage, *, bounds, splits, stages=(), exchanges=(), policy=None):
+def checkpoint_capture_memory(graph, stage, *, bounds, splits, sources, stages=(), exchanges=(), policy=None):
     """Ask the Worker owner for simultaneous capture/save space, or no proof.
 
-    The original owner derives this from its formats and enforced windows;
+    The original owner derives this from sealed sources, formats and windows;
     the compiler consumes the result without reaching live execution objects.
     """
     from demiflow.execution.worker.checkpoint_budget import CheckpointMemory, capture_memory_bound
     if len(stages) > 1 and policy is not None:
         from demiflow.execution.worker.checkpoint_budget import work_snapshot_bounds
         works = work_snapshot_bounds(graph, stages, exchanges=exchanges,
-            splits=splits, policy=policy, bounds=bounds)
+            splits=splits, sources=sources, policy=policy, bounds=bounds)
         if works is None:
             return None
         # Prefix works keep their original whole/spool memory. Only the
@@ -74,6 +75,23 @@ def checkpoint_business_minimum(*, bounds):
     """Ask 12 for ordinary completion space, outside checkpoint authority."""
     from demiflow.execution.outputs.sinks import completion_business_minimum
     return completion_business_minimum(bounds=bounds)
+
+
+def whole_completion_bound(graph, physical, *, stage, work):
+    """Compose the original member and format owners without creating a hold.
+
+    The work is an immutable declaration from the same original plan. This
+    query neither authorizes its inputs nor constructs any execution service.
+    V5 includes the bounded R4 origins and demand-edge evidence in the
+    original work_satisfactions member.09 proves that complete envelope;16
+    owns its encoding/decoding coexistence. Never fall back to the cheaper
+    historical format when a current proof is missing.
+    Unknown members remain unknown through the format proof.
+    """
+    from demiflow.execution.worker.checkpoint_budget import work_completion_member_limits
+    from demiflow.execution.contracts.completion_bounds import work_completion_format_bound
+    return _checked_completion_format(work_completion_format_bound(work_completion_member_limits(
+        graph, physical, stage=stage, work=work), schema='demiflow.work_completion.v5'))
 
 
 def check_action(kind, arguments=None):
@@ -126,7 +144,8 @@ def materialized_record_materials_bound(source):
     return bound(source)
 
 
-def chunk_requirements(graph, stages, *, exchanges, snapshots, splits, policy, bounds, chunk_policy):
+def chunk_requirements(graph, stages, *, exchanges, snapshots, splits, policy, bounds,
+                       chunk_policy=None, chunk_policies=None):
     """Compose the existing Worker, checkpoint and terminal owner proofs.
 
     Values are passive format/workspace facts. Neither this query nor the
@@ -135,12 +154,27 @@ def chunk_requirements(graph, stages, *, exchanges, snapshots, splits, policy, b
     from demiflow.execution.worker.checkpoint_budget import work_snapshot_bounds, chunk_snapshot_overhead
     from demiflow.execution.checkpoint.coordinator import checkpoint_storage_bound
     from demiflow.execution.outputs.sinks import chunk_terminal_supported
-    if not chunk_terminal_supported(graph):
-        return None
-    args = dict(exchanges=exchanges, splits=splits, policy=policy, bounds=bounds, chunk_policy=chunk_policy)
+    from demiflow.execution.contracts.dataflow import ChunkPolicy
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from collections.abc import Mapping
+    if chunk_policy is not None and chunk_policies is not None:
+        raise DataflowError('INVALID_CONTRACT', 'Chunk proof accepts one domain policy form')
+    if chunk_policies is None:
+        if type(chunk_policy) is not ChunkPolicy:
+            raise DataflowError('INVALID_CONTRACT', 'Chunk proof requires original typed policies')
+        chunk_policies = {chunk_policy.domain_id: chunk_policy}
+    if (not isinstance(chunk_policies, Mapping) or not chunk_policies
+            or any(type(value) is not ChunkPolicy or key != value.domain_id
+                   for key, value in chunk_policies.items())):
+        raise DataflowError('INVALID_CONTRACT', 'Chunk proof requires a nonempty original domain map')
+    for chunk in chunk_policies.values():
+        if not chunk_terminal_supported(graph, occurrences=chunk.occurrences):
+            return None
+    args = dict(exchanges=exchanges, splits=splits, sources=snapshots,
+                policy=policy, bounds=bounds, chunk_policies=chunk_policies)
     works = work_snapshot_bounds(graph, stages, **args)
-    overhead = chunk_snapshot_overhead(graph, stages, sources=snapshots, **args)
-    storage = checkpoint_storage_bound(graph, stages, sources=snapshots, **args)
+    overhead = chunk_snapshot_overhead(graph, stages, **args)
+    storage = checkpoint_storage_bound(graph, stages, **args)
     if works is None or overhead is None or storage is None:
         return None
     return works, overhead, storage
@@ -162,3 +196,47 @@ def validate_source_request_policy(reference):
             raise DataflowError('INVALID_CONTRACT', 'Source request_policy is not a valid named reference') from None
         raise DataflowError('UNSUPPORTED_CAPABILITY',
             'This source connector has no controlled_attempts adapter for request_policy')
+
+
+def driver_control_retained_bound(graph, physical, *, bounds):
+    """Read 03's original dispatch/registry/handler coexistence proof."""
+    from demiflow.execution.action_driver.control_residency import driver_control_retained_bound as query
+    value = query(graph, physical, bounds=bounds)
+    if value is not None and (type(value) is not int or not 0 <= value < 2**63):
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        raise DataflowError('INVALID_CONTRACT', 'Driver retained bound must be nonnegative int63 or unknown')
+    return value
+
+
+def chunk_completion_bound(graph, physical, *, stage):
+    """Read 09's complete chunk format from its original member proof."""
+    from demiflow.execution.worker import checkpoint_budget
+    query = getattr(checkpoint_budget, 'chunk_completion_bound', None)
+    if query is None:
+        return None
+    return _checked_completion_format(query(graph, physical, stage=stage))
+
+
+def _checked_completion_format(value):
+    """Keep the same complete 16 format proof for whole and chunk consumers.
+
+    Format owners count actual encode/decode/freeze coexistence. The compiler
+    neither copies their formula nor adds another copy allowance to that peak.
+    Unknown stays unknown; malformed or overflowing facts cannot authorize C.
+    """
+    from demiflow.execution.contracts.completion_bounds import CompletionFormatBound
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    if value is None:
+        return None
+    if (type(value) is not CompletionFormatBound or any(type(amount) is not int
+            or not 0 < amount < 2**63 for amount in (value.encoded_bytes,
+                value.decoded_resident_bytes, value.encode_peak_bytes, value.decode_peak_bytes))
+            or value.peak_bytes < max(value.encoded_bytes, value.decoded_resident_bytes)):
+        raise DataflowError('INVALID_CONTRACT', 'Completion requires its complete int63 format proof')
+    return value
+
+
+def source_frame_storage_bound(*, source_record_metadata_bytes, bounds):
+    """Consume the same complete durable F0 as the original source reader."""
+    from demiflow.execution.worker.checkpoint_budget import source_frame_storage_bound as query
+    return query(source_record_metadata_bytes=source_record_metadata_bytes, bounds=bounds)

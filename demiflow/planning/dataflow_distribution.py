@@ -78,6 +78,27 @@ def routed_distribution(producer, spec, requirement):
     return _plain(partitions)
 
 
+def _validate_input_distribution(requirement, layout, partitions):
+    """A derived route fact must also meet the original consumer requirement.
+
+    One owner can receive every key without a hash exchange. Multiple owners
+    need the exact keys, encoding and bucket ordinals, including on override
+    and final-validation paths; an unknown layout cannot stand in for them.
+    """
+    kind = requirement.get('kind', 'unknown')
+    if kind == 'unknown':
+        return
+    valid = layout.partitions == tuple(partitions)
+    if len(partitions) > 1:
+        valid = valid and layout.kind == kind
+    if kind == 'hash' and layout.kind == 'hash':
+        valid = valid and (layout.keys == tuple(requirement['keys'])
+            and layout.key_encoding_version == requirement['key_encoding_version']
+            and layout.partition_function == requirement['partition_function'])
+    if not valid:
+        raise DataflowError('INVALID_CONTRACT', 'Selected route does not satisfy the sealed input distribution')
+
+
 def infer_layouts(graph, stages, exchanges, *, optimize=False):
     """Recompute every occurrence and channel after the final route selection."""
     from .dataflow_place import _topo_order
@@ -99,7 +120,22 @@ def infer_layouts(graph, stages, exchanges, *, optimize=False):
             if edge.edge_id not in channels or edge.producer not in outputs or edge.input_port in inputs:
                 raise DataflowError('INVALID_CONTRACT', 'Distribution graph lacks one original routed input')
             original = channels[edge.edge_id]
+            producer_partitions = owners[edge.producer].partitions
+            route = nodes[edge.producer].kernel.configuration.get('graph_route')
+            reader = node.kernel.configuration.get('graph_reader')
+            # The explicit graph adapter gives each reader exactly its named
+            # router bucket. All ordinary edges still cover the entire stage.
+            projected = (route is not None and reader in route['reader_ids']
+                and producer_partitions == tuple(route['reader_ids'])
+                and original.producer_partitions == (reader,)
+                and original.routing == 'forward' and not original.keys)
+            if ((original.producer_partitions != producer_partitions and not projected)
+                    or original.consumer_partitions != owners[occ].partitions):
+                raise DataflowError('INVALID_CONTRACT',
+                    'Selected route does not cover the original producer and consumer partitions in order')
             producer = outputs[edge.producer]
+            if projected:
+                producer = replace(producer, partitions=original.producer_partitions)
             requirement = requirements.get(edge.input_port, {})
             if requirement.get('kind') == 'range':
                 raise DataflowError('UNSUPPORTED_CAPABILITY', 'Range partition execution is not implemented')
@@ -113,6 +149,7 @@ def infer_layouts(graph, stages, exchanges, *, optimize=False):
                                    distribution=replace(producer, partitions=original.consumer_partitions))
                 channels[edge.edge_id] = original
             layout = routed_distribution(producer, original, requirement)
+            _validate_input_distribution(requirement, layout, owners[occ].partitions)
             inputs[edge.input_port] = routed[edge.edge_id] = layout
         outputs[occ] = infer_output_distribution(node, inputs, output_partitions=owners[occ].partitions)
     return outputs, routed, tuple(channels[edge.edge_id] for edge in exchanges)
@@ -188,6 +225,23 @@ def bind_layouts(graph, stages, exchanges, *, optimize=False, seal_windows=True)
 def validate_layouts(graph, physical):
     """Check the sealed claims against original operations and actual routes."""
     outputs, routed, _ = infer_layouts(graph, physical.stages, physical.exchanges)
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    channels = {edge.edge_id: edge for edge in physical.exchanges}
+    for edge in graph.edges:
+        selected = channels[edge.edge_id]
+        incoming = nodes[edge.consumer].kernel.configuration.get('graph_route')
+        outgoing = nodes[edge.producer].kernel.configuration.get('graph_route')
+        if incoming is not None:
+            expected = incoming['routing']
+            keys = (('graph_reader',) if expected == 'target' else
+                    tuple(incoming['key_fields']) if expected == 'hash' else ())
+            if selected.routing != expected or selected.keys != keys:
+                raise DataflowError('INVALID_CONTRACT', 'Selected edge differs from declared graph routing')
+        if outgoing is not None:
+            reader = nodes[edge.consumer].kernel.configuration.get('graph_reader')
+            if (reader not in outgoing['reader_ids'] or selected.producer_partitions != (reader,)
+                    or selected.routing != 'forward' or selected.keys):
+                raise DataflowError('INVALID_CONTRACT', 'Selected edge differs from declared graph routing')
     for stage in physical.stages:
         expected = {occ: outputs[occ] for occ in stage.occurrences}
         if (stage.output_distributions != expected

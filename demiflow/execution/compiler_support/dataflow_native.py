@@ -1,32 +1,15 @@
-"""Which native declaration is this? Answered next to the classes that define it.
+"""Compiler-owned assembly of passive source, operator and output facts.
 
-The plan compiler needs to know a few facts about native declarations: which
-factory a validated declaration names, how a datasource is read, whether
-a Lance source reads keys only, whether a sink publishes natively. Each answer
-is an identity check against one concrete class. Those checks live here, on the
-execution side, so the compiler asks a question and never names the class.
-
-Rules for this module:
-
-* Every check is the same check the compiler made before: ``is`` stays ``is``,
-  ``type(x) is`` stays ``type(x) is``, ``isinstance`` stays ``isinstance``. A
-  class path string is not class identity and is never used here.
-* Every class import is local to the function that needs it and happens only on
-  the path that needed it before, so a plain CPU plan still initialises no
-  native service module.
-* Functions only. Nothing is added to the factory classes: their identity
-  covers the code of each method, so a new method would change the identity of
-  every plan that uses them.
-* ``native_model_declaration`` remains the authority that validates a native
-  declaration. This module only reads its result.
+Domain recognition, native capacities and operator identity come from the
+module 10 public projections. The compiler combines those facts with neutral
+ports/resources and constructs the sole KernelSpec; it never starts services.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Mapping
 
-from demiflow.data.plan import CallableSpec
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.dataflow_kinds import binding_adapter_for, kind_records
 
@@ -46,105 +29,9 @@ DECLARATION_LOWERINGS: Mapping[str, str] = MappingProxyType({
 })
 
 
-@dataclass(frozen=True)
-class NativeVariant:
-    """A recognised service declaration and the configuration keys it adds, in order."""
-    name: str
-    configuration: Mapping[str, Any]
-    state: str | None = None
-
-
-def model_variant(declaration) -> str | None:
-    """Which model factory a validated native declaration names, if any."""
-    if declaration is None:
-        return None
-    from demiflow.execution.operator_bindings.dataflow_model_factory import CacheFactory, PromptFactory, RoutedPromptFactory
-    if declaration.target is RoutedPromptFactory:
-        return ROUTED_PROMPT
-    if declaration.target is PromptFactory:
-        return PROMPT
-    if declaration.target is CacheFactory:
-        return CACHE
-    return None
-
-
 def declaration_lowering(variant) -> str | None:
-    """The registered lowering symbol of a model variant, or ``None`` for generic lowering."""
+    """The compiler-owned lowering for a domain owner's passive category."""
     return DECLARATION_LOWERINGS.get(variant)
-
-
-def cache_runtime_state(callable_spec):
-    """What the cache wrapper says about nested callback state; ``None`` means recoverable."""
-    owner = getattr(callable_spec.target, '__self__', callable_spec.target)
-    return owner.validate_runtime_state()
-
-
-def _ordinary_fetch_declaration(operation):
-    from sys import modules
-    fetch = modules.get('demiflow.collect.fetch_declaration')
-    callable_spec = getattr(operation, 'callable', None)
-    if fetch is not None and getattr(callable_spec, 'target', None) is fetch.FetchFactory:
-        from demiflow.execution.contracts.dataflow_errors import DataflowError
-        from demiflow.data.plan import MapOp
-
-        args = callable_spec.constructor_args
-        controls = getattr(operation, 'stream_options', None)
-        if (type(operation) is not MapOp or controls is None or len(args) != 1
-                or type(args[0]) is not fetch.FetchDeclaration
-                or callable_spec.constructor_kwargs or callable_spec.call_args or callable_spec.call_kwargs
-                or controls.execution != 'inline' or controls.concurrency != args[0].concurrency
-                or controls.callable_scope != 'stage' or controls.row_result != 'mapping'
-                or controls.catch or operation.cache is not None):
-            raise DataflowError('INVALID_CONTRACT', 'Download requires its passive ordinary declaration')
-        return args[0]
-    return None
-
-
-def native_variant(operation, declaration, *, bounds=None) -> NativeVariant | None:
-    """Recognise a service declaration and compute the configuration it adds."""
-    fetch = _ordinary_fetch_declaration(operation)
-    if fetch is not None:
-        configuration = {'resource_budget': fetch.budget_projection(bounds), 'material_output': True}
-        if fetch.request_policy_ref is not None:
-            configuration['request_policy_ref'] = fetch.request_policy_ref
-        return NativeVariant('resource_material_output', configuration)
-    # This exact domain reader is an ordinary callback. The planner receives
-    # generic read/recovery facts, never a domain operation or dispatch branch.
-    from demiflow.data.plan import actor_owner
-    actor = actor_owner(getattr(getattr(operation, 'callable', None), 'target', None))
-    from sys import modules
-    receipts = modules.get('demiflow.collect.document_receipts')
-    if receipts is not None and type(actor) is receipts.ReadDocumentReceipt:
-        return NativeVariant('verified_read', {'material_output': True}, 'adapter')
-    reading = modules.get('demiflow.collect.reading')
-    if reading is not None and type(actor) is reading.ReadDocuments:
-        from demiflow.execution.operator_bindings.predicate_state import predicate_policy
-        controls = getattr(operation, 'stream_options', None)
-        concurrency = getattr(controls, 'concurrency', 1)
-        if actor.reuse_workers > concurrency * actor.document_concurrency:
-            raise DataflowError('INVALID_CONTRACT',
-                               'reuse_workers exceeds the admitted map document concurrency')
-        unproven = (predicate_policy(actor.when)[1] == 'nonrecoverable'
-                    or predicate_policy(actor.context.build_inputs)[1] != 'none')
-        return NativeVariant('verified_read', {}, 'nonrecoverable' if unproven else 'adapter')
-    if declaration is None:
-        return None
-    name, configuration, state = None, {}, None
-    from demiflow.execution.operator_bindings.dataflow_search import NativeSearchCall
-    if declaration.target is NativeSearchCall:
-        from demiflow.execution.operator_bindings.dataflow_search import budget_projection
-        from demiflow.execution.operator_bindings.search_state import semantic_state
-        name = 'resource_effect'
-        state = semantic_state(declaration.constructor_args[0])
-        configuration['resource_budget'] = budget_projection(declaration.constructor_args[0], bounds)
-        if declaration.constructor_args[0].request_policy_ref is not None:
-            configuration['request_policy_ref'] = declaration.constructor_args[0].request_policy_ref
-    from demiflow.operators.lookup import LanceLookup
-    if declaration.target is LanceLookup:
-        from demiflow.execution.operator_bindings.predicate_state import predicate_policy
-        _, mode, _ = predicate_policy(declaration.constructor_kwargs.get('when'))
-        name, state = 'lookup', 'nonrecoverable' if mode == 'nonrecoverable' else 'adapter'
-    return NativeVariant(name, configuration, state) if name is not None else None
 
 
 def datasource_kind(datasource) -> str:
@@ -185,120 +72,27 @@ def publishes_natively(sink) -> bool:
 
 
 
-# A typed row encodes each JSON value as {"t": kind, "v": value}: at most nine times
-# the value's canonical JSON bytes with its separator (one digit and a comma become
-# '{"t":"int","v":1}' and a comma). Ten bounds that, plus the field it is stored in.
-TYPED_ROW_EXPANSION = 10
-OUTPUT_FIELD_BYTES = 4096
+def declaration_facts(operation, *, bounds, concurrency):
+    """Consume the domain owner's facts without inspecting its live classes."""
+    from demiflow.execution.operator_bindings.passive_facts import operator_declaration_facts
+    return operator_declaration_facts(operation, bounds=bounds, concurrency=concurrency)
 
 
-def declared_output_growth(operation, *, row_bytes):
-    """Bytes a per-record call of an exact platform actor can add to its input row, or None.
-
-    Only actors whose own code bounds what they append supply it, from their
-    declared facts. Never probe an unknown callable or run its constructor.
-    """
-    fetch = _ordinary_fetch_declaration(operation)
-    if fetch is not None:
-        return fetch.appended_bytes_bound()
-    import types
-    from demiflow.data.plan import CallableSpec
-    declaration = getattr(operation, 'callable', None)
-    if not isinstance(declaration, CallableSpec):
-        return None
-    target = declaration.target
-    actor = target.__self__ if type(target) is types.MethodType else target
-    from demiflow.operators.lookup import LanceLookup
-    from demiflow.kv import Lookup
-    if type(actor) in (LanceLookup, Lookup):
-        return TYPED_ROW_EXPANSION * actor.max_bytes + OUTPUT_FIELD_BYTES
-    from demiflow.collect.operators import SearchWeb
-    if type(actor) is SearchWeb:
-        # The bound worker adapter validates the complete ordinary output row
-        # with document(row, response_bytes(...)) before it leaves the kernel.
-        from demiflow.collect.search_contract import response_bytes
-        return TYPED_ROW_EXPANSION * response_bytes(row_bytes) + OUTPUT_FIELD_BYTES
-    from demiflow.operator_llm.runtime import PromptActor
-    if type(actor) is PromptActor:
-        # A plain text prompt bounds its one appended field by its response cap.
-        bound = actor.appended_bytes_bound()
-        return None if bound is None else TYPED_ROW_EXPANSION * bound + OUTPUT_FIELD_BYTES
-    return None
-
-
-def operator_instance_resident_bytes(operation):
-    """Indivisible instance-owned bytes already included in the kernel profile.
-
-    Exact platform owners describe their existing cache capacities. Zero means
-    there is no independently proven instance share to split from that profile;
-    it does not assert zero heap/RSS or release unknown business-owned objects.
-    Program decoding and per-call buffers never become instance residency here.
-    """
-    import types
-    declaration = getattr(operation, 'callable', None)
-    if not isinstance(declaration, CallableSpec):
+def collect_fixed_residency(operation, *, bounds, concurrency):
+    """Known native bytes inside the declared profile, not a proof of UDF RSS."""
+    if operation is None:
         return 0
-    target = declaration.target
-    actor = target.__self__ if type(target) is types.MethodType else target
-    from demiflow.operators.lookup import LanceLookup
-    if type(actor) is LanceLookup:
-        return 8 * 1024**2
-    from demiflow.lance.search import VectorSearch
-    if type(actor) is VectorSearch:
-        from demiflow.lance.flow_contract import vector_search_facts
-        options = vector_search_facts(operation)['arguments']['options']
-        return options['index_cache_size_bytes'] + options['metadata_cache_size_bytes']
-    return 0
+    facts = declaration_facts(operation, bounds=bounds, concurrency=concurrency)
+    resident = facts['resident_bytes']
+    if resident is None:
+        # The caller retains its original payload/state/explicit worker grant.
+        # Unknown domain bytes do not authorize sharing or recovery.
+        return 0
+    return resident - facts['additional_instance_bytes']
 
 
-def collect_fixed_residency(operation, *, concurrency):
-    """Fixed native collect workspace, counted once per actual concurrent call.
-
-    Only exact platform actors supply facts. Never probe attributes of an
-    unknown callable or execute its constructor while compiling a plan.
-    """
-    fetch = _ordinary_fetch_declaration(operation)
-    if fetch is not None:
-        return fetch.reserved_bytes(concurrency)
-    import types
-    from demiflow.data.plan import CallableSpec
-    declaration = getattr(operation, 'callable', None)
-    if not isinstance(declaration, CallableSpec):
-        return 0
-    target = declaration.target
-    actor = target.__self__ if type(target) is types.MethodType else target
-    if actor is None or type(actor) in (types.FunctionType, types.BuiltinFunctionType):
-        return 0
-    from demiflow.operators.lookup import LanceLookup
-    if type(actor) is LanceLookup:
-        return operator_instance_resident_bytes(operation) + 2 * concurrency * actor.max_bytes
-    from demiflow.lance.search import VectorSearch
-    if type(actor) is VectorSearch:
-        from demiflow.lance.flow_contract import vector_search_facts
-        options = vector_search_facts(operation)['arguments']['options']
-        # Each actual query owns its scan, Arrow/Python results and converted
-        # query vector. The table caches belong to the single shared instance.
-        # Both profile endpoints call this function: codec slack cannot reclaim
-        # any of these native declarations. This is admitted capacity, not a
-        # claim that arbitrary native libraries have no other process RSS.
-        call = (options['io_buffer_size'] + options['max_result_bytes']
-                + options['max_python_result_bytes'] + 8 * options['max_query_dimensions'])
-        return operator_instance_resident_bytes(operation) + concurrency * call
-    from demiflow.operator_llm.packing import PackPromptInputs, packing_facts
-    if type(actor) is PackPromptInputs:
-        facts = packing_facts(actor)
-        return facts['reserved_bytes'] // actor.arguments['concurrency'] * concurrency
-    from demiflow.objects import ReadLocalObject
-    from demiflow.collect.documents import DecodeDocument
-    from demiflow.collect.image_resize import EncodeImage
-    from demiflow.collect.wiki_syntax import ParseWikitext
-    if type(actor) not in (ReadLocalObject, DecodeDocument, EncodeImage, ParseWikitext):
-        return 0
-    from demiflow.collect.flow_contract import collect_facts
-    facts = collect_facts(actor)
-    # The original declaration already includes its concurrency. A public map
-    # may override that value: use the actual scheduled concurrency exactly once.
-    return facts['reserved_bytes'] // actor.arguments['concurrency'] * concurrency
+def declared_output_growth(operation, *, bounds, concurrency):
+    return declaration_facts(operation, bounds=bounds, concurrency=concurrency)['output_growth_bytes']
 
 
 def graph_write_configuration(operation):
@@ -407,120 +201,21 @@ def bind_graph_write_schemas(graph, *, bounds):
     return replace(graph, nodes=tuple(nodes))
 
 
-def native_operator_declaration(operation):
-    from demiflow.execution.operator_bindings.dataflow_model_factory import native_model_declaration
-    return native_model_declaration(operation)
-
-
 def describe_operator(operation, *, bounds=None, projection='execution', describe_value=None):
-    """Describe a cold operator through one closed, passive entry.
-
-    execution returns the original factory/capability facts using supplied
-    bounds. capability returns only its category, including unknown. The two
-    identity projections preserve the original operation or nested value
-    identity without constructing factories or calculating runtime budgets.
-    describe_value is only the original neutral seal recursion, never a user
-    callback. No projection starts an actor, opens a source or acquires a grant.
-    """
+    """Keep the seal/compiler facade while consuming the owner's public ports."""
     if projection not in {'execution', 'capability', 'operation_identity', 'value_identity'}:
         raise ValueError('Unknown operator description projection')
     if projection != 'execution':
         if bounds is not None:
             raise TypeError('Identity/capability projection does not accept runtime bounds')
-        from demiflow.execution.operator_bindings import passive_facts
-        if projection == 'capability':
-            if describe_value is not None:
-                raise TypeError('Capability projection does not accept identity recursion')
-            return passive_facts._operation_capability(operation)
-        from demiflow.execution.seal.program_identity import describe
-        if describe_value is not describe:
-            raise TypeError('Identity projection requires the original neutral identity recursion')
-        if projection == 'operation_identity':
-            return passive_facts._operation_facts(operation, describe_value=describe_value)
-        return passive_facts._value_identity(operation)
+        from demiflow.execution.operator_bindings.passive_facts import operator_identity_facts
+        return operator_identity_facts(operation, projection=projection, describe_value=describe_value)
     if bounds is None:
         raise TypeError('Execution projection requires bounds')
     if describe_value is not None:
         raise TypeError('Execution projection does not accept identity recursion')
-    from .operator_policy import classify_operator_state, function_residency_kind
-
-    declaration = native_operator_declaration(operation)
-    model = model_variant(declaration)
-    variant = native_variant(operation, declaration, bounds=bounds)
-    callable_spec = getattr(operation, 'callable', None)
-    external_stores = ()
-    if type(callable_spec) is CallableSpec:
-        from demiflow.execution.operator_bindings.passive_facts import external_content_declarations
-        external_stores = external_content_declarations(callable_spec)
-        if external_stores:
-            from demiflow.data.plan import MapOp
-            if type(operation) is not MapOp:
-                raise DataflowError('UNSUPPORTED_CAPABILITY',
-                                   'External reader requires the registered MapOp material adapter')
-    state = None
-    ownership = 'none'
-    if isinstance(callable_spec, CallableSpec):
-        target = callable_spec.target
-        import functools
-        import types
-        if (type(target) is types.MethodWrapperType and target.__name__ == '__call__'
-                and type(target.__self__) is functools.partial):
-            target = target.__self__
-        while isinstance(target, functools.partial):
-            target = target.func
-        policy = classify_operator_state(target, phase='declaration')
-        ownership = policy.ownership
-        state = {'function': 'none', 'factory': 'auto_json', 'auto_json': 'auto_json',
-                 'hooks': 'adapter', 'unsupported': 'nonrecoverable'}[policy.mode]
-        if policy.mode == 'function':
-            state = function_residency_kind(callable_spec.target, call_args=callable_spec.call_args,
-                                            call_kwargs=callable_spec.call_kwargs)
-        elif model == 'cache' and getattr(operation, 'cache', None) is None and cache_runtime_state(callable_spec) is not None:
-            state = 'nonrecoverable'
-    from demiflow.data.plan import StreamGroupBatchesOp
-    if type(operation) is StreamGroupBatchesOp:
-        # pack_group is only the passive row shape. The native grouping
-        # algorithm owns pending members, dependencies and its relative timer.
-        state, ownership = 'auto_json', 'partitionable'
-    if model == 'cache':
-        # CacheCall owns the original callbacks and authenticated frontier even
-        # when the underlying business function itself has no mutable slots.
-        if getattr(operation, 'cache', None) is not None:
-            from demiflow.data.result_cache import cache_state_restriction
-            restriction = cache_state_restriction(callable_spec.target,
-                operation.cache.get('when'), operation.cache.get('cache_when'),
-                call_args=callable_spec.call_args, call_kwargs=callable_spec.call_kwargs,
-                concurrency=operation.stream_options.concurrency if operation.stream_options is not None else 1)
-            state = 'nonrecoverable' if restriction is not None else 'adapter'
-        else:
-            state = 'adapter' if state != 'nonrecoverable' else state
-    from demiflow.execution.operator_bindings.dataflow_model_factory import prompt_residency_declared
-    embedding_residency = False
-    if model == 'embedding':
-        from demiflow.execution.operator_bindings.dataflow_model_factory import embedding_residency_declared
-        embedding_residency = embedding_residency_declared(declaration)
-
-    from demiflow.execution.operator_bindings.request_budgets import declaration_budgets
-    from demiflow.execution.operator_bindings.driver_model_records import offline_driver_configuration
-    from demiflow.execution.operator_bindings.dataflow_model_media import declaration_driver_workspace
-    from demiflow.operator_llm.response_records import declaration_record_facts
-    record_facts = declaration_record_facts(declaration)
-    from demiflow.execution.operator_bindings.request_client import request_client_facts, request_resource_bytes
-    resource_refs, resource_count = request_client_facts(callable_spec)
     concurrency = getattr(getattr(operation, 'stream_options', None) or operation, 'concurrency', 1)
-    resource_bytes = request_resource_bytes(count=resource_count, concurrency=concurrency,
-                                            row_bytes=bounds.max_row_bytes)
-    return dict(declaration=declaration, model=model, variant=variant, state=state, ownership=ownership,
-                prompt_residency=prompt_residency_declared(declaration),
-                embedding_residency=embedding_residency,
-                external_content_stores=external_stores,
-                request_budgets=declaration_budgets(declaration),
-                driver_model_configuration=offline_driver_configuration(declaration),
-                driver_workspace_bytes=declaration_driver_workspace(declaration, bounds),
-                explicit_request_resources=({'policy_refs': list(resource_refs), 'count': resource_count}
-                                            if resource_count else None),
-                request_resource_bytes=resource_bytes,
-                response_record_facts=record_facts, additional_instance_bytes=record_facts[0] + resource_bytes)
+    return declaration_facts(operation, bounds=bounds, concurrency=concurrency)
 
 
 def _effect(spec, operation, ordinary_fetch, verified_read=False):
@@ -635,6 +330,8 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         input_distribution=_distribution(spec), field_lineage=_field_lineage(spec),
         output_cardinality='one' if resident_prompt or resident_embedding else _cardinality(spec, fetch), snapshot_mode=snapshot,
         replay_equivalence='exact' if field_only else 'unproven')
+    if 'lifecycle' in facts:
+        contract['lifecycle'] = facts['lifecycle']
     if 'native_input_view' in roles:
         contract['native_input'] = 'preserve_backing'
     from demiflow.execution.operator_bindings.checkpoint import pending_image_declaration, business_wait_declaration
@@ -646,6 +343,13 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         contract['business_wait'] = business_wait
     ordered = kind in {'SortOp', 'WriteOp'} or kind == 'union' and spec.configuration.get('ordered', False)
     fields = dict(execution_contract=contract, ordered_output=ordered, binding_adapter=adapter)
+    if 'process_lifecycle' in facts:
+        fields['process_lifecycle'] = facts['process_lifecycle']
+    network = facts.get('browser_network')
+    if network is not None:
+        if network != 'isolated_http_v1':
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Operator browser network declaration is not supported')
+        fields['browser_network'] = network
     if external_stores:
         from demiflow.execution.contracts.dataflow import thaw_json
         fields.update(external_content_stores=thaw_json(external_stores), material_output=True)
@@ -671,22 +375,17 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         from demiflow.execution.contracts.dataflow_codec import _json_config
         fields['options'] = {**_json_config(spec.configuration.get('options', {})),
                              'response_records': record_options}
-    shared_bytes = operator_instance_resident_bytes(operation)
+    shared_bytes = facts.get('instance_share_bytes') or 0
     instance_bytes = shared_bytes + record_bytes + facts.get('request_resource_bytes', 0)
     if instance_bytes:
         fields['instance_resident_bytes'] = instance_bytes
         # Only the exact original actor-owned cache is common to shared views.
         # Record/request auxiliaries remain separately bound to each occurrence.
         fields['shared_instance_resident_bytes'] = shared_bytes
-    fetch_declaration = _ordinary_fetch_declaration(operation)
-    if fetch_declaration is not None and fetch_declaration.policy.local is not None:
-        fields['local_read_roots'] = [fetch_declaration.policy.local.root]
-    from demiflow.data.plan import actor_owner
-    from sys import modules
-    receipts = modules.get('demiflow.collect.document_receipts')
-    actor = actor_owner(getattr(getattr(operation, 'callable', None), 'target', None))
-    if receipts is not None and type(actor) is receipts.ReadDocumentReceipt and actor.run_ref is not None:
-        fields['local_read_roots'] = [actor.run_ref.directory]
+    if variant is not None and variant.name in {'resource_material_output', 'verified_read'} and 'local_read_roots' not in facts:
+        raise DataflowError('INVALID_CONTRACT', 'Operator declaration lacks its original local read roots fact')
+    if facts.get('local_read_roots'):
+        fields['local_read_roots'] = list(facts['local_read_roots'])
 
     return fields, effect
 

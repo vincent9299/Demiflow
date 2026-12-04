@@ -254,7 +254,7 @@ def compile_write(operation, *, program_ref, bounds):
                       output_bound_bytes=bounds.max_row_bytes, mergeable=False)
 
 
-def _with_operator_facts(kernel, *, operation=None, facts=None):
+def _with_operator_facts(kernel, *, operation=None, facts=None, bounds=None):
     from demiflow.execution.compiler_support.dataflow_native import operator_execution_fields
 
     fields, effect = operator_execution_fields(kernel, operation=operation, facts=facts)
@@ -273,12 +273,22 @@ def _with_operator_facts(kernel, *, operation=None, facts=None):
         elif 'concurrency' in configuration:
             configuration['concurrency'] = limits.replica
     profile = kernel.profile
+    if fields.get('browser_network') is not None:
+        profile = replace(profile, requirements={**_plain(profile.requirements or {}),
+            'browser_network': fields['browser_network']})
     additional = (facts or {}).get('additional_instance_bytes', 0)
     if type(additional) is not int or additional < 0:
         raise _error('INVALID_CONTRACT', 'Additional instance bytes must be a finite nonnegative fact')
     if additional:
-        profile = replace(profile, requests={**profile.requests,
-                          'memory_bytes': profile.requests['memory_bytes'] + additional})
+        resources = getattr(getattr(operation, 'native_options', None), 'worker_resources', None) or {}
+        # Fixed resources must fit the original run even without an explicit
+        # worker request. The same check also keeps them inside that request.
+        default_profile(operation, bounds=bounds, state=kernel.state,
+            concurrency=kernel.configuration.get('concurrency', 1),
+            additional_instance_bytes=additional)
+        if 'memory_bytes' not in resources:
+            profile = replace(profile, requests={**profile.requests,
+                              'memory_bytes': profile.requests['memory_bytes'] + additional})
     return replace(kernel, configuration=configuration, effect=effect, profile=profile)
 
 
@@ -327,10 +337,10 @@ def compile_kernel_spec(
     declared = declaration_lowering(facts['model'])
     if declared is not None:
         selected = _lowering(declared)(operation, facts['declaration'], program_ref=program_ref, bounds=bounds)
-        return _with_operator_facts(selected, operation=operation, facts=facts)
+        return _with_operator_facts(selected, operation=operation, facts=facts, bounds=bounds)
     if definition.compiler_symbol != _GENERIC_LOWERING:
         selected = _lowering(definition.compiler_symbol)(operation, program_ref=program_ref, bounds=bounds)
-        return _with_operator_facts(selected, operation=operation, facts=facts)
+        return _with_operator_facts(selected, operation=operation, facts=facts, bounds=bounds)
     traits = (_NATIVE_TRAITS if isinstance(operation, NativeOperation) else _TRAITS).get(kind)
     if traits is None:
         raise _error("UNSUPPORTED_CAPABILITY", "operator traits are not registered: " + kind)
@@ -389,7 +399,7 @@ def compile_kernel_spec(
         output_bound_bytes=bounds.max_row_bytes,
         mergeable=mergeable,
     )
-    kernel = _with_operator_facts(kernel, operation=operation, facts=facts)
+    kernel = _with_operator_facts(kernel, operation=operation, facts=facts, bounds=bounds)
     from .dataflow_budget import bind_finite_algorithm_floor
     return bind_finite_algorithm_floor(kernel, bounds=bounds)
 
@@ -451,7 +461,7 @@ def bind_occurrences(
 
 def validate_graph(graph: DataflowGraph, *, bounds: Bounds) -> None:
     """Validate DAG structure, ports, reachability and recomputable identity."""
-    if graph.schema not in {_SCHEMA, "demiflow.dataflow_graph.v4"}:
+    if graph.schema not in {_SCHEMA, "demiflow.dataflow_graph.v4", "demiflow.dataflow_graph.v5"}:
         raise _error("INVALID_CONTRACT", "unexpected graph schema")
     if len(graph.nodes) + len(graph.jobs) > bounds.max_nodes:
         raise _error("BUDGET_EXCEEDED", "graph exceeds node budget")
@@ -646,7 +656,7 @@ class _Capture:
                   program_ref: ArtifactRef | None) -> int:
         self._check_node_budget()
         if kind in {'transform', 'relational'} and 'execution_contract' not in kernel.configuration:
-            kernel = _with_operator_facts(kernel)
+            raise _error('INVALID_CONTRACT', 'Captured operator lacks its original passive execution facts')
         index = len(self.nodes)
         occurrence = _hash(["dataflow-occurrence-v3", self.action_id, index])
         configuration = _plain(kernel.configuration)
@@ -773,6 +783,12 @@ class _Capture:
             configuration.update(bulk_key_hydration=True, lance_key_source=self.nodes[child_indices[0][0]].occurrence_id,
                                  payload_columns=list(fixed_exclusion[1]))
             kernel = replace(kernel, configuration=configuration)
+        # Relational sources bypass compile_kernel_spec but still need the
+        # same owner facts. In particular their native adapter has a lifecycle;
+        # an empty compiler-made contract cannot stand in for that projection.
+        from demiflow.execution.compiler_support.dataflow_native import describe_operator
+        facts = describe_operator(source, bounds=self.bounds)
+        kernel = _with_operator_facts(kernel, operation=source, facts=facts, bounds=self.bounds)
         index = self._add_node("relational", kernel, semantic, {}, code_identity, None)
         self._remember_codec_window(index)
         if reducer is not None:
@@ -790,10 +806,11 @@ class _Capture:
     def capture_chain(self, source: SourcePlan, plan: LogicalPlan, path: tuple[str, ...]) -> int:
         if len(path) > self.bounds.max_depth:
             raise _error("BUDGET_EXCEEDED", "plan path exceeds depth budget")
-        root = id(source)
         index = self.capture_source(source, path)
         for operation in plan.operations:
-            op_key = (root, id(operation))
+            # A declaration is shared only on the same captured prefix. The
+            # same immutable operation can also be applied again downstream.
+            op_key = (index, id(operation))
             if op_key in self.alias_op:
                 index = self.alias_op[op_key]
                 continue
@@ -874,8 +891,7 @@ class _Capture:
                     group = _hash(['dataflow-task-group-v3', self.action_id, len(self.nodes)])
                 kernel = replace(kernel, configuration={**_plain(kernel.configuration),
                     'task_batch_rows': int(task_rows), 'task_group': group, 'task_origin': origin}, state=state,
-                    mergeable=kernel.mergeable and state == 'none',
-                    profile=default_profile(operation, bounds=self.bounds, state=state))
+                    mergeable=kernel.mergeable and state == 'none')
             elif kernel.kind in {'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp', 'RandomSampleOp'}:
                 group = self.nodes[index].kernel.configuration.get('task_group')
                 if group is not None:

@@ -25,6 +25,37 @@ def context(tmp_path_factory):
     return corpus.Context(tmp_path_factory.mktemp('configuration'))
 
 
+def lower_case(name, context):
+    """Use the original corpus declarations with explicit passive defaults.
+
+    The shared corpus's old executor shim predates ExecutionConfig. This test
+    owns no run: preserve its three literal default cases directly in the
+    compiler carrier instead of reconstructing a retired execution adapter.
+    """
+    from demiflow.execution.compiler_support.dataflow_compile_inputs import (
+        CompileAction, CompileDefaults, CompileInputs, ReportBindings,
+    )
+    from demiflow.planning.dataflow_compile import lower_action
+    from demiflow.planning.dataflow_policy import DEFAULT_LIMITS
+    built = corpus.CASES[name](context)
+    dataset = built.get('dataset')
+    source = built['source'] if dataset is None else dataset._source
+    plan = built['plan'] if dataset is None else dataset._plan
+    bounds = corpus.BOUNDS[built.get('bounds', 'default')]()
+    defaults = {None: CompileDefaults(), 'local': CompileDefaults(batch_rows=512, partitions=3),
+        'local_without_rows': CompileDefaults(block_size=64),
+        'block_only': CompileDefaults(block_size=128)}[built.get('executor')]
+    action_id = 'corpus-' + name.replace('/', '-').replace('@', '-')
+    request = CompileAction(kind=built['kind'], source=source, plan=plan,
+                            arguments=built['arguments'], action_id=action_id)
+    report = (ReportBindings(corpus.report_for(source, plan, action_id,
+        terminal=built.get('report_terminal', True))) if built.get('report') else None)
+    batch = DEFAULT_LIMITS['batch_rows']
+    inputs = CompileInputs(defaults=defaults, report=report,
+        aggregate_batch_rows=min(batch, defaults.batch_rows or batch, defaults.block_size or batch))
+    return lower_action(request, bounds=bounds, inputs=inputs), bounds, source, plan
+
+
 @pytest.fixture(scope='module')
 def graphs(context):
     from demiflow.execution.pipeline.managed_native import capture_pipeline
@@ -32,7 +63,7 @@ def graphs(context):
     compiled = {}
     for name in sorted(corpus.CASES):
         try:
-            compiled['case ' + name] = corpus.lower_case(name, context)[0].graph
+            compiled['case ' + name] = lower_case(name, context)[0].graph
         except Exception:
             continue          # a refused declaration has no graph; refusals are pinned by the corpus test
     for name in sorted(corpus.CAPTURED):
@@ -74,7 +105,7 @@ def test_small_sort_corpus_cases_refuse_the_actual_insufficient_algorithm_window
     windows = finite_spool_windows(kernel, bounds=bounds, memory_bytes=bounds.max_resident_bytes)
     assert windows['execution_bytes'] < sort_workspace_floor(bounds)
     with pytest.raises(DataflowError, match='Sort finite windows cannot fit'):
-        corpus.lower_case(f'budget/{operation}@{budget}', context)
+        lower_case(f'budget/{operation}@{budget}', context)
 
 
 def test_every_key_the_corpus_produces_has_one_writer(graphs):
@@ -133,7 +164,10 @@ def test_every_key_a_reader_asks_for_is_explained():
                            'stream_protocol', 'worker_host_ref', 'native_host_admission',  # run format and placement
                            'sink_id',                                                # sink declaration
                            'ancestor', 'targets',                                   # inside graph_result
-                           'cache', 'cache_namespace'}                             # explicit retired-field rejection only
+                           'cache', 'cache_namespace',                             # explicit retired-field rejection only
+                           'bindings', 'reply'}                                    # SearchChildRequests IPC configuration
+    for name in ('bindings', 'reply'):
+        assert access['literal'][name] == ['execution/operator_bindings/search_child_requests.py']
     for name in ('cache', 'cache_namespace'):
         assert access['literal'][name] == ['execution/kernels/dataflow.py']
     # The retired v3 writer read partition_id from a sink declaration. Current

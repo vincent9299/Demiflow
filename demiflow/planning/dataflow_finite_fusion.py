@@ -7,13 +7,14 @@ it never moves sources, asynchronous actors, devices or user isolation grants.
 from dataclasses import replace
 
 from ..resources.contracts import ResourceProfile
+from .dataflow_registry import terminal_registry
 
 _FINITE = frozenset({'join', 'exclude_keys', 'SortOp', 'RandomShuffleOp'})
-_TERMINALS = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches',
-    'count', 'columns', 'schema', 'size_bytes', 'materialize'})
+_TERMINALS = frozenset(terminal_registry())
 
 
-def fuse_finite_suffix(graph, stages, *, policy, bounds, hosts, source_domains=None):
+def fuse_finite_suffix(graph, stages, *, policy, bounds, hosts, source_domains=None,
+                       preserve_occurrences=()):
     from .dataflow_place import _source_hosts
     if not policy.fusion:
         return stages
@@ -31,7 +32,8 @@ def fuse_finite_suffix(graph, stages, *, policy, bounds, hosts, source_domains=N
         while len(incoming.get(current, ())) == 1:
             candidate = incoming[current][0].producer
             node, kernel = nodes[candidate], nodes[candidate].kernel
-            if (candidate in used or len(outgoing.get(candidate, ())) != 1
+            if (candidate in used or candidate in preserve_occurrences
+                    or len(outgoing.get(candidate, ())) != 1
                     or node.kind == 'source' or kernel.effect != 'pure'
                     or kernel.resource_role != 'cpu'):
                 break

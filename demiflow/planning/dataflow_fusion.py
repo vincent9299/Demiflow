@@ -8,10 +8,10 @@ from dataclasses import replace
 
 from ..resources.contracts import ResourceProfile
 from ..execution.contracts.dataflow import FIXED_SCAN_BATCHES
+from .dataflow_registry import terminal_registry
 
 _SOURCES = frozenset({'items', 'range', 'file', 'lance', 'materialized', 'iterable', 'literal_empty'})
-_TERMINALS = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches',
-    'count', 'columns', 'schema', 'size_bytes', 'materialize'})
+_TERMINALS = frozenset(terminal_registry())
 
 
 def fuse_single_worker_pipeline(graph, stages, *, policy, bounds, hosts=None, source_domains=None):

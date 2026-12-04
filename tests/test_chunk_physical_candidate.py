@@ -12,7 +12,7 @@ from demiflow.planning.dataflow_place import solve_residency
 from demiflow.resources.contracts import ResourceProfile
 from test_chunk_contract import policy
 from test_chunk_checkpoint_bounds import candidate
-from test_checkpoint_work_window import prepared, identity_row
+from test_module_04_runtime_fixtures import prepared, identity_row
 from test_runtime_v3_x import make_bounds
 from demiflow.planning.dataflow_chunks import _compile_chunk_candidate
 from demiflow.planning.dataflow_place import validate_physical_dataflow, plan_chunk_work
@@ -207,14 +207,16 @@ def test_public_graph_candidate_reuses_real_owner_bounds_and_sealed_loader(tmp_p
         from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
         from demiflow.execution.worker.mailbox import ControlMailbox
         stage = original.stages[0]
+        fixture_host = execution._services.hosts[0]
         lease = WorkerLease('reader-test', 'reader-boot', stage.stage_id, stage.partitions,
-            'local', 'reader-test', execution._sealed.code_pin_ref, 2**62)
+            fixture_host.provider, fixture_host.host_id, execution._sealed.code_pin_ref, 2**62)
         assignment = replace(execution._assignment(lease, stage), sealed=sealed, plan_id=chosen.plan_id)
         # Loading a mismatched sealed policy must fail before any program is
         # installed. This direct loader fixture grants no host source access.
         runtime = RuntimeServices(execution._services.store, execution._services.journal_service,
             chosen.bounds, assignment, lambda: int(time() * 1000), lambda: None, {}, {},
-            host_source_domains=(), request_bindings=assignment.request_bindings)
+            host_source_domains=(), host_store_domains=fixture_host.store_domains,
+            request_bindings=assignment.request_bindings)
         with pytest.raises(DataflowError, match='Chunk .*original sealed'):
             load_worker_programs(assignment, store=execution._services.store, bounds=chosen.bounds)
         worker = DataflowWorkerExecutor(services=runtime,

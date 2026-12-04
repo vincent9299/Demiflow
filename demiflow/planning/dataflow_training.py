@@ -1,5 +1,6 @@
 """Lower a training declaration into job value ports and finite ordinary row branches."""
 from dataclasses import replace
+from collections.abc import Mapping
 
 from ..data.native_options import parse_native_options
 from ..data.plan import CallableSpec, MapBatchesOp
@@ -11,6 +12,19 @@ from .dataflow_configuration import fixed_dataset_source
 
 FIT_CONFIGURATION_FIELDS = frozenset({'semantics', 'train_schema', 'monitor_schemas', 'media_fields',
                                       'retrain_id', 'parent'})
+
+
+def _validate_selected_steps(steps, saved):
+    if (type(steps) not in (list, tuple) or not steps
+            or any(type(step) is not int or step <= 0 or step not in saved for step in steps)
+            or len(set(steps)) != len(steps)):
+        raise DataflowError('INVALID_CONTRACT', 'Model selection must name an original saved step')
+
+
+def _validate_parent_selection(parent):
+    _validate_selected_steps(parent.steps, parent.declaration.recipe.save_steps)
+    if len(parent.steps) != 1:
+        raise DataflowError('INVALID_CONTRACT', 'A parent model must select exactly one saved step')
 
 
 def _fixed_input(capture, source, plan, path):
@@ -43,6 +57,8 @@ def _fit(capture, decl, path):
     try:
         fixed = [(name, _fixed_input(capture, source, plan, path + (name,))) for name, source, plan in decl.inputs]
         parent = decl.parent
+        if isinstance(parent, ModelSelection):
+            _validate_parent_selection(parent)
         parent_job = _fit(capture, parent.declaration, path + ("parent",)) if isinstance(parent, ModelSelection) else None
         recipe = decl.recipe
         spec = CallableSpec.create(recipe.trainer)
@@ -70,6 +86,14 @@ def _fit(capture, decl, path):
         capture.active_fits.remove(decl)
 
 
+def _predictor_declaration(operation):
+    from demiflow.execution.operator_bindings.dataflow_model_factory import prediction_cache_declaration
+    predictor = operation.fit.recipe.predictor
+    if operation.cache is not None and predictor.output_cardinality != 'one_to_one':
+        raise DataflowError('INVALID_CONTRACT', 'Prediction cache requires the original fixed one-to-one batch')
+    return prediction_cache_declaration(CallableSpec.create(predictor.factory), operation.cache)
+
+
 def predict_batch_operation(operation):
     """The one map_batches operation a PredictOp lowers to; constructs nothing.
 
@@ -78,7 +102,7 @@ def predict_batch_operation(operation):
     """
     from .dataflow_compile import _plain
     predictor = operation.fit.recipe.predictor
-    spec = CallableSpec.create(predictor.factory)
+    spec, _ = _predictor_declaration(operation)
     return spec, MapBatchesOp(spec, predictor.batch_size, predictor.batch_format, False,
                          operation.native_options or parse_native_options(_plain(predictor.native_options), family="batch_transform"),
                          concurrency=operation.concurrency, node_concurrency=operation.node_concurrency,
@@ -90,12 +114,29 @@ def predict_batch_operation(operation):
 
 def validate_predict_declaration(operation, *, bounds, batch=None):
     """Static run preflight of a PredictOp: its predictor batch kernel and step bound."""
-    from .dataflow_compile import compile_kernel_spec
+    from .dataflow_compile import compile_kernel_spec, _plain
     if batch is None:
         _, batch = predict_batch_operation(operation)
     if len(operation.steps) > bounds.max_partitions:
         raise DataflowError("BUDGET_EXCEEDED", "selected model count exceeds partition bound")
-    return compile_kernel_spec(batch, program_ref=None, bounds=bounds), batch
+    _validate_selected_steps(operation.steps, operation.fit.recipe.save_steps)
+    from ..data.training import ModelSelection
+    declaration, visited = operation.fit, set()
+    while isinstance(declaration.parent, ModelSelection):
+        if id(declaration) in visited:
+            raise DataflowError('INVALID_CONTRACT', 'Model selection has a training dependency cycle')
+        if len(visited) >= bounds.max_depth:
+            raise DataflowError('BUDGET_EXCEEDED', 'Model selection exceeds training depth budget')
+        visited.add(id(declaration))
+        _validate_parent_selection(declaration.parent)
+        declaration = declaration.parent.declaration
+    kernel = compile_kernel_spec(batch, program_ref=None, bounds=bounds)
+    _, cache_fields = _predictor_declaration(operation)
+    if cache_fields:
+        # The owner keeps callback predicates in this same original class
+        # program; only its passive normalized configuration enters JSON.
+        kernel = replace(kernel, configuration={**_plain(kernel.configuration), **cache_fields})
+    return kernel, batch
 
 
 def capture_predict(capture, operation, holdout, path):
@@ -137,6 +178,12 @@ def capture_predict(capture, operation, holdout, path):
     semantic = {"kind": "union", "inputs": len(branches), "ordered": False}
     union = KernelSpec("union", None, semantic, ports, "none", "pure", "cpu",
                        default_profile(None, bounds=capture.bounds), capture.bounds.max_row_bytes, False)
+    from .dataflow_compile import _with_operator_facts
+    from demiflow.execution.compiler_support.dataflow_native import describe_operator
+    # The synthetic union has no user callable, but its native adapter still
+    # receives the same owner's explicit no-hook lifecycle projection.
+    union = _with_operator_facts(union, facts=describe_operator(None, bounds=capture.bounds),
+                                 bounds=capture.bounds)
     index = capture._add_node("relational", union, semantic, {}, {}, None)
     capture._remember_codec_window(index)
     for i, branch in enumerate(branches):
@@ -156,8 +203,16 @@ def validate_values(graph, nodes):
             raise DataflowError("INVALID_CONTRACT", "fit configuration has missing or unknown fields")
         required = {"base_model_digest", "environment_digest", "parameters", "model_format",
                     "budget", "save_steps", "topology"}
-        if set(configuration["semantics"]) != required:
+        semantics = configuration['semantics']
+        if not isinstance(semantics, Mapping) or set(semantics) != required:
             raise DataflowError("INVALID_CONTRACT", "fit semantics has missing or unknown fields")
+        saved = semantics['save_steps']
+        if (type(saved) not in (list, tuple) or not saved
+                or any(type(step) is not int or step <= 0 for step in saved)
+                or tuple(sorted(set(saved))) != tuple(saved)):
+            raise DataflowError('INVALID_CONTRACT', 'fit semantics requires increasing saved steps')
+        if not isinstance(configuration['monitor_schemas'], Mapping):
+            raise DataflowError('INVALID_CONTRACT', 'fit monitor schemas must name input roles')
     connected = {}
     for edge in graph.value_edges:
         target = edge.consumer, edge.input_port
@@ -186,12 +241,16 @@ def validate_values(graph, nodes):
     for edge in graph.value_edges:
         if edge.kind != "model_manifest":
             continue
+        producer = jobs[edge.producer]
+        _validate_selected_steps((edge.step,), producer.configuration['semantics']['save_steps'])
         if edge.consumer in jobs and edge.input_port == "parent" and jobs[edge.consumer].configuration["parent"] is None:
             continue
         node = nodes.get(edge.consumer)
         if (not node or not prediction_consumer_supported(node.kernel) or edge.input_port != "model"
                 or edge.step != node.kernel.configuration.get("predict_step")):
             raise DataflowError("INVALID_CONTRACT", "model value targets an incompatible consumer")
+        if node.kernel.configuration.get('predict_model_format') != producer.configuration['semantics']['model_format']:
+            raise DataflowError('INVALID_CONTRACT', 'Prediction model format differs from its fit producer')
 
 
 def reference_only_sources(graph):
