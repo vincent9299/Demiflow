@@ -26,7 +26,7 @@ def downstream_stage_order(graph, physical, stage_ids):
 
 class CaptureRound:
     """Only volatile orchestration; 13/15 still own registration and publication."""
-    def __init__(self, execution, works, owners, *, completed=None, residency=None, chunk_frontiers=None, final=False):
+    def __init__(self, execution, works, owners, *, completed=None, residency=None, residency_inputs=None, chunk_frontiers=None, final=False):
         self.execution = execution
         control = getattr(execution, '_control_residency', None)
         if control is not None:
@@ -35,7 +35,7 @@ class CaptureRound:
             # the fixed routing/index containers before begin records a cut.
             # Payloads received later still use the original event admission.
             control.reserve_retained((works, owners, completed or {}, residency,
-                chunk_frontiers, getattr(execution._restore_image, 'completed_work', {})),
+                chunk_frontiers, residency_inputs, getattr(execution._restore_image, 'completed_work', {})),
                 copies=16 + 2 * len(works))
         execution._freeze_capture_progress()
         self.chunk = chunk_frontiers is not None
@@ -70,6 +70,7 @@ class CaptureRound:
             for work, owner, value in inherited:
                 global_works[work.work_id], global_owners[work.work_id] = work, owner
         self.cut = execution._checkpoint.begin(final=final, residency=residency,
+            **({'residency_inputs': residency_inputs} if residency_inputs is not None else {}),
             participants=tuple(participant(w) for w in global_works.values()),
             work_specs=global_works, work_assignments=global_owners, completed_work={},
             chunk_frontiers=chunk_frontiers or {}, handoff_completions=handoffs if self.chunk else {},

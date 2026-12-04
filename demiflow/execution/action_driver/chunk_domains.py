@@ -747,10 +747,16 @@ def accept_completion(ex, event):
         ref = event.payload_ref
         if type(ref) is not ArtifactRef:
             raise DataflowError('FENCED', 'Source work completion requires its original reliable evidence')
-        port = ex._control_residency.event_port(event) if ex._control_residency is not None else None
-        if port is not None: port.reserve_raw(ref.size_bytes)
+        if ex._control_residency is None:
+            raise DataflowError('FENCED', 'Source completion lost its original whole reservation')
+        ex._control_residency.check_completion(work, owner=owner, encoded_bytes=ref.size_bytes)
         raw = b''.join(ex._store.read(ref, max_bytes=ex._bounds.max_control_bytes))
-        value = (decode_wire if port is None else port.decode_wire)(raw, type_name='WorkCompletion', bounds=ex._bounds)
+        value = decode_wire(raw, type_name='WorkCompletion', bounds=ex._bounds)
+        from ..worker.checkpoint_budget import work_completion_member_limits
+        from ..contracts.control_memory import validate_work_completion_limits
+        stage = next(stage for stage in ex._physical.stages if stage.stage_id == work.stage_id)
+        validate_work_completion_limits(value, work_completion_member_limits(
+            ex._graph, ex._physical, stage=stage, work=work), bounds=ex._bounds)
     if (type(value) is not WorkCompletion or
             (value.run_id, value.action_id, value.attempt, value.fence, value.plan_id, value.plan_revision,
              value.work_id, value.stage_id, value.partition_id, value.chunk, value.allocation_id,
@@ -797,6 +803,7 @@ def accept_completion(ex, event):
             item['transfer_operation_id'] = reply.operation_id
     ex._pending_completions[work.work_id] = item
     if work.chunk is None:
+        ex._control_residency.adopt_completion(work.work_id)
         state['source_closed'] = all(cursor.end_of_input for cursor in state['source_cursors'].values())
         ex._checkpoint.observe_source_eoi(value.sources)
     elif ex._cut is None:

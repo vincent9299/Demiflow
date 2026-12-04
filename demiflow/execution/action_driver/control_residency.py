@@ -36,6 +36,7 @@ class DriverControlResidency:
         self.action_id = execution._action.action_id
         self._serial = 0
         self._frames, self._events, self._raw, self._auxiliary = {}, {}, {}, {}
+        self._completion_reservations = {}
         # id keys alone cannot own received values: a discarded event's id may
         # be reused before cleanup and overwrite an otherwise still live hold.
         self._received_values = {}
@@ -53,8 +54,15 @@ class DriverControlResidency:
         return self.budget.acquire(('driver', self.action_id, self._serial), size, lane=lane)
 
     def retained_bytes(self):
-        values = tuple(getattr(self.execution, field) for field in _RETAINED_FIELDS
-                       if field != '_chunk_gc_cursor')
+        values = tuple(
+            {key: {name: value for name, value in item.items() if name != 'completion'}
+             if key in self._completion_reservations and self._completion_reservations[key]['adopted']
+             else item for key, item in self.execution._pending_completions.items()}
+            if field == '_pending_completions' else getattr(self.execution, field)
+            for field in _RETAINED_FIELDS if field != '_chunk_gc_cursor')
+        completions = tuple((key, item['work'], item['owner'], item['epoch'],
+                             item['encoded'], item['peak'], item['adopted'])
+                            for key, item in self._completion_reservations.items())
         cursor = self.execution._chunk_gc_cursor
         cursor_shell, cursor_fields = 0, None
         if cursor is not None:
@@ -72,8 +80,69 @@ class DriverControlResidency:
         if cursor_shell >= self.budget.capacity_bytes:
             raise DataflowError('BUDGET_EXCEEDED', 'Chunk GC cursor exceeds original control room')
         return cursor_shell + owned_control_memory(
-            (values, cursor_fields, tuple(value.control_state() for value in rounds if value is not None)),
+            (values, cursor_fields, completions, tuple(value.control_state() for value in rounds if value is not None)),
             maximum=self.budget.capacity_bytes - cursor_shell, unique=True)
+
+    def reserve_completion(self, work, lease, *, graph, physical, stage):
+        """Before dispatch, hold the full same-plan whole completion peak."""
+        if work.chunk is not None:
+            return
+        from ..compiler_support.capabilities import whole_completion_bound
+        proof = whole_completion_bound(graph, physical, stage=stage, work=work)
+        if proof is None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Whole completion has no full original format proof')
+        if proof.encoded_bytes > min(physical.bounds.max_control_bytes, physical.bounds.max_state_bytes):
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Whole completion exceeds its original encoded bounds')
+        original = self._completion_reservations.get(work.work_id)
+        birth = lease.allocation_id, lease.boot_id
+        if original is not None:
+            if (original['work'], original['owner'], original['encoded'], original['peak']) != (
+                    work, birth, proof.encoded_bytes, proof.peak_bytes):
+                raise DataflowError('FENCED', 'Whole completion reservation changed its original work or birth')
+            return
+        # Control holds completion material; the independent completion lane
+        # remains available for ACKs/returns that can unblock this owner.
+        hold = self.budget.acquire(('whole-completion', self.action_id, work.work_id),
+                                   proof.peak_bytes, lane='control')
+        if hold is None:
+            raise DataflowError('CAPACITY_PENDING', 'Whole completion awaits original control room', retryable=True)
+        try:
+            self.reserve_retained((work.work_id, work, birth, proof.encoded_bytes, proof.peak_bytes), copies=2)
+        except BaseException:
+            hold.release()  # No work has been dispatched and no reply can exist.
+            raise
+        self._completion_reservations[work.work_id] = dict(work=work, owner=birth, epoch=None,
+            encoded=proof.encoded_bytes, peak=proof.peak_bytes, hold=hold, adopted=False)
+
+    def bind_completion(self, work, *, owner):
+        """Bind the original dispatch epoch without replacing its reserved hold."""
+        if work.chunk is not None:
+            return
+        item = self._completion_reservations[work.work_id]
+        if item['work'] != work or item['owner'] != owner[:2] or item['epoch'] not in (None, owner[2]):
+            raise DataflowError('FENCED', 'Completion reservation belongs to another original dispatch')
+        item['epoch'] = owner[2]
+
+    def check_completion(self, work, *, owner, encoded_bytes):
+        """Validate identity/encoded size before reading on the prepaid peak."""
+        item = self._completion_reservations.get(work.work_id)
+        if item is None or (item['work'], (*item['owner'], item['epoch'])) != (work, owner):
+            raise DataflowError('FENCED', 'Completion lacks its original dispatch reservation')
+        if encoded_bytes > item['encoded']:
+            raise DataflowError('BUDGET_EXCEEDED', 'Completion exceeds its original whole format proof')
+
+    def adopt_completion(self, work_id):
+        """The same hold now covers the original pending completion DTO."""
+        self._completion_reservations[work_id]['adopted'] = True
+
+    def retire_completion(self, work_id):
+        """Return its original hold only after the pending DTO has been dropped."""
+        if work_id in self.execution._pending_completions:
+            raise DataflowError('UNKNOWN_EFFECT', 'Pending completion still owns its original memory')
+        item = self._completion_reservations.get(work_id)
+        if item is not None:
+            item['hold'].release()
+            del self._completion_reservations[work_id]
 
     def frame_admission(self, endpoint):
         return _FrameAdmission(self, endpoint)
@@ -305,6 +374,11 @@ class DriverControlResidency:
                     errors.append(exc)
                 else:
                     del values[key]
+        for work_id in tuple(self._completion_reservations):
+            try:
+                self.retire_completion(work_id)
+            except BaseException as exc:
+                errors.append(exc)
         if not self._retained.released:
             try:
                 self._retained.release()

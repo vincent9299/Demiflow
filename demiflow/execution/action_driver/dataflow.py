@@ -255,6 +255,7 @@ class DataflowExecution:
         self._confirmed_rows = 0
         self._pending_events = 0
         self._polled_events = deque()
+        self._wait_endpoint_index = 0
         self._control_poll_rotation = 0
         self._terminal_result: TerminalResult | None = None
         self._source_exhausted = False
@@ -891,6 +892,9 @@ class DataflowExecution:
             # Same immutable work references enter three original driver maps.
             # Reserve before their dictionaries/identity tuples are constructed.
             residency.reserve_retained((work, lease.allocation_id, lease.boot_id, 2**63 - 1), copies=3)
+        if residency is None:
+            raise DataflowError('FENCED', 'Work dispatch lost its original control reservation')
+        residency.reserve_completion(work, lease, graph=self._graph, physical=self._physical, stage=stage)
         if work.work_id not in self._work_restore_refs:
             image = self._restore_image
             chunk_image = image is not None and image.schema == 'demiflow.dataflow_recovery_image.v6'
@@ -960,6 +964,7 @@ class DataflowExecution:
                     raise DataflowError('FENCED', 'Restored work counter exceeds its original occurrence total')
                 self._chunk_metric_origins[key] = (work.work_id, epoch), {
                     'rows_input': None, **old, 'rows_output': base}
+        residency.bind_completion(work, owner=(lease.allocation_id, lease.boot_id, epoch))
         journal.register_worker(lease, stage.occurrences, work=work, assignment_epoch=epoch)
         self._works[work.work_id] = work
         self._phase_work_assignments[work.work_id] = (lease.allocation_id, lease.boot_id, epoch)
@@ -1479,7 +1484,7 @@ class DataflowExecution:
             if residency.get('phase_complete'):
                 retired.update(residency['active_stages'])
             retired_ids = set(participants_for(self._physical, retired))
-            if residency.get('schema') == 'demiflow.durable_residency.v2':
+            if residency.get('schema') in ('demiflow.durable_residency.v2', 'demiflow.durable_residency.v3'):
                 from demiflow.execution.checkpoint.residency import member_partitions, participant_ids
                 parts = member_partitions(self._physical, residency, 'completed')
                 if residency['phase_complete']:
@@ -1592,11 +1597,11 @@ class DataflowExecution:
         prior = self._checkpoint.residency
         durable = any(edge.mode == 'durable_incremental' for edge in self._physical.exchanges)
         if (not durable and prior is not None and prior.get('schema') in (
-                'demiflow.durable_residency.v1', 'demiflow.durable_residency.v2')):
+                'demiflow.durable_residency.v1', 'demiflow.durable_residency.v2', 'demiflow.durable_residency.v3')):
             raise DataflowError('INCOMPATIBLE_HISTORY',
                 'Original parked partition history has no sealed durable handoff; start a new run')
         if durable and (not fits or prior is not None and
-                prior.get('schema') in ('demiflow.durable_residency.v1', 'demiflow.durable_residency.v2')):
+                prior.get('schema') in ('demiflow.durable_residency.v1', 'demiflow.durable_residency.v2', 'demiflow.durable_residency.v3')):
             from demiflow.execution.action_driver.durable_residency import DurableResidency
             if any(source.replay == 'attempt_only' for source in self._physical.sources):
                 raise DataflowError('UNSUPPORTED_CAPABILITY', 'attempt-only source cannot park and restore within an action')
@@ -2002,6 +2007,7 @@ class DataflowExecution:
             item = self._pending_completions.get(work_id)
             if item is not None and item['hold_released']:
                 del self._pending_completions[work_id]
+                self._control_residency.retire_completion(work_id)
         self._phase_work_assignments.clear()
         self._work_restore_refs.clear()
         self._restored_window_frontiers.clear()
@@ -2098,28 +2104,29 @@ class DataflowExecution:
             wake = next_share_wakeup() if next_share_wakeup is not None else None
             if wake is not None:
                 pause = min(pause, max(0, wake - time.monotonic()))
-            sockets = [getattr(endpoint, '_sock', None) for endpoint in self._endpoints.values()]
-            sockets = sockets if sockets and all(sock is not None for sock in sockets) else []
-            if self._policy.provider == 'local':
-                # The same driver still owns every read and control reply.
-                # Wait for readiness instead of sleeping through a newly
-                # produced row or RPC. Journal replies can finish while no
-                # worker can make progress.
-                # Their readiness wakes this same driver; results still come
-                # exclusively from the original bounded poll_replies queue.
-                reply_waitable = getattr(self._services.journal_service, 'reply_waitable', None)
-                notifier = reply_waitable() if reply_waitable is not None else None
-                if notifier is not None:
-                    sockets.append(notifier)
-            else:
-                sockets = []
-            if sockets:
-                import select
-                select.select(sockets, [], [], pause)
-            else:
-                time.sleep(pause)
+            self._wait_for_control(pause)
         return ExecutionStatus(state=self._state, pending_events=self._pending_events,
                                confirmed_rows=self._confirmed_rows)
+
+    def _wait_for_control(self, pause):
+        """Wait on original public owners; readiness never reads or admits work."""
+        if pause <= 0:
+            return
+        reply_waitable = getattr(self._services.journal_service, 'reply_waitable', None)
+        notifier = reply_waitable() if reply_waitable is not None else None
+        if notifier is not None:
+            import select
+            if select.select([notifier], [], [], 0)[0]:
+                return
+        endpoints = tuple(self._endpoints.values())
+        if endpoints:
+            index = self._wait_endpoint_index % len(endpoints)
+            self._wait_endpoint_index = (index + 1) % len(endpoints)
+            endpoints[index].wait_control(deadline_ms=max(1, int(pause * 1000)))
+        elif notifier is not None:
+            select.select([notifier], [], [], pause)
+        else:
+            time.sleep(pause)
 
     def _poll_control(self, deadline, *, draining=False):
         max_events = self._bounds.max_pending_events
@@ -3013,11 +3020,16 @@ class DataflowExecution:
             raise DataflowError('BUDGET_EXCEEDED', 'Pending work completions exceed the original metadata budget')
         residency = getattr(self, '_control_residency', None)
         port = residency.event_port(event) if residency is not None else None
-        if port is not None:
-            port.reserve_raw(ref.size_bytes)
-        value = (decode_wire if port is None else port.decode_wire)(
-            b''.join(self._store.read(ref, max_bytes=self._bounds.max_control_bytes)),
+        if residency is None:
+            raise DataflowError('FENCED', 'Completion lost its original prepaid control owner')
+        residency.check_completion(work, owner=owner, encoded_bytes=ref.size_bytes)
+        value = decode_wire(b''.join(self._store.read(ref, max_bytes=self._bounds.max_control_bytes)),
             type_name='WorkCompletion', bounds=self._bounds)
+        from ..worker.checkpoint_budget import work_completion_member_limits
+        from ..contracts.control_memory import validate_work_completion_limits
+        stage = next(stage for stage in self._physical.stages if stage.stage_id == work.stage_id)
+        validate_work_completion_limits(value, work_completion_member_limits(
+            self._graph, self._physical, stage=stage, work=work), bounds=self._bounds)
         if ((value.run_id, value.action_id, value.attempt, value.fence, value.plan_id, value.plan_revision)
                 != (self._run_id(), self._action.action_id, self._attempt(), self._fence(),
                     self._physical.plan_id, self._physical.plan_revision)
@@ -3044,6 +3056,7 @@ class DataflowExecution:
         self._pending_completions[work.work_id] = dict(ref=ref, completion=value, owner=hold,
             durable_deliveries=durable_deliveries,
             accepted=False, released=False, committed=False, hold_released=False)
+        residency.adopt_completion(work.work_id)
         self._idle.add(event.allocation_id)
         if (self._cut is not None and work.work_id in (self._cut.work_specs or {})
                 and value.participant_id not in self._contributions and not self._capture_owns(work.work_id)):
@@ -3323,19 +3336,33 @@ class DataflowExecution:
                 if durable is not None:
                     final = durable.final(phase_done, completed_work_ids=frozenset(completed_ids),
                         chunk_frontiers={}) and self._checkpoint.inputs_complete()
-                    residency = durable.metadata(phase_done, self._checkpoint.satisfied_splits())
+                    residency = None
+                    residency_inputs = self._durable_metadata_inputs(phase_done, owners=owners)
                 else:
                     final = (phase_done and phase_index == len(self._phases) - 1
                              and self._checkpoint.inputs_complete())
                     residency = self._finite_phase_metadata(phase_index, phase_done=phase_done)
+                    residency_inputs = None
                 from .checkpoint_capture import CaptureRound
                 completed = {key: self._pending_completions[key]['ref'] for key in owners
                              if key in self._pending_completions}
                 self._capture_round = CaptureRound(self, {key: self._works[key] for key in owners}, owners,
-                    completed=completed, residency=residency, final=final)
+                    completed=completed, residency=residency, residency_inputs=residency_inputs, final=final)
                 self._cut = self._capture_round.cut
                 self._capture_round.advance()
         self._publish_ready_capture()
+
+    def _durable_metadata_inputs(self, phase_done, *, owners, works=None, chunk_frontiers=None):
+        """Freeze this actual work window and prior ACK, never planned groups."""
+        works = self._works if works is None else works
+        confirmed = self._durable_residency._confirmed_ids(self._restore_image)
+        if self._control_residency is not None:
+            self._control_residency.reserve_retained((owners, confirmed, chunk_frontiers), copies=2)
+        return self._durable_residency.metadata_inputs(phase_done, self._checkpoint.satisfied_splits(),
+            active_work_assignments={key: (works[key], owner) for key, owner in owners.items()
+                                     if key not in confirmed},
+            completed_work_ids=confirmed, chunk_frontiers=chunk_frontiers or {},
+            confirmed_image=self._restore_image)
 
     def _publish_ready_capture(self):
         if self._cut is None or not set(self._cut.participants) <= self._contributions.keys():
@@ -3350,9 +3377,10 @@ class DataflowExecution:
             completed_ids = set(self._restore_image.completed_work) if self._restore_image is not None else set()
             completed_ids.update(item.work_id for item in self._contributions.values()
                                  if item.completion_ref is not None)
-            self._checkpoint.update_residency(self._cut,
-                durable.metadata(not self._whole_pending and self._phase_work_assignments.keys() <= completed_ids,
-                                 self._checkpoint.satisfied_splits()))
+            self._checkpoint.update_residency(self._cut, residency_inputs=self._durable_metadata_inputs(
+                not self._whole_pending and self._phase_work_assignments.keys() <= completed_ids,
+                owners=self._cut.work_assignments, works=self._cut.work_specs,
+                chunk_frontiers=self._cut.chunk_frontiers))
         self._start_publication()
 
     def _publication_receipts(self):
@@ -4523,6 +4551,14 @@ class DataflowExecution:
             cleanup(self._retain_cleanup_obligation)
             pending = DataflowError('UNKNOWN_EFFECT', 'Original workers have not confirmed physical exit')
             raise _retain_cleanup_error(cleanup_error, pending)
+        receive_retired = True
+        for endpoint in self._endpoints.values():
+            retired, _ = cleanup(lambda: endpoint.retire_receive_buffers(deadline_ms=deadline_ms))
+            receive_retired &= retired
+        if not receive_retired:
+            cleanup(self._retain_cleanup_obligation)
+            pending = DataflowError('UNKNOWN_EFFECT', 'Original endpoint receive ownership has not retired')
+            raise _retain_cleanup_error(cleanup_error, pending)
         control = self._services.journal_service
         finish = getattr(control, 'finish_worker_request_scopes', None)
         if finish is not None:
@@ -4598,13 +4634,6 @@ class DataflowExecution:
         from demiflow.execution.seal.thread_programs import owner, release
         cleanup(lambda: release(owner(self._action)))
         if cleanup_error is None:
-            for endpoint in self._endpoints.values():
-                endpoint._events.clear()
-                if hasattr(endpoint, '_pending_control_bytes'):
-                    endpoint._pending_control_bytes = None
-                reader = getattr(endpoint, '_control_reader', None)
-                if reader is not None:
-                    reader._buffer.clear()
             self._endpoints.clear()
             self._active_worker_allocations.clear()
             self._current_worker_observations.clear()
