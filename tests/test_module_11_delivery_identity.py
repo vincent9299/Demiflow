@@ -380,6 +380,118 @@ def test_volatile_confirmation_does_not_become_authority_on_cold_restore(origina
     assert not recovered._park_proofs and recovered.parked_snapshot() == saved
 
 
+def cold_park(original, *, consumed=False):
+    exchange, spec, store, _, _ = original
+    payload = payload_for(store, spec)
+    key, cut = payload['delivery_id'], identity('old-producer-cut')
+    route(original, payload, parking=True, target=consumed)
+    exchange.prove_parked(cut, 'p', {'durable_deliveries': {key: payload}})
+    if consumed:
+        ack(original, key)
+        exchange.prove_parked(cut, 'c', {'consumed_deliveries': {key: spec.channel_id}})
+    ref = transfer_from_document(payload['block']).artifact
+    # The later old-attempt ACK may have superseded both original producers
+    # and consumers. The exact 13 callback, not these current assignments,
+    # authenticates its inherited custody and independent prior-entry exit.
+    image = confirmed_image(original, identity('latest-old-cut'), ref)
+    prior = dict(deliveries=exchange.parked_snapshot(), edge_eoi=[], satisfied_inputs=[])
+    target = DeliveryExchange(bounds=store._bounds, physical=exchange._physical, store=store)
+    calls = []
+    def assertion(actual_image, actual_prior):
+        assert actual_image is image and actual_prior is prior
+        calls.append((actual_image, actual_prior))
+    return target, prior, image, assertion, calls, payload, ref
+
+
+def test_cold_custody_keeps_unconsumed_material_until_actual_new_consumer_proof(original, monkeypatch):
+    target, prior, image, assertion, calls, payload, ref = cold_park(original)
+    _, spec, store, producer, consumer = original
+    key = payload['delivery_id']
+    target.restore_parked_channels(prior, image=image, assert_recovered_custody=assertion)
+    assert len(calls) == 1 and not target._credited and not target._inflight
+    proof = target._park_proofs[key]
+    assert proof['producer'] is None and proof['producer_owner'] is None
+    assert proof['cold_custody']['ref'] == payload['block']['artifact']
+    assert 'producer_exited' not in proof
+    # An actually restored producer retires its saved debt independently.
+    # An empty new producer frontier cannot relabel the inherited park cut.
+    target.prove_parked(identity('new-producer-cut'), 'p', {'durable_deliveries': {}})
+    assert target.parked_snapshot()[key]['producer_cut'] == prior['deliveries'][key]['producer_cut']
+    consumer.logical_worker_identity = (('new-consumer-allocation', 'new-consumer-boot'),
+                                       (consumer.logical_worker_identity[1][0], 2))
+    assert list(target.redeliver_parked({'p': producer, 'c': consumer})) == [consumer]
+    current = (target, spec, store, producer, consumer)
+    ack(current, key)
+    target.return_parked_credit(producer, ('p',))
+    assert not producer.sent and not target._credited
+    second = identity('new-consumer-cut')
+    later = replace(confirmed_image(current, second, ref), material_roots=())
+    target.committed_parked(later)
+    assert key in target.parked_snapshot()  # Business ACK is not a reliable cut.
+    target.prove_parked(second, 'c', {'consumed_deliveries': {key: spec.channel_id}})
+    release = store.release
+    monkeypatch.setattr(store, 'release', lambda *a, **k: (_ for _ in ()).throw(OSError('release failed')))
+    with pytest.raises(OSError, match='release failed'):
+        target.committed_parked(later)
+    assert key in target._parked and target._park_proofs[key]['producer'] is None
+    monkeypatch.setattr(store, 'release', release)
+    target.committed_parked(later)
+    assert not target._parked and not target._park_proofs and not target._credited
+
+
+def test_cold_already_consumed_hold_releases_idempotently_without_reinventing_old_receipts(original, monkeypatch):
+    target, prior, image, assertion, _, payload, ref = cold_park(original, consumed=True)
+    store, key = original[2], payload['delivery_id']
+    release = store.release
+    monkeypatch.setattr(store, 'release', lambda *a, **k: (_ for _ in ()).throw(OSError('release failed')))
+    with pytest.raises(OSError, match='release failed'):
+        target.restore_parked_channels(prior, image=image, assert_recovered_custody=assertion)
+    assert key in target._parked and target._park_proofs[key]['producer'] is None and not target._credited
+    monkeypatch.setattr(store, 'release', release)
+    target.committed_parked(image)
+    assert not target._parked and not target._park_proofs
+    # The original release can have succeeded before the process saw its reply.
+    # Simulate later collection of this no-longer-required temporary test body.
+    store._object_path(ref).unlink()
+    fresh = DeliveryExchange(bounds=store._bounds, physical=target._physical, store=store)
+    fresh.restore_parked_channels(prior, image=image, assert_recovered_custody=assertion)
+    assert not fresh._parked and not fresh._credited
+
+
+@pytest.mark.parametrize('failure', ['missing-callback', 'missing-image', 'gate', 'false-result', 'metadata'])
+def test_cold_provenance_or_admission_failure_installs_no_material_authority(original, failure):
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    target, prior, image, assertion, _, _, _ = cold_park(original)
+    if failure == 'missing-callback':
+        assertion = None
+    elif failure == 'missing-image':
+        image = None
+    elif failure == 'gate':
+        def assertion(*args):
+            raise DataflowError('FENCED', 'original entry cleanup unconfirmed')
+    elif failure == 'false-result':
+        assertion = lambda *args: False
+    else:
+        target._bounds = replace(target._bounds, max_state_bytes=target._control_metadata())
+    with pytest.raises(RecoveryContractError if failure == 'metadata' else DataflowError):
+        target.restore_parked_channels(prior, image=image, assert_recovered_custody=assertion)
+    assert not target._parked and not target._park_proofs and not target._credited and not target.edge_eoi
+
+
+def test_cold_proof_cannot_authorize_missing_unconsumed_or_replaced_material(original):
+    target, prior, image, assertion, _, payload, ref = cold_park(original)
+    target.restore_parked_channels(prior, image=image, assert_recovered_custody=assertion)
+    changed = payload_for(original[2], original[1], 'replacement')
+    target._parked[payload['delivery_id']]['payload']['block']['artifact'] = changed['block']['artifact']
+    with pytest.raises(DataflowError, match='original confirmed custody'):
+        target.committed_parked(image)
+    fresh = DeliveryExchange(bounds=original[2]._bounds, physical=target._physical, store=original[2])
+    original[2]._object_path(ref).unlink()
+    with pytest.raises(DataflowError, match='material is absent'):
+        fresh.restore_parked_channels(prior, image=image, assert_recovered_custody=assertion)
+    assert not fresh._parked and not fresh._park_proofs
+
+
 def test_publication_counter_cannot_create_negative_consumption(original):
     exchange = original[0]
     for value in (-1, True, 1):

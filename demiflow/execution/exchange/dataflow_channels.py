@@ -546,6 +546,16 @@ def snapshot_channels(channels, *, cut, store, work_id=None, frontier=None, exac
     for channel_id in state.channel_ids():
         spec = state.spec(channel_id)
         doc = _snapshot_channel(state, spec, store=store, operation_id=cut.cut_id)
+        members = state.completions(channel_id) if spec.mode == 'finite_sealed' else {}
+        if len(members) == 1 and next(iter(members.values())).status == 'succeeded':
+            # A live work can seal an outgoing edge before the whole work
+            # finishes. Preserve that actual producer fact in the already
+            # versioned optional field, just as natural completion does.
+            # Multi-producer scope state uses the full scope seal below.
+            member, = members.values()
+            doc['completions'] = [dict(partition_id=member.partition_id,
+                generation=member.generation, status=member.status,
+                last_sequence=member.last_sequence, manifest_ref=_ref_document(member.manifest_ref))]
         doc["cut_id"] = cut.cut_id
         doc["plan_revision"] = cut.plan_revision
         if cut.final and spec.mode == "finite_sealed":
@@ -1044,6 +1054,26 @@ def _completion_specs(completion, physical, bounds):
     specs = {spec.channel_id: spec for spec in physical.exchanges
              if bool(stage_partitions.intersection(spec.producer_partitions))
              != bool(stage_partitions.intersection(spec.consumer_partitions))}
+    if any(spec.chunk_domain_id is not None for spec in specs.values()):
+        # An independent SourceChunkReader owns its source cursor and domain
+        # handoffs, not ordinary routed channel ledgers. Authenticate this
+        # exact sealed source role before excluding its domain output edges.
+        source = next((item for item in physical.sources
+                       if stage.occurrences == (item.source_id,)), None)
+        policies = [policy for policy in physical.chunk_policies.values()
+                    if source is not None and policy.occurrences[0] == source.source_id]
+        split = next((item for item in physical.splits if len(completion.sources) == 1
+                      and item.split_id == completion.sources[0].split_id), None)
+        policy = policies[0] if len(policies) == 1 else None
+        if (completion.chunk is not None or source is None or policy is None or split is None
+                or split.source_id != source.source_id or split.split_id not in policy.source_split_ids
+                or completion.completion_reason != 'source_exhausted'
+                or completion.operator_states or completion.buffers or completion.effects or completion.sinks
+                or any(spec.chunk_domain_id != policy.domain_id or spec.mode != policy.handoff_mode
+                       or partition not in spec.producer_partitions
+                       or stage_partitions.intersection(spec.consumer_partitions) for spec in specs.values())):
+            _fail('FENCED', 'Domain source completion differs from its independent sealed source work')
+        specs = {}
     if specs.keys() != completion.channels.keys():
         _fail("CORRUPT_ARTIFACT", "channel completion must cover every owned input and output")
     return specs
@@ -1319,6 +1349,79 @@ def read_cut_output_stops(contribution, *, partition, physical, store, bounds, m
             stopped.append(spec.channel_id)
         available -= ref.size_bytes
     return tuple(stopped)
+
+
+def read_cut_finite_outputs(contribution, *, work, physical, store, bounds):
+    """Read successful seals or still-open saved spools from an active cut.
+
+    13 supplies its authenticated saved contribution. Producer EOI lives in
+    the original worker frontier; channel ``eoi`` records received input EOI
+    and cannot substitute for it. Returned manifests still require the normal
+    finite routing, row-count and complete consumer-coverage proof. A saved
+    spool without EOI remains open and cannot authorize a consumer or final cut.
+    """
+    from ..contracts.recovery_contract import identity
+    from ..contracts.worker_frontier import worker_frontier_roots
+    from ..storage.reading import read_json_artifact
+    stage = next((item for item in physical.stages if item.stage_id == work.stage_id), None)
+    if stage is None or work.partition_id not in stage.partitions:
+        _fail('FENCED', 'Finite capture lost its original stage membership')
+    outgoing = tuple(spec for spec in physical.exchanges if spec.mode == 'finite_sealed'
+        and work.partition_id in spec.producer_partitions
+        and not set(stage.partitions).intersection(spec.consumer_partitions))
+    if not outgoing:
+        return (), ()
+    available = min(bounds.max_control_bytes, bounds.max_state_bytes)
+    frontier_ref = contribution.operator_states.get(identity(['worker-frontier', work.partition_id]))
+    if frontier_ref is None or frontier_ref.media_type != 'application/json':
+        _fail('CAPACITY_PENDING', 'Finite capture lacks its original saved output frontier')
+    if frontier_ref.size_bytes > available:
+        _fail('BUDGET_EXCEEDED', 'Finite capture frontier exceeds its original metadata window')
+    frontier = read_json_artifact(store, frontier_ref, max_bytes=available)
+    worker_frontier_roots(frontier, bounds=bounds)
+    available -= frontier_ref.size_bytes
+    result, pending = [], []
+    for spec in outgoing:
+        encoded = contribution.channels.get(spec.channel_id)
+        if encoded is None:
+            _fail('CORRUPT_ARTIFACT', 'Finite capture omits its original producer channel')
+        ref = _ref_from_doc(dict(encoded))
+        if ref.media_type not in (STATE_MEDIA_TYPE, CHANNEL_STATE_MEDIA_V4,
+                                  CHANNEL_STATE_MEDIA_V5, CHANNEL_STATE_MEDIA_V6):
+            _fail('CORRUPT_ARTIFACT', 'Finite capture requires original channel state material')
+        value = _read_verified_json(ref, store=store, media_type=ref.media_type, max_bytes=available)
+        state = _channel_evidence_state(value, ref.media_type)
+        _validate_completion_state(state, spec, bounds)
+        if (value['cut_id'], value['plan_revision']) != (contribution.cut_id, physical.plan_revision):
+            _fail('FENCED', 'Finite channel belongs to another original captured cut')
+        members = channel_producer_completions(state)
+        available -= ref.size_bytes
+        if spec.edge_id not in frontier['emitted_eoi']:
+            # The existing worker saver records this exact descriptor from
+            # its frozen RecordBlocks. It is resumable output state, never a
+            # successful producer completion or a consumer-visible seal.
+            if members or state['seal_ref'] is not None:
+                _fail('FENCED', 'Finite successful seal lacks its original sent EOI')
+            spool_ref = contribution.operator_states.get(identity(['finite-spool', spec.channel_id]))
+            if spool_ref is None or spool_ref.media_type != 'application/json':
+                _fail('CAPACITY_PENDING', 'Open finite producer lacks its original saved spool')
+            spool = _read_verified_json(spool_ref, store=store, media_type='application/json', max_bytes=available)
+            if (set(spool) != {'ref', 'count', 'bytes'}
+                    or not _bounded_integer(spool['count']) or spool['count'] > bounds.max_output_rows
+                    or not _bounded_integer(spool['bytes']) or spool['bytes'] > spec.storage_bytes):
+                _fail('CORRUPT_ARTIFACT', 'Open finite spool changes its original bounded descriptor')
+            pending.append((spec, work.partition_id, _ref_from_doc(spool['ref']), spool['count'], spool['bytes']))
+            available -= spool_ref.size_bytes
+            continue
+        if not members and state['seal_ref'] is not None:
+            members = tuple(member for member in read_finite_seal_members(
+                _ref_from_doc(state['seal_ref']), spec=spec, store=store, bounds=bounds)
+                if member.partition_id == work.partition_id)
+        if (len(members) != 1 or members[0].partition_id != work.partition_id
+                or members[0].generation != spec.route_epoch):
+            _fail('FENCED', 'Finite capture lacks its original successful producer manifest')
+        result.append((spec, members[0]))
+    return tuple(result), tuple(pending)
 
 
 def bind_completion_channels(completion, *, cut, physical, store, bounds):

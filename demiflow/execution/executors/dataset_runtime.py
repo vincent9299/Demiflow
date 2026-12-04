@@ -46,17 +46,23 @@ def execute_action(executor: actions.ExecutionPort, request: actions.ActionSpec)
 def _materialize(executor: actions.ExecutionPort, spec: actions.Materialize):
     from demiflow.execution.pipeline.checked import action
     from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
-    with _selected_executor(executor, spec.source), action("materialize", spec.source, spec.plan) as checked, observe_action("materialize", spec.source, spec.plan, executor) as observer:
-        request = make_action_request(executor, checked.source, checked.plan,
-                                      kind="materialize", arguments={})
-        handle = run_dataset_action(request)
-        checked.materialized(handle)
-        known_row_count = getattr(handle, "row_count", None)
-        row_count = None if known_row_count is None else int(known_row_count)
-        block_count = len(getattr(handle, "blocks", ()) or ())
-        observer.rows = row_count
-        observer.batches = block_count
-        observer.complete(materialized=True)
+    handle = None
+    try:
+        with _selected_executor(executor, spec.source), action("materialize", spec.source, spec.plan) as checked, observe_action("materialize", spec.source, spec.plan, executor) as observer:
+            request = make_action_request(executor, checked.source, checked.plan,
+                                          kind="materialize", arguments={})
+            handle = run_dataset_action(request)
+            checked.materialized(handle)
+            known_row_count = getattr(handle, "row_count", None)
+            row_count = None if known_row_count is None else int(known_row_count)
+            block_count = len(getattr(handle, "blocks", ()) or ())
+            observer.rows = row_count
+            observer.batches = block_count
+            observer.complete(materialized=True)
+    except BaseException as failure:
+        from .base import _release_unreturned_materialized
+        _release_unreturned_materialized(handle, failure)
+        raise
     return handle
 
 
@@ -94,99 +100,131 @@ def _take_all(executor: actions.ExecutionPort, spec: actions.TakeAll):
 
 
 def _iter_rows(executor: actions.ExecutionPort, spec: actions.IterRows):
-    from demiflow.execution.pipeline.checked import action
-    from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
-
-    def _scoped():
-        with _selected_executor(executor, spec.source), action("iter_rows", spec.source, spec.plan, arguments={}) as checked:
-            request = make_action_request(executor, checked.source, checked.plan,
-                                          kind="iter_rows", arguments={})
-            with _closing_delivery(run_dataset_action(request)) as rows:
-                observed = observe_rows(
-                    "iter_rows", rows, checked.source, checked.plan, executor,
-                )
-                try:
-                    yield from _checked_delivery(observed, checked, batches=False)
-                except GeneratorExit:
-                    # The inner delivery has already closed and confirmed the
-                    # actual prefix. Exit the checked action normally after close.
-                    pass
-
     from demiflow.execution.pipeline.run_context import bind_iteration
-    return bind_iteration(_scoped())
+    return bind_iteration(_ScopedDeliveryIterator(executor, spec, kind="iter_rows",
+                                                  arguments={}, delivery_arguments={}))
 
 
 def _iter_batches(executor: actions.ExecutionPort, spec: actions.IterBatches):
-    size, batch_format = spec.batch_size, spec.batch_format
-    normalized_format = spec.normalized_format
-    prefetch_batches, drop_last = spec.prefetch_batches, spec.drop_last
-    from demiflow.execution.pipeline.checked import action
-    from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
-
-    def _scoped():
-        with _selected_executor(executor, spec.source), action("iter_batches", spec.source, spec.plan,
-                    arguments={"batch_size": size, "batch_format": batch_format,
-                               "drop_last": drop_last}) as checked:
-            request = make_action_request(executor, checked.source, checked.plan,
-                                          kind="iter_batches",
-                                          arguments={"prefetch_batches": prefetch_batches,
-                                                     "batch_size": size,
-                                                     "batch_format": normalized_format,
-                                                     "drop_last": drop_last})
-            with _closing_delivery(run_dataset_action(request)) as batches:
-                observed = observe_batches(
-                    "iter_batches", batches, checked.source, checked.plan, executor,
-                )
-                try:
-                    yield from _checked_delivery(observed, checked, batches=True)
-                except GeneratorExit:
-                    pass
-
     from demiflow.execution.pipeline.run_context import bind_iteration
-    return bind_iteration(_scoped())
+    arguments = dict(batch_size=spec.batch_size, batch_format=spec.batch_format,
+                     drop_last=spec.drop_last)
+    delivery_arguments = dict(arguments, batch_format=spec.normalized_format,
+                              prefetch_batches=spec.prefetch_batches)
+    return bind_iteration(_ScopedDeliveryIterator(executor, spec, kind="iter_batches",
+        arguments=arguments, delivery_arguments=delivery_arguments))
 
 
-@contextmanager
-def _closing_delivery(iterator):
-    """Keep ownership even if observation fails before it starts iterating."""
-    failure = None
-    try:
-        yield iterator
-    except BaseException as exc:
-        failure = exc
-        raise
-    finally:
-        try:
-            iterator.close()
-        except BaseException as cleanup:
-            if failure is None or isinstance(failure, GeneratorExit):
-                raise
-            if cleanup is not failure:
-                failure.add_note('Dataset delivery cleanup also failed: ' + str(cleanup))
+class _ScopedDeliveryIterator:
+    """Own one lazy delivery and its scopes until their cleanup really finishes.
 
+    The run's bind_iteration owns context/thread serialization and registration.
+    A closed read channel never prevents retrying this object's original close.
+    """
 
-def _checked_delivery(iterator, checked, *, batches):
-    rows = 0
-    failure = None
-    try:
-        for value in iterator:
-            rows += _batch_row_count(value) if batches else 1
+    def __init__(self, executor, spec, *, kind, arguments, delivery_arguments):
+        self._executor, self._spec, self._kind = executor, spec, kind
+        self._arguments, self._delivery_arguments = arguments, delivery_arguments
+        self._started = self._closed = False
+        self._delivery = self._observed = self._checked = None
+        self._scopes = []
+        self._rows = 0
+        self._failure = None
+
+    def __iter__(self):
+        return self
+
+    def _enter(self, scope):
+        value = scope.__enter__()
+        self._scopes.append(scope)
+        return value
+
+    def _start(self):
+        from demiflow.execution.pipeline.checked import action
+        from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
+        self._started = True
+        self._enter(_selected_executor(self._executor, self._spec.source))
+        self._checked = self._enter(action(self._kind, self._spec.source,
+            self._spec.plan, arguments=self._arguments))
+        request = make_action_request(self._executor, self._checked.source,
+            self._checked.plan, kind=self._kind, arguments=self._delivery_arguments)
+        self._delivery = run_dataset_action(request)
+        observe = observe_batches if self._kind == 'iter_batches' else observe_rows
+        self._observed = observe(self._kind, self._read_delivery(),
+            self._checked.source, self._checked.plan, self._executor)
+
+    def _read_delivery(self):
+        # Observation borrows the read channel. Its generator's finally must
+        # not be the sole owner of the retryable original delivery/handle.
+        for value in self._delivery:
             yield value
-    except GeneratorExit:
-        raise
-    except BaseException as exc:
-        failure = exc
-        raise
-    finally:
+
+    def __next__(self):
+        if self._closed:
+            raise StopIteration
         try:
-            iterator.close()
-        except BaseException as cleanup:
-            if failure is None:
-                raise
-            if cleanup is not failure:
-                failure.add_note('Dataset delivery cleanup also failed: ' + str(cleanup))
-        if failure is None:
-            checked.consumed(rows=rows)
+            if not self._started:
+                self._start()
+            value = next(self._observed)
+            self._rows += _batch_row_count(value) if self._kind == 'iter_batches' else 1
+            return value
+        except StopIteration:
+            self.close()
+            raise
+        except BaseException as failure:
+            self._failure = failure
+            try:
+                self.close()
+            except BaseException as cleanup:
+                if cleanup is not failure:
+                    failure.add_note('Dataset delivery cleanup also failed: ' + str(cleanup))
+            raise
+
+    def close(self):
+        self._closed = True
+        failure = None
+        # These two closes are independent. Never release the action/run scopes
+        # while either borrower still owes cleanup; successful steps run once.
+        for name in ('_observed', '_delivery'):
+            owner = getattr(self, name)
+            if owner is None:
+                continue
+            try:
+                close = getattr(owner, 'close', None)
+                if close is not None:
+                    close()
+            except BaseException as cleanup:
+                if failure is None:
+                    failure = cleanup
+                elif cleanup is not failure:
+                    failure.add_note('Dataset delivery cleanup also failed: ' + str(cleanup))
+            else:
+                setattr(self, name, None)
+        if failure is not None:
+            raise failure
+        if self._checked is not None and self._failure is None:
+            self._checked.consumed(rows=self._rows)
+        self._checked = None
+        # Context managers exit only after delivery completion. They are
+        # one-shot scopes; run-level deferred cleanup belongs to the original
+        # RunContext, never to a second close of a dead contextmanager generator.
+        failure = self._failure
+        scope_failure = None
+        while self._scopes:
+            scope = self._scopes.pop()
+            try:
+                scope.__exit__(type(failure) if failure is not None else None,
+                               failure, failure.__traceback__ if failure is not None else None)
+            except BaseException as cleanup:
+                if scope_failure is None:
+                    scope_failure = cleanup
+                if failure is None:
+                    failure = cleanup
+                elif cleanup is not failure:
+                    failure.add_note('Dataset scope cleanup also failed: ' + str(cleanup))
+        self._failure = self._executor = self._spec = None
+        if scope_failure is not None:
+            raise scope_failure
 
 
 def _run(executor: actions.ExecutionPort, spec: actions.Run):

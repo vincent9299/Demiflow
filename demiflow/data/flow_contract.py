@@ -48,13 +48,46 @@ def handler_identity(function):
             "arguments": [], "keywords": {}}
 
 
+def _validated_callable_ports(ports):
+    """Copy bounded explicit leaf paths; absence retains the original shape."""
+    if type(ports) not in (list, tuple) or len(ports) > 16:
+        raise ValueError('Invalid native callable ports')
+    result, paths = [], []
+    for port in ports:
+        if (type(port) is not dict or set(port) not in (
+                {'name', 'role', 'optional'}, {'name', 'role', 'optional', 'path'})
+                or type(port['name']) is not str or not port['name']
+                or type(port['role']) is not str
+                or port['role'] not in {'transform', 'predicate'}
+                or type(port['optional']) is not bool):
+            raise ValueError('Invalid native callable ports')
+        path = port.get('path', (port['name'],))
+        # JSON catalogues encode tuples as arrays. Both representations must
+        # validate to the same immutable path before a host compares metadata.
+        if (type(path) not in (tuple, list) or not 1 <= len(path) <= 16
+                or any(type(part) is not str or not part for part in path)
+                or path[0] != port['name']):
+            raise ValueError('Invalid native callable port path')
+        path = tuple(path)
+        if len(path) > 1 and (port['role'] != 'predicate' or not port['optional']):
+            raise ValueError('Nested native callable ports require optional predicates')
+        if any(path[:len(old)] == old or old[:len(path)] == path for old in paths):
+            raise ValueError('Duplicate or overlapping native callable port paths')
+        paths.append(path)
+        result.append({**port, **({'path': path} if 'path' in port else {})})
+    if sum(port['role'] == 'transform' for port in result) > 1:
+        raise ValueError('Duplicate or ambiguous native callable ports')
+    return result
+
+
 def flow_api(kind, *, datasets=(), callable=None, effects=(), execution="lazy",
              contract_id=None, role=None, normalize=None, resource_references=None,
              analyze=None, callable_ports=(), version=1):
     if callable is not None and callable_ports:
         raise ValueError('Declare callable ports once')
-    ports = ([{'name': callable, 'role': 'transform', 'optional': False}]
-             if callable is not None else [dict(p) for p in callable_ports])
+    ports = _validated_callable_ports(
+        [{'name': callable, 'role': 'transform', 'optional': False}]
+        if callable is not None else callable_ports)
     handlers = {
         "normalize": normalize or partial(normalize_arguments, kind, execution),
         "resource_references": resource_references or no_resources,
@@ -111,11 +144,9 @@ def validate_semantics(value, parameters, *, historical=False):
         raise ValueError("Invalid native flow ports/effects")
     names = {p["name"] for p in parameters}
     ports = ([{'name': value['callable'], 'role': 'transform', 'optional': False}] if value.get('callable') else []) if legacy else value['callable_ports']
-    if (type(ports) is not list or len(ports) > 16 or any(type(p) is not dict or set(p) != {'name', 'role', 'optional'}
-            or type(p['name']) is not str or p['role'] not in {'transform', 'predicate'} or type(p['optional']) is not bool for p in ports)):
+    if type(ports) is not list:
         raise ValueError('Invalid native callable ports')
-    if len({p['name'] for p in ports}) != len(ports) or sum(p['role'] == 'transform' for p in ports) > 1:
-        raise ValueError('Duplicate or ambiguous native callable ports')
+    ports = _validated_callable_ports(ports)
     if set(value["datasets"]) - names or {p['name'] for p in ports} - names:
         raise ValueError("Native flow declaration references absent parameters")
     if value["execution"] not in {"lazy", "stream", "action", "bridge"}:
@@ -158,7 +189,9 @@ def validate_semantics(value, parameters, *, historical=False):
             raise ValueError("Native execution mode conflicts with its semantics")
     if len(json.dumps(value)) > 16384:
         raise ValueError("Native flow declaration exceeds budget")
-    return copy.deepcopy(value)
+    result = copy.deepcopy(value)
+    result['callable_ports'] = ports
+    return result
 
 
 def no_resources(arguments):
@@ -225,6 +258,7 @@ def join_arguments(arguments):
         how not in {"inner", "left", "semi", "anti"}
         or len(left) != len(right)
         or not left
+        or any(type(key) is not str or not key for key in (*left, *right))
     ):
         raise ValueError("Invalid join type or key arity")
     return left, right, how
@@ -236,6 +270,18 @@ def normalize_arguments(kind, execution, arguments):
     if kind in {'map', 'flat_map', 'filter'}:
         from .batch_options import validate_request_policy
         validate_request_policy(result.get('request_policy'))
+        from .plan import MapStreamOptions, _validate_execution_limits
+        if kind == 'map':
+            # Source inspection must not repair a value rejected by the SDK.
+            # Catch entries here are source descriptors, checked by the callable
+            # inspector; all scalar policy fields use the original SDK checker.
+            MapStreamOptions(**{name: result[name] for name in (
+                'concurrency', 'queue_depth', 'execution', 'callable_scope',
+                'hard_timeout', 'label', 'node_concurrency', 'concurrency_group',
+                'request_policy') if result.get(name) is not None})
+        else:
+            _validate_execution_limits(result.get('concurrency', 1),
+                result.get('node_concurrency'), result.get('concurrency_group'))
     if kind == 'write':
         from ..lance.flow_contract import normalize_dataset_write
         return normalize_dataset_write(result)
@@ -243,12 +289,11 @@ def normalize_arguments(kind, execution, arguments):
         from .execution_contract import validate_take
         validate_take(result['n'], result['format'])
     if kind == 'iter_batches':
-        from .execution_contract import normalize_batch_format
+        from .execution_contract import IterBatches, normalize_batch_format
         size = result['batch_size']
-        result['batch_size'] = None if size is None else int(size)
-        if result['batch_size'] is not None and result['batch_size'] <= 0:
-            raise ValueError('Dataset.iter_batches batch_size must be positive or None')
         result['normalized_format'] = normalize_batch_format(result['batch_format'])
+        IterBatches(None, None, result['prefetch_batches'], size,
+                    result['batch_format'], result['normalized_format'], result['drop_last'])
     if kind == 'map_batches':
         from .batch_options import batch_options
         result = batch_options(result, described_catch=True)
@@ -256,6 +301,8 @@ def normalize_arguments(kind, execution, arguments):
         return result
     if kind == 'range' and (type(result['n']) is not int or result['n'] < 0):
         raise ValueError('range requires a non-negative integer row count')
+    if kind == 'limit' and (type(result['limit']) is not int or result['limit'] < 0):
+        raise ValueError('Dataset.limit requires a non-negative limit')
     if kind in {'sort', 'repartition', 'shuffle', 'block_order', 'sample'}:
         from .flow_ordering import normalize_ordering
         return normalize_ordering(kind, result)
@@ -301,7 +348,8 @@ def normalize_arguments(kind, execution, arguments):
         result['fn_kwargs'] = dict(result.get('fn_kwargs') or {})
         keys = result['on']
         result['on'] = [keys] if isinstance(keys, str) else list(keys)
-        if not result['on'] or len(result['on']) != len(set(result['on'])):
+        if (not result['on'] or any(type(key) is not str or not key for key in result['on'])
+                or len(result['on']) != len(set(result['on']))):
             raise ValueError('Reduction requires unique nonempty keys')
         if type(result['chunk_bytes']) is not int or result['chunk_bytes'] < 1:
             raise ValueError('Reduction chunk_bytes must be a positive integer')

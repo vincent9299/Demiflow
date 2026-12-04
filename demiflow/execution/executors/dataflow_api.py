@@ -81,47 +81,28 @@ def declare_action_v3(source: SourcePlan, plan: LogicalPlan, *, kind: str,
 
 def action_execution_inputs(executor, run=None) -> ActionExecutionInputs:
     """Project the SDK adapter and current run scope into driver-local values."""
-    local = getattr(executor, "_local_kernel", None)
-    mode = getattr(local, "worker_mode", None)
-    native = getattr(executor, "_native_resources", None)
-    inherited = native is None and getattr(local, "native_resources_inherited", False)
-    if native is None:
-        native = getattr(local, "native_resources", None)
-    config = getattr(run, 'execution', None)
-    workers = getattr(executor, '_workers', None)
-    memory_bytes = getattr(local, 'memory_bytes', None)
-    batch_rows = getattr(local, 'batch_rows', None)
-    block_size = getattr(executor, '_block_size', None)
-    partitions = getattr(local, 'partitions', None)
-    explicit_mode = mode is not None and getattr(local, 'worker_mode_explicit', True)
+    from .base import _execution_configuration
+    config = _execution_configuration(executor, run)
     limits = run.limits if run is not None else None
     explicit = frozenset(run.explicit_limits) if run is not None else frozenset()
-    if config is not None:
-        workers = config.workers if config.workers is not None else workers
-        memory_bytes = config.memory_bytes if config.memory_bytes is not None else memory_bytes
-        block_size = config.block_size
-        partitions = config.partitions if config.partitions is not None else partitions
-        if config.batch_rows is not None:
-            batch_rows = config.batch_rows
-            limits = {**limits, 'batch_rows': min(limits['batch_rows'], batch_rows)}
-            explicit = explicit | {'batch_rows'}
-        if config.worker_mode is not None:
-            mode, explicit_mode = config.worker_mode, True
-        if config.native_resources is not None:
-            # The run's attach path authenticates the original host envelope;
-            # a user ExecutionConfig cannot assert inherited admission itself.
-            native, inherited = config.native_resources, run.native_resources_inherited
+    if config.batch_rows is not None and limits is not None:
+        limits = {**limits, 'batch_rows': min(limits['batch_rows'], config.batch_rows)}
+        explicit = explicit | {'batch_rows'}
+    # Only an original context with its own config can carry authenticated
+    # native provenance. Equal ordinary port values never imply inheritance.
+    inherited = (getattr(run, 'execution', None) is not None
+                 and run.native_resources_inherited)
     return ActionExecutionInputs(
-        workers=workers,
-        memory_bytes=memory_bytes,
-        batch_rows=batch_rows,
-        block_size=block_size,
-        partitions=partitions,
-        default_partitions=config.partitions if config is not None else None,
-        worker_mode=mode,
-        worker_mode_explicit=explicit_mode,
-        native_resources=dict(native) if native is not None else None,
-        native_resources_inherited=inherited,
+        workers=config.workers,
+        memory_bytes=config.memory_bytes,
+        batch_rows=config.batch_rows,
+        block_size=config.block_size,
+        partitions=config.partitions,
+        default_partitions=config.partitions,
+        worker_mode=config.worker_mode,
+        worker_mode_explicit=config.worker_mode is not None,
+        native_resources=dict(config.native_resources) if config.native_resources is not None else None,
+        native_resources_inherited=inherited if config.native_resources is not None else False,
         limits=limits,
         explicit_limits=explicit,
     )
@@ -165,9 +146,12 @@ def make_action_request(executor: "DatasetExecutor", source: SourcePlan, plan: L
         if sink is not None or programs:
             raise DataflowError('INVALID_CONTRACT',
                                 'Consumer actions cannot carry terminal sink or aggregate programs; declare operators')
+        from .base import _execution_configuration
+        config = _execution_configuration(executor, capture.context)
         capture.intercept(CompileAction(kind=kind, source=source, plan=plan,
             arguments=args, action_id=capture.action_id),
-            execution=action_execution_inputs(executor, capture.context), provider=provider)
+            execution=action_execution_inputs(executor, capture.context), provider=provider,
+            node_groups=config.node_groups)
     declaration = declare_action_v3(source, plan, kind=kind, arguments=args,
                                     sink_declaration=None)
     action = current_action()
@@ -231,7 +215,13 @@ def _run_dataset_action(request: ActionRequest, *, after_prepare=None) -> object
     except BaseException as exc:
         _close_action_delivery(request, handle, iterator=delivery, primary_failure=exc)
         raise
-    _close_action_delivery(request, handle)
+    try:
+        _close_action_delivery(request, handle)
+    except BaseException as failure:
+        if request.kind == 'materialize':
+            from .base import _release_unreturned_materialized
+            _release_unreturned_materialized(delivery, failure)
+        raise
     return delivery
 
 
@@ -246,7 +236,7 @@ def _close_action_delivery(request, handle, *, iterator=None, primary_failure=No
             ('delivery', 'Delivery cleanup also failed: ', getattr(iterator, 'close', None)),
             ('action', 'Action cleanup also failed: ', handle.close),
             ('metadata', 'Execution metadata also failed: ', lambda: observe_execution_metadata(
-                request.observe, record_execution_metadata(request, handle._execution)))):
+                request.observe, record_execution_metadata(request, handle.execution)))):
         if step in completed:
             continue
         try:

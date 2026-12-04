@@ -18,7 +18,8 @@ from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.contracts.record_codec import retained_record_bytes, retained_records_bytes
 from demiflow.execution.sources import snapshots as source
 from demiflow.execution.sources.source_readers import capture_source_state, persist_source_state
-from demiflow.execution.sources.chunk_metadata import source_chunk_metadata_bounds, validate_source_chunk_metadata
+from demiflow.execution.sources.chunk_metadata import (
+    source_chunk_metadata_bounds, source_native_layout_bound, validate_source_chunk_metadata)
 from test_runtime_v3_s import FakeStore, make_bounds, make_assignment
 
 DOMAIN = 'source-host-proof'
@@ -73,6 +74,13 @@ def test_csv_native_rows_keep_parent_across_layouts_and_close(tmp_path):
         records = collect(reader)
         assert len(records) == 4000
         assert all(type(row.inline) is BufferRowRef and row.payload_ref is None for row in records)
+        proof = source_native_layout_bound(snapshot, split, bounds=services.bounds)
+        assert proof is not None
+        from demiflow.execution.contracts.buffer_layout import layout_bytes
+        for block in {id(row.inline.block): row.inline.block for row in records}.values():
+            assert len(layout_bytes(block.layout)) <= proof.encoded_bytes
+            assert block._layout_resident_bytes <= proof.metadata_bytes
+            assert block.resident_bytes <= proof.backing_bytes
         assert len({id(row.inline.block) for row in records}) > 1
         assert [row.source_position['record_index'] for row in records] == list(range(4000))
         first, last = records[0], records[-1]
@@ -179,6 +187,133 @@ def test_native_layout_bound_and_unsupported_type_do_not_publish_half_rows():
     assert reader._native_source_hold == 0
     dictionary = pa.array(['a', 'b']).dictionary_encode()
     assert native_source_rows(pa.record_batch([dictionary], names=['x']), reader=reader) is None
+
+
+def test_native_source_admits_entire_parent_before_publishing_a_slice():
+    from demiflow.execution.sources.source_readers import _BaseReader
+    from demiflow.execution.sources.arrow_payload import native_source_rows
+    bounds = make_bounds(max_batch_bytes=4096)
+    snapshot, split, services = fixture(RangeSource(1), bounds=bounds)
+    reader = _BaseReader(snapshot, services=services)
+    parent = pa.record_batch({'x': list(range(1024))})
+    piece = parent.slice(0, 1)
+    assert piece.nbytes == 8 and piece.get_total_buffer_size() == 8192
+    with pytest.raises(DataflowError, match='Native source backing'):
+        next(native_source_rows(piece, reader=reader))
+    assert reader._native_source_hold == 0
+    assert reader._native_source_block is None
+
+
+def test_native_source_format_fact_does_not_open_or_prove_other_grammars(tmp_path, monkeypatch):
+    path = tmp_path / 'source.csv'
+    path.write_text('x\n1\n')
+    snapshot, split, services = fixture(FileSource('csv', (str(path),), {}))
+    monkeypatch.setattr(source, 'open_source_reader', lambda *a, **k: pytest.fail('passive proof opened a reader'))
+    path.unlink()
+    assert source_native_layout_bound(snapshot, split, bounds=services.bounds) is not None
+    for format_ in ('json', 'text', 'images', 'unknown'):
+        altered = replace(snapshot, immutable_identity={**thaw_json(snapshot.immutable_identity), 'format': format_})
+        assert source_native_layout_bound(altered, split, bounds=services.bounds) is None
+    assert source_native_layout_bound(replace(snapshot, finite=False), split, bounds=services.bounds) is None
+
+
+@pytest.mark.parametrize('shape', ['key_source', 'full_source', 'sealed_projection'])
+def test_pinned_scan_uses_same_exact_payload_bytes_as_ordinary_source(tmp_path, shape):
+    lance = pytest.importorskip('lance')
+    from demiflow.lance.model import LanceScanSpec
+    from demiflow.execution.sources.lance_key_source import LanceKeySource
+    path = tmp_path / 'pinned.lance'
+    lance.write_dataset(pa.table({'k': pa.array([None, -1, 2**63 - 1, 1, 200], type=pa.int64()),
+                                 'payload': [4, 500, 6, 70000, 8]}), str(path))
+    plan = (LanceKeySource(LanceScanSpec(uri=str(path), columns=('k',), batch_size=2))
+            if shape == 'key_source' else LanceSource(LanceScanSpec(uri=str(path), batch_size=2)))
+    snapshot, split, services = fixture(plan)
+    if shape == 'sealed_projection':
+        services.constants = {'constants': {snapshot.source_id: {'read_columns': ['k']}}}
+    ordinary = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    try:
+        records = collect(ordinary)
+    finally:
+        ordinary.close()
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    scan = reader.pinned_keys('k', positions=shape != 'sealed_projection')
+    assert scan is not None
+    offset = 0
+    try:
+        while offset < len(records):
+            expected = sum(row.encoded_bytes for row in records[offset:offset + 2])
+            item = scan.next_probe(2, expected)
+            assert item is not None
+            projected, count, encoded = item
+            assert encoded == sum(row.encoded_bytes for row in records[offset:offset + count])
+            assert encoded <= expected and count > 0
+            assert projected[2].schema.names == (['k'] if shape == 'sealed_projection' else ['k', '_rowid'])
+            assert reader.buffered_bytes >= projected[2].get_total_buffer_size()
+            if shape == 'full_source':
+                matched, = scan.matched_records(*projected, pa.array([0], type=pa.int64()))
+                assert matched.record_id == records[offset].record_id
+                assert matched.encoded_bytes == records[offset].encoded_bytes
+                assert dict(matched.inline) == dict(records[offset].inline)
+            offset += count
+        assert scan.next_probe(1, services.bounds.max_row_bytes) is None
+        assert reader._next_sequence == len(records)
+    finally:
+        scan.close()
+        reader.close()
+    assert reader._native_source_hold == 0
+
+
+def test_pinned_scan_byte_refusal_preserves_cursor_and_replay_is_not_recharged(tmp_path):
+    lance = pytest.importorskip('lance')
+    from demiflow.lance.model import LanceScanSpec
+    path = tmp_path / 'pinned.lance'
+    lance.write_dataset(pa.table({'k': [1, 200, 30000, 4]}), str(path))
+    snapshot, split, services = fixture(LanceSource(LanceScanSpec(uri=str(path), batch_size=2)))
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    scan = reader.pinned_keys('k', positions=True)
+    try:
+        with pytest.raises(DataflowError, match='exceeds its credit'):
+            scan.advance(1, 1)
+        assert reader._next_sequence == 0 and reader._row_offset == 0
+        _, count, encoded = scan.advance(2, services.bounds.max_row_bytes)
+        assert count == 2 and encoded > 16  # logical row codec, not two int64 slots
+        captured = capture_source_state(reader, bounds=services.bounds)
+        cursor = captured.cursor
+    finally:
+        scan.close()
+        reader.close()
+    restored = source.open_source_reader(snapshot, split, cursor=cursor, services=services)
+    scan = restored.pinned_keys('k', positions=True)
+    try:
+        _, count, encoded = scan.advance(2, services.bounds.max_row_bytes)
+        assert (count, encoded) == (0, 0) and restored._next_sequence == 2
+        _, count, encoded = scan.advance(2, services.bounds.max_row_bytes)
+        assert count == 2 and encoded > 16 and restored._next_sequence == 4
+    finally:
+        scan.close()
+        restored.close()
+
+
+def test_pinned_scan_admits_original_grant_before_actual_scanner(tmp_path, monkeypatch):
+    lance = pytest.importorskip('lance')
+    from demiflow.lance.model import LanceScanSpec
+    path = tmp_path / 'pinned.lance'
+    lance.write_dataset(pa.table({'k': [1, 2]}), str(path))
+    snapshot, split, services = fixture(LanceSource(LanceScanSpec(uri=str(path), batch_size=2)))
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    scan = reader.pinned_keys('k', positions=True)
+    def refuse(*args, **kwargs):
+        raise DataflowError('BUDGET_EXCEEDED', 'original scan grant exhausted')
+    reader._shared_frame_call = refuse
+    monkeypatch.setattr(lance.LanceDataset, 'scanner',
+                        lambda *a, **k: pytest.fail('scanner preceded original grant admission'))
+    try:
+        with pytest.raises(DataflowError, match='original scan grant exhausted'):
+            scan.advance(1, services.bounds.max_row_bytes)
+        assert reader._next_sequence == 0 and scan._pending is None
+    finally:
+        scan.close()
+        reader.close()
 
 
 def test_native_memory_chunks_preserve_rows_and_capture(tmp_path):

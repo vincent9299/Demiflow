@@ -19,7 +19,8 @@ def test_actual_whole_completion_binds_its_original_state_and_terminal(tmp_path,
         ref = original(runner, reason=reason)
         value = decode_wire(b''.join(runner.services.store.read(ref, max_bytes=runner.bounds.max_state_bytes)),
                             type_name='WorkCompletion', bounds=runner.bounds)
-        assert value.schema == 'demiflow.work_completion.v2'
+        assert value.schema == 'demiflow.work_completion.v3'
+        assert type(value.source_window_usage) is tuple
         assert runner._completion_capture is None  # Actual closure has taken custody.
         boundary, digests = _completed_boundary_facts(value, work=runner.services.work,
             graph=runner.e._graph, physical=runner.e._physical, store=runner.services.store, bounds=runner.bounds)

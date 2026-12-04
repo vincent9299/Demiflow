@@ -305,6 +305,10 @@ class _ScratchRetention:
                 self.file.close_local()
         except BaseException:
             with self._lock:
+                # KernelScratch has relinquished its physical lease even if
+                # settlement was unknown. Retry only local cleanup; the
+                # original journal owner must prove any subsequent refund.
+                self._reconcile = False
                 self._closing = False
             raise
         with self._lock:

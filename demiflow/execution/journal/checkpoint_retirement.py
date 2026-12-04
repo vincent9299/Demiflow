@@ -60,8 +60,14 @@ def _material_blocker(db, root, cut_key):
                   "protected=0 AND NOT EXISTS (SELECT 1 FROM runtime_commits c WHERE c.commit_id=a.commit_id AND c.status='acked')) LIMIT 1",
                   (cut_key,)).fetchone():
         return 'Original checkpoint artifact publication is not confirmed'
-    if db.execute("SELECT 1 FROM runtime_commits WHERE action_id=? AND status!='acked' LIMIT 1",
-                  (root['action_id'],)).fetchone():
+    scopes = db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone()
+    clause = 'action_id=?'
+    arguments = (root['action_id'],)
+    if scopes:
+        clause += ' OR action_id IN (SELECT scope_id FROM runtime_commit_scopes WHERE parent_action_id=?)'
+        arguments += (root['action_id'],)
+    if db.execute("SELECT 1 FROM runtime_commits WHERE status!='acked' AND (" + clause + ') LIMIT 1',
+                  arguments).fetchone():
         return 'Original checkpoint action has an unconfirmed commit or handoff'
     if db.execute('SELECT 1 FROM artifact_owner WHERE owner=? LIMIT 1', (root['cut_id'],)).fetchone():
         return 'Original checkpoint candidate still owns material'
@@ -87,18 +93,26 @@ def cleanup(journal, fence, action_id, *, physical_digest, closed_cut_ids=()):
     from demiflow.execution.journal.checkpoint_plans import _sealed
     if type(closed_cut_ids) is not tuple or len(closed_cut_ids) > 8:
         raise DataflowError('INVALID_CONTRACT', 'Cleanup requires bounded original closed candidates')
-    plan_key, plan_raw, facts, bounds = _sealed(journal, action_id, physical_digest)
     from demiflow.execution.seal.sealed_plans import load_execution_plan
-    physical = load_execution_plan(journal.directory, action_id,
-        _max_carrier_bytes=bounds.max_control_bytes)['physical']
+    sealed_plan = load_execution_plan(journal.directory, action_id,
+        _max_carrier_bytes=journal.recovery_identity()['limits']['max_control_bytes'])
+    physical = sealed_plan.get('physical')
+    if physical is None or physical.plan_id != physical_digest:
+        raise DataflowError('FENCED', 'Checkpoint cleanup lacks its original sealed physical plan')
+    bounds, facts = physical.bounds, sealed_plan['facts']
+    if physical.checkpoint_storage_bytes is None:
+        plan_key = plan_raw = None
+    else:
+        plan_key, plan_raw, facts, bounds = _sealed(journal, action_id, physical_digest)
     resources = RunResourceState(journal)
     retired, blocked = [], []
     with journal.execution_guard(fence) as db:
         sealed = db.execute('SELECT document FROM runtime_sources WHERE action_id=?',
                             (action_id + '-dataflow-sealed',)).fetchone()
-        plan = db.execute('SELECT document FROM runtime_sources WHERE action_id=? AND checkpoint_plan_key=?',
-                          (plan_key, plan_key)).fetchone()
-        if sealed is None or json.loads(sealed[0]) != facts or plan != (plan_raw,):
+        plan = (db.execute('SELECT document FROM runtime_sources WHERE action_id=? AND checkpoint_plan_key=?',
+                          (plan_key, plan_key)).fetchone() if plan_key is not None else None)
+        if (sealed is None or json.loads(sealed[0]) != facts
+                or plan_key is not None and plan != (plan_raw,)):
             raise DataflowError('FENCED', 'Checkpoint cleanup differs from its original admitted sealed plan')
         attempt, actual_fence = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
         run_id = json.loads(db.execute('SELECT document FROM runtime_identity').fetchone()[0])['run_id']
@@ -120,6 +134,7 @@ def cleanup(journal, fence, action_id, *, physical_digest, closed_cut_ids=()):
                     (run_id, action_id, physical.plan_id, physical.plan_id,
                      physical.plan_revision, physical.checkpoint_storage_bytes)
                     or associated_plan != plan_key or cut_key != checkpoint_storage_key(action_id, root['cut_id'])
+                    or root['reserved_bytes'] is None and root['schema'] != 'demiflow.checkpoint_storage.v2'
                     or root['attempt'] > attempt or root['attempt'] == attempt and root['fence'] != fence):
                 raise DataflowError('FENCED', 'Cleanup purpose differs from its original run, attempt or physical plan')
             closed_key = checkpoint_closed_key(action_id, root['cut_id'])
@@ -150,6 +165,12 @@ def cleanup(journal, fence, action_id, *, physical_digest, closed_cut_ids=()):
                            (closed_key, document({'cut_id': root['cut_id']}).decode(), cut_key))
             row = db.execute("SELECT amount FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?",
                              (cut_key,)).fetchone()
+            if root['reserved_bytes'] is None:
+                if row is not None:
+                    raise DataflowError('FENCED', 'Unreserved capture acquired an unrelated P reservation')
+                db.execute('DELETE FROM runtime_sources WHERE checkpoint_cut_key=?', (cut_key,))
+                retired.append(root['cut_id'])
+                continue
             if row is None or not 0 <= row[0] <= root['reserved_bytes']:
                 raise DataflowError('INVALID_CONTRACT', 'Cleanup purpose lost its original unused P reservation')
             remaining = row[0]

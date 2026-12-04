@@ -3,7 +3,7 @@
 One DataflowWorkerExecutor serves both Local and Ray Core hosts. It owns the
 assignment, kernel/reader/channel tables, a bounded local cut/buffer view, a
 finite inflight ledger and the services/mailbox ports. Control and business
-threads are separated: the control methods (request_cut/accept_receipt/cancel)
+threads are separated: the control methods (receive/accept_receipt/cancel)
 only touch lock-protected bounded state and never run user code, while step()
 runs kernels on the business thread owned by the host. The executor never holds
 a driver HostEndpoint or RunJournal and never commits a snapshot.
@@ -223,7 +223,8 @@ class DataflowWorkerExecutor:
                        and kind in {'work_finished', 'work_released'})
         inline_completion = kind == 'checkpoint_completed' and payload is not None and 'completion_digest' in payload
         return df.WorkerEvent(
-            schema=("demiflow.dataflow_event.v6" if inline_completion else
+            schema=("demiflow.dataflow_event.v7" if kind == 'checkpoint_captured' else
+                    "demiflow.dataflow_event.v6" if inline_completion else
                     "demiflow.dataflow_event.v5" if chunk_event else
                     "demiflow.dataflow_event.v4" if work is not None else _EVENT_SCHEMA), kind=kind,
             operation_id=operation_id or self._next_operation_id(kind),
@@ -1160,7 +1161,10 @@ class DataflowWorkerExecutor:
             if self._checkpoint_saver is None:
                 self._checkpoint_saver = CheckpointSaver(self._wake_checkpoint)
             self._checkpoint_waiting = self._checkpoint_saved = False
-            runner._cut_credit[command.cut.cut_id] = (runner._unconfirmed_rows, runner._unconfirmed_bytes)
+            # Pending capture identity only; exact source facts stay with
+            # their single SourceWindowUse owner and immutable handle.
+            runner._cut_credit[command.cut.cut_id] = None
+            runner._frame_metadata_bytes = None
             window = getattr(runner, '_checkpoint_window', None)
             if window is not None:
                 window.capture(command.cut.cut_id, safe_pending=True)
@@ -1176,9 +1180,12 @@ class DataflowWorkerExecutor:
         return True
 
     def _emit_checkpoint_captured(self, handle):
+        from demiflow.execution.contracts.execution_shares import encode_source_window_usage
         self._mailbox.send(self._event('checkpoint_captured', work_binding=handle.work_binding,
             payload=dict(cut_id=handle.command.cut.cut_id, capture_id=handle.command.capture_id,
-                boundary_digest=handle.boundary_digest, output_frontier=handle.output_frontier())))
+                boundary_digest=handle.boundary_digest, output_frontier=handle.output_frontier(),
+                source_window_usage=encode_source_window_usage(handle.source_window_usage,
+                    bounds=handle.services.bounds))))
 
     def _receive_checkpoint_frontier(self, value):
         from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_frontier_command
@@ -1852,31 +1859,6 @@ class DataflowWorkerExecutor:
                 return WorkerStep(processed=0, blocked=True, end_of_input=False, events=())
         with source_run_scope(self._source_run):
             return runner.step(max_records=max_records, deadline_ms=deadline_ms)
-
-    # ---- B006 request_cut ----
-    def request_cut(self, request):
-        if request.plan_revision != self.assignment.plan_revision:
-            raise _dataflow_error("FENCED", "cut revision differs from assignment")
-        with self._control_lock:
-            if self._work_binding is None:
-                raise _dataflow_error('FENCED', 'Cut requires an active work runner')
-            if not set(self._participant_ids()).issubset(request.participants):
-                raise _dataflow_error("FENCED", "Cut excludes the current work participant")
-            work, epoch = self._work_binding
-            lease = self.assignment.lease
-            if (request.work_specs is None or request.work_specs.get(work.work_id) != work
-                    or request.work_assignments.get(work.work_id) != (lease.allocation_id, lease.boot_id, epoch)):
-                raise _dataflow_error('FENCED', 'Cut differs from the original work binding')
-            runner = getattr(self, '_runner', None)
-            if runner is None:
-                raise _dataflow_error('FENCED', 'Cut requires an active work runner')
-        runner.receive({"kind": "cut", "request": request})
-
-    # ---- B007 snapshot ----
-    def snapshot(self, request):
-        pass
-        with source_run_scope(self._source_run):
-            return self._runner.snapshot(request)
 
     # ---- B008 accept_receipt ----
     def accept_receipt(self, commit_id: str, *, cut_id: str) -> None:

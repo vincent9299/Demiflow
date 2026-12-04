@@ -369,21 +369,42 @@ class FiniteBoundaryVerifier:
     def __init__(self, *, specs, store, bounds):
         self.specs = {spec.edge_id: spec for spec in specs if spec.mode == 'finite_sealed'}
         self.store, self.bounds = store, bounds
-        self.producers, self.finished_consumers, self.coverages = {}, {}, {}
+        self.producers, self.finished_consumers, self.coverages, self.pending = {}, {}, {}, {}
 
     def _admit_metadata(self):
         # Original candidate/window bounds apply to the proof too; no history
         # survives the call and no table is allowed to grow with total rows.
-        if (len(self.producers) + len(self.finished_consumers) + len(self.coverages)
+        if (len(self.producers) + len(self.finished_consumers) + len(self.coverages) + len(self.pending)
                 > self.bounds.max_pending_events):
             _fail('finite proof exceeds its original metadata window', 'BUDGET_EXCEEDED')
         from ..contracts.record_codec import metadata_bytes
         member_fields = lambda member: (member.partition_id, member.generation, member.last_sequence, member.manifest_ref)
         closed = ([(key,member_fields(value)) for key,value in self.producers.items()],
             [(key,tuple(member_fields(member) for member in values.values()))
-                for key,values in self.finished_consumers.items()], self.coverages)
+                for key,values in self.finished_consumers.items()], self.coverages, self.pending)
         if metadata_bytes(closed) > min(self.bounds.max_control_bytes,self.bounds.max_resident_bytes):
             _fail('finite proof metadata exceeds original byte budget', 'BUDGET_EXCEEDED')
+
+    def producer(self, spec, member):
+        """Adopt an already authenticated successful seal, without work EOF."""
+        if (self.specs.get(spec.edge_id) != spec or member.partition_id not in spec.producer_partitions
+                or member.generation != spec.route_epoch or member.status != 'succeeded'):
+            _fail('finite producer differs from its original sealed scope', 'FENCED')
+        key = spec.edge_id, member.partition_id
+        if key in self.pending or key in self.producers and self.producers[key] != member:
+            _fail('one producer changes its original manifest', 'FENCED')
+        self.producers[key] = member
+        self._admit_metadata()
+
+    def open_producer(self, spec, partition, ref, rows, size):
+        """Keep one original saved spool open, without publishing a finite seal."""
+        key = spec.edge_id, partition
+        value = ref, rows, size
+        if (self.specs.get(spec.edge_id) != spec or partition not in spec.producer_partitions
+                or key in self.producers or key in self.pending and self.pending[key] != value):
+            _fail('open finite output changes its original producer', 'FENCED')
+        self.pending[key] = value
+        self._admit_metadata()
 
     def completion(self, completed, doc):
         """Adopt only a channel document already verified from WorkCompletion."""
@@ -393,10 +414,7 @@ class FiniteBoundaryVerifier:
             members = channel_producer_completions(state)
             if len(members) != 1 or members[0].partition_id != completed.partition_id:
                 _fail('finite output lacks its original successful producer')
-            key = spec.edge_id, completed.partition_id
-            if key in self.producers and self.producers[key] != members[0]:
-                _fail('one producer changes its original manifest', 'FENCED')
-            self.producers[key] = members[0]
+            self.producer(spec, members[0])
         if completed.partition_id in spec.consumer_partitions:
             from .dataflow_channels import read_finite_seal_members
             if state['seal_ref'] is None:
@@ -441,6 +459,8 @@ class FiniteBoundaryVerifier:
         A nonfinal producer wave may precede other producers and consumers.
         Its existing completion closure retains the unconsumed manifest; an
         absent member supplies neither a success fact nor consumed ranges.
+        A participating open producer needs its original saved spool, whose
+        actual frames are checked without claiming EOI or consumer adoption.
         Once a consumer participates, its seal still needs every producer.
         """
         edges = self.specs  # An absent/unsealed producer is not a proven empty stream.
@@ -455,11 +475,23 @@ class FiniteBoundaryVerifier:
         for edge in edges:
             spec = self.specs[edge]
             actual = {producer for eid, producer in self.producers if eid == edge}
+            pending = {producer for eid, producer in self.pending if eid == edge}
             consumers = set(spec.consumer_partitions) & participating_partitions
             required = (set(spec.producer_partitions) if final or consumers
                         else set(spec.producer_partitions) & participating_partitions)
-            if not required <= actual or not actual <= set(spec.producer_partitions):
+            available = actual if final or consumers else actual | pending
+            if (not required <= available or not available <= set(spec.producer_partitions)
+                    or pending and (final or consumers)):
                 _fail('finite scope lacks an original successful producer', 'CAPACITY_PENDING')
+            for producer in pending:
+                ref, count, size = self.pending[edge, producer]
+                _, actual_size = block_totals(_VerifiedReads(self.store), ref, self.bounds)
+                if actual_size != size:
+                    _fail('open finite spool bytes differ from its actual saved material')
+                results[edge, producer] = verify_finite_manifest(spec=spec, producer_partition=producer,
+                    manifest_ref=ref, total_frames=count,
+                    selections={target: [] for target in exchange_stream_targets(spec, producer)},
+                    store=self.store, bounds=self.bounds)
             for producer in spec.producer_partitions:
                 if producer not in actual:
                     continue  # Future work is not an empty/succeeded producer.

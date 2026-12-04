@@ -170,6 +170,8 @@ def project_candidate(coordinator, pending, *, store):
         completed_value = (coordinator._read_completion(cut, value.completion_ref)
             if pending.completion_contributions.get(value.participant_id) == value
             else pending.driver_completed.get(work_id))
+        if work_id in inherited_sources and value.completion_ref is not None:
+            completed_value = coordinator._read_boundary_completion(value)
         if (value.schema != CONTRIBUTION_SCHEMA or value.local_boundary_ref is None
                 or work_id not in inherited_sources and completed_value is None and (captured is None
                     or pending.boundary_digests.get(work_id) != captured.payload['boundary_digest'])
@@ -246,10 +248,20 @@ def project_candidate(coordinator, pending, *, store):
             continue
         original_ref = original if type(original) is ArtifactRef else None
         if original_ref is not None:
-            original = coordinator._read_completion(cut, original_ref)
+            original = (coordinator._read_boundary_completion(by_work[work_id])
+                if work_id in inherited_sources else coordinator._read_completion(cut, original_ref))
         if work_id not in works or type(original) is not WorkCompletion:
             _fail('handoff requires this cut\'s original captured completion', 'FENCED')
         local = pending.local_boundaries[work_id]
+        if works[work_id].chunk is None:
+            from .chunk_completion import verify_source_completion
+            verify_source_completion(coordinator, original, works[work_id])
+            if (original_ref is None or by_work[work_id].completion_ref != original_ref
+                    or local['chunk_state']['completed_digest'] is not None):
+                _fail('source EOF changed its original completion material', 'FENCED')
+            coordinator._retain_pending_root(pending, original_ref)
+            completed[work_id], completion_refs[work_id] = original, original_ref
+            continue
         if local['chunk_state']['completed_digest'] != wire_digest(original, 'WorkCompletion', bounds):
             _fail('handoff differs from its completed-material capture', 'FENCED')
         channels = {}

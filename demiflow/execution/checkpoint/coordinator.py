@@ -28,6 +28,7 @@ from demiflow.execution.contracts.checkpoint import (
 
 import threading
 import weakref
+import hashlib
 from dataclasses import dataclass
 
 from demiflow.execution.checkpoint.commit import CommitCoordinator
@@ -259,7 +260,8 @@ class DataflowCheckpointCoordinator:
     __slots__ = ("_action", "_physical", "_store", "_commit", "_artifacts",
                  "_participants", "_route_epoch", "_lock", "_eoi_lock", "_sequence",
                  "_pending", "_last_acked_sequence", "_source_eoi", "_operator_complete", "_closed",
-                 "_fence", "_owner_key", "residency", "_last_image", "_last_boundary_proof", "__weakref__")
+                 "_fence", "_owner_key", "residency", "_last_image", "_last_image_origin", "_recovered_residency_digest",
+                 "_last_boundary_proof", "__weakref__")
 
     def __init__(self, action: RunAction, physical: PhysicalDataflow, *, store) -> None:
         if not isinstance(action, RunAction):
@@ -300,6 +302,8 @@ class DataflowCheckpointCoordinator:
         self._fence = context.fence
         self.residency = None
         self._last_image = None
+        self._last_image_origin = None
+        self._recovered_residency_digest = None
         self._last_boundary_proof = None
         # Publish ownership only after initialization succeeds. A failed state
         # adapter must not leave a partially initialized coordinator discoverable.
@@ -371,6 +375,163 @@ class DataflowCheckpointCoordinator:
         with self._lock:
             return image is not None and image is self._last_image
 
+    def confirmed_source_window_usage(self, image):
+        """Return original stopped grants covered by this exact verified ACK.
+
+        Old-attempt coordinates remain old. The run share owner alone decides
+        whether a matching current grant can be returned; this query does no
+        accounting and never infers missing historical usage from cursors.
+        """
+        with self._lock:
+            self._check_open()
+            if image is None or image is not self._last_image:
+                raise DataflowError('FENCED', 'Source usage requires the exact latest verified ACK image')
+            if self._last_image_origin is None:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Source usage lacks its original ACK authority')
+            return self._source_window_usage_rows(self._last_image_origin, image.cut, image.contributions)
+
+    def assert_recovered_parked_custody(self, image: RecoveryImage, prior: dict) -> None:
+        """Require an unchanged old ACK and independently recovered row owners.
+
+        ``image`` and ``prior`` must be the exact image and residency returned
+        by this coordinator's completed recovery. This assertion authorizes
+        only their material custody; it neither restores producer credit nor
+        manufactures a consumer ACK or releases a parked body.
+        """
+        from demiflow.execution.checkpoint.residency import SCHEMAS
+        with self._lock:
+            self._check_open()
+            context = self._action.context
+            if (image is None or image is not self._last_image
+                    or prior is not self.residency or type(prior) is not dict
+                    or prior.get('schema') not in SCHEMAS):
+                raise DataflowError('FENCED', 'Parked custody requires the exact recovered image and residency')
+            origin = self._last_image_origin
+            if (origin is None or origin[0] != context.ref.run_id
+                    or not 1 <= origin[1] < context.attempt
+                    or self._recovered_residency_digest is None):
+                raise DataflowError('FENCED', 'Parked custody requires an authenticated prior-attempt ACK')
+            if self._residency_digest(prior) != self._recovered_residency_digest:
+                raise DataflowError('FENCED', 'Recovered parked residency changed after verification')
+            # 01 opens this gate only after 08 has confirmed cleanup of every
+            # previous row scope. The old ACK alone says nothing about exit.
+            # Superseded producers in that ACK's lawful history also precede
+            # this entry; no current assignment is used as their birth proof.
+            context.assert_execution_control_ready()
+
+    def _residency_digest(self, residency):
+        return hashlib.sha256(document(residency, maximum=self._physical.bounds.max_state_bytes)).digest()
+
+    def sealed_source_window_usage(self, cut_id):
+        """Expose original stop-use facts without proving publication or refund.
+
+        Each captured event can also be consumed immediately through the
+        original observe_captured result. This aggregate waits for every fresh
+        source member to have its own frozen fact, never for its ACK.
+        """
+        with self._lock:
+            self._check_open()
+            pending = self._pending.get(cut_id)
+            if pending is None or pending.aborted:
+                raise DataflowError('FENCED', 'Source usage requires its original pending cut')
+            context = self._action.context
+            return self._source_window_usage_rows((context.ref.run_id, context.attempt, self._fence),
+                pending.request, (*pending.inherited, *pending.contributions.values()),
+                events=pending.captured_events, completed=pending.completed_captures)
+
+    def assert_source_window_recovery(self, image):
+        """Check the selected original prefix before this action borrows a grant.
+
+        01 separately proves the entire run's prior material disposition. This
+        action check neither opens that gate nor converts old grants to credit.
+        A run without an ACK has no prefix to restore; its old unconfirmed tail
+        must still pass that independent run-wide check.
+        """
+        with self._lock:
+            self._check_open()
+            if image is not self._last_image:
+                raise DataflowError('FENCED', 'Source recovery requires the exact latest verified ACK')
+            if image is not None:
+                self.confirmed_source_window_usage(image)
+
+    def _material_source_window_usage(self, work, contribution, origin):
+        if contribution.completion_ref is not None:
+            value = self._read_boundary_completion(contribution)
+            if (value.run_id, value.attempt, value.fence) != origin:
+                raise DataflowError('FENCED', 'Source completion differs from its original cut authority')
+            if value.schema != 'demiflow.work_completion.v3':
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Original completion has no source window usage proof')
+            return value.source_window_usage
+        from demiflow.execution.storage.reading import read_json_artifact
+        from demiflow.execution.contracts.worker_frontier import worker_frontier_source_window_usage
+        ref = contribution.operator_states.get(identity(['worker-frontier', work.partition_id]))
+        if ref is None or contribution.local_boundary_ref is None:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Source boundary lacks its original saved worker frontier')
+        value = read_json_artifact(self._store, ref, max_bytes=self._physical.bounds.max_state_bytes)
+        usage = worker_frontier_source_window_usage(value, bounds=self._physical.bounds)
+        cursors = {cursor.split_id: cursor for cursor in contribution.sources}
+        # Frontier.splits records finished splits, not every assigned source.
+        # The original contribution carries membership and the actual cursor
+        # for a still-running source whose grant was just stopped at this cut.
+        if (set(cursors) != set(work.source_split_ids) or not set(value['splits']) <= cursors.keys()
+                or any(not cursors[key].end_of_input for key in value['splits'])):
+            raise DataflowError('FENCED', 'Source usage frontier differs from its original work splits')
+        return usage
+
+    def _source_window_usage_rows(self, origin, cut, contributions, *, events=None, completed=None):
+        from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_captured
+        from demiflow.execution.contracts.execution_shares import encode_source_window_usage
+        import json
+        if cut.work_specs is None:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Source usage has no original logical work membership')
+        by_work = {value.work_id: value for value in contributions}
+        bounds, result, size = self._physical.bounds, [], 2
+        for work_id, work in cut.work_specs.items():
+            if not work.source_split_ids:
+                continue
+            contribution = by_work.get(work_id)
+            if contribution is not None and contribution.cut_id != cut.cut_id:
+                continue  # This unchanged earlier ACK is not a fresh grant refund.
+            if contribution is not None:
+                self._validate_contribution_owner(cut, contribution)
+                if contribution.completion_ref is not None:
+                    from .chunk_completion import is_source_completion
+                    original = self._read_boundary_completion(contribution)
+                    if is_source_completion(original) and original.attempt < origin[1]:
+                        # The source remains completed after cold recovery.
+                        # Its saved W is current material, not a current grant.
+                        continue
+                usage = self._material_source_window_usage(work, contribution, origin)
+            elif events is not None and work_id in events:
+                event = events[work_id]
+                _, capture = self._capture_event(event)
+                if (capture.request.work_specs[work_id] != work
+                        or cut.work_assignments[work_id]
+                        != (event.allocation_id, event.boot_id, event.assignment_epoch)):
+                    raise DataflowError('FENCED', 'Source stop-use fact differs from its original cut work')
+                facts = decode_checkpoint_captured(event, bounds=bounds)
+                if 'source_window_usage' not in facts:
+                    raise DataflowError('INCOMPATIBLE_HISTORY', 'Original capture has no source stop-use proof')
+                usage = facts['source_window_usage']
+            elif completed is not None and work_id in completed:
+                _, value, request = completed[work_id]
+                self._validate_completion_owner(request, value)
+                if value.schema != 'demiflow.work_completion.v3':
+                    raise DataflowError('INCOMPATIBLE_HISTORY', 'Original completion has no source stop-use proof')
+                usage = value.source_window_usage
+            else:
+                raise DataflowError('CAPACITY_PENDING', 'Source member has no original frozen stop-use fact')
+            allocation, boot, epoch = cut.work_assignments[work_id]
+            owner = (*origin, self._action.action_id, allocation, boot, work_id, epoch)
+            payload = encode_source_window_usage(usage, bounds=bounds)
+            for value, encoded in zip(usage, payload):
+                size += len(json.dumps([owner, encoded], ensure_ascii=True,
+                                       separators=(',', ':')).encode('utf-8')) + 1
+                if len(result) >= bounds.max_pending_events or size > bounds.max_control_bytes:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Source usage projection exceeds its original control bound')
+                result.append((owner, value))
+        return tuple(sorted(result, key=lambda item: (item[0], int(item[1].grant.grant_id))))
+
     def satisfied_splits(self):
         return tuple(sorted(self._operator_complete))
 
@@ -398,6 +559,8 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError('FENCED', 'Chunk handoffs require the original coordinator ACK')
             remaining, result = self._physical.bounds.max_control_bytes, {}
             for key, ref in image.cut.handoff_completions.items():
+                if key in image.completed_work:
+                    continue  # Source EOF is not a compute handoff.
                 result[key] = read(self, key, ref, maximum=remaining, retained=(image, result))
                 remaining -= ref.size_bytes
             validate_roles(image.cut, result)
@@ -578,10 +741,17 @@ class DataflowCheckpointCoordinator:
             cut_id = _whole_cut_id(self._action.context.ref.run_id,
                 self._action.action_id, self._action.context.attempt, self._fence,
                 self._physical.plan_revision, self._route_epoch, sequence)
-            if logical_units is not None and checkpoint_storage_bytes is None:
-                raise DataflowError('INVALID_CONTRACT', 'Logical cut scope requires an explicit planned P')
             if not set(completed_work) <= set(work_specs):
                 raise DataflowError('INVALID_CONTRACT', 'Completed work is outside the candidate membership')
+            if inherited_sources:
+                handoff_completions = dict(handoff_completions)
+                for value in inherited_sources:
+                    if value.completion_ref is None:
+                        continue
+                    if (value.work_id in handoff_completions
+                            and handoff_completions[value.work_id] != value.completion_ref):
+                        raise DataflowError('FENCED', 'Inherited source changed its original completion')
+                    handoff_completions[value.work_id] = value.completion_ref
             work_fields = dict(schema=CUT_SCHEMA if chunk_cut else 'demiflow.dataflow_cut_request.v4',
                 work_specs=work_specs, work_assignments=work_assignments,
                 chunk_frontiers=chunk_frontiers, handoff_completions=handoff_completions)
@@ -606,12 +776,16 @@ class DataflowCheckpointCoordinator:
             self._pending[cut_id] = pending
             self._sequence = sequence
             try:
-                if checkpoint_storage_bytes is not None:
-                    self._register_storage(pending, logical_units, checkpoint_storage_bytes)
+                self._register_storage(pending, logical_units, checkpoint_storage_bytes)
                 for work_id, ref in (completed_work or {}).items():
                     value = self._read_completion(request, ref)
                     if value.work_id != work_id:
                         raise DataflowError('FENCED', 'Completed map key differs from its original evidence')
+                    from .chunk_completion import is_source_completion
+                    if is_source_completion(value):
+                        # EOF does not save the source's outstanding W bodies.
+                        # Its original registered driver saver must do that.
+                        continue
                     self.contribute_completion(cut_id, ref)
             except BaseException as error:
                 # No local request escaped this failed begin. Close the original
@@ -626,12 +800,13 @@ class DataflowCheckpointCoordinator:
             return request
 
     def _register_storage(self, pending, logical_units, reserved_bytes):
-        from demiflow.execution.contracts.dataflow_codec import compute_participant_id, compute_physical_digest
+        from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
         from demiflow.execution.contracts.local_boundary import checkpoint_logical_unit_id, checkpoint_storage_key
         coordinates = {(stage.stage_id, partition) for stage in self._physical.stages for partition in stage.partitions}
         inherited_units = self._final_inherited_units(pending)
+        current_units = {(work.stage_id, work.partition_id) for work in pending.request.work_specs.values()}
         selected = (tuple((stage, partition) for stage, partition in sorted(coordinates)
-                    if compute_participant_id(stage, partition) in pending.request.participants
+                    if (stage, partition) in current_units
                     or (stage, partition) in inherited_units)
                     if logical_units is None else tuple(logical_units))
         if (not selected or any(type(unit) is not tuple or len(unit) != 2 or unit not in coordinates for unit in selected)
@@ -641,7 +816,10 @@ class DataflowCheckpointCoordinator:
                     stage_id=stage, partition_id=partition), stage_id=stage, partition_id=partition)
                  for stage, partition in selected]
         context = self._action.context
-        root = dict(schema='demiflow.checkpoint_storage.v1', run_id=context.ref.run_id,
+        # Every capture needs its original candidate/work authorization. None
+        # keeps ordinary writes on the existing run budget; it is not zero P.
+        root = dict(schema=('demiflow.checkpoint_storage.v2' if reserved_bytes is None
+                            else 'demiflow.checkpoint_storage.v1'), run_id=context.ref.run_id,
             action_id=self._action.action_id, attempt=context.attempt, fence=self._fence,
             cut_id=pending.request.cut_id, plan_id=self._physical.plan_id,
             plan_revision=self._physical.plan_revision, physical_digest=compute_physical_digest(self._physical),
@@ -756,6 +934,9 @@ class DataflowCheckpointCoordinator:
         assignments.update(owners)
         selected = dict(pending.request.chunk_frontiers) if registrations else {}
         evidence = dict(pending.request.handoff_completions) if registrations else {}
+        for value in pending.inherited:
+            if value.completion_ref is not None:
+                evidence[value.work_id] = value.completion_ref
         own_splits = {key for work in works.values() for key in work.source_split_ids}
         for key, policy in domains.items():
             observed = frontiers[key]
@@ -954,16 +1135,29 @@ class DataflowCheckpointCoordinator:
             if global_context and not material_only:
                 if original is None:
                     pending.request = request
+                from .chunk_completion import is_source_completion
                 reliable = tuple(self.contribute_completion(cut_id, ref)
-                    for key, ref in sorted(completed.items()) if type(ref) is ArtifactRef)
+                    for key, ref in sorted(completed.items()) if type(ref) is ArtifactRef
+                    and not is_source_completion(completions[key]))
                 if reliable:
                     pending.saved_captures[capture_id] = reliable
             if not material_only and not global_context:
                 requests = [capture.request for capture in pending.captures.values() if capture.role == 'business']
-                pending.request = replace(request,
-                    participants=tuple(member for part in requests for member in part.participants),
-                    work_specs={key: value for part in requests for key, value in part.work_specs.items()},
-                    work_assignments={key: value for part in requests for key, value in part.work_assignments.items()})
+                # Downstream registration must not erase the frozen upstream
+                # work that may finish before its own capture is registered.
+                # Only the registered unit replaces its initial work/owner;
+                # commit still requires every original unit's real capture.
+                units = {capture.logical_unit for capture in pending.captures.values()
+                         if capture.role == 'business'}
+                remaining = {key: work for key, work in pending.initial_request.work_specs.items()
+                             if (work.stage_id, work.partition_id) not in units}
+                specs = {**remaining, **{key: work for part in requests for key, work in part.work_specs.items()}}
+                owners = {key: pending.initial_request.work_assignments[key] for key in remaining}
+                owners.update({key: owner for part in requests for key, owner in part.work_assignments.items()})
+                pending.request = replace(pending.initial_request,
+                    participants=tuple(compute_participant_id(work.stage_id, work.partition_id)
+                                       for work in specs.values()),
+                    work_specs=specs, work_assignments=owners)
                 if not active and all(type(value) is ArtifactRef for value in completed.values()):
                     # These immutable completions predate registration: this
                     # purpose never launches a capture or saver. Retire it with
@@ -979,15 +1173,20 @@ class DataflowCheckpointCoordinator:
         self._check_open()
         pending = next((value for value in self._pending.values() if capture_id in value.captures), None)
         capture = pending.captures[capture_id] if pending is not None else None
+        from .chunk_completion import is_source_completion, verify_source_completion
+        source = is_source_completion(completion)
         policy = (self._physical.chunk_policies.get(completion.chunk.domain_id)
                   if type(completion) is WorkCompletion and completion.chunk is not None else None)
         if (pending is None or pending.aborted or capture.role != 'business'
-                or type(completion) is not WorkCompletion or completion.chunk is None
+                or type(completion) is not WorkCompletion
                 or completion.work_id not in capture.work_ids
-                or policy is None or policy.handoff_mode != 'memory_incremental'
-                or completion.sources or completion.operator_states or completion.buffers or completion.effects):
+                or not source and (completion.chunk is None or policy is None
+                    or policy.handoff_mode != 'memory_incremental'
+                    or completion.sources or completion.operator_states or completion.buffers or completion.effects)):
             raise DataflowError('FENCED', 'Driver save requires an original registered memory completion')
         self._validate_completion_owner(capture.request, completion)
+        if source:
+            verify_source_completion(self, completion, capture.request.work_specs[completion.work_id])
         binding = self._action.context.journal.source_binding(capture_id)
         proof = next((member['completion'] for member in binding['completed']
                       if member['work_id'] == completion.work_id), None) if binding is not None else None
@@ -997,11 +1196,21 @@ class DataflowCheckpointCoordinator:
             if (original != completion or event.payload['capture_id'] != capture_id
                     or proof is not None or not self._active_completion_binding(binding, capture, completion)):
                 raise DataflowError('FENCED', 'Driver save changed its original active-to-completed outcome')
+            if source:
+                from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_completed
+                source_ref = decode_checkpoint_completed(event, bounds=self._physical.bounds)
+        elif source:
+            if proof is None or proof['kind'] != 'artifact':
+                raise DataflowError('FENCED', 'Source driver save lacks its original completion material')
+            source_ref = ArtifactRef(**proof['ref'])
+            if (capture.request.handoff_completions.get(completion.work_id) != source_ref
+                    or self._decode_completion_ref(source_ref) != completion):
+                raise DataflowError('FENCED', 'Source driver save changed its registered completion')
         elif (capture.request.handoff_completions.get(completion.work_id) != completion
                 or proof is None or proof['kind'] != 'inline'
                 or proof['digest'] != wire_digest(completion, 'WorkCompletion', self._physical.bounds)):
             raise DataflowError('FENCED', 'Driver save has no original inline completion registration')
-        return pending, capture
+        return pending, capture, source_ref if source else None
 
     def _active_completion_binding(self, binding, capture, completion):
         from demiflow.execution.contracts.dataflow_codec import wire_digest
@@ -1030,15 +1239,20 @@ class DataflowCheckpointCoordinator:
             self._check_open()
             digest = decode_checkpoint_completed(event, bounds=self._physical.bounds)
             pending, capture = self._capture_event(event)
-            if (type(digest) is not str or type(completion) is not WorkCompletion
-                    or completion.work_id != event.work_id or completion.chunk is None
-                    or digest != wire_digest(completion, 'WorkCompletion', self._physical.bounds)):
+            from .chunk_completion import is_source_completion, verify_source_completion
+            source = is_source_completion(completion)
+            if (type(completion) is not WorkCompletion or completion.work_id != event.work_id
+                    or source and (type(digest) is not ArtifactRef or self._decode_completion_ref(digest) != completion)
+                    or not source and (type(digest) is not str or completion.chunk is None
+                        or digest != wire_digest(completion, 'WorkCompletion', self._physical.bounds))):
                 raise DataflowError('FENCED', 'Capture completion notice differs from its original inline result')
-            policy = self._physical.chunk_policies.get(completion.chunk.domain_id)
-            if (policy is None or policy.handoff_mode != 'memory_incremental'
+            policy = self._physical.chunk_policies.get(completion.chunk.domain_id) if completion.chunk else None
+            if not source and (policy is None or policy.handoff_mode != 'memory_incremental'
                     or completion.sources or completion.operator_states or completion.buffers or completion.effects):
                 raise DataflowError('FENCED', 'Capture completion notice lacks an original independent memory work')
             self._validate_completion_owner(capture.request, completion)
+            if source:
+                verify_source_completion(self, completion, capture.request.work_specs[completion.work_id])
             binding = self._action.context.journal.source_binding(capture.capture_id)
             if not self._active_completion_binding(binding, capture, completion):
                 raise DataflowError('FENCED', 'Natural completion lacks its original ACTIVE capture binding')
@@ -1052,14 +1266,15 @@ class DataflowCheckpointCoordinator:
                     or completion.participant_id in pending.contributions):
                 raise DataflowError('FENCED', 'Natural completion cannot replace an already fixed capture')
             handoffs = dict(capture.request.handoff_completions)
-            if completion.work_id in handoffs and handoffs[completion.work_id] != completion:
+            evidence = digest if source else completion
+            if completion.work_id in handoffs and handoffs[completion.work_id] != evidence:
                 raise DataflowError('FENCED', 'Natural completion changed an existing handoff')
-            handoffs[completion.work_id] = completion
+            handoffs[completion.work_id] = evidence
             request = replace(capture.request, handoff_completions=handoffs)
             aggregate = dict(pending.request.handoff_completions)
-            if completion.work_id in aggregate and aggregate[completion.work_id] != completion:
+            if completion.work_id in aggregate and aggregate[completion.work_id] != evidence:
                 raise DataflowError('FENCED', 'Natural completion changed the candidate handoff')
-            aggregate[completion.work_id] = completion
+            aggregate[completion.work_id] = evidence
             current = replace(pending.request, handoff_completions=aggregate)
             owned_control_memory((pending.completed_captures, event, completion, request, current),
                                  maximum=self._physical.bounds.max_resident_bytes, unique=True)
@@ -1068,13 +1283,13 @@ class DataflowCheckpointCoordinator:
             return request
 
     def completed_capture_store(self, capture_id, *, completion):
-        """Borrow this exact registered completion's existing driver P view.
+        """Borrow this exact registered completion's original driver cut view.
 
         03 keeps its original completion and single saver alive through actual
         I/O exit. The coordinator owns the borrowed view's close/retirement.
         """
         with self._lock:
-            pending, _ = self._registered_memory_completion(capture_id, completion)
+            pending, _, _ = self._registered_memory_completion(capture_id, completion)
             if pending.preparation_uncertain or pending.chunk_projection is not None:
                 raise DataflowError('FENCED', 'Completed material cannot start after candidate finalization')
             if pending.publication_store is None:
@@ -1090,7 +1305,7 @@ class DataflowCheckpointCoordinator:
         from demiflow.execution.contracts.chunk_checkpoint import CONTRIBUTION_SCHEMA
         from demiflow.execution.exchange.local_capture import read_saved_boundary
         with self._lock:
-            pending, capture = self._registered_memory_completion(capture_id, completion)
+            pending, capture, source_ref = self._registered_memory_completion(capture_id, completion)
             prior = pending.contributions.get(completion.participant_id)
             if prior is not None:
                 if (pending.driver_completed.get(completion.work_id) != completion
@@ -1101,10 +1316,11 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError('FENCED', 'Completed material arrived after candidate finalization')
             value = CutContribution(schema=CONTRIBUTION_SCHEMA, cut_id=pending.request.cut_id,
                 participant_id=completion.participant_id, boot_id=completion.boot_id,
-                sources=(), operator_states={}, channels={}, buffers=(), effects=(), sinks=completion.sinks,
+                sources=completion.sources if source_ref is not None else (),
+                operator_states={}, channels={}, buffers=(), effects=(), sinks=completion.sinks,
                 final=pending.request.final, work_id=completion.work_id,
                 allocation_id=completion.allocation_id, assignment_epoch=completion.assignment_epoch,
-                local_boundary_ref=boundary_ref, chunk=completion.chunk)
+                local_boundary_ref=boundary_ref, chunk=completion.chunk, completion_ref=source_ref)
             self._validate_contribution_bounds(value)
             local, digest = read_saved_boundary(value, work=capture.request.work_specs[completion.work_id],
                 graph=self._boundary_graph(), physical=self._physical, store=self._store,
@@ -1116,6 +1332,8 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError('FENCED', 'Completed driver save changed its original local facts')
             pending.local_boundaries[completion.work_id] = local
             pending.boundary_digests[completion.work_id] = digest
+            if source_ref is not None:
+                pending.completion_contributions[completion.participant_id] = value
             self._contribute(value)
             pending.driver_completed[completion.work_id] = completion
             saved = {item.work_id: item for item in pending.saved_captures.get(capture_id, ())}
@@ -1157,7 +1375,10 @@ class DataflowCheckpointCoordinator:
         with self._lock:
             self._check_open()
             facts = decode_checkpoint_captured(event, bounds=self._physical.bounds)
-            pending, _ = self._capture_event(event)
+            pending, capture = self._capture_event(event)
+            if (facts.get('source_window_usage')
+                    and not capture.request.work_specs[event.work_id].source_split_ids):
+                raise DataflowError('FENCED', 'Source stop-use fact belongs to a work with no source splits')
             if (event.work_id in pending.completed_captures or
                     any(value.work_id == event.work_id for value in pending.completion_contributions.values())):
                 raise DataflowError('FENCED', 'Local capture cannot follow an adopted natural completion')
@@ -1234,6 +1455,14 @@ class DataflowCheckpointCoordinator:
                     completion=capture.request.handoff_completions.get(contribution.work_id))
                 if digest != captured.payload['boundary_digest'] or digest != event.payload['boundary_digest']:
                     raise DataflowError('CORRUPT_ARTIFACT', 'Saved state bytes differ from the fixed capture digest')
+                from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_captured
+                fixed = decode_checkpoint_captured(captured, bounds=self._physical.bounds)
+                if 'source_window_usage' in fixed:
+                    context = self._action.context
+                    usage = self._material_source_window_usage(capture.request.work_specs[contribution.work_id],
+                        contribution, (context.ref.run_id, context.attempt, self._fence))
+                    if usage != fixed['source_window_usage']:
+                        raise DataflowError('FENCED', 'Saved source usage changed its original stopped grant facts')
                 document({**{key: thaw_json(value) for key, value in pending.local_boundaries.items()},
                           contribution.work_id: thaw_json(boundary)}, self._physical.bounds.max_state_bytes)
                 previous = pending.boundary_digests.get(contribution.work_id)
@@ -1277,12 +1506,14 @@ class DataflowCheckpointCoordinator:
         return prove_local_boundaries(active_boundaries, cut=pending.request, physical=self._physical,
             graph=graph, store=self._store, bounds=self._physical.bounds,
             delivery_evidence=pending.captured_events, terminal_evidence=terminals, completed_evidence=completed,
-            prior_proof=self._last_boundary_proof)
+            prior_proof=self._last_boundary_proof,
+            active_contributions={value.work_id: value for value in contributions if value.completion_ref is None})
 
     def _read_boundary_completion(self, contribution):
         """Read material already authenticated by contribute_completion or the prior ACK."""
         from demiflow.execution.contracts.dataflow_codec import decode_wire
         from demiflow.execution.storage.reading import read_sealed_chunks
+        from .chunk_completion import matches_completion_lane
         ref = contribution.completion_ref
         value = decode_wire(b''.join(read_sealed_chunks(self._store, ref, media_type=ref.media_type,
             max_bytes=self._physical.bounds.max_control_bytes)), type_name='WorkCompletion', bounds=self._physical.bounds)
@@ -1296,8 +1527,7 @@ class DataflowCheckpointCoordinator:
                 or (value.sources, value.operator_states, value.buffers, value.effects, value.sinks)
                 != (contribution.sources, contribution.operator_states, contribution.buffers,
                     contribution.effects, contribution.sinks)
-                or (value.schema == 'demiflow.work_completion.v2')
-                != (contribution.schema == 'demiflow.dataflow_cut_contribution.v7')):
+                or not matches_completion_lane(value, contribution)):
             raise DataflowError('CORRUPT_ARTIFACT', 'Completed boundary differs from its original authenticated contribution')
         return value
 
@@ -1510,6 +1740,9 @@ class DataflowCheckpointCoordinator:
         if request.final and any(not cursor.end_of_input and cursor.split_id not in self._operator_complete
                                  for cursor in value.sources):
             raise DataflowError('INVALID_CONTRACT', 'Final work completion lacks source or downstream completion proof')
+        if (value.schema == 'demiflow.work_completion.v3' and value.source_window_usage
+                and not work.source_split_ids):
+            raise DataflowError('FENCED', 'Source usage belongs to a completed work with no source splits')
         # A non-final terminal_satisfied prefix is admitted only by the trusted
         # driver after checking its actual terminal demand; it never proves EOF.
         return value
@@ -1535,6 +1768,9 @@ class DataflowCheckpointCoordinator:
                 if prior.completion_ref is not None and prior.completion_ref != completion_ref:
                     raise DataflowError('FENCED', 'Completion changed its already adopted original evidence')
                 return prior
+            from .chunk_completion import is_source_completion
+            if is_source_completion(value):
+                raise DataflowError('CAPACITY_PENDING', 'Source completion requires its original registered driver save')
             if value.chunk is not None:
                 from .chunk_completion import contribute
                 return contribute(self, pending, value, completion_ref)
@@ -1542,7 +1778,7 @@ class DataflowCheckpointCoordinator:
             if contribution is not None and contribution.completion_ref != completion_ref:
                 raise DataflowError('INVALID_CONTRACT', 'Whole work completion changed while its cut was adopting it')
             if contribution is None:
-                complete_boundary = value.schema == 'demiflow.work_completion.v2'
+                complete_boundary = value.schema in ('demiflow.work_completion.v2', 'demiflow.work_completion.v3')
                 local_ref = None
                 if complete_boundary:
                     from demiflow.execution.exchange.local_capture import bind_completed_boundary
@@ -1680,7 +1916,7 @@ class DataflowCheckpointCoordinator:
                     and value.work_id in pending.boundary_digests
                     and work is not None and work.chunk is None):
                 # Synchronous natural whole completion has already saved its
-                # full boundary through the original candidate P. It owns no
+                # full boundary through the original candidate. It owns no
                 # live Worker capture and needs no invented registration.
                 completed.add((work.stage_id, work.partition_id))
         required = {(unit['stage_id'], unit['partition_id']) for unit in pending.logical_units.values()}
@@ -1956,6 +2192,10 @@ class DataflowCheckpointCoordinator:
             self._last_acked_sequence = request.sequence
             self.residency = pending.residency
             self._last_image = image
+            context = self._action.context
+            self._last_image_origin = ((context.ref.run_id, context.attempt, self._fence)
+                                       if current_work else None)
+            self._recovered_residency_digest = None
             self._last_boundary_proof = boundary_proof
             return image
 
@@ -2146,6 +2386,7 @@ class DataflowCheckpointCoordinator:
         return image, carrier['residency']
 
     def _verify_whole_material(self, image):
+        from .chunk_completion import matches_completion_lane
         from demiflow.execution.contracts.dataflow_codec import decode_wire, recovery_image_roots
         from demiflow.execution.storage.gc import validate_material_closure
         bounds = self._physical.bounds
@@ -2176,8 +2417,7 @@ class DataflowCheckpointCoordinator:
                     != (c.participant_id, c.allocation_id, c.boot_id, c.assignment_epoch)
                     or (value.sources, value.operator_states, value.buffers, value.effects, value.sinks)
                     != (c.sources, c.operator_states, c.buffers, c.effects, c.sinks)
-                    or (value.schema == 'demiflow.work_completion.v2')
-                    != (c.schema == 'demiflow.dataflow_cut_contribution.v7')):
+                    or not matches_completion_lane(value, c)):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Whole completion differs from its ACKed work origin')
 
     def _validate_whole_residency(self, image, residency, *, recovering):
@@ -2288,7 +2528,8 @@ class DataflowCheckpointCoordinator:
                 self._adopt_recovery_generation(image, generation['confirmed_commit_id'] if generation else None)
                 self._retire_recovered_candidate_holds(image, carrier)
                 self._cleanup_exited_storage()
-                return self._accept_recovered_image(image, residency, boundary_proof=boundary_proof)
+                return self._accept_recovered_image(image, residency, boundary_proof=boundary_proof,
+                    origin=(carrier['run_id'], carrier['attempt'], carrier['fence']))
             if carrier.get("schema") != _CUT_STATE_SCHEMA:
                 raise DataflowError("INCOMPATIBLE_HISTORY", "Unsupported cut state schema")
             if carrier.get('native_queue') is not None:
@@ -2371,8 +2612,6 @@ class DataflowCheckpointCoordinator:
 
     def _cleanup_exited_storage(self, *, closed_cut_ids=()):
         """Reconcile real staging before asking 15 for cleanup-only retirement."""
-        if self._physical.checkpoint_storage_bytes is None:
-            return {'retired': (), 'blocked': ()}
         import time
         from demiflow.execution.storage.staging import recover_staging
         recover_staging(self._action, bounds=self._physical.bounds,
@@ -2390,7 +2629,10 @@ class DataflowCheckpointCoordinator:
             if reply.present is not None or reply.charged_bytes != 0:
                 raise DataflowError('UNKNOWN_EFFECT', 'Original recovered cut hold cleanup is not confirmed')
 
-    def _accept_recovered_image(self, image, residency, *, boundary_proof=None):
+    def _accept_recovered_image(self, image, residency, *, boundary_proof=None, origin=None):
+        from demiflow.execution.checkpoint.residency import SCHEMAS
+        residency_digest = (self._residency_digest(residency) if origin is not None
+            and type(residency) is dict and residency.get('schema') in SCHEMAS else None)
         ack_source_claims(image, action=self._action)
         self.residency = residency
         if residency is not None:
@@ -2399,6 +2641,10 @@ class DataflowCheckpointCoordinator:
         self._sequence = max(self._sequence, image.cut.sequence)
         self._last_acked_sequence = image.cut.sequence
         self._last_image = image
+        # Derived only from the already verified original ACK carrier. A
+        # recovery attempt cannot relabel an old source grant as its own.
+        self._last_image_origin = origin
+        self._recovered_residency_digest = residency_digest
         self._last_boundary_proof = boundary_proof
         return image
 

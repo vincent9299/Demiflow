@@ -77,7 +77,7 @@ class CompileDefaults:
 
 
 class ReportBindings:
-    """The four questions the compiler asks a report context. Read-only and lazy.
+    """The compiler's read-only, lazy view of declared report bindings.
 
     A report key is ``(action_id, report_node_id, report_occurrence)``. Bindings
     are held by object identity: a source or an operation the compiler creates
@@ -96,13 +96,16 @@ class ReportBindings:
         """The report key bound to this operation object, or ``None``."""
         return self._context.operation_bindings.get(id(operation))
 
-    def observed(self, key) -> bool:
-        """Whether the report has an observation under this key."""
-        return key in self._context.observations
+    def action(self, action_id):
+        """The current admitted action's report key, or ``None``.
 
-    def reused(self, key) -> bool:
-        """Whether the observation under this key says the result was reused."""
-        return self._context.observations.get(tuple(key), {}).get("state") == "reused"
+        Compilation binds identities, not execution observations. The active
+        action is owned by the surrounding execution context; no observation
+        ledger or reuse claim is needed to bind its terminal.
+        """
+        if self._context.active == action_id:
+            return action_id, action_id, 0
+        return None
 
 
 def _source_schema_reader():

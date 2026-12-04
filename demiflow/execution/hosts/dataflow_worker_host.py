@@ -27,7 +27,7 @@ from demiflow.execution.worker.mailbox import ControlMailbox
 from demiflow.execution.worker.runtime import WorkerRuntime
 
 if TYPE_CHECKING:
-    from demiflow.execution.contracts.dataflow import ControlReply, CutRequest, WorkerAssignment, WorkerEvent
+    from demiflow.execution.contracts.dataflow import ControlReply, WorkerAssignment, WorkerEvent
 
 _MAX_CONTROL_OUTBOX = 4096
 
@@ -196,10 +196,6 @@ class HostedDataflowWorker:
                 batch.append(self._control_outbox.popleft())
         return tuple(batch)
 
-    def request_cut(self, request: "CutRequest") -> None:
-        if not self._activated:
-            raise DataflowError("FENCED", "cut requested before activation")
-        self._runtime.request_cut(request)
 
     def receive(self, command, *, encoded=False):
         if encoded:

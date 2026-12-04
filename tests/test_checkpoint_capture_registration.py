@@ -375,7 +375,7 @@ def test_native_state_never_writes_when_p_cannot_cover_atomic_double_hold(tmp_pa
             assert db.execute('SELECT count(*) FROM runtime_artifacts').fetchone() == (0,)
 
 
-def _coordinator(parent, service, work, *, partitions=None):
+def _coordinator(parent, service, work, *, partitions=None, checkpoint_storage_bytes=None):
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.contracts.dataflow_codec import compute_physical_digest, compute_graph_digest
     from demiflow.execution.seal.plan import seal_dataflow
@@ -388,10 +388,14 @@ def _coordinator(parent, service, work, *, partitions=None):
     graph = replace(graph, dag_id=compute_graph_digest(graph))
     physical = make_physical(service._action.action_id, graph, parent,
                              partitions=(work.partition_id,) if partitions is None else partitions, plan_revision=0)
-    physical = replace(physical, schema='demiflow.physical_dataflow.v5',
-        stages=(replace(physical.stages[0], stage_id=work.stage_id),), bounds=service._bounds)
+    physical = replace(physical,
+        schema='demiflow.physical_dataflow.v5' if checkpoint_storage_bytes is None else 'demiflow.physical_dataflow.v6',
+        checkpoint_storage_bytes=checkpoint_storage_bytes, stages=(replace(physical.stages[0], stage_id=work.stage_id),), bounds=service._bounds)
     physical = replace(physical, plan_id=compute_physical_digest(physical))
     seal_dataflow(service._action, graph, physical, store=parent)
+    if checkpoint_storage_bytes is not None:
+        run = service._action.context
+        run.journal.reserve_checkpoint_plan(run.fence, service._action.action_id, physical_digest=physical.plan_id)
     return DataflowCheckpointCoordinator(service._action, physical, store=parent)
 
 
@@ -407,7 +411,7 @@ def test_registered_already_completed_work_retires_without_a_synthetic_saver(tmp
     from demiflow.execution.contracts.dataflow_codec import compute_participant_id
     from test_work_completion_contract import completion
     with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
-        coordinator = _coordinator(parent, service, work)
+        coordinator = _coordinator(parent, service, work, checkpoint_storage_bytes=65536)
         context, bounds = service._action.context, coordinator._physical.bounds
         cut = coordinator.begin(final=False, checkpoint_storage_bytes=65536, **_membership(work, lease))
         done = completion(run_id=context.ref.run_id, action_id=service._action.action_id,
@@ -432,7 +436,7 @@ def test_registered_already_completed_work_retires_without_a_synthetic_saver(tmp
 
 def test_coordinator_registers_before_returning_request_and_old_contribution_is_not_saver_ack(tmp_path):
     with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
-        coordinator = _coordinator(parent, service, work)
+        coordinator = _coordinator(parent, service, work, checkpoint_storage_bytes=1024)
         cut = coordinator.begin(final=False, checkpoint_storage_bytes=1024, **_membership(work, lease))
         with pytest.raises(DataflowError, match='sealed edge'):
             coordinator.register_capture(cut.cut_id, logical_unit=(work.stage_id, work.partition_id),
@@ -454,7 +458,7 @@ def test_coordinator_registers_before_returning_request_and_old_contribution_is_
 
 def test_coordinator_new_saved_path_retires_after_original_candidate_cleanup(tmp_path):
     with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
-        coordinator = _coordinator(parent, service, work)
+        coordinator = _coordinator(parent, service, work, checkpoint_storage_bytes=1024)
         cut = coordinator.begin(final=False, checkpoint_storage_bytes=1024, **_membership(work, lease))
         registration = coordinator.register_capture(cut.cut_id, logical_unit=(work.stage_id, work.partition_id),
             works={work.work_id: work}, assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)}, completed={})
@@ -470,7 +474,7 @@ def test_actual_coordinator_sink_state_and_ack_share_p_without_polluting_origina
     from test_runtime_v3_d import make_adapter, make_kernel, runtime_services, SINK_ID
     from demiflow.execution.outputs.terminal_blocks import TerminalBlocks
     with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
-        coordinator = _coordinator(parent, service, work)
+        coordinator = _coordinator(parent, service, work, checkpoint_storage_bytes=1 << 20)
         physical = coordinator._physical
         sink = make_adapter(service._action, physical, parent)
         services = runtime_services(service._action, physical, parent)
@@ -530,7 +534,7 @@ def test_capture_identity_is_closed_and_paired_on_the_real_command_wire():
 def test_memory_completed_capture_uses_inline_original_proof_without_creating_completion_artifact(tmp_path):
     from test_work_completion_contract import completion
     with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
-        coordinator = _coordinator(parent, service, work)
+        coordinator = _coordinator(parent, service, work, checkpoint_storage_bytes=1024)
         run, journal = service._action.context, service._journal
         value = completion(run_id=run.ref.run_id, action_id=service._action.action_id,
             attempt=run.attempt, fence=run.fence, plan_id=coordinator._physical.plan_id,
@@ -599,7 +603,7 @@ def test_global_material_context_does_not_authorize_another_unit_capture(tmp_pat
     from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id, compute_participant_id
     from demiflow.execution.contracts.chunk_checkpoint import CUT_SCHEMA
     with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
-        coordinator = _coordinator(parent, service, work, partitions=(work.partition_id, 'second'))
+        coordinator = _coordinator(parent, service, work, partitions=(work.partition_id, 'second'), checkpoint_storage_bytes=4096)
         foreign = PartitionWork('demiflow.partition_work.v1', compute_whole_work_id(
             service._action.action_id, 0, work.stage_id, 'second'), work.stage_id, 'second', (), (), None)
         works = {item.work_id: item for item in (work, foreign)}
@@ -650,3 +654,43 @@ def test_global_material_context_does_not_authorize_another_unit_capture(tmp_pat
             coordinator.contribute_saved(registration.capture_id, foreign_value)
         assert not pending.saved_captures and not pending.contributions
         coordinator.abort_pending(request, reason='scope rejection proof')
+
+
+def test_registering_downstream_keeps_original_uncaptured_work_and_completion_authority(tmp_path):
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id, compute_participant_id
+    from test_work_completion_contract import completion
+    with _bound_worker(tmp_path, partitions=('p1', 'p2')) as (store, service, lease, first, _, _):
+        second = replace(first, work_id=compute_whole_work_id(service._action.action_id, 0, first.stage_id, 'p2'),
+                         partition_id='p2')
+        other = replace(lease, allocation_id='second-allocation', boot_id='second-boot', partition_ids=('p2',))
+        service.register_worker(other, ('occurrence',), work=second, assignment_epoch=4)
+        c = _coordinator(store, service, first, partitions=('p1', 'p2'))
+        try:
+            works = {work.work_id: work for work in (first, second)}
+            owners = {first.work_id: (lease.allocation_id, lease.boot_id, 3),
+                      second.work_id: (other.allocation_id, other.boot_id, 4)}
+            request = c.begin(final=False, participants=tuple(compute_participant_id(w.stage_id, w.partition_id)
+                for w in works.values()), work_specs=works, work_assignments=owners, completed_work={},
+                chunk_frontiers={}, handoff_completions={}, checkpoint_storage_bytes=None)
+            registered = c.register_capture(request.cut_id, logical_unit=(first.stage_id, first.partition_id),
+                works={first.work_id: first}, assignments={first.work_id: owners[first.work_id]}, completed={})
+            assert set(registered.request.work_specs) == {first.work_id}
+            pending = c._pending[request.cut_id]
+            assert dict(pending.request.work_specs) == works
+            run = service._action.context
+            done = completion(run_id=run.ref.run_id, action_id=service._action.action_id, attempt=run.attempt,
+                fence=run.fence, plan_id=c._physical.plan_id, stage_id=second.stage_id,
+                partition_id=second.partition_id, work_id=second.work_id,
+                participant_id=compute_participant_id(second.stage_id, second.partition_id),
+                allocation_id=other.allocation_id, boot_id=other.boot_id, assignment_epoch=4)
+            assert c._validate_completion_owner(pending.request, done) is done
+            with pytest.raises(DataflowError, match='original run authority'):
+                c._validate_completion_owner(pending.request, replace(done, assignment_epoch=5))
+            with pytest.raises(DataflowError, match='capture'):
+                c._require_capture_scope(pending)
+            c.register_capture(request.cut_id, logical_unit=(second.stage_id, second.partition_id),
+                works={second.work_id: second}, assignments={second.work_id: owners[second.work_id]}, completed={})
+            assert dict(pending.request.work_specs) == works
+            assert dict(pending.request.work_assignments) == owners
+        finally:
+            c.close()

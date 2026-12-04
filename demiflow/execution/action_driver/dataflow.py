@@ -282,7 +282,6 @@ class DataflowExecution:
         self._checkpoint_wait_sequence = {}
         self._checkpoint_pressure_sequences = {}
         self._checkpoint_wait_at = None
-        self._checkpoint_deferred = set()
         # One driver-owned publication task uses the SAME coordinator/journal.
         # No second cut can begin until its receipt or failure has drained.
         self._publication_future = None
@@ -291,8 +290,9 @@ class DataflowExecution:
         self._publication_resumed = False
         self._publication_stopping = False
         self._publication_frontiers = None
+        self._capture_progress_frontiers = None
         self._publication_ack_summaries = {}
-        self._source_credit_rotation = 0
+        self._source_windows = {}
         self._source_done = set()
         self._source_credit_needs_rotation = False
         self._node_metrics = {}
@@ -305,7 +305,6 @@ class DataflowExecution:
         self._worker_detail_bytes = 0
         self._active_worker_allocations = set()
         self._peak_active_workers = 0
-        self._report_keys = {}
         self._last_checkpoint_rows = 0
         self._last_checkpoint_outputs: dict[str, int] = {}
         self._last_edge_acks = {}
@@ -342,7 +341,6 @@ class DataflowExecution:
         self._terminal_stop_deadline = (time.monotonic() +
             self._action.context.limits['cancel_grace_s'])
         self._start_checkpoint_deadline()
-        self._checkpoint_deferred.clear()
         workers = self._current_work_endpoints()
         self._idle = self._completed_allocations(workers)
         for allocation_id, endpoint in workers.items():
@@ -1068,7 +1066,7 @@ class DataflowExecution:
         live_policy = replace(physical.policy, native_limits=self._native_limits,
                               max_active_workers=self._active_worker_limit)
         self._services = replace(self._services, bounds=self._bounds, policy=live_policy)
-        if any('control_declaration_id' in node.kernel.configuration for node in graph.nodes):
+        if graph.sources or any('control_declaration_id' in node.kernel.configuration for node in graph.nodes):
             execution_shares = self._action.context.get_execution_shares(bounds=self._bounds)
             execution_shares.register_action(self._action.action_id, graph, physical)
             self._services = replace(self._services, execution_shares=execution_shares)
@@ -1077,15 +1075,6 @@ class DataflowExecution:
         self._check_stop()
         from demiflow.execution.pipeline.checked import current
         self._checked = current()
-        if self._checked is not None:
-            bridge_doc = json.loads(b"".join(self._store.read(sealed.identity_bridge_ref,
-                max_bytes=self._bounds.max_control_bytes)))
-            self._report_keys = {b['occurrence_id']: (self._action.action_id, b['report_node_id'], b['report_occurrence'])
-                                 for b in bridge_doc.get('entries', ())}
-            for occurrence, report_key in self._report_keys.items():
-                self._checked.bind_observation_scope(
-                    report_key, plan_id=physical.plan_id, dag_id=graph.dag_id,
-                    plan_revision=physical.plan_revision, occurrence_id=occurrence)
         from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
         publication_reservation = PublicationReservation(graph, physical.stages, physical.bounds,
             declared=physical.residency.control_reserved_bytes)
@@ -1165,6 +1154,13 @@ class DataflowExecution:
             driver_operation_workspace=authority.driver_operation_workspace)
         from demiflow.execution.journal.dataflow_authority import bind_batch_contracts
         bind_batch_contracts(authority, graph, physical)
+        if self._action.record['result'] is None:
+            from demiflow.execution.storage.owned_content import prepare_external_bindings
+            _startup_remaining(self._preparation_deadline)
+            prepare_external_bindings(self._action, graph=graph, hosts=self._services.hosts,
+                store=self._store, bounds=self._bounds, deadline=self._preparation_deadline,
+                provider=self._services.resources.provider)
+            _startup_remaining(self._preparation_deadline)
         self._checkpoint = DataflowCheckpointCoordinator(self._action, physical, store=self._store)
         if physical.checkpoint_storage_bytes is not None and self._action.record['result'] is None:
             self._action.context.journal.reserve_checkpoint_plan(self._fence(), self._action.action_id,
@@ -1461,6 +1457,7 @@ class DataflowExecution:
                 self._exchange.restore_finite(prior['finite_seals'])
             self._durable_residency = DurableResidency(self._physical, self._graph, self._exchange,
                 bounds=self._bounds, prior=prior, image=self._restore_image,
+                assert_recovered_custody=self._checkpoint.assert_recovered_parked_custody,
                 restore_outputs=None if self._chunk_domains else self._restore_completed_channels)
             self._phases = self._durable_residency.groups
             if self._chunk_domains:
@@ -1870,7 +1867,6 @@ class DataflowExecution:
         self._cut = None
         self._contributions.clear()
         self._checkpoint_requested = False
-        self._checkpoint_deferred.clear()
         self._clear_checkpoint_wait()
         self._launch_phase()
 
@@ -1928,6 +1924,7 @@ class DataflowExecution:
         self._renew_workers()
         deadline = time.monotonic() + deadline_ms / 1000.0
         events, replies = self._poll_control(deadline)
+        self._retry_source_windows()
         self._dispatch_pending_whole()
         for domain in self._chunk_domains:
             self._advance_chunk_frontier(domain)
@@ -2225,6 +2222,15 @@ class DataflowExecution:
         count += sum(len(state['ready']) for state in self._chunk_domains.values())
         return count
 
+    def _freeze_capture_progress(self):
+        """Keep the pre-capture scheduling baseline while business continues.
+
+        This observation only triggers another cut. Original saved source use
+        and the real ACK remain the sole authority for releasing source credit.
+        """
+        self._control_residency.reserve_retained(self._node_metrics)
+        self._capture_progress_frontiers = self._checkpoint_frontiers()
+
     def _checkpoint_frontiers(self):
         """Aggregate partitions of each original logical occurrence, not depth."""
         sources = set(self._graph.sources)
@@ -2428,12 +2434,6 @@ class DataflowExecution:
             self._node_metrics[(occ, partition)] = metrics
             from ..journal.run_telemetry import observe_graph_progress
             observe_graph_progress(self._graph_finished, self._graph, self._bounds, payload)
-            key = self._report_keys.get(occ)
-            if key is not None:
-                self._checked.progress(key, **{k: metrics[k] - (old[k] or 0)
-                    for k in metrics if metrics[k] is not None
-                    and (k != 'rows_output' or (occ, partition) not in self._unavailable_node_metric_bases)})
-                self._checked.flush_observations()
             if self._driver_diagnostics is not None:
                 self._driver_diagnostics.submit(event, occurrences=assigned)
             observer = getattr(self, '_observe_progress', None)
@@ -2625,41 +2625,14 @@ class DataflowExecution:
                     # Flow-credit availability only. Finality still requires the
                     # original authenticated cursor in an actual contribution.
                     self._source_done.add(event.allocation_id)
-                    shares = getattr(self, '_source_credit_shares', {})
-                    if shares.get(event.allocation_id, {}).get('rows', 0) and any(
-                            key not in self._source_done and not credit['rows']
-                            for key, credit in shares.items()):
+                    binding = self._source_window_binding(endpoint)
+                    current = self._source_windows.get(binding)
+                    if current is not None and current['grant'] is not None and any(
+                            key[1] not in self._source_done and value['grant'] is None
+                            for key, value in self._source_windows.items()):
                         self._source_credit_needs_rotation = True
         elif event.kind == "cut":
-            from ..contracts.dataflow_codec import decode_wire, encode_wire
-            residency = getattr(self, '_control_residency', None)
-            port = residency.event_port(event) if residency is not None else None
-            if event.payload_ref is not None:
-                if port is not None:
-                    port.reserve_raw(event.payload_ref.size_bytes)
-                raw = b"".join(self._store.read(event.payload_ref, max_bytes=self._bounds.max_control_bytes))
-            else:
-                if set(event.payload) != {'contribution'} or type(event.payload['contribution']) is not str:
-                    raise DataflowError('INVALID_CONTRACT', 'cut event needs its original encoded contribution')
-                from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
-                limit = min(self._bounds.max_control_bytes, MAX_DOCUMENT_BYTES)
-                if len(encode_wire(event, type_name='WorkerEvent', bounds=self._bounds)) > limit:
-                    raise DataflowError('BUDGET_EXCEEDED', 'cut event exceeds the control envelope')
-                raw = event.payload['contribution'].encode('utf-8')
-                if len(raw) > limit // 4:
-                    raise DataflowError('BUDGET_EXCEEDED', 'inline cut exceeds its control allowance')
-            contribution = (decode_wire if port is None else port.decode_wire)(
-                raw, type_name="CutContribution", bounds=self._bounds)
-            from ..contracts.dataflow_codec import compute_participant_id
-            expected = {compute_participant_id(work.stage_id, work.partition_id)}
-            if contribution.boot_id != lease.boot_id or contribution.participant_id not in expected:
-                raise DataflowError("FENCED", "cut contribution differs from worker assignment")
-            if self._publication_future is not None:
-                if self._contributions.get(contribution.participant_id) == contribution:
-                    return  # Idempotent replay must not wait on publisher I/O.
-                raise DataflowError('INVALID_CONTRACT', 'contribution changed during publication')
-            self._checkpoint.contribute(contribution)
-            self._contributions[contribution.participant_id] = contribution
+            raise DataflowError('INVALID_CONTRACT', 'Synchronous cut contributions are retired; use registered capture')
 
     def _current_work_endpoints(self):
         """Select business owners while the original pump still services every physical shell."""
@@ -2836,13 +2809,6 @@ class DataflowExecution:
         for channel_id, partition in sorted(stopped):
             self._exchange.record_output_stopped(specs[channel_id], partition)
 
-    def _pause_active_workers(self):
-        workers = self._current_work_endpoints()
-        self._idle = self._completed_allocations(workers)
-        for key, endpoint in workers.items():
-            if key not in self._idle:
-                endpoint.send_business({'kind': 'pause'})
-
     def _accept_work_completion(self, event):
         work = self._works.get(event.work_id)
         if work is not None and (work.chunk is not None or any(
@@ -2936,11 +2902,14 @@ class DataflowExecution:
             return
         from demiflow.execution.contracts.checkpoint import artifact_json
         item = self._pending_completions[work_id]
+        if item['released']:
+            return  # A duplicate completion cannot rebind an already reused shell.
         value = item['completion']
         endpoint = self._endpoints[value.allocation_id]
         work = self._works[work_id]
         if work.chunk is not None and not item['domain_advanced']:
             return
+        self._seal_completed_source_window(value)
         self._services.journal_service.register_worker(endpoint._assignment.lease,
             endpoint._assignment.stages[0].occurrences, work=work,
             assignment_epoch=value.assignment_epoch, business_enabled=False)
@@ -2985,6 +2954,11 @@ class DataflowExecution:
         self._checkpoint_pressure_sequences.pop(event.work_id, None)
         item['released'] = True
         self._release_completed_hold(item)
+        binding = (self._action.action_id, event.allocation_id, event.boot_id,
+                   event.work_id, event.assignment_epoch)
+        window = self._source_windows.get(binding)
+        if window is not None and window['acknowledged'] >= window['operation']:
+            del self._source_windows[binding]
 
     def _accept_chunk_ready(self, event):
         from .chunk_domains import accept_ready
@@ -3055,51 +3029,6 @@ class DataflowExecution:
             pending.append((current, True))
             pending.extend((child, False) for child in children if child not in memo)
         return memo[occurrence]
-
-    def _local_checkpoint_ready(self):
-        """Choose capture only for actual completed finite prefixes.
-
-        P is a sealed budget, not evidence that a producer has sealed its
-        original input. Before that fact, the same coordinator uses ordinary
-        whole/spool cuts and their existing business-storage ownership.
-        """
-        from ..worker.checkpoint_budget import checkpoint_capture_cohort
-        if not checkpoint_capture_cohort(self._graph, self._physical, self._phase_capture_cohort):
-            return False
-        finite = [spec for spec in self._physical.exchanges if spec.mode == 'finite_sealed']
-        if not finite:
-            return True
-        durable = self._durable_residency
-        if durable is not None and not durable.can_drain_in_place(
-                active_work_assignments=self._active_work_assignments(),
-                completed_work_ids=frozenset(self._restore_image.completed_work) if self._restore_image else frozenset()):
-            # An absent incremental consumer still needs its original parked
-            # whole cut. A finite seal does not supply that consumer's gap.
-            return False
-        from demiflow.execution.worker.checkpoint_budget import checkpoint_work_windows
-        windows = checkpoint_work_windows(self._graph, self._physical.stages,
-            exchanges=self._physical.exchanges, splits=self._physical.splits,
-            policy=self._physical.policy, bounds=self._physical.bounds)
-        if not windows:
-            return False
-        confirmed = getattr(self._restore_image, 'completed_work', {})
-        complete = set(confirmed) | self._pending_completions.keys()
-        if any(self._works[key].stage_id not in windows and key not in complete
-               for key in self._phase_work_assignments):
-            return False
-        from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
-        owners = {partition: stage.stage_id for stage in self._physical.stages for partition in stage.partitions}
-        for spec in finite:
-            if spec.channel_id not in self._exchange.finite_seals:
-                return False
-            for producer in spec.producer_partitions:
-                work_id = compute_whole_work_id(self._action.action_id,
-                    self._physical.plan_revision, owners[producer], producer)
-                if work_id not in complete:
-                    return False
-                if work_id not in confirmed and work_id not in self._phase_work_assignments:
-                    return False  # Pending evidence must contribute in this actual cut.
-        return True
 
     def _finite_phase_metadata(self, phase_index, *, phase_done):
         """Freeze never-dispatched partitions alongside the actual cut owners.
@@ -3174,117 +3103,80 @@ class DataflowExecution:
         self._idle.update(finished_workers)
         if self._capture_round is not None:
             self._capture_round.advance()
-            if set(self._cut.participants) <= self._contributions.keys():
-                self._start_publication()
+            self._publish_ready_capture()
             return
         if self._chunk_domains:
             from .chunk_domains import start_capture
             start_capture(self)
             return
-        if (self._cut is None and self._checkpoint_requested and not self._stopping
-                and self._local_checkpoint_ready() and not phase_drained):
-            from .checkpoint_capture import CaptureRound
-            confirmed = getattr(self._restore_image, 'completed_work', {})
-            owners = {key: owner for key, owner in self._phase_work_assignments.items() if key not in confirmed}
-            completed = {key: self._pending_completions[key]['ref'] for key in owners
-                         if key in self._pending_completions}
-            if owners and all(key in completed or self._owns_current_work(workers, key, owner)
-                              for key, owner in owners.items()):
-                if not self._ensure_checkpoint_capacity():
-                    return
-                if self._durable_residency is not None:
-                    residency = self._durable_residency.metadata(
-                        False, self._checkpoint.satisfied_splits())
-                else:
-                    residency = self._finite_phase_metadata(phase_index, phase_done=False)
-                self._capture_round = CaptureRound(self, {key: self._works[key] for key in owners}, owners,
-                                                  completed=completed, residency=residency)
-                self._cut = self._capture_round.cut
-                self._capture_round.advance()
-                return
-        # EOI is earlier than durable completion capture. A finished business
-        # thread must not be kept alive solely to answer another final snapshot.
-        if (self._cut is None and not self._checkpoint_requested
+        # A normal checkpoint fixes each actual unit's local boundary. Idle
+        # and exchange-wide can_cut are not capture authorization or prerequisites.
+        if self._cut is None and not self._checkpoint_requested and not self._stopping:
+            sources = {key for key, endpoint in workers.items() if self._has_source_work(endpoint)}
+            if (sources - self._done and sources <= self._idle | self._done
+                    and (self._checkpoint_progress() > 0 or self._source_credit_needs_rotation)):
+                self.request_checkpoint()
+        # EOF can precede natural completion material; keep servicing its owner.
+        if (self._cut is None and not self._checkpoint_requested and not self._stopping
                 and phase_drained and workers.keys() - finished_workers):
             return
         durable = self._durable_residency
-        if (self._cut is None
-                and not self._checkpoint_requested and not self._stopping):
-            sources = {allocation_id for allocation_id, endpoint in workers.items()
-                       if self._has_source_work(endpoint)}
-            if (sources - self._done and sources <= self._idle | self._done
-                    and (self._checkpoint_progress() > 0 or self._source_credit_needs_rotation)):
-                # A source stopped on its original durable admission window.
-                # Its co-resident consumers must drain to the same real cut,
-                # even when the user checkpoint timer/row limit is not due.
-                # Existing pause stops new source reads; it still drains input,
-                # memory ACKs and pending native calls before reporting idle.
-                self.request_checkpoint()
-        self._checkpoint_deferred.intersection_update(workers.keys() - finished_workers)
-        if self._checkpoint_deferred:
-            sources = workers.keys() - self._checkpoint_deferred
-            if sources <= self._idle | self._done:
-                # Stop admission before freezing consumers. A slow source read
-                # must not prevent an already admitted batch from reaching its
-                # downstream consumer while we wait for the input frontier.
-                for allocation_id in self._checkpoint_deferred:
-                    self._idle.discard(allocation_id)
-                    workers[allocation_id].send_business({'kind': 'pause'})
-                self._checkpoint_deferred.clear()
         completed_ids = set(self._restore_image.completed_work) if self._restore_image is not None else set()
         all_confirmed = len(completed_ids) == sum(len(stage.partitions) for stage in self._physical.stages)
-        owners = ({key: owner for key, owner in self._phase_work_assignments.items() if key not in completed_ids}
-                  if self._cut is None else {})
-        if (self._cut is None and (owners or all_confirmed) and self._exchange.can_cut()
-                and workers.keys() <= self._idle
-                and (durable is not None or self._stopping or self._checkpoint_requested or phase_drained)
-                and all(key in self._pending_completions or self._owns_current_work(workers, key, owner)
-                        for key, owner in owners.items())):
+        owners = {key: owner for key, owner in self._phase_work_assignments.items() if key not in completed_ids}
+        requested = (self._checkpoint_requested or self._stopping or phase_drained
+                     or durable is not None and workers.keys() <= self._idle)
+        if self._cut is None and requested and (owners or all_confirmed):
+            if not all(key in self._pending_completions or self._owns_current_work(workers, key, owner)
+                       for key, owner in owners.items()):
+                return
             if not self._ensure_checkpoint_capacity():
                 return
             self._start_checkpoint_deadline()
             self._source_exhausted = self._checkpoint.sources_exhausted()
-            phase_done = not self._whole_pending and self._phase_work_assignments.keys() <= self._pending_completions.keys()
-            membership = dict(work_specs={key: self._works[key] for key in owners},
-                work_assignments=owners, completed_work={},
-                chunk_frontiers={}, handoff_completions={},
-                checkpoint_storage_bytes=self._physical.checkpoint_storage_bytes)
-            from demiflow.execution.contracts.dataflow_codec import compute_participant_id
-            participants = tuple(compute_participant_id(work.stage_id, work.partition_id)
-                                 for work in membership['work_specs'].values())
-            final = (phase_done and phase_index == len(self._phases) - 1
-                     and self._checkpoint.inputs_complete())
-            if not participants and all_confirmed:
-                self._cut = self._checkpoint.begin(final=True, participants=(), **membership)
-            elif durable is not None:
-                final = durable.final(phase_done, completed_work_ids=frozenset(completed_ids),
-                    chunk_frontiers={}) and self._checkpoint.inputs_complete()
-                self._cut = self._checkpoint.begin(final=final,
-                    participants=participants,
-                    residency=durable.metadata(phase_done, self._checkpoint.satisfied_splits()), **membership)
+            phase_done = (not self._whole_pending
+                          and self._phase_work_assignments.keys() <= completed_ids | self._pending_completions.keys())
+            if not owners and all_confirmed:
+                # No actual member remains to register. The original complete
+                # image still supplies every natural completion to this final cut.
+                self._cut = self._checkpoint.begin(final=True, participants=(), work_specs={},
+                    work_assignments={}, completed_work={}, chunk_frontiers={}, handoff_completions={},
+                    checkpoint_storage_bytes=self._physical.checkpoint_storage_bytes)
             else:
-                self._cut = self._checkpoint.begin(final=final,
-                    participants=participants,
-                    residency=self._finite_phase_metadata(phase_index, phase_done=phase_done), **membership)
-            for work_id, owner in owners.items():
-                completed = self._pending_completions.get(work_id)
-                if completed is not None:
-                    self._adopt_completion_contribution(completed['ref'])
+                if durable is not None:
+                    final = durable.final(phase_done, completed_work_ids=frozenset(completed_ids),
+                        chunk_frontiers={}) and self._checkpoint.inputs_complete()
+                    residency = durable.metadata(phase_done, self._checkpoint.satisfied_splits())
                 else:
-                    self._endpoints[owner[0]].request_cut(self._cut)
-        if self._cut is not None and set(self._cut.participants) <= self._contributions.keys():
-            if durable is not None and self._cut.participants:
-                from demiflow.execution.checkpoint.residency import prove_durable_contributions
-                prove_durable_contributions(self._physical, self._cut, self._contributions,
-                    store=self._store, bounds=self._bounds,
-                    transform_occurrences=frozenset(n.occurrence_id for n in self._graph.nodes if n.kind == 'transform'),
-                    prove_frontier=self._exchange.prove_frontier)
-                completed_ids.update(item.work_id for item in self._contributions.values()
-                                     if item.completion_ref is not None)
-                self._checkpoint.update_residency(self._cut,
-                    durable.metadata(not self._whole_pending and self._phase_work_assignments.keys() <= completed_ids,
-                                     self._checkpoint.satisfied_splits()))
-            self._start_publication()
+                    final = (phase_done and phase_index == len(self._phases) - 1
+                             and self._checkpoint.inputs_complete())
+                    residency = self._finite_phase_metadata(phase_index, phase_done=phase_done)
+                from .checkpoint_capture import CaptureRound
+                completed = {key: self._pending_completions[key]['ref'] for key in owners
+                             if key in self._pending_completions}
+                self._capture_round = CaptureRound(self, {key: self._works[key] for key in owners}, owners,
+                    completed=completed, residency=residency, final=final)
+                self._cut = self._capture_round.cut
+                self._capture_round.advance()
+        self._publish_ready_capture()
+
+    def _publish_ready_capture(self):
+        if self._cut is None or not set(self._cut.participants) <= self._contributions.keys():
+            return
+        durable = self._durable_residency
+        if durable is not None and not self._chunk_domains and self._cut.participants:
+            from demiflow.execution.checkpoint.residency import prove_durable_contributions
+            prove_durable_contributions(self._physical, self._cut, self._contributions,
+                store=self._store, bounds=self._bounds,
+                transform_occurrences=frozenset(n.occurrence_id for n in self._graph.nodes if n.kind == 'transform'),
+                prove_frontier=self._exchange.prove_frontier)
+            completed_ids = set(self._restore_image.completed_work) if self._restore_image is not None else set()
+            completed_ids.update(item.work_id for item in self._contributions.values()
+                                 if item.completion_ref is not None)
+            self._checkpoint.update_residency(self._cut,
+                durable.metadata(not self._whole_pending and self._phase_work_assignments.keys() <= completed_ids,
+                                 self._checkpoint.satisfied_splits()))
+        self._start_publication()
 
     def _publication_receipts(self):
         """Freeze the existing live receipt membership before publisher startup."""
@@ -3339,6 +3231,8 @@ class DataflowExecution:
         # ObjectSink.prepare already transfers exactly its generation.
         # Calls finishing during publication append to the next generation.
         self._restore_image = image
+        self._seal_source_windows(self._checkpoint.confirmed_source_window_usage(image),
+            commit_id=image.commit_id)
         for output in image.drained_outputs:
             self._terminal.acknowledge_drained_output(output)
             state = self._chunk_domains[output.domain_id]
@@ -3348,6 +3242,7 @@ class DataflowExecution:
         self._checkpoint_deadline = None
         self._clear_checkpoint_wait()
         self._last_checkpoint_rows, self._last_checkpoint_outputs, deliveries, self._last_edge_acks = self._publication_frontiers
+        self._capture_progress_frontiers = None
         self._exchange.published(deliveries,
             captured_summaries=self._publication_ack_summaries[self._cut.cut_id])
         self._publication_ack_summaries.clear()
@@ -3422,7 +3317,6 @@ class DataflowExecution:
             self._cut = None
             self._contributions.clear()
             self._checkpoint_requested = True
-            self._pause_active_workers()
             return
         if self._stopping:
             # A satisfied demand commits its actual consumed prefix. Finite
@@ -3437,7 +3331,6 @@ class DataflowExecution:
             self._cut = None
             self._contributions.clear()
             self._checkpoint_requested = True
-            self._pause_active_workers()
             return
         if durable is not None:
             if self._cut.final:
@@ -3449,7 +3342,7 @@ class DataflowExecution:
                 # owner; never relabel an already committed cut as final.
                 self._cut = None
                 self._contributions.clear()
-                self._pause_active_workers()
+                self._checkpoint_requested = True
             elif self._stopping:
                 self._set_result(image)
             elif not phase_drained and durable.can_continue_after_cut(image,
@@ -3471,7 +3364,7 @@ class DataflowExecution:
             # a real final contribution before declaring the action done.
             self._cut = None
             self._contributions.clear()
-            self._pause_active_workers()
+            self._checkpoint_requested = True
         elif self._stopping or phase_drained:
             self._set_result(image)
         else:
@@ -3482,11 +3375,13 @@ class DataflowExecution:
         self._contributions.clear()
         self._idle.clear()
         self._checkpoint_requested = False
-        self._checkpoint_deferred.clear()
         self._resume_workers()
 
     def _capture_owns(self, work_id):
-        return self._capture_round is not None and work_id in self._capture_round.registrations
+        # Downstream-first registration may not have reached this member yet.
+        # Its natural completion must still enter through that original unit's
+        # register_capture, never a direct global-cut contribution.
+        return self._capture_round is not None and work_id in self._capture_round.anchor_by_work
 
     def _ensure_checkpoint_capacity(self):
         if self._physical.checkpoint_storage_bytes is None:
@@ -3524,53 +3419,145 @@ class DataflowExecution:
         return {'restored_output_holds': {'restore_cut_id': generation,
             'sequence': image.cut.sequence, 'outputs': outputs}}
 
+    def _source_window_binding(self, endpoint):
+        work_id, epoch = endpoint._work_binding
+        return (self._action.action_id, endpoint._allocation_id, endpoint._boot_id, work_id, epoch)
+
+    def _source_window_authority(self):
+        authority = self._services.execution_shares
+        if authority is None or authority.source_window_capacity is None:
+            raise DataflowError('INVALID_CONTRACT', 'Source reading requires the original run window')
+        return authority
+
+    def _source_window_credit(self, endpoint, *, source_count):
+        """Lease or resend one original grant; an uncertain send never re-leases."""
+        from ..contracts.execution_shares import SourceWindowGrant, ShareWait, encode_source_window_grant
+        authority = self._source_window_authority()
+        binding = self._source_window_binding(endpoint)
+        current = self._source_windows.get(binding)
+        if current is None or current['sealed']:
+            capacity = authority.source_window_capacity
+            # A grant funds one bounded checkpoint quantum. Charging the full
+            # run ceiling to every first grant would prevent the next capture
+            # generation from progressing while the old one saves.
+            count = max(1, source_count)
+            rows = min(self._policy.checkpoint_rows, max(1, capacity['rows'] // count))
+            minimum = min(self._bounds.max_row_bytes, capacity['bytes'])
+            size = min(capacity['bytes'], max(minimum,
+                min(rows * self._bounds.max_row_bytes, capacity['bytes'] // count)))
+            proposed = dict(operation=1 if current is None else current['operation'] + 1,
+                rows=rows, bytes=size, grant=None, sealed=False,
+                acknowledged=0 if current is None else current['acknowledged'],
+                grants={} if current is None else current['grants'])
+            self._control_residency.reserve_retained((binding, proposed))
+            self._source_windows[binding] = current = proposed
+        if current['grant'] is None:
+            grant = authority.lease_source_window(binding, operation_id=current['operation'],
+                desired_rows=current['rows'], desired_bytes=current['bytes'])
+            if type(grant) is ShareWait:
+                return None
+            if type(grant) is not SourceWindowGrant:
+                raise DataflowError('INVALID_CONTRACT', 'Original source authority returned an invalid grant')
+            self._control_residency.reserve_retained((grant.grant_id, grant))
+            current['grants'][grant.grant_id] = grant
+            current['grant'] = grant
+        return encode_source_window_grant(current['grant'], bounds=self._physical.bounds)
+
+    def _seal_source_windows(self, entries, *, commit_id=None):
+        """Consume original stopped-use facts, and refund only verified ACKs."""
+        if not entries:
+            return
+        authority = self._source_window_authority()
+        self._control_residency.reserve_retained(entries)
+        for owner, usage in sorted(entries, key=lambda item: (item[0], int(item[1].grant.grant_id))):
+            if owner[:4] != (self._run_id(), self._attempt(), self._fence(), self._action.action_id):
+                raise DataflowError('INCOMPATIBLE_HISTORY',
+                    'Historical source use cannot authorize the current run window')
+            binding = (owner[3], *owner[4:])
+            current = self._source_windows.get(binding)
+            grant = None if current is None else current['grant']
+            if current is not None and int(usage.grant.grant_id) <= current['acknowledged']:
+                continue  # This original prefix was already confirmed; no second refund.
+            if current is None or current['grants'].get(usage.grant.grant_id) != usage.grant:
+                raise DataflowError('FENCED', 'Stopped source use changed its original grant')
+            authority.seal_source_window(binding, grant_id=usage.grant.grant_id,
+                consumed_rows=usage.consumed_rows, consumed_bytes=usage.consumed_bytes)
+            if grant is not None and grant.grant_id == usage.grant.grant_id:
+                current['sealed'] = True
+            if commit_id is not None:
+                authority.acknowledge_source_window(binding, grant_id=usage.grant.grant_id, commit_id=commit_id)
+                if current is not None:
+                    current['acknowledged'] = max(current['acknowledged'], int(usage.grant.grant_id))
+                    current['grants'].pop(usage.grant.grant_id)
+                    endpoint = self._endpoints.get(owner[4])
+                    if (current['acknowledged'] >= current['operation']
+                            and (endpoint is None or endpoint._work_binding != (owner[6], owner[7]))):
+                        del self._source_windows[binding]
+
+    def _seal_completed_source_window(self, completion):
+        if not completion.sources:
+            return
+        if getattr(completion, 'source_window_usage', None) is None:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Source completion lacks its original window use')
+        owner = (completion.run_id, completion.attempt, completion.fence, completion.action_id,
+            completion.allocation_id, completion.boot_id, completion.work_id, completion.assignment_epoch)
+        self._seal_source_windows(tuple((owner, usage) for usage in completion.source_window_usage))
+
+    def _seal_captured_source_window(self, event, facts):
+        """Seal this authenticated unit without waiting for another unit's I/O."""
+        if not self._works[event.work_id].source_split_ids:
+            return
+        if 'source_window_usage' not in facts:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Source capture lacks its original stopped window use')
+        owner = (event.run_id, event.attempt, event.fence, self._action.action_id,
+            event.allocation_id, event.boot_id, event.work_id, event.assignment_epoch)
+        self._seal_source_windows(tuple((owner, usage) for usage in facts['source_window_usage']))
+
+    def _resume_endpoint(self, endpoint, *, publishing, source_credit):
+        endpoint.send_business({'kind': 'resume', 'publishing': publishing,
+            'observation_rows': getattr(self._action, '_observation_rows', 0),
+            **self._restored_output_occupancy(endpoint._work_binding[0], self._restore_image),
+            **({'durable_peers_live': True} if getattr(self, '_durable_peers_live', False) else {}),
+            'source_credit': source_credit})
+
+    def _retry_source_windows(self):
+        """Another action's ACK can fund an original waiter on this control turn."""
+        if (self._stopping or self._cancelled or self._publication_stopping
+                or self._storage_pause_round is not None or self._state != 'running'):
+            return
+        workers = self._current_work_endpoints()
+        finished = self._completed_allocations(workers)
+        sources = {key: endpoint for key, endpoint in workers.items()
+                   if self._has_source_work(endpoint) and key not in finished and key not in self._source_done}
+        for key, endpoint in sources.items():
+            current = self._source_windows.get(self._source_window_binding(endpoint))
+            if current is None or current['grant'] is not None and not current['sealed']:
+                continue
+            if self._cut is not None or self._checkpoint_requested:
+                capture = self._capture_round
+                if (not (self._publication_future is not None and self._publication_resumed) and (capture is None
+                        or endpoint._work_binding[0] not in capture.captured)):
+                    continue  # A legacy whole pause still owns this source.
+            credit = self._source_window_credit(endpoint, source_count=len(sources))
+            if credit is not None:
+                self._idle.discard(key)
+                self._resume_endpoint(endpoint, publishing=self._publication_future is not None,
+                    source_credit=credit)
+
     def _resume_workers(self, *, publishing=False):
         if not publishing and not self._ensure_checkpoint_capacity():
             self._resume_after_storage = True
             return
-        # Shares divide the original run ceilings, never one full allowance per
-        # worker. Extremely small windows rotate the admitted source owners at
-        # ACK boundaries; zero-share owners stay paused and still contribute.
         workers = self._current_work_endpoints()
         finished = self._completed_allocations(workers)
-        sources = sorted(key for key, endpoint in workers.items()
-                         if self._has_source_work(endpoint)
-                         and key not in finished
-                         and (self._publication_resumed or key not in self._source_done))
-        limits = self._action.context.limits
-        rows, size = limits['checkpoint_unconfirmed_rows'], limits['checkpoint_unconfirmed_bytes']
-        shares = ({key: credit for key, credit in getattr(self, '_source_credit_shares', {}).items() if key in sources}
-                  if publishing else {})
-        if sources and not publishing:
-            # An owner reserves max_row_bytes before reading its next record. A
-            # run created with a target default window gives each share that
-            # reservation on top, so an owner reads until its actual bytes pass
-            # the share and any row within max_row_bytes fits. A declared window,
-            # and the window of a run recorded before targets, stay hard bounds.
-            context = self._action.context
-            headroom = (0 if 'checkpoint_unconfirmed_bytes' in context.explicit_limits
-                        or context.unconfirmed_window != 'target' else self._bounds.max_row_bytes)
-            count = min(len(sources), rows, size)
-            offset = self._source_credit_rotation % len(sources)
-            owners = (sources[offset:] + sources[:offset])[:count]
-            for index, owner in enumerate(owners):
-                shares[owner] = {'rows': rows // count + (index < rows % count),
-                                 'bytes': size // count + (index < size % count) + headroom}
-            if not publishing and count < len(sources):
-                self._source_credit_rotation += count
-        for key in sources:
-            shares.setdefault(key, {'rows': 0, 'bytes': 0})
-        self._source_credit_shares = shares
+        sources = {key for key, endpoint in workers.items() if self._has_source_work(endpoint)
+                   and key not in finished and key not in self._source_done}
         self._clear_checkpoint_wait()
         self._idle = finished
         for key, endpoint in workers.items():
-            if key in finished:
-                continue
-            endpoint.send_business({'kind': 'resume', 'publishing': publishing,
-                'observation_rows': getattr(self._action, '_observation_rows', 0),
-                **self._restored_output_occupancy(endpoint._work_binding[0], self._restore_image),
-                **({'durable_peers_live': True} if getattr(self, '_durable_peers_live', False) else {}),
-                'source_credit': shares.get(key, {'rows': 0, 'bytes': 0})})
+            if key not in finished:
+                credit = self._source_window_credit(endpoint, source_count=len(sources)) if key in sources else None
+                self._resume_endpoint(endpoint, publishing=publishing, source_credit=credit)
         self._advance_parked_inputs()
 
     def _advance_parked_inputs(self):
@@ -3596,18 +3583,18 @@ class DataflowExecution:
         work = cut.work_specs[completion.work_id]
         item = self._pending_completions.get(work.work_id)
         if (item is None or item['completion'] is not completion or item['hold_released']
-                or self._capture_round is None or cut.cut_id != self._cut.cut_id
-                or work.chunk is None):
+                or self._capture_round is None or cut.cut_id != self._cut.cut_id):
             raise DataflowError('FENCED', 'Completed saver lost its original retained completion')
-        policy = self._physical.chunk_policies[work.chunk.domain_id]
-        windows = checkpoint_work_windows(self._graph, self._physical.stages,
-            exchanges=self._physical.exchanges, splits=self._physical.splits,
-            policy=self._physical.policy, bounds=self._physical.bounds, chunk_policy=policy)
-        if policy.handoff_mode != 'memory_incremental' or windows is None or work.stage_id not in windows:
-            raise DataflowError('FENCED', 'Completed saver lacks its sealed complete-work window')
-        window = windows[work.stage_id]
-        rows = window.admission_units * max(sum(value.rows for value in entry.outputs)
-                                           for entry in window.entries.values())
+        if work.chunk is not None:
+            policy = self._physical.chunk_policies[work.chunk.domain_id]
+            windows = checkpoint_work_windows(self._graph, self._physical.stages,
+                exchanges=self._physical.exchanges, splits=self._physical.splits,
+                policy=self._physical.policy, bounds=self._physical.bounds, chunk_policy=policy)
+            if policy.handoff_mode != 'memory_incremental' or windows is None or work.stage_id not in windows:
+                raise DataflowError('FENCED', 'Completed saver lacks its sealed complete-work window')
+            window = windows[work.stage_id]
+            rows = window.admission_units * max(sum(value.rows for value in entry.outputs)
+                                               for entry in window.entries.values())
         frame = _closed_row_sizes(bounds=self._physical.bounds, policy=self._physical.policy,
             **_row_shape_options(self._graph, self._physical.exchanges))[0]
         maximum = self._control_residency.budget.capacities['control']
@@ -3618,6 +3605,30 @@ class DataflowExecution:
         self._control_residency._auxiliary[id(hold)] = hold
         try:
             store = self._checkpoint.completed_capture_store(registration.capture_id, completion=completion)
+            memory = ControlDecode(hold)
+            if work.chunk is None:
+                from ..exchange.local_capture import completed_source_chunks
+
+                def frame_call(function, *args, **kwargs):
+                    _startup_remaining(self._checkpoint_deadline)
+                    result = memory.frame_call(function, *args, **kwargs)
+                    _startup_remaining(self._checkpoint_deadline)
+                    return result
+
+                # The source EOF descriptor proves progress, not custody of W.
+                # Authenticate the frozen original demand before binding its
+                # publishers; only this candidate's original store is available.
+                demand = completed_source_chunks(completion, cut=cut, work=work,
+                    physical=self._physical, store=store, bounds=self._bounds,
+                    frame_call=frame_call, deadline_ms=_startup_remaining(self._checkpoint_deadline))
+                _startup_remaining(self._checkpoint_deadline)
+                rows = sum(chunk.row_count for chunk in demand)
+                for chunk in demand:
+                    if type(chunk.input_ref) is TransferBlock:
+                        self._bind_transport(endpoint_from_document(chunk.input_ref.peer['producer']),
+                            self._controller_transport.endpoint,
+                            deadline_ms=_startup_remaining(self._checkpoint_deadline))
+                del demand
             for output in completion.channels.values():
                 root = output['root_ref']
                 if type(root) is TransferBlock:
@@ -3626,7 +3637,7 @@ class DataflowExecution:
                         deadline_ms=_startup_remaining(self._checkpoint_deadline))
             slot = dict(cut=cut, completion=completion, work=work, store=store,
                 registration=registration, round=self._capture_round, hold=hold,
-                memory=ControlDecode(hold), maximum_frame_bytes=rows * frame,
+                memory=memory, maximum_frame_bytes=rows * frame,
                 deadline=self._checkpoint_deadline, future=Future(), thread=None)
             context = copy_context()
 
@@ -3705,16 +3716,21 @@ class DataflowExecution:
         from ...resources.capacity import track_owned_thread
         if self._publication_future is not None or self._completed_save is not None:
             raise DataflowError('INVALID_CONTRACT', 'only one checkpoint publication may run')
+        self._seal_source_windows(self._checkpoint.sealed_source_window_usage(self._cut.cut_id))
         if self._publication_ack_summaries:
             raise DataflowError('INVALID_CONTRACT', 'An original publication still owns its ACK summaries')
-        self._publication_frontiers = (*self._checkpoint_frontiers(), *self._exchange.snapshot_acks())
+        progress = (self._capture_progress_frontiers if self._capture_round is not None
+                    else self._checkpoint_frontiers())
+        if progress is None:
+            raise DataflowError('FENCED', 'Publication lost its original capture progress baseline')
+        self._publication_frontiers = (*progress, *self._exchange.snapshot_acks())
         # 11 reserves the original control room before copying or hashing its
         # bounded released identities. A sampled count cannot identify which
         # deliveries this cut covered, particularly for zero-row deliveries.
         self._publication_ack_summaries[self._cut.cut_id] = self._exchange.snapshot_ack_summaries(
             reserve_retained=self._control_residency.reserve_retained)
         self._publication_resumed = False
-        if self._capture_round is not None:
+        if self._capture_round is not None and not self._stopping:
             self._publication_resumed = True  # Business never stopped for local capture/save.
         self._source_credit_needs_rotation = False
         cut_id, context = self._cut.cut_id, copy_context()
@@ -3851,20 +3867,6 @@ class DataflowExecution:
         self._checkpoint_requested = True
         self._clear_checkpoint_wait()
         self._start_checkpoint_deadline()
-        if self._chunk_domains or self._local_checkpoint_ready():
-            return
-        workers = self._current_work_endpoints()
-        self._idle = self._completed_allocations(workers)
-        sources = {allocation_id for allocation_id, endpoint in workers.items()
-                   if self._has_source_work(endpoint) and allocation_id not in self._idle}
-        # Durable residency has its own parked-frontier protocol. Finite phases
-        # without sources likewise retain the ordinary all-participant pause.
-        self._checkpoint_deferred = (workers.keys() - sources - self._idle
-            if sources and self._durable_residency is None else set())
-        for allocation_id, endpoint in workers.items():
-            if allocation_id not in self._idle and allocation_id not in self._checkpoint_deferred:
-                endpoint.send_business({"kind": "pause"})
-
     def _publication(self, image):
         result_ref = image.confirmed_sinks[self._terminal_sink_id]
         return json.loads(b"".join(self._store.read(result_ref, max_bytes=self._bounds.max_control_bytes)))
@@ -4051,8 +4053,6 @@ class DataflowExecution:
             self._handle_event(event)
             if self._control_residency is not None:
                 self._control_residency.finish_event(event)
-        if self._checked is not None:
-            self._checked.flush_observations(force=True)
 
     # -- E008 close -------------------------------------------------------
     def close(self) -> None:
@@ -4321,10 +4321,6 @@ class DataflowExecution:
         finish = getattr(control, 'finish_worker_request_scopes', None)
         if finish is not None:
             cleanup(finish)
-        for endpoint in self._endpoints.values():
-            cleanup(endpoint.discard_prepared)
-        from ..storage.staging import recover_staging
-        cleanup(lambda: recover_staging(self._request.action, bounds=self._bounds))
         cleanup(lambda: control.close(deadline_ms=deadline_ms))
         physically_stopped = getattr(control, 'physically_stopped', lambda: False)
         if wait_for_service:
@@ -4348,6 +4344,13 @@ class DataflowExecution:
                 raise _retain_cleanup_error(cleanup_error, pending)
         for endpoint in self._endpoints.values():
             cleanup(lambda: control.discard_exited_worker_replies(endpoint._assignment.lease))
+        # The actual driver dispatch can outlive the worker that sent it.
+        # Its settled reply still needs the original birth binding to retire;
+        # only then may that binding and the stopped writer's staging leave.
+        for endpoint in self._endpoints.values():
+            cleanup(endpoint.discard_prepared)
+        from ..storage.staging import recover_staging
+        cleanup(lambda: recover_staging(self._request.action, bounds=self._bounds))
         unconfirmed_cuts_cleared = False
         material_cleanup_complete = True
         if self._checkpoint is not None:
@@ -4368,6 +4371,12 @@ class DataflowExecution:
         store_closed = False
         if material_cleanup_complete:
             store_closed, _ = cleanup(self._store.close)
+        if (self._source_windows and cleanup_error is None and material_cleanup_complete
+                and unconfirmed_cuts_cleared and store_closed):
+            abandoned, _ = cleanup(lambda: self._source_window_authority().abandon_source_windows(
+                self._action.action_id))
+            if abandoned:
+                self._source_windows.clear()
         if store_closed:
             from ..storage.gc import collect_published_orphans
             if self._physical is None and self._state == 'succeeded':

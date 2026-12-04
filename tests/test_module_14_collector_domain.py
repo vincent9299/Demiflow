@@ -101,3 +101,58 @@ def test_collector_requires_original_live_deadline_and_exact_action_or_scope(tmp
             with collector_domain(run.journal, store_id=store.store_id, bounds=store._bounds,
                                   deadline=time.monotonic() + 5):
                 pytest.fail('Unbound collector admitted')
+
+
+def test_native_collector_and_owner_claim_use_the_actual_machine_observation(tmp_path):
+    from contextlib import closing
+    from demiflow.execution.contracts.dataflow import HostDescriptor, thaw_json
+    from demiflow.execution.action_driver.services import _domain_proof_callbacks
+    from demiflow.execution.hosts.configuration import _prepare_host_domain, store_reclamation_binding
+    from demiflow.execution.hosts.domain_probe import _OriginalCollectorProbe
+    from demiflow.execution.hosts.native_provider import NativeWorkerProvider
+    from demiflow.execution.storage.objects import RunArtifactStore
+    from demiflow.execution.storage.staging import StagingLease, staging_paths, inspect_chunk_staging_owner, staging_claim_here
+    from demiflow.resources.process_observation import machine_identity
+    from test_runtime_v3_artifact_accounting import store_fixture
+    actual = identity(['demiflow-native-host-v1', machine_identity()])
+    # Administrator declaration plus actual08 bidirectional probe, original03
+    # source fact and14 real collector; no fabricated DomainProof or host text.
+    with store_fixture(tmp_path) as (run, base, port):
+        host = HostDescriptor(actual, 'native_remote', '0' * 64, (base.store_id,), {}, ())
+        provider = NativeWorkerProvider({}, {}, hosts=(host,), deployment_ref='collector-only', control_timeout_ms=5000)
+        path = declaration(tmp_path, provider='native_remote', hosts=(actual,))
+        with local_capacity_domain(str(tmp_path / 'capacity'), store_capabilities=path):
+            binding = store_reclamation_binding(base, provider=provider)
+        with closing(RunArtifactStore(root=base.root, store_id=base.store_id, journal=port,
+                bounds=base._bounds, reclamation_binding=binding)) as store:
+            deadline = time.monotonic() + 10
+            read, record = _domain_proof_callbacks(port._action, store, store._bounds, deadline=deadline)
+            _prepare_host_domain(host, probe=_OriginalCollectorProbe(host, store.reclamation_binding),
+                store=store, bounds=store._bounds, deadline=deadline, provider=None,
+                read_domain_proof=read, record_domain_proof=record, shared_memory=False)
+            run.journal.bind_source(run.fence, identity(['artifact-reclamation-binding-v1', store.store_id]),
+                                    thaw_json(store.reclamation_binding))
+            owner, _ = staging_paths(store.root, store.store_id, 'native-owner')
+            writer = StagingLease.create(owner)
+            try:
+                with inspect_chunk_staging_owner(port._action, store_id=store.store_id,
+                        reservation_id='native-owner', bounds=store._bounds, deadline=deadline) as (inode, proof):
+                    assert proof['creator_host'] == actual
+                    assert StagingLease.claim(owner, inode, physical_proof=proof,
+                        reclamation_binding=binding, collector_host=actual) is None
+                writer.close()
+                with collector_domain(run.journal, store_id=store.store_id, bounds=store._bounds,
+                        deadline=deadline, action_id=port._action.action_id):
+                    claim = StagingLease.claim(owner, (inode[0] + 1, inode[1]), physical_proof=proof,
+                                               reclamation_binding=binding, collector_host=actual)
+                    assert claim is not None
+                    try:
+                        assert staging_claim_here(store.root, store_id=store.store_id,
+                            reservation_id='native-owner')['creator_host'] == actual
+                        claim.remove()
+                    finally:
+                        claim.close()
+            finally:
+                writer.close()
+                owner.unlink(missing_ok=True)
+        base.close()

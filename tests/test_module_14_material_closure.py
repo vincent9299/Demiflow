@@ -244,3 +244,137 @@ def test_packed_state_records_version_after_one_complete_original_read(tmp_path,
         assert trace.object_versions[(root.store_id, root.key, root.media_type)] is not None
         assert calls.count(root) == 1
         store.close()
+
+
+@pytest.mark.parametrize('media', ['application/x-demiflow-record-v1', 'application/x-demiflow-record-v3'])
+@pytest.mark.parametrize('encoding', ['document', 'frame'])
+def test_original_single_record_media_projects_only_closed_envelope_material(tmp_path, media, encoding):
+    from dataclasses import replace
+    from demiflow.execution.contracts.record_codec import encode_document, encode_record
+    from test_runtime_v3_x import make_record
+    with store_fixture(tmp_path) as (run, store, _):
+        material = put(store, b'original single record material')
+        business = put(store, b'ordinary single record value')
+        row = replace(make_record({'business': asdict(business)}), material_refs=(material,))
+        encoder = encode_document if encoding == 'document' else encode_record
+        root = put(store, encoder(row, store._bounds), media)
+        assert _Trace(run.journal, store._bounds, typed_roots=True).walk(roots=(root,)) == {
+            (ref.store_id, ref.digest) for ref in (root, material)}
+        store.close()
+
+
+@pytest.mark.parametrize('carrier', ['legacy_sink', 'legacy_frontier', 'untyped_state'])
+def test_unknown_old_carrier_cannot_complete_by_guessing_business_material(tmp_path, carrier):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with store_fixture(tmp_path) as (run, store, _):
+        business = put(store, b'ordinary business reference, never declared material')
+        shape = dict(business=asdict(business), text=json.dumps(asdict(business)))
+        if carrier == 'legacy_sink':
+            value = dict(schema='demiflow.dataflow_sink_publication.v3', metadata=shape)
+            media = 'application/x-demiflow-sink-publication-v3'
+        elif carrier == 'legacy_frontier':
+            value = dict(schema='demiflow.worker-frontier.v3', metrics=shape)
+            media = 'application/json'
+        else:
+            value, media = [shape], 'application/x-demiflow-kernel-image-v3'
+        root = put(store, json.dumps(value).encode(), media)
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        with pytest.raises(UnprovenGC):
+            trace.walk(roots=(root,))
+        assert tuple(trace.refs.values()) == (root,)
+        operation = identity(['unproven-old-carrier', carrier])
+        with pytest.raises(DataflowError, match='Cannot verify the original typed closure') as failure:
+            run.journal.retain_artifact_closure(run.fence, root, owner='original-material-owner',
+                operation_id=operation, bounds=store._bounds)
+        assert isinstance(failure.value.__cause__, UnprovenGC)
+        with run.journal._connection() as db:
+            from demiflow.execution.journal.artifact_closures import complete
+            assert not complete(db, operation)
+        assert (store._objects / business.key).is_file()
+        store.close()
+
+
+@pytest.mark.parametrize('form', ['flat', 'partitioned', 'combined', 'publication'])
+def test_original_output_manifest_forms_hold_only_owner_projected_materials(tmp_path, form):
+    from dataclasses import replace
+    from demiflow.execution.contracts.record_codec import encode_frame
+    from demiflow.execution.storage.segments import RECORDS_MEDIA
+    from test_runtime_v3_x import make_record
+    with store_fixture(tmp_path) as (run, store, _):
+        material = put(store, b'original output material')
+        business = put(store, b'ordinary scalar output value')
+        row = replace(make_record({'business': asdict(business)}), material_refs=(material,))
+        leaf = put(store, encode_frame(row, store._bounds), RECORDS_MEDIA)
+        scalar = {'business': asdict(business)}
+        part = dict(partition_id='p', rows=1, bytes=leaf.size_bytes, data_ref=asdict(leaf))
+        media = 'application/x-demiflow-sink-manifest-v3'
+        if form in ('flat', 'partitioned'):
+            value = dict(schema='demiflow.dataflow_sink_manifest.v3', sink_id='sink',
+                partition_id='p', rows=1, bytes=leaf.size_bytes, columns=None, scalar=scalar)
+            value.update(data_ref=asdict(leaf)) if form == 'flat' else value.update(partitions=[part])
+        else:
+            value = dict(schema='demiflow.dataflow_sink_combined.v3', sink_id='sink',
+                partitions=[dict(part, scalar=scalar)], total_rows=1, total_bytes=leaf.size_bytes, columns=None)
+            if form == 'publication':
+                media = 'application/x-demiflow-sink-publication-v3'
+                value = dict(schema='demiflow.dataflow_sink_publication.v3', sink_id='sink',
+                    commit_id='original-commit', manifest=value)
+        root = put(store, json.dumps(value).encode(), media)
+        expected = {(ref.store_id, ref.digest) for ref in (root, leaf, material)}
+        assert _Trace(run.journal, store._bounds, typed_roots=True).walk(roots=(root,)) == expected
+        operation = identity(['old-output-material-hold', form])
+        run.journal.retain_artifact_closure(run.fence, root, owner='original-output-owner',
+            operation_id=operation, bounds=store._bounds)
+        with run.journal._connection() as db:
+            from demiflow.execution.journal.artifact_closures import complete
+            assert complete(db, operation)
+            assert set(db.execute('SELECT store_id,digest FROM runtime_artifact_closure_members '
+                                  'WHERE operation_id=?', (operation,))) == expected
+        store.close()
+
+
+def test_original_finite_saver_descriptor_follows_only_its_verified_record_index(tmp_path):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from demiflow.execution.contracts.record_codec import encode_frame
+    from demiflow.execution.exchange.segments import seal_finite_blocks
+    from demiflow.execution.storage.segments import RecordBlocks
+    from demiflow.execution.storage.block_capture import capture_record_blocks, restore_record_blocks
+    from test_runtime_v3_x import make_record
+    with store_fixture(tmp_path) as (run, store, _):
+        material = put(store, b'original finite body')
+        business = put(store, b'ordinary reference-like field')
+        record = replace(make_record({'business': asdict(business)}), material_refs=(material,))
+        blocks = RecordBlocks(store, store._bounds, 'p', check_stop=None, partitioned=False)
+        try:
+            blocks.append(record, encode_frame(record, store._bounds))
+            frozen = capture_record_blocks(blocks, bounds=store._bounds)
+            try:
+                saved = restore_record_blocks(frozen,
+                    services=SimpleNamespace(store=store, bounds=store._bounds), frame_call=None,
+                    blocks_type=RecordBlocks)
+                try:
+                    ref, count = seal_finite_blocks(saved)
+                    value = dict(ref=asdict(ref), count=count, bytes=frozen.size)
+                finally:
+                    saved.close()
+            finally:
+                frozen.close()
+        finally:
+            blocks.close()
+        descriptor = put(store, json.dumps(value).encode(), 'application/json')
+        reachable = _Trace(run.journal, store._bounds, typed_roots=True).walk(roots=(descriptor,))
+        assert {(r.store_id, r.digest) for r in (descriptor, ref, material)} <= reachable
+        assert (business.store_id, business.digest) not in reachable
+        for field, bad in [('count', True), ('count', -1), ('count', 2**63),
+                           ('bytes', asdict(business)), ('bytes', '0')]:
+            changed = dict(value, **{field: bad})
+            root = put(store, json.dumps(changed).encode(), 'application/json')
+            trace = _Trace(run.journal, store._bounds, typed_roots=True)
+            with pytest.raises(UnprovenGC, match='Finite spool descriptor'):
+                trace.walk(roots=(root,))
+            assert tuple(trace.refs.values()) == (root,)
+        root = put(store, json.dumps(dict(value, ref=asdict(business))).encode(), 'application/json')
+        with pytest.raises(UnprovenGC, match='record/index root'):
+            _Trace(run.journal, store._bounds, typed_roots=True).walk(roots=(root,))
+        store.close()

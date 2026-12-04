@@ -26,6 +26,24 @@ def stage_binding(journal, directory, parent, node, report_digest):
     if ref is None:
         raise RecoveryContractError('Native stage has no sealed report identity bridge')
     bridge = read_plan_artifact(directory, ref, max_bytes=1024 * 1024)
+    from demiflow.execution.seal.plan import read_sealed_projection
+    from demiflow.execution.seal.sealed_plans import sealed_read_bounds
+    from demiflow.execution.contracts.dataflow_codec import decode_history_reference
+    from demiflow.execution.storage.objects import readonly_run_store
+    from demiflow.execution.storage.reading import read_json_artifact
+    bounds = sealed_read_bounds()
+    physical_ref = decode_history_reference(seal['physical_ref'], 'physical_ref')
+    store = readonly_run_store(directory, store_id=physical_ref.store_id, bounds=bounds)
+    try:
+        projection = read_sealed_projection(directory, parent, store=store, bounds=bounds,
+            _reader=journal, _max_carrier_bytes=bounds.max_control_bytes,
+            _deadline=getattr(journal, '_deadline', None))
+        sealed_bridge = read_json_artifact(store, projection['sealed'].identity_bridge_ref,
+                                          max_bytes=1024 * 1024)
+        if bridge != sealed_bridge or journal.source_binding(parent + '-identity-bridge') != ref:
+            raise RecoveryContractError('Native stage report bridge differs from its original sealed carrier')
+    finally:
+        store.close()
     if (bridge.get('schema') != 'demiflow.identity_bridge.v1'
             or bridge.get('action_id') != parent or bridge.get('dag_id') != seal['dag_id']
             or bridge.get('report_digest') != report_digest):

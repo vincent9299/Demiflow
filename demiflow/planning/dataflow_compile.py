@@ -631,8 +631,7 @@ class _Capture:
     def _bind_report(self, index, key):
         if key is None or self.report is None:
             return
-        reused = self.report.reused(key)
-        self.report_bindings.append((index, key[1], key[2], "reuse" if reused else "execute"))
+        self.report_bindings.append((index, key[1], key[2], "execute"))
 
     def _check_node_budget(self) -> None:
         if len(self.nodes) + len(self.jobs) >= self.bounds.max_nodes:
@@ -955,9 +954,7 @@ class _Capture:
         if budget.codec_window is not None:
             self.codec_windows[index] = budget.codec_window
         if self.report is not None:
-            key = (self.action_id, self.action_id, 0)
-            if self.report.observed(key):
-                self._bind_report(index, key)
+            self._bind_report(index, self.report.action(self.action_id))
         self._add_edge(producer, "main", index, "main")
         for program in request.programs:
             self.declarations.append((index, ProgramDeclaration(

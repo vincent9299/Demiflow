@@ -28,12 +28,12 @@ def original():
     return bounds, store, graph, physical, cut, work, facts
 
 
-def completion(items, boundary_ref):
+def completion(items, boundary_ref, *, schema='demiflow.work_completion.v2', sources=()):
     bounds, store, graph, physical, cut, work, facts = items
-    return WorkCompletion('demiflow.work_completion.v2', 'run', graph.action_id, 1, 'fence',
+    return WorkCompletion(schema, 'run', graph.action_id, 1, 'fence',
         physical.plan_id, physical.plan_revision, work.stage_id, work.partition_id, work.work_id,
         compute_participant_id(work.stage_id, work.partition_id), *cut.work_assignments[work.work_id],
-        (), {}, {}, (), (), {}, 'source_exhausted', boundary_ref=boundary_ref)
+        sources, {}, {}, (), (), {}, 'source_exhausted', boundary_ref=boundary_ref)
 
 
 def bind(items, done):
@@ -205,12 +205,15 @@ def test_actual_state_member_bytes_are_bound_without_fabricating_active_states()
     assert done.operator_states[occurrence] == state
 
 
-def test_actual_completed_binding_enters_candidate_and_final_recovery_without_worker_event():
+@pytest.mark.parametrize('schema', ['demiflow.work_completion.v2', 'demiflow.work_completion.v3'])
+def test_actual_completed_binding_enters_candidate_and_final_recovery_without_worker_event(schema):
     from demiflow.execution.contracts.dataflow import RecoveryImage
     from demiflow.execution.exchange.boundary_proof import prove_local_boundaries, prove_confirmed_local_boundaries
     items = original()
     bounds, store, graph, physical, cut, work, facts = items
     done = completion(items, persist_completion_boundary(**facts))
+    if schema == 'demiflow.work_completion.v3':
+        done = replace(done, schema=schema, source_window_usage=())
     ref, boundary, digest = bind(items, done)
     proof = prove_local_boundaries({work.work_id: boundary}, cut=cut, graph=graph, physical=physical,
         store=store, bounds=bounds, delivery_evidence={}, terminal_evidence={}, completed_evidence={work.work_id: done})
@@ -248,6 +251,118 @@ def test_actual_completed_binding_enters_candidate_and_final_recovery_without_wo
     with pytest.raises(DataflowError, match='original natural facts'):
         prove_local_boundaries({work.work_id: altered}, cut=cut, graph=graph, physical=physical,
             store=store, bounds=bounds, delivery_evidence={}, terminal_evidence={}, completed_evidence={work.work_id: done})
+
+
+def source_original():
+    from demiflow.execution.contracts.checkpoint import cursor_json
+    from demiflow.execution.contracts.dataflow import SourceSnapshot, SourceSplit, SourceCursor
+    items = list(original())
+    bounds, store, graph, physical, cut, work, facts = items
+    source = replace(graph.nodes[0], kind='source', kernel=replace(graph.nodes[0].kernel, kind='source'))
+    snapshot = SourceSnapshot(source.occurrence_id, 'items', {'version': 'fixed'}, True, 'seek', None)
+    split = SourceSplit(sha('source-split'), snapshot.source_id, {}, {'next': 0}, None, 'local')
+    cursor = SourceCursor(split.split_id, {'next': 3}, 3, True, None, ())
+    work = replace(work, source_split_ids=(split.split_id,))
+    graph = replace(graph, nodes=(source,), sources=(snapshot.source_id,))
+    physical = replace(physical, sources=(snapshot,), splits=(split,))
+    cut = replace(cut, work_specs={work.work_id: work})
+    items[2:6] = graph, physical, cut, work
+    port = dict(occurrence_id=source.occurrence_id, input_port=None)
+    stream = dict(kind='source', source_id=source.occurrence_id, split_id=split.split_id,
+                  source_version=contract.checkpoint_source_version(snapshot))
+    covered = dict(kind='source', through=3, complete=[])
+    source_input = dict(input_id=contract.checkpoint_input_id(work.work_id, port, stream),
+        port=port, stream=stream, coverage=covered, cursor=cursor_json(cursor), state_ids=[])
+    facts.update(work=work, inputs=[source_input])
+    output = facts['outputs'][0]
+    output['input_slices'] = [dict(input_id=source_input['input_id'], coverage=covered)]
+    output['output_id'] = contract.checkpoint_output_id(output, work_id=work.work_id, bounds=bounds)
+    return items, cursor
+
+
+def test_actual_source_usage_is_bound_by_original_completion_bytes_without_a_second_usage_ledger():
+    from demiflow.execution.contracts.execution_shares import SourceWindowGrant, SourceWindowUsage
+    from demiflow.execution.exchange.boundary_proof import prove_local_boundaries
+    items, cursor = source_original()
+    bounds, store, graph, physical, cut, work, facts = items
+    usage = SourceWindowUsage(SourceWindowGrant('1', 4, 64), 3, 17)
+    done = replace(completion(items, persist_completion_boundary(**facts)),
+        schema='demiflow.work_completion.v3', sources=(cursor,), source_window_usage=(usage,))
+    _, boundary, digest = bind(items, done)
+    proof = prove_local_boundaries({work.work_id: boundary}, cut=cut, graph=graph, physical=physical,
+        store=store, bounds=bounds, delivery_evidence={}, terminal_evidence={}, completed_evidence={work.work_id: done})
+    assert proof.completed_digests[work.work_id] == wire_digest(done, 'WorkCompletion', bounds)
+    assert proof.boundary_digests[work.work_id] == digest
+    assert done.source_window_usage == (usage,)
+    changed = replace(done, source_window_usage=(replace(usage, consumed_bytes=18),))
+    changed_ref, changed_boundary, changed_digest = bind(items, changed)
+    assert changed_boundary['completed_digest'] != boundary['completed_digest'] and changed_digest != digest
+    assert changed.boundary_ref == done.boundary_ref  # Same original logical and source positions.
+    with pytest.raises(DataflowError, match='original natural facts'):
+        prove_local_boundaries({work.work_id: boundary}, cut=cut, graph=graph, physical=physical,
+            store=store, bounds=bounds, delivery_evidence={}, terminal_evidence={},
+            completed_evidence={work.work_id: changed})
+
+
+@pytest.mark.parametrize('mode', ['memory_incremental', 'durable_incremental'])
+@pytest.mark.parametrize('fault', [None, 'ordinary-output', 'input', 'split', 'fused', 'effects'])
+def test_independent_chunk_source_reader_excludes_only_its_original_domain_channels(mode, fault):
+    from test_runtime_v3_c import make
+    from demiflow.execution.contracts.dataflow import ChunkPolicy
+    from demiflow.execution.contracts.dataflow_codec import compute_chunk_domain_id
+    from demiflow.execution.exchange.dataflow_channels import read_completion_frontiers
+    items, cursor = source_original()
+    bounds, store, graph, physical, cut, work, facts = items
+    source, = graph.nodes
+    terminal = make('GraphNode', occurrence_id=sha('domain-terminal'), kind='terminal',
+                    kernel=make('KernelSpec', kind='take_all'))
+    graph = replace(graph, nodes=(source, terminal), terminals=(terminal.occurrence_id,))
+    edge = make('GraphEdge', edge_id=sha('domain-edge'), producer=source.occurrence_id,
+                consumer=terminal.occurrence_id, output_port='main', input_port='main')
+    graph = replace(graph, edges=(edge,))
+    occurrences = (source.occurrence_id, terminal.occurrence_id)
+    domain = compute_chunk_domain_id(graph.action_id, physical.plan_revision, occurrences, work.source_split_ids)
+    policy = ChunkPolicy('demiflow.chunk-policy.v1', domain, occurrences, work.source_split_ids,
+        4, bounds.max_resident_bytes, 2, mode, bounds.max_resident_bytes,
+        0 if mode == 'memory_incremental' else bounds.max_spill_bytes,
+        bounds.max_control_bytes, bounds.max_control_bytes, bounds.max_control_bytes)
+    spec = make('ExchangeSpec', edge_id=edge.edge_id, channel_id='domain-channel', mode=mode,
+        producer_partitions=(work.partition_id,), consumer_partitions=('c',), routing='forward',
+        chunk_domain_id=domain)
+    consumer_stage = make('StageSpec', stage_id='domain-consumer', occurrences=(terminal.occurrence_id,),
+                          partitions=('c',))
+    physical = replace(physical, schema='demiflow.physical_dataflow.v7',
+        stages=(*physical.stages, consumer_stage), exchanges=(spec,), chunk_policies={domain: policy},
+        checkpoint_storage_bytes=1024)
+    items[2:4] = graph, physical
+    facts['outputs'] = []  # Actual source cursor; chunk handoffs stay in the original 13 domain proof.
+    # This is the existing source completion, with no invented boundary or
+    # source usage. The new source-only carrier still needs the original
+    # chunk-domain proof; it cannot bypass the generic whole facts guard.
+    done = completion(items, None, schema='demiflow.work_completion.v1', sources=(cursor,))
+    if fault == 'ordinary-output':
+        extra = replace(spec, edge_id=sha('ordinary-edge'), channel_id='ordinary', chunk_domain_id=None)
+        physical = replace(physical, exchanges=(spec, extra))
+    elif fault == 'input':
+        physical = replace(physical, exchanges=(replace(spec, producer_partitions=('c',),
+                                                        consumer_partitions=(work.partition_id,)),))
+    elif fault == 'split':
+        done = replace(done, sources=(replace(cursor, split_id=sha('foreign')),))
+    elif fault == 'fused':
+        physical = replace(physical, stages=(replace(physical.stages[0], occurrences=occurrences), consumer_stage))
+    elif fault == 'effects':
+        raw = b'not a source kernel'
+        state = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/x-demiflow-state')
+        done = replace(done, effects=(state,))
+    if fault is not None:
+        with pytest.raises(DataflowError, match='independent sealed source'):
+            read_completion_frontiers(done, physical=physical, store=store, bounds=bounds)
+    else:
+        assert read_completion_frontiers(done, physical=physical, store=store, bounds=bounds) == {}
+        writes = store.physical_writes
+        with pytest.raises(DataflowError, match='neither corresponding output nor fixed state'):
+            persist_completion_boundary(**facts)
+        assert store.physical_writes == writes and done.source_window_usage is None
 
 
 def test_whole_completed_producer_and_actual_active_consumer_share_original_gap_proof():
@@ -333,3 +448,72 @@ def test_natural_finite_logical_positions_match_actual_manifest_frames(total):
     with pytest.raises(DataflowError, match='actual finite manifest rows'):
         prove_local_boundaries(selected, cut=cut, graph=graph, physical=physical, store=store,
             bounds=bounds, delivery_evidence=events, terminal_evidence={}, completed_evidence={work.work_id: wrong})
+
+
+def test_same_acked_completed_inputs_survive_original_open_block_compaction():
+    import json
+    from types import SimpleNamespace
+    from test_d14_boundary_proof import completed_producer, prove
+    from demiflow.execution.exchange import dataflow_channels as channels
+    from demiflow.execution.exchange.boundary_proof import prove_local_boundaries
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.contracts.recovery_contract import document
+    items = fixture()
+    bounds, store, graph, physical, cut, works, boundaries = items
+    producer = completed_producer(items)
+    prior = prove(items)
+    spec, = physical.exchanges
+    pwork, cwork = works['p'], works['c']
+    # The producer naturally completes after its output prefix was ACKed.
+    prefix = thaw_json(prior.next_prefixes[pwork.work_id])
+    output = boundaries[pwork.work_id]['outputs'][0]
+    output.update(start_output=2, rows=0, blocks=[])
+    output['output_id'] = contract.checkpoint_output_id(output, work_id=pwork.work_id, bounds=bounds)
+    natural = persist_completion_boundary(work=pwork, inputs=[], outputs=[output], pending_inputs=[], gaps=[],
+        prefix=prefix, state_ids=[], store=store, bounds=bounds)
+    channel_ref = ArtifactRef(**dict(producer.channels[spec.channel_id]['state_ref']))
+    doc = json.loads(b''.join(store.read(channel_ref, max_bytes=channel_ref.size_bytes)))
+    doc['exact_coverage']['prefix'] = {**prefix, 'output_positions': []}
+    doc['exact_coverage']['outputs'][0]['coverage'] = dict(kind='edge', through_route=2, blocks=[])
+    raw = document(doc)
+    channel_ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=channel_ref.media_type)
+    producer = replace(producer, schema='demiflow.work_completion.v2', boundary_ref=natural,
+        channels={spec.channel_id: dict(kind='whole_frontier', state_ref=asdict(channel_ref))})
+    # The actual consumer finishes with its original explicit input descriptors.
+    consumer = boundaries[cwork.work_id]
+    consumed = consumer['inputs'][0]
+    consumed['coverage']['blocks'][0]['rows'] = [[0, 2]]
+    occurrence = graph.nodes[1].occurrence_id
+    consumed['state_ids'] = [occurrence]
+    raw = b'original completed consumer state'
+    state_ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/x-demiflow-state')
+    output = consumer['outputs'][0]
+    output['input_slices'] = [dict(input_id=consumed['input_id'], coverage=consumed['coverage'])]
+    output['output_id'] = contract.checkpoint_output_id(output, work_id=cwork.work_id, bounds=bounds)
+    empty = dict(inputs=[], outputs=[], output_positions=[])
+    natural = persist_completion_boundary(work=cwork, inputs=[consumed], outputs=[output], pending_inputs=[],
+        gaps=[], prefix=empty, state_ids=[occurrence], store=store, bounds=bounds)
+    state = channels.open_channels((spec,), services=SimpleNamespace(store=store, bounds=bounds, check_stop=lambda: None))
+    state.mark_eoi(spec.channel_id, pwork.partition_id)
+    refs = channels.snapshot_channels(state, cut=None, store=store, work_id=cwork.work_id,
+        frontier=dict(closed_inputs=[spec.edge_id], emitted_eoi=[], durable_deliveries={}, consumed_deliveries={}, transport_tails={}),
+        exact_coverage=dict(inputs=[dict(stream=consumed['stream'], coverage=consumed['coverage'])], outputs=[], prefix=empty))
+    completed = WorkCompletion('demiflow.work_completion.v2', 'run', graph.action_id, 1, 'fence',
+        physical.plan_id, physical.plan_revision, cwork.stage_id, cwork.partition_id, cwork.work_id,
+        compute_participant_id(cwork.stage_id, cwork.partition_id), *cut.work_assignments[cwork.work_id],
+        (), {occurrence: state_ref}, {key: dict(kind='whole_frontier', state_ref=asdict(ref)) for key, ref in refs.items()},
+        (), (), {}, 'source_exhausted', boundary_ref=natural)
+    def check(sequence, previous, consumer_completion=completed):
+        request = replace(cut, cut_id=sha('completed-prefix-' + str(sequence)), sequence=sequence)
+        return prove_local_boundaries({}, cut=request, graph=graph, physical=physical, store=store, bounds=bounds,
+            delivery_evidence={}, terminal_evidence={}, completed_evidence={pwork.work_id: producer,
+                cwork.work_id: consumer_completion}, prior_proof=previous)
+    second = check(2, prior)
+    assert not second.open_blocks and second.completed_digests[cwork.work_id] == wire_digest(completed, 'WorkCompletion', bounds)
+    third = check(3, second)
+    assert third.completed_digests == second.completed_digests
+    assert third.next_prefixes == second.next_prefixes
+    # An equal numerical prefix cannot authenticate a different completion.
+    changed = replace(completed, completion_reason='terminal_satisfied')
+    with pytest.raises(DataflowError, match='old unprocessed block differs'):
+        check(3, second, changed)

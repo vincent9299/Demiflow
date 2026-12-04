@@ -142,7 +142,8 @@ class MapStreamOptions:
         if self.callable_scope == "worker" and not spec.is_class:
             raise TypeError("map callable_scope='worker' requires a callable class and fn_constructor_args/kwargs")
         asynchronous = is_async_callable(spec.target)
-        if asynchronous and (self.execution == 'thread' or self.row_result is None):
+        async_generator = _is_async_generator_callable(spec.target)
+        if (asynchronous or async_generator) and (self.execution == 'thread' or self.row_result is None):
             raise TypeError('map thread and legacy synchronous execution require a synchronous callable')
         if self.hard_timeout is not None and (self.execution == 'thread' or not asynchronous):
             raise ValueError('map hard_timeout requires an asynchronous inline callable')
@@ -155,6 +156,15 @@ def is_async_callable(target) -> bool:
     if type(call) in (staticmethod, classmethod):
         call = call.__func__
     return inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(call)
+
+
+def _is_async_generator_callable(target) -> bool:
+    """An async generator cannot be driven by the synchronous thread adapter."""
+    owner = target if inspect.isclass(target) else type(target)
+    call = inspect.getattr_static(owner, '__call__', None)
+    if type(call) in (staticmethod, classmethod):
+        call = call.__func__
+    return inspect.isasyncgenfunction(target) or inspect.isasyncgenfunction(call)
 
 
 @dataclass(frozen=True)
@@ -362,6 +372,7 @@ class PredictOp(LogicalOp):
     steps: tuple[int, ...]
     inputs: Mapping[str, str]
     parameters: Mapping[str, Any]
+    cache: Mapping[str, Any] | None = field(default=None, kw_only=True)
     native_options: NativeOptions | None = field(default=None, kw_only=True)
     concurrency: int = field(default=1, kw_only=True)
     node_concurrency: int | None = field(default=None, kw_only=True)

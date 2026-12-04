@@ -198,6 +198,11 @@ class ChunkInput:
                             self._records = None
                             self._scanned = self._logical = self._encoded = 0
                             self._records = runner._transfer_records(self._borrowed.body, self._borrowed.format)
+                            # The complete original body is now verified and
+                            # retained by this reader. Admission is distinct
+                            # from its later business consumption and from
+                            # physical release of every derived native view.
+                            self._release.admit(0)
                         self._verified = True
                     else:
                         del record
@@ -223,7 +228,7 @@ class ChunkInput:
                 del record
                 self.position = self._scanned
                 if self._release is not None:
-                    self._release.progress(self.position)
+                    self._release.progress(self.position, admitted=True)
                 processed += 1
             finally:
                 if reservation is not None:

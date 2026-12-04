@@ -97,10 +97,14 @@ class ExecutionShareState:
     ``node_groups`` is the run's frozen group table, not request quotas. The
     optional ``source_window`` contains the original row/byte limits and only
     actually admitted headroom; it creates no physical resource reservation.
+    On a resumed attempt, new source leases remain closed until the run owner
+    confirms disposition of every prior action's source obligations. Original
+    metadata registration and confirmed-output reads require no source lease.
     No live holder, grant or clock is persisted. Construction admits no work.
     """
 
-    def __init__(self, *, run_id, fence, quota_epoch, node_groups, bounds, source_window=None):
+    def __init__(self, *, run_id, fence, quota_epoch, node_groups, bounds, source_window=None,
+                 source_window_recovery_pending=None):
         self.run_id, self.fence = _ident(run_id), _ident(fence)
         self.quota_epoch = _positive(quota_epoch)
         if type(bounds) is not Bounds or not isinstance(node_groups, Mapping):
@@ -112,6 +116,10 @@ class ExecutionShareState:
         self._check_bytes(groups)
         self.node_groups = MappingProxyType(groups)
         self._source_window = None
+        if source_window_recovery_pending is not None and type(source_window_recovery_pending) is not bool:
+            raise _invalid('source recovery state must be an explicit boolean or unknown')
+        if source_window is None and source_window_recovery_pending is True:
+            raise _invalid('source recovery requires the original source window')
         if source_window is not None:
             if (not isinstance(source_window, Mapping)
                     or set(source_window) != {'rows', 'bytes', 'byte_mode', 'headroom_bytes'}
@@ -123,6 +131,8 @@ class ExecutionShareState:
                     or source_window['byte_mode'] == 'hard' and extra != 0):
                 raise _invalid('hard source window cannot add headroom')
             self._source_window = MappingProxyType({'rows': rows, 'bytes': _positive(size + extra)})
+        self._source_window_recovery_pending = self._source_window is not None and (
+            self.quota_epoch > 1 if source_window_recovery_pending is None else source_window_recovery_pending)
         self._source_works = {}
         self._source_waiters = OrderedDict()
         self._declarations = {}
@@ -286,6 +296,8 @@ class ExecutionShareState:
                 if stage is None or work.partition_id not in stage.partitions:
                     raise _fenced('source work is outside the original physical stage')
                 if set(stage.occurrences).intersection(graph.sources):
+                    if work.chunk is not None:
+                        raise _fenced('compute chunk cannot own an original source stage')
                     source_binding = (action_id, *key, work.work_id, assignment_epoch)
                     if source_binding in self._source_works:
                         raise _fenced('source work was already assigned')
@@ -314,6 +326,21 @@ class ExecutionShareState:
         """
         return self._source_window
 
+    def confirm_source_window_recovery(self):
+        """Record 01's completed run-wide disposition through original owners.
+
+        Only the original run owner calls this after 13/15 establish that all
+        prior source actions' material was adopted by verified recovery or
+        legally discarded. Actual physical exit or one selected action's ACK
+        alone is insufficient. This state records that completed proof; it
+        performs no journal I/O, validates no substitute caller boolean, and
+        never refunds a current grant. Confirmation is idempotent while active.
+        """
+        with self._lock:
+            if self._retiring or self._source_window is None:
+                raise _fenced('source recovery requires its active original run window')
+            self._source_window_recovery_pending = False
+
     def _source_key(self, binding):
         if type(binding) is not tuple or len(binding) != 5:
             raise _invalid('source binding needs action/allocation/boot/work/epoch')
@@ -340,7 +367,9 @@ class ExecutionShareState:
         The binding is registered by the original scheduler, not authenticated
         by its shape. Retrying an uncertain delivery returns the same immutable
         grant. An older sealed grant remains charged while a next generation
-        reads. ``ShareWait`` never authorizes reading or reserves extra bytes.
+        reads. The byte portion is indivisible: a smaller remainder must not
+        turn a legal next record into a spurious hard-window overflow. Rows may
+        be subdivided. ``ShareWait`` authorizes no reading or extra bytes.
         """
         from demiflow.execution.contracts.execution_shares import SourceWindowGrant
         operation = _positive(operation_id)
@@ -352,6 +381,9 @@ class ExecutionShareState:
                     or binding[0] in self._stopped_actions
                     or self._admitted.get(binding[1:3]) != binding[0]):
                 raise _fenced('source work is not the current scheduler assignment')
+            if self._source_window_recovery_pending:
+                raise DataflowError('CAPACITY_PENDING',
+                    'Original run source recovery has unresolved prior action obligations', retryable=True)
             if operation <= work.acknowledged:
                 raise _fenced('source operation was already confirmed')
             if operation == work.sequence:
@@ -366,9 +398,14 @@ class ExecutionShareState:
             used_rows = sum(held.rows for item in self._source_works.values() for held in item.grants.values())
             used_bytes = sum(held.bytes for item in self._source_works.values() for held in item.grants.values())
             rows = min(desired[0], self._source_window['rows'] - used_rows)
-            size = min(desired[1], self._source_window['bytes'] - used_bytes)
+            size = min(desired[1], self._source_window['bytes'])
+            # One original cut may be unACKed while its next generation
+            # reads (or naturally finishes). A third must await the old ACK;
+            # do not turn repeated captures into an unbounded usage history.
+            available = (len(work.grants) < 2 and rows > 0
+                         and size <= self._source_window['bytes'] - used_bytes)
             first = next(iter(self._source_waiters), binding)
-            reply = SourceWindowGrant(str(operation), rows, size) if rows > 0 and size > 0 and first == binding else None
+            reply = SourceWindowGrant(str(operation), rows, size) if available and first == binding else None
             grants = dict(work.grants)
             if reply is not None:
                 if sum(len(item.grants) for item in self._source_works.values()) >= self._bounds.max_pending_events:
@@ -449,6 +486,31 @@ class ExecutionShareState:
             work.acknowledged = operation
             if not work.active and not work.grants and binding[1:3] not in self._admitted:
                 del self._source_works[binding]
+
+    def abandon_source_windows(self, action_id):
+        """Forget this stopped action's source debt after its original cleanup.
+
+        Only 03's original close path calls this after actual worker and driver
+        I/O exit, publication drain, 13 candidate cleanup, completion and source
+        custody release, and successful store close, with no cleanup error.
+        Those material facts belong to their original owners; physical exit or
+        work release alone never calls this port. Local guards also reject a
+        still-admitted boot or active source work. Repeated cleanup is harmless.
+        """
+        _ident(action_id)
+        with self._lock:
+            if action_id not in self._actions or action_id not in self._stopped_actions:
+                raise _fenced('source abandonment requires its stopped original action')
+            if (action_id in self._admitted.values()
+                    or any(holder.binding.action_id == action_id for holder in self._holders.values())
+                    or any(binding[0] == action_id and work.active
+                           for binding, work in self._source_works.items())):
+                raise DataflowError('CAPACITY_PENDING', 'Source abandonment still has original live owners',
+                                    retryable=True)
+            for binding in tuple(self._source_works):
+                if binding[0] == action_id:
+                    del self._source_works[binding]
+                    self._source_waiters.pop(binding, None)
 
     @staticmethod
     def _source_sequence(value):

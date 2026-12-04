@@ -42,14 +42,14 @@ class FixedKeyExclusion:
         runner.services.check_stop()
         if self.scans:
             source = next(iter(self.scans))
-            credit = runner._source_credit
-            rows, size = runner.bounds.max_output_rows, runner.bounds.max_batch_bytes
-            if credit is not None:
-                rows = min(rows, credit['rows'] - runner._unconfirmed_rows)
-                size = min(size, credit['bytes'] - runner._unconfirmed_bytes)
+            if not runner._before_source_read():
+                return 0
+            available_rows, available_bytes = runner._source_window.available()
+            rows = min(runner.bounds.max_output_rows, available_rows)
+            size = min(runner.bounds.max_batch_bytes, available_bytes)
             if not runner._source_overlap:
                 rows = min(rows, runner._source_quantum - runner._source_rows_since_cut)
-            if rows < 1 or size <= 0 or (runner._unconfirmed_bytes and size < runner.bounds.max_row_bytes):
+            if rows < 1 or size <= 0:
                 runner._paused = True
                 runner._flush_metrics()
                 return 1
@@ -61,6 +61,8 @@ class FixedKeyExclusion:
                     self.finish_node(runner, self.project)
                 return 1
             new, count, charged = step
+            runner._source_window.accept_slice(count, charged)
+            runner._frame_metadata_bytes = None
             if new is not None:
                 self.algorithm.push('left' if source == self.left else 'right', *new)
             runner._metrics[source]['rows_output'] += count
@@ -70,8 +72,6 @@ class FixedKeyExclusion:
                 runner._note_input(self.project, count)
                 runner._metrics[self.project]['rows_output'] += count
                 runner._dirty_metrics.add(self.project)
-            runner._unconfirmed_rows += count
-            runner._unconfirmed_bytes += charged
             runner._source_rows_since_cut += count
             if not runner._source_overlap and runner._source_rows_since_cut >= runner._source_quantum:
                 runner._source_checkpoint_paused = True

@@ -1,7 +1,7 @@
 """One driver cut's bounded control routing on the original Worker endpoints."""
 import time
 
-from ..contracts.checkpoint_control import (checkpoint_capture_command, decode_checkpoint_captured,
+from ..contracts.checkpoint_control import (checkpoint_capture_command,
                                           decode_checkpoint_saved, decode_checkpoint_completed)
 from ..contracts.dataflow import ArtifactRef, thaw_json
 from ..contracts.dataflow_codec import artifact_reference_fields, compute_participant_id
@@ -26,8 +26,9 @@ def downstream_stage_order(graph, physical, stage_ids):
 
 class CaptureRound:
     """Only volatile orchestration; 13/15 still own registration and publication."""
-    def __init__(self, execution, works, owners, *, completed=None, residency=None, chunk_frontiers=None):
+    def __init__(self, execution, works, owners, *, completed=None, residency=None, chunk_frontiers=None, final=False):
         self.execution = execution
+        execution._freeze_capture_progress()
         self.chunk = chunk_frontiers is not None
         completed = completed or {}
         self.registrations, self.captured, self.saved, self.released = {}, {}, set(), set()
@@ -59,7 +60,7 @@ class CaptureRound:
             inherited = execution._checkpoint.confirmed_chunk_sources(works, chunk_frontiers)
             for work, owner, value in inherited:
                 global_works[work.work_id], global_owners[work.work_id] = work, owner
-        self.cut = execution._checkpoint.begin(final=False, residency=residency,
+        self.cut = execution._checkpoint.begin(final=final, residency=residency,
             participants=tuple(participant(w) for w in global_works.values()),
             work_specs=global_works, work_assignments=global_owners, completed_work={},
             chunk_frontiers=chunk_frontiers or {}, handoff_completions=handoffs if self.chunk else {},
@@ -128,8 +129,10 @@ class CaptureRound:
             self.registrations[key] = registration
         self.registered.add(anchor)
         for key, ref in completed.items():
-            if type(ref) is not ArtifactRef:
-                self.inline_completed[key] = ref
+            if type(ref) is not ArtifactRef or self.chunk and members[key].chunk is None:
+                # A durable source EOF descriptor does not save its live W
+                # bodies. The same registered driver saver still owns them.
+                self.inline_completed[key] = e._pending_completions[key]['completion']
                 continue
             value = e._checkpoint.contribute_completion(self.cut.cut_id, ref)
             e._contributions[value.participant_id] = value
@@ -159,7 +162,7 @@ class CaptureRound:
             ref = decode_checkpoint_completed(event, bounds=e._bounds)
             if item['ref'] != ref:
                 raise DataflowError('FENCED', 'Unused capture differs from original adopted work completion')
-            if type(ref) is str:
+            if type(ref) is str or self.chunk and e._works[work_id].chunk is None:
                 if work_id not in self.saver_requests:
                     request = e._checkpoint.bind_completed_capture(event, completion=item['completion'])
                     self.saver_requests[work_id] = request
@@ -231,14 +234,16 @@ class CaptureRound:
             raise DataflowError('FENCED', 'Checkpoint event differs from the active original capture')
         if event.kind == 'checkpoint_captured':
             if event.work_id in self.captured:
-                facts = decode_checkpoint_captured(event, bounds=e._bounds)
+                facts = e._checkpoint.observe_captured(event)
                 if (facts['output_frontier'] != self.captured[event.work_id]
                         or facts['boundary_digest'] != self.boundary_digests[event.work_id]):
                     raise DataflowError('FENCED', 'Capture changed after its original fixed frontier')
+                e._seal_captured_source_window(event, facts)
                 return
             facts = e._checkpoint.observe_captured(event)
             self.captured[event.work_id] = facts['output_frontier']
             self.boundary_digests[event.work_id] = facts['boundary_digest']
+            e._seal_captured_source_window(event, facts)
             # Both arrival orders are handled. No frontier is inferred from a
             # mutable endpoint, and zero-output producers are sent too.
             for producer_id in self.captured.keys() | self.completion_frontiers.keys():

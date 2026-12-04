@@ -3,7 +3,7 @@ import pytest
 
 from demiflow import data
 from demiflow.execution.contracts.dataflow import CapabilityReport
-from demiflow.execution.pipeline.local_kernel import local_execution
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from demiflow.execution.pipeline.managed_native import capture_managed_pipeline, capture_pipeline
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.planning.dataflow_policy import DEFAULT_LIMITS
@@ -30,10 +30,6 @@ def test_public_first_action_capture_keeps_original_graph_and_no_host(passive_on
         result = data.range(3).map(forbidden).take_all(max_rows=4, max_bytes=65536)
         reached.append(result)
 
-    def configured_preview():
-        with local_execution(worker_mode='thread', workers=2, batch_rows=7, block_size=7):
-            return entry()
-
     observed = []
     if submission:
         captured = capture_managed_pipeline(entry, {}, limits=DEFAULT_LIMITS,
@@ -41,7 +37,8 @@ def test_public_first_action_capture_keeps_original_graph_and_no_host(passive_on
         assert captured.submission['action_id'] == 'action-1'
         assert captured.submission['outputs'] == []
     else:
-        captured = capture_pipeline(configured_preview, {}, on_compiled=observed.append)
+        captured = capture_pipeline(entry, {}, on_compiled=observed.append,
+            execution=ExecutionConfig(worker_mode='thread', workers=2, batch_rows=7, block_size=7))
         assert captured.submission is None
         assert captured.policy.max_active_workers == 2
     assert captured.kind == 'take_all' and captured.provider == 'local'
