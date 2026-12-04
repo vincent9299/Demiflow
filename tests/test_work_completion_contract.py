@@ -299,7 +299,7 @@ def _saved_active(env, coordinator, cut, work, sinks):
     from demiflow.execution.contracts.dataflow import WorkerEvent, thaw_json
     from demiflow.execution.contracts.recovery_contract import identity
     from demiflow.execution.worker.runtime import WorkerJournalClient
-    from test_release_work_authority import _Loopback
+    from test_module_13_native_fixture import _Loopback
     from test_runtime_v3_h import mklease
 
     physical = coordinator._physical
@@ -353,7 +353,7 @@ def _saved_active(env, coordinator, cut, work, sinks):
             contribution_wire=encode_wire(contribution, type_name='CutContribution', bounds=bounds).decode()))
     coordinator.observe_captured(captured)
     coordinator.contribute_saved(registration.capture_id, contribution, event=saved)
-    from test_checkpoint_receipt_preflight import receipt_driver
+    from test_module_13_native_fixture import receipt_driver
     return receipt_driver(coordinator, registration, contribution)._preflight_publication_receipts
 
 
@@ -503,6 +503,8 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
             driver._bounds, driver._physical, driver._state = physical.bounds, physical, 'failed'
             driver._store, driver._checkpoint = env.store, coord
             driver._channels = driver._acquisition = driver._publication_future = None
+            driver._terminal = None
+            driver._cleanup_registered = False
             driver._completed_save = None
             driver._graph_write = None
             driver._chunk_domains = {}

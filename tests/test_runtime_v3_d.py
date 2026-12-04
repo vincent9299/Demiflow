@@ -319,13 +319,13 @@ def _output_sinks(env):
 
 
 def _complete_outputs(env, cut, values=None):
-    from output_v4_fixtures import completed_output
+    from output_v4_fixtures import completed_output, register_completed
     if values is None:
         values = ([{'x': 1}], [{'x': 2}])
     assert len(values) == len(env.works)
     for work, rows in zip(env.works, values):
         _, ref = completed_output(env, work, rows)
-        env.coord.contribute_completion(cut.cut_id, ref)
+        register_completed(env, cut, work, ref)
     return env.coord.commit(cut.cut_id, sinks=_output_sinks(env))
 
 
@@ -351,7 +351,7 @@ def test_d001(env):
 
 # --- D002 -------------------------------------------------------------------
 def test_d002(tmp_path):
-    from output_v4_fixtures import checkpoint_fixture, begin, completed_output
+    from output_v4_fixtures import checkpoint_fixture, begin, completed_output, register_completed
     from test_runtime_v3_real_seams import PreparationOnly
     with pytest.raises(PreparationOnly):
         with RunContext.start(tmp_path / 'eoi') as run:
@@ -368,7 +368,7 @@ def test_d002(tmp_path):
                 for work in env.works:
                     _, ref = completed_output(env, work, [{'x': 1}],
                         sources=tuple(cursor for cursor in eoi if cursor.split_id in work.source_split_ids))
-                    env.coord.contribute_completion(cut.cut_id, ref)
+                    register_completed(env, cut, work, ref)
                 env.coord.commit(cut.cut_id, sinks=_output_sinks(env))
                 final = begin(env, final=True, works=[])
                 assert final.final and final.sequence == 2 and final.cut_id != cut.cut_id
@@ -381,23 +381,23 @@ def test_d002(tmp_path):
 
 # --- D003 -------------------------------------------------------------------
 def test_d003(output_env):
-    from output_v4_fixtures import begin, completed_output
+    from output_v4_fixtures import begin, completed_output, register_completed
     env = output_env
     cut = begin(env)
     _, first = completed_output(env, env.works[0], [{'x': 1}])
-    accepted = env.coord.contribute_completion(cut.cut_id, first)
+    accepted = register_completed(env, cut, env.works[0], first)
     _code_error(lambda: env.coord.commit(cut.cut_id, sinks=_output_sinks(env)), 'INVALID_CONTRACT')
     assert env.coord.contribute_completion(cut.cut_id, first) is accepted
     conflict_output, conflict = completed_output(env, env.works[0], [{'x': 999}])
-    changed = replace(accepted, sinks={SINK_ID: conflict_output}, completion_ref=None)
-    _code_error(lambda: env.coord.contribute(changed), 'INVALID_CONTRACT')
+    _code_error(lambda: env.coord.contribute(replace(accepted,
+        sinks={SINK_ID: conflict_output}, completion_ref=None)), 'INVALID_CONTRACT')
     # A different natural completion cannot replace the adopted original one.
     _code_error(lambda: env.coord.contribute_completion(cut.cut_id, conflict), 'FENCED')
     assert env.coord.contribute_completion(cut.cut_id, first) is accepted
-    foreign = replace(accepted, participant_id='stage-9:p9', completion_ref=None)
-    _code_error(lambda: env.coord.contribute(foreign), 'INVALID_CONTRACT')
+    _code_error(lambda: env.coord.contribute(replace(accepted,
+        participant_id='stage-9:p9', completion_ref=None)), 'INVALID_CONTRACT')
     _, second = completed_output(env, env.works[1], [{'x': 2}])
-    env.coord.contribute_completion(cut.cut_id, second)
+    register_completed(env, cut, env.works[1], second)
     image = env.coord.commit(cut.cut_id, sinks=_output_sinks(env))
     assert set(image.confirmed_sinks) == {SINK_ID}
 
@@ -501,12 +501,12 @@ def test_d005(output_env):
 
 # --- D006 -------------------------------------------------------------------
 def test_d006(output_env):
-    from output_v4_fixtures import begin, completed_output
+    from output_v4_fixtures import begin, completed_output, register_completed
     from test_runtime_v3_artifact_accounting import consumed
     env = output_env
     cut = begin(env)
     _, ref = completed_output(env, env.works[0], [{'x': 1}])
-    env.coord.contribute_completion(cut.cut_id, ref)
+    register_completed(env, cut, env.works[0], ref)
     published = env.store.put(iter((b'published-output',)), max_bytes=1024, media_type='application/octet-stream')
     env.store.retain_closure(published, owner='commit-owner')
     before = consumed(env.run)
@@ -1035,8 +1035,9 @@ from demiflow.execution.contracts.dataflow_codec import compute_participant_id
 
 
 def test_only_owner_can_replace_or_abort_parked_cut(env):
-    physical = make_physical(ACTION, make_graph(), env.store, with_sources=True)
-    coordinator = ckpt.DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+    from output_v4_fixtures import checkpoint_fixture
+    original=checkpoint_fixture(env.run,env.action,with_sources=True)
+    physical,coordinator=original.physical,original.coord
     try:
         coordinator.observe_input_satisfied([split.split_id for split in physical.splits])
         assert coordinator.inputs_complete() and not coordinator.sources_exhausted()
@@ -1068,3 +1069,4 @@ def test_only_owner_can_replace_or_abort_parked_cut(env):
         _code_error(lambda: coordinator.abort(cut.cut_id, reason='not pending'), 'INVALID_CONTRACT')
     finally:
         coordinator.close()
+        original.store.close()

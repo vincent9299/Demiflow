@@ -129,7 +129,29 @@ def completed_output(env, work, rows, *, sources=()):
     from demiflow.execution.contracts.dataflow_codec import compute_participant_id, encode_wire
     output = write_rows(rows, action_id=env.action.action_id, sink_id='out', work=work,
                         store=env.store, bounds=env.physical.bounds)
-    value = completion(run_id=env.run.ref.run_id, action_id=env.action.action_id,
+    from test_work_completion_contract import _actual_outputs
+    from demiflow.execution.exchange.local_capture import persist_completion_boundary
+    from demiflow.execution.contracts import local_boundary as local
+    from demiflow.execution.contracts.checkpoint import cursor_json
+    inputs = []
+    for cursor in sources:
+        split = next(item for item in env.physical.splits if item.split_id == cursor.split_id)
+        snapshot = next(item for item in env.physical.sources if item.source_id == split.source_id)
+        port = dict(occurrence_id=split.source_id, input_port=None)
+        stream = dict(kind='source', source_id=split.source_id, split_id=split.split_id,
+            source_version=local.checkpoint_source_version(snapshot))
+        inputs.append(dict(input_id=local.checkpoint_input_id(work.work_id, port, stream),
+            port=port, stream=stream, coverage=dict(kind='source', through=cursor.next_sequence, complete=[]),
+            cursor=cursor_json(cursor), state_ids=[]))
+    outputs = _actual_outputs(env, env.physical, work, {'out': output})
+    for value in outputs:
+        value['input_slices'] = [dict(input_id=item['input_id'], coverage=item['coverage']) for item in inputs]
+        value['output_id'] = local.checkpoint_output_id(value, work_id=work.work_id, bounds=env.physical.bounds)
+    boundary = persist_completion_boundary(work=work, inputs=inputs,
+        outputs=outputs, pending_inputs=[], gaps=[],
+        prefix=dict(inputs=[], outputs=[], output_positions=[]), state_ids=[],
+        store=env.store, bounds=env.physical.bounds)
+    value = completion(schema='demiflow.work_completion.v2', boundary_ref=boundary, run_id=env.run.ref.run_id, action_id=env.action.action_id,
         attempt=env.run.attempt, fence=env.run.fence, plan_id=env.physical.plan_id,
         plan_revision=env.physical.plan_revision, stage_id=work.stage_id, partition_id=work.partition_id,
         work_id=work.work_id, participant_id=compute_participant_id(work.stage_id, work.partition_id),
@@ -139,3 +161,9 @@ def completed_output(env, work, rows, *, sources=()):
     ref = env.store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
     assert env.store.retain_closure(ref, owner='original-producer-' + work.work_id).present is True
     return output, ref
+
+def register_completed(env, cut, work, ref):
+    """Fix actual natural completion; no active epoch or synthetic saver reply."""
+    env.coord.register_capture(cut.cut_id, logical_unit=(work.stage_id, work.partition_id),
+        works={work.work_id: work}, assignments={}, completed={work.work_id: ref})
+    return env.coord.contribute_completion(cut.cut_id, ref)

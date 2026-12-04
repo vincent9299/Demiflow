@@ -27,6 +27,7 @@ from demiflow.execution.contracts.checkpoint import (
 )
 
 import threading
+import time
 import weakref
 import hashlib
 from dataclasses import dataclass
@@ -451,10 +452,14 @@ class DataflowCheckpointCoordinator:
                     or len(restore_refs) > self._physical.bounds.max_pending_events):
                 raise DataflowError('FENCED', 'Restore index requires the exact latest verified resume mapping')
             bounds = self._physical.bounds
+            deadline = min(time.monotonic() + bounds.timeout_ms / 1000,
+                time.monotonic() + max(0, self._action.context.deadline - time.time()))
             pending_live = self._pending_control_values()
             held = owned_control_memory((self._physical, image, pending_live, image_ref, restore_refs),
                                         maximum=bounds.max_resident_bytes, unique=True)
             def read(ref, media, retained):
+                if time.monotonic() >= deadline:
+                    raise DataflowError('DEADLINE_EXCEEDED', 'Physical restore index verification expired')
                 if type(ref) is not ArtifactRef or ref.media_type != media or ref.size_bytes > bounds.max_control_bytes:
                     raise DataflowError('FENCED', 'Restore index requires its original typed carrier')
                 admit_workspace(2 * ref.size_bytes + 256, bounds, retained=retained)
@@ -493,8 +498,11 @@ class DataflowCheckpointCoordinator:
                     if work.source_split_ids:
                         candidates = [item for item in image.chunk_frontiers.values()
                             if set(work.source_split_ids) <= {cursor.split_id for cursor in item.source_cursors}]
-                        if len(candidates) != 1 or frontier != candidates[0]:
+                        if len(candidates) != 1:
                             raise DataflowError('FENCED', 'Physical source restore changed its original ACKed frontier')
+                        self._validate_restore_source_frontier(image, candidates[0], frontier,
+                            retained=(pending_live, image_ref, restore_refs, contributions, members, raw, restored),
+                            deadline=deadline)
                         del candidates
                     del frontier
                 else:
@@ -522,6 +530,83 @@ class DataflowCheckpointCoordinator:
             proof = restore_index_format_bound(document, bounds=bounds)
             admit_workspace(proof['load_peak_bytes'], bounds, retained=retained)
             return freeze_restore_index(document, bounds=bounds)
+
+    def _validate_restore_source_frontier(self, image, original, current, *, retained, deadline=None):
+        """Permit only original ACK positions whose native custody is settled.
+
+        03 may reconcile physical collection after the immutable ACK. Its
+        source carrier can drop those retained deliveries, but cannot change
+        cursors, unfinished work, output consumption or any other ACK fact.
+        """
+        from dataclasses import fields
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        from demiflow.execution.contracts.dataflow_codec import compute_chunk_allocation_scope_id
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        from .chunk_inheritance import read
+        if current == original:
+            return
+        bounds, context = self._physical.bounds, self._action.context
+        if (current is None or not original.released_position < current.released_position
+                <= (original.next_split_ordinal, original.next_chunk_ordinal)
+                or any(getattr(current, field.name) != getattr(original, field.name)
+                    for field in fields(original) if field.name not in ('released_position', 'retained_deliveries'))):
+            raise DataflowError('FENCED', 'Physical source restore changed an immutable ACK frontier fact')
+        # The page API is fenced and returns at most two fixed-size scope IDs
+        # for limit=1. Seek immediately before the exact public SHA256 identity;
+        # never walk an unbounded action history to prove a bounded W prefix.
+        deadline = min(time.monotonic() + bounds.timeout_ms / 1000 if deadline is None else deadline,
+            time.monotonic() + max(0, context.deadline - time.time()))
+        live = (self._physical, image, original, current, retained)
+        positions, kept = {}, {}
+        remaining = bounds.max_control_bytes
+        for key, ref in original.retained_deliveries.items():
+            if image.cut.handoff_completions.get(key) != ref:
+                raise DataflowError('FENCED', 'Released source range lacks its original ACK handoff')
+            if time.monotonic() >= deadline:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Physical restore settlement verification expired')
+            value = read(self, key, ref, maximum=remaining, retained=(live, positions, kept))
+            remaining -= ref.size_bytes
+            chunk = value.chunk
+            position = chunk.split_ordinal, chunk.chunk_ordinal
+            if chunk.domain_id != original.domain_id or position < original.released_position:
+                raise DataflowError('FENCED', 'Released source range changed its original domain or position')
+            held = owned_control_memory((live, positions, kept, value),
+                maximum=bounds.max_resident_bytes, unique=True)
+            # Reserve a second table during dictionary growth plus one fixed
+            # SHA256/ref or int63 coordinate entry before inserting it.
+            growth = owned_control_memory((positions, kept), maximum=bounds.max_resident_bytes)
+            admit_workspace(growth + 1024, bounds, retained=held)
+            if position >= current.released_position:
+                kept[key] = ref
+            else:
+                after = (chunk.split_ordinal + 1, 0) if chunk.last_in_split else (chunk.split_ordinal, chunk.chunk_ordinal + 1)
+                if position in positions and positions[position] != after:
+                    raise DataflowError('FENCED', 'Released source range has conflicting original split ends')
+                positions[position] = after
+            del value
+        if kept != current.retained_deliveries:
+            raise DataflowError('FENCED', 'Physical source restore dropped an unsettled retained delivery')
+        position = original.released_position
+        while position < current.released_position:
+            after = positions.get(position)
+            if after is None or not position < after <= current.released_position:
+                raise DataflowError('FENCED', 'Physical source restore skips an unproved original source range')
+            if time.monotonic() >= deadline:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Physical restore settlement verification expired')
+            scope = compute_chunk_allocation_scope_id(context.ref.run_id, self._action.action_id,
+                original.domain_id, *position)
+            held = owned_control_memory((live, positions, kept, scope),
+                maximum=bounds.max_resident_bytes, unique=True)
+            admit_workspace(1024, bounds, retained=held)
+            number = int(scope, 16)
+            before = format(number - 1, '064x') if number else ''
+            settled, _ = context.journal.settled_artifact_scopes(self._fence,
+                self._action.action_id, after=before, limit=1)
+            if time.monotonic() >= deadline:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Physical restore settlement verification expired')
+            if settled != (scope,):
+                raise DataflowError('FENCED', 'Physical source restore lacks the original settled custody fact')
+            position = after
 
     def assert_recovered_parked_custody(self, image: RecoveryImage, prior: dict) -> None:
         """Require an unchanged old ACK and independently recovered row owners.

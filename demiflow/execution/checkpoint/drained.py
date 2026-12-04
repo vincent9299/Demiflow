@@ -85,6 +85,9 @@ def validate(coordinator, output, cut, completions, *, store, confirmed=False):
         prefix = output.terminal_prefix
         if output.schema != 'demiflow.drained_domain_output.v2' or prefix is None:
             _fail('Terminal output requires its original versioned consumption proof')
+        if ((output.domain_id, output.sink_id) != (prefix['domain_id'], prefix['sink_id'])
+                or output.row_count != sum(item['end'] - item['start'] for item in prefix['ranges'])):
+            _fail('Terminal output changed its exact accepted domain, sink or incremental range')
         facts, starts, ends = terminal_members(coordinator, cut, completions, prefix, confirmed=confirmed)
         if not confirmed:
             from demiflow.execution.contracts.terminal_prefix import CONSUMPTION_SCHEMA

@@ -1,5 +1,6 @@
 """Original inputs and gap acceptance; real 11/16 proofs, explicit journal/hold seams."""
 from copy import deepcopy
+import time
 from dataclasses import asdict, replace
 from threading import RLock
 from types import SimpleNamespace as NS
@@ -62,7 +63,7 @@ def bare(physical, store):
     bindings = {}
     journal = NS(source_binding=lambda key: bindings.get(key),
         register_checkpoint_capture=lambda fence, **kw: bindings.setdefault(kw['capture_key'], deepcopy(kw['binding'])))
-    value._action = NS(action_id='action', context=NS(ref=NS(run_id='run'), attempt=1, fence='fence', journal=journal))
+    value._action = NS(action_id='action', context=NS(ref=NS(run_id='run'), attempt=1, fence='fence', journal=journal, deadline=time.time()+60))
     return value, bindings
 
 

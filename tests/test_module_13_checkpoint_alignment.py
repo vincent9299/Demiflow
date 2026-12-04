@@ -9,9 +9,9 @@ from demiflow.execution.checkpoint.commit import CommitCoordinator
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import SourcePosition
 from test_checkpoint_capture_registration import _coordinator, _contribution
-from test_checkpoint_receipt_preflight import receipt_driver
+from test_module_13_native_fixture import receipt_driver
 from test_checkpoint_saved_boundary import saved_boundary
-from test_release_work_authority import _bound_worker
+from test_module_13_native_fixture import _bound_worker
 from test_runtime_v3_artifact_accounting import store_fixture
 from test_runtime_v3_d import make_adapter, SINK_ID
 from test_runtime_v3_w import _checkpoint_manifest
@@ -772,8 +772,15 @@ def _dynamic_chunk_capture_case():
     source = PartitionWork('demiflow.partition_work.v1', compute_whole_work_id(
         'action-1', 0, 'source-stage', 'source-part'), 'source-stage', 'source-part',
         ('b' * 64,), ())
-    stages = (NS(stage_id='source-stage', partitions=('source-part',), occurrences=('d' * 64,)),
-              NS(stage_id=old.stage_id, partitions=(old.partition_id,), occurrences=('e' * 64,)))
+    from test_runtime_v3_d import make_graph, make_physical
+    from test_module_13_input_gap_contracts import FakeStore
+    from demiflow.execution.contracts.dataflow import SourceSplit, SourceSnapshot
+    store=FakeStore();graph=make_graph('action-1',kinds=('source','terminal'))
+    graph=replace(graph,nodes=tuple(replace(node,occurrence_id=occ) for node,occ in
+        zip(graph.nodes,('d'*64,'e'*64))),edges=(),sources=('d'*64,),terminals=('e'*64,))
+    physical=make_physical('action-1',graph,store,plan_revision=0,bounds=make_bounds())
+    stages=(replace(physical.stages[0],stage_id='source-stage',partitions=('source-part',),occurrences=('d'*64,)),
+        replace(physical.stages[0],stage_id=old.stage_id,partitions=(old.partition_id,),occurrences=('e'*64,)))
     cp = policy(occurrences=('d' * 64, 'e' * 64))
     before = frontier()
     request = cut(old, source, chunk_frontiers={cp.domain_id: before})
@@ -797,8 +804,11 @@ def _dynamic_chunk_capture_case():
     coordinator._lock, coordinator._last_image = threading.RLock(), None
     coordinator._action = NS(action_id='action-1', context=NS(ref=NS(run_id='run'),
         attempt=1, fence='fence', journal=NS(register_checkpoint_capture=register)))
-    coordinator._physical = NS(plan_revision=0, stages=stages, chunk_policies={cp.domain_id: cp},
-        splits=(NS(split_id='b' * 64, source_id='d' * 64),), bounds=make_bounds())
+    coordinator._physical = replace(physical,schema='demiflow.physical_dataflow.v7',stages=stages,
+        chunk_policies={cp.domain_id:cp},checkpoint_storage_bytes=65536,
+        sources=(SourceSnapshot('d'*64,'range',{'count':100},True,'seek',None),),
+        splits=(SourceSplit('b'*64,'d'*64,{}, {},None,'local'),))
+    coordinator._store=store
     coordinator._pending = {request.cut_id: pending}
     def admit(value, observed):
         return coordinator.register_capture(request.cut_id, logical_unit=(value.stage_id, value.partition_id),
@@ -839,6 +849,48 @@ def test_chunk_units_freeze_actual_work_and_preserve_terminal_context():
     assert len(attempts) == 3
 
 
+def test_later_gap_receiver_keeps_immutable_native_context_and_original_business_boundary(monkeypatch):
+    """Retry the original native registration with actual v8 frozen gap facts."""
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from test_module_13_input_gap_contracts import gap_fixture
+    c,pending,works,boundary,gap,original,_,_,bindings=gap_fixture(monkeypatch)
+    request=pending.request
+    business={key:value for key,value in pending.captures.items() if value.role=='business'}
+    pending.captures.pop(original.capture_id)
+    bindings.pop(original.capture_id)
+    journal=c._action.context.journal
+    native=journal.register_checkpoint_capture
+    attempts=[];fail=[True]
+    def register_native(fence, **kw):
+        attempts.append(kw['binding'])
+        native(fence,**kw)
+        if fail:
+            fail.pop();raise OSError('original native reply lost')
+    journal.register_checkpoint_capture=register_native
+    current=works['c']
+    def register():
+        return c._register_material_capture(pending,(current.stage_id,current.partition_id),
+            {current.work_id:current},{current.work_id:('later-allocation','later-boot',4)},gap)
+    with pytest.raises(OSError,match='native reply lost'):register()
+    assert original.capture_id not in pending.captures
+    result=register()
+    assert result.request is None and result.work_ids=={current.work_id}
+    assert result.native_binding['cut_id']==request.cut_id
+    assert result.native_binding['works'][0]['assignment_epoch']==4
+    assert thaw_json(result.native_binding)==bindings[result.capture_id]
+    assert register() is result and pending.request is request
+    assert all(pending.captures[key] is value for key,value in business.items())
+    with pytest.raises(TypeError):result.native_binding['gap']['route_epoch']=2
+    changed=thaw_json(gap);changed['start_range']['blocks'][0]['rows']=[[0,1]]
+    with pytest.raises(DataflowError):
+        c._register_material_capture(pending,(current.stage_id,current.partition_id),
+            {current.work_id:current},{current.work_id:('later-allocation','later-boot',4)},changed)
+    pending.local_boundaries[current.work_id]=boundary
+    before=len(attempts)
+    with pytest.raises(DataflowError,match='unfinished frozen downstream'):register()
+    assert len(attempts)==before
+
+
 def test_natural_completion_preserves_earlier_members_of_same_capture(tmp_path, monkeypatch):
     from dataclasses import asdict
     from demiflow.execution.contracts.dataflow import WorkerEvent, WORK_COMPLETION_MEDIA, thaw_json
@@ -849,7 +901,7 @@ def test_natural_completion_preserves_earlier_members_of_same_capture(tmp_path, 
 
     c, pending, old, current, _, before, _, _, _, _ = _dynamic_chunk_capture_case()
     completed = (done(old.chunk), done(current.chunk))
-    c._physical.plan_id = completed[0].plan_id
+    c._physical = replace(c._physical, plan_id=completed[0].plan_id)
     with store_fixture(tmp_path) as (_, store, _):
         c._store = store
         refs, contributions = {}, {}
@@ -929,7 +981,7 @@ def test_active_capture_completion_uses_same_driver_save_and_immutable_registrat
     c, pending, _, current, _, before, admit, bindings, _, _ = _dynamic_chunk_capture_case()
     registration = admit(current, before)
     completed = done(current.chunk)
-    c._physical.plan_id = completed.plan_id
+    c._physical = replace(c._physical, plan_id=completed.plan_id)
     c._action.context.journal.source_binding = bindings.get
     borrowed, calls = object(), []
     def borrow(key):
@@ -1004,7 +1056,7 @@ def test_reliable_source_proof_checks_actual_records_beyond_forest_statistics(fa
     forest = SegmentForest(store, bounds)
     forest.append(ref, rows=1)
     root = forest.seal()
-    cp = policy(occurrences=(source,), source_split_ids=(split.split_id,),
+    cp = policy(occurrences=physical.stages[0].occurrences, source_split_ids=(split.split_id,),
                 max_input_bytes=1 if fault == 'logical_budget' else record.encoded_bytes)
     assert forest.bytes > cp.max_input_bytes  # Reliable representation legitimately grows.
     start = SourceCursor(split.split_id, {'next': 0}, 0, False, None, ())
@@ -1229,7 +1281,7 @@ def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(
     from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields, encode_wire, compute_participant_id
     from demiflow.execution.exchange.local_capture import persist_completion_boundary
     from demiflow.execution.checkpoint.residency import finite_metadata
-    from test_release_work_authority import _bound_worker
+    from test_module_13_native_fixture import _bound_worker
     from test_checkpoint_capture_registration import _coordinator, _membership
     from test_work_completion_contract import completion
     from test_runtime_v3_d import make_adapter, SINK_ID
@@ -1371,6 +1423,28 @@ def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(
                 with pytest.raises(DataflowError, match='exact latest verified ACK'):
                     c.confirmed_source_window_usage(image)
                 assert c.recover(sinks={SINK_ID: sink}) == final_image
+                if storage_bytes is None:
+                    snapshot = history.capture_run_source_recovery(run, bounds=bounds)
+                    assert snapshot.failure is None
+                    store.release_closure(ref, owner='original-natural-producer')
+                    _discard_original_unsubmitted_fixture_worker(service, lease)
+                    c.close()
+                    # Persistent real ACK roles and their shared descriptors
+                    # must remain readable and must not block run recovery.
+                    assert history.assert_run_source_recovery(run, snapshot=snapshot, bounds=bounds) is None
+                    # The original receipt projection is insufficient without
+                    # reading its immutable actual file, including older ACKs.
+                    page = run.journal.native_recovery_material_page(run.fence,
+                        kind='private_artifacts', bounds=bounds)
+                    receipt = next(item for item in page['items'] if item['commit_id'] == image.commit_id)
+                    path = run.directory / receipt['path']
+                    raw = path.read_bytes()
+                    try:
+                        path.write_bytes(b'x' + raw[1:])
+                        with pytest.raises(DataflowError, match='digest differs'):
+                            history.assert_run_source_recovery(run, snapshot=snapshot, bounds=bounds)
+                    finally:
+                        path.write_bytes(raw)
         finally:
             c.close()
     if residency_kind == 'durable':
@@ -1653,10 +1727,17 @@ def test_source_usage_reader_checks_actual_frontier_bytes_and_original_membershi
         ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/json')
         # This unit exercises only the bounded material reader. Candidate-wide
         # local-boundary authentication is covered by the native saved tests.
-        contribution = NS(completion_ref=None, local_boundary_ref=None if fault == 'no_saved_boundary' else ref,
-                          operator_states={identity(['worker-frontier', work.partition_id]): ref},
-                          sources=(SourceCursor(work.source_split_ids[0], {'next': 2}, 2,
-                                                fault not in ('unfinished', 'false_eoi'), None, ()),))
+        from demiflow.execution.contracts.dataflow import CutContribution
+        from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+        from demiflow.execution.contracts.local_boundary import LOCAL_BOUNDARY_MEDIA_V2
+        missing = fault == 'no_saved_boundary'
+        contribution = CutContribution(identity('reader-cut'), compute_participant_id(work.stage_id, work.partition_id),
+            'boot', (SourceCursor(work.source_split_ids[0], {'next': 2}, 2,
+                fault not in ('unfinished', 'false_eoi'), None, ()),),
+            {identity(['worker-frontier', work.partition_id]): ref}, {}, (), (), {}, False,
+            schema='demiflow.dataflow_cut_contribution.v4' if missing else 'demiflow.dataflow_cut_contribution.v5',
+            work_id=work.work_id, allocation_id='allocation', assignment_epoch=3,
+            local_boundary_ref=None if missing else replace(ref, media_type=LOCAL_BOUNDARY_MEDIA_V2))
         if fault in (None, 'unfinished'):
             assert c._material_source_window_usage(work, contribution, ('run', 1, 'fence')) == usage
         else:
@@ -1888,53 +1969,128 @@ def test_active_finite_candidate_proves_actual_saved_seal_without_natural_comple
         assert contribution.operator_states == original
 
 
-def test_later_gap_receiver_keeps_immutable_native_context_and_original_business_boundary():
-    """13 registration at the native acceptance boundary; no fake gap-save proof."""
-    from types import SimpleNamespace as NS
-    from demiflow.execution.contracts.dataflow import WorkerEvent, thaw_json
-    from test_local_boundary_contract import coverage
-    c, pending, old, current, _, before, admit, bindings, attempts, fail = _dynamic_chunk_capture_case()
-    c._physical.exchanges = (NS(edge_id='edge', route_epoch=1,
-        consumer=old.stage_id, producer_partitions=('upstream',), consumer_partitions=(old.partition_id,)),)
-    business = admit(old, before)
-    request = pending.request
-    gap = dict(edge_id='edge', producer_partition='upstream', target_partition=old.partition_id,
-        route_epoch=1, downstream_boundary='9' * 64, start_range=coverage())
-    def register():
-        return c.register_capture(request.cut_id, logical_unit=(current.stage_id, current.partition_id),
-            works={current.work_id: current}, assignments={current.work_id: ('allocation', 'boot', 4)},
-            completed={}, material_only=True, gap_binding=gap)
-    with pytest.raises(DataflowError, match='unfinished frozen downstream'):
-        register()
-    event = WorkerEvent('demiflow.dataflow_event.v4', 'checkpoint_captured', '7' * 64,
-        'run', 1, 'fence', 'allocation', 'boot', 0, 'scope', 1, None,
-        dict(cut_id=request.cut_id, capture_id=business.capture_id, boundary_digest='9' * 64,
-             output_frontier=dict(work_id=old.work_id, outputs=[])), old.work_id, 3)
-    c.observe_captured(event)
-    fail.append(True)
-    with pytest.raises(OSError, match='native reply lost'):
-        register()
-    assert len(pending.captures) == 1
-    result = register()
-    assert result.request is None and result.work_ids == {current.work_id}
-    assert result.native_binding['cut_id'] == request.cut_id
-    assert result.native_binding['works'][0]['assignment_epoch'] == 4
-    assert thaw_json(result.native_binding) == bindings[result.capture_id]
-    assert register() is result
-    assert pending.request is request and current.work_id not in request.work_specs
-    assert pending.captures[business.capture_id] is business
-    with pytest.raises(TypeError):
-        result.native_binding['gap']['route_epoch'] = 2
-    gap['start_range'] = coverage(rows=((0, 2),))
-    with pytest.raises(DataflowError, match='retry changed'):
-        register()
-    gap['start_range'] = coverage()
-    pending.local_boundaries[old.work_id] = object()  # Already issued immutable business boundary.
-    before_attempts = len(attempts)
-    with pytest.raises(DataflowError, match='unfinished frozen downstream'):
-        register()
-    assert len(attempts) == before_attempts
+def test_run_source_entry_snapshot_keeps_unassociated_original_identity_without_material_body(tmp_path):
+    from dataclasses import FrozenInstanceError
+    with _bound_worker(tmp_path) as (store, service, _, _, _, _):
+        old = store.put(iter((b'old source body',)), max_bytes=15, media_type='application/octet-stream')
+        store.retain_closure(old, owner='unassociated-old-driver')
+        run = service._action.context
+        snapshot = history.capture_run_source_recovery(run, bounds=service._bounds)
+        assert snapshot.failure is None
+        assert snapshot.action_ids == (service._action.action_id,)
+        assert (snapshot.run_id, snapshot.attempt, snapshot.fence) == (run.ref.run_id, run.attempt, run.fence)
+        closure_ids = {key for kind, key, _ in snapshot.entries if kind == 'closures'}
+        assert closure_ids
+        assert all(type(digest) is bytes and len(digest) == 32 for _, _, digest in snapshot.entries)
+        assert 'old source body' not in repr(snapshot) and 'root_document' not in repr(snapshot)
+        with pytest.raises(FrozenInstanceError):
+            snapshot.attempt += 1
+        later = store.put(iter((b'new source body',)), max_bytes=15, media_type='application/octet-stream')
+        store.retain_closure(later, owner='new-driver-after-entry')
+        current = history.capture_run_source_recovery(run, bounds=service._bounds)
+        assert closure_ids < {key for kind, key, _ in current.entries if kind == 'closures'}
+        assert closure_ids == {key for kind, key, _ in snapshot.entries if kind == 'closures'}
+        store.release_closure(old, owner='unassociated-old-driver')
+        store.release_closure(later, owner='new-driver-after-entry')
 
+
+@pytest.mark.parametrize('failure', ['missing_table', 'missing_columns', 'memory', 'fence'])
+def test_run_source_snapshot_defers_unknown_inventory_but_never_becomes_empty_proof(tmp_path, monkeypatch, failure):
+    with _bound_worker(tmp_path) as (_, service, _, _, _, _):
+        run = service._action.context
+        original = type(run.journal).native_recovery_material_page
+        def read(journal, fence, **kwargs):
+            if failure == 'fence':
+                raise DataflowError('FENCED', 'original claim changed')
+            if failure == 'memory':
+                raise DataflowError('BUDGET_EXCEEDED', 'native page cannot be admitted')
+            page = original(journal, fence, **kwargs)
+            if kwargs['kind'] == 'closures':
+                return dict(page, available=failure != 'missing_table', missing_columns=('worker_origin',))
+            return page
+        monkeypatch.setattr(type(run.journal), 'native_recovery_material_page', read)
+        if failure == 'fence':
+            with pytest.raises(DataflowError, match='claim changed'):
+                history.capture_run_source_recovery(run, bounds=service._bounds)
+            return
+        snapshot = history.capture_run_source_recovery(run, bounds=service._bounds)
+        assert snapshot.failure is not None
+        expected = 'BUDGET_EXCEEDED' if failure == 'memory' else 'INCOMPATIBLE_HISTORY'
+        with pytest.raises(DataflowError) as error:
+            history._require_source_recovery_snapshot(run, snapshot)
+        assert error.value.code == expected
+        with pytest.raises(DataflowError) as error:
+            history._require_source_recovery_snapshot(run, replace(snapshot, fence='foreign-fence'))
+        assert error.value.code == 'FENCED'
+
+
+def test_run_source_snapshot_reserves_next_native_page_with_cumulative_identity_memory(tmp_path, monkeypatch):
+    with _bound_worker(tmp_path) as (store, service, _, _, _, _):
+        refs = []
+        for index in range(36):
+            ref = store.put(iter((str(index).encode(),)), max_bytes=2, media_type='application/octet-stream')
+            store.retain_closure(ref, owner='entry-old-hold')
+            refs.append(ref)
+        original = type(service._journal).native_recovery_material_page
+        observed = []
+        def read(journal, fence, **kwargs):
+            if kwargs['kind'] == 'closures':
+                observed.append(kwargs['bounds'].max_resident_bytes)
+            return original(journal, fence, **kwargs)
+        monkeypatch.setattr(type(service._journal), 'native_recovery_material_page', read)
+        snapshot = history.capture_run_source_recovery(service._action.context, bounds=service._bounds)
+        assert snapshot.failure is None
+        assert len(observed) > 1 and observed[0] > observed[1]
+        for ref in refs:
+            store.release_closure(ref, owner='entry-old-hold')
+
+
+def test_run_source_assert_rechecks_actual_anonymous_owner_without_rejecting_new_entry_material(tmp_path):
+    with _bound_worker(tmp_path) as (store, service, lease, _, _, _):
+        run, bounds = service._action.context, service._bounds
+        old = store.put(iter((b'original body',)), max_bytes=13, media_type='application/octet-stream')
+        store.retain_closure(old, owner='original-anonymous-driver')
+        snapshot = history.capture_run_source_recovery(run, bounds=bounds)
+        assert snapshot.failure is None
+        # This fixture registered an unsubmitted worker; use the actual 15
+        # staged-grant discard, never a fabricated physical-exit observation.
+        _discard_original_unsubmitted_fixture_worker(service, lease)
+        later = store.put(iter((b'new body',)), max_bytes=8, media_type='application/octet-stream')
+        store.retain_closure(later, owner='created-after-entry')
+        with pytest.raises(DataflowError, match='unresolved closures'):
+            history.assert_run_source_recovery(run, snapshot=snapshot, bounds=bounds)
+        store.release_closure(old, owner='original-anonymous-driver')
+        assert history.assert_run_source_recovery(run, snapshot=snapshot, bounds=bounds) is None
+        assert store.inspect(later)
+        store.release_closure(later, owner='created-after-entry')
+
+
+def test_run_source_assert_does_not_treat_logical_driver_close_as_physical_worker_exit(tmp_path):
+    with _bound_worker(tmp_path) as (_, service, lease, _, _, _):
+        run, bounds = service._action.context, service._bounds
+        snapshot = history.capture_run_source_recovery(run, bounds=bounds)
+        with pytest.raises(DataflowError, match='unresolved workers'):
+            history.assert_run_source_recovery(run, snapshot=snapshot, bounds=bounds)
+        _discard_original_unsubmitted_fixture_worker(service, lease)
+        assert history.assert_run_source_recovery(run, snapshot=snapshot, bounds=bounds) is None
+
+
+@pytest.mark.parametrize('other_action', [False, True])
+def test_run_source_assert_visits_original_unconfirmed_child_of_every_action(tmp_path, other_action):
+    with _bound_worker(tmp_path) as (_, service, lease, _, _, _):
+        run, bounds = service._action.context, service._bounds
+        action = service._action.action_id
+        if other_action:
+            action = 'another-original-action'
+            run.journal.bind_execution_action(run.fence, action, {})
+        run.journal.bind_commit_scope(run.fence, 'original-pending-child', action, {'kind': 'native-write'})
+        fact = run.journal.begin_commit(run.fence, 'original-pending-child', 1,
+            {'position': {'source_id': 'original-child-source', 'next_ordinal': 0}})
+        snapshot = history.capture_run_source_recovery(run, bounds=bounds)
+        _discard_original_unsubmitted_fixture_worker(service, lease)
+        with pytest.raises(DataflowError, match='child scope still has an unconfirmed commit'):
+            history.assert_run_source_recovery(run, snapshot=snapshot, bounds=bounds)
+        assert run.journal.execution_commit(fact['commit_id']) == fact
 
 
 def _discard_original_unsubmitted_fixture_worker(service, lease):
@@ -1944,6 +2100,44 @@ def _discard_original_unsubmitted_fixture_worker(service, lease):
     with service._journal.execution_guard(service._fence) as db:
         RunResourceState._ensure_tables(db)
     service.discard_prepared_worker(lease)
+
+
+def test_run_source_fresh_original_namespace_has_an_actual_empty_inventory(tmp_path):
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.seal.sealed_plans import sealed_read_bounds
+    with RunContext.start(tmp_path / 'run') as run:
+        bounds = sealed_read_bounds()
+        snapshot = history.capture_run_source_recovery(run, bounds=bounds)
+        assert snapshot.failure is None and snapshot.action_ids == () and snapshot.entries == ()
+        assert history.assert_run_source_recovery(run, snapshot=snapshot, bounds=bounds) is None
+
+
+def test_run_source_unconfirmed_private_state_requires_actual_cleanup(tmp_path):
+    from demiflow.execution.storage.state_artifacts import StateArtifacts
+    with _bound_worker(tmp_path) as (_, service, lease, _, _, _):
+        run, bounds = service._action.context, service._bounds
+        ref = StateArtifacts(run).put('unconfirmed-original-state', {'progress': 7})
+        snapshot = history.capture_run_source_recovery(run, bounds=bounds)
+        _discard_original_unsubmitted_fixture_worker(service, lease)
+        with pytest.raises(DataflowError, match='unresolved private_artifacts'):
+            history.assert_run_source_recovery(run, snapshot=snapshot, bounds=bounds)
+        assert run.journal.clean_orphans(run.fence) >= 1
+        assert not (run.directory / ref['path']).exists()
+        assert history.assert_run_source_recovery(run, snapshot=snapshot, bounds=bounds) is None
+
+
+def test_run_source_worker_origin_is_fixed_but_logical_cleanup_is_mutable(tmp_path):
+    import json
+    with _bound_worker(tmp_path) as (_, service, _, _, _, _):
+        run, bounds = service._action.context, service._bounds
+        page = run.journal.native_recovery_material_page(run.fence, kind='workers', bounds=bounds)
+        row, = page['items']
+        original = history._source_recovery_identity('workers', row, bounds)
+        worker = json.loads(row['document'])
+        worker.update(work_id=None, assignment_epoch=None, business_enabled=False)
+        assert history._source_recovery_identity('workers', dict(row, document=json.dumps(worker)), bounds) == original
+        worker['boot_id'] = 'different-physical-birth'
+        assert history._source_recovery_identity('workers', dict(row, document=json.dumps(worker)), bounds) != original
 
 
 def test_stop_observation_is_atomic_fenced_and_distinct_from_true_eof(tmp_path):
@@ -2061,7 +2255,7 @@ def test_training_publication_is_verified_before_materialization_effects(tmp_pat
     from demiflow.execution.contracts.dataflow import RecoveryImage
     from demiflow.execution.contracts.recovery_contract import document
     from demiflow.execution.outputs.manifests import PUBLICATION_MEDIA, PUBLICATION_SCHEMA
-    from test_output_combine_v4 import blocks, add, prepared, whole, combine
+    from test_module_13_native_fixture import blocks, add, prepared, whole, combine
     from test_work_completion_contract import completion, cut_for
     with store_fixture(tmp_path / 'input') as (_, store, port):
         bounds = port._bounds
@@ -2108,7 +2302,7 @@ def test_training_publication_materializes_once_under_its_original_native_scope(
     from demiflow.execution.contracts.recovery_contract import document
     from demiflow.execution.outputs.manifests import PUBLICATION_MEDIA, PUBLICATION_SCHEMA
     from demiflow.execution.outputs.lance_sink import LanceSink
-    from test_output_combine_v4 import blocks, add, prepared, whole, combine
+    from test_module_13_native_fixture import blocks, add, prepared, whole, combine
     from test_work_completion_contract import completion, cut_for
     with store_fixture(tmp_path) as (run, store, port):
         bounds = port._bounds

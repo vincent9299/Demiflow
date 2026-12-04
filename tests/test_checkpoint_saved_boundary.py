@@ -11,7 +11,7 @@ from demiflow.execution.contracts.dataflow_codec import artifact_reference_field
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 from test_checkpoint_capture_registration import _coordinator, _contribution, _membership
-from test_release_work_authority import _bound_worker
+from test_module_13_native_fixture import _bound_worker
 from test_runtime_v3_d import make_record, make_adapter, SINK_ID
 
 
@@ -110,7 +110,7 @@ def test_original_ack_and_recovery_recheck_saved_boundary_and_terminal_manifest(
         sink = make_adapter(service._action, coordinator._physical, store)
         with pytest.raises(DataflowError, match='original confirmed boundary'):
             coordinator.confirmed_prefix(None, value.work_id)
-        from test_checkpoint_receipt_preflight import receipt_driver
+        from test_module_13_native_fixture import receipt_driver
         driver = receipt_driver(coordinator, registration, value)
         image = coordinator.commit(value.cut_id, sinks={SINK_ID: sink},
                                    preflight_receipts=driver._preflight_publication_receipts)

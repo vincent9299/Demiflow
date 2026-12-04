@@ -15,7 +15,7 @@ from demiflow.execution.contracts.local_boundary import (
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.storage.staging import StagingLease, staging_paths
-from test_release_work_authority import _bound_worker, _completion_ref, _close_business, _release
+from test_module_13_native_fixture import _bound_worker, _completion_ref, _close_business, _release
 
 
 def _root(service, work, *, size=1024, suffix='first', extra_units=()):
@@ -229,7 +229,7 @@ def test_two_captures_cannot_borrow_the_same_remaining_p(tmp_path):
     with _bound_worker(tmp_path) as (parent, service, lease, work, client, _):
         from demiflow.execution.contracts.dataflow import PartitionWork
         from demiflow.execution.worker.runtime import WorkerJournalClient
-        from test_release_work_authority import _Loopback
+        from test_module_13_native_fixture import _Loopback
         journal, fence, bounds = service._journal, service._fence, service._bounds
         other_work = PartitionWork('demiflow.partition_work.v1', identity('other work'), work.stage_id, 'p2', (), ())
         other_lease = replace(lease, allocation_id='allocation-2', boot_id='boot-2', partition_ids=('p2',))
@@ -588,10 +588,10 @@ def test_additive_cut_index_preserves_native_batch_membership_writer(tmp_path):
     from demiflow.execution.kernels.batch_membership import NativeBatchMembership
     from test_runtime_v3_d import make_record
     def configure(service):
-        service._batch_nodes = {'occurrence': {'max_batch': 2, 'partitions': ('partition-1',)}}
-    with _bound_worker(tmp_path, configure=configure) as (parent, service, _, work, client, store):
+        service._batch_nodes = {identity('occurrence'): {'max_batch': 2, 'partitions': ('partition-1',)}}
+    with _bound_worker(tmp_path, configure=configure, occurrence=identity('occurrence')) as (parent, service, _, work, client, store):
         membership = NativeBatchMembership(SimpleNamespace(journal=client, store=store, bounds=parent._bounds,
-            assignment=SimpleNamespace(action_id=service._action.action_id)), 'occurrence', work.partition_id)
+            assignment=SimpleNamespace(action_id=service._action.action_id), work=work, assignment_epoch=3), identity('occurrence'), work.partition_id)
         record = make_record(0, {'original': 1}, parent._bounds)
         membership.bind(0, (record,))
         assert membership.expected(0) == [[record.record_id, hashlib.sha256(encode_document(record, parent._bounds)).hexdigest()]]
