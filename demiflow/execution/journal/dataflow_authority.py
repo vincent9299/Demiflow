@@ -547,6 +547,12 @@ class DriverJournalService:
                 old = json.loads(previous[1]) if previous is not None else None
                 if old is not None and any(binding[key] != old[key] for key in ('action_id', 'boot_id', 'fence')):
                     raise DataflowError('FENCED', 'Registration changed the original worker birth')
+                if old is not None and 'restore_index' in old:
+                    binding['restore_index'] = old['restore_index']
+                    closed = old.get('restore_index_closed', False) or not program_loading
+                    if program_loading and closed:
+                        raise DataflowError('FENCED', 'Retired restore loading purpose cannot reopen')
+                    binding['restore_index_closed'] = closed
                 last = old.get('last_released') if old is not None else None
                 if last is not None:
                     binding['last_released'] = last
@@ -572,6 +578,12 @@ class DriverJournalService:
             self._leases[lease.allocation_id] = lease
             self._worker_occurrences[(lease.allocation_id, lease.boot_id)] = occurrences
             self._admitted = True
+
+    def bind_worker_restore_index(self, lease, *, coordinator, image, image_ref, restore_refs, index_ref):
+        """Bind only 13's verified projection to this original loading worker."""
+        from .restore_index_authority import bind
+        return bind(self, lease, coordinator=coordinator, image=image, image_ref=image_ref,
+                    restore_refs=restore_refs, index_ref=index_ref)
 
     def release_work(self, lease, *, work_id, assignment_epoch, completion_ref,
                      completion=None, released_event=None) -> None:
@@ -680,6 +692,9 @@ class DriverJournalService:
         from contextlib import nullcontext
         # db is only borrowed from this journal's _execution_read below.
         with self._journal._connection() if db is None else nullcontext(db) as db:
+            from .recovery_read_budget import preflight
+            preflight(db, [('SELECT document AS value FROM runtime_worker_bindings WHERE allocation_id=?',
+                           (allocation_id,))], bounds=self._bounds, maximum=4096, max_documents=1)
             row = db.execute('SELECT revision,document FROM runtime_worker_bindings WHERE allocation_id=?',
                              (allocation_id,)).fetchone()
         return {**json.loads(row[1]), 'revision': row[0]} if row is not None else None
@@ -1322,7 +1337,8 @@ class DriverJournalService:
         if (lease is None or lease.boot_id != event.boot_id
                 or (not cleanup and lease.expires_at_ms <= _now_ms())):
             raise DataflowError('FENCED', 'Command has no live worker authority')
-        if event.kind == 'artifact' and payload.get('checkpoint_id') is not None:
+        if (event.kind == 'artifact' and payload.get('checkpoint_id') is not None
+                or event.kind == 'check_grant' and payload):
             # All preliminary facts belong to one original journal snapshot.
             # Neither successful admission nor this read lock grants a write;
             # the actual staging mutation independently rechecks its purpose.
@@ -1349,9 +1365,14 @@ class DriverJournalService:
                     return lease, binding
                 raise DataflowError('FENCED', 'Physical program loading cannot admit this artifact command')
             if event.kind == 'check_grant':
+                if payload:
+                    from .restore_index_authority import authorize
+                    authorize(self, event, payload, binding, db)
                 return lease, binding
             raise DataflowError('FENCED', 'Worker business journal command requires its original assigned work')
         current = (binding['work_id'], binding['assignment_epoch'])
+        if event.kind == 'check_grant' and ('purpose' in payload or 'restore_index' in payload):
+            raise DataflowError('FENCED', 'Business work cannot reuse a physical restore loading purpose')
         source = (event.work_id, event.assignment_epoch)
         capture = event.kind == 'artifact' and payload.get('checkpoint_id') is not None
         if capture:

@@ -80,12 +80,12 @@ def page(service,journal,**kwargs):
 
 def test_noquota_intent_birth_exact_retry_and_immutable_paginated_inventory(original):
     service,journal,work,verified=original
-    assert page(service,journal)==dict(members=(),next_cursor=None,total_count=0,coverage='complete_v3')
+    assert page(service,journal)['total_count']==0 and page(service,journal)['coverage']=='complete_v3'
     assert intent(service,work)==intent(service,work)=={'intent_id':'child-1'}
     first=born(service,work); assert born(service,work)==first
     assert first['request_binding'] is None and first['sender_id'] is not None
     part=page(service,journal,limit=1)
-    assert part['total_count']==1 and part['members'][0]['state']=='born'
+    assert part['total_count']==1 and part['members'][0]['birth'] is not None
     with pytest.raises(TypeError):part['members'][0]['state']='intent'
     assert page(service,journal,after=part['next_cursor'])['next_cursor'] is None
     assert len(verified)==2
@@ -95,8 +95,9 @@ def test_noquota_intent_birth_exact_retry_and_immutable_paginated_inventory(orig
 
 def test_inventory_mutation_invalidates_cursor_and_missing_member_rejects(original):
     service,journal,work,_=original
-    intent(service,work);cursor=page(service,journal)['next_cursor']
-    intent(service,work,'child-2')
+    intent(service,work);intent(service,work,'child-2')
+    cursor=page(service,journal,limit=1)['next_cursor']
+    intent(service,work,'child-3')
     with pytest.raises(DataflowError,match='revision'):page(service,journal,after=cursor)
     with journal.execution_guard('fence') as db:
         db.execute('DELETE FROM runtime_sources WHERE action_id=?',(facts.member_key('a','boot-a','child-1'),))
@@ -109,7 +110,7 @@ def test_unknown_physical_birth_preserves_intent_and_cannot_change_birth(origina
     with monkeypatch.context() as patch:
         patch.setattr(lifecycle,'_verify',lambda *a,**k:(_ for _ in ()).throw(DataflowError('UNKNOWN_EFFECT','unreachable')))
         with pytest.raises(DataflowError,match='unreachable'):born(service,work)
-    assert page(service,journal)['members'][0]['state']=='intent'
+    assert page(service,journal)['members'][0]['birth'] is None
     born(service,work)
     changed=replace(birth_value(),unit={'device':1,'inode':3})
     raw=contract.encode_child_process_fact(changed,bounds=service._bounds)
@@ -128,7 +129,8 @@ def test_pending_birth_can_retire_only_after_actual_subtree_proof(original):
     service.stop_model_admission('cancelled')
     service.child_process_retired(cleanup,intent_id='child-1',exit_proof=proof)
     service.child_process_retired(cleanup,intent_id='child-1',exit_proof=proof)
-    member=page(service,journal)['members'][0]
+    with journal._connection() as db:
+        _,member=facts.read_member(db,cleanup,'child-1',service._bounds)
     assert member['state']=='retired' and member['birth'] is None and member['sender_id'] is None
     assert len(verified)==1 and verified[0]['birth'] is None
     with pytest.raises(DataflowError):born(service,work)
@@ -251,6 +253,12 @@ def test_actual_m08_guardian_birth_ack_and_subtree_exit_use_original_m15(origina
     _save(unit.directory(SCOPE,'a')/'process.json',dict(identity=identity))
     with journal.execution_guard('fence') as db:
         db.execute('ALTER TABLE resource_allocations ADD COLUMN spec_hash TEXT')
+        # The physical provider consumes the complete original allocation row,
+        # not a reconstructed observation. These are the original host columns.
+        for name, default in [('spec', "'{}'"), ('effective', "'{}'"), ('deadline_ms', '1'),
+                              ('terminal', '0'), ('desired', "'RUNNING'"),
+                              ('observation_revision', '1'), ('observed_at_ms', '1')]:
+            db.execute('ALTER TABLE resource_allocations ADD COLUMN '+name+' DEFAULT '+default)
         db.execute("UPDATE resource_allocations SET spec_hash=?,document=json_set(document,'$.provider_uid',?)",
                    ('b'*64,'local-'+spec_hash(identity)[:32]))
     host=WorkerHostRef('local',None,('run',1,'fence','a'*64),SimpleNamespace())
@@ -270,7 +278,7 @@ def test_actual_m08_guardian_birth_ack_and_subtree_exit_use_original_m15(origina
             raw=contract.encode_child_process_fact(birth,bounds=service._bounds)
             reply=service.child_process_birth(event(service,work,'child_process_birth',intent_id,birth=raw),
                                                intent_id=intent_id,birth=birth)
-            assert page(service,journal)['members'][0]['state']=='born'
+            assert page(service,journal)['members'][0]['birth'] is not None
             return reply
         def child_process_retired(self,*,intent_id,exit_proof):
             raw=contract.encode_child_process_fact(exit_proof,bounds=service._bounds)
@@ -300,8 +308,37 @@ def test_actual_m08_guardian_birth_ack_and_subtree_exit_use_original_m15(origina
             assert await handle.wait(deadline=time.monotonic()+3)==0
         finally:
             await control.close(handle,shutdown_timeout_s=2)
-        assert marker.exists() and page(service,journal)['members'][0]['state']=='retired'
+        assert marker.exists() and page(service,journal)['members'][0]['exit_proof'] is not None
         assert holds==dict(files=0,memory=0)
     with allocation_unit(fd):
         try: asyncio.run(execute())
         finally: os.close(fd)
+
+
+def test_nonzero_global_inventory_matches_all_allocation_counts_in_same_snapshot(original):
+    service,journal,work,_=original
+    intent(service,work);intent(service,work,'child-2')
+    with journal.execution_guard('fence') as db:
+        origin=json.loads(db.execute('SELECT document FROM runtime_sources WHERE action_id=?',(facts.ORIGIN,)).fetchone()[0])
+        assert facts.complete_inventory_count(db,origin,bounds=service._bounds,check_deadline=lambda:None)==2
+        assert not facts.zero_inventory(db,origin,bounds=service._bounds,check_deadline=lambda:None)
+        db.execute("UPDATE runtime_sources SET document=json_set(document,'$.total_count',1) WHERE action_id=?",
+                   (facts.coverage_key('a'),))
+        assert facts.complete_inventory_count(db,origin,bounds=service._bounds,check_deadline=lambda:None) is None
+
+
+def test_m16_closed_pages_are_canonical_complete_and_share_one_revision(original):
+    from demiflow.resources.contracts import validate_child_process_page
+    service,journal,work,_=original
+    for name in ('z-last','a-first','m-middle'):intent(service,work,name)
+    after=None;members=[];revision=None
+    while True:
+        value=page(service,journal,after=after,limit=1)
+        assert validate_child_process_page(value,allocation_id='a',after=after,limit=1,bounds=service._bounds)==value
+        if revision is None:revision=value['inventory_revision']
+        assert value['inventory_revision']==revision
+        members.extend(item['intent_id'] for item in value['members'])
+        after=value['next_cursor']
+        if after is None:break
+    assert members==['a-first','m-middle','z-last']
+    assert value['members'] and value['total_count']==len(members)

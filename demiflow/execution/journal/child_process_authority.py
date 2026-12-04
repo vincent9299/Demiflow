@@ -47,10 +47,7 @@ def _verify(service,event,intent_id,*,birth=None,exit_proof=None):
     verify=getattr(configuration,'verify_child_process_fact',None)
     if verify is None:
         raise DataflowError('UNSUPPORTED_CAPABILITY','Original host child-fact verifier is unavailable')
-    observation=RunResourceState(service._journal).read_allocation(event.scope_id,event.allocation_id)
-    if observation is None:
-        raise DataflowError('FENCED','Child fact has no original physical allocation')
-    allocation=dict(scope_id=event.scope_id,allocation_id=event.allocation_id,document=observation)
+    allocation=RunResourceState(service._journal).read_cleanup_allocation(event.scope_id,event.allocation_id)
     run=service._action.context
     deadline=min(time.monotonic()+service._bounds.timeout_ms/1000,
                  run.started+run.limits['timeout_s'],time.monotonic()+run.deadline-time.time())

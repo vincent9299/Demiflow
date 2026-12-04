@@ -23,6 +23,8 @@ def _migrate(db):
         db.execute('ALTER TABLE runtime_sources ADD COLUMN child_allocation_id TEXT')
     db.execute('CREATE INDEX IF NOT EXISTS child_process_inventory ON runtime_sources(child_allocation_id,action_id) '
                'WHERE child_allocation_id IS NOT NULL')
+    db.execute("CREATE INDEX IF NOT EXISTS child_process_intent_order ON runtime_sources"
+               "(child_allocation_id,json_extract(document,'$.intent_id')) WHERE child_allocation_id IS NOT NULL")
 
 
 def coverage_key(allocation_id):
@@ -127,17 +129,27 @@ def save_member(db, key, value, bounds):
 
 
 def page(journal, fence, *, allocation_id, after=None, limit=32, bounds):
+    """Project the original facts into 16's closed, revision-bound inventory."""
+    from demiflow.resources.contracts import validate_child_process_page
+    from demiflow.execution.contracts.record_codec import admit_workspace
     if type(bounds) is not Bounds or type(limit) is not int or not 1<=limit<=32:
         raise DataflowError('INVALID_CONTRACT','Child inventory requires original bounds and page limit')
     identifier(allocation_id)
+    limit=min(limit,bounds.max_pending_events)
     with journal._execution_read(fence) as db:
         journal._check_maintenance_deadline()
         has_column = any(row[1]=='child_allocation_id' for row in db.execute('PRAGMA table_info(runtime_sources)'))
         coverage = _read(db,coverage_key(allocation_id),bounds)
         if coverage is None:
+            if has_column and db.execute('SELECT 1 FROM runtime_sources WHERE child_allocation_id=? LIMIT 1',
+                                         (allocation_id,)).fetchone():
+                raise DataflowError('FENCED','Child members lost their original inventory coverage')
             if after is not None:
                 raise DataflowError('FENCED','Child inventory cursor has no original coverage')
-            return MappingProxyType(dict(members=(),next_cursor=None,total_count=0,coverage='legacy_unknown'))
+            value=dict(schema='demiflow.child_process_page.v1',allocation_id=allocation_id,
+                inventory_revision=identity(['legacy-child-inventory',allocation_id]),
+                members=[],next_cursor=None,total_count=0,coverage='legacy_unknown')
+            return validate_child_process_page(value,allocation_id=allocation_id,limit=limit,bounds=bounds)
         original_run = db.execute("SELECT json_extract(document,'$.run_id') FROM runtime_identity").fetchone()[0]
         if (coverage.get('schema')!=COVERAGE or coverage.get('allocation_id')!=allocation_id
                 or coverage.get('run_id')!=original_run
@@ -145,24 +157,39 @@ def page(journal, fence, *, allocation_id, after=None, limit=32, bounds):
                 or type(coverage.get('total_count')) is not int or coverage['total_count']<0
                 or type(coverage.get('revision')) is not int or coverage['revision']<0):
             raise DataflowError('FENCED','Child inventory lost its original bounded coverage')
-        cursor = ''
-        if after is not None:
-            if (type(after) is not tuple or len(after)!=3 or after[:2]!=(allocation_id,coverage['revision'])
-                    or type(after[2]) is not str or not after[2].startswith('child-process-origin-') or len(after[2])!=85):
-                raise DataflowError('FENCED','Child cursor changed allocation or original inventory revision')
-            cursor=after[2]
         count = db.execute('SELECT count(*) FROM runtime_sources WHERE child_allocation_id=?',(allocation_id,)).fetchone()[0]
         if count!=coverage['total_count']:
             raise DataflowError('FENCED','Child inventory count is incomplete')
         maximum = db.execute("SELECT json_extract(document,'$.limits.max_artifacts') FROM runtime_identity").fetchone()[0]
         if count>maximum:
             raise DataflowError('BUDGET_EXCEEDED','Child inventory exceeds its original lifetime bound')
-        query = ('SELECT document AS value FROM runtime_sources WHERE child_allocation_id=? AND action_id>? '
-                 'ORDER BY action_id LIMIT ?')
+        revision=identity(coverage); cursor='';offset=0
+        if after is not None:
+            from collections.abc import Mapping
+            fields={'schema','allocation_id','inventory_revision','offset','total_count','coverage','last_intent_id'}
+            if (not isinstance(after,Mapping) or set(after)!=fields
+                    or after['schema']!='demiflow.child_process_cursor.v1'
+                    or (after['allocation_id'],after['inventory_revision'],after['total_count'],after['coverage']) !=
+                        (allocation_id,revision,count,coverage['coverage'])
+                    or type(after['offset']) is not int or not 0<after['offset']<count):
+                raise DataflowError('FENCED','Child cursor changed allocation or original inventory revision')
+            cursor=identifier(after['last_intent_id']);offset=after['offset']
+            preceding=db.execute("SELECT count(*),substr(max(json_extract(document,'$.intent_id')),1,129) "
+                "FROM runtime_sources WHERE child_allocation_id=? AND json_extract(document,'$.intent_id')<=?",
+                (allocation_id,cursor)).fetchone()
+            if preceding!=(offset,cursor):
+                raise DataflowError('FENCED','Child cursor changed its original position')
+        # Old v3 rows can be read without a schema write. Bound SQLite's fallback
+        # key sort too; new registrations install the original expression index.
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='child_process_intent_order'").fetchone():
+            admit_workspace(1024*count,bounds)
+        order="json_extract(document,'$.intent_id')"
+        query = ('SELECT document AS value FROM runtime_sources WHERE child_allocation_id=? AND '+order+'>? '
+                 'ORDER BY '+order+' LIMIT ?')
         args=(allocation_id,cursor,limit)
         preflight(db,[(query,args)],bounds=bounds,maximum=bounds.max_control_bytes,max_documents=limit)
-        rows=db.execute('SELECT action_id,document FROM runtime_sources WHERE child_allocation_id=? AND action_id>? '
-                        'ORDER BY action_id LIMIT ?',args).fetchall()
+        rows=db.execute('SELECT action_id,document FROM runtime_sources WHERE child_allocation_id=? AND '+order+'>? '
+                        'ORDER BY '+order+' LIMIT ?',args).fetchall()
         members=[]
         for key,raw in rows:
             value=json.loads(raw)
@@ -173,10 +200,17 @@ def page(journal, fence, *, allocation_id, after=None, limit=32, bounds):
             if any(value.get(name)!=coverage.get(name) for name in ('run_id','attempt','fence','action_id','allocation_id','boot_id')):
                 raise DataflowError('FENCED','Child member differs from original coverage owner')
             _validate_member(value,bounds)
-            members.append(value)
+            members.append(dict(intent_id=value['intent_id'],occurrence_id=value['occurrence_id'],
+                owner={name:value[name] for name in ('run_id','attempt','fence','scope_id','allocation_id','boot_id')},
+                birth=value['birth'],exit_proof=value['exit_proof']))
+        following=offset+len(members)
+        next_cursor=(dict(schema='demiflow.child_process_cursor.v1',allocation_id=allocation_id,
+            inventory_revision=revision,offset=following,total_count=count,coverage=coverage['coverage'],
+            last_intent_id=members[-1]['intent_id']) if members and following<count else None)
+        result=dict(schema='demiflow.child_process_page.v1',allocation_id=allocation_id,inventory_revision=revision,
+                    members=members,next_cursor=next_cursor,total_count=count,coverage=coverage['coverage'])
         journal._check_maintenance_deadline()
-        return _freeze(dict(members=members,next_cursor=(allocation_id,coverage['revision'],rows[-1][0]) if rows else None,
-                                 total_count=count,coverage=coverage['coverage']))
+        return validate_child_process_page(result,allocation_id=allocation_id,after=after,limit=limit,bounds=bounds)
 
 
 def binding_for_sender(journal, fence, binding, *, bounds):
@@ -202,30 +236,41 @@ def binding_for_sender(journal, fence, binding, *, bounds):
         return current
 
 
-def zero_inventory(db, origin, *, bounds, check_deadline):
-    """Prove complete original zero, including per-allocation/global counts.
-
-    Nonzero or historical inventories need 08's verified whole-unit projection;
-    this predicate must never upgrade them from a cleanup flag alone.
-    """
-    if origin.get('schema')!=VERSION or not origin.get('complete') or origin['children']!=0:
-        return False
+def complete_inventory_count(db, origin, *, bounds, check_deadline):
+    """Reconcile all original allocation/member counts in this one snapshot."""
+    if origin.get('schema')!=VERSION or not origin.get('complete'):
+        return None
     has_column=any(row[1]=='child_allocation_id' for row in db.execute('PRAGMA table_info(runtime_sources)'))
-    if has_column and db.execute('SELECT count(*) FROM runtime_sources WHERE child_allocation_id IS NOT NULL').fetchone()[0]!=0:
-        return False
-    after=''
+    physical_count=(db.execute('SELECT count(*) FROM runtime_sources WHERE child_allocation_id IS NOT NULL').fetchone()[0]
+                    if has_column else 0)
+    if physical_count!=origin['children']:
+        return None
+    after='';total=0
     while True:
         check_deadline()
         row=db.execute("SELECT action_id FROM runtime_sources WHERE action_id LIKE 'child-process-coverage-%' "
                        'AND action_id>? ORDER BY action_id LIMIT 1',(after,)).fetchone()
         if row is None:
-            return True
+            return total if total==origin['children'] else None
         after=row[0]
         value=_read(db,after,bounds)
+        count=value.get('total_count')
         if (value.get('schema')!=COVERAGE or value.get('run_id')!=origin['run_id']
-                or value.get('coverage')!='complete_v3' or value.get('total_count')!=0
+                or value.get('coverage')!='complete_v3' or type(count) is not int or count<0
                 or after!=coverage_key(value.get('allocation_id'))):
-            return False
+            return None
+        actual=(db.execute('SELECT count(*) FROM runtime_sources WHERE child_allocation_id=?',
+                           (value['allocation_id'],)).fetchone()[0] if has_column else 0)
+        if actual!=count:
+            return None
+        total+=count
+        if total>origin['children']:
+            return None
+
+
+def zero_inventory(db, origin, *, bounds, check_deadline):
+    """Only a complete zero can use parent-only exit; others still need 08 proof."""
+    return complete_inventory_count(db,origin,bounds=bounds,check_deadline=check_deadline)==0
 
 
 def zero_allocation(db, value, *, bounds):

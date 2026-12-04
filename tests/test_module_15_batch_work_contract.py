@@ -55,3 +55,57 @@ def test_original_v1_members_remain_readable_but_cannot_bind_new_work(tmp_path):
         assert tuple(map(tuple,result.value))==tuple(map(tuple,members))
         with pytest.raises(DataflowError):
             batch_membership_request(service,command,{**value,'members':members},partition_id='p',work_id=identity('work'))
+
+
+def test_actual_m09_membership_through_authenticated_m15_worker_dispatch(tmp_path):
+    from dataclasses import asdict
+    import time
+    from demiflow.execution.contracts.dataflow import WorkerLease, PartitionWork, WorkerEvent, NativeJournalReply, thaw_json
+    from demiflow.execution.contracts.dataflow_codec import worker_rpc_id
+    from demiflow.execution.journal.dataflow_authority import DriverJournalService
+    from demiflow.execution.kernels.batch_membership import NativeBatchMembership, member
+    from test_runtime_v3_k import rec
+    with stored(tmp_path) as (journal,store,bounds):
+        context=Value(journal=journal,fence='fence',attempt=1,ref=Value(run_id='run'),
+                      limits=journal.recovery_identity()['limits'])
+        service=DriverJournalService(Value(context=context,action_id='action'),store=store,bounds=bounds)
+        node=identity('original-node')
+        service._batch_nodes={node:{'partitions':('p',),'max_batch':4}}
+        commands=[]
+        def worker(name,work_name,epoch):
+            lease=WorkerLease(name,'boot-'+name,'stage',('p',),'host','endpoint',
+                ArtifactRef('a'*64,0,'store','grant','application/json'),int(time.time()*1000)+60000)
+            work=PartitionWork('demiflow.partition_work.v1',identity(work_name),'stage','p',(),())
+            service.register_worker(lease,(node,),work=work,assignment_epoch=epoch)
+            def send(command):
+                commands.append(command)
+                payload=dict(operation_id=command.operation_id,operation=command.operation,
+                    action_id=command.action_id,node_id=command.node_id,request_key=command.request_key,
+                    request_ref=asdict(command.request_ref),value_ref=None,reservation=None,options=thaw_json(command.options))
+                op=worker_rpc_id(run_id='run',action_id='action',attempt=1,fence='fence',allocation_id=name,
+                    boot_id=lease.boot_id,work_id=work.work_id,assignment_epoch=epoch,kind='native_request',payload=payload)
+                event=WorkerEvent('demiflow.dataflow_event.v4','native_request',op,'run',1,'fence',name,
+                    lease.boot_id,0,'scope',1,None,payload,work.work_id,epoch)
+                response=service.dispatch(event)
+                if response.status!='ok':raise DataflowError(response.error_code,str(response.payload))
+                reply=thaw_json(response.payload)
+                return NativeJournalReply(reply['operation_id'],reply['value'],None)
+            value=Value(work=work,assignment_epoch=epoch,assignment=Value(action_id='action'),
+                bounds=bounds,store=store,journal=Value(native_request=send))
+            return NativeBatchMembership(value,node,'p'),send
+        try:
+            first,send_first=worker('one','work1',1)
+            other,send_other=worker('two','work2',1)
+            retry,_=worker('retry','work1',8)
+            a,b=rec({'value':1}),rec({'value':2})
+            first.bind(0,(a,)); original_command=commands[-1]
+            assert retry.expected(0)==[member(a,bounds)]
+            with pytest.raises(DataflowError,match='authenticated stable work'):
+                send_other(original_command)
+            assert other.expected(0) is None
+            other.bind(0,(b,))
+            assert first.expected(0)==[member(a,bounds)]
+            assert other.expected(0)==[member(b,bounds)]
+            with journal._connection() as db:
+                assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='native_batch_count'").fetchone()==(2,)
+        finally:service.close(deadline_ms=1000)
