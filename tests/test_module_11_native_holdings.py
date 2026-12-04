@@ -66,6 +66,7 @@ def test_actual_frame_workspace_retires_short_query_pin_before_last_owner_exit(b
     a,b=pair(bounds,shared=True)
     workspace=FrameWorkspace(bounds.max_resident_bytes,lambda _:None)
     workspace.register_native_owner('original-peer',bounds=bounds)
+    b.bind_native_accounting(lambda owner,snapshot: workspace.update_native_holdings('original-peer',snapshot),bounds=bounds)
     row=record({'array':np.arange(1024)})
     locator=a.put((row,),format='records',row_count=1,encoded_bytes=row.encoded_bytes,
         carriers=('local_channel',),deadline_ms=500)
@@ -76,7 +77,8 @@ def test_actual_frame_workspace_retires_short_query_pin_before_last_owner_exit(b
         borrowed.close();gc.collect()
         exited = b.drain_releases()
         if exited:
-            workspace.update_native_holdings('original-peer',b.native_holdings(bounds=bounds))
+            # The public DTO itself has ordinary query cost until it exits.
+            # The original callback/pump reports the actual empty projection.
             workspace.retire_native_owner('original-peer')
     finally:
         borrowed.close()
@@ -104,7 +106,9 @@ def test_bound_account_observes_additions_before_exposure_and_real_last_exit(bou
     capture=root.retain();root.close();gc.collect()
     assert b.drain_releases()==0 and meter.native_bytes>published
     capture.close();gc.collect()
-    assert b.drain_releases()==1 and meter.native_bytes==published
+    assert b.drain_releases()==1
+    a.drain_releases()  # Producer wake reports its physically released reader.
+    assert meter.native_bytes==published
     a.release(locator['key'])
     assert meter.native_bytes==empty
     a.close();b.close()
@@ -141,8 +145,13 @@ def test_account_refusal_never_exposes_body_and_failed_removal_retries(bounds):
     refused[0]=True
     with pytest.raises(DataflowError,match='notification lost'):
         a.release(locator['key'])
-    assert not a.native_holdings(bounds=bounds).holdings
+    # Q3 now admits the new query shell too: a refused account cannot
+    # expose that new holding even after the actual body has been released.
+    assert a.retained_bytes == 0
+    with pytest.raises(DataflowError,match='notification lost'):
+        a.native_holdings(bounds=bounds)
     refused[0]=False
+    assert not a.native_holdings(bounds=bounds).holdings
     a.release(locator['key'])
     assert updates[-1][1]==0 and updates[-1][0]>updates[-2][0]
     a.close();b.close()
@@ -176,24 +185,39 @@ def test_output_seal_pins_generation_and_failed_account_retry(bounds):
 
 def test_real_frame_workspace_one_byte_short_rejects_before_publication(bounds):
     from functools import partial
-    from demiflow.execution.contracts.buffer_layout import buffer_block_holding_facts
     from demiflow.execution.worker.frame_workspace import FrameWorkspace
     row=record({'array':np.arange(1024)})
-    facts=buffer_block_holding_facts(describe_buffer_block((row,),bounds=bounds))
-    assert len(facts.parent_spans)==1
-    # Original09 index: owner+hold+block shells (3*512), one span (256),
-    # plus its bounded proposal workspace (256+3*128). No budget is raised.
-    required=facts.body_charge+facts.layout_bytes+3*512+256+256+3*128
-    meter=FrameWorkspace(required-1,lambda _:None)
-    a,b=pair(bounds,shared=True)
-    a.bind_native_accounting(partial(meter.account_native,bounds=bounds),bounds=bounds)
-    before=meter.native_bytes
-    try:
-        with pytest.raises(DataflowError,match='Native holding awaits'):
-            a.put((row,),format='records',row_count=1,encoded_bytes=row.encoded_bytes,
-                carriers=('local_channel',),deadline_ms=500)
-        gc.collect()
-        assert meter.native_bytes==before
-    finally:
-        a.close(cancelled=True);b.close()
-    assert meter.native_bytes==before
+    a,b=pair(bounds,shared=True);observed=[]
+    meter=FrameWorkspace(bounds.max_resident_bytes,lambda _:None)
+    def account(owner,snapshot):
+        meter.account_native(owner,snapshot,bounds=bounds)
+        if snapshot.holdings:
+            _,facts=snapshot.holdings[0]
+            assert len(snapshot.holdings)==len(facts.parent_spans)==1
+            # Real09's one-owner delta: owner/hold/block shells, span index
+            # and proposal workspace, plus this same-instant11 residual.
+            observed.append(facts.body_charge+facts.layout_bytes+snapshot.non_native_retained_bytes
+                +3*512+256+256+3*128)
+    a.bind_native_accounting(account,bounds=bounds)
+    def publish(peer):
+        return peer.put((row,),format='records',row_count=1,encoded_bytes=row.encoded_bytes,
+            carriers=('local_channel',),deadline_ms=500)
+    locator=publish(a);required=max(observed)
+    a.release(locator['key']);a.close();b.close()
+    assert required<bounds.max_resident_bytes
+    for maximum in (required,required-1):
+        a,b=pair(bounds,shared=True)
+        meter=FrameWorkspace(maximum,lambda _:None)
+        a.bind_native_accounting(partial(meter.account_native,bounds=bounds),bounds=bounds)
+        before=meter.native_bytes
+        try:
+            if maximum==required:
+                locator=publish(a)
+                assert meter.native_bytes>before
+                a.release(locator['key'])
+            else:
+                with pytest.raises(DataflowError,match='Native holding awaits'):publish(a)
+            gc.collect();a.drain_releases()
+            assert meter.native_bytes==before
+        finally:
+            a.close(cancelled=True);b.close()

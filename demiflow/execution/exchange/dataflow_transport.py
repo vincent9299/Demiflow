@@ -262,6 +262,8 @@ class _Borrow:
     layout: object = None
     format: str | None = None
     snapshot_pins: int = 0
+    roots: int = 0
+    exported_metadata: int = 0
 
 
 class _BorrowOwner:
@@ -274,6 +276,24 @@ class BorrowedBlock:
     def __init__(self, transport, token, owner, body, format, held_bytes):
         self._transport, self._token, self._owner = transport, token, owner
         self.body, self.format, self.held_bytes = body, format, held_bytes
+        with transport._lock:
+            owner.entry.roots += 1
+            transport._holding_changed()
+            try:
+                transport._account_native()
+            except BaseException:
+                owner.entry.roots -= 1
+                transport._holding_changed()
+                self.body = self._owner = None
+                raise
+        self._root_finalizer = weakref.finalize(self, self._release_root, transport, owner.entry)
+
+    @staticmethod
+    def _release_root(transport, entry):
+        with transport._lock:
+            entry.roots -= 1
+            transport._holding_changed()
+
 
     def bind_release(self, callback):
         self._transport._bind_release(self._token, callback)
@@ -283,7 +303,6 @@ class BorrowedBlock:
         with self._transport._lock:
             if self._owner is None or self._owner.entry.closed:
                 _fail('FENCED', 'closed borrow cannot acquire another hold')
-            self._transport._holding_changed()
             return BorrowedBlock(self._transport, self._token, self._owner,
                                  self.body, self.format, self.held_bytes)
 
@@ -304,7 +323,7 @@ class BorrowedBlock:
             self.body = None
             self._owner = None
             if changed:
-                self._transport._holding_changed()
+                self._root_finalizer()
 
     def __enter__(self):
         return self
@@ -357,6 +376,10 @@ class PeerBuffers:
         self._buffers, self._borrows, self._allocations = {}, {}, {}
         self._holding_revision = 0
         self._snapshot_bytes = 0
+        self._snapshot_metadata_bytes = 0
+        self._snapshot_layout_bytes = 0
+        self._query_bytes = 0
+        self._query_snapshot = None
         self._native_account = None
         self._native_dirty = False
         self._receiving = {}
@@ -466,14 +489,18 @@ class PeerBuffers:
         with self._lock:
             if self._native_account is not None and self._native_account != account:
                 _fail('FENCED', 'Physical native accounting cannot change owners')
-            account(self, self.native_holdings(bounds=bounds))
+            from .native_holdings import native_holdings
+            account(self, native_holdings(self, bounds=bounds, query=False))
             self._native_account = account
             self._native_dirty = False
 
     def _account_native(self):
         with self._lock:
-            if self._native_account is not None and self._native_dirty:
-                self._native_account(self, self.native_holdings(bounds=self._bounds))
+            if self._native_dirty:
+                from .native_holdings import native_holdings
+                snapshot = native_holdings(self, bounds=self._bounds, query=False)
+                if self._native_account is not None:
+                    self._native_account(self, snapshot)
                 self._native_dirty = False
 
     def _holding_changed(self):
@@ -504,16 +531,16 @@ class PeerBuffers:
         with self._lock:
             return self._retained_cost(extra=(views, charge)) - self._retained_cost()
 
-    def _admit_publication(self, views, charge, output):
+    def _admit_publication(self, entry):
         # Nothing has been published yet. Only earlier publications and borrows
         # whose last view already exited can return room independently of this
         # invocation. Live inputs, in-flight reads and allocated outputs stay.
-        proposed = self._retained_cost(extra=(views, charge), adopted=output)
+        from .peer_residual import full_residency
+        proposed = full_residency(self, extra=entry)
         maximum = self._bounds.max_resident_bytes
         if proposed <= maximum and len(self._buffers) < self._bounds.max_pending_events:
             return
-        minimum = self._retained_cost(extra=(views, charge), adopted=output,
-                                      after_published_release=True)
+        minimum = full_residency(self, extra=entry, after_published_release=True)
         if minimum > maximum:
             raise DataflowError('BUDGET_EXCEEDED',
                 'transport publication cannot coexist with original retained input',
@@ -531,7 +558,8 @@ class PeerBuffers:
         return self.retained_bytes
 
     def _reserve_bytes(self, amount):
-        if amount < 0 or self.retained_bytes + amount > self._bounds.max_resident_bytes:
+        from .peer_residual import full_residency
+        if amount < 0 or full_residency(self) + amount > self._bounds.max_resident_bytes:
             _fail('CAPACITY_PENDING', 'transport body/metadata exceeds original resident grant')
 
     @contextlib.contextmanager
@@ -724,7 +752,16 @@ class PeerBuffers:
                     if request['carrier'] not in entry.offers:
                         _fail('FENCED', 'peer requested an unprepared carrier')
                 entry.sending += 1
+                known_reader = reader.identity in entry.readers
                 entry.readers.add(reader.identity)
+                self._holding_changed()
+                try:
+                    self._account_native()
+                except BaseException:
+                    entry.sending -= 1
+                    if not known_reader: entry.readers.discard(reader.identity)
+                    self._holding_changed()
+                    raise
             try:
                 if request['carrier'] in ('shm', 'probe'):
                     if sock.family != socket.AF_UNIX or entry.fd is None:
@@ -780,9 +817,9 @@ class PeerBuffers:
             if self._stopping.is_set():
                 _fail('CANCELLED', 'peer outbox is closing')
             output = self._native_output(views, layout) if format == 'buffer_views' else None
-            self._admit_publication(_record_body_views(data) if format == 'records' else views, charge, output)
             entry = _Stored(data, format, layout, views, charge, row_count, encoded_bytes,
                             offers, None if format == 'records' else _hash(layout, views))
+            self._admit_publication(entry)
             if output is not None:
                 entry.adopted_output = output
                 output.adopted += 1
@@ -837,33 +874,35 @@ class PeerBuffers:
             entry.fd, entry.file_grant = fd, grant
             entry.offsets, entry.packed_size = offsets, size
             return
-        self._reserve_bytes(size)  # Original source and copy coexist until seal.
-        grant = self._new_grant()
-        fd = None
-        writable = None
-        try:
-            fd = _memfd('demiflow-transfer')
-            os.ftruncate(fd, size)
-            writable = mmap.mmap(fd, size, access=mmap.ACCESS_WRITE)
-            for offset, view in zip(offsets, entry.views):
-                writable[offset:offset + view.nbytes] = view
-            writable.close(); writable = None
-            fcntl.fcntl(fd, _ADD_SEALS, _SEALS)
-            mapping = mmap.mmap(fd, size, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
-            lengths = tuple(view.nbytes for view in entry.views)
-            entry.views = tuple(memoryview(mapping)[offset:offset + length] for offset, length in zip(offsets, lengths))
-            entry.body = None
-            entry.mapping, entry.fd, entry.file_grant = mapping, fd, grant
-            entry.offsets, entry.packed_size = offsets, size
-            entry.charge = (size + (3 * len(layout_bytes(entry.layout)) if entry.layout else 0) + 256
-                if 'shm' not in entry.offers or entry.layout is None else
-                _native_residency(entry.layout, backing_bytes=size,
-                    shared_backing=True, direct_output=False).producer_bytes)
-        except BaseException:
-            if writable is not None: writable.close()
-            if fd is not None: os.close(fd)
-            grant.__exit__(None, None, None)
-            raise
+        with self._receiving_slot(self.endpoint, size, probe=True):
+            grant = self._new_grant()
+            fd = None
+            writable = None
+            try:
+                fd = _memfd('demiflow-transfer')
+                os.ftruncate(fd, size)
+                writable = mmap.mmap(fd, size, access=mmap.ACCESS_WRITE)
+                for offset, view in zip(offsets, entry.views):
+                    writable[offset:offset + view.nbytes] = view
+                writable.close(); writable = None
+                fcntl.fcntl(fd, _ADD_SEALS, _SEALS)
+                mapping = mmap.mmap(fd, size, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
+                lengths = tuple(view.nbytes for view in entry.views)
+                entry.snapshot_value = None
+                entry.views = tuple(memoryview(mapping)[offset:offset + length] for offset, length in zip(offsets, lengths))
+                entry.body = None
+                entry.mapping, entry.fd, entry.file_grant = mapping, fd, grant
+                entry.offsets, entry.packed_size = offsets, size
+                entry.charge = (size + (3 * len(layout_bytes(entry.layout)) if entry.layout else 0) + 256
+                    if 'shm' not in entry.offers or entry.layout is None else
+                    _native_residency(entry.layout, backing_bytes=size,
+                        shared_backing=True, direct_output=False).producer_bytes)
+                self._holding_changed()
+            except BaseException:
+                if writable is not None: writable.close()
+                if fd is not None: os.close(fd)
+                grant.__exit__(None, None, None)
+                raise
 
     def _locator(self, key, entry):
         body_bytes = sum(view.nbytes for view in entry.views) if entry.format != 'records' else entry.encoded
@@ -894,8 +933,6 @@ class PeerBuffers:
         with self._lock:
             if len(self._borrows) + len(self._receiving) - (reservation is not None) >= self._bounds.max_pending_events:
                 _fail('CAPACITY_PENDING', 'peer borrow metadata window is full')
-            reserved = 0 if reservation is None else self._receiving[reservation][1]
-            self._reserve_bytes(max(0, charge - reserved))
             token = secrets.token_hex(16)
             entry = _Borrow(producer.identity, source_key, body, views, charge, callback, cleanup)
             entry.shared_backing = shared_backing
@@ -905,6 +942,14 @@ class PeerBuffers:
             if reservation is not None: self._receiving.pop(reservation)
             weakref.finalize(owner, self._borrow_ready, token)
             try:
+                # Admit actual shared parents and ordinary wrapper space on
+                # the complete snapshot before constructing exported views.
+                from .peer_residual import ordinary_body_bytes
+                from ..contracts.record_codec import metadata_structure_bound
+                entry.exported_metadata = (ordinary_body_bytes(body, bounds=self._bounds) if body is not None
+                    else 256 + 192 * len(views) + (metadata_structure_bound(layout) if layout is not None else 0))
+                self._holding_changed()
+                self._account_native()
                 if format == 'records':
                     value = tuple(borrow_record(record, owner=owner) for record in body)
                 elif format == 'buffer_views':
@@ -918,8 +963,9 @@ class PeerBuffers:
                     import pyarrow as pa
                     raw = pa.py_buffer(views[0])
                     value = memoryview(pa.foreign_buffer(raw.address, raw.size, base=owner))
+                from .peer_residual import ordinary_body_bytes
+                entry.exported_metadata = ordinary_body_bytes(value, bounds=self._bounds)
                 self._holding_changed()
-                self._account_native()
                 return BorrowedBlock(self, token, owner, value, format, charge)
             except BaseException:
                 # Installation already transferred the original reservation.
@@ -980,13 +1026,23 @@ class PeerBuffers:
             if receiver is None:
                 _fail('FENCED', 'receiver instance is not present in observed process')
             entry.sending += 1
+            known_reader = reader.identity in entry.readers
             entry.readers.add(reader.identity)
+            self._holding_changed()
+            try:
+                self._account_native()
+            except BaseException:
+                entry.sending -= 1
+                if not known_reader: entry.readers.discard(reader.identity)
+                self._holding_changed()
+                raise
         # No inverse sender->receiver lock nesting. The sending reference keeps
         # the immutable body alive while the original receiver takes ownership.
         def release_local():
             with self._lock:
                 entry.sending -= 1
                 entry.readers.discard(reader.identity)
+                self._holding_changed()
                 self._lock.notify_all()
             self._wake()
         try:
@@ -998,7 +1054,11 @@ class PeerBuffers:
                     direct_output=True).receiver_bytes if shared_backing else entry.charge)
             # Keep the original sender pinned, but never wait for work
             # capacity while holding the peer lock needed by real releases.
-            _admit_peer_read(charge, receiver._bounds if bounds is None else bounds, frame_call)
+            from .peer_residual import ordinary_body_bytes
+            from ..contracts.record_codec import metadata_structure_bound
+            ordinary = (ordinary_body_bytes(entry.body, bounds=receiver._bounds) if entry.body is not None else
+                        256 + 192 * len(entry.views) + (metadata_structure_bound(entry.layout) if entry.layout is not None else 0))
+            _admit_peer_read(ordinary, receiver._bounds if bounds is None else bounds, frame_call)
             _remaining(deadline)
             return receiver._borrow(self.endpoint, source_key=key, body=entry.body, format=entry.format,
                 layout=entry.layout, views=entry.views, charge=charge,
@@ -1062,14 +1122,20 @@ class PeerBuffers:
                     entry.views = ()
                     entry.cleanup()
                     entry.closed = True
+                    entry.exported_metadata = 0
+                    entry.layout = None
                     with self._lock:
                         self._holding_changed()
                 if entry.callback is not None: entry.callback()
-                with self._lock: self._borrows.pop(key)
+                with self._lock:
+                    self._borrows.pop(key)
+                    self._holding_changed()
                 completed += 1
             finally:
                 with self._lock: entry.draining = False
-        self._account_native()
+        with self._lock:
+            if not any(entry.draining for entry in self._borrows.values()):
+                self._account_native()
         return completed
 
     def release(self, key, *, deadline_ms=None):
@@ -1183,10 +1249,20 @@ class PeerBuffers:
             self._reserve_bytes(size)
             token = secrets.token_hex(16)
             self._receiving[token] = producer.identity, size
+            self._holding_changed()
+            try:
+                self._account_native()
+            except BaseException:
+                self._receiving.pop(token)
+                self._holding_changed()
+                raise
         try:
             yield token
         finally:
-            with self._lock: self._receiving.pop(token, None)
+            with self._lock:
+                if self._receiving.pop(token, None) is not None:
+                    self._holding_changed()
+                    self._account_native()
 
     def _connection(self, address, *, unix, deadline):
         key = (unix, address)
@@ -1356,24 +1432,26 @@ class PeerBuffers:
             body = secrets.token_bytes(32)
             entry = _Stored(body, 'record_frames', None, (memoryview(body),), 288, 0, 0,
                             ('shm',), hashlib.sha256(body).hexdigest(), probe_reader=reader.identity)
-            self._reserve_bytes(entry.charge)
-            self._make_shared(entry)
+            self._admit_publication(entry)
             key = secrets.token_hex(16)
             self._buffers[key] = entry
-            self._holding_changed()
-            try:
-                self._account_native()
-            except BaseException:
-                entry.retiring = True
-                entry.snapshot_value = None
-                if not entry.snapshot_pins:
-                    self._release_stored(key, entry)
-                raise
             descriptor = dict(schema='demiflow.transport_probe.v1', operation_id=operation_id,
                 producer=endpoint_document(self.endpoint), reader=endpoint_document(reader), key=key,
                 local=dict(path=self._unix, token=self._token), bytes=32, sha256=entry.digest)
             validate_probe_descriptor(descriptor)
             self._probes[operation_id] = descriptor
+            self._holding_changed()
+            try:
+                self._make_shared(entry)
+                self._account_native()
+            except BaseException:
+                self._probes.pop(operation_id)
+                entry.retiring = True
+                entry.snapshot_value = None
+                if not entry.snapshot_pins:
+                    self._release_stored(key, entry)
+                self._holding_changed()
+                raise
             return descriptor
 
     def check_shared_probe(self, producer, descriptor, *, deadline_ms):
@@ -1398,7 +1476,10 @@ class PeerBuffers:
             descriptor = self._probes.get(operation_id)
             if descriptor is None: return None
         self.release(descriptor['key'])
-        with self._lock: self._probes.pop(operation_id, None)
+        with self._lock:
+            self._probes.pop(operation_id, None)
+            self._holding_changed()
+            self._account_native()
         return None
 
     def _output_ready(self, key):
@@ -1417,12 +1498,16 @@ class PeerBuffers:
             if state.adopted:
                 raise BufferError('output is still owned by a published body')
             state.snapshot_value = None
-            if state.snapshot_pins:
-                raise BufferError('output is still owned by a native query pin')
+            if state.snapshot_pins or state.view_pins:
+                raise BufferError('output is still owned by a native query or derived view pin')
             # close() itself detects exported views before any descriptor grant
             # or accounting is returned. Unknown failure leaves original state.
             if state.mapping is not None:
                 state.mapping.close(); state.mapping = None
+            if type(state.body) is bytearray:
+                # Python's resize guard is the allocator's actual export
+                # check; a writable descendant keeps the original slot.
+                state.body.append(0); state.body.pop()
             state.body = None
             if state.fd is not None:
                 os.close(state.fd); state.fd = None
@@ -1457,6 +1542,25 @@ class _OutputState:
     adopted: int = 0
     snapshot_pins: int = 0
     native_generation: int = 0
+    pending_layout: object = None
+    view_pins: int = 0
+
+
+class _OutputViewPin:
+    def __init__(self, transport, state):
+        self.body = state.body
+        state.view_pins += 1
+        transport._holding_changed()
+        weakref.finalize(self, self._release, transport, state)
+
+    @staticmethod
+    def _release(transport, state):
+        with transport._lock:
+            state.view_pins -= 1
+            if state.ready and not state.view_pins: state.snapshot_value = None
+            transport._holding_changed()
+            transport._lock.notify_all()
+        transport._wake()
 
 
 class WritableOutput:
@@ -1475,6 +1579,15 @@ class WritableOutput:
             if len(transport._allocations) >= transport._bounds.max_pending_events:
                 _fail('CAPACITY_PENDING', 'output allocation window exhausted')
             transport._allocations[self._key] = state
+            transport._holding_changed()
+            try:
+                # The original allocation slot reserves the body before any
+                # mmap/allocator side effect; rejection restores that slot.
+                transport._account_native()
+            except BaseException:
+                transport._allocations.pop(self._key)
+                transport._holding_changed()
+                raise
         weakref.finalize(self, transport._output_ready, self._key)
         try:
             # A private output can use the same local sealed primitive without
@@ -1538,13 +1651,28 @@ class WritableOutput:
             state.mapping = mmap.mmap(state.fd, state.size, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
             state.body = state.mapping
         else:
-            with self._transport._lock:
-                self._transport._reserve_bytes(state.size)
-            state.body = bytes(state.body)
+            try:
+                # Even without memfd, writable descendants prohibit replacing
+                # their original allocation with an untracked private copy.
+                state.body.append(0); state.body.pop()
+                with self._transport._receiving_slot(self._transport.endpoint, state.size, probe=True):
+                    state.snapshot_value = None
+                    state.body = bytes(state.body)
+                    state.native_generation += 1
+                    state.sealed = True
+                    from ..contracts.dataflow import _freeze_json
+                    self._seal_pending = _freeze_json(thaw_json(layout), 'WritableOutput.layout')
+                    state.pending_layout = self._seal_pending
+                    self._transport._holding_changed()
+            except BaseException:
+                if type(state.body) is bytearray and self.buffer is None:
+                    self.buffer = memoryview(state.body)
+                raise
         state.sealed = True
-        state.native_generation += 1
+        if state.fd is not None: state.native_generation += 1
         from ..contracts.dataflow import _freeze_json
         self._seal_pending = _freeze_json(thaw_json(layout), 'WritableOutput.layout')
+        state.pending_layout = self._seal_pending
         with self._transport._lock:
             self._transport._holding_changed()
             self._transport._account_native()
@@ -1554,13 +1682,17 @@ class WritableOutput:
         import pyarrow as pa
         state = self._state
         raw = pa.py_buffer(state.body)
-        # Only the returned body retains this owner. An accounting retry keeps
-        # metadata, never a self-referencing body that could prevent cleanup.
-        views = (memoryview(pa.foreign_buffer(raw.address, raw.size, base=self)),)
+        # A derived readonly view owns the allocation independently of the
+        # writable handle, including the non-mmap allocator path.
+        pin = _OutputViewPin(self._transport, state)
+        self._transport._account_native()
+        views = (memoryview(pa.foreign_buffer(raw.address, raw.size, base=pin)),)
         layout = self._seal_pending
         validate_buffer_layout(layout, views, bounds=self._transport._bounds, allow_unbound=True)
-        result = BufferBlock(layout, views, self, state.size)
+        result = BufferBlock(layout, views, pin, state.size)
         self._seal_pending = None
+        state.pending_layout = None
+        self._transport._holding_changed()
         return result
 
     def close(self):

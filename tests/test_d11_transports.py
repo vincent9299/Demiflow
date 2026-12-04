@@ -266,7 +266,10 @@ def test_writable_alias_prevents_seal_and_keeps_original_allocation_charged(boun
     del child
     block=writable.seal(layout)
     view=block.buffers[0]
-    del writable,block;gc.collect();assert a.drain_releases()==0 and a.retained_bytes==8
+    del writable,block;gc.collect();assert a.drain_releases()==0
+    held=a.native_holdings(bounds=bounds)
+    assert held.holdings[0][1].backing_bytes==8 and held.non_native_retained_bytes>0
+    del held
     del view;gc.collect();assert a.drain_releases()==1 and not a.retained_bytes
     a.close()
 
