@@ -18,6 +18,11 @@ import uuid
 MAX_BYTES = 16 * 1024**2
 RAW_POINTS = 900
 MINUTES = 10080
+_SAMPLE_QUERY = ("SELECT CASE WHEN typeof(sequence)='integer' THEN sequence END,"
+                 "CASE WHEN typeof(attempt)='integer' THEN attempt END,"
+                 "CASE WHEN typeof(epoch)='text' AND length(CAST(epoch AS BLOB))=32 THEN epoch END,"
+                 "CASE WHEN typeof(time) IN ('real','integer') THEN time END,"
+                 "CASE WHEN typeof(document)='text' THEN substr(document,1,2049) END FROM samples")
 
 
 def _engine_sample(value, *, minute):
@@ -218,7 +223,8 @@ def connect(path, *, write=False, timeout=0.1, sample_cache_bytes=None):
         if write:
             db.execute("PRAGMA journal_mode=DELETE")
             db.execute("PRAGMA synchronous=NORMAL")
-            db.execute("PRAGMA max_page_count=4096")
+            page_bytes = db.execute('PRAGMA page_size').fetchone()[0]
+            db.execute('PRAGMA max_page_count=' + str(MAX_BYTES // page_bytes))
             db.executescript(
                 """
         CREATE TABLE IF NOT EXISTS samples(sequence INTEGER PRIMARY KEY,attempt INTEGER,epoch TEXT,time REAL,document TEXT);
@@ -312,11 +318,12 @@ class Telemetry:
             if sample.get('kind') == 'engine_sample':
                 return sample  # Same finite raw table, never the resource minute aggregate.
             old = self.db.execute(
-                "SELECT document FROM minutes WHERE attempt=? AND bucket=?",
+                "SELECT CASE WHEN typeof(document)='text' THEN substr(document,1,1025) END "
+                "FROM minutes WHERE attempt=? AND bucket=?",
                 (self.attempt, bucket),
             ).fetchone()
             aggregate = (
-                json.loads(old[0])
+                _document(old[0], minute=True)
                 if old
                 else dict(
                     time=bucket * 60,
@@ -376,7 +383,7 @@ def latest(target, attempt=None):
         if not path.exists():
             return dict(availability="unavailable", sample=None)
         with closing(connect(path)) as db:
-            query = "SELECT sequence,attempt,epoch,time,substr(document,1,2049) FROM samples"
+            query = _SAMPLE_QUERY
             args = ()
             if attempt is not None:
                 query += " WHERE attempt=?"
@@ -418,7 +425,7 @@ def series(target, *, attempt=None, points=600, resolution="raw"):
                 where = " WHERE attempt=?" if attempt is not None else ""
                 args = (attempt, points + 1) if attempt is not None else (points + 1,)
                 rows = db.execute(
-                    "SELECT sequence,attempt,epoch,time,substr(document,1,2049) FROM samples"
+                    _SAMPLE_QUERY
                     + where
                     + " ORDER BY sequence DESC LIMIT ?",
                     args,
@@ -555,7 +562,7 @@ class LatencySummary:
         if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
             raise ValueError('Latency sample must be finite and nonnegative')
         # Values above one day occupy one overflow bucket, explicitly labelled.
-        bucket=min(345601,max(0,math.ceil(seconds*4)))
+        bucket=345601 if seconds > 86400 else max(0,math.ceil(seconds*4))
         self.buckets[bucket]=self.buckets.get(bucket,0)+1
         self.count+=1;self.total+=seconds
     def summary(self):
@@ -634,10 +641,14 @@ def committed_graph_metrics(graph, physical, image, store, *, bounds, live_rows=
         if ref is None:
             continue
         from demiflow.execution.storage.reading import read_json_artifact
-        frontier = read_json_artifact(store, ref, max_bytes=bounds.max_state_bytes)
-        if frontier.get('schema') not in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        retained = owned_control_memory((graph, physical, image, owners, wanted, result, live_rows),
+                                        maximum=bounds.max_resident_bytes, unique=True)
+        frontier = read_json_artifact(store, ref, max_bytes=bounds.max_state_bytes,
+                                     bounds=bounds, retained=retained)
+        if frontier.get('schema') not in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
             raise DataflowError('CORRUPT_ARTIFACT', 'graph contribution has an unknown frontier')
-        if frontier['schema'] in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
+        if frontier['schema'] in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
             from ..contracts.worker_frontier import worker_frontier_roots
             worker_frontier_roots(frontier, bounds=bounds)
         for occurrence in occurrences:
@@ -664,9 +675,7 @@ def record_execution_metadata(request, execution, *, initialize: bool = False,
         raise TypeError('Metadata initialization and force flags must be bool')
     try:
         if force:
-            diagnostics = getattr(execution, '_driver_diagnostics', None)
-            if diagnostics is not None:
-                diagnostics.request_flush()
+            execution.flush_observations()
         return _record_execution_metadata(request, execution)
     finally:
         if not initialize:
@@ -679,37 +688,31 @@ def _record_execution_metadata(request, execution):
     """Retain the SDK result identity and original completion, without a report ledger."""
     if request.observe is None:
         return
-    graph, physical = execution._graph, execution._physical
-    failure = getattr(execution, '_failure', None)
-    if failure is not None:
-        import asyncio
-        status = 'cancelled' if isinstance(failure, asyncio.CancelledError) else 'failed'
-    elif execution._state == 'succeeded':
-        result = execution._terminal_result
-        status = 'closed_early' if result is not None and result.completion == 'terminal_satisfied' else 'complete'
-    else:
-        status = execution._state
-    diagnostics = {'state': execution._state, 'status': status, 'engine': 'dataflow_v3',
-        'dag_id': graph.dag_id if graph is not None else None,
-        'plan_id': physical.plan_id if physical is not None else None,
-        'action_id': request.action.action_id}
-    if failure is not None:
-        diagnostics['failure_type'] = type(failure).__module__ + '.' + type(failure).__qualname__
+    original = execution.execution_metadata()
+    if original['action_id'] != request.action.action_id:
+        raise DataflowError('FENCED', 'Execution metadata belongs to another original action')
+    diagnostics = {key:original[key] for key in ('state','status','dag_id','plan_id','action_id')}
+    diagnostics['engine'] = 'dataflow_v3'
+    if original['failure_type'] is not None:
+        diagnostics['failure_type'] = original['failure_type']
     return dict(source_name=type(request.source).__name__, stages=(),
-        rows_output=execution._confirmed_rows, diagnostics=diagnostics, run_ref=request.action.context.ref)
+        rows_output=original['confirmed_rows'], diagnostics=diagnostics, run_ref=request.action.context.ref)
 
 
-def observe_stream_progress(execution, stats):
-    """Project actual node observations and return their current progress total."""
+def observe_stream_progress(execution, stats, *, labels):
+    """Consume one borrowed 03 snapshot and explicitly supplied sealed labels.
+
+    The caller obtains labels through observation_labels and owns their original
+    control hold. None denotes absent labels; missing metric bases remain
+    unknown. Callback exceptions and final observation retirement stay with
+    the original caller.
+    """
     from demiflow.execution.journal.dataflow_operator_observations import stream_observations
-    stream_observations(execution, stats)
-    total = 0
-    for node in execution._graph.nodes:
-        counters = [value for (occ, _), value in execution._node_metrics.items()
-                    if occ == node.occurrence_id]
-        if not counters:
-            continue
-        rows_in = sum(value['rows_input'] for value in counters if value['rows_input'] is not None)
-        rows_out = sum(value['rows_output'] for value in counters)
-        total += rows_in + rows_out
-    return total - getattr(execution, '_restored_metric_output_baseline', 0)
+    with execution.observation_snapshot(labels=labels) as snapshot:
+        stream_observations(snapshot, stats)
+        total = 0
+        for node in snapshot['graph'].nodes:
+            for (occurrence, _), value in snapshot['node_metrics'].items():
+                if occurrence == node.occurrence_id:
+                    total += (value['rows_input'] or 0) + value['rows_output']
+        return total - snapshot['restored_metric_output_baseline']

@@ -24,12 +24,39 @@ def execution_for(store, bounds, *, capacity=1 << 20, tracked=True):
             for name in ('source', 'map')), terminals=('map',)), _polled_events=deque())
     for field in _RETAINED_FIELDS:
         setattr(execution, field, {})
+    execution._chunk_gc_cursor = None
     execution._unavailable_node_metric_bases = set()
     execution._observation_labels = {'map': 'map'}
     execution._services = Value(diagnostics=False)
     budget = ControlBudget(capacity_bytes=capacity, completion_bytes=capacity // 4)
     execution._control_residency = DriverControlResidency(execution, budget)
+    from contextlib import contextmanager
+    def snapshot():
+        return dict(physical=execution._physical,graph=execution._graph,node_metrics=execution._node_metrics,
+            unavailable_node_metric_bases=execution._unavailable_node_metric_bases,
+            restored_metric_output_baseline=execution._restored_metric_output_baseline,
+            labels=execution._observation_labels,metadata={'diagnostics_availability':'disabled'})
+    @contextmanager
+    def borrowed(*,labels):
+        yield {**snapshot(),'labels':labels}
+    execution.observation_snapshot=borrowed
+    execution.snapshot=snapshot
+    execution._control_residency.action_id='action'
     return execution, budget
+
+
+def restore(execution,image):
+    original=execution._control_residency
+    result=restore_node_metrics(image,action_id='action',graph=execution._graph,physical=execution._physical,
+        store=execution._store,bounds=execution._bounds,control=original,
+        track_input_progress=execution._action._track_input_progress)
+    assert result['action_id']=='action' and result['control_owner'] is original
+    with pytest.raises(TypeError):
+        result['node_metrics']['foreign']={}
+    execution._node_metrics={k:dict(v) for k,v in result['node_metrics'].items()}
+    execution._restored_chunk_metric_rows={k:dict(v) for k,v in result['restored_chunk_metric_rows'].items()}
+    execution._unavailable_node_metric_bases=set(result['unavailable_node_metric_bases'])
+    execution._restored_metric_output_baseline=result['restored_metric_output_baseline']
 
 
 def image_for(execution, ref, *, chunk=False):
@@ -61,25 +88,25 @@ def test_original_colocated_frontier_read_once_without_invented_history(tmp_path
             return original(ref, **kwargs)
         monkeypatch.setattr(store, 'read', read)
         try:
-            restore_node_metrics(execution, image)
+            restore(execution, image)
             assert reads == [ref]
             assert budget.usage()['control'] == execution._control_residency._retained.size
             if missing:
                 assert execution._node_metrics == {}
                 assert execution._unavailable_node_metric_bases == {('source', 'p0'), ('map', 'p0')}
-                assert _observation_totals(execution, ('map',))['emitted'] is None
+                assert _observation_totals(execution.snapshot(), ('map',))['emitted'] is None
                 execution._node_metrics[('map', 'p0')] = {'rows_input': 2, 'rows_output': 3}
-                assert _observation_totals(execution, ('map',)) == {
+                assert _observation_totals(execution.snapshot(), ('map',)) == {
                     'in': 2, 'input_scope': 'attempt', 'emitted': None}
-                assert observe_stream_progress(execution, Value(metrics={})) == 5
+                assert observe_stream_progress(execution, Value(metrics={}), labels=execution._observation_labels) == 5
             else:
                 assert execution._node_metrics[('map', 'p0')] == {'rows_input': 0, 'rows_output': 126}
                 assert not execution._unavailable_node_metric_bases
                 assert execution._restored_metric_output_baseline == 254
-                assert _observation_totals(execution, ('map',))['emitted'] == 126
-                assert observe_stream_progress(execution, Value(metrics={})) == 0
+                assert _observation_totals(execution.snapshot(), ('map',))['emitted'] == 126
+                assert observe_stream_progress(execution, Value(metrics={}), labels=execution._observation_labels) == 0
                 execution._node_metrics[('map', 'p0')] = {'rows_input': 2, 'rows_output': 129}
-                assert observe_stream_progress(execution, Value(metrics={})) == 5
+                assert observe_stream_progress(execution, Value(metrics={}), labels=execution._observation_labels) == 5
         finally:
             execution._control_residency.close()
         assert budget.usage()['control'] == 0
@@ -94,14 +121,14 @@ def test_resume_chunk_has_exact_empty_cache_and_no_inferred_cumulative_prefix(tm
                   'application/json') if frontier_present else None
         image = image_for(execution, ref, chunk=True)
         try:
-            restore_node_metrics(execution, image)
+            restore(execution, image)
             assert set(execution._restored_chunk_metric_rows) == set(image.resume_work_ids)
             assert execution._unavailable_node_metric_bases == {('source', 'p0'), ('map', 'p0')}
             for work_id, work in image.cut.work_specs.items():
                 occurrence = next(s.occurrences[0] for s in execution._physical.stages if s.stage_id == work.stage_id)
                 assert execution._restored_chunk_metric_rows[work_id] == (
                     {(occurrence, 'p0'): metrics[occurrence]['rows_output']} if frontier_present else {})
-            assert _observation_totals(execution, ('map',))['emitted'] is None
+            assert _observation_totals(execution.snapshot(), ('map',))['emitted'] is None
         finally:
             execution._control_residency.close()
         assert budget.usage()['control'] == 0
@@ -115,7 +142,7 @@ def test_control_refusal_precedes_any_frontier_read(tmp_path, monkeypatch):
         monkeypatch.setattr(store, 'read', lambda *a, **k: pytest.fail('frontier read before control admission'))
         try:
             with pytest.raises(DataflowError) as error:
-                restore_node_metrics(execution, image_for(execution, ref))
+                restore(execution, image_for(execution, ref))
             assert error.value.code == 'BUDGET_EXCEEDED'
             assert execution._node_metrics == {}
             assert budget.usage()['control'] == execution._control_residency._retained.size

@@ -32,9 +32,14 @@ def read_record(connection, declaration, key, *, memory=None):
             if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE name='materials'").fetchone():
                 return None
             slot = declaration.declaration_id + ':' + key
-            row = db.execute('SELECT length(CAST(input_json AS BLOB)),length(CAST(value_json AS BLOB)),complete=1 '
+            row = db.execute('SELECT length(CAST(input_json AS BLOB)),length(CAST(value_json AS BLOB)),complete, '
+                             'typeof(input_json),typeof(value_json) '
                              'FROM materials WHERE material_key=?', (slot,)).fetchone()
-            if row is None or row[1] is None or not row[2]:
+            if row is None:
+                return None
+            if row[3:] != ('text', 'text') or type(row[2]) is not int or row[2] not in (0, 1):
+                raise DataflowError('INVALID_CONTRACT', 'Optional record has invalid original storage fields')
+            if not row[2]:
                 return None
             if row[0] + row[1] > declaration.max_record_bytes:
                 return None
@@ -56,6 +61,8 @@ def store_record(connection, declaration, key, request, value, *, failed):
     """
     if type(request) is not str or type(value) is not str or type(failed) is not bool:
         raise ValueError('Stored documents require exact text and a boolean kind')
+    if len(request) + len(value) > declaration.max_record_bytes:
+        return False
     size = len(request.encode('utf-8')) + len(value.encode('utf-8'))
     if size > declaration.max_record_bytes:
         return False
@@ -65,9 +72,11 @@ def store_record(connection, declaration, key, request, value, *, failed):
                        'value_json TEXT NOT NULL,complete INTEGER NOT NULL)')
             prefix = declaration.declaration_id
             slot = prefix + ':' + key
-            existing = db.execute('SELECT input_json,value_json,complete FROM materials WHERE material_key=?', (slot,)).fetchone()
+            existing = db.execute('SELECT input_json=? AND value_json=? AND complete=? '
+                                  'FROM materials WHERE material_key=?',
+                                  (request, value, int(not failed), slot)).fetchone()
             if existing is not None:
-                return existing == (request, value, int(not failed))
+                return existing[0] == 1
             count, retained = 0, 0
             for row in db.execute('SELECT length(CAST(input_json AS BLOB)) + '
                     'length(CAST(value_json AS BLOB)) '

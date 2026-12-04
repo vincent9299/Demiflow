@@ -12,7 +12,7 @@ from demiflow.execution.contracts.dataflow_codec import private_prompt_rpc_id as
 from demiflow.operator_llm.journal import RequestRecord
 
 _PROMPT_OPERATIONS = frozenset({'lookup', 'reserve', 'reserve_http_retry', 'response', 'failed', 'references'})
-_EMBEDDING_OPERATIONS = frozenset({'lookup', 'reserve', 'response', 'failed', 'references'})
+_EMBEDDING_OPERATIONS = frozenset({'lookup', 'reserve', 'reserve_http_retry', 'response', 'failed', 'references'})
 
 
 def _declaration_id(node, route=None):
@@ -26,8 +26,7 @@ def _private_configuration(config, *, embedding=False):
     result = {'private_journal': config['private_journal'], 'max_requests': config['max_requests']}
     if embedding:
         result['max_batch'] = config.get('max_batch')
-    else:
-        result['options'] = {'http_error_retry': config.get('options', {}).get('http_error_retry')}
+    result['options'] = {'http_error_retry': config.get('options', {}).get('http_error_retry')}
     return result
 
 
@@ -381,11 +380,23 @@ def private_embedding_request(owner, command, request, value):
             or command.operation_id != _private_embedding_rpc_id(command)):
         raise DataflowError('INVALID_CONTRACT', 'Private embedding does not accept native recovery operations')
     options = {k: v for k, v in command.options.items() if k not in {'row_scope', 'request_part'}}
-    expected_options = {'with_references'} if command.operation == 'lookup' and options else set()
+    expected_options = ({'with_references'} if command.operation == 'lookup' and options else
+                        {'expected_attempt', 'expected_status', 'max_attempts'}
+                        if command.operation == 'reserve_http_retry' else set())
     if (set(options) != expected_options
-            or expected_options and type(options['with_references']) is not bool
-            or command.operation in {'lookup', 'reserve', 'references'} and command.value_ref is not None):
+            or 'with_references' in options and type(options['with_references']) is not bool
+            or command.operation in {'lookup', 'reserve', 'references', 'reserve_http_retry'} and command.value_ref is not None):
         raise DataflowError('INVALID_CONTRACT', 'Private embedding command contains undeclared fields')
+    if command.operation == 'reserve_http_retry':
+        from demiflow.operator_llm.http_retry import http_error_retry_policy
+        policy = http_error_retry_policy(config['options'].get('http_error_retry'))
+        if (policy is None or type(options['expected_attempt']) is not int
+                or not 1 <= options['expected_attempt'] <= policy['max_retries']
+                or type(options['expected_status']) is not int
+                or options['expected_status'] not in policy['statuses']
+                or type(options['max_attempts']) is not int
+                or options['max_attempts'] != policy['max_retries'] + 1):
+            raise DataflowError('INVALID_CONTRACT', 'Private embedding retry differs from its sealed finite policy')
     journal = owner.journal(command.node_id)
     if command.operation == 'lookup':
         with_references = command.options.get('with_references', False)
@@ -395,17 +406,18 @@ def private_embedding_request(owner, command, request, value):
             response, references = value
             value = None if response is None else {'response': response, 'references': references}
         return NativeJournalReply(command.operation_id, value, None)
-    if command.operation != 'reserve':
-        return _record_result(journal, command, request, value)
+    if command.operation not in {'reserve', 'reserve_http_retry'}:
+        return _record_result(journal, replace(command, options=options), request, value)
     # Confirmed cache replay consumes no fresh request budget. Pending/failed
     # intent remains an error in the ORIGINAL journal, never a cache miss.
-    if journal.lookup_bounded(request, max_bytes=owner.bounds.max_control_bytes,
+    if command.operation == 'reserve' and journal.lookup_bounded(request, max_bytes=owner.bounds.max_control_bytes,
                               memory_admission=owner.ports.control_memory()) is not None:
         return NativeJournalReply(command.operation_id, False, None)
     if journal.read_only:
         raise LookupError('Embedding request missing from read-only journal: ' + command.request_key)
+    retry = options.get('expected_attempt') if command.operation == 'reserve_http_retry' else 0
     reservation = identity(['private-embedding-admission', command.action_id,
-                            command.node_id, scope, part, command.request_key])
+                            command.node_id, scope, part, command.request_key] + ([retry] if retry else []))
     from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
     from demiflow.operator_llm.errors import PromptBudgetExceededError
     try:
@@ -414,7 +426,8 @@ def private_embedding_request(owner, command, request, value):
         raise PromptBudgetExceededError('Operator LLM request budget exhausted') from error
     # Deliberately no refund/second result write/cross-DB atomicity claim. A
     # crash here keeps the finite admission and makes this run nonresumable.
-    reserved = journal.reserve(request)
+    reserved = (journal.reserve_http_retry(request, **options, memory_admission=owner.ports.control_memory())
+                if retry else journal.reserve(request))
     return NativeJournalReply(command.operation_id, bool(reserved), None)
 
 

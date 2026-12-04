@@ -56,9 +56,11 @@ class ControlDecode:
         The existing reader supplies its simultaneously retained metadata and
         actual next workspace. Only the maximum coexisting workspace is held;
         sequential segment validation does not accumulate the entire dataset.
+        The codec's native_basis is already included in peak. This control
+        hold has no native-union account, so it charges the complete peak.
         """
         from demiflow.execution.contracts.record_codec import codec_workspace_scope
-        def admit(peak, retained, maximum):
+        def admit(peak, retained, maximum, *, native_basis):
             if peak > self._frame_peak:
                 self._grow(peak - self._frame_peak)
                 self._frame_peak = peak

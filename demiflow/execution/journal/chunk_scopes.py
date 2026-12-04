@@ -150,7 +150,7 @@ def prepare(journal, *, allocation_scope_id, scope_proposal, binding, physical_p
     sealed = load_execution_plan(journal.directory, action_id,
         _max_carrier_bytes=journal.recovery_identity()['limits']['max_control_bytes'])
     physical = sealed.get('physical')
-    if physical is None or physical.schema not in ('demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8') or not physical.chunk_policies:
+    if physical is None or physical.schema not in ('demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8', 'demiflow.physical_dataflow.v9') or not physical.chunk_policies:
         raise DataflowError('FENCED', 'Chunk staging requires the original sealed chunk plan')
     from .chunk_recovery import prepare_resume
     resume = prepare_resume(journal, action_id, allocation_scope_id, physical, binding, proposal)

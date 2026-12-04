@@ -9,7 +9,7 @@ from dataclasses import replace
 from demiflow.execution.contracts.dataflow import DataflowGraph, HistoricalBinding, NodeObservation, PhysicalDataflow, SealedExecution
 from demiflow.execution.contracts.dataflow_errors import DataflowError as _err
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, identifier
-from demiflow.execution.journal.run_journal import RunJournal
+from demiflow.execution.journal.run_reader import _ReadonlyJournal
 from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields as _ref_json
 from demiflow.execution.seal.history import load_v3_binding, load_native_binding
 from demiflow.execution.checkpoint.history import latest_checkpoint_image
@@ -40,7 +40,7 @@ def load_execution_version(directory: Path, action_id: str, *, max_bytes: int) -
     _check_action_id(action_id)
     _check_max_bytes(max_bytes)
     directory = Path(directory)
-    journal = RunJournal(directory)
+    journal = _ReadonlyJournal(directory)
     if not journal.path.is_file():
         raise _err("INCOMPATIBLE_HISTORY", "run journal is absent; no sealed execution facts")
     v3 = journal.source_binding(action_id + _DATAFLOW_SEALED_KEY)

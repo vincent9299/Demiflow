@@ -7,6 +7,8 @@ receipts, suitable for the checked-product adapter and historical result reads.
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 import json
+from .run_reader import _text_column
+from demiflow.execution.contracts.recovery_contract import identifier, COMMIT_STATES
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.storage.reading import read_plan_artifact
 
@@ -38,8 +40,11 @@ def stage_binding(journal, directory, parent, node, report_digest):
         projection = read_sealed_projection(directory, parent, store=store, bounds=bounds,
             _reader=journal, _max_carrier_bytes=bounds.max_control_bytes,
             _deadline=getattr(journal, '_deadline', None))
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        retained = owned_control_memory((seal, original, ref, bridge, projection),
+                                        maximum=bounds.max_resident_bytes, unique=True)
         sealed_bridge = read_json_artifact(store, projection['sealed'].identity_bridge_ref,
-                                          max_bytes=1024 * 1024)
+                                          max_bytes=1024 * 1024, bounds=bounds, retained=retained)
         if bridge != sealed_bridge or journal.source_binding(parent + '-identity-bridge') != ref:
             raise RecoveryContractError('Native stage report bridge differs from its original sealed carrier')
     finally:
@@ -59,11 +64,12 @@ def stage_binding(journal, directory, parent, node, report_digest):
 
 def native_stage_commit(journal, directory, *, scope_id, commit_id, report_digest):
     with journal._connection() as db:
-        row = db.execute('SELECT parent_action_id,substr(CAST(declaration AS BLOB),1,65537) FROM runtime_commit_scopes '
+        row = db.execute('SELECT ' + _text_column('parent_action_id', 128) + ',substr(CAST(declaration AS BLOB),1,65537) FROM runtime_commit_scopes '
                          'WHERE scope_id=?', (scope_id,)).fetchone()
     if row is None or len(row[1]) > 65536:
         raise RecoveryContractError('Native stage scope is missing or oversized')
     parent, raw = row
+    identifier(parent)
     declaration = json.loads(raw)
     if declaration.get('schema') != _NATIVE:
         raise RecoveryContractError('Scope is not a native stream publication')
@@ -106,7 +112,8 @@ def iter_native_stage_commits(journal, directory, *, parents, report_digest):
         previous = (-1, '')
         while True:
             with journal._connection() as db:
-                rows = db.execute("SELECT s.scope_id,c.commit_id,CAST(json_extract(s.declaration,'$.request.ordinal') AS INTEGER) ord "
+                rows = db.execute('SELECT ' + _text_column('s.scope_id', 128) + ',' + _text_column('c.commit_id', 128) +
+                    ",CAST(json_extract(s.declaration,'$.request.ordinal') AS INTEGER) ord "
                     "FROM runtime_commit_scopes s JOIN runtime_commits c ON c.action_id=s.scope_id "
                     "WHERE s.parent_action_id=? AND json_extract(s.declaration,'$.schema')=? AND c.status='acked' "
                     "AND (ord>? OR (ord=? AND s.scope_id>?)) ORDER BY ord,s.scope_id LIMIT 64",
@@ -114,6 +121,8 @@ def iter_native_stage_commits(journal, directory, *, parents, report_digest):
             if not rows:
                 break
             for scope, commit, ordinal in rows:
+                identifier(scope)
+                identifier(commit)
                 count += 1
                 if type(ordinal) is not int or ordinal < 0 or count > limit:
                     raise RecoveryContractError('Native stage history exceeds bounded scope contract')
@@ -145,13 +154,14 @@ def stream_scopes(journal, fence, action_id, node, *, max_commits, max_control_b
     previous=(-1,'');count=0
     while True:
         with journal._connection() as db:
-            row=db.execute('SELECT scope_id,substr(CAST(declaration AS BLOB),1,?),'+ordinal+' FROM runtime_commit_scopes '
+            row=db.execute('SELECT ' + _text_column('scope_id', 128) + ',substr(CAST(declaration AS BLOB),1,?),'+ordinal+' FROM runtime_commit_scopes '
                 'WHERE parent_action_id=? AND '+owner+"=? AND json_extract(declaration,'$.schema')=? " + predicate +
                 'AND ('+ordinal+'>? OR ('+ordinal+'=? AND scope_id>?)) '
                 'ORDER BY '+ordinal+',scope_id LIMIT 1',
                 (min(65536,max_control_bytes)+1,action_id,node,schema,*values,previous[0],previous[0],previous[1])).fetchone()
         if row is None:return
         key,raw,current=row;count+=1
+        identifier(key)
         if (type(current) is not int or current<0 or count>max_commits
                 or type(raw) is not bytes or len(raw)>min(65536,max_control_bytes)):
             raise DataflowError('CORRUPT_ARTIFACT','Native stream scope exceeds bounded recovery contract')
@@ -161,7 +171,7 @@ def stream_scopes(journal, fence, action_id, node, *, max_commits, max_control_b
 def stream_scope(journal, action_id, key):
     with journal._connection() as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone():return None
-        row=db.execute('SELECT parent_action_id,substr(CAST(declaration AS BLOB),1,65537) '
+        row=db.execute('SELECT ' + _text_column('parent_action_id', 128) + ',substr(CAST(declaration AS BLOB),1,65537) '
                        'FROM runtime_commit_scopes WHERE scope_id=?',(key,)).fetchone()
     if row is None:return None
     if row[0]!=action_id:raise DataflowError('FENCED','Stream scope belongs to another action')
@@ -197,7 +207,9 @@ def iter_graph_write_facts(journal, action_id, occurrences, *, bounds):
             finished = False
             next_ordinal = 0
             rows = db.execute(
-                "SELECT s.scope_id,substr(CAST(s.declaration AS BLOB),1,?),c.commit_id,c.sequence,c.status "
+                'SELECT ' + _text_column('s.scope_id', 128) + ',substr(CAST(s.declaration AS BLOB),1,?),' +
+                "CASE WHEN c.action_id IS NULL THEN NULL ELSE coalesce(" + _text_column('c.commit_id', 128) + ", '') END,c.sequence," +
+                "CASE WHEN c.action_id IS NULL THEN NULL ELSE coalesce(" + _text_column('c.status', 32) + ", '') END "
                 "FROM runtime_commit_scopes s LEFT JOIN runtime_commits c ON c.action_id=s.scope_id "
                 "WHERE s.parent_action_id=? AND json_extract(s.declaration,'$.schema')='demiflow.write.v1' "
                 "AND json_extract(s.declaration,'$.node_id')=? "
@@ -205,6 +217,11 @@ def iter_graph_write_facts(journal, action_id, occurrences, *, bounds):
                 (declaration_bytes + 1, action_id, occurrence))
             count = 0
             for scope_id, raw, commit_id, sequence, status in rows:
+                identifier(scope_id)
+                if commit_id is not None:
+                    identifier(commit_id)
+                    if type(sequence) is not int or sequence < 1 or status not in COMMIT_STATES:
+                        raise DataflowError('CORRUPT_ARTIFACT', 'Write commit has invalid original phase or sequence')
                 count += 1
                 if count > maximum or len(raw) > declaration_bytes:
                     raise DataflowError('BUDGET_EXCEEDED', 'Write scope facts exceed original metadata bounds')
@@ -234,11 +251,12 @@ def iter_graph_write_facts(journal, action_id, occurrences, *, bounds):
                         raise DataflowError('CORRUPT_ARTIFACT', 'Batch receipt lacks its original predecessor')
                     finished = declaration['batch']['finish']
                 receipts = db.execute(
-                    'SELECT sink_id,substr(CAST(document AS BLOB),1,?) FROM runtime_receipts WHERE commit_id=? LIMIT 2',
+                    'SELECT ' + _text_column('sink_id', 128) + ',substr(CAST(document AS BLOB),1,?) FROM runtime_receipts WHERE commit_id=? LIMIT 2',
                     (bounds.max_control_bytes + 1, commit_id)).fetchall()
                 if len(receipts) != 1 or len(receipts[0][1]) > bounds.max_control_bytes:
                     raise DataflowError('CORRUPT_ARTIFACT', 'Write ACK lacks its one bounded target receipt')
                 sink_id, receipt_raw = receipts[0]
+                identifier(sink_id)
                 receipt = json.loads(receipt_raw)
                 if receipt.get('commit_id') != commit_id or receipt.get('sink_id') != sink_id:
                     raise DataflowError('CORRUPT_ARTIFACT', 'Write receipt identity differs from its ACK')

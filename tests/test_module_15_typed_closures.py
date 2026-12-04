@@ -38,6 +38,16 @@ def put(store, raw, media='application/octet-stream'):
     return store.put(iter((raw,)), max_bytes=max(1, len(raw)), media_type=media)
 
 
+def record_leaf(store, value, *, materials=()):
+    """Use the actual original record carrier and explicit typed materials."""
+    from dataclasses import replace
+    from demiflow.execution.contracts.record_codec import encode_frame
+    from demiflow.execution.storage.segments import RECORDS_MEDIA
+    from test_runtime_v3_x import make_record
+    record = replace(make_record({'value': value}), material_refs=materials)
+    return put(store, encode_frame(record, store._bounds), RECORDS_MEDIA)
+
+
 def hold(journal, ref, bounds, owner, **kwargs):
     op = identity(['test-hold', owner, asdict(ref)])
     assert journal.retain_artifact_closure('fence', ref, owner=owner, operation_id=op,
@@ -51,7 +61,7 @@ def release(journal, ref, owner):
 
 def test_reused_root_preserves_leaves_after_original_owner_retires(tmp_path, monkeypatch):
     with stored(tmp_path) as (journal, store, bounds):
-        leaf = put(store, b'actual input')
+        leaf = record_leaf(store, 'actual input')
         # This original typed block descriptor has one real child.
         root = put(store, json.dumps(dict(ref=asdict(leaf), count=1, bytes=leaf.size_bytes)).encode(), 'application/json')
         original = hold(journal, root, bounds, 'source')
@@ -84,7 +94,7 @@ def test_reused_root_preserves_leaves_after_original_owner_retires(tmp_path, mon
 
 def test_evidence_does_not_reuse_material_subtree_or_hold_its_leaves(tmp_path):
     with stored(tmp_path) as (journal, store, bounds):
-        leaf = put(store, b'audited original input')
+        leaf = record_leaf(store, 'audited original input')
         root = put(store, json.dumps(dict(ref=asdict(leaf), count=1, bytes=leaf.size_bytes)).encode(), 'application/json')
         hold(journal, root, bounds, 'material')
         evidence = hold(journal, root, bounds, 'evidence', role='evidence')
@@ -154,7 +164,7 @@ def test_physical_version_replacement_cannot_receive_reused_proof(tmp_path):
 
 def test_nested_dependencies_retire_only_after_last_parent(tmp_path):
     with stored(tmp_path) as (journal, store, bounds):
-        leaf = put(store, b'shared leaf')
+        leaf = record_leaf(store, 'shared leaf')
         a = hold(journal, leaf, bounds, 'a')
         root = put(store, json.dumps(dict(ref=asdict(leaf), count=1, bytes=leaf.size_bytes)).encode(), 'application/json')
         b = hold(journal, root, bounds, 'b')
@@ -171,9 +181,9 @@ def test_nested_dependencies_retire_only_after_last_parent(tmp_path):
 
 def test_retirement_interruption_replays_bounded_pages_without_refund(tmp_path, monkeypatch):
     with stored(tmp_path) as (journal, store, bounds):
-        root = put(store, b'leaf')
-        for _ in range(64):
-            root = put(store, json.dumps(dict(ref=asdict(root), count=1, bytes=root.size_bytes)).encode(), 'application/json')
+        root = record_leaf(store, 'leaf')
+        for index in range(64):
+            root = record_leaf(store, index, materials=(root,))
         op = hold(journal, root, bounds, 'source')
         original, calls = closures.retirement_page, []
         with monkeypatch.context() as patch:

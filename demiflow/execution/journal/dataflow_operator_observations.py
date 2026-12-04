@@ -118,7 +118,8 @@ def _historical_node_counters(metrics, *, allow_missing_input=True):
     return dict(metrics)
 
 
-def restore_node_metrics(execution, image):
+def restore_node_metrics(image, *, action_id, graph, physical, store, bounds, control,
+                         track_input_progress):
     """Read current authenticated frontiers within the original control account.
 
     Missing historical counters never establish zero. Chunk window counters
@@ -129,9 +130,14 @@ def restore_node_metrics(execution, image):
     from demiflow.execution.contracts.dataflow_codec import compute_participant_id
     from demiflow.execution.contracts.recovery_contract import identity
     from demiflow.execution.journal.control_decode import ControlDecode
-    control = execution._control_residency
+    from types import MappingProxyType
+    from demiflow.execution.contracts.recovery_contract import identifier
+    identifier(action_id)
+    if (control.action_id != action_id or type(track_input_progress) is not bool
+            or getattr(image, 'action_id', action_id) != action_id):
+        raise DataflowError('FENCED', 'Restored metrics require their original action/control owner')
     participants, stages, unavailable = {}, {}, set()
-    for stage in execution._physical.stages:
+    for stage in physical.stages:
         control.reserve_retained(stage.stage_id)
         stages[stage.stage_id] = stage
         for partition in stage.partitions:
@@ -178,9 +184,9 @@ def restore_node_metrics(execution, image):
             chunk_owners[unit] = work.work_id
         control.reserve_retained((ref, partition, stage.occurrences), copies=2)
         frontiers.setdefault((ref, partition), set()).update(stage.occurrences)
-    tracking = getattr(execution._action, '_track_input_progress', False)
+    tracking = track_input_progress
     for (ref, partition), assigned in frontiers.items():
-        if ref.size_bytes > execution._bounds.max_state_bytes:
+        if ref.size_bytes > bounds.max_state_bytes:
             raise DataflowError('BUDGET_EXCEEDED', 'Restored metric frontier exceeds original state bound')
         hold = control.acquire(4096, lane='control')
         if hold is None:
@@ -189,15 +195,15 @@ def restore_node_metrics(execution, image):
         try:
             port = ControlDecode(hold)
             port.reserve_raw(ref.size_bytes)
-            with closing(execution._store.read(ref, max_bytes=execution._bounds.max_state_bytes)) as chunks:
+            with closing(store.read(ref, max_bytes=bounds.max_state_bytes)) as chunks:
                 raw = b''.join(chunks)
             frontier = port.decode(raw)
             if type(frontier) is not dict or frontier.get('schema') not in (
-                    'demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
+                    'demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'unknown worker completion frontier')
-            if frontier['schema'] in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
+            if frontier['schema'] in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
                 from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
-                worker_frontier_roots(frontier, bounds=execution._bounds)
+                worker_frontier_roots(frontier, bounds=bounds)
             metrics = frontier.get('metrics', {})
             if type(metrics) is not dict or metrics and set(metrics) != assigned:
                 raise DataflowError('FENCED', 'restored metric ownership differs from assigned stages')
@@ -220,12 +226,17 @@ def restore_node_metrics(execution, image):
         finally:
             raw = frontier = metrics = original = None
             hold.release()
-    execution._node_metrics = restored
-    execution._restored_chunk_metric_rows = chunk_metrics
-    execution._unavailable_node_metric_bases = unavailable
-    execution._restored_metric_output_baseline = sum(value['rows_output']
-        for node in execution._graph.nodes for (occurrence, _), value in restored.items()
-        if occurrence == node.occurrence_id)
+    # Copies and the returned projection remain on the SAME original retained
+    # hold. Only 03 installs them; failure leaves that hold with its original
+    # owner. No temporary decode hold crosses this return boundary.
+    control.reserve_retained((restored, chunk_metrics, unavailable), copies=2)
+    return MappingProxyType(dict(action_id=action_id, control_owner=control,
+        node_metrics=MappingProxyType({key: MappingProxyType(dict(value)) for key,value in restored.items()}),
+        restored_chunk_metric_rows=MappingProxyType({key: MappingProxyType(dict(value)) for key,value in chunk_metrics.items()}),
+        unavailable_node_metric_bases=frozenset(unavailable),
+        restored_metric_output_baseline=sum(value['rows_output']
+            for node in graph.nodes for (occurrence, _), value in restored.items()
+            if occurrence == node.occurrence_id)))
 
 class _ObservedTiming:
     def __init__(self, value):
@@ -242,29 +253,28 @@ class _ObservedTiming:
                 'method': 'observed_maximum_upper_bound'}
 
 
-def measured_memory(execution, labels):
+def measured_memory(graph, physical, labels):
     """Join/reducer steps of the sealed plan granted less than their maximum-row window."""
     from demiflow.execution.contracts.relational_region import measured_relational_windows
-    physical = execution._physical
     return [{'stage': labels.get(occurrence, occurrence), 'occurrence_id': occurrence, 'kind': kind,
              'granted_bytes': granted, 'preferred_bytes': preferred,
              'row_bytes_hint': physical.bounds.max_row_bytes * granted // preferred}
-            for occurrence, kind, granted, preferred in measured_relational_windows(execution._graph, physical)]
+            for occurrence, kind, granted, preferred in measured_relational_windows(graph, physical)]
 
 
-def _observation_totals(execution, occurrences):
+def _observation_totals(snapshot, occurrences):
     """An absent partition or an unknown old base cannot prove a full total."""
-    unavailable = getattr(execution, '_unavailable_node_metric_bases', ())
+    unavailable = snapshot['unavailable_node_metric_bases']
     rows_input = rows_output = count = 0
     input_known = output_known = True
-    for stage in execution._physical.stages:
+    for stage in snapshot['physical'].stages:
         for occurrence in stage.occurrences:
             if occurrence not in occurrences:
                 continue
             for partition in stage.partitions:
                 count += 1
                 key = occurrence, partition
-                value = execution._node_metrics.get(key)
+                value = snapshot['node_metrics'].get(key)
                 if value is None:
                     input_known = output_known = False
                     continue
@@ -281,28 +291,41 @@ def _observation_totals(execution, occurrences):
             'emitted': rows_output if count and output_known else None}
 
 
-def stream_observations(execution, stats):
+def observation_labels(journal, *, action_id, graph, bounds, memory_admission):
+    """Validate original sealed labels using the caller's retained decode port.
+
+    Return an immutable projection for explicit handoff to 03. Missing original
+    labels remain None; they never establish stage counts or a zero baseline.
+    """
+    from types import MappingProxyType
     from demiflow.execution.contracts.recovery_contract import document
-    nodes = {node.occurrence_id: node for node in execution._graph.nodes}
-    labels = getattr(execution, '_observation_labels', None)
+    facts = journal.source_binding(action_id + '-dataflow-sealed', memory_admission=memory_admission)
+    labels = facts.get('observation_labels') if facts is not None else None
     if labels is None:
-        facts = execution._action.context.journal.source_binding(execution._action.action_id + '-dataflow-sealed')
-        labels = facts.get('observation_labels', {}) if facts is not None else {}
-        if (type(labels) is not dict or not set(labels) <= set(nodes)
-                or any(type(v) is not str or not v for v in labels.values())
-                or len(set(labels.values())) != len(labels)):
-            raise DataflowError('CORRUPT_ARTIFACT', 'sealed observation labels differ from graph')
-        document(labels, execution._bounds.max_control_bytes)
-        execution._observation_labels = labels
+        return None
+    nodes = {node.occurrence_id for node in graph.nodes}
+    if (type(labels) is not dict or not set(labels) <= nodes
+            or any(type(value) is not str or not value for value in labels.values())
+            or len(set(labels.values())) != len(labels)):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Sealed observation labels differ from original graph')
+    document(labels, bounds.max_control_bytes)
+    memory_admission.admit_value(labels)
+    return MappingProxyType(dict(labels))
+
+
+def stream_observations(snapshot, stats):
+    """Project the borrowed 03 snapshot synchronously, retaining no source view."""
+    nodes = {node.occurrence_id: node for node in snapshot['graph'].nodes}
+    labels = snapshot['labels'] or {}
     policies = {}
     # Order and names come from the SAME sealed graph, including repeated
     # occurrences. Source/terminal control nodes are not business stages.
     stages = {}
     for occurrence in nodes:
         if occurrence in labels:
-            stages[labels[occurrence]] = _observation_totals(execution, (occurrence,))
+            stages[labels[occurrence]] = _observation_totals(snapshot, (occurrence,))
     if not stages:
-        stages['output'] = _observation_totals(execution, execution._graph.terminals)
+        stages['output'] = _observation_totals(snapshot, snapshot['graph'].terminals)
     stats.stages = stages
     for occurrence, node in nodes.items():
         name = labels.get(occurrence, occurrence)
@@ -315,5 +338,4 @@ def stream_observations(execution, stats):
     stats.metrics['stage_policies'] = policies
     # This explicit callback reads control facts only. Samples remain optional
     # and cannot imply a zero failure count, latency or token/cost total.
-    configured = bool(execution._services.diagnostics)
-    stats.metrics['diagnostics'] = {'availability': 'unavailable' if configured else 'disabled'}
+    stats.metrics['diagnostics'] = {'availability': snapshot['metadata']['diagnostics_availability']}

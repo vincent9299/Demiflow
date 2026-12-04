@@ -35,7 +35,7 @@ def migrate(db):
                '(pending_commit_id) WHERE pending_commit_id IS NOT NULL')
 
 
-def _roles(db, action_id, commit_id, maximum):
+def _roles(db, action_id, commit_id, maximum, *, bounds=None):
     limits = db.execute("SELECT json_extract(document,'$.limits.max_artifacts'),"
                         "json_extract(document,'$.limits.max_control_bytes') FROM runtime_identity").fetchone()
     maximum = min(maximum, limits[0])
@@ -44,6 +44,11 @@ def _roles(db, action_id, commit_id, maximum):
         (action_id, commit_id)).fetchone()[0]
     if size > limits[1]:
         raise RecoveryContractError('Recovery roles exceed the original control byte bound')
+    if bounds is not None:
+        from .recovery_read_budget import preflight
+        preflight(db, [('SELECT root_document AS value FROM runtime_artifact_closures '
+                       'WHERE recovery_action_id=? AND recovery_commit_id=?', (action_id, commit_id))],
+                  bounds=bounds, maximum=limits[1], max_documents=maximum)
     rows = db.execute('SELECT recovery_role,root_document,status,operation_id,member_count '
         'FROM runtime_artifact_closures WHERE recovery_action_id=? AND recovery_commit_id=? '
         'ORDER BY recovery_role,root_document LIMIT ?', (action_id, commit_id, maximum + 1)).fetchall()
@@ -60,8 +65,15 @@ def _roles(db, action_id, commit_id, maximum):
     return values
 
 
-def current(db, action_id):
+def current(db, action_id, *, bounds=None, deadline=None):
     """Read a positive generation proof in the caller's original transaction."""
+    from .recovery_read_budget import check_deadline
+    check_deadline(deadline)
+    if bounds is not None:
+        from demiflow.execution.contracts.dataflow import Bounds
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        if type(bounds) is not Bounds:
+            raise DataflowError('INVALID_CONTRACT', 'Recovery generation requires original Bounds')
     columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_actions)')}
     if 'recovery_commit_id' not in columns:
         return None
@@ -75,9 +87,10 @@ def current(db, action_id):
     if (type(revision) is not int or revision < 1 or fact is None or fact[0] != 'acked'
             or not fact[1] or fact[2] != revision or fact[3] is None):
         raise RecoveryContractError('Current recovery generation lacks its original ACK proof')
-    values = _roles(db, action_id, commit_id, _MAX_ROOTS)
+    values = _roles(db, action_id, commit_id, _MAX_ROOTS, bounds=bounds)
     if identity(values) != fact[3]:
         raise RecoveryContractError('Current recovery generation role projection differs')
+    check_deadline(deadline)
     return dict(action_id=action_id, confirmed_commit_id=commit_id, revision=revision)
 
 
