@@ -278,9 +278,11 @@ def test_file_reader_decoder_body_moves_to_the_block_hold(tmp_path, snapshot16_d
         reader.close()
 
 
-def test_chunk_wrapper_passes_the_reader_residual_through(snapshot16_double):
-    from types import SimpleNamespace as NS
-    from demiflow.execution.sources.chunk_reader import SourceChunkReader
-    wrapper = SourceChunkReader.__new__(SourceChunkReader)
-    wrapper.reader = NS(non_native_retained_bytes=7)
-    assert wrapper.non_native_retained_bytes == 7
+def test_chunk_wrapper_includes_its_own_metadata_and_original_reader(tmp_path):
+    from test_module_09_source_fixture import memory_source
+    from test_runtime_v3_artifact_accounting import store_fixture
+    with store_fixture(tmp_path) as (_, store, _), memory_source(3, store=store) as (reader, _):
+        inner = reader.reader.native_holdings
+        outer = reader.native_holdings
+        assert outer.non_native_retained_bytes > inner.non_native_retained_bytes
+        assert set(f.identity for _, f in outer.holdings) >= set(f.identity for _, f in inner.holdings)

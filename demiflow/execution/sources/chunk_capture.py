@@ -36,11 +36,11 @@ def _frozen(value):
 
 def capture_chunk_source(reader, *, bounds):
     """Freeze original owners only; no reader I/O or active-tail flush."""
-    from .source_readers import capture_source_state
+    from .source_readers import _ordinary_source_capture, _register_source_capture
     from .chunk_reader import _cursor
     from demiflow.execution.contracts.record_codec import metadata_bytes, retained_records_bytes
     from demiflow.execution.contracts.dataflow_codec import _project_payload
-    base = capture_source_state(reader.reader, bounds=bounds)
+    base = _ordinary_source_capture(reader.reader, bounds=bounds)
     if base.pending_records:
         raise DataflowError('CAPACITY_PENDING', 'Chunk source has an unadmitted pending original record')
     blocks = reader._blocks
@@ -73,7 +73,8 @@ def capture_chunk_source(reader, *, bounds):
     if retained > base.resident_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Source chunk capture exceeds its original retained grant')
     state = _ChunkCapture(reader.policy, reader.split_ordinal, building, ready)
-    return replace(base, retained_bytes=retained, chunk_state=state)
+    return _register_source_capture(replace(base, retained_bytes=retained, chunk_state=state,
+        _metadata_bytes=base._metadata_bytes + metadata), reader, bounds)
 
 
 def _capture_forest(store, bounds, capture):
@@ -84,7 +85,7 @@ def _capture_forest(store, bounds, capture):
     held = [0]
     def frame_call(function, *args, **kwargs):
         return function(*args, resident_bytes=capture.resident_bytes,
-            retained=capture.retained_bytes + held[0], **kwargs)
+            retained=capture.unaccounted_bytes + held[0], **kwargs)
     forest = SegmentForest(store, bounds, frame_call=frame_call)
     def refresh():
         # Metering only: 14 metadata_facts, no state copy (R2 ruling).
@@ -103,7 +104,7 @@ def _persist_records(records, *, rows, logical_bytes, store, bounds, capture, ma
         if count > rows or logical > logical_bytes:
             raise DataflowError('CORRUPT_ARTIFACT', 'Captured source records exceed their original declaration')
         size, parts = frame_parts(record, bounds, resident_bytes=capture.resident_bytes,
-                                 retained=capture.retained_bytes + held[0])
+                                 retained=capture.unaccounted_bytes + held[0])
         try:
             if forest.bytes + size > maximum_material_bytes:
                 raise DataflowError('BUDGET_EXCEEDED', 'Source material exceeds its original capture budget')

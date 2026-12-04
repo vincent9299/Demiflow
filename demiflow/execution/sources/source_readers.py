@@ -7,7 +7,7 @@ lives in the channel, never here).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, replace, field
 from demiflow.execution.contracts.dataflow import stage_resident_bytes
 
 import gzip
@@ -54,6 +54,67 @@ class SourceCapture:
     resident_bytes: int
     retained_bytes: int
     chunk_state: object | None = None
+    _metadata_bytes: int = field(default=0, repr=False, compare=False)
+    _projection: object = field(default=None, repr=False, compare=False)
+    _closed: bool = field(default=False, repr=False, compare=False)
+
+    def _holding_parts(self):
+        from demiflow.execution.contracts.record_codec import record_holding_components
+        records = self.pending_records
+        if self.chunk_state is not None:
+            state = self.chunk_state
+            records += (() if state.building is None else state.building.records)
+            records += tuple(record for _, rows in state.ready for record in rows)
+        facts, ordinary = record_holding_components(records, bounds=self._projection.bounds)
+        return tuple(('capture-' + str(i), fact) for i, fact in enumerate(facts)), ordinary + self._metadata_bytes
+
+    @property
+    def native_holdings(self):
+        """Complete original body/residual snapshot; old queries retain their pins."""
+        return self._projection.sample()
+
+    @property
+    def non_native_retained_bytes(self):
+        """Ordinary capture fields in the same complete holding projection."""
+        return self.native_holdings.non_native_retained_bytes
+
+    @property
+    def unaccounted_bytes(self):
+        """Standalone charge only when no original physical callback is bound."""
+        return self.retained_bytes if self._projection is None or self._projection.account is None else 0
+
+    def close(self):
+        """Drop actual captured bodies; retry a failed release notification."""
+        if not self._closed:
+            object.__setattr__(self, 'pending_records', ())
+            object.__setattr__(self, 'chunk_state', None)
+            from demiflow.execution.contracts.record_codec import metadata_bytes
+            object.__setattr__(self, '_metadata_bytes', metadata_bytes((self.source_id,
+                self.cursor.offset, self.cursor.pending_refs, self.cursor.lease_ref)))
+            object.__setattr__(self, '_closed', True)
+        if self._projection is not None:
+            self._projection.changed(force=True)
+
+
+def _close_sync_capture(reader):
+    # A failed release remains reachable from the original reader for retry.
+    capture = getattr(reader, '_sync_capture', None)
+    if capture is not None:
+        capture.close()
+        reader._sync_capture = None
+
+
+def _register_source_capture(capture, reader, bounds):
+    from demiflow.execution.contracts.resident_projection import ResidentProjection
+    # _holding_parts reads the projection's original bounds during construction.
+    from types import SimpleNamespace
+    object.__setattr__(capture, '_projection', SimpleNamespace(bounds=bounds))
+    projection = ResidentProjection(capture, bounds, capture._holding_parts)
+    object.__setattr__(capture, '_projection', projection)
+    account = getattr(reader, '_native_account', None)
+    if account is not None:
+        projection.bind(account)
+    return capture
 
 
 @dataclass(frozen=True)
@@ -112,6 +173,16 @@ def _native_pending_records(reader, native, bounds):
     records = []
     for index in range(native.row_count):
         lineage = native.identity_at(index)
+        from demiflow.execution.contracts.record_codec import (
+            arrow_row_hydration_bound, admit_workspace, retained_records_bytes)
+        peak = arrow_row_hydration_bound(native.rows, index, bounds=bounds)
+        held = retained_records_bytes(records, bounds)
+        frame = getattr(reader, '_shared_frame_call', None)
+        if frame is not None:
+            frame(admit_workspace, peak, bounds, _frame_retained=held)
+        else:
+            admit_workspace(peak, bounds, resident_bytes=stage_resident_bytes(
+                getattr(reader._services, 'assignment', None)), retained=reader.retained_bytes + held)
         row = fallback_row(native.rows, index)
         encoded = _encoded_size(row, max_bytes=bounds.max_row_bytes)
         records.append(Record(lineage.record_id, dict(lineage.source_position), None, row, encoded,
@@ -124,6 +195,10 @@ def capture_source_state(reader, *, bounds) -> SourceCapture:
     if isinstance(reader, SourceChunkReader):
         from .chunk_capture import capture_chunk_source
         return capture_chunk_source(reader, bounds=bounds)
+    return _register_source_capture(_ordinary_source_capture(reader, bounds=bounds), reader, bounds)
+
+
+def _ordinary_source_capture(reader, *, bounds):
     if not isinstance(reader, _BaseReader):
         raise DataflowError('INVALID_CONTRACT', 'Source does not provide a stable capture adapter')
     reader._check_open()
@@ -143,21 +218,23 @@ def capture_source_state(reader, *, bounds) -> SourceCapture:
         raise DataflowError('INVALID_CONTRACT', 'Source pending record differs from its read boundary')
     from demiflow.execution.contracts.record_codec import metadata_bytes, retained_record_bytes, resident_limit
     resident = resident_limit(bounds, stage_resident_bytes(getattr(reader._services, 'assignment', None)))
-    retained = metadata_bytes((reader._snapshot.source_id, reader._offset, cursor.pending_refs, cursor.lease_ref))
-    retained += sum(retained_record_bytes(record, bounds) for record in pending)
-    if native is not None:
-        # The real parent buffers stay resident beside the hydrated rows.
-        retained += reader.buffered_bytes
+    metadata = metadata_bytes((reader._snapshot.source_id, cursor.offset, cursor.pending_refs, cursor.lease_ref))
+    from demiflow.execution.contracts.record_codec import retained_records_bytes
+    retained = metadata + retained_records_bytes(pending, bounds)
+    # Hydrated rows are independent ordinary bodies. The original reader keeps
+    # its Arrow parent charged for its own actual lifetime, not this capture's.
     if (retained > resident
             or len(cursor.pending_refs) + (len(pending) if native is not None else 0) > bounds.max_pending_events):
         raise DataflowError('BUDGET_EXCEEDED', 'Source capture exceeds its original retained budget')
-    return SourceCapture(reader._snapshot.source_id, cursor, pending, resident, retained)
+    return SourceCapture(reader._snapshot.source_id, cursor, pending, resident, retained, _metadata_bytes=metadata)
 
 
 def persist_source_state(capture: SourceCapture, *, store, bounds, maximum_material_bytes=None):
     """Save only a fixed source value through its registered candidate view."""
     if type(capture) is not SourceCapture:
         raise DataflowError('INVALID_CONTRACT', 'Source persistence requires an original capture')
+    if capture._closed:
+        raise DataflowError('FENCED', 'Source capture has already released its original bodies')
     if capture.chunk_state is not None:
         from .chunk_capture import persist_chunk_source
         return persist_chunk_source(capture, store=store, bounds=bounds,
@@ -166,9 +243,12 @@ def persist_source_state(capture: SourceCapture, *, store, bounds, maximum_mater
     pending = list(capture.cursor.pending_refs)
     for record in capture.pending_records:
         size, chunks = frame_parts(record, bounds, resident_bytes=capture.resident_bytes,
-                                   retained=capture.retained_bytes, newline=False)
-        pending.append(store.put(chunks, max_bytes=size,
-                                 media_type='application/vnd.demiflow.source-pending.v3'))
+                                   retained=capture.unaccounted_bytes, newline=False)
+        try:
+            pending.append(store.put(chunks, max_bytes=size,
+                                     media_type='application/vnd.demiflow.source-pending.v3'))
+        finally:
+            chunks.close()
     cursor = replace(capture.cursor, offset=thaw_record_value(capture.cursor.offset),
                      pending_refs=tuple(pending))
     return cursor, None, ()
@@ -920,17 +1000,21 @@ class _BaseReader:
         self._native_sync()
 
     def snapshot(self) -> SourceCursor:
+        _close_sync_capture(self)
         capture = capture_source_state(self, bounds=self._services.bounds)
-        cursor, _, _ = persist_source_state(capture, store=self._services.store, bounds=self._services.bounds)
-        if capture.pending_records:
-            # This synchronous compatibility wrapper still owns the reader's
-            # advance boundary. The background persistence API never writes it.
-            self._pending = cursor.pending_refs
-            self._pending_record = None
-            if self._native_pending is not None:
-                self._native_pending = None
-                self._native_released()
-        return cursor
+        self._sync_capture = capture
+        try:
+            cursor, _, _ = persist_source_state(capture, store=self._services.store, bounds=self._services.bounds)
+            if capture.pending_records:
+                # Only this synchronous wrapper owns the advance boundary.
+                self._pending = cursor.pending_refs
+                self._pending_record = None
+                if self._native_pending is not None:
+                    self._native_pending = None
+                    self._native_released()
+            return cursor
+        finally:
+            _close_sync_capture(self)
 
     @property
     def cleanup_complete(self) -> bool:
@@ -947,6 +1031,7 @@ class _BaseReader:
         if self._closed:
             return
         self._stopped = True
+        _close_sync_capture(self)
         if not self._chunk_setup_pending:
             self._teardown()
         self._pending_record = None

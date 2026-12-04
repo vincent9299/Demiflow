@@ -150,6 +150,10 @@ class SourceChunkReader:
         # wrapper adopted by its opening owner can always be closed.
         self.reader, self._blocks, self._view = reader, None, None
         self._closed, self._stopped, self._closed_owners = False, False, set()
+        self._resident_projection = None
+        self._native_account = None
+        self._inner_proposal = None
+        self._publication_hold = 0
         if opening is not None:
             opening._adopt_chunk(self)
         if (not isinstance(reader, _BaseReader) or type(policy) is not ChunkPolicy
@@ -237,6 +241,54 @@ class SourceChunkReader:
         if self._ready:
             self._source_eof = any(item[0].last_in_split for item in self._ready.values())
 
+    def _holding_parts(self):
+        from demiflow.execution.contracts.record_codec import record_holding_components, metadata_bytes
+        from demiflow.execution.contracts.dataflow_codec import _project_payload
+        inner = self._inner_proposal or self.reader.native_holdings
+        records = tuple(self._records) + tuple(row for rows in self._ready_records.values() for row in rows)
+        facts, ordinary = record_holding_components(records, bounds=self.services.bounds)
+        descriptions = tuple((_project_payload(chunk, 'WorkChunk', bounds=self.services.bounds),
+            None if ref is chunk else ref) for chunk, ref in self._ready.values())
+        ordinary += metadata_bytes((descriptions, tuple(self._unsent), self._start,
+            self.next_chunk_ordinal, self.consumed_through, self._rows, self._bytes))
+        ordinary += self._publication_hold
+        ordinary += self._blocks.retained_bytes if self._blocks is not None else 0
+        return (tuple(('inner-' + key, value) for key, value in inner.holdings)
+            + tuple(('chunk-' + str(i), value) for i, value in enumerate(facts)),
+            inner.non_native_retained_bytes + ordinary)
+
+    def _projection(self):
+        if self._resident_projection is None:
+            from demiflow.execution.contracts.resident_projection import ResidentProjection
+            self._resident_projection = ResidentProjection(self, self.services.bounds, self._holding_parts)
+        return self._resident_projection
+
+    def _holding_changed(self):
+        if getattr(self, '_resident_projection', None) is not None:
+            self._resident_projection.changed()
+
+    def _append_record(self, record):
+        from demiflow.execution.contracts.record_codec import record_holding_components
+        facts, ordinary = record_holding_components((record,), bounds=self.services.bounds)
+        projection = self._projection()
+        projection.admit(extra=ordinary + 64, additions=tuple(
+            ('next-row-' + str(i), value) for i, value in enumerate(facts)))
+        self._records.append(record)
+        self._holding_changed()
+
+    def _admit_peer_descriptor(self, locator):
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        from demiflow.execution.contracts.dataflow_codec import _project_payload
+        end = _cursor(self.reader)
+        ref = TransferBlock('demiflow.transfer_block.v1', identity(['source-chunk-block-v1',
+            self.policy.domain_id, self.split_ordinal, self.next_chunk_ordinal]),
+            self._rows, self._bytes, None, locator)
+        chunk = WorkChunk('demiflow.work_chunk.v1', self.policy.domain_id, self.split_ordinal,
+            self.next_chunk_ordinal, ref, self._start, end, self._rows, self._bytes, end.end_of_input)
+        charge = 4 * metadata_bytes(_project_payload(chunk, 'WorkChunk', bounds=self.services.bounds)) + 1024
+        self._projection().admit(extra=charge)
+        self._publication_hold = charge
+
     def _read_descriptor(self, ref):
         if type(ref) is not ArtifactRef or ref.media_type != WORK_CHUNK_MEDIA:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Source ready requires its durable typed descriptor')
@@ -262,7 +314,11 @@ class SourceChunkReader:
         if self.next_chunk_ordinal >= CONTROL_INT_MAX:
             raise DataflowError('BUDGET_EXCEEDED', 'Source chunk ordinal cannot advance within int63')
         if self._start is None:
-            self._start = _cursor(self.reader)
+            start = _cursor(self.reader)
+            from demiflow.execution.contracts.record_codec import metadata_bytes
+            self._projection().admit(extra=metadata_bytes(start) + 256)
+            self._start = start
+            self._holding_changed()
         if self._building_started_ms is None:
             self._building_started_ms = self.services.clock_ms()
         if self.policy.handoff_mode == 'memory_incremental' or self._blocks is not None:
@@ -344,7 +400,7 @@ class SourceChunkReader:
                 size = record.encoded_bytes
                 if size > self._frame_bound or self._bytes + size > self.policy.max_input_bytes:
                     raise DataflowError('BUDGET_EXCEEDED', 'Actual source record exceeds its sealed proof')
-                self._records.append(record)
+                self._append_record(record)
             else:
                 from demiflow.execution.contracts.record_codec import frame_parts
                 size, parts = frame_parts(record, self.services.bounds,
@@ -379,8 +435,14 @@ class SourceChunkReader:
             raise DataflowError('INVALID_CONTRACT', 'Source chunk rows differ from their cursor sequence span')
         if self._blocks is None:
             records = tuple(self._records)
-            locator = self._put_peer(records, format='records',
-                row_count=self._rows, encoded_bytes=self._bytes)
+            try:
+                locator = self._put_peer(records, format='records',
+                    row_count=self._rows, encoded_bytes=self._bytes,
+                    before_publish=self._admit_peer_descriptor)
+            except BaseException:
+                self._publication_hold = 0
+                self._holding_changed()
+                raise
             ref = TransferBlock('demiflow.transfer_block.v1',
                 identity(['source-chunk-block-v1', self.policy.domain_id,
                           self.split_ordinal, self.next_chunk_ordinal]),
@@ -409,6 +471,8 @@ class SourceChunkReader:
         self._start, self._blocks, self._view = None, None, None
         self._building_started_ms = None
         self._records, self._rows, self._bytes = [], 0, 0
+        self._publication_hold = 0
+        self._holding_changed()
         return chunk
 
     def _owner(self):
@@ -455,17 +519,36 @@ class SourceChunkReader:
 
     @property
     def native_holdings(self):
-        """The wrapped reader's NativeHoldingSnapshot (empty until set up)."""
-        return self.reader.native_holdings
+        """Complete wrapper/reader bodies and metadata under one outer owner."""
+        return self._projection().sample()
 
     @property
     def non_native_retained_bytes(self):
-        return self.reader.non_native_retained_bytes
+        return self.native_holdings.non_native_retained_bytes
 
     def bind_native_accounting(self, account, *, bounds):
-        self.reader.bind_native_accounting(account, bounds=bounds)
+        if bounds != self.services.bounds or account is not None and not callable(account):
+            raise DataflowError('INVALID_CONTRACT', 'Chunk holdings require original account and bounds')
+        projection = self._projection()
+        if account is not None:
+            projection.bind(account)
+        else:
+            projection.account = None
+        self._native_account = account
+        def inner_changed(owner, snapshot):
+            if owner is not self.reader:
+                raise DataflowError('FENCED', 'Chunk projection changed its original inner owner')
+            self._inner_proposal = snapshot
+            try:
+                # The inner reader submits its full next state before growth.
+                # The physical account always receives this exposed wrapper.
+                projection.admit()
+            finally:
+                self._inner_proposal = None
+        self.reader.bind_native_accounting(inner_changed if account is not None else None, bounds=bounds)
 
     def bind_native_wakeup(self, wakeup):
+        self._projection().wakeup = wakeup
         self.reader.bind_native_wakeup(wakeup)
 
     @property
@@ -492,6 +575,7 @@ class SourceChunkReader:
         self._ready_records.pop(ordinal, None)
         if ordinal in self._unsent:
             self._unsent.remove(ordinal)
+        self._holding_changed()
 
     def advance_consumed(self, *, domain_id, split_ordinal, through_chunk_ordinal):
         """Mirror the original coordinator's contiguous actual release proof."""
@@ -503,10 +587,15 @@ class SourceChunkReader:
 
     def snapshot(self, *, maximum_material_bytes=None):
         """Synchronous wrapper; the Worker uses separate capture and persistence."""
-        from .source_readers import capture_source_state, persist_source_state
-        return persist_source_state(capture_source_state(self, bounds=self.services.bounds),
-                                    store=self.services.store, bounds=self.services.bounds,
-                                    maximum_material_bytes=maximum_material_bytes)
+        from .source_readers import capture_source_state, persist_source_state, _close_sync_capture
+        _close_sync_capture(self)
+        capture = capture_source_state(self, bounds=self.services.bounds)
+        self._sync_capture = capture
+        try:
+            return persist_source_state(capture, store=self.services.store, bounds=self.services.bounds,
+                                        maximum_material_bytes=maximum_material_bytes)
+        finally:
+            _close_sync_capture(self)
 
     @property
     def retained_bytes(self):
@@ -562,10 +651,13 @@ class SourceChunkReader:
         local records, and a later close() retries only the failed owners.
         """
         if self._closed:
+            if getattr(self, '_resident_projection', None) is not None:
+                self._resident_projection.changed(force=True)
             return
         self._stopped = True
         first = None
-        for name, owner in (('reader', self.reader), ('blocks', self._blocks), ('view', self._view)):
+        for name, owner in (('capture', getattr(self, '_sync_capture', None)),
+                            ('reader', self.reader), ('blocks', self._blocks), ('view', self._view)):
             close = getattr(owner, 'close', None) if owner is not None else None
             if close is None or name in self._closed_owners:
                 continue
@@ -580,6 +672,11 @@ class SourceChunkReader:
             self._closed_owners.add(name)
         if first is not None:
             raise first
+        self._sync_capture = None
         self._records = []
         self._ready_records = {}
+        self._ready = {}
+        self._unsent = []
+        self._publication_hold = 0
         self._closed = True
+        self._holding_changed()
