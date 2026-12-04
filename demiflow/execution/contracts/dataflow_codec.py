@@ -893,6 +893,12 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
             schema, extra = _V4_FIELDS[type_name]
             return (('schema', ('lit', schema)), *original[1:], *extra)
         return original
+    if type_name in ('PhysicalDataflow', 'WorkerAssignment') and payload.get('native_call_schema') is not None:
+        from .dataflow_kinds import NATIVE_WORK_SCOPE_SCHEMA
+        if type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v3', 'demiflow.physical_dataflow.v4'):
+            raise _err('Historical physical format cannot acquire new native identity')
+        fields = _wire_fields(type_name, {key: value for key, value in payload.items() if key != 'native_call_schema'}, wire_schema=wire_schema)
+        return (*fields, ('native_call_schema', ('lit', NATIVE_WORK_SCOPE_SCHEMA)))
     if type_name == 'WorkerAssignment' and payload.get('restore_index') is not None:
         fields = _wire_fields(type_name, {key: value for key, value in payload.items() if key != 'restore_index'}, wire_schema=wire_schema)
         return (*fields, ('restore_index', _JM))
@@ -3134,6 +3140,8 @@ def _identity_project(value):
                      and getattr(value, field.name) is None)
             and not (isinstance(value, ResidencyPlan) and field.name == 'checkpoint_workspace_bytes'
                      and value.checkpoint_workspace_bytes is None)
+            and not (isinstance(value, (PhysicalDataflow, WorkerAssignment)) and field.name == 'native_call_schema'
+                     and value.native_call_schema is None)
             and not (isinstance(value, WorkerAssignment) and field.name == "native_limits"
                      and value.native_limits is None)
             and not (isinstance(value, WorkerAssignment) and field.name in {'exchange_shared_min_bytes', 'chunk_policies'}
@@ -3215,6 +3223,7 @@ def compute_physical_digest(physical: PhysicalDataflow) -> str:
         for field in dataclasses.fields(physical)
         if field.name != "plan_id" and (physical.jobs or field.name not in {"jobs", "value_edges"})
         and not (field.name == 'checkpoint_storage_bytes' and physical.checkpoint_storage_bytes is None)
+        and not (field.name == 'native_call_schema' and physical.native_call_schema is None)
     }
     return _canonical_sha(["dataflow-physical-v4" if physical.jobs else "dataflow-physical-v3", projection])
 

@@ -1170,8 +1170,13 @@ class PhysicalDataflow:
     value_edges: tuple[ValueEdge, ...] = ()
     chunk_policies: Mapping[str, ChunkPolicy] = field(default_factory=dict)
     checkpoint_storage_bytes: int | None = None
+    native_call_schema: str | None = None
 
     def __post_init__(self):
+        from .dataflow_kinds import validate_native_call_schema
+        validate_native_call_schema(self.native_call_schema)
+        if self.native_call_schema is not None and self.schema in ('demiflow.physical_dataflow.v3', 'demiflow.physical_dataflow.v4'):
+            raise _err('Historical physical format cannot acquire new native identity')
         _value_ports(self, FitJobStage, "demiflow.physical_dataflow")
         if not isinstance(self.chunk_policies, _RuntimeMapping):
             raise _err('PhysicalDataflow.chunk_policies must be a mapping')
@@ -1788,8 +1793,11 @@ class WorkerAssignment:
     track_input_progress: bool = False
     request_bindings: RequestBindings | None = None
     restore_index: Mapping[str, Json] | None = None
+    native_call_schema: str | None = None
 
     def __post_init__(self):
+        from .dataflow_kinds import validate_native_call_schema
+        validate_native_call_schema(self.native_call_schema)
         if not isinstance(self.bounds, Bounds):
             raise _err('WorkerAssignment.bounds must be a Bounds')
         if self.restore_index is not None:
@@ -3669,8 +3677,12 @@ class HostEndpoint(Protocol):
     def worker_identity(self) -> tuple[str, str]: ...
 
     @property
-    def logical_worker_identity(self) -> tuple[str, int] | None:
-        """Current dispatched work/epoch; dispatch alone never proves started."""
+    def logical_worker_identity(self) -> tuple[tuple[str, str], tuple[str, int] | None]:
+        """Original ((allocation, boot), (work, epoch) or None) projection.
+
+        The physical pair remains present while no work is dispatched. The
+        work pair alone never proves that the dispatched work has started.
+        """
         ...
 
     def binding_snapshot(self):
@@ -3696,6 +3708,13 @@ class HostEndpoint(Protocol):
     def poll(self, *, max_events: int, deadline_ms: int) -> tuple[WorkerEvent, ...]: ...
     def request_cut(self, request: CutRequest) -> None: ...
     def request_capture(self, command: Mapping[str, Json]) -> None: ...
+    def adopt_checkpoint_gap(self, command: Mapping[str, Json], *, deadline_ms: int) -> None:
+        """Wait for the original business handle's actual gap-adopted ACK.
+
+        An unknown response retains the original capture and first deadline;
+        enqueue/flush alone does not acknowledge adoption.
+        """
+        ...
     def send_checkpoint_frontier(self, command: Mapping[str, Json]) -> None: ...
     def acknowledge_checkpoint_release(self, event: WorkerEvent) -> None: ...
     def acknowledge_completed_capture(self, event: WorkerEvent, *, completion_ref: ArtifactRef) -> None: ...

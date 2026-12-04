@@ -152,3 +152,17 @@ def validate_indexed_work_restore(index, *, work, restore_ref, action_id, plan_i
     if match != expected:
         raise DataflowError('FENCED', 'Current work restore is absent or differs from its authenticated index')
     return match
+
+
+def restore_index_roots(value, *, bounds):
+    """Enumerate the original typed image/work refs from an authenticated index.
+
+    14 authenticates the complete index artifact before using this projection.
+    Returning these refs grants neither a checkpoint ACK nor work-state reads;
+    those still require 13's original image and current 15 work authority.
+    """
+    from .dataflow import ArtifactRef, canonical_recovery_roots
+    value = freeze_restore_index(value, bounds=bounds)
+    refs = (ArtifactRef(**dict(value['image_ref'])), *(ArtifactRef(**dict(member['restore_ref']))
+             for member in value['members']))
+    return canonical_recovery_roots(refs, ())[0]

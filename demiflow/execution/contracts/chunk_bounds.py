@@ -73,11 +73,11 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
             buffers=[None] * buffers, effects=[None] * effects,
             sinks={('s' * 108 + f'{i:020d}'): None for i in range(sinks)},
             completion_reason='terminal_satisfied', chunk=None,
-            boundary_ref=None, source_window_usage=[])
+            boundary_ref=None, source_window_usage=[], terminal_stop_digest='f' * 64)
         completion_bytes = (size(completion) + chunk_bytes - 4
             + len(policy.source_split_ids) * (source_cursor_bytes - 4)
             + channels * (output_bytes - 4) + (buffers + effects + sinks) * (reference - 4)
-            + usage['encoded_bytes'] - size([]))
+            + usage['encoded_bytes'] - size([]) + reference - 4)
         frontier = dict(schema='demiflow.chunk_frontier.v1', domain_id='f' * 64,
             next_split_ordinal=maximum, next_chunk_ordinal=maximum,
             source_cursors=[None] * len(policy.source_split_ids), ready_work=[], completed={},
@@ -120,7 +120,7 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
     completion_memory = (mem(completion) - (1 + len(policy.source_split_ids) + channels + buffers + effects + sinks) * none
         + chunk_memory + len(policy.source_split_ids) * source_memory + channels * output_memory
         + (buffers + effects + sinks) * reference_memory
-        + usage['resident_bytes'] - mem([]))
+        + usage['resident_bytes'] - mem([]) + reference_memory - none)
     # Mapping and sequence entries include their real bounded key/pointer
     # envelopes; all leaves are charged independently without alias discount.
     evidence_memory = max(reference_memory + mem(typed('ArtifactRef')) - none,
@@ -136,36 +136,46 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
     return MappingProxyType(result)
 
 
-def chunk_capture_metadata_bounds(metadata, *, work_units, source_units, window, input_refs, bounds):
-    """Bound global cut context and each original unit's v3 capture bundle.
-
-    Every compute position may retain completion and work identity in the
-    cut, while its data owner has an active or completed local contribution.
-    The complete global context is resident on each capturing physical unit.
-    The caller separately charges the coordinator and the original stage grants.
-    """
+def _capture_counts(work_units, source_units, window, input_refs, bounds):
     values = work_units, source_units, window, input_refs
-    if any(type(value) is not int or value <= 0 for value in values) or source_units > work_units:
+    if any(type(value) is not int or not 0 < value <= CONTROL_INT_MAX for value in values) or source_units > work_units:
         raise DataflowError('INVALID_CONTRACT', 'Chunk capture needs sealed unit and W counts')
     count = source_units + (work_units - source_units) * window
-    if count > bounds.max_pending_events:
+    if max(work_units, window, input_refs, count) > bounds.max_pending_events:
         return None
-    def base(value):
-        return _json_shape(value, bounds.max_control_bytes)[0], metadata_structure_bound(value)
-    cut = dict(schema='demiflow.dataflow_cut_request.v5', cut_id='f' * 64, sequence=CONTROL_INT_MAX,
-        plan_revision=CONTROL_INT_MAX, route_epoch=CONTROL_INT_MAX, final=False, participants=[],
-        work_specs={}, work_assignments={}, chunk_frontiers={}, handoff_completions={})
-    cut_wire, cut_memory = base(cut)
-    binding_wire, binding_memory = base(['a' * 128, 'b' * 128, CONTROL_INT_MAX])
-    key_wire, key_memory = base('f' * 64)
-    cut_wire += metadata['chunk_frontier'] + count * (metadata['partition_work'] +
-        metadata['work_completion'] + binding_wire + 4 * (key_wire + 4))
-    cut_memory += metadata['chunk_frontier_memory'] + count * (metadata['partition_work_memory'] +
-        metadata['work_completion_memory'] + binding_memory + 4 * (key_memory + 128))
-    # Work identity, source building/ready/retained W descriptors, original
-    # input/ref cursor, partial output and completed_digest use the same closed
-    # local envelope. A source owns W descriptors; a compute work owns its
-    # input roots and partial output. These modes cannot occur in one local.
+    return count
+
+
+def _capture_size(value, bounds):
+    return _json_shape(value, bounds.max_control_bytes)[0], metadata_structure_bound(value)
+
+
+def chunk_capture_metadata_component(metadata, *, work_units, source_units, window, input_refs, bounds):
+    """Project one domain's variable cut/local costs, without a global cut shell.
+
+    Inputs are 09's original sealed unit counts and this domain's 16 metadata
+    proof. Return None when an owner proof is unknown or a finite count exceeds
+    the window. No subgraph, physical grant or checkpoint P is synthesized.
+    """
+    from demiflow.resources.contracts import _plain_mapping
+    count = _capture_counts(work_units, source_units, window, input_refs, bounds)
+    if count is None or metadata is None:
+        return None
+    required = ('chunk_frontier', 'partition_work', 'work_completion', 'work_chunk')
+    names = (*required, *(name + '_memory' for name in required))
+    if _plain_mapping(metadata) is None or any(name not in metadata or type(metadata[name]) is not int
+            or not 0 < metadata[name] <= CONTROL_INT_MAX for name in names):
+        raise DataflowError('INVALID_CONTRACT', 'Capture component needs complete original format proofs')
+    base = lambda value: _capture_size(value, bounds)
+    try:
+        binding_wire, binding_memory = base(['a' * 128, 'b' * 128, CONTROL_INT_MAX])
+        key_wire, key_memory = base('f' * 64)
+    except DataflowError as exc:
+        if exc.code == 'BUDGET_EXCEEDED':
+            return None
+        raise
+    entries_wire = count * (metadata['partition_work'] + metadata['work_completion'] + binding_wire + 4 * (key_wire + 4))
+    entries_memory = count * (metadata['partition_work_memory'] + metadata['work_completion_memory'] + binding_memory + 4 * (key_memory + 128))
     position = dict(member_index=CONTROL_INT_MAX, frame_position=CONTROL_INT_MAX)
     state = dict(completed_digest='f' * 64, work_identity=None,
         input_cursor=dict(schema='demiflow.chunk-input-cursor.v1', work_id='f' * 64,
@@ -175,15 +185,121 @@ def chunk_capture_metadata_bounds(metadata, *, work_units, source_units, window,
     local = dict(schema='demiflow.local_boundary.v3', cut_id='f' * 64, work_id='f' * 64,
         plan_revision=CONTROL_INT_MAX, inputs=[], outputs=[], pending_inputs=[], gaps=[], state_ids=[],
         prefix=dict(inputs=[], outputs=[], output_positions=[]), chunk_state=state)
-    local_wire, local_memory = base(local)
+    try:
+        local_wire, local_memory = base(local)
+    except DataflowError as exc:
+        if exc.code == 'BUDGET_EXCEEDED':
+            return None
+        raise
     local_wire += metadata['partition_work'] + max(window, input_refs + 1) * metadata['work_chunk']
     local_memory += metadata['partition_work_memory'] + max(window, input_refs + 1) * metadata['work_chunk_memory']
-    all_local = count * local_wire
-    if (cut_wire > bounds.max_control_bytes or local_wire > min(bounds.max_control_bytes, bounds.max_state_bytes)
-            or all_local > bounds.max_state_bytes):
+    result = dict(participants=count, cut_entry_bytes=entries_wire, cut_entry_memory=entries_memory,
+        frontier_bytes=metadata['chunk_frontier'] + key_wire + 4,
+        frontier_memory=metadata['chunk_frontier_memory'] + key_memory + 128,
+        local_bytes=local_wire, local_memory=local_memory, all_local_bytes=count * local_wire,
+        coordinator_local_memory=count * (local_memory + metadata['work_completion_memory']),
+        unit_local_memory=window * (local_memory + metadata['work_completion_memory']),
+        unit_save_memory=4 * local_memory + 2 * local_wire)
+    if (max(result.values()) > CONTROL_INT_MAX
+            or local_wire > min(bounds.max_control_bytes, bounds.max_state_bytes)):
+        return None
+    return MappingProxyType(result)
+
+
+_COMPONENT_FIELDS = frozenset({'participants', 'cut_entry_bytes', 'cut_entry_memory',
+    'frontier_bytes', 'frontier_memory', 'local_bytes', 'local_memory', 'all_local_bytes',
+    'coordinator_local_memory', 'unit_local_memory', 'unit_save_memory'})
+_WHOLE_FIELDS = frozenset({'count', 'partition_work_bytes', 'partition_work_memory',
+    'work_completion_bytes', 'work_completion_memory', 'local_bytes', 'local_memory'})
+
+
+def compose_capture_metadata_bounds(domains, *, whole_units=None, bounds):
+    """Compose one global cut from all domain components and outside whole units.
+
+    ``domains`` maps original domain SHA to chunk_capture_metadata_component's
+    result. ``whole_units`` maps original stage ID to count plus owner-proved
+    partition_work/work_completion/local byte and memory maxima. Missing proofs
+    return None. 09 proves whole payload members; 16 adds only the common closed
+    cut grammar. Each unit receives the *same* global context; coordinator costs
+    count it once. Per-domain W remains distinct. Returned per-unit bounds do
+    not reserve resources, duplicate H/P, or infer simultaneous physical owners.
+    """
+    from demiflow.resources.contracts import _plain_mapping
+    from .dataflow import _sha256, _ident
+    if domains is None:
+        return None
+    whole_units = {} if whole_units is None else whole_units
+    if (_plain_mapping(domains) is None or _plain_mapping(whole_units) is None
+            or len(domains) + len(whole_units) > bounds.max_nodes):
+        raise DataflowError('INVALID_CONTRACT', 'Global capture needs bounded original domain/whole maps')
+    components, whole = {}, {}
+    for key, value in domains.items():
+        _sha256(key, 'Capture domain')
+        if value is None:
+            return None
+        if (_plain_mapping(value) is None or set(value) != _COMPONENT_FIELDS
+                or any(type(n) is not int or not 0 < n <= CONTROL_INT_MAX for n in value.values())):
+            raise DataflowError('INVALID_CONTRACT', 'Invalid original domain format component')
+        components[key] = value
+    for key, value in whole_units.items():
+        _ident(key, 'Whole capture stage')
+        if value is None:
+            return None
+        if (_plain_mapping(value) is None or set(value) != _WHOLE_FIELDS
+                or any(type(n) is not int or not 0 < n <= CONTROL_INT_MAX for n in value.values())):
+            raise DataflowError('INVALID_CONTRACT', 'Whole capture requires complete owner-proved format limits')
+        if value['local_bytes'] > min(bounds.max_control_bytes, bounds.max_state_bytes):
+            return None
+        whole[key] = value
+    count = sum(v['participants'] for v in components.values()) + sum(v['count'] for v in whole.values())
+    if not count or count > bounds.max_pending_events:
+        return None
+    cut = dict(schema='demiflow.dataflow_cut_request.v5', cut_id='f' * 64, sequence=CONTROL_INT_MAX,
+        plan_revision=CONTROL_INT_MAX, route_epoch=CONTROL_INT_MAX, final=False, participants=[],
+        work_specs={}, work_assignments={}, chunk_frontiers={}, handoff_completions={})
+    base = lambda value: _capture_size(value, bounds)
+    try:
+        cut_wire, cut_memory = base(dict(schema='demiflow.runtime_wire.v6', type='CutRequest', payload=cut))
+        binding_wire, binding_memory = base(['a' * 128, 'b' * 128, CONTROL_INT_MAX])
+        key_wire, key_memory = base('f' * 64)
+    except DataflowError as exc:
+        if exc.code == 'BUDGET_EXCEEDED':
+            return None
+        raise
+    cut_wire += sum(v['frontier_bytes'] + v['cut_entry_bytes'] for v in components.values())
+    cut_memory += sum(v['frontier_memory'] + v['cut_entry_memory'] for v in components.values())
+    cut_wire += sum(v['count'] * (v['partition_work_bytes'] + v['work_completion_bytes']
+        + binding_wire + 4 * (key_wire + 4)) for v in whole.values())
+    cut_memory += sum(v['count'] * (v['partition_work_memory'] + v['work_completion_memory']
+        + binding_memory + 4 * (key_memory + 128)) for v in whole.values())
+    all_local = sum(v['all_local_bytes'] for v in components.values()) + sum(v['count'] * v['local_bytes'] for v in whole.values())
+    coordinator = cut_memory + sum(v['coordinator_local_memory'] for v in components.values())
+    coordinator += sum(v['count'] * (v['local_memory'] + v['work_completion_memory']) for v in whole.values())
+    if (cut_wire > bounds.max_control_bytes or all_local > bounds.max_state_bytes
+            or max(cut_memory, coordinator) > CONTROL_INT_MAX):
+        return None
+    def unit(value, *, chunk):
+        return MappingProxyType(dict(local_bytes=value['local_bytes'], local_memory=value['local_memory'],
+            unit_capture_memory=cut_memory + (value['unit_local_memory'] if chunk else value['local_memory'] + value['work_completion_memory']),
+            unit_save_memory=value['unit_save_memory'] if chunk else 4 * value['local_memory'] + 2 * value['local_bytes']))
+    domain_units = {key: unit(value, chunk=True) for key, value in components.items()}
+    whole_units = {key: unit(value, chunk=False) for key, value in whole.items()}
+    if any(max(value.values()) > CONTROL_INT_MAX for value in (*domain_units.values(), *whole_units.values())):
         return None
     return MappingProxyType(dict(global_cut_bytes=cut_wire, global_cut_memory=cut_memory,
-        local_bytes=local_wire, local_memory=local_memory, all_local_bytes=all_local,
-        coordinator_memory=cut_memory + count * (local_memory + metadata['work_completion_memory']),
-        unit_capture_memory=cut_memory + window * (local_memory + metadata['work_completion_memory']),
-        unit_save_memory=4 * local_memory + 2 * local_wire))
+        all_local_bytes=all_local, coordinator_memory=coordinator,
+        domains=MappingProxyType(domain_units), whole_units=MappingProxyType(whole_units)))
+
+
+def chunk_capture_metadata_bounds(metadata, *, work_units, source_units, window, input_refs, bounds):
+    """Legacy single-domain query, using the same one-shell global composition."""
+    component = chunk_capture_metadata_component(metadata, work_units=work_units, source_units=source_units,
+        window=window, input_refs=input_refs, bounds=bounds)
+    if component is None:
+        return None
+    global_ = compose_capture_metadata_bounds({'0' * 64: component}, bounds=bounds)
+    if global_ is None:
+        return None
+    unit = global_['domains']['0' * 64]
+    return MappingProxyType({key: global_[key] for key in ('global_cut_bytes', 'global_cut_memory',
+        'all_local_bytes', 'coordinator_memory')} | dict(unit))

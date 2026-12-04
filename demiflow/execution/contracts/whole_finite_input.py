@@ -47,10 +47,13 @@ def validate_whole_finite_inputs(work, *, inputs, seals, bounds):
     """Require every finite edge's fixed ref; legacy empty refs grant no access.
 
     ``seals`` maps original edge_id to WholeFiniteSeal, in any mapping order.
-    work.input_refs is the same seal sequence ordered by edge_id (including a
-    shared seal used by distinct edges). No live/late authorization is created.
+    The finite subsequence of work.input_refs follows the original sealed
+    input order. Other entries remain 11/13's authenticated parked/durable
+    carriers; this finite-only check never grants access to those entries.
+    One original carrier cannot identify two different input edges.
     """
-    from .dataflow import PartitionWork, ExchangeSpec
+    from .dataflow import PartitionWork, ExchangeSpec, ArtifactRef
+    from .record_codec import SEAL_MEDIA_TYPE
     from demiflow.resources.contracts import _plain_mapping
     if (type(work) is not PartitionWork or work.chunk is not None or type(inputs) is not tuple
             or len(inputs) > bounds.max_edges or any(type(spec) is not ExchangeSpec for spec in inputs)
@@ -62,8 +65,15 @@ def validate_whole_finite_inputs(work, *, inputs, seals, bounds):
         raise DataflowError('FENCED', 'Whole input repeats an original finite edge')
     if set(seals) != set(specs) or any(type(seal) is not WholeFiniteSeal for seal in seals.values()):
         raise DataflowError('FENCED', 'Whole work must bind all and only its original finite inputs')
-    if tuple(seals[key].seal_ref for key in sorted(specs)) != work.input_refs:
+    if (len(work.input_refs) > bounds.max_pending_events
+            or any(type(ref) is not ArtifactRef for ref in work.input_refs)):
+        raise DataflowError('INVALID_CONTRACT', 'Whole input refs require bounded original reliable carriers')
+    if len(set(work.input_refs)) != len(work.input_refs):
+        raise DataflowError('FENCED', 'Whole input repeats an original carrier')
+    finite_refs = tuple(ref for ref in work.input_refs if ref.media_type == SEAL_MEDIA_TYPE)
+    expected = tuple(seals[key].seal_ref for key in specs)
+    if len(set(expected)) != len(expected) or expected != finite_refs:
         raise DataflowError('FENCED', 'Whole work fixed refs differ from the original ordered finite seals')
-    for key in sorted(specs):
+    for key in specs:
         validate_whole_finite_input(work, spec=specs[key], seal=seals[key], bounds=bounds)
     return work.input_refs

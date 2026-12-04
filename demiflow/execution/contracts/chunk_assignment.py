@@ -45,7 +45,9 @@ def validate_chunk_domain_membership(*, stages, splits, policies, exchanges, com
             raise DataflowError('FENCED', 'Chunk stage changed its sealed domain order')
         stage_domains.append((set(_field(stage, 'partitions')), owner))
     for edge in exchanges:
-        key = _field(edge, 'chunk_domain_id')
+        # Original whole-edge wire omits this optional field. Required fields
+        # still use strict indexing above, shared with the DTO's None default.
+        key = edge.get('chunk_domain_id') if type(edge) is dict else edge.chunk_domain_id
         endpoints = set((*_field(edge, 'producer_partitions'), *_field(edge, 'consumer_partitions')))
         attached = [owner for partitions, owner in stage_domains if partitions.intersection(endpoints)]
         if key is None:

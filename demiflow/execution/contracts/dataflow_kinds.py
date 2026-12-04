@@ -244,6 +244,7 @@ MANAGED_HTTP_DEVICES_FIELD = 'managed_http_devices'
 
 NATIVE_BATCH_LEGACY_SCHEMA = 'demiflow.native_batch_membership.v1'
 NATIVE_BATCH_SCHEMA = 'demiflow.native_batch_membership.v2'
+NATIVE_WORK_SCOPE_SCHEMA = 'demiflow.native_work_scope.v1'
 NATIVE_BATCH_KINDS = kinds_with("batch_membership")
 
 
@@ -314,3 +315,33 @@ def native_work_scope(occurrence, partition_id, stable_work_id, *, slot=None):
         _int(slot, 'Native scope slot', maximum=CONTROL_INT_MAX)
         result += (slot,)
     return result
+
+
+def validate_native_call_schema(value):
+    """Accept the explicit sealed work-identity version, or historical absence."""
+    from .dataflow_errors import DataflowError
+    if value is not None and (type(value) is not str or value != NATIVE_WORK_SCOPE_SCHEMA):
+        raise DataflowError('INVALID_CONTRACT', 'Unknown sealed native call identity version')
+    return value
+
+
+def require_native_work_identity(physical, *, assignment=None):
+    """Require a sealed original work-scope version before native execution/resume.
+
+    The marker is part of PhysicalDataflow's original digest. 06/03 must verify
+    that original plan before calling this gate; adding it to an old paid run
+    changes its identity and is not a migration. Missing kernel images cannot
+    prove an old run safe. Optional assignment must carry the same plan/version.
+    This read-only gate neither rewrites history nor creates a new paid key.
+    """
+    from .dataflow import PhysicalDataflow, WorkerAssignment
+    from .dataflow_errors import DataflowError
+    if type(physical) is not PhysicalDataflow:
+        raise DataflowError('INVALID_CONTRACT', 'Native identity gate requires its original sealed physical plan')
+    if physical.native_call_schema != NATIVE_WORK_SCOPE_SCHEMA:
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Original run lacks sealed work-scoped native calls; start a new run')
+    if assignment is not None and (type(assignment) is not WorkerAssignment
+            or (assignment.plan_id, assignment.plan_revision, assignment.native_call_schema) !=
+               (physical.plan_id, physical.plan_revision, physical.native_call_schema)):
+        raise DataflowError('FENCED', 'Native assignment differs from its original sealed call identity')
+    return NATIVE_WORK_SCOPE_SCHEMA
