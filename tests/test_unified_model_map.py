@@ -57,14 +57,20 @@ def dataset_pair(tmp_path):
 
 
 @pytest.mark.parametrize('worker_mode', ['thread', 'process'])
-def test_real_model_map_uses_single_original_manifest_and_checked_row_correspondence(tmp_path, worker_mode):
+@pytest.mark.parametrize('cached', [False, True])
+def test_real_model_map_uses_single_original_manifest_and_checked_row_correspondence(tmp_path, worker_mode, cached):
     _, binding = setup_request(tmp_path)
     provider = Provider()
     with RunContext.start(tmp_path / 'run', training=TrainingDeployment('project', binding, provider),
             execution=ExecutionConfig(worker_mode=worker_mode, workers=1)):
         train, holdout = dataset_pair(tmp_path)
         model = train.fit(recipe=recipe(cardinality='one_to_one', batch_size=2)).select(steps=[1])
-        result = holdout.map(model, fn_kwargs={'factor': 2}, queue_depth=1, execution='inline', callable_scope='stage').take_all(max_rows=3, max_bytes=65536)
+        cache = {'cache_dir': tmp_path / 'cache', 'version': 'v1'} if cached else None
+        predictions = holdout.map(model, fn_kwargs={'factor': 2}, queue_depth=1, execution='inline',
+                                  callable_scope='stage', cache=cache)
+        result = predictions.take_all(max_rows=3, max_bytes=65536)
+        if cached:
+            assert predictions.take_all(max_rows=3, max_bytes=65536) == result
     assert result == [{'score': 8, 'step': 1}, {'score': 8, 'step': 1}, {'score': 16, 'step': 1}]
     assert len(provider.sends) == 1
 

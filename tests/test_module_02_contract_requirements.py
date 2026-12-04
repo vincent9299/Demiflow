@@ -236,8 +236,7 @@ def test_close_unstarted_and_normal_exhaustion(monkeypatch, kind):
     assert not active.get()
 
 
-@pytest.mark.parametrize('predicate', [False, True])
-def test_real_source_inspector_accepts_model_cache_without_running_user_code(tmp_path, predicate):
+def _model_cache_source_report(tmp_path, fields):
     from demiflow.data.flow_contract import arrow_fields
     from demiflow.forge.flow_check import FlowChecker
     from demiflow.forge.platform import discover_catalog
@@ -266,19 +265,37 @@ def run(*, source, cache_dir):
     predictor = data.PredictorSpec(factory=Predictor, inputs={"x":"x"}, input_schema={"x":"int64"}, output_schema={"score":"int64"}, batch_size=3, output_cardinality="one_to_one")
     recipe = data.TrainingRecipe(trainer=trainer, predictor=predictor, train_schema={"x":"int64"}, base_model_digest="''' + 'a' * 64 + '''", environment_digest="''' + 'b' * 64 + '''", model_format="native.test", budget={"optimizer_updates":3}, save_steps=[1,3], topology={"nodes":1,"world_size":1,"gpus_per_node":0})
     selected = rows.fit(recipe=recipe).select(steps=[1])
-    return rows.map(selected, cache={"cache_dir":cache_dir, "version":"v1"''' + (', "cache_when":keep' if predicate else '') + '''}).take_all(max_rows=8,max_bytes=65536)
+    return rows.map(selected, cache={"cache_dir":cache_dir, "version":"v1"''' + fields + '''}).take_all(max_rows=8,max_bytes=65536)
 ''')
     report = FlowChecker(tmp_path, discover_catalog(['demiflow.data']), {'input': {
         'uri': str(source), 'version': 1, 'fields': arrow_fields(table.schema)}}, []).inspect(
             program.name + ':run', {'source': str(source), 'cache_dir': str(tmp_path / 'cache')})
+    return report
+
+
+@pytest.mark.parametrize('fields,expected', [('', ()), (', "when":keep', ('when',)),
+    (', "cache_when":keep', ('cache_when',)),
+    (', "when":keep, "cache_when":keep', ('when', 'cache_when'))])
+def test_real_source_inspector_accepts_model_cache_without_running_user_code(tmp_path, fields, expected):
+    report = _model_cache_source_report(tmp_path, fields)
     assert report['status'] == 'checked', report['diagnostics']
     mapped, = [node for node in report['nodes'] if node['kind'] == 'map']
     stream = mapped['analysis']['stream_arguments']
     assert stream['cache']['version'] == 'v1' and stream['batch_size'] == 3
-    if predicate:
-        assert stream['cache']['cache_when'] == {'callable': 'cached_prediction:keep'}
+    for name in expected:
+        assert stream['cache'][name] == {'callable': 'cached_prediction:keep'}
+        assert mapped['normalized_parameters']['cache'][name] == stream['cache'][name]
     fitted, = [node for node in report['nodes'] if node['kind'] == 'fit']
     assert {'from': fitted['id'], 'to': mapped['id']} in report['value_edges']
+    assert not (tmp_path / 'cache').exists()
+
+
+@pytest.mark.parametrize('fields', [', "unknown":keep', ', "when":{"hidden":keep}',
+    ', "cache_when":[keep]', ', "when":keep, "cache_when":keep, "hidden":{"callback":keep}'])
+def test_real_source_inspector_rejects_undeclared_nested_callbacks(tmp_path, fields):
+    report = _model_cache_source_report(tmp_path, fields)
+    assert report['status'] == 'invalid', report
+    assert any(d['rule'] == 'OP-02' for d in report['diagnostics'])
     assert not (tmp_path / 'cache').exists()
 
 

@@ -69,6 +69,8 @@ def _validated_callable_ports(ports):
                 or path[0] != port['name']):
             raise ValueError('Invalid native callable port path')
         path = tuple(path)
+        if len(path) > 1 and (port['role'] != 'predicate' or not port['optional']):
+            raise ValueError('Nested native callable ports require optional predicates')
         if any(path[:len(old)] == old or old[:len(path)] == path for old in paths):
             raise ValueError('Duplicate or overlapping native callable port paths')
         paths.append(path)

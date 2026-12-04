@@ -59,7 +59,7 @@ def test_public_context_wrapper_retries_same_delivery_in_original_context(monkey
 
 def terminal_fault(monkeypatch):
     from demiflow.execution.journal import run_telemetry
-    release, state = threading.Event(), {'reads': 0, 'closes': 0, 'actions': 0, 'handle': 0, 'metadata': 0, 'finished': threading.Event()}
+    release, state = threading.Event(), {'reads': 0, 'closes': 0, 'actions': 0, 'handle': 0, 'metadata': 0, 'completed_closes': 0, 'finished': threading.Event()}
     class Delivery:
         def __iter__(self):
             return self
@@ -72,6 +72,7 @@ def terminal_fault(monkeypatch):
             state['closes'] += 1
             if not release.is_set():
                 raise OSError('original terminal reader pending')
+            state['completed_closes'] += 1
             state['finished'].set()
     def make(executor, source, plan, *, kind, arguments):
         return SimpleNamespace(kind=kind, arguments=arguments, observe=None)
@@ -118,7 +119,10 @@ def test_real_run_scope_survives_repeated_public_close_then_finishes_once(tmp_pa
         finalizer.join(5)
     assert not run.active and run._lease is None
     assert state['actions'] == state['reads'] == state['handle'] == state['metadata'] == 1
-    assert state['closes'] == 3
+    # The implicit run's original follower may also retry failed closes.
+    # Successful release and all business/handle/metadata steps still run once.
+    assert state['closes'] == 3 if explicit else state['closes'] >= 3
+    assert state['completed_closes'] == 1
 
 
 @pytest.mark.parametrize('kind', ['iter_rows', 'iter_batches'])
@@ -165,8 +169,9 @@ def test_implicit_run_continues_cleanup_after_user_drops_failed_public_iterator(
         assert state['finished'].wait(1), 'implicit run retained the object but never continued pending cleanup'
     finally:
         release.set()
-        if retained() is not None:
-            retained().close()
+        remaining = retained()
+        if remaining is not None:
+            remaining.close()
         finalizer = getattr(run, '_drain_finalizer', None)
         if finalizer is not None:
             finalizer.join(5)

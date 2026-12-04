@@ -79,6 +79,8 @@ def test_invalid_paths_are_rejected_by_both_authoring_and_catalogue(path):
      {'name': 'cache', 'role': 'predicate', 'optional': True}],
     [{'name': 'fn', 'role': 'transform', 'optional': False},
      {'name': 'cache', 'path': ('cache', 'when'), 'role': 'transform', 'optional': True}],
+    [{'name': 'cache', 'path': ('cache', 'when'), 'role': 'transform', 'optional': False}],
+    [{'name': 'cache', 'path': ('cache', 'when'), 'role': 'predicate', 'optional': False}],
     [{'name': 'cache', 'path': ('cache', str(i)), 'role': 'predicate', 'optional': True} for i in range(17)],
     [{'name': 'cache', 'path': ('cache', 'when'), 'role': 'predicate', 'optional': True, 'wildcard': True}],
 ])
