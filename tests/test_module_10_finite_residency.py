@@ -159,3 +159,61 @@ def test_positive_storage_proof_runs_real_sort_and_retains_all_input(wide):
     assert finite_input_residency(spec, input_bounds=facts,
         bounds=replace(bounds, max_spill_bytes=proof['storage_bytes'] - 1),
         memory_bytes=grant, policy=policy) is None
+
+
+@pytest.mark.parametrize('write_failure', [False, True])
+def test_multirun_sort_proof_covers_original_inputs_merge_and_unpublished_write(write_failure):
+    from demiflow.execution.kernels.ordering import build_sort_runs, merge_sort_runs
+    from demiflow.operators.ordering import closed_sort_run_bound
+    from test_runtime_v3_k import FakeStore
+    _, facts, bounds, _ = setup(24000)
+    fact = facts['main']
+    grant = 128 * 1024**2
+    bounds = replace(bounds, max_resident_bytes=grant, max_open_files=2)
+    arguments = dict(rows=fact['rows'],payload_bytes=fact['payload_bytes'],
+        record_bytes=fact['record_bytes'],material_bytes=fact['material_bytes'],key_count=1,grant=grant)
+    proof = closed_sort_run_bound(bounds=bounds, **arguments)
+    assert proof is not None
+    assert closed_sort_run_bound(bounds=replace(bounds,max_spill_bytes=proof-1), **arguments) is None
+    class MeteredStore(FakeStore):
+        peak = 0
+        fail_next = False
+        def put(self, chunks, **kwargs):
+            live = sum(map(len,self.objects.values()))
+            def measured():
+                pending = 0
+                for chunk in chunks:
+                    pending += len(chunk)
+                    self.peak = max(self.peak,live+2*pending)
+                    if self.fail_next:
+                        raise OSError('injected unpublished sort write')
+                    yield chunk
+            return super().put(measured(), **kwargs)
+        def read(self, ref, *, max_bytes, chunk_bytes=None):
+            raw = self.objects[ref.key]
+            size = chunk_bytes or len(raw)
+            for offset in range(0,len(raw),size):
+                yield raw[offset:offset+size]
+    store = MeteredStore()
+    services = SimpleNamespace(bounds=bounds,store=store,check_stop=lambda:None)
+    spec = compile_kernel_spec(SortOp(('id',)),program_ref=None,bounds=bounds)
+    def records():
+        for value in reversed(range(fact['rows'])):
+            row = {'id':value}
+            yield Record(hashlib.sha256(str(value).encode()).hexdigest(),{'index':value},None,
+                row,len(_encode_payload(row,max_bytes=bounds.max_row_bytes)),value)
+    runs = build_sort_runs(records(),spec=spec,services=services)
+    assert len(runs) > 2  # Force at least one merge pass, not merely final readers.
+    originals = set(store.objects)
+    store.fail_next = write_failure
+    if write_failure:
+        with pytest.raises(OSError,match='unpublished sort write'):
+            list(merge_sort_runs(runs,spec=spec,services=services))
+    else:
+        assert [record.inline['id'] for record in merge_sort_runs(runs,spec=spec,services=services)] == \
+            list(range(fact['rows']))
+    assert 0 < store.peak <= proof
+    assert set(store.objects) == originals  # Caller-owned input runs survive.
+    for run in runs:
+        store.release(run,owner='kernel-sort')
+    assert not store.objects

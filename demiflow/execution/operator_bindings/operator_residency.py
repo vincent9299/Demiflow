@@ -13,7 +13,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
 def finite_input_residency(spec, *, input_bounds, bounds, memory_bytes, policy):
-    """Prove closed-source repartition or one-run sort in original P/C/E.
+    """Prove closed-source repartition or bounded sort in original P/C/E.
 
     All rows can be pushed before EOI. The original spool retains them in P;
     partition_records then emits one BlockPartition clone at a time. Both the

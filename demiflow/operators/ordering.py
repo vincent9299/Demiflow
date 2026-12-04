@@ -437,13 +437,16 @@ def sort_workspace_floor(bounds):
 
 def closed_sort_run_bound(*, rows, payload_bytes, record_bytes, material_bytes,
                           key_count, bounds, grant):
-    """Prove the existing one-run sort, including its optional body extent.
+    """Prove original run generation and finite-pass merge storage.
 
     The caller proves closed original Records and retains the complete input
-    separately. A key token emits one tag and at most two uint64 child lengths
+    separately, possibly using the worker's proved spool. A key token emits
+    one tag and at most two uint64 child lengths
     per visited node; a leaf's content is no longer than its encoded input.
     Each such node consumes at least one input byte. This is a grammar bound,
-    not an average compression/heap factor. Unknown/multi-run cases stay None.
+    not an average compression/heap factor. Every full run contains at least
+    floor(run_bytes / largest_retained_frame) rows. This bounds receipts even
+    when the actual row sizes differ; it does not assume average fill.
     """
     from demiflow.execution.contracts.record_codec import (
         dumps_row, frozen_payload_memory_bound, metadata_structure_bound,
@@ -479,20 +482,35 @@ def closed_sort_run_bound(*, rows, payload_bytes, record_bytes, material_bytes,
     # payloads, tagged trees, JSON strings, UTF-8/base64 buffers and joined frame.
     native, tree = frozen_payload_memory_bound(wire)
     codec = material_bytes + retained + 2 * native + 3 * tree + 6 * wire
-    if (rows * retained > window.run_bytes or wire + SORT_FRAME_OVERHEAD > window.frame_bytes
+    if (retained > window.run_bytes or wire + SORT_FRAME_OVERHEAD > window.frame_bytes
             or codec > window.codec_bytes
             or retained + window.read_chunk_bytes > window.merge_reader_bytes):
+        return None
+    minimum_run_rows = window.run_bytes // retained
+    runs = (rows + minimum_run_rows - 1) // minimum_run_rows
+    # The un-narrowed original merge fan-in is an upper bound for both normal
+    # sort and the body-reference path's measured_merge_window. The reader
+    # owns a decoded head, old/new frame, bytearray growth and codec buffers.
+    readers = min(runs, window.merge_fan_in)
+    if (runs > 1 and window.merge_fan_in < 2
+            or 4096 + readers * (4 * retained + 4 * window.read_chunk_bytes + 1024)
+            + 2 * native + 3 * tree + 6 * wire
+            > window.merge_reader_bytes):
         return None
     receipt = ArtifactRef('f' * 64, 2**63 - 1, 's' * 128,
                           '\U0010ffff' * 1024, 'application/x-demiflow-record-v1')
     # Initial, current, owned, pending receipt and container copies coexist.
-    if 8 * metadata_structure_bound(dict(digest=receipt.digest, size_bytes=receipt.size_bytes,
+    if 8 * (runs + 1) * metadata_structure_bound(dict(digest=receipt.digest, size_bytes=receipt.size_bytes,
             store_id=receipt.store_id, key=receipt.key, media_type=receipt.media_type)) > metadata:
         return None
-    # Exactly one run: no merge output is created. Keep original optional body
-    # extent plus the final run and a full unpublished duplicate of each; input
-    # checkpoints retain their separate worker reservations, never this grant.
-    storage = 2 * rows * (wire + record_bytes)
+    # Original runs remain caller-owned through all merge passes. A pass may
+    # also hold the preceding and new intermediate sets plus an unpublished
+    # copy of the current write. Each set contains each input frame at most
+    # once, so four full frame sets cover any number of passes, including a
+    # failed write/retirement. The optional body extent and its copy coexist.
+    # A single run has no merge output. Input/checkpoint storage is composed
+    # separately by finite_input_residency, never hidden in this algorithm sum.
+    storage = rows * ((2 if runs == 1 else 4) * wire + 2 * record_bytes)
     return storage if storage <= min(bounds.max_spill_bytes, 2**63 - 1) else None
 
 
