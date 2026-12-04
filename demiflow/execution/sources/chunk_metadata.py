@@ -249,6 +249,26 @@ def source_chunk_metadata_bounds(snapshot: SourceSnapshot, split: SourceSplit,
     return sizes
 
 
+def source_control_node_bound(snapshot: SourceSnapshot, split: SourceSplit,
+                              *, bounds: Bounds) -> int | None:
+    """Count the complete cursor grammar's JSON values, independently of text.
+
+    Uses the same maximal cursor as the byte/resident proofs. A long key or
+    media string occupies one value node; its bytes are still charged by the
+    original byte proof. No source is opened and unknown grammar stays unknown.
+    """
+    if source_chunk_metadata_bounds(snapshot, split, bounds=bounds) is None:
+        return None
+    cursor, _ = _source_templates(snapshot, split)
+    def count(value):
+        if type(value) is dict:
+            return 1 + sum(count(child) for child in value.values())
+        if type(value) in (tuple, list):
+            return 1 + sum(count(child) for child in value)
+        return 1
+    return count(cursor)
+
+
 def source_control_memory_bound(snapshot: SourceSnapshot, split: SourceSplit,
                                 *, bounds: Bounds) -> int | None:
     """Return this source owner's closed cursor resident bound, without I/O.
