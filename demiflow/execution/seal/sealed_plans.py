@@ -97,15 +97,20 @@ def _load_sealed_v3(directory, action_id, marker, *, _reader=None, _max_carrier_
 
 
 def load_execution_plan(directory, action_id, *, _max_carrier_bytes=None,
-                        bounds=None, deadline=None):
+                        bounds=None, deadline=None, purpose='execute'):
     """Authenticate the original execution within the caller's remaining bounds.
 
     Explicit bounds cover journal facts, concurrent decoded plans and nested
     validation workspaces. Deadline is one absolute monotonic cutoff, never
     renewed between carriers. Neither parameter grants execution authority.
     Omitting bounds preserves the original independent reader's limits.
+    Purpose is execute or confirmed_results. Both authenticate the original
+    bundle; confirmed_results performs no current execution resource admission
+    and loads no business callable. Neither purpose grants execution authority.
     """
-    from demiflow.execution.seal.plan import load_dataflow, _validate_seal_marker, _SEAL_KEY
+    from demiflow.execution.seal.plan import (
+        load_dataflow, _validate_seal_marker, _validate_load_purpose, _SEAL_KEY,
+    )
     from demiflow.execution.contracts.dataflow_codec import decode_history_reference
     from demiflow.execution.storage.objects import readonly_run_store
     from demiflow.execution.journal.run_reader import _ReadonlyJournal
@@ -113,6 +118,7 @@ def load_execution_plan(directory, action_id, *, _max_carrier_bytes=None,
     from demiflow.execution.contracts.dataflow import Bounds
     from demiflow.execution.contracts.dataflow_codec import _check_bounds
     from .read_budget import SealReadBudget
+    _validate_load_purpose(purpose)
     _check_action_id(action_id)
     if _max_carrier_bytes is not None and (type(_max_carrier_bytes) is not int or _max_carrier_bytes <= 0):
         raise DataflowError('INVALID_CONTRACT', 'Invalid carrier read budget')
@@ -141,7 +147,7 @@ def load_execution_plan(directory, action_id, *, _max_carrier_bytes=None,
     try:
         graph, physical, sealed = load_dataflow(Path(directory), action_id, store=store,
             bounds=read_bounds, _reader=reader, _max_carrier_bytes=_max_carrier_bytes,
-            _deadline=deadline, _read_budget=budget)
+            _deadline=deadline, _read_budget=budget, purpose=purpose)
         checked.check()
         return dict(facts=facts, graph=graph, physical=physical, sealed=sealed)
     finally:

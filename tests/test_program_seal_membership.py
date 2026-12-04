@@ -10,7 +10,6 @@ from demiflow.execution.contracts.dataflow import thaw_json
 from demiflow.execution.contracts.recovery_contract import document
 from demiflow.execution.seal import plan as seal
 from test_runtime_v3_d import ACTION, env, compile_programs, current_program_bounds, _stage_graph
-from test_work_completion_contract import make_physical
 from demiflow.data.datasink import Datasink
 
 
@@ -42,10 +41,10 @@ class DeclarationCounter:
 
 
 def prepared(env):
+    from test_module_06_unified_decisions import prepared_plan
     bounds=current_program_bounds(env.action)
     compiled=compile_programs(env.action,bounds=bounds)
-    physical=make_physical(ACTION,compiled.graph,env.store,bounds=bounds)
-    graph=_stage_graph(env.action,compiled,env.store,bounds=bounds)
+    graph,physical,_=prepared_plan(env,compiled=compiled,seal_plan=False)
     return graph,physical,bounds
 
 

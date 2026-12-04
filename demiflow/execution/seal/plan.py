@@ -911,8 +911,21 @@ def seal_dataflow(action: RunAction, graph: DataflowGraph, physical: PhysicalDat
 
 
 # -- D013 -----------------------------------------------------------------
+def _validate_load_purpose(purpose):
+    if type(purpose) is not str or purpose not in ('execute', 'confirmed_results'):
+        raise DataflowError('INVALID_CONTRACT', 'Plan load purpose must be execute or confirmed_results')
+
+
 def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _reader=None,
-                  _max_carrier_bytes=None, _deadline=None, _read_budget=None):
+                  _max_carrier_bytes=None, _deadline=None, _read_budget=None, purpose='execute'):
+    """Authenticate the original plan and validate it for the declared purpose.
+
+    confirmed_results keeps all seal/member/read-budget checks but asks the
+    compiler only for structural authentication. It never loads business code
+    or supplies missing historical resource/version facts. Starting work always
+    requires the separate strict execute checks and original runtime authority.
+    """
+    _validate_load_purpose(purpose)
     identifier(action_id)
     if _max_carrier_bytes is not None and (type(_max_carrier_bytes) is not int or _max_carrier_bytes <= 0):
         raise DataflowError('INVALID_CONTRACT', 'Invalid carrier read budget')
@@ -982,8 +995,9 @@ def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _re
         if native is None:
             raise DataflowError("INCOMPATIBLE_HISTORY",
                                "action has no sealed plan facts (pre-seal run); cannot bind a historical execution")
-        # This entry only grants current execution. Reading legacy material
-        # cannot make it executable; original confirmed results use history.
+        # This entry returns the typed dataflow bundle. Earlier sealed-plan
+        # schemas keep their original read-only projection entry; neither
+        # reader grants execution authority or upgrades historical records.
         schema = native.get('schema') if type(native) is dict else None
         raise DataflowError("INCOMPATIBLE_HISTORY",
                             "Historical action schema " + str(schema)
@@ -1054,6 +1068,12 @@ def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _re
         _read_budget.retain(sealed)
     _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds,
                               _read_budget=_read_budget)
+    check_read()
+    from demiflow.planning.dataflow_place import validate_physical_dataflow
+    if _read_budget is None:
+        validate_physical_dataflow(graph, physical, purpose=purpose)
+    else:
+        _read_budget.validate(validate_physical_dataflow, graph, physical, purpose=purpose)
     check_read()
     return graph, physical, sealed
 
@@ -1403,6 +1423,9 @@ class _VerifiedPrograms(dict):
 def load_worker_programs(assignment: WorkerAssignment, *, store: RunArtifactStore, bounds: Bounds, cache=None) -> dict[str, LoadedProgram]:
     graph, physical, pin = load_sealed_dataflow(assignment.sealed,
         action_id=assignment.action_id, store=store, bounds=bounds)
+    if physical.native_call_schema is not None or assignment.native_call_schema is not None:
+        from demiflow.execution.contracts.dataflow_kinds import require_native_work_identity
+        require_native_work_identity(physical, assignment=assignment)
     if physical.chunk_policies and (assignment.schema not in (
             'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')
             or dict(assignment.chunk_policies) != dict(physical.chunk_policies)):

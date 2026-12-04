@@ -493,14 +493,21 @@ def operation_identity(operation):
                 parent = {"fit": fit_identity(parent.declaration, ancestors | {decl}), "step": parent.steps[0]}
             return {"inputs": {name: plan_identity("input", source, plan) for name, source, plan in decl.inputs},
                     "recipe": describe(decl.recipe), "retrain_id": decl.retrain_id, "parent": describe(parent)}
-        return {"prediction": {"fit": fit_identity(operation.fit, set()), "steps": list(operation.steps),
+        prediction = {"fit": fit_identity(operation.fit, set()), "steps": list(operation.steps),
                                "inputs": describe(operation.inputs), "parameters": describe(operation.parameters),
                                "native_options": describe(operation.native_options),
                                "concurrency": operation.concurrency, "node_concurrency": operation.node_concurrency,
                                "concurrency_group": operation.concurrency_group,
                                "batch_semantics": operation.batch_semantics, "flush_interval": operation.flush_interval,
                                "queue_depth": operation.queue_depth, "catch": describe(operation.catch),
-                               "hard_timeout": operation.hard_timeout, "request_policy": operation.request_policy}}
+                               "hard_timeout": operation.hard_timeout, "request_policy": operation.request_policy}
+        # The SDK owns normalization; the operator's passive facts use this
+        # same descriptor. Include predicates as code, never invoke them.
+        # Absence preserves the exact pre-cache action and program identity.
+        cache = getattr(operation, 'cache', None)
+        if cache is not None:
+            prediction['cache'] = describe(cache)
+        return {"prediction": prediction}
     from demiflow.execution.seal.plan_facts import operation_facts
     specialized = type(operation) in {ops.EmbeddingMapOp, ops.VectorSearchOp,
         ops.StreamGroupBatchesOp, ops.DeduplicateOp}
