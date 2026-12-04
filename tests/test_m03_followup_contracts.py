@@ -88,7 +88,7 @@ def limits_case():
         _physical=NS(plan_id=physical.plan_id,plan_revision=1,stages=(stage,),exchanges=physical.exchanges),
         _graph=NS(nodes=nodes,edges=(*graph.edges,*branches),sources=(),terminals=(terminal,)),
         _phase_work_assignments={work.work_id:owner},_work_satisfactions={},_exchange=exchange,
-        _started_works={work.work_id},_terminal_frontier_requests={},
+        _started_works={work.work_id},_terminal_frontier_requests={},_pending_completions={},
         _control_residency=NS(reserve_retained=lambda *a,**kw:None),_run_id=lambda:'run',
         _by_partition={},_idle=set())
     frontier={k:thaw_json(boundaries[work.work_id][k]) for k in ('inputs','pending_inputs')}
