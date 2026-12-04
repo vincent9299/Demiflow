@@ -271,7 +271,7 @@ def demand_evidence_format_bound(*, satisfaction_limit, copies=1):
     validation, mutable parse, freeze and traversal. Copies counts original
     channel documents, never a new demand ledger or resource grant.
     """
-    from ..contracts.completion_bounds import CompletionMemberLimit
+    from ..contracts.completion_bounds import CompletionMemberLimit, control_value_format_bound
     from ..contracts.dataflow_codec import RUNTIME_WIRE_SCHEMAS
     if satisfaction_limit is None:
         return None
@@ -283,11 +283,15 @@ def demand_evidence_format_bound(*, satisfaction_limit, copies=1):
     envelope=max(len(json.dumps(dict(schema=schema,type='PartitionWork',payload=None),
         separators=(',',':')).encode())-4 for schema in RUNTIME_WIRE_SCHEMAS)
     count=satisfaction_limit.count
-    wire=256+count*(satisfaction_limit.encoded_bytes+envelope*satisfaction_limit.nodes)
-    nodes=32+count*4*satisfaction_limit.nodes
+    # Every complete PartitionWork has seven fields plus its object node.
+    # A wire envelope adds only its object/schema/type nodes, not three new
+    # nodes for every scalar in that work (or the unrelated frontier).
+    works=count*satisfaction_limit.nodes//8
+    wire=256+count*satisfaction_limit.encoded_bytes+envelope*works
+    nodes=32+count*satisfaction_limit.nodes+3*works
     if nodes>65536 or max(wire,copies*wire)>=2**63:
         return None
-    resident=2048*nodes+8*wire
-    peak=(copies+5)*resident+4*wire
-    if peak>=2**63:return None
+    proof=control_value_format_bound(encoded_bytes=wire,nodes=nodes,copies=copies+5)
+    if proof is None:return None
+    resident,peak=proof.decoded_resident_bytes,proof.peak_bytes
     return MappingProxyType(dict(channel_bytes=copies*wire,retained_bytes=copies*resident,peak_bytes=peak))
