@@ -199,7 +199,36 @@ class _CompletionTerminalCapture:
         return dict(self.saved)
 
 
-def capture_completion_terminal(runner):
+def _completion_native_capture(runner, function, *args, deadline, **kwargs):
+    """Retry only a refused passive copy beside removable checkpoint owners.
+
+    The original business invocation and state images are already fixed. This
+    loop surrounds only the native capture operation, never a kernel snapshot
+    or business callback, and keeps the completion's first absolute deadline.
+    """
+    while True:
+        if deadline is not None:
+            _check_deadline(deadline)
+            runner.services.check_stop()
+        try:
+            return function(*args, **kwargs)
+        except DataflowError as failure:
+            peak = failure.context.get('native_workspace_bytes')
+            limit = failure.context.get('resident_limit_bytes')
+            overlap = failure.context.get('checkpoint_workspace_bytes', 0)
+            if (deadline is None or failure.code != 'CAPACITY_PENDING' or not failure.retryable
+                    or peak is None or limit is None or not overlap or peak - overlap > limit
+                    or getattr(failure, '__notes__', ())):
+                raise
+            import traceback
+            traceback.clear_frames(failure.__traceback__)
+        with runner._condition:
+            if runner.e._cancel_event.is_set():
+                raise DataflowError('CANCELLED', 'Natural capture stopped with its original owners')
+            runner._condition.wait(min(.01, max(0, deadline - time.monotonic())))
+
+
+def capture_completion_terminal(runner, *, deadline=None):
     """Freeze once before natural/chunk completion persistence can write."""
     current = getattr(runner, '_terminal_capture', None)
     if current is not None:
@@ -215,7 +244,8 @@ def capture_completion_terminal(runner):
     prepared, metadata = freeze_prepared_sinks(getattr(runner.e, '_prepared_sinks', {}),
         frame_call=runner._frame_call, bounds=runner.bounds)
     runner._frame_call(admit_workspace, metadata + 1024, runner.bounds)
-    blocks = capture_record_blocks(runner._terminal_blocks, bounds=runner.bounds)
+    blocks = _completion_native_capture(runner, capture_record_blocks, runner._terminal_blocks,
+        bounds=runner.bounds, deadline=deadline)
     roots = getattr(runner, '_capture_cleanup_roots', None)
     if roots is None:
         roots = runner._capture_cleanup_roots = []
@@ -418,7 +448,7 @@ def _capture_demand_channels(runner, channels, *, retained=0):
         channels.record_demand_evidence(dict(origins=fact['origins'],demand_edges=fact['demand_edges']))
 
 
-def capture_completion_state(runner, *, reason, channels, frontier, source_chunk=False):
+def capture_completion_state(runner, *, reason, channels, frontier, source_chunk=False, deadline=None):
     """Freeze actual whole facts once, before any completion storage write."""
     from demiflow.execution.kernels.operator import kernel_image_bound, measured_finite_capture
     from demiflow.execution.sources.source_readers import capture_source_state
@@ -471,7 +501,7 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
         if type(raw) is not bytes or len(raw) > image_bounds[key[0]]:
             raise DataflowError('INVALID_CONTRACT', 'Natural kernel image exceeds its original passive proof')
         images[key[0]] = raw
-    capture_completion_terminal(runner)
+    capture_completion_terminal(runner, deadline=deadline)
     for reader in runner._source_readers.values():
         reader.acknowledge_output()
     sources = []
@@ -479,7 +509,8 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
     if cleanup is None:
         cleanup = runner._capture_cleanup_roots = []
     for reader in runner._source_readers.values():
-        source = capture_source_state(reader, bounds=bounds)
+        source = _completion_native_capture(runner, capture_source_state, reader,
+            bounds=bounds, deadline=deadline)
         cleanup.append(source)
         sources.append(source)
     sources = tuple(sources)

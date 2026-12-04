@@ -416,6 +416,14 @@ def test_two_selected_captures_coexist_with_business_wait_on_one_real_saver():
     assert len(closed) == 2 and not e._material_captures.pending
     for receipt, work in e._material_captures.released.values():
         assert e._material_captures.receipt(receipt)
+    assert e._frame_workspace.query() < f.bounds.max_resident_bytes
+    e._material_captures.advance_cut(f.command.cut_id)
+    assert len(e._material_captures.released) == 2  # Same-cut duplicates stay replayable.
+    # A new business cut can need no material-only command. Its validation
+    # must still retire these already closed original receipt holders.
+    e._material_captures.advance_cut('e' * 64)
+    assert not e._material_captures.released
+    assert e._frame_workspace.query() == f.bounds.max_resident_bytes
     e._material_captures.close()
     business_handle.gaps[0].close()
     assert e._frame_workspace.query() == f.bounds.max_resident_bytes

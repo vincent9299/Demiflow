@@ -483,7 +483,7 @@ def pending_capture_limits(graph, stages, bounds):
         ingress=quota, codec=16 * quota))
 
 
-def _finite_entry_counts(graph, *, bounds):
+def _finite_entry_counts(graph, *, bounds, stages=()):
     """Upper entry counts from sealed source extents and whole-call bounds.
 
     This does not read a source or infer its width from a sample. Unknown
@@ -496,6 +496,7 @@ def _finite_entry_counts(graph, *, bounds):
     for edge in graph.edges:
         parents[edge.consumer].append(edge.producer)
     outputs, inputs, visiting = {}, {}, set()
+    partitions = {occ: len(stage.partitions) for stage in stages for occ in stage.occurrences}
     def count(occ):
         if occ in outputs:
             return outputs[occ]
@@ -519,12 +520,20 @@ def _finite_entry_counts(graph, *, bounds):
             # batch/timer flushes. Keeping the full vector is conservative for
             # partial batches and arbitrary bounded-many adapters alike.
             value = None if incoming is None or bound is None else incoming * bound[0]
+            if node.kernel.kind == 'LimitOp' and occ in partitions:
+                # One whole work per logical partition owns this local Limit.
+                # Chunk works may restart the operator, so their caller omits
+                # this whole-stage proof. Neither case truncates real inputs.
+                limit = node.kernel.configuration.get('limit')
+                if type(limit) is int and 0 <= limit < 2**63:
+                    extent = limit * partitions[occ]
+                    value = extent if value is None else min(value, extent)
         visiting.remove(occ)
         outputs[occ] = value if value is None or value < 2**63 else None
         return outputs[occ]
     for occ in nodes:
         count(occ)
-    return inputs
+    return inputs, outputs
 
 
 def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
@@ -557,7 +566,8 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
     if graph.jobs or len(stages) < 2:
         return None
     dynamic = pending_capture_limits(graph, stages, bounds)
-    finite_counts = _finite_entry_counts(graph, bounds=bounds)
+    finite_counts, finite_outputs = _finite_entry_counts(graph, bounds=bounds,
+        stages=() if policies else stages)
     native_sources = _native_source_formats(graph, sources=sources, splits=splits, bounds=bounds)
     if native_sources is None:
         return None
@@ -738,6 +748,13 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
             count *= peers
             payload = max(sum(value.payload_bytes for value in entry.outputs if value.edge_id == key)
                           for entry in entries[producer.stage_id].values()) * units[producer.stage_id] * peers
+            extent = finite_outputs.get(edge.producer)
+            if extent is not None:
+                # Old-gap and current-window rows belong to the SAME finite
+                # source extent. Broadcast can send that extent to each target,
+                # but no target can receive it twice as new logical deliveries.
+                count = min(count, max(1, extent))
+                payload = min(payload, count * bounds.max_row_bytes)
             descriptor = _block_description(output=False, spec=ex[key], partition=max(stage.partitions, key=len))
             from demiflow.execution.exchange.gap_capture import checkpoint_transfer_metadata_bound
             _, payload_metadata = checkpoint_transfer_metadata_bound(spec=ex[key], store_id=policy.store_id,
@@ -1009,7 +1026,8 @@ def _base_work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, boun
                     # the aggregate ingress cap; do not repeat that whole cap
                     # for every producer stream.
                     gap = checkpoint_gap_template(stream,
-                        blocks=ingress.descriptor_limit // len(producers), reference=reference)
+                        blocks=ingress.descriptor_limit // len(producers),
+                        reference={**reference, 'media_type': RECORD_FRAMES_MEDIA_TYPE})
                     gaps.append(gap)
                     port = dict(occurrence_id=edge.consumer, input_port=edge.input_port)
                     pending.append(dict(input_id='f' * 64, port=port, stream=stream,

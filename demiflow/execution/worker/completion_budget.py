@@ -234,10 +234,11 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
         # One immutable boundary_frontier is encoded once. The two v2 port
         # lists each contain at most every original input: a <=128-character occurrence
         # and a <=128-character ASCII port. The two objects fit 640 bytes;
-        # 4096 bytes/64 nodes cover the closed v2/v3 identity shell.
+        # 2048 bytes/32 nodes cover the closed v2/v3 identity shell (at
+        # most 15 fields, its object and the two port-list containers).
         # DTO/parse coexistence belongs to16's
         # format proof, not a second encoded copy of this member.
-        return 4096 + 640 * port_count + wire, 64 + 6 * port_count + nodes
+        return 2048 + 640 * port_count + wire, 32 + 6 * port_count + nodes
     local_wire, local_nodes = frontier_limit(local, stage)
     # Local limits already authorize all then-closed physical inputs in
     # their v2 facts. Only an external Limit requires an additional v3 fact.
@@ -273,8 +274,12 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
     # adds its complete two-cursor/input-body descriptor, never a source count.
     input_refs = bounds.max_pending_events if any(s.mode == 'durable_incremental' for s in exchanges) else max(
         (sum(len(s.producer_partitions) for s in exchanges if s.mode == 'finite_sealed' and any(e.edge_id == s.edge_id and e.consumer in stage.occurrences for e in graph.edges)) for stage in stages), default=0)
-    work_wire = 4096 + len(splits) * 68 + input_refs * (ref_wire + 128)
-    work_nodes = 128 + len(splits) + input_refs * (ref_nodes + 8)
+    # Whole work has one 64-byte digest, two <=128-byte ASCII IDs, its
+    # schema/keys, arrays and null chunk: the fixed document is <1024 bytes.
+    work_wire = 1024 + len(splits) * 68 + input_refs * (ref_wire + 128)
+    # Whole PartitionWork has eight fields, including two arrays and its null
+    # chunk. Text widths are covered by work_wire, not repeated value nodes.
+    work_nodes = 16 + len(splits) + input_refs * (ref_nodes + 8)
     if chunk_policies:
         from .checkpoint_budget import checkpoint_work_windows, checkpoint_row_format_bound
         windows = checkpoint_work_windows(graph, stages, exchanges=exchanges, sources=sources,
@@ -305,7 +310,8 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
         point = snapshots[s.stage_id]
         point_wire, point_nodes = frontier_limit(point, s)
         origin_wire = max(origin_wire, 1024 + work_wire + point_wire)
-        origin_nodes = max(origin_nodes, 32 + work_nodes + point_nodes)
+        # Origin has three IDs plus its work and local fact (five fields).
+        origin_nodes = max(origin_nodes, 8 + work_nodes + point_nodes)
     ancestors = {node.occurrence_id for node in limits
                  if node.kernel.kind == 'LimitOp' and node.occurrence_id in reachable}
     pending = list(ancestors)
@@ -322,9 +328,9 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
     routes = sum(len(exchange_stream_targets(spec, producer)) for spec in exchanges
                  if spec.edge_id in route_ids for producer in spec.producer_partitions)
     downstream_wire = (local_wire + origins * origin_wire
-                       + routes * (2048 + work_wire + 68 * origins))
+                       + routes * (1024 + work_wire + 68 * origins))
     downstream_nodes = (local_nodes + origins * origin_nodes
-                        + routes * (64 + work_nodes + origins))
+                        + routes * (16 + work_nodes + origins))
     return Limit(local_count + len(ports), max(local_wire, downstream_wire), max(local_nodes, downstream_nodes))
 
 

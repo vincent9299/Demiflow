@@ -1374,6 +1374,7 @@ class DataflowWorkerExecutor:
                             self._checkpoint_saver_sets_required = requires_sets
                             self._checkpoint_command = command, time.monotonic() + command.deadline_ms / 1000
                     runner.wake()
+            self._material_captures.advance_cut(command.cut_id)
         self._wake_checkpoint()
         if completed is not None:
             self._emit_checkpoint_completed(*completed)

@@ -585,10 +585,12 @@ class WorkerGraphRunner:
         self._checkpoint_ingress = {}
         from demiflow.execution.worker.checkpoint_budget import checkpoint_work_windows
         from demiflow.execution.worker.checkpoint_window import CheckpointWindow
-        windows = (checkpoint_work_windows(executor._graph, physical.stages,
+        # The finite unconfirmed metadata window underlies both ordinary
+        # checkpoints and optional P reservation. P only reserves disk space;
+        # omitting it must not disable the window used by completion proofs.
+        windows = checkpoint_work_windows(executor._graph, physical.stages,
             exchanges=physical.exchanges, splits=physical.splits, sources=physical.sources,
             policy=physical.policy, bounds=physical.bounds, chunk_policies=physical.chunk_policies)
-            if physical.checkpoint_storage_bytes is not None else None)
         from .delivery_blocks import DeliveryBlocks
         self._delivery_blocks = DeliveryBlocks(self, {
             occurrence: windows[stage.stage_id].admission_units
@@ -4867,7 +4869,7 @@ class WorkerGraphRunner:
         with self.e._frame_workspace.business_scope():
             if capture is None:
                 capture = capture_completion_state(self, reason=reason, channels=channels, frontier=frontier,
-                    source_chunk=source_chunk)
+                    source_chunk=source_chunk, deadline=deadline)
                 self._completion_capture = capture
             while True:
                 if self.e._cancel_event.is_set():

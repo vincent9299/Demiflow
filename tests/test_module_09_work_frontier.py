@@ -14,6 +14,8 @@ from test_module_09_terminal_authorization import scoped_original
 
 def fixture():
     e,r,_,boundary=scoped_original(local=True)
+    from dataclasses import replace
+    e.assignment=replace(e.assignment, attempt=1)
     occurrence=boundary['port']['occurrence_id']
     r._source_readers={};r._checkpoint_replay=None;r._checkpoint_prefix=None
     r.services=NS(source_snapshots={})
@@ -27,7 +29,11 @@ def fixture():
         configuration={'limit':1},inputs=(NS(name='in'),)))}
     r._local_satisfaction_pending={occurrence}
     events=[]
-    e._event=lambda kind,*,payload,work_binding:NS(kind=kind,payload=payload,binding=work_binding)
+    e._event_sequence=0  # Keep the actual09 producer and16 strict WorkerEvent constructor.
+    def frame_call(function,*args):
+        with e._frame_workspace.business_scope():
+            return function(*args)
+    r._frame_call=frame_call
     e._mailbox=NS(send=events.append)
     command=request_work_frontier(run_id=e.assignment.run_id,allocation_id=e.assignment.lease.allocation_id,
         boot_id=e.assignment.lease.boot_id,work_id=r._work_binding[0].work_id,

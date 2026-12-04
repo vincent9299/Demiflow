@@ -50,17 +50,41 @@ def capture_frontier(runner):
         raise DataflowError('CAPACITY_PENDING', 'Frontier waits for the original common boundary')
     for reader in runner._source_readers.values():
         reader.acknowledge_output()
-    sources = tuple(capture_source_state(reader, bounds=runner.bounds)
-                    for reader in runner._source_readers.values())
-    if any(source.pending_records for source in sources):
-        raise DataflowError('CAPACITY_PENDING', 'Frontier cannot mark an unprocessed source row consumed')
-    inputs, _, _, _ = capture_boundary_facts(runner, sources=sources, state_ids=(),
-        chunk_mode=runner._work_binding[0].chunk is not None, prefix=runner._checkpoint_prefix)
-    replay = getattr(runner, '_checkpoint_replay', None)
-    pending, _ = replay.remaining() if replay is not None else ((), ())
-    return freeze_boundary_frontier(dict(inputs=sorted(inputs, key=lambda item: item['input_id']),
-        pending_inputs=sorted(pending, key=lambda item: item['input_id'])),
-        work_id=runner._work_binding[0].work_id, bounds=runner.bounds)
+    sources = []
+    roots = getattr(runner, '_capture_cleanup_roots', None)
+    if roots is None:
+        roots = runner._capture_cleanup_roots = []
+    failure = None
+    try:
+        for reader in runner._source_readers.values():
+            source = capture_source_state(reader, bounds=runner.bounds)
+            roots.append(source)
+            sources.append(source)
+        if any(source.pending_records for source in sources):
+            raise DataflowError('CAPACITY_PENDING', 'Frontier cannot mark an unprocessed source row consumed')
+        inputs, _, _, _ = capture_boundary_facts(runner, sources=sources, state_ids=(),
+            chunk_mode=runner._work_binding[0].chunk is not None, prefix=runner._checkpoint_prefix)
+        replay = getattr(runner, '_checkpoint_replay', None)
+        pending, _ = replay.remaining() if replay is not None else ((), ())
+        return freeze_boundary_frontier(dict(inputs=sorted(inputs, key=lambda item: item['input_id']),
+            pending_inputs=sorted(pending, key=lambda item: item['input_id'])),
+            work_id=runner._work_binding[0].work_id, bounds=runner.bounds)
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        errors = []
+        for source in sources:
+            try:
+                source.close()
+            except BaseException as error:
+                errors.append(error)  # Original runner retains failed roots for close retry.
+            else:
+                roots[:] = [root for root in roots if root is not source]
+        if errors:
+            if failure is None:
+                raise BaseExceptionGroup('Original frontier capture cleanup remains pending', errors)
+            failure.add_note('Original frontier capture cleanup remains pending: ' + repr(errors))
 
 
 def publish_frontiers(runner):
@@ -78,6 +102,19 @@ def _send_notice(runner, key, event):
     pending[key] = event
     runner.e._mailbox.send(event)
     del pending[key]
+
+
+def _frontier_event(runner, kind, value):
+    # WorkerEvent accepts strict JSON input and freezes its own retained tree.
+    # The bounded satisfaction port returns an immutable tree; admit the
+    # conversion/validation peak before thawing, retaining both original facts
+    # and the reliable event until their separate frontiers are released.
+    from ..contracts.bounded_values import measured
+    from ..contracts.dataflow import thaw_json
+    from ..contracts.record_codec import admit_workspace
+    proof = measured(value, bounds=runner.bounds)
+    runner._frame_call(admit_workspace, proof['peak_bytes'] + 16384, runner.bounds)
+    return runner.e._event(kind, payload=thaw_json(value), work_binding=runner._work_binding)
 
 
 def _publish_frontiers(runner):
@@ -98,11 +135,11 @@ def _publish_frontiers(runner):
         command, _, original = requests[key]
         payload = work_frontier_payload(request_id=key, boundary_frontier=frontier,
                                        work_id=work.work_id, bounds=runner.bounds)
-        size = owned_control_memory(payload, maximum=runner.bounds.max_control_bytes)
+        size = 2 * owned_control_memory(payload, maximum=runner.bounds.max_control_bytes) + 16384
         if not runner.e._frame_workspace.hold_queue(size):
             raise DataflowError('CAPACITY_PENDING', 'Fixed frontier awaits original physical memory')
         try:
-            event = runner.e._event('work_frontier', payload=payload, work_binding=runner._work_binding)
+            event = _frontier_event(runner, 'work_frontier', payload)
         except BaseException:
             runner.e._frame_workspace.release_queue(size)
             raise
@@ -121,11 +158,11 @@ def _publish_frontiers(runner):
             assignment_epoch=epoch, kind='local_limit', occurrence_id=occurrence,
             limit=node.kernel.configuration['limit'], accepted_rows=runner._metrics[occurrence]['rows_output'],
             satisfied_ports=ports, boundary_frontier=frontier), bounds=runner.bounds)
-        size = owned_control_memory(value, maximum=runner.bounds.max_control_bytes)
+        size = 2 * owned_control_memory(value, maximum=runner.bounds.max_control_bytes) + 16384
         if not runner.e._frame_workspace.hold_queue(size):
             raise DataflowError('CAPACITY_PENDING', 'Limit report awaits original physical memory')
         try:
-            event = runner.e._event('work_satisfaction', payload=value, work_binding=runner._work_binding)
+            event = _frontier_event(runner, 'work_satisfaction', value)
         except BaseException:
             runner.e._frame_workspace.release_queue(size)
             raise

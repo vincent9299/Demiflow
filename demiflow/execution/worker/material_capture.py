@@ -105,13 +105,7 @@ class MaterialCaptures:
                 work=work, assignment_epoch=epoch)
             if len(self.pending) >= e._instance_services.bounds.max_pending_events:
                 raise DataflowError('CAPACITY_PENDING', 'Original material capture window is full')
-            # Match the business lane's bounded receipt replay lifetime. A
-            # new cut does not retain every historical work/receipt forever.
-            for key, (receipt, _) in tuple(self.released.items()):
-                if receipt['cut_id'] != command.cut_id and not any(
-                        state.command.cut_id == receipt['cut_id'] for state in self.pending.values()):
-                    del self.released[key]
-                    e._frame_workspace.release_capture(key)
+            self.advance_cut(command.cut_id)
             charge = 1024 + 4 * metadata_structure_bound(command.native_binding)
             e._frame_workspace.hold_capture(command.capture_id, charge)
             self.pending[command.capture_id] = SimpleNamespace(command=command, work=work,
@@ -119,6 +113,20 @@ class MaterialCaptures:
                 waiting='install', generation=-1, memory=-1, saved=False, receipt=None)
             runner.wake()
         e._wake_checkpoint()
+
+    def advance_cut(self, cut_id):
+        """Retire only prior completed receipt replay when a new cut arrives.
+
+        Business captures and natural-completion requests advance this same
+        replay lifetime even when the next cut needs no selected material.
+        Pending saves or unacknowledged selections keep their actual holds.
+        The caller has validated the original command and holds the work lock.
+        """
+        for key, (receipt, _) in tuple(self.released.items()):
+            if receipt['cut_id'] != cut_id and not any(
+                    state.command.cut_id == receipt['cut_id'] for state in self.pending.values()):
+                del self.released[key]
+                self.e._frame_workspace.release_capture(key)
 
     def due(self):
         with self.e._control_lock:
