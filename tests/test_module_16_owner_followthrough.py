@@ -62,3 +62,66 @@ def test_original_restore_index_authority_accepts_plain_event_then_retires(tmp_p
         assert service.dispatch(event(binding)).error_code=='FENCED'
     finally:
         with pytest.raises(StopIteration):next(fixture)
+
+def test_actual_terminal_public_port_hands_original_wire_custody_to_retirement():
+    """Real 12 install/read/accept/query; empty immutable body is the IO fixture."""
+    from contextlib import nullcontext
+    import hashlib
+    from demiflow.execution.contracts import dataflow as d, dataflow_codec as wire
+    from test_module_16_unified_decisions import B, retirement
+    from demiflow.execution.outputs.terminals import TerminalSubscription
+    from demiflow.execution.outputs.manifests import build_work_manifest
+    from test_module_16_fixtures import work
+    original=work()
+    empty=d.ArtifactRef(hashlib.sha256(b'').hexdigest(),0,'run','empty','application/octet-stream')
+    class EmptyBody:
+        exited=False
+        def read(self,ref,*,max_bytes,chunk_bytes):
+            assert ref==empty and max_bytes>=1 and chunk_bytes>0
+            try:
+                yield from ()
+            finally:
+                self.exited=True
+    body=EmptyBody()
+    manifest=build_work_manifest(action_id='action-1',sink_id='sink',work=original,
+        partitions=[dict(partition_id=original.partition_id,rows=0,bytes=0,
+                         data_ref=wire.artifact_reference_fields(empty),block_partition=None)],
+        columns=[],schema_ref=None,non_mapping_values=False,bounds=B)
+    sub=TerminalSubscription(B,None,batch_commands=nullcontext,store=body)
+    try:
+        sub.append_publication(dict(work_id=original.work_id,
+            chunk=wire._project_payload(original.chunk,'WorkChunk',bounds=B),manifest=manifest),
+            work=original,action_id='action-1',sink_id='sink')
+        sub.read_admitted(max_records=1,deadline_ms=1000)
+        assert sub.poll_drained_work()==original.work_id and body.exited
+        actual=sub.output_custody(original.work_id)
+        assert type(actual['source']) is dict
+        fact=retirement(action_id='action-1',terminal_work_id=original.work_id,output_custody=actual)
+        assert fact.output_custody['source']==original.chunk
+        assert fact.output_custody['consumed_range']==(0,0)
+        assert sub.output_custody(original.work_id) is not None  # No synthetic ACK.
+    finally:
+        sub.close()
+
+
+def test_actual_host_observation_binding_agrees_with_neutral_assignment_gate():
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from demiflow.execution.contracts import physical_composition as contract
+    from demiflow.execution.hosts.physical_binding import bind_observation
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from test_module_16_unified_decisions import physical_pair, B
+    physical,assignment,grant=physical_pair()
+    binding=assignment.physical_binding
+    endpoint=SimpleNamespace(_original_grant=grant,_scope_id=binding['scope_id'],
+        _allocation_id=binding['allocation_id'],_boot_id=binding['boot_id'],_physical_binding=None)
+    observed=dict(spec_hash=binding['spec_hash'],observation=dict(
+        effective_resources=thaw_json(binding['effective_resources']),observation_revision=1))
+    bind_observation(endpoint,assignment,observed,grant['resource_profile'])
+    assert endpoint._physical_binding==binding
+    observed['observation']['observation_revision']=2
+    bind_observation(endpoint,assignment,observed,grant['resource_profile'])
+    assert endpoint._physical_binding['observation_revision']==1
+    delivered=replace(assignment,physical_binding=endpoint._physical_binding)
+    assert contract.validate_physical_assignment(delivered,physical=physical,grant=grant,
+        control_bytes=100,loading_bytes=100,bounds=B)['composition_id']==binding['composition_id']

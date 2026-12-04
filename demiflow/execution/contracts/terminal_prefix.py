@@ -3,7 +3,7 @@
 Shape validation grants no stop, publication or recovery authority. 03 supplies
 actual consumption; 13 adds authenticated prior ACK roots; 12 verifies bytes.
 """
-from types import SimpleNamespace
+from types import SimpleNamespace, MappingProxyType
 
 from .dataflow_errors import DataflowError
 from .local_boundary import _fields, _digest, _uint, _freeze
@@ -200,6 +200,9 @@ def terminal_satisfied_command(satisfaction, *, run_id, allocation_id, boot_id, 
 
 
 def decode_terminal_satisfied_command(value, *, bounds):
+    if type(value) in (dict, MappingProxyType) and value.get('schema') == 'demiflow.terminal_satisfied_control.v2':
+        from .work_satisfaction import decode_work_satisfied_command
+        return decode_work_satisfied_command(value, bounds=bounds)
     value = _copy(value, bounds)
     _fields(value, {'schema', 'kind', 'run_id', 'allocation_id', 'boot_id', 'work_id',
                     'assignment_epoch', 'work_digest', 'satisfaction', 'satisfaction_digest'})
@@ -226,11 +229,21 @@ def validate_terminal_stop_owner(command, *, assignment, work, assignment_epoch,
             or (facts['action_id'], facts['plan_id'], facts['plan_revision']) !=
                 (assignment.action_id, assignment.plan_id, assignment.plan_revision)):
         raise DataflowError('FENCED', 'Terminal stop belongs to another physical or logical work')
+    if command['schema'] == 'demiflow.terminal_satisfied_control.v2':
+        from .work_satisfaction import validate_work_satisfaction_owner
+        validate_work_satisfaction_owner(facts,assignment=assignment,work=work,
+            assignment_epoch=assignment_epoch,bounds=bounds)
     return command
 
 
 def validate_terminal_completion_stop(completion, satisfaction, *, bounds):
     """09/13 link the exact completion to the original stop, including cold proof."""
+    if type(satisfaction) in (dict, MappingProxyType) and satisfaction.get('schema') == 'demiflow.work_satisfaction.v1':
+        from .work_satisfaction import validate_work_completion_satisfaction
+        value = validate_work_completion_satisfaction(completion,satisfaction,bounds=bounds)
+        if completion.work_satisfaction != value:
+            raise DataflowError('FENCED','Completion omitted or changed its original satisfaction')
+        return
     facts = freeze_terminal_prefix(satisfaction, bounds=bounds)
     if ((completion.action_id, completion.plan_id, completion.plan_revision) !=
             (facts['action_id'], facts['plan_id'], facts['plan_revision'])

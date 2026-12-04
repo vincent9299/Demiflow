@@ -12,7 +12,7 @@ from types import MappingProxyType
 from .dataflow_errors import DataflowError
 
 COMPLETION_FIELDS = frozenset({'sources', 'operator_states', 'channels', 'buffers',
-                             'effects', 'sinks', 'boundary_ref', 'source_window_usage'})
+                             'effects', 'sinks', 'boundary_ref', 'source_window_usage', 'work_satisfaction'})
 _SCHEMAS = {'demiflow.work_completion.v2', 'demiflow.work_completion.v3'}
 
 
@@ -47,13 +47,17 @@ def _limits(limits, schema):
     from demiflow.resources.contracts import _plain_mapping
     if limits is None:
         return None
-    if schema not in _SCHEMAS or _plain_mapping(limits) is None or set(limits) != COMPLETION_FIELDS:
+    if schema not in _SCHEMAS or _plain_mapping(limits) is None or set(limits) not in (COMPLETION_FIELDS, COMPLETION_FIELDS - {'work_satisfaction'}):
         raise DataflowError('INVALID_CONTRACT', 'Whole completion proof requires its exact version and all fields')
+    if 'work_satisfaction' not in limits:
+        limits = {**limits,'work_satisfaction':CompletionMemberLimit(0,0,0)}
     for value in limits.values():
         if value is not None and type(value) is not CompletionMemberLimit:
             raise DataflowError('INVALID_CONTRACT', 'Completion proof members must be finite format limits or unknown')
     if any(value is None for value in limits.values()):
         return None
+    if limits['work_satisfaction'].count > 1 or schema.endswith('.v2') and limits['work_satisfaction'].count:
+        raise DataflowError('INVALID_CONTRACT','Work satisfaction requires one current completion member')
     if limits['boundary_ref'].count != 1:
         raise DataflowError('INVALID_CONTRACT', 'Whole completion requires exactly one original boundary')
     if schema.endswith('.v2') and limits['source_window_usage'].count:
@@ -103,16 +107,18 @@ def validate_work_completion_limits(completion, limits, *, bounds):
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Whole completion member limits are not proven')
     for name in COMPLETION_FIELDS:
         value, limit = getattr(completion, name), limits[name]
-        mapping = type(value) in (dict, MappingProxyType)
+        mapping = name != 'work_satisfaction' and type(value) in (dict, MappingProxyType)
         values = value.items() if mapping else (() if value is None else
-            ((None, value),) if name == 'boundary_ref' else enumerate(value))
+            ((None, value),) if name in ('boundary_ref','work_satisfaction') else enumerate(value))
         count = len(value) if mapping or type(value) in (tuple, list) else int(value is not None)
         if count > limit.count:
             raise DataflowError('BUDGET_EXCEEDED', 'Completion member count exceeds its original proof: ' + name)
         for key, member in values:
             projection = _Projection(bounds, emit=False, exact_only=True)
             spec = _dto('SourceCursor') if name == 'sources' else _JM if name == 'channels' else _R
-            if name == 'source_window_usage':
+            if name == 'work_satisfaction':
+                projection.field(member, _JM, 1)
+            elif name == 'source_window_usage':
                 projection.field((member,), ('source_usage',), 1)
             elif name == 'boundary_ref':
                 projection.field(member, _R, 1)

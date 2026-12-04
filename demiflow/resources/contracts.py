@@ -201,7 +201,7 @@ def _resource_value(value, *, freeze):
     return copy(value, 0)
 
 
-def _measure_document(value, maximum=MAX_DOCUMENT_BYTES):
+def _measure_document(value, maximum=MAX_DOCUMENT_BYTES, *, _shape=False):
     """Validate and count a resource document without producing a copy or bytes."""
     if type(maximum) is not int or maximum <= 0:
         raise ResourceError("INVALID_SPEC", "Resource document bound must be positive")
@@ -262,7 +262,7 @@ def _measure_document(value, maximum=MAX_DOCUMENT_BYTES):
         else:
             raise ResourceError("INVALID_SPEC", "Resource metadata must be finite strict JSON")
     walk(value, 0)
-    return size
+    return (size, nodes) if _shape else size
 
 
 def document(value, maximum=MAX_DOCUMENT_BYTES):
@@ -649,7 +649,7 @@ def parse_plan(value, *, max_workers=64, max_retirements=64):
 _OBSERVATION_KEYS = frozenset({
     "allocation_id", "provider_uid", "boot_id", "phase", "observation",
     "observed_at_ms", "cleanup", "effective_resources", "conditions",
-    "evidence_ref", "placement", "ownership", "observation_revision",
+    "evidence_ref", "placement", "ownership", "observation_revision", "unit_exit_verification",
 })
 
 
@@ -688,6 +688,9 @@ def validate_observation(value):
             validate_allocation_process_unit(placement['process_unit'])
         if 'exit_coverage' in placement:
             validate_process_exit_coverage(placement['exit_coverage'], allocation_id=value['allocation_id'], boot_id=value.get('boot_id'))
+    if value.get('unit_exit_verification') is not None:
+        validate_unit_exit_verification(value['unit_exit_verification'],
+            allocation_id=value['allocation_id'], boot_id=value.get('boot_id'))
     document(value)
     return value
 
@@ -850,6 +853,35 @@ def _child_cursor(value):
         raise ResourceError('INVALID_SPEC', 'Child inventory cursor exceeds its original count')
 
 
+def validate_child_inventory_member(member, *, allocation_id):
+    """Validate one original member shared by paging and whole-unit digests."""
+    _measure_document(member, 8192)
+    owner_fields = {'run_id', 'attempt', 'fence', 'scope_id', 'allocation_id', 'boot_id'}
+    _process_fields(member, {'intent_id', 'owner', 'occurrence_id', 'birth', 'exit_proof'})
+    _process_fields(member['owner'], owner_fields)
+    _process_text(member['intent_id']); _process_digest(member['occurrence_id'])
+    owner = member['owner']
+    for name in owner_fields - {'attempt'}: _process_text(owner[name])
+    _process_integer(owner['attempt'])
+    if owner['allocation_id'] != allocation_id:
+        raise ResourceError('FENCED', 'Child member changed original allocation')
+    birth, proof = member['birth'], member['exit_proof']
+    if birth is not None:
+        validate_child_process_fact_fields(birth)
+        if (birth['schema'] != 'demiflow.child_process_birth.v1' or birth['intent_id'] != member['intent_id']
+                or any(birth[name] != owner[name] for name in owner_fields)):
+            raise ResourceError('FENCED', 'Child inventory birth differs from original intent owner')
+    if proof is not None:
+        validate_child_process_fact_fields(proof)
+        if proof['schema'] != 'demiflow.child_process_exit.v1' or proof['intent_id'] != member['intent_id']:
+            raise ResourceError('FENCED', 'Child inventory exit differs from original intent')
+        if (birth is None) != (proof['kind'] == 'never_spawned'):
+            raise ResourceError('FENCED', 'Child exit does not match its actual birth state')
+        if birth is not None and proof['birth_digest'] != hashlib.sha256(document(birth, 8192)).hexdigest():
+            raise ResourceError('FENCED', 'Child exit differs from original physical birth digest')
+    return member
+
+
 def validate_child_process_page(value, *, allocation_id, after=None, limit=32, bounds):
     """Check a bounded consistent inventory page; only 15 proves completeness."""
     if type(limit) is not int or not 1 <= limit <= 32:
@@ -870,30 +902,8 @@ def validate_child_process_page(value, *, allocation_id, after=None, limit=32, b
             raise ResourceError('FENCED', 'Child inventory changed during original pagination')
         offset = after['offset']
     identities = []
-    owner_fields = {'run_id', 'attempt', 'fence', 'scope_id', 'allocation_id', 'boot_id'}
     for member in value['members']:
-        _process_fields(member, {'intent_id', 'owner', 'occurrence_id', 'birth', 'exit_proof'})
-        _process_fields(member['owner'], owner_fields)
-        _process_text(member['intent_id']); _process_digest(member['occurrence_id'])
-        owner = member['owner']
-        for name in owner_fields - {'attempt'}: _process_text(owner[name])
-        _process_integer(owner['attempt'])
-        if owner['allocation_id'] != allocation_id:
-            raise ResourceError('FENCED', 'Child member changed original allocation')
-        birth, proof = member['birth'], member['exit_proof']
-        if birth is not None:
-            validate_child_process_fact_fields(birth)
-            if (birth['schema'] != 'demiflow.child_process_birth.v1' or birth['intent_id'] != member['intent_id']
-                    or any(birth[name] != owner[name] for name in owner_fields)):
-                raise ResourceError('FENCED', 'Child inventory birth differs from original intent owner')
-        if proof is not None:
-            validate_child_process_fact_fields(proof)
-            if proof['schema'] != 'demiflow.child_process_exit.v1' or proof['intent_id'] != member['intent_id']:
-                raise ResourceError('FENCED', 'Child inventory exit differs from original intent')
-            if (birth is None) != (proof['kind'] == 'never_spawned'):
-                raise ResourceError('FENCED', 'Child exit does not match its actual birth state')
-            if birth is not None and proof['birth_digest'] != hashlib.sha256(document(birth, 8192)).hexdigest():
-                raise ResourceError('FENCED', 'Child exit differs from original physical birth digest')
+        validate_child_inventory_member(member, allocation_id=allocation_id)
         identities.append(member['intent_id'])
     if identities != sorted(set(identities)):
         raise ResourceError('INVALID_SPEC', 'Child page members must be canonical and unique')
@@ -932,3 +942,73 @@ def validate_process_exit_coverage(value, *, allocation_id, boot_id):
             or (value['coverage'] == 'legacy_unknown' or value['total_count'] > 0) and not value['unit_empty']):
         raise ResourceError('FENCED', 'Exit coverage lacks original complete inventory or whole-unit evidence')
     return _resource_value(value, freeze=True)
+
+
+UNIT_EXIT_VERIFICATION_SCHEMA = 'demiflow.unit_exit_verification.v1'
+
+
+def validate_unit_exit_verification(value, *, bounds=None, run_id=None, prior_attempt=None,
+        scope_id=None, allocation_id=None, boot_id=None, spec_hash=None, fence=None,
+        inventory_revision=None, member_count=None, member_digest=None, coverage=None):
+    """Freeze 08's whole-unit verification with the original inventory identity.
+
+    None stays unknown. This passive grammar neither probes a host nor releases
+    quota. 15 must match the full authenticated page inventory and old scope;
+    a complete empty census alone never proves that the physical unit exited.
+    All optional expected fields, when provided, are exact original identities.
+    """
+    if value is None:
+        return None
+    maximum = min(16384, MAX_DOCUMENT_BYTES, bounds.max_control_bytes if bounds is not None else MAX_DOCUMENT_BYTES)
+    size = _measure_document(value, maximum)
+    _process_fields(value, {'schema','run_id','prior_attempt','scope_id','allocation_id','boot_id','spec_hash',
+        'inventory_revision','member_count','member_digest','evidence_kind','exit_evidence_ref','fence'})
+    if value['schema'] != UNIT_EXIT_VERIFICATION_SCHEMA:
+        raise ResourceError('INVALID_SPEC','Unknown whole-unit verification version')
+    for name in ('run_id','scope_id','allocation_id','boot_id','fence'): _process_text(value[name],128)
+    for name in ('spec_hash','inventory_revision','member_digest'): _process_digest(value[name])
+    _process_integer(value['prior_attempt']);_process_integer(value['member_count'])
+    _process_text(value['exit_evidence_ref'],4096)
+    if value['evidence_kind'] == 'complete_zero_intents':
+        if value['member_count'] != 0 or value['member_digest'] != hashlib.sha256(b'[]').hexdigest():
+            raise ResourceError('FENCED','Zero-intent verification requires the original complete empty inventory')
+    elif value['evidence_kind'] != 'physical_unit_exit':
+        raise ResourceError('INVALID_SPEC','Unknown whole-unit exit evidence kind')
+    if coverage is not None and (coverage not in ('complete_v3','legacy_unknown')
+            or coverage == 'legacy_unknown' and value['evidence_kind'] != 'physical_unit_exit'):
+        raise ResourceError('FENCED','Legacy inventory requires original whole-unit exit evidence')
+    expected=dict(run_id=run_id,prior_attempt=prior_attempt,scope_id=scope_id,allocation_id=allocation_id,
+        boot_id=boot_id,spec_hash=spec_hash,fence=fence,inventory_revision=inventory_revision,
+        member_count=member_count,member_digest=member_digest)
+    if any(expected[name] is not None and value[name] != expected[name] for name in expected):
+        raise ResourceError('FENCED','Whole-unit verification changed its original scope, fence or inventory')
+    # The closed document has 14 scalar fields. Bound original/clone/frozen/
+    # parse/encoding coexistence before constructing the independent copy.
+    peak = 6*(2048*29 + 8*size) + 4*size
+    if bounds is not None and peak > bounds.max_resident_bytes:
+        raise ResourceError('QUOTA_EXCEEDED','Whole-unit verification exceeds its original copy/codec workspace')
+    return _resource_value(value, freeze=True)
+
+
+def unit_exit_member_digest(members, *, bounds):
+    """Hash a bounded canonical original child inventory, including empty [].
+
+    Members are the original child-page member objects in increasing intent
+    order. For larger paged inventories use the identical canonical JSON array
+    stream (opening bracket, canonical member bytes separated by commas, closing
+    bracket); 08/15 retain their original fixed-page traversal and census proof.
+    """
+    if type(members) not in (tuple,list) or len(members)>bounds.max_pending_events:
+        raise ResourceError('INVALID_SPEC','Child digest needs its bounded original inventory')
+    size,nodes=_measure_document(members,min(MAX_DOCUMENT_BYTES,bounds.max_control_bytes),_shape=True)
+    if 6*(2048*nodes+8*size)+4*size>bounds.max_resident_bytes:
+        raise ResourceError('QUOTA_EXCEEDED','Child digest exceeds its original codec workspace')
+    previous=None
+    for member in members:
+        _process_fields(member, {'intent_id','owner','occurrence_id','birth','exit_proof'})
+        _process_text(member['intent_id'])
+        if previous is not None and member['intent_id']<=previous:
+            raise ResourceError('FENCED','Child digest inventory is reordered or duplicated')
+        validate_child_inventory_member(member,allocation_id=member['owner']['allocation_id'])
+        previous=member['intent_id']
+    return hashlib.sha256(document(members,min(MAX_DOCUMENT_BYTES,bounds.max_control_bytes))).hexdigest()

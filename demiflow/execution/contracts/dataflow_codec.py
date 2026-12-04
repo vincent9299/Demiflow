@@ -55,7 +55,7 @@ from .request_shares import (QuotaGrant, ShareWait, RequestIdentity, RequestShar
     RequestResourceDeclaration, RequestPolicyDeclaration, RequestBindings)
 
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
-_WIRE_VERSIONS = {f"demiflow.runtime_wire.v{version}": version for version in range(3, 11)}
+_WIRE_VERSIONS = {f"demiflow.runtime_wire.v{version}": version for version in range(3, 12)}
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _IDENT = re.compile(r"[A-Za-z0-9_.:\-]{1,128}\Z")
@@ -78,7 +78,7 @@ _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown
 _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknown", "unsent"})
 _EVENT_KINDS = frozenset({
     "ready", "progress", "cut", "effect", "artifact", "reserve", "read_action",
-    "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "work_started", "work_finished", "work_released",
+    "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "work_started", "work_finished", "work_released", "work_satisfaction",
 }) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS | CHILD_PROCESS_EVENTS
 from .checkpoint_kinds import CHECKPOINT_EVENTS
 _EVENT_KINDS |= CHECKPOINT_EVENTS
@@ -893,6 +893,12 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
             schema, extra = _V4_FIELDS[type_name]
             return (('schema', ('lit', schema)), *original[1:], *extra)
         return original
+    extension = {'PhysicalDataflow': 'physical_compositions', 'WorkerAssignment': 'physical_binding',
+                 'WorkCompletion': 'work_satisfaction'}.get(type_name)
+    if extension is not None and payload.get(extension) is not None:
+        fields = _wire_fields(type_name, {key: value for key,value in payload.items() if key != extension},
+                              wire_schema=wire_schema)
+        return (*fields, (extension, _JM))
     if type_name in ('PhysicalDataflow', 'WorkerAssignment') and payload.get('native_call_schema') is not None:
         from .dataflow_kinds import NATIVE_WORK_SCOPE_SCHEMA
         if type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v3', 'demiflow.physical_dataflow.v4'):
@@ -1086,13 +1092,25 @@ def _check_runtime_value_budget(payload, type_name, bounds):
     if type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v8':
         from .checkpoint_gap_control import decode_checkpoint_input_boundary
         decode_checkpoint_input_boundary(payload['payload']['input_boundary'], bounds=bounds)
+    if type_name == 'WorkerEvent' and payload.get('kind') == 'work_satisfaction':
+        from .work_satisfaction import freeze_work_satisfaction
+        freeze_work_satisfaction(payload['payload'],bounds=bounds)
     for completion in _source_window_completions(type_name, payload):
+        if completion.get('work_satisfaction') is not None:
+            from .work_satisfaction import freeze_work_satisfaction
+            freeze_work_satisfaction(completion['work_satisfaction'],bounds=bounds)
         if completion.get('schema') == WORK_COMPLETION_SCHEMA_V3:
             if len(completion['source_window_usage']) > bounds.max_pending_events:
                 raise _budget_err('Source usage exceeds original pending-event bound')
 
 
 def _frame_schema(type_name, payload):
+    if (type_name == 'WorkerEvent' and payload.get('kind') == 'work_satisfaction'
+            or type_name == 'PhysicalDataflow' and payload.get('physical_compositions') is not None
+            or type_name == 'WorkerAssignment' and payload.get('physical_binding') is not None
+            or any(value.get('work_satisfaction') is not None
+                   for value in _source_window_completions(type_name, payload))):
+        return 'demiflow.runtime_wire.v11'
     if type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v8':
         return 'demiflow.runtime_wire.v10'
     if type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v7':
@@ -1248,6 +1266,11 @@ def _cross_transferblock(payload):
 
 
 def _cross_transport_assignment(payload):
+    if payload.get('physical_binding') is not None:
+        from types import SimpleNamespace
+        from .physical_composition import validate_assignment_physical_binding
+        validate_assignment_physical_binding(payload['physical_binding'], assignment=payload,
+            bounds=SimpleNamespace(**payload['bounds']))
     if payload.get('restore_index') is not None:
         from .restore_index import validate_restore_index_binding_shape
         value = validate_restore_index_binding_shape(payload['restore_index'])
@@ -1371,6 +1394,10 @@ def _cross_sourcepoll(p):
 def _cross_workerevent(p):
     from .dataflow import _validate_worker_event_binding
     _validate_worker_event_binding(p['schema'], p['kind'], p['payload'])
+    if p['kind'] == 'work_satisfaction':
+        from .work_satisfaction import validate_work_satisfaction_report
+        validate_work_satisfaction_report(p['payload'],work_id=p.get('work_id'),
+            assignment_epoch=p.get('assignment_epoch'),plan_revision=p['plan_revision'])
     from .chunk_control import CHUNK_EVENT_SCHEMA, validate_chunk_event_shape
     validate_chunk_event_shape(p['schema'], p['kind'], p['payload'], p['payload_ref'], identity=p)
     if p['schema'] == CHUNK_EVENT_SCHEMA:
@@ -1574,6 +1601,11 @@ def _cross_graph(p):
 
 
 def _cross_physical(p):
+    if p.get('physical_compositions') is not None:
+        from types import SimpleNamespace
+        from .physical_composition import freeze_physical_compositions
+        freeze_physical_compositions(p['physical_compositions'],stages=p['stages'],
+            bounds=SimpleNamespace(**p['bounds']))
     schema = p['schema']
     jobs = p.get('jobs', ())
     if bool(jobs) != bool(p.get('value_edges')) or (schema in ('demiflow.physical_dataflow.v3', 'demiflow.physical_dataflow.v4')
@@ -1656,6 +1688,9 @@ def _payload_participant(work):
 
 
 def _cross_workcompletion(p):
+    if p.get('work_satisfaction') is not None:
+        from .work_satisfaction import validate_work_completion_satisfaction
+        validate_work_completion_satisfaction(p,p['work_satisfaction'])
     if p.get('terminal_stop_digest') is not None and (
             p['schema'] != WORK_COMPLETION_SCHEMA_V3 or p['completion_reason'] != 'terminal_satisfied'):
         raise _err('Terminal stop proof requires its current completion and original reason')
@@ -2361,6 +2396,7 @@ class _Projection:
         self.bounds, self.emit = bounds, emit
         self.exact_only = exact_only
         self.nodes = self.size = self.legacy = 0
+        self.requires_peak_admission = False
 
     def add(self, size, legacy=0):
         self.size += size
@@ -2549,6 +2585,11 @@ class _Projection:
                 raise _err('native row views require an explicit buffer layout or record document')
         # Only field-selection facts are read. Never copy an unbounded __dict__.
         shape = vars(value)
+        if ((type_name == 'PhysicalDataflow' and value.physical_compositions is not None)
+                or (type_name == 'WorkerAssignment' and value.physical_binding is not None)
+                or (type_name == 'WorkCompletion' and value.work_satisfaction is not None)
+                or (type_name == 'WorkerEvent' and value.kind == 'work_satisfaction')):
+            self.requires_peak_admission = True
         if type_name == 'ExchangeSpec':
             shape = {'distribution': value.distribution}
             if value.chunk_domain_id is not None:
@@ -2583,7 +2624,10 @@ def _project_payload(value, type_name, *, bounds: Bounds, wire_schema=None, _sta
     if _state is not None:
         projector, depth = _state
         return projector.payload(value, type_name, depth, wire_schema=wire_schema)
-    _Projection(bounds, emit=False).payload(value, type_name, 1, wire_schema=wire_schema)
+    proof = _Projection(bounds, emit=False)
+    proof.payload(value, type_name, 1, wire_schema=wire_schema)
+    if proof.requires_peak_admission and 6*(2048*proof.nodes+8*proof.size)+4*proof.size > bounds.max_resident_bytes:
+        raise _budget_err('Versioned contract projection exceeds its original copy/codec workspace')
     return _Projection(bounds, emit=True).payload(value, type_name, 1, wire_schema=wire_schema)
 
 
@@ -2908,7 +2952,11 @@ def _decode_control_document(raw, *, bounds, resident_bytes=None, retained=0):
 
 def decode_wire(raw: bytes, *, type_name: str, bounds: Bounds, resident_bytes=None, retained=0) -> object:
     _check_type_name(type_name)
-    frame = _decode_control_document(raw, bounds=bounds, resident_bytes=resident_bytes, retained=retained)
+    # New extension-bearing frames use the same original resident ceiling even
+    # when a caller supplies only Bounds. Admit parsing before constructing any
+    # value; no schema inspection may allocate an uncharged JSON tree first.
+    frame = _decode_control_document(raw, bounds=bounds,
+        resident_bytes=bounds.max_resident_bytes if resident_bytes is None else resident_bytes, retained=retained)
     payload = _frame_payload(frame, type_name)
     if type_name == 'PhysicalDataflow' and frame['schema'] in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4'):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Historical physical plans are read-only projections')
@@ -3067,6 +3115,8 @@ def wire_artifact_roots(frame: dict, *, type_name: str, bounds: Bounds) -> tuple
             raise _err('Artifact root projection contains conflicting original identities')
 
     def visit(value, name):
+        if name == 'WorkerAssignment' and value.get('physical_binding') is not None:
+            record(value['physical_binding']['grant_ref'])
         if name == 'ArtifactRef':
             record(value)
             return
@@ -3142,6 +3192,9 @@ def _identity_project(value):
                      and value.checkpoint_workspace_bytes is None)
             and not (isinstance(value, (PhysicalDataflow, WorkerAssignment)) and field.name == 'native_call_schema'
                      and value.native_call_schema is None)
+            and not (isinstance(value, (PhysicalDataflow, WorkerAssignment, WorkCompletion))
+                     and field.name in {'physical_compositions','physical_binding','work_satisfaction'}
+                     and getattr(value,field.name) is None)
             and not (isinstance(value, WorkerAssignment) and field.name == "native_limits"
                      and value.native_limits is None)
             and not (isinstance(value, WorkerAssignment) and field.name in {'exchange_shared_min_bytes', 'chunk_policies'}
@@ -3223,7 +3276,7 @@ def compute_physical_digest(physical: PhysicalDataflow) -> str:
         for field in dataclasses.fields(physical)
         if field.name != "plan_id" and (physical.jobs or field.name not in {"jobs", "value_edges"})
         and not (field.name == 'checkpoint_storage_bytes' and physical.checkpoint_storage_bytes is None)
-        and not (field.name == 'native_call_schema' and physical.native_call_schema is None)
+        and not (field.name in {'native_call_schema','physical_compositions'} and getattr(physical,field.name) is None)
     }
     return _canonical_sha(["dataflow-physical-v4" if physical.jobs else "dataflow-physical-v3", projection])
 

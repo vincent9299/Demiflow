@@ -76,9 +76,11 @@ def _state_refs(value):
 
 
 def validate_assignment(value):
-    if type(value) is not dict or set(value) != _ASSIGNMENT_KEYS:
+    bound = type(value) is dict and value.get('schema_version') == 'demiflow.worker_assignment.v2'
+    expected = _ASSIGNMENT_KEYS | {'physical_binding'} if bound else _ASSIGNMENT_KEYS
+    if type(value) is not dict or set(value) != expected:
         raise ProtocolError("INVALID_SPEC", "assignment key set is unsupported")
-    if value["schema_version"] != ASSIGNMENT_SCHEMA:
+    if value["schema_version"] not in (ASSIGNMENT_SCHEMA, "demiflow.worker_assignment.v2"):
         raise ProtocolError("PROTOCOL_VERSION_UNSUPPORTED",
                             "unsupported assignment schema: " + str(value["schema_version"]))
     for name in ("assignment_id", "operation_id", "scope_id", "allocation_id",
@@ -116,6 +118,12 @@ def validate_assignment(value):
         identifier(restore["checkpoint_id"])
     if type(value["ready_deadline_ms"]) is not int or value["ready_deadline_ms"] <= 0:
         raise ProtocolError("INVALID_SPEC", "ready_deadline_ms must be positive")
+    if bound:
+        from .physical_composition import freeze_physical_binding
+        binding = freeze_physical_binding(value['physical_binding'])
+        if binding is None or any(binding[key] != value[key] for key in
+                ('scope_id','allocation_id','boot_id','controller_epoch','plan_revision')):
+            raise ProtocolError('FENCED','Worker assignment changed its actual physical binding')
     document(value)
     return value
 
@@ -146,6 +154,23 @@ _PAYLOAD_KEYS = {
 
 
 def validate_payload(kind, payload):
+    if type(payload) is dict and 'binding_schema' in payload:
+        if (kind not in ('VerifyArtifactAndCapabilities','Restore','Activate')
+                or payload['binding_schema'] != 'demiflow.worker_physical_payload.v1'
+                or 'physical_binding' not in payload):
+            raise ProtocolError('INVALID_SPEC','Unsupported physical payload version')
+        from .physical_composition import freeze_physical_binding
+        binding = freeze_physical_binding(payload['physical_binding'])
+        if binding is None:
+            raise ProtocolError('FENCED','Missing binding never authorizes worker activation')
+        original = {k:v for k,v in payload.items() if k not in ('binding_schema','physical_binding')}
+        validate_payload(kind, original)
+        if kind == 'Restore' and original['assignment_ref'] != binding['action_id']:
+            raise ProtocolError('FENCED','Restore changed the original bound action')
+        if kind == 'Activate' and original['controller_epoch'] != binding['controller_epoch']:
+            raise ProtocolError('FENCED','Activation changed the original bound epoch')
+        document(payload)
+        return payload
     if kind not in _PAYLOAD_KEYS:
         raise ProtocolError("INVALID_SPEC", "unknown message kind: " + str(kind))
     indexed_restore = (kind == 'Restore' and type(payload) is dict
@@ -244,8 +269,7 @@ def worker_restore_payload(assignment):
         result = dict(assignment_ref=assignment.action_id,
             restore_point=None if not assignment.restore_refs else {'checkpoint_id': assignment.restore_refs[0].digest},
             state_refs=[])
-    validate_payload('Restore', result)
-    return result
+    return bind_worker_payload('Restore', result, assignment=assignment)
 
 
 def make_worker_control_assignment(assignment: "WorkerAssignment", *, grant: dict,
@@ -284,4 +308,33 @@ def make_worker_control_assignment(assignment: "WorkerAssignment", *, grant: dic
         "topology_revision": 0,
         "ready_deadline_ms": int(ready_deadline_ms),
     }
+    if assignment.physical_binding is not None:
+        from .dataflow import thaw_json
+        from .physical_composition import validate_assignment_physical_binding
+        binding = validate_assignment_physical_binding(assignment.physical_binding,
+            assignment=assignment,bounds=assignment.bounds)
+        if grant.get('composition_id') != binding['composition_id']:
+            raise ProtocolError('FENCED','Grant changed its selected physical composition')
+        control.update(schema_version='demiflow.worker_assignment.v2',physical_binding=thaw_json(binding))
     return validate_assignment(control)
+
+
+def bind_worker_payload(kind, payload, *, assignment):
+    """08 carries the same admitted binding before verify/restore/activation.
+
+    Old assignments keep their original bytes. Calling this does not prove a
+    FRESH observation or authorize business loading; 08 must establish those
+    facts before dispatch. No missing value is promoted to a binding.
+    """
+    from .bounded_values import copied
+    from .physical_composition import validate_assignment_physical_binding
+    result = copied(payload,bounds=assignment.bounds)
+    if assignment.physical_binding is not None:
+        if kind not in ('VerifyArtifactAndCapabilities','Restore','Activate'):
+            raise ProtocolError('INVALID_SPEC','Physical binding belongs to original startup operations')
+        binding = validate_assignment_physical_binding(assignment.physical_binding,
+            assignment=assignment,bounds=assignment.bounds)
+        result.update(binding_schema='demiflow.worker_physical_payload.v1',
+                      physical_binding=copied(binding,bounds=assignment.bounds))
+    validate_payload(kind,result)
+    return result

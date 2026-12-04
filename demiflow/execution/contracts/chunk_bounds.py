@@ -9,7 +9,8 @@ from .record_codec import _json_shape, json_metadata_memory_bound, metadata_stru
 def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
                           input_refs, channels, buffers, effects, sinks, bounds,
                           source_cursor_memory=None, transfer_memory=None,
-                          source_window_grants=0):
+                          source_window_grants=0, work_satisfaction_bytes=0,
+                          work_satisfaction_memory=None):
     """Bound all five W roles using source/transport owner-proved field widths.
 
     Returns encoded maxima for WorkChunk, PartitionWork, WorkCompletion and
@@ -19,10 +20,15 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
     No reference is synthesized as available runtime material here.
     Original downstream chunk work has no source grants. Any other caller must
     supply its proved maximum retained grant count, independently of W.
+    work_satisfaction_bytes=0 proves that the new optional member is absent;
+    callers that can stop work must supply its complete finite maximum. None
+    means unknown and produces no proof. Actual samples are not maxima.
     """
     if type(policy) is not ChunkPolicy:
         raise DataflowError('INVALID_CONTRACT', 'Chunk metadata needs a typed candidate policy')
-    values = (source_cursor_bytes, transfer_bytes, input_refs, channels, buffers, effects, sinks)
+    if work_satisfaction_bytes is None:
+        return None
+    values = (source_cursor_bytes, transfer_bytes, input_refs, channels, buffers, effects, sinks, work_satisfaction_bytes)
     if any(type(value) is not int or not 0 <= value <= CONTROL_INT_MAX for value in values):
         raise DataflowError('INVALID_CONTRACT', 'Chunk metadata requires bounded owner proofs')
     if not source_cursor_bytes or not transfer_bytes:
@@ -30,7 +36,7 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
     if (max(input_refs, channels, buffers, effects, sinks, policy.max_pending_chunks) > bounds.max_pending_events
             or len(policy.source_split_ids) > bounds.max_partitions):
         return None
-    for value in (source_cursor_memory, transfer_memory):
+    for value in (source_cursor_memory, transfer_memory, work_satisfaction_memory):
         if value is not None and (type(value) is not int or not 0 < value <= CONTROL_INT_MAX):
             raise DataflowError('INVALID_CONTRACT', 'Chunk metadata resident proof must be positive and bounded')
     from .execution_shares import source_window_usage_bounds
@@ -78,6 +84,9 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
             + len(policy.source_split_ids) * (source_cursor_bytes - 4)
             + channels * (output_bytes - 4) + (buffers + effects + sinks) * (reference - 4)
             + usage['encoded_bytes'] - size([]) + reference - 4)
+        if work_satisfaction_bytes:
+            completion['work_satisfaction'] = None
+            completion_bytes += size({'work_satisfaction': None}) - 5 + work_satisfaction_bytes
         frontier = dict(schema='demiflow.chunk_frontier.v1', domain_id='f' * 64,
             next_split_ordinal=maximum, next_chunk_ordinal=maximum,
             source_cursors=[None] * len(policy.source_split_ids), ready_work=[], completed={},
@@ -92,10 +101,10 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
         slot = max(chunk_bytes + 1, work_bytes + 1, evidence + 68, active)
         frontier_bytes = (size(frontier) + len(policy.source_split_ids) * (source_cursor_bytes - 4)
                           + policy.max_pending_chunks * slot)
-        # Current completion and containing frontier use v9; WorkChunk and
-        # PartitionWork retain v6. These shells have identical encoded widths.
+        # Satisfaction-bearing completion/frontier use v11, one byte wider.
+        # Other completion/frontier use v9; WorkChunk/PartitionWork keep v6.
         def framed(name, count):
-            version = 9 if name in ('WorkCompletion', 'ChunkFrontier') else 6
+            version = (11 if work_satisfaction_bytes else 9) if name in ('WorkCompletion', 'ChunkFrontier') else 6
             return size(dict(schema=f'demiflow.runtime_wire.v{version}', type=name, payload=None)) - 4 + count
         result = dict(work_chunk=framed('WorkChunk', chunk_bytes),
                       partition_work=framed('PartitionWork', work_bytes),
@@ -121,6 +130,9 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
         + chunk_memory + len(policy.source_split_ids) * source_memory + channels * output_memory
         + (buffers + effects + sinks) * reference_memory
         + usage['resident_bytes'] - mem([]) + reference_memory - none)
+    if work_satisfaction_bytes:
+        completion_memory += (work_satisfaction_memory if work_satisfaction_memory is not None
+                              else json_metadata_memory_bound(work_satisfaction_bytes)) - none
     # Mapping and sequence entries include their real bounded key/pointer
     # envelopes; all leaves are charged independently without alias discount.
     evidence_memory = max(reference_memory + mem(typed('ArtifactRef')) - none,
@@ -131,7 +143,7 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
                        + policy.max_pending_chunks * slot_memory)
     for name, amount in (('work_chunk', chunk_memory), ('partition_work', work_memory),
                          ('work_completion', completion_memory), ('chunk_frontier', frontier_memory)):
-        result[name + '_memory'] = mem(dict(schema='demiflow.runtime_wire.v6', type=name, payload=None)) - none + amount
+        result[name + '_memory'] = mem(dict(schema='demiflow.runtime_wire.v11' if work_satisfaction_bytes and name in ('work_completion','chunk_frontier') else 'demiflow.runtime_wire.v6', type=name, payload=None)) - none + amount
     result['resident_bytes'] = result['chunk_frontier_memory']
     return MappingProxyType(result)
 
@@ -259,7 +271,7 @@ def compose_capture_metadata_bounds(domains, *, whole_units=None, bounds):
         work_specs={}, work_assignments={}, chunk_frontiers={}, handoff_completions={})
     base = lambda value: _capture_size(value, bounds)
     try:
-        cut_wire, cut_memory = base(dict(schema='demiflow.runtime_wire.v6', type='CutRequest', payload=cut))
+        cut_wire, cut_memory = base(dict(schema='demiflow.runtime_wire.v11', type='CutRequest', payload=cut))
         binding_wire, binding_memory = base(['a' * 128, 'b' * 128, CONTROL_INT_MAX])
         key_wire, key_memory = base('f' * 64)
     except DataflowError as exc:

@@ -95,7 +95,7 @@ JOURNAL_EVENT_KINDS = frozenset({
     "restrict_recovery", "native_request",
 }) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS | CHILD_PROCESS_EVENTS
 _EVENT_KINDS = JOURNAL_EVENT_KINDS | frozenset({
-    "ready", "work_started", "work_finished", "work_released", "progress", "cut", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure",
+    "ready", "work_started", "work_finished", "work_released", "work_satisfaction", "progress", "cut", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure",
 })
 from .checkpoint_kinds import CHECKPOINT_EVENTS
 _EVENT_KINDS |= CHECKPOINT_EVENTS
@@ -1171,6 +1171,7 @@ class PhysicalDataflow:
     chunk_policies: Mapping[str, ChunkPolicy] = field(default_factory=dict)
     checkpoint_storage_bytes: int | None = None
     native_call_schema: str | None = None
+    physical_compositions: Mapping[str, Json] | None = None
 
     def __post_init__(self):
         from .dataflow_kinds import validate_native_call_schema
@@ -1221,6 +1222,10 @@ class PhysicalDataflow:
         _enum(self.recovery, "PhysicalDataflow.recovery", _RECOVERIES)
         object.__setattr__(self, "limitations", _tuple(self.limitations, "PhysicalDataflow.limitations", lambda v, l: _text(v, l, max_len=1024)))
         _ref(self.constants_ref, "PhysicalDataflow.constants_ref")
+        if self.physical_compositions is not None:
+            from .physical_composition import freeze_physical_compositions
+            object.__setattr__(self, 'physical_compositions', freeze_physical_compositions(
+                self.physical_compositions, stages=self.stages, bounds=self.bounds))
 
 
 def _is_stage(value, label):
@@ -1492,6 +1497,7 @@ class WorkCompletion:
     boundary_ref: ArtifactRef | None = None
     source_window_usage: tuple | None = None
     terminal_stop_digest: str | None = None
+    work_satisfaction: Mapping[str, Json] | None = None
 
     def __post_init__(self):
         if self.schema not in ("demiflow.work_completion.v1", WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3) or (self.chunk is not None and type(self.chunk) is not WorkChunk):
@@ -1505,6 +1511,10 @@ class WorkCompletion:
             _sha256(self.terminal_stop_digest, 'WorkCompletion.terminal_stop_digest')
             if self.schema != WORK_COMPLETION_SCHEMA_V3 or self.completion_reason != 'terminal_satisfied':
                 raise _err('Terminal stop proof requires its current completion and original reason')
+        if self.work_satisfaction is not None:
+            from .work_satisfaction import validate_work_completion_satisfaction
+            object.__setattr__(self, 'work_satisfaction',
+                validate_work_completion_satisfaction(self, self.work_satisfaction))
         from .local_boundary import COMPLETED_SOURCE_BOUNDARY_MEDIA
         source_boundary = (self.schema == WORK_COMPLETION_SCHEMA_V3
                            and type(self.boundary_ref) is ArtifactRef
@@ -1794,12 +1804,17 @@ class WorkerAssignment:
     request_bindings: RequestBindings | None = None
     restore_index: Mapping[str, Json] | None = None
     native_call_schema: str | None = None
+    physical_binding: Mapping[str, Json] | None = None
 
     def __post_init__(self):
         from .dataflow_kinds import validate_native_call_schema
         validate_native_call_schema(self.native_call_schema)
         if not isinstance(self.bounds, Bounds):
             raise _err('WorkerAssignment.bounds must be a Bounds')
+        if self.physical_binding is not None:
+            from .physical_composition import validate_assignment_physical_binding
+            object.__setattr__(self, 'physical_binding', validate_assignment_physical_binding(
+                self.physical_binding, assignment=self, bounds=self.bounds))
         if self.restore_index is not None:
             from .restore_index import freeze_restore_index_binding
             value = freeze_restore_index_binding(self.restore_index, bounds=self.bounds)
@@ -2236,7 +2251,7 @@ def _validate_worker_event_binding(schema, kind, payload):
 @dataclass(frozen=True)
 class WorkerEvent:
     schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5", "demiflow.dataflow_event.v6", "demiflow.dataflow_event.v7", "demiflow.dataflow_event.v8"]
-    kind: Literal["ready", "work_started", "work_finished", "work_released", "chunk_ready", "progress", "cut", "effect", "artifact", "reserve", "read_action", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
+    kind: Literal["ready", "work_started", "work_finished", "work_released", "work_satisfaction", "chunk_ready", "progress", "cut", "effect", "artifact", "reserve", "read_action", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
     operation_id: str
     run_id: str
     attempt: int
@@ -2289,6 +2304,10 @@ class WorkerEvent:
             validate_event_transport(self.kind, self.payload, work_id=self.work_id,
                                      assignment_epoch=self.assignment_epoch)
         _validate_worker_event_binding(self.schema, self.kind, self.payload)
+        if self.kind == 'work_satisfaction':
+            from .work_satisfaction import validate_work_satisfaction_report
+            validate_work_satisfaction_report(self.payload,work_id=self.work_id,
+                assignment_epoch=self.assignment_epoch,plan_revision=self.plan_revision)
         if self.kind in CHILD_PROCESS_EVENTS:
             from .worker_process import validate_child_process_control
             validate_child_process_control(self.kind, self.payload, identity=vars(self))
@@ -3673,6 +3692,11 @@ class WorkerJournalPort(Protocol):
 
 @runtime_checkable
 class HostEndpoint(Protocol):
+    @property
+    def physical_binding(self) -> Mapping[str, Json] | None:
+        """08's original admitted immutable fact; absent remains unknown."""
+        ...
+
     @property
     def worker_identity(self) -> tuple[str, str]: ...
 
