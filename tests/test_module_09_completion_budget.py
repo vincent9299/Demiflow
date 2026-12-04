@@ -66,3 +66,26 @@ def test_actual_member_guard_rejects_effect_or_channel_growth_before_snapshot():
     runner.e._input_specs = (object(),)
     with pytest.raises(DataflowError, match='pre-business member proof'):
         validate_completion_members(runner, limits)
+
+
+def test_source_cursor_does_not_replace_the_original_stop_boundary_proof():
+    from demiflow.data.sources import RangeSource
+    from test_module_05_native_followthrough import fixture
+    from demiflow.execution.worker.checkpoint_budget import WorkSnapshotBound, CheckpointMemory
+    from demiflow.execution.worker.completion_budget import _member_limits
+    source, split, services = fixture(RangeSource(3))
+    terminal = 'e' * 64
+    graph = NS(nodes=(NS(occurrence_id=source.source_id,kind='source',kernel=NS(kind='range')),
+                      NS(occurrence_id=terminal,kind='terminal',kernel=NS(kind='take'))),
+               value_edges=(),edges=(),sources=(source.source_id,))
+    stage = NS(stage_id='stage',occurrences=(source.source_id,terminal),partitions=('p',))
+    # Explicit passive boundary-format fixture. The actual source proof comes
+    # from 05; neither object confers execution or a runtime memory grant.
+    boundary = WorkSnapshotBound(2048,2048,0,0,CheckpointMemory(4096,4096),4096)
+    limits = _member_limits(graph,stages=(stage,),exchanges=(),sources=(source,),splits=(split,),
+        bounds=services.bounds,stage=stage,partition='p',snapshot=boundary)
+    assert limits['sources'].count == limits['work_satisfaction'].count == 1
+    assert work_completion_format_bound(limits) is not None
+    # A missing boundary cannot be repaired using the unrelated SourceSnapshot.
+    assert _member_limits(graph,stages=(stage,),exchanges=(),sources=(source,),splits=(split,),
+        bounds=services.bounds,stage=stage,partition='p',snapshot=None) is None

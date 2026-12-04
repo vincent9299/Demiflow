@@ -63,11 +63,11 @@ def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
         return None
     source_wire = source_nodes = 0
     for split in splits:
-        snapshot = snapshots.get(split.source_id)
-        if snapshot is None:
+        source_snapshot = snapshots.get(split.source_id)
+        if source_snapshot is None:
             return None
-        proof = source_chunk_metadata_bounds(snapshot, split, bounds=bounds)
-        resident = source_control_memory_bound(snapshot, split, bounds=bounds)
+        proof = source_chunk_metadata_bounds(source_snapshot, split, bounds=bounds)
+        resident = source_control_memory_bound(source_snapshot, split, bounds=bounds)
         if proof is None or resident is None:
             return None
         # 05 bounds the complete original cursor including refs, offsets and
