@@ -108,12 +108,24 @@ def read_worker_resource_fact(db, *, allocation_id, bounds):
         evidence = observed.get('evidence_ref')
         confirmed = cleanup == 'CONFIRMED'
         evidence = evidence if confirmed and evidence and not evidence.startswith('never-spawned:') else None
+        verification = observed.get('unit_exit_verification')
+        if verification is not None:
+            from demiflow.resources.contracts import validate_unit_exit_verification
+            spec = db.execute('SELECT typeof(spec_hash),length(CAST(spec_hash AS BLOB)),'
+                              'substr(CAST(spec_hash AS BLOB),1,65) FROM resource_allocations '
+                              'WHERE allocation_id=?', (allocation_id,)).fetchone()
+            _shape(spec[0], spec[1], 64)
+            verification = validate_unit_exit_verification(verification, bounds=bounds,
+                run_id=run_id, scope_id=scope_id, allocation_id=allocation_id,
+                boot_id=observed.get('boot_id'), spec_hash=_text(spec[2],64))
+            if not confirmed or verification['exit_evidence_ref'] != evidence:
+                raise ResourceError('ARTIFACT_MISMATCH', 'Whole-unit verification lacks its original exit evidence')
         return MappingProxyType(dict(schema='demiflow.worker_resource_fact.v1',
             allocation_id=allocation_id, scope_id=scope_id, run_id=run_id,
             authority_ref=scope.authority_ref, scope_open=state == 'OPEN',
             provider_uid=observed.get('provider_uid'), boot_id=observed.get('boot_id'),
             running=phase == 'RUNNING' and not confirmed, cleanup_confirmed=confirmed,
-            exit_evidence_ref=evidence))
+            exit_evidence_ref=evidence, unit_exit_verification=verification))
     except ResourceError as error:
         if error.code == 'INVALID_SPEC':
             raise _schema_error(error) from error

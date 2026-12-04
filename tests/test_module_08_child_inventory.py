@@ -9,12 +9,17 @@ from demiflow.execution.hosts.run_state import RunResourceState
 from demiflow.execution.hosts.endpoints import _EndpointBase
 from test_module_08_host_resources import _stop_endpoint
 
-def page(members=(),cursor=None,total=0,coverage='complete_v3'):
-    return MappingProxyType(dict(members=tuple(MappingProxyType(m) for m in members),next_cursor=cursor,
-        total_count=total,coverage=coverage))
+def page(members=(),cursor=None,total=0,coverage='complete_v3',revision='a'*64):
+    return dict(schema='demiflow.child_process_page.v1',allocation_id='allocation',
+        inventory_revision=revision,members=list(members),next_cursor=cursor,total_count=total,coverage=coverage)
+
+def cursor(last='a',offset=1,total=2):
+    return dict(schema='demiflow.child_process_cursor.v1',allocation_id='allocation',
+        inventory_revision='a'*64,offset=offset,total_count=total,coverage='complete_v3',last_intent_id=last)
 
 def member(intent):
-    return dict(run_id='run',scope_id='scope',allocation_id='allocation',boot_id='boot',intent_id=intent,state='intent')
+    return dict(intent_id=intent,owner=dict(run_id='run',attempt=1,fence='old',scope_id='scope',
+        allocation_id='allocation',boot_id='boot'),occurrence_id='c'*64,birth=None,exit_proof=None)
 
 def state(pages):
     bounds=_stop_endpoint(_EndpointBase,'allocation',None)._services.bounds
@@ -22,46 +27,52 @@ def state(pages):
     value=RunResourceState(journal)
     row=dict(scope_id='scope',allocation_id='allocation',document={'boot_id':'boot'})
     value.read_cleanup_allocation=lambda scope,allocation: row
-    sequence=iter(pages)
-    calls=[]
+    sequence=iter(pages); calls=[]
     def read(fence,**kwargs):
-        assert fence=='fence'
-        calls.append(kwargs)
-        return next(sequence)
+        assert fence=='fence';calls.append(kwargs);return next(sequence)
     journal.request_child_process_page=read
     return value,bounds,calls
 
-def test_original_scope_count_revision_and_explicit_terminal_page():
-    value,bounds,calls=state([page([member('a')],('allocation',3,'a'),1),page(total=1)])
-    assert inventory(value,'scope','allocation',bounds=bounds)==dict(coverage='complete_v3',total_count=1)
-    assert calls[0]['after'] is None and calls[1]['after']==('allocation',3,'a')
-    assert calls[1]['bounds'].max_resident_bytes<bounds.max_resident_bytes
+def test_original_scope_count_revision_and_final_nonempty_page():
+    from demiflow.resources.contracts import unit_exit_member_digest
+    members=[member('a'),member('b')]
+    value,bounds,calls=state([page(members[:1],cursor(),2),page(members[1:],total=2)])
+    result=inventory(value,'scope','allocation',bounds=bounds)
+    assert result==dict(coverage='complete_v3',total_count=2,inventory_revision='a'*64,
+        member_digest=unit_exit_member_digest(members,bounds=bounds),owner=members[0]['owner'])
+    assert calls[0]['after'] is None and calls[1]['after']==cursor()
 
 @pytest.mark.parametrize('pages',[
-    [page([member('a')],('allocation',3,'a'),2),page(total=2)],
-    [page([member('a')],('allocation',3,'a'),2),page([member('a')],('allocation',3,'b'),2)],
-    [page([member('a')],('allocation',3,'a'),1),page(total=2)],
-    [page([member('a')],None,1)],
-    [page([{**member('a'),'scope_id':'foreign'}],('allocation',3,'a'),1)],
+    [page([member('a')],cursor(),2),page(total=2)],
+    [page([member('a')],cursor(),2),page([member('a')],total=2)],
+    [page([member('a')],cursor(),2),page([member('b')],total=3)],
+    [page([member('a')],None,2)],
+    [page([{**member('a'),'owner':{**member('a')['owner'],'scope_id':'foreign'}}],total=1)],
+    [page([member('a')],cursor(),2),page([member('b')],total=2,revision='b'*64)],
 ])
 def test_incomplete_duplicate_changed_or_foreign_pages_cannot_prove_coverage(pages):
     value,bounds,_=state(pages)
-    with pytest.raises(ResourceError):
-        inventory(value,'scope','allocation',bounds=bounds)
+    with pytest.raises(ResourceError):inventory(value,'scope','allocation',bounds=bounds)
 
 def test_original_zero_and_legacy_unknown_never_collapse():
+    import hashlib
     value,bounds,_=state([page()])
-    assert inventory(value,'scope','allocation',bounds=bounds)==dict(coverage='complete_v3',total_count=0)
+    result=inventory(value,'scope','allocation',bounds=bounds)
+    assert result['coverage']=='complete_v3' and result['total_count']==0
+    assert result['member_digest']==hashlib.sha256(b'[]').hexdigest() and result['owner'] is None
     value,bounds,_=state([page(coverage='legacy_unknown')])
     assert inventory(value,'scope','allocation',bounds=bounds)['coverage']=='legacy_unknown'
     del value.journal.request_child_process_page
-    assert inventory(value,'scope','allocation',bounds=bounds)==dict(coverage='legacy_unknown',total_count=None)
+    assert inventory(value,'scope','allocation',bounds=bounds)['total_count'] is None
 
-def test_child_inventory_accounts_retained_duplicate_index_before_growth():
-    value,bounds,calls=state([page([member('a')],('allocation',3,'a'),10**9)])
-    with pytest.raises(DataflowError):
-        inventory(value,'scope','allocation',bounds=bounds)
-    assert len(calls)==1
+
+def test_changed_page_restarts_original_census_within_same_deadline():
+    import time
+    value,bounds,calls=state([page([member('a')],cursor(),2),
+        page([member('b')],total=2,revision='b'*64),page([member('c')],total=1,revision='c'*64)])
+    result=inventory(value,'scope','allocation',bounds=bounds,deadline=time.monotonic()+1)
+    assert result['total_count']==1 and result['inventory_revision']=='c'*64
+    assert calls[2]['after'] is None
 
 
 def test_closed_scope_and_confirmed_allocation_are_in_recovery_inventory():

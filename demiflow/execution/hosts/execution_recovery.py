@@ -176,7 +176,7 @@ class _OriginalLocalExit:
         elif observed_uid!=_provider_uid(physical):
             raise ResourceError('ARTIFACT_MISMATCH','Original child coverage differs from provider birth')
         alive=_live(physical['pid'],physical['start'])
-        if coverage=={'coverage':'complete_v3','total_count':0} and not alive:
+        if (coverage.get('coverage')=='complete_v3' and coverage.get('total_count')==0) and not alive:
             return
         unit=physical.get('unit')
         if type(unit) is not dict:
@@ -187,15 +187,35 @@ class _OriginalLocalExit:
             raise ResourceError('CLEANUP_UNCONFIRMED','Original allocation subtree is still unconfirmed')
 
 
+def _recovery_probe_connector(state, accounts, remaining):
+    """The original run retains its unfinished probe across recovery retries."""
+    from .ray_endpoints import DataflowRayConnector
+    connector = getattr(state.journal, '_resource_recovery_connector', None)
+    if connector is None:
+        connector = DataflowRayConnector(command_timeout_s=remaining / 1000)
+        if accounts is None:
+            raise ResourceError('CLEANUP_UNCONFIRMED', 'Original recovery probe accounts are unavailable')
+        connector.bind_probe_accounts(file_slots=accounts.file_slots,
+            control_memory=accounts.control_memory, max_bytes=accounts.max_bytes)
+        state.journal._resource_recovery_connector = connector
+    else:
+        if accounts is None:
+            raise ResourceError('CLEANUP_UNCONFIRMED', 'Original recovery probe accounts are unavailable')
+        connector.bind_probe_accounts(file_slots=accounts.file_slots,
+            control_memory=accounts.control_memory, max_bytes=accounts.max_bytes)
+    return connector
+
+
 class _OriginalRayExit:
     """Only the original Ray actor's physical exit can retire its allocation."""
 
-    def __init__(self, state, binding, deadline, bounds=None):
+    def __init__(self, state, binding, deadline, bounds=None, probe_accounts=None):
         if (binding.get('provider') != 'ray_core'
                 or set(binding) - {'provider', 'device_authority', 'ray_cluster_id', 'ray_namespace'}):
             raise ResourceError('INVALID_SPEC', 'unknown original Ray resource binding')
         self.state, self.binding, self.deadline = state, binding, deadline
         self.bounds=bounds
+        self.probe_accounts=probe_accounts
         self._provider=None
 
     def ensure_absent(self, exact_identity, terminate_deadline_ms):
@@ -235,16 +255,16 @@ class _OriginalRayExit:
                     or devices.reservation_view(allocation) is None):
                 raise ResourceError('CLEANUP_UNCONFIRMED', 'original Ray device authority cannot be verified')
         from demiflow.resources.ray import RayResourceProvider
-        from demiflow.execution.hosts.ray_endpoints import DataflowRayConnector
         # This original connector has no staged or adopted endpoints. Recovery
         # creates no host, LocalCapacityPool, or business execution.
         # The existing provider verifies original actor ID / boot / spec and
         # reports positive death evidence; a missing name stays unconfirmed.
+        connector = _recovery_probe_connector(self.state, self.probe_accounts, remaining)
         provider = RayResourceProvider(
-            DataflowRayConnector(command_timeout_s=remaining / 1000), device_pool=devices,
+            connector, device_pool=devices,
             allocation_reader=self.state.read_allocation_identity)
         if self.bounds is not None:
-            provider._child_inventory=lambda scope,allocation: self.state.child_process_inventory(scope,allocation,bounds=self.bounds)
+            provider._child_inventory=lambda scope,allocation: self.state.child_process_inventory(scope,allocation,bounds=self.bounds,deadline=self.deadline)
         self._provider=provider
         return provider.ensure_absent(exact_identity, min(remaining, _remaining(self.deadline)))
 
@@ -304,7 +324,7 @@ class _OriginalNativeExit:
         binding,session=self._original_session(row['scope_id'],row['allocation_id'],deadline=deadline)
         result=session.probe_unit_exit(dict(scope_id=row['scope_id'],allocation_id=row['allocation_id'],
             worker_boot_id=binding['worker_boot'],provider_uid=row['document'].get('provider_uid'),
-            complete_zero=coverage=={'coverage':'complete_v3','total_count':0}),deadline=deadline)
+            complete_zero=(coverage.get('coverage')=='complete_v3' and coverage.get('total_count')==0)),deadline=deadline)
         if result!={'confirmed':True}:
             raise ResourceError('CLEANUP_UNCONFIRMED','Original native subtree coverage remains unknown')
 
@@ -363,27 +383,52 @@ def retained_process_units(journal, *, expected_attempt):
     return tuple(retained)
 
 
-def recover_execution_resources(journal, configuration, fence, *, preserve_jobs=False, deadline):
-    """Called only by an owner claim made while holding the original run lease."""
+def recover_execution_resources(journal, configuration, fence, *, preserve_jobs=False, deadline,
+                                file_slots, control_memory, max_bytes):
+    """Retire original scopes under the run lease using the caller's one account.
+
+    file_slots/control_memory/max_bytes are the same borrowed ports as active
+    Ray probes. The caller binds them before recovery; this creates no budget.
+    """
     from demiflow.resources.capacity import _check_deadline
     _check_deadline(deadline, required=True)
-    reader = RunResourceState(journal)
-    scopes = reader.unfinished_scopes(configuration['run_id'],include_closed=True)
-    if not scopes:
-        return
-    if journal._maintenance_deadline is not None:
-        deadline = min(deadline, journal._maintenance_deadline)
-    from demiflow.planning.dataflow_policy import resolve_runtime_policy
-    _,bounds=resolve_runtime_policy({},configuration['limits'],provider='local')
+    from .physical_probe import ProbeAccounts
+    if not callable(file_slots) or not callable(control_memory) or type(max_bytes) is not int or not 0 < max_bytes < 2**63:
+        raise ResourceError('INVALID_SPEC', 'Recovery requires original finite file/control accounts')
+    probe_accounts=ProbeAccounts(file_slots,control_memory,max_bytes)
+    # Hold all coexisting scope/request/observation/codec/page trees before
+    # SQL, decoding or provider readers. Read one scope/allocation at a time;
+    # raw columns are clipped by this same admission, never after json.loads.
+    from dataclasses import replace
+    from demiflow.resources.contracts import MAX_DOCUMENT_BYTES
+    document_bytes = min(MAX_DOCUMENT_BYTES, max_bytes // 512)
+    if document_bytes < 8192:
+        raise ResourceError('QUOTA_EXCEEDED', 'Original recovery account cannot contain its bounded census')
+    peak = 384 * document_bytes
+    held = control_memory(peak)
+    if held is None:
+        raise ResourceError('QUOTA_EXCEEDED', 'Original recovery control credit is unavailable')
     with ExitStack() as cleanup:
+        cleanup.callback(held.release)
+        cleanup.enter_context(file_slots(8))
+        reader = RunResourceState(journal, page_size=1, max_document_bytes=document_bytes)
+        scopes = reader.unfinished_scopes(configuration['run_id'],include_closed=True)
+        if not scopes:
+            return
+        if journal._maintenance_deadline is not None:
+            deadline = min(deadline, journal._maintenance_deadline)
+        from demiflow.planning.dataflow_policy import resolve_runtime_policy
+        _,bounds=resolve_runtime_policy({},configuration['limits'],provider='local')
+        bounds=replace(bounds,max_control_bytes=min(bounds.max_control_bytes,document_bytes),
+                       max_resident_bytes=min(bounds.max_resident_bytes,peak))
         native_sessions = {}
         _recover_scopes(journal, configuration, fence, reader, scopes, deadline,
-                        preserve_jobs=preserve_jobs, native_sessions=native_sessions, cleanup=cleanup,bounds=bounds)
+                        preserve_jobs=preserve_jobs, native_sessions=native_sessions, cleanup=cleanup,bounds=bounds,probe_accounts=probe_accounts)
         for session in native_sessions.values():
             session.finish_attempt(deadline=deadline)
 
 
-def _recover_scopes(journal, configuration, fence, reader, scopes, deadline, *, preserve_jobs, native_sessions, cleanup,bounds):
+def _recover_scopes(journal, configuration, fence, reader, scopes, deadline, *, preserve_jobs, native_sessions, cleanup,bounds,probe_accounts):
     attempt = journal.execution_status()['attempt']
     while scopes:
         for scope in scopes:
@@ -410,14 +455,14 @@ def _recover_scopes(journal, configuration, fence, reader, scopes, deadline, *, 
                     # Rows retire with their old attempt. A job has its own
                     # original scope and will be observed by its fenced owner.
                     continue
-            state = RunResourceState(journal, cleanup_scope=scope['scope_id'])
+            state = RunResourceState(journal, cleanup_scope=scope['scope_id'], page_size=1, max_document_bytes=reader.max_document_bytes)
             binding = original['provider_binding']
             if binding.get('provider') == 'native_remote':
                 if binding.get('worker_host_ref') != configuration.get('worker_host_ref'):
                     raise ResourceError('ARTIFACT_MISMATCH', 'original native Worker scope deployment differs')
                 provider = _OriginalNativeExit(journal, original, native_sessions, cleanup)
             elif binding.get('provider') == 'ray_core':
-                provider = _OriginalRayExit(state, binding, deadline,bounds=bounds)
+                provider = _OriginalRayExit(state, binding, deadline,bounds=bounds,probe_accounts=probe_accounts)
             else:
                 provider = _OriginalLocalExit(journal, state, binding, deadline)
             manager = ResourceManager(provider, state)
@@ -433,13 +478,40 @@ def _recover_scopes(journal, configuration, fence, reader, scopes, deadline, *, 
                     time.sleep(min(.01, _remaining(deadline) / 1000))
             after=''
             while True:
-                allocations=state.allocation_ids_page(scope['scope_id'],after=after)
+                allocations=state.allocation_ids_page(scope['scope_id'],after=after,limit=1)
                 if not allocations:
                     break
                 for allocation in allocations:
                     _remaining(deadline)
-                    coverage=state.child_process_inventory(scope['scope_id'],allocation,bounds=bounds)
+                    coverage=state.child_process_inventory(scope['scope_id'],allocation,bounds=bounds,deadline=deadline)
                     row=state.read_cleanup_allocation(scope['scope_id'],allocation)
                     provider.verify_confirmed_allocation(row,coverage,deadline=deadline)
+                    # Only the original, revision-bound owner may identify an
+                    # earlier attempt. Current-attempt-minus-one is not proof.
+                    owner = coverage.get('owner')
+                    if owner is None:
+                        read_owner = getattr(journal, 'request_child_process_owner', None)
+                        if read_owner is None:
+                            raise ResourceError('CLEANUP_UNCONFIRMED',
+                                'Original empty child census requires its authenticated prior owner')
+                        owner = read_owner(fence, allocation_id=allocation, bounds=bounds)
+                    if owner is None:
+                        # No authenticated request sender exists to certify.
+                        # Keep history unknown; 15 cannot release prior quota.
+                        continue
+                    if any(owner[k] != expected for k, expected in (
+                            ('run_id', configuration['run_id']), ('scope_id', scope['scope_id']),
+                            ('allocation_id', allocation))):
+                        raise ResourceError('ARTIFACT_MISMATCH', 'Original child census owner changed')
+                    evidence = row['document'].get('evidence_ref')
+                    verification = dict(schema='demiflow.unit_exit_verification.v1',
+                        run_id=owner['run_id'], prior_attempt=owner['attempt'], scope_id=scope['scope_id'],
+                        allocation_id=allocation, boot_id=owner['boot_id'], spec_hash=row['spec_hash'],
+                        inventory_revision=coverage['inventory_revision'], member_count=coverage['total_count'],
+                        member_digest=coverage['member_digest'], fence=fence,
+                        evidence_kind=('complete_zero_intents' if coverage['coverage']=='complete_v3'
+                                       and coverage['total_count']==0 else 'physical_unit_exit'),
+                        exit_evidence_ref=evidence)
+                    state.record_unit_exit_verification(scope['scope_id'], allocation, verification, bounds=bounds)
                 after=allocations[-1]
         scopes = reader.unfinished_scopes(configuration['run_id'], after=scopes[-1]['scope_id'],include_closed=True)

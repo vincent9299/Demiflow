@@ -25,3 +25,12 @@ def physical_restore_payload(assignment):
         from ..contracts.worker import worker_restore_payload
         return worker_restore_payload(assignment)
     return dict(assignment_ref=assignment.action_id, restore_point=None, state_refs=[])
+
+
+def verify_restore_receipt(assignment, receipt):
+    """Only the same installed metadata index acknowledges physical Restore."""
+    binding = validate_physical_restore(assignment)
+    expected = [] if binding is None else [binding['index_ref']['digest']]
+    if (type(receipt) is not dict or receipt.get('kind') != 'Restored'
+            or receipt.get('state') != 'READY' or receipt.get('state_checksums') != expected):
+        raise DataflowError('UNKNOWN_EFFECT', 'Physical Restore did not acknowledge the original index digest')

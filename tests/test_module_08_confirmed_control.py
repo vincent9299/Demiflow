@@ -196,6 +196,10 @@ def test_physical_restore_preserves_one_authenticated_index_through_k3():
     validate_payload('Restore',payload)
     assert payload['restore_index']==binding and 'state_refs' not in payload
     assert payload['restore_point']==dict(checkpoint_id=value['commit_id'])
+    from demiflow.execution.hosts.restore_binding import verify_restore_receipt
+    verify_restore_receipt(assignment,dict(kind='Restored',state='READY',state_checksums=[ref.digest]))
+    with pytest.raises(DataflowError,match='UNKNOWN_EFFECT'):
+        verify_restore_receipt(assignment,dict(kind='Restored',state='READY',state_checksums=['f'*64]))
     with pytest.raises(DataflowError,match='FENCED'):
         validate_physical_restore(assignment,recovery_image=SimpleNamespace(commit_id='c'*64,cut=SimpleNamespace(plan_revision=1)))
 

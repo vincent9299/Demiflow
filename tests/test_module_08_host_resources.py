@@ -120,7 +120,7 @@ def test_whole_dispatch_refuses_unlicensed_inputs_before_binding_or_send():
     endpoint = object.__new__(_EndpointBase)
     endpoint._lease = lease
     endpoint._assignment = SimpleNamespace(action_id='action', plan_revision=1,
-        lease=lease, source_splits=())
+        lease=lease, source_splits=(), stages=(SimpleNamespace(stage_id='stage',partitions=('partition',)),))
     endpoint._activated = True
     endpoint._cleanup_completed = endpoint._closed_flag = endpoint._stopping = False
     endpoint._work_binding = endpoint._last_released_work = None

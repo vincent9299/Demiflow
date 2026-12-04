@@ -106,7 +106,7 @@ def test_legacy_spawn_preserves_actual_command_logs_and_same_birth_exec_gate(ori
 
 def test_work_processes_use_actual_instance_file_and_frame_accounts(original):
     from dataclasses import replace
-    from demiflow.execution.hosts.managed_http_child import bind_work_processes
+    from demiflow.execution.hosts.managed_http_child import bind_work_processes, bind_instance_processes
     from demiflow.execution.storage.objects import RunArtifactStore
     from demiflow.execution.worker.frame_workspace import FrameWorkspace
     bounds = replace(original.control._assignment.bounds, max_resident_bytes=16<<20, max_open_files=64)
@@ -115,11 +115,13 @@ def test_work_processes_use_actual_instance_file_and_frame_accounts(original):
     old = original.control._assignment
     assignment = SimpleNamespace(**{**vars(old), 'bounds':bounds,
         'lease':SimpleNamespace(**vars(old.lease), stage_id='stage', partition_ids=('partition',)),
-        'stages':(SimpleNamespace(stage_id='stage', occurrences=('c'*64,)),)})
+        'stages':(SimpleNamespace(stage_id='stage', partitions=('partition',), occurrences=('c'*64,)),)})
     work = SimpleNamespace(stage_id='stage', partition_id='partition')
-    processes = bind_work_processes(assignment=assignment, work=work, assignment_epoch=1,
+    original.journal.bind_work=lambda *a,**k:original.journal
+    owner = bind_instance_processes(assignment=assignment,
         constants={}, journal=original.journal, check_stop=lambda:None,
         file_slots=store.file_slots, control_memory=workspace.hold_child_control)
+    processes = bind_work_processes(instance_owner=owner, work=work, assignment_epoch=1)
     control = processes.operator('c'*64)
     async def run():
         required = control.ipc_requirements(limit=64)
@@ -128,13 +130,13 @@ def test_work_processes_use_actual_instance_file_and_frame_accounts(original):
             limit=64, deadline=time.monotonic()+3)
         try:
             assert store.open_file_slots == required.file_slots
-            assert workspace.query() == workspace.limit-required.resident_bytes
+            assert workspace.query() == workspace.limit-required.resident_bytes-4096-8192
             assert await handle.stdout.readline(deadline=time.monotonic()+2) == b'original-accounts\n'
             await handle.wait(deadline=time.monotonic()+2)
             # Command exit alone cannot return the original physical IPC holds.
             assert store.open_file_slots == required.file_slots
         finally:
-            await processes.close(shutdown_timeout_s=2)
+            await owner.close(shutdown_timeout_s=2)
         assert store.open_file_slots == 0 and workspace.query() == workspace.limit
     try:
         asyncio.run(run())

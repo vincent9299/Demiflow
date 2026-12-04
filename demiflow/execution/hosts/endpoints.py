@@ -168,6 +168,8 @@ class _EndpointBase:
         self._cleanup_completed = False
         self._receive_buffers_retired = False
         self._grant = None
+        self._original_grant = None
+        self._physical_binding = None
         self._model = None
         self._manager = services.resources
         self._state = self._manager.state
@@ -192,6 +194,11 @@ class _EndpointBase:
         self._stopping = False
         self._stopped_business = None
         self._late_k3 = set()
+
+    @property
+    def physical_binding(self):
+        """Original admitted fact, also delivered unchanged before Worker loading."""
+        return self._physical_binding
 
     @property
     def worker_identity(self) -> tuple[str, str]:
@@ -476,6 +483,8 @@ class _EndpointBase:
             reader._buffer.clear()
         if self._frame_admission is not None:
             self._frame_admission.drained(0)
+        from .physical_binding import retire_binding
+        retire_binding(self)
         self._receive_buffers_retired=True
 
     def _build_launch(self, assignment: "WorkerAssignment", *, deadline) -> tuple[dict, dict, dict]:
@@ -520,8 +529,10 @@ class _EndpointBase:
             raise DataflowError("FENCED", "worker grant differs from its sealed service range")
         stages = tuple(stage for stage in assignment.stages if stage.stage_id == lease.stage_id)
         if (len(stages) != 1 or grant.get('physical_ref') != asdict(assignment.sealed.physical_ref)
-                or grant.get('resource_profile') != stages[0].profile.to_dict()):
+                or 'composition_id' not in grant and grant.get('resource_profile') != stages[0].profile.to_dict()):
             raise DataflowError('FENCED', 'Worker grant differs from its sealed program root or resource profile')
+        from .physical_binding import original_grant
+        original_grant(self, assignment, grant, raw)
         # The v3 grant artifact also carries scheduling metadata; K3 consumes
         # its frozen nine-field authority projection, not those extra fields.
         grant = {key: grant[key] for key in ("grant_id", "run_id", "attempt", "fence",
@@ -585,6 +596,8 @@ class _EndpointBase:
         # The journal also rejects submitted but not yet activated workers.
         self._services.journal_service.discard_prepared_worker(self._lease)
         self._connector.abort(self._allocation_id)
+        from .physical_binding import retire_binding
+        retire_binding(self)
 
     def _check_event_identity(self, event):
         assignment = self._assignment
@@ -677,7 +690,8 @@ class _EndpointBase:
             raise DataflowError('FENCED', 'Work dispatch cannot reopen a released assignment')
         if self._lease.expires_at_ms <= self._services.clock_ms():
             raise DataflowError('FENCED', 'Physical worker lease has expired')
-        if (work.stage_id != assignment.lease.stage_id
+        stage = next((s for s in assignment.stages if s.stage_id == work.stage_id), None)
+        if (stage is None or work.partition_id not in stage.partitions
                 or work.partition_id not in assignment.lease.partition_ids
                 or not set(work.source_split_ids) <= {split.split_id for split in assignment.source_splits}):
             raise DataflowError('FENCED', 'Work dispatch exceeds the original physical assignment')
@@ -736,17 +750,22 @@ class _EndpointBase:
                 "allocation_id": self._allocation_id, "boot_id": self._boot_id, "payload": payload}
 
     def _activate_assignment(self, assignment, grant, manifest_ref, *, deadline):
-        from demiflow.execution.contracts.worker import make_worker_control_assignment
-
-        control = make_worker_control_assignment(assignment, grant=grant, manifest_ref=manifest_ref,
+        from demiflow.execution.contracts.worker import make_worker_control_assignment, bind_worker_payload
+        if self._physical_binding is not None:
+            assignment = replace(assignment, physical_binding=self._physical_binding)
+        def bound(kind, payload):
+            return bind_worker_payload(kind, payload, assignment=assignment)
+        control = make_worker_control_assignment(assignment, grant=self._original_grant or grant, manifest_ref=manifest_ref,
                                                  ready_deadline_ms=_startup_remaining(deadline))
         self._send_k3("VerifyArtifactAndCapabilities",
-            {"artifact_manifest_ref": manifest_ref, "required_capabilities": ["cpu-map", "stream"]},
+            bound("VerifyArtifactAndCapabilities", {"artifact_manifest_ref": manifest_ref, "required_capabilities": ["cpu-map", "stream"]}),
             timeout_ms=_startup_remaining(deadline))
-        from .restore_binding import physical_restore_payload
-        self._send_k3("Restore", physical_restore_payload(assignment), timeout_ms=_startup_remaining(deadline))
-        self._send_k3("Activate", {"grant_ref": grant["grant_id"], "controller_epoch": assignment.attempt,
-            "operation_id": uuid.uuid4().hex}, timeout_ms=_startup_remaining(deadline))
+        from .restore_binding import physical_restore_payload, verify_restore_receipt
+        restored = self._send_k3("Restore", bound("Restore", physical_restore_payload(assignment)),
+            timeout_ms=_startup_remaining(deadline))
+        verify_restore_receipt(assignment, restored)
+        self._send_k3("Activate", bound("Activate", {"grant_ref": grant["grant_id"], "controller_epoch": assignment.attempt,
+            "operation_id": uuid.uuid4().hex}), timeout_ms=_startup_remaining(deadline))
         control['ready_deadline_ms'] = _startup_remaining(deadline)
         self._send_k3("Assign", {"assignment": control}, timeout_ms=_startup_remaining(deadline))
         _startup_remaining(deadline)
@@ -776,23 +795,29 @@ class _EndpointBase:
             raise DataflowError('FENCED', 'Worker lacks its original running allocation')
         stage = next((stage for stage in assignment.stages if stage.stage_id == self._lease.stage_id), None)
         effective = observed.get('effective_resources')
-        if stage is None or effective is None or any(
-                effective.get(key, 0) < stage.profile.requests[key] for key in ('cpu_millis', 'memory_bytes')):
-            raise DataflowError('RESOURCE_INFEASIBLE', 'Worker allocation is smaller than its sealed resource profile')
-        if (effective['memory_bytes'] < stage.resident_bytes
-                or effective.get('scratch_bytes', 0) < stage.profile.requests.get('scratch_bytes', 0)):
-            raise DataflowError('RESOURCE_INFEASIBLE', 'Worker allocation lacks its sealed instance and work windows')
+        if stage is None or effective is None:
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Worker lacks its original stage or actual resource mapping')
+        selected = (getattr(self, '_original_grant', None) or {}).get('composition_id')
+        if selected is None:
+            if any(effective.get(key, 0) < stage.profile.requests[key] for key in ('cpu_millis','memory_bytes')):
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Worker allocation is smaller than its sealed resource profile')
+            if (effective['memory_bytes'] < stage.resident_bytes
+                    or effective.get('scratch_bytes', 0) < stage.profile.requests.get('scratch_bytes', 0)):
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Worker allocation lacks its sealed instance and work windows')
         original = self._state.read_allocation_request(self._scope_id, self._allocation_id)
         physical = assignment.sealed.physical_ref
         expected_root = {'digest': physical.digest, 'location': 'store://' + physical.store_id + '/' + physical.key}
         request = None if original is None else original.get('request')
+        profile = (getattr(self, '_original_grant', None) or {}).get('resource_profile', stage.profile.to_dict())
         if (original is None or original['spec_hash'] != binding['spec_hash'] or type(request) is not dict
                 or request.get('allocation_id') != self._allocation_id
-                or request.get('profile') != stage.profile.to_dict()
+                or request.get('profile') != profile
                 or request.get('launch', {}).get('artifact_refs', {}).get('physical') != expected_root):
             raise DataflowError('FENCED', 'Worker allocation request differs from its sealed program or profile')
         if original.get('effective') != effective:
             raise DataflowError('FENCED', 'Worker observation changed its originally admitted resource mapping')
+        from .physical_binding import bind_observation
+        bind_observation(self, assignment, binding, profile)
         return binding
 
     @contextmanager

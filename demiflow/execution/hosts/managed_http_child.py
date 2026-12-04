@@ -9,6 +9,24 @@ import uuid
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
+def _device_binding(constants, occurrence, check, assignment):
+    from demiflow.execution.contracts.dataflow_kinds import MANAGED_HTTP_DEVICES_FIELD
+    check()
+    if MANAGED_HTTP_DEVICES_FIELD not in constants.get('constants', {}).get(occurrence, {}):
+        return None
+    from .managed_devices import device_binding
+    from demiflow.resources.capacity import inherited_envelope
+    binding = device_binding(constants, occurrence)
+    envelope = inherited_envelope()
+    if envelope is None or envelope['memory_bytes'] < binding['max_rss_bytes']:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Managed GPU service has no original worker memory grant')
+    visible = os.environ.get('CUDA_VISIBLE_DEVICES', '').split(',')
+    if set(visible) != set(binding['device_ids']) or len(visible) != len(binding['device_ids']):
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Managed GPU service UUIDs differ from the actual worker grant')
+    return binding
+
+
+
 class _OwnedProcessControl:
     def __init__(self, *, constants, occurrence_id, check, assignment, journal, file_slots, control_memory):
         self._constants, self._occurrence, self._check = constants, occurrence_id, check
@@ -21,24 +39,14 @@ class _OwnedProcessControl:
         self._request=None
 
     def device_binding(self):
-        from demiflow.execution.contracts.dataflow_kinds import MANAGED_HTTP_DEVICES_FIELD
-        self._check()
-        if MANAGED_HTTP_DEVICES_FIELD not in self._constants.get('constants', {}).get(self._occurrence, {}):
-            return None
-        from .managed_devices import device_binding
-        from demiflow.resources.capacity import inherited_envelope
-        binding = device_binding(self._constants, self._occurrence)
-        envelope = inherited_envelope()
-        if envelope is None or envelope['memory_bytes'] < binding['max_rss_bytes']:
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Managed GPU service has no original worker memory grant')
-        visible = os.environ.get('CUDA_VISIBLE_DEVICES', '').split(',')
-        if set(visible) != set(binding['device_ids']) or len(visible) != len(binding['device_ids']):
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Managed GPU service UUIDs differ from the actual worker grant')
-        return binding
+        return _device_binding(self._constants, self._occurrence, self._check, self._assignment)
 
     def spawn(self, command, *, cwd, env, shutdown_timeout_s, resource_fds=()):
         """Keep legacy service logs while using the same durable birth/exec gate."""
-        deadline=time.monotonic()+max(0,(self._assignment.lease.expires_at_ms-int(time.time()*1000))/1000)
+        # The immutable startup assignment may predate a confirmed renewal.
+        # Current business authority is checked through the original journal;
+        # use the original finite control duration, never that stale expiry.
+        deadline=time.monotonic()+self._assignment.bounds.timeout_ms/1000
         steps=self._start(command,cwd=cwd,env=env,shutdown_timeout_s=shutdown_timeout_s,
             resource_fds=resource_fds,limit=65536,deadline=deadline,legacy=True)
         for _ in steps:
@@ -113,18 +121,21 @@ class _OwnedProcessControl:
             raise DataflowError('FENCED','Durable child ACK differs from its original physical birth')
         return reply
 
-    def _bind_existing(self, process, *, deadline):
+    def _bind_existing(self, process, *, deadline, journal=None, check=None):
         from .guarded_process import physical_owner, remaining
         remaining(deadline)
-        self._check()
+        check = self._check if check is None else check
+        journal = self._journal if journal is None else journal
+        check()
         owner=physical_owner(self._assignment)
-        if (process._closed or not process._opened or process._stdin.pending is not None
+        if (process._closed or process._close_deadline is not None or not process._opened or process._stdin.pending is not None
                 or process.owner!=owner or self._process not in (None,process)):
             raise DataflowError('FENCED','Child rebind differs from the original live allocation or undrained pipe')
-        reply=self._journal.bind_child_request_scope(intent_id=process.intent_id,occurrence_id=self._occurrence)
+        reply=journal.bind_child_request_scope(intent_id=process.intent_id,occurrence_id=self._occurrence)
         reply=self._verify_reply(process,reply)
         remaining(deadline)
-        self._check()
+        check()
+        self._journal, self._check = journal, check
         # The original journal authenticates actual old-request drain. No
         # snapshot of 10's domain buffers or a caller dict can substitute.
         self._process,self._intent,self._started=process,process.intent_id,True
@@ -149,50 +160,16 @@ class _OwnedProcessControl:
         # retries cannot resurrect it or create a second tree.
 
 
-def bind_work_processes(*, assignment, work, assignment_epoch, constants, journal, check_stop,
-                        file_slots, control_memory):
-    """09 calls after its existing work/epoch admission and journal binding.
+def bind_instance_processes(*, assignment, constants, journal, check_stop, file_slots, control_memory):
+    """Bind the one physical allocation owner to its existing FD/memory accounts."""
+    from .process_owner import ProcessOwner
+    return ProcessOwner(assignment=assignment, constants=constants, journal=journal,
+                        check_stop=check_stop, file_slots=file_slots, control_memory=control_memory)
 
-    This metadata projection neither reserves resources nor loads a service.
-    Every spawn checks that original work grant; actual exit uses the same unit.
-    """
-    stage = next((stage for stage in assignment.stages if stage.stage_id == work.stage_id), None)
-    if (stage is None or work.stage_id != assignment.lease.stage_id
-            or work.partition_id not in assignment.lease.partition_ids
-            or type(assignment_epoch) is not int or not 0 < assignment_epoch < 2**63):
-        raise DataflowError('FENCED', 'Process port is outside the original worker work')
-    occurrences = frozenset(stage.occurrences)
 
-    def check():
-        check_stop()
-        journal.check_grant()
-
-    class WorkProcesses:
-        def __init__(self):
-            self._operators=[]
-
-        def operator(self, occurrence_id):
-            """Create one bounded, retained lifecycle for this original occurrence."""
-            if occurrence_id not in occurrences:
-                raise DataflowError('FENCED', 'Process port is outside the admitted operator set')
-            if len(self._operators)>=assignment.bounds.max_pending_events:
-                raise DataflowError('BUDGET_EXCEEDED','Original work child inventory exceeds its bound')
-            control=_OwnedProcessControl(constants=constants,occurrence_id=occurrence_id,
-                check=check,assignment=assignment,journal=journal,file_slots=file_slots,control_memory=control_memory)
-            self._operators.append(control)
-            return control
-
-        async def close(self, *, shutdown_timeout_s):
-            """Drain every independent child and retain all unknown cleanup owners."""
-            first_error=None
-            for control in self._operators:
-                if control._process is not None:
-                    try:
-                        await control.close(control._process,shutdown_timeout_s=shutdown_timeout_s)
-                    except Exception as error:
-                        if first_error is None:
-                            first_error=error
-            if first_error is not None:
-                raise first_error
-
-    return WorkProcesses()
+def bind_work_processes(*, instance_owner, work, assignment_epoch):
+    """Borrow the original instance owner after admitting this work and epoch."""
+    from .process_owner import ProcessOwner
+    if type(instance_owner) is not ProcessOwner:
+        raise DataflowError('FENCED', 'Work processes require the original physical owner')
+    return instance_owner.bind_work(work, assignment_epoch=assignment_epoch)

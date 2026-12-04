@@ -711,23 +711,17 @@ def resolve_data_location(ref: "ArtifactRef", *, host: "HostDescriptor", store: 
     return DataLocation(domain=store.store_id, temporary_locator=temporary_locator, durable_ref=ref)
 
 
-def driver_control_raw_window(policy):
-    """Original carrier's indivisible driver receive window, before any read.
 
-    Local process reads grow in original 64 KiB pieces. Native and Ray pulls
-    transfer one original bounded aggregate and must reserve it before pulling.
-    Same-process delivery transfers already immutable objects without a raw copy.
-    """
-    if policy.provider == 'local':
-        if policy.worker_mode == 'thread':
-            return 0
-        from .worker_bootstrap import _CONTROL_READ_CHUNK
-        return _CONTROL_READ_CHUNK + 4
-    if policy.provider == 'native_remote':
-        from .remote_session import MAX_FRAME_BYTES, MAX_WORKER_CONTROL_BYTES
-        return MAX_FRAME_BYTES + MAX_WORKER_CONTROL_BYTES
-    if policy.provider == 'ray_core':
-        from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
-        # One original pending mailbox pull can coexist with its K3 reply.
-        return 2 * MAX_DOCUMENT_BYTES
-    raise DataflowError('UNSUPPORTED_CAPABILITY', 'Unknown original control carrier')
+def control_carrier_requirements(execution, *, bounds):
+    """Expose the passive original transport specification to 04/03 callers."""
+    from .control_carrier import control_carrier_requirements as project
+    return project(execution, bounds=bounds)
+
+
+def driver_control_raw_window(policy):
+    """Read the same original transport specification used by passive planning."""
+    from .control_carrier import requirements
+    value = requirements(policy.provider, policy.worker_mode)
+    if value is None:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Unknown original control carrier')
+    return value['raw_window_bytes']

@@ -295,7 +295,8 @@ class GuardedCommand:
         """Reuse this original tree only through another authenticated 08 port."""
         remaining(deadline)
         from .managed_http_child import _OwnedProcessControl
-        if type(process_control) is not _OwnedProcessControl:
+        from .process_owner import _ProcessPort
+        if type(process_control) not in (_OwnedProcessControl, _ProcessPort):
             raise DataflowError('FENCED', 'Child rebind requires the original narrow process port')
         process_control._bind_existing(self,deadline=deadline)
 

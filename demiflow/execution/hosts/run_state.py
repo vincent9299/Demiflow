@@ -88,7 +88,10 @@ class RunResourceState:
 
     def __init__(self, journal, *, event_window=1024, operation_retention_ms=3600000,
                  claim_lease_ms=30000, page_size=64, max_allocations=4096,
-                 max_operations=4096, cleanup_scope=None, operation_scope=None):
+                 max_operations=4096, cleanup_scope=None, operation_scope=None, max_document_bytes=MAX_DOCUMENT_BYTES):
+        if type(max_document_bytes) is not int or not 0 < max_document_bytes <= MAX_DOCUMENT_BYTES:
+            raise ResourceError('INVALID_SPEC', 'Resource reads require a positive original document bound')
+        self.max_document_bytes = max_document_bytes
         self.journal = journal
         self.event_window = event_window
         self.operation_retention_ms = operation_retention_ms
@@ -159,11 +162,11 @@ class RunResourceState:
 
     def _document_column(self, name, *, bounded=None):
         bounded = self.cleanup_only if bounded is None else bounded
-        return f'substr(CAST({name} AS BLOB),1,{MAX_DOCUMENT_BYTES + 1})' if bounded else name
+        return f'substr(CAST({name} AS BLOB),1,{self.max_document_bytes + 1})' if bounded else name
 
     def _read_document(self, raw, *, bounded=None):
         bounded = self.cleanup_only if bounded is None else bounded
-        if bounded and len(raw) > MAX_DOCUMENT_BYTES:
+        if bounded and len(raw) > self.max_document_bytes:
             raise ResourceError('QUOTA_EXCEEDED', 'original resource control document exceeds byte budget')
         return json.loads(raw)
 
@@ -224,7 +227,7 @@ class RunResourceState:
                 return []
             rows = db.execute("SELECT scope_id FROM resource_scopes WHERE run_id=? "+
                               ("" if include_closed else "AND state!='CLOSED' ")+
-                              "AND scope_id>? ORDER BY scope_id LIMIT 64", (run_id, after)).fetchall()
+                              "AND scope_id>? ORDER BY scope_id LIMIT ?", (run_id, after, self.page_size)).fetchall()
             return [self._scope_row(db, row[0], bounded=True) for row in rows]
 
     def child_process_page(self, scope_id, allocation_id, *, after=None, limit=32, bounds):
@@ -238,13 +241,45 @@ class RunResourceState:
         if before!=self.resource_owner():
             raise ResourceError('FENCED','Original child inventory owner changed during observation')
         from .resource_children import validate_page
-        validate_page(page,row,bounds=bounds,limit=limit,run_id=before[0])
-        return page
+        return validate_page(page,row,bounds=bounds,limit=limit,run_id=before[0],after=after)
 
-    def child_process_inventory(self, scope_id, allocation_id, *, bounds):
+    def child_process_inventory(self, scope_id, allocation_id, *, bounds, deadline=None):
         """Validate all bounded original pages before classifying child coverage."""
         from .resource_children import inventory
-        return inventory(self,scope_id,allocation_id,bounds=bounds)
+        return inventory(self,scope_id,allocation_id,bounds=bounds,deadline=deadline)
+
+    def record_unit_exit_verification(self, scope_id, allocation_id, verification, *, bounds):
+        """Append the original physical exit verification under the current fence.
+
+        Provider IO and the complete census must already have returned. This
+        writes only the observation extension, never birth/cleanup/spec history.
+        The caller holds the original run recovery lease; 15 checks the exact
+        same inventory revision/digest again before returning any request quota.
+        """
+        from demiflow.resources.contracts import validate_unit_exit_verification
+        from ..contracts.dataflow import thaw_json
+        self._check_cleanup_scope(scope_id)
+        run_id, attempt, fence = self.resource_owner()
+        with self.journal.execution_guard(fence) as db:
+            row = self._allocation_row(db, allocation_id)
+            observation = row['document']
+            value = validate_unit_exit_verification(verification, bounds=bounds, run_id=run_id,
+                scope_id=scope_id, allocation_id=allocation_id, boot_id=observation.get('boot_id'),
+                spec_hash=row['spec_hash'], fence=fence)
+            if (row['scope_id'] != scope_id or row['cleanup'] != 'CONFIRMED' or value is None
+                    or value['prior_attempt'] >= attempt
+                    or value['exit_evidence_ref'] != observation.get('evidence_ref')):
+                raise ResourceError('FENCED', 'Whole-unit verification differs from its original retired allocation')
+            old = observation.get('unit_exit_verification')
+            if old == value:
+                return value
+            if old is not None and old['fence'] == fence:
+                raise ResourceError('FENCED', 'Original recovery verification changed within its fence')
+            observation['unit_exit_verification'] = thaw_json(value)
+            validate_observation(observation)
+            db.execute('UPDATE resource_allocations SET document=? WHERE allocation_id=?',
+                       (document(observation).decode(), allocation_id))
+            return value
 
     def allocation_ids_page(self, scope_id, *, after='', limit=32):
         """Enumerate original allocation keys including already-confirmed history."""
