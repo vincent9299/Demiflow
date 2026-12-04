@@ -24,9 +24,9 @@ def _check_time(deadline):
         raise DataflowError('DEADLINE_EXCEEDED', 'Original restore index loading deadline exhausted')
 
 
-def _loading(value):
+def _loading(value, *, open_required=True):
     if (value is None or not value['program_loading'] or value['business_enabled']
-            or value['work_id'] is not None or value.get('restore_index_closed', False)):
+            or value['work_id'] is not None or open_required and value.get('restore_index_closed', False)):
         raise DataflowError('FENCED', 'Restore index requires the original physical loading purpose')
 
 
@@ -65,7 +65,7 @@ def bind(service, lease, *, coordinator, image, image_ref, restore_refs, index_r
         current = service._leases.get(lease.allocation_id)
         if current is None or replace(current,expires_at_ms=lease.expires_at_ms) != lease:
             raise DataflowError('FENCED', 'Restore index has no original physical lease')
-        _loading(service._worker_binding(lease.allocation_id))
+        _loading(service._worker_binding(lease.allocation_id), open_required=False)
     index = coordinator.project_restore_index(image,image_ref=image_ref,restore_refs=restore_refs)
     _check_time(deadline)
     retained = owned_control_memory((image,image_ref,restore_refs,index,index_ref),
@@ -85,12 +85,12 @@ def bind(service, lease, *, coordinator, image, image_ref, restore_refs, index_r
         if current is None or replace(current,expires_at_ms=lease.expires_at_ms) != lease:
             raise DataflowError('FENCED', 'Restore index lost its physical lease during verification')
         original = service._worker_binding(lease.allocation_id,db=db)
-        _loading(original)
+        _loading(original, open_required=False)
         _generation(service,db,binding)
         previous = original.get('restore_index')
-        if previous is not None and previous != value:
-            raise DataflowError('FENCED', 'Restore index cannot replace its original loading binding')
-        if previous is None:
+        if previous is not None and previous != value and not original.get('restore_index_closed', False):
+            raise DataflowError('CAPACITY_PENDING', 'Original index loading IO must retire before replacing its binding')
+        if previous != value:
             revision = original.pop('revision')
             original['restore_index'] = value
             original['restore_index_closed'] = False
@@ -100,6 +100,34 @@ def bind(service, lease, *, coordinator, image, image_ref, restore_refs, index_r
             db.execute('UPDATE runtime_worker_bindings SET revision=?,document=? WHERE allocation_id=?',
                        (revision+1,encoded,lease.allocation_id))
     return binding
+
+
+def retire(service, lease, *, binding):
+    """Trusted driver reports original installation/IO exit, including cleanup.
+
+    03 calls only after 08/09's receipt for this exact binding proves all reads
+    exited. Unknown receipt/IO keeps the purpose and original material holds.
+    This retires read permission only; installed metadata/material remain owned
+    by their original instance/work lifetimes and are not refunded here.
+    """
+    from demiflow.execution.contracts.restore_index import freeze_restore_index_binding
+    value = identity(thaw_json(freeze_restore_index_binding(binding, bounds=service._bounds)))
+    with service._lock, service._journal.execution_guard(service._fence) as db:
+        current = service._leases.get(lease.allocation_id)
+        if current is None or replace(current, expires_at_ms=lease.expires_at_ms) != lease:
+            raise DataflowError('FENCED', 'Index retirement lost its original physical lease')
+        original = service._worker_binding(lease.allocation_id, db=db)
+        if original is None or original.get('restore_index') != value:
+            raise DataflowError('FENCED', 'Index retirement differs from the original authenticated binding')
+        if any(event.allocation_id == lease.allocation_id and event.boot_id == lease.boot_id
+               and event.kind == 'check_grant' and event.payload is not None and event.payload.get('purpose') == 'restore_index'
+               for event in service._pending_payloads.values()):
+            raise DataflowError('CAPACITY_PENDING', 'Original restore authorization RPC has not retired')
+        if not original.get('restore_index_closed', False):
+            revision = original.pop('revision')
+            original['restore_index_closed'] = True
+            db.execute('UPDATE runtime_worker_bindings SET revision=?,document=? WHERE allocation_id=?',
+                (revision+1, document(original, min(4096, service._bounds.max_control_bytes)).decode(), lease.allocation_id))
 
 
 def authorize(service,event,payload,binding,db):

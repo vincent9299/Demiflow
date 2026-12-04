@@ -61,9 +61,9 @@ def _check_binding(db, binding, purpose, *, exact=True):
     return actual
 
 
-def _generation(db, purpose):
+def _generation(db, purpose, *, bounds):
     from .recovery_generations import current
-    actual = current(db, purpose['action_id'])
+    actual = current(db, purpose['action_id'], bounds=bounds)
     if actual != dict(action_id=purpose['action_id'], confirmed_commit_id=purpose['confirmed_commit_id'],
                       revision=purpose['expected_revision']):
         raise DataflowError('FENCED', 'Storage pause no longer names the current proved recovery generation')
@@ -117,7 +117,7 @@ def begin(journal, fence, action_id, *, pause_id, expected_revision, confirmed_c
             attempt=attempt, expected_revision=expected_revision, confirmed_commit_id=confirmed_commit_id,
             bindings=[list(binding) for binding in bindings], store_id=store_id,
             driver=None, resumed={}, closed=False)
-        _generation(db, value)
+        _generation(db, value, bounds=bounds)
         for binding in bindings:
             _check_binding(db, binding, value)
         old = db.execute('SELECT document FROM runtime_sources WHERE action_id=?', (key,)).fetchone()
@@ -162,7 +162,7 @@ def record(journal, fence, action_id, *, pause_id, binding, facts, bounds):
         key, value = _read(db, fence, action_id, pause_id, bounds)
         if value['closed']:
             raise DataflowError('FENCED', 'Storage pause is already closed')
-        _generation(db, value)
+        _generation(db, value, bounds=bounds)
         if binding is not None:
             _check_binding(db, binding, value)
         facts = _facts(db, facts, value, binding=binding, bounds=bounds)
@@ -311,7 +311,7 @@ def require_ready(db, fence, action_id, pause_id, bounds, *, staging=True):
     _, purpose = _read(db, fence, action_id, pause_id, bounds)
     if purpose['closed']:
         raise DataflowError('FENCED', 'Storage pause is no longer open')
-    _generation(db, purpose)
+    _generation(db, purpose, bounds=bounds)
     if db.execute('SELECT 1 FROM runtime_sources WHERE action_id=checkpoint_cut_key '
                   "AND json_extract(document,'$.action_id')=? LIMIT 1", (action_id,)).fetchone():
         raise DataflowError('CAPACITY_PENDING', 'A checkpoint save purpose has not actually retired')

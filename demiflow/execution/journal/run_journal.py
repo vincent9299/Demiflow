@@ -970,6 +970,21 @@ class RunJournal:
         with self._execution_read(fence) as db:
             require_ready(db, fence, action_id, pause_id, bounds, staging=staging)
 
+    def validate_checkpoint_retired_object(self, fence, *, action_id, pause_id, bounds,
+                                          store_id, digest, charge_id):
+        """Check one original retired P allocation under publication/root leases.
+
+        The same read snapshot validates the current pause/generation, original
+        object charge and absence of owners. This neither deletes nor refunds;
+        subsequent physical GC transactions must recheck their own authority.
+        """
+        from .checkpoint_gc import require_ready, require_retired_object
+        from .chunk_gc import require_unowned
+        with self._execution_read(fence) as db:
+            purpose = require_ready(db, fence, action_id, pause_id, bounds)
+            require_retired_object(db, purpose, store_id=store_id, digest=digest, charge_id=charge_id)
+            require_unowned(db, store_id, digest)
+
     def _check_execution_owner(self, db, fence, *, readonly=False):
         from demiflow.execution.contracts.recovery_contract import RecoveryContractError
         row = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
@@ -1744,6 +1759,16 @@ class RunJournal:
         """Read a complete-count, revision-bound page of original child members."""
         from .child_process_facts import page
         return page(self, fence, allocation_id=allocation_id, after=after, limit=limit, bounds=bounds)
+
+    def request_child_process_owner(self, fence, *, allocation_id, bounds):
+        """Read original child/sender coordinates even when the census is empty.
+
+        Returns the immutable original run/attempt/fence/scope/allocation/boot,
+        or None when no original birth owner is recorded. This neither upgrades
+        legacy coverage nor verifies physical exit, and never infers an attempt.
+        """
+        from .child_process_facts import owner
+        return owner(self, fence, allocation_id=allocation_id, bounds=bounds)
 
     def record_request_sender(self, fence, binding, *, bounds, provider_uid=None):
         """Record one authenticated physical sender before its first share grant.

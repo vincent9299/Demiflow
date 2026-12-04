@@ -550,7 +550,7 @@ class DriverJournalService:
                 if old is not None and 'restore_index' in old:
                     binding['restore_index'] = old['restore_index']
                     closed = old.get('restore_index_closed', False) or not program_loading
-                    if program_loading and closed:
+                    if program_loading and closed and not old['program_loading']:
                         raise DataflowError('FENCED', 'Retired restore loading purpose cannot reopen')
                     binding['restore_index_closed'] = closed
                 last = old.get('last_released') if old is not None else None
@@ -584,6 +584,16 @@ class DriverJournalService:
         from .restore_index_authority import bind
         return bind(self, lease, coordinator=coordinator, image=image, image_ref=image_ref,
                     restore_refs=restore_refs, index_ref=index_ref)
+
+    def retire_worker_restore_index(self, lease, *, binding):
+        """Close only this index read purpose after original install/IO exit.
+
+        The driver supplies the exact authenticated binding after the original
+        physical receipt proves completion. Unknown installation keeps its
+        purpose; this call does not release installed metadata or material roots.
+        """
+        from .restore_index_authority import retire
+        return retire(self, lease, binding=binding)
 
     def release_work(self, lease, *, work_id, assignment_epoch, completion_ref,
                      completion=None, released_event=None) -> None:

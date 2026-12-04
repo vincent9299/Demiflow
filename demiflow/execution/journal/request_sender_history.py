@@ -73,9 +73,10 @@ def _identity(value):
         raise DataflowError('FENCED', 'Request sender identity differs from its original birth')
 
 
-def _coordinates(db, value, *, exited, bounds):
+def _coordinates(db, value, *, exited, bounds, fact=None):
     """M15 authenticates sealed identity; M08 alone interprets resource facts."""
-    fact = resource_fact('read_worker_resource_fact', db, allocation_id=value['allocation_id'], bounds=bounds)
+    if fact is None:
+        fact = resource_fact('read_worker_resource_fact', db, allocation_id=value['allocation_id'], bounds=bounds)
     if fact is None:
         return False
     limit = min(MAX_DOCUMENT_BYTES, bounds.max_control_bytes, bounds.max_state_bytes)
@@ -164,12 +165,14 @@ def prior_senders_exited(journal, *, run_id, prior_attempt, bounds):
         if not _same_attempt(db, run_id, prior_attempt + 1):
             return False
         origin = _origin(db, run_id)
-        if (origin is None or origin.get('schema') != _VERSION or not origin['complete']):
+        if (origin is None or origin.get('schema') not in (_VERSION, _LEGACY_VERSION) or not origin['complete']):
             return False
-        # K6 requires 08's original whole-unit proof whenever any child intent
-        # exists. Until that proof is available, retain recovery obstruction.
-        from .child_process_facts import zero_inventory, zero_allocation
-        if not zero_inventory(db, origin, bounds=bounds, check_deadline=journal._check_maintenance_deadline):
+        from .child_process_facts import complete_inventory_count
+        if complete_inventory_count(db, origin, bounds=bounds, allow_legacy=True,
+                check_deadline=journal._check_maintenance_deadline) is None:
+            return False
+        owner = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
+        if owner is None or owner[0] != prior_attempt + 1:
             return False
         after, count = '', 0
         while True:
@@ -187,9 +190,43 @@ def prior_senders_exited(journal, *, run_id, prior_attempt, bounds):
             value = _read(raw, min(_OWNER_BYTES, bounds.max_control_bytes, bounds.max_state_bytes))
             _identity(value)
             if (value['allocation_id'] != after or value['run_id'] != run_id
-                    or value['attempt'] > prior_attempt or not zero_allocation(db, value, bounds=bounds)
-                    or not _coordinates(db, value, exited=True, bounds=bounds)):
+                    or value['attempt'] > prior_attempt
+                    or not _verified_exit(db, value, bounds=bounds, verification_fence=owner[1],
+                                          check_deadline=journal._check_maintenance_deadline)):
                 return False
             count += 1
             if count > origin['owners']:
                 return False
+
+
+def _verified_exit(db, value, *, bounds, verification_fence, check_deadline):
+    """Consume only 08's current owner-verified original resource projection.
+
+    08 validates the closed 16 value and its spec_hash against the original
+    allocation. 15 checks the sealed sender and exact same-snapshot inventory;
+    it never interprets resource SQL, physical paths or process observations.
+    """
+    from .child_process_facts import inventory_in_transaction
+    fact = resource_fact('read_worker_resource_fact', db, allocation_id=value['allocation_id'], bounds=bounds)
+    if fact is None or not _coordinates(db, value, exited=True, bounds=bounds, fact=fact):
+        return False
+    verified = fact.get('unit_exit_verification')
+    if verified is None:
+        return False
+    if (verified['run_id'], verified['prior_attempt'], verified['scope_id'], verified['allocation_id'],
+            verified['boot_id'], verified['fence'], verified['exit_evidence_ref']) != (
+            value['run_id'], value['attempt'], value['scope_id'], value['allocation_id'],
+            value['boot_id'], verification_fence, fact['exit_evidence_ref']):
+        return False
+    from dataclasses import replace
+    from demiflow.execution.contracts.control_memory import json_memory
+    from demiflow.execution.contracts.record_codec import admit_workspace
+    retained = json_memory(fact, maximum=bounds.max_resident_bytes)
+    admit_workspace(retained + 1, bounds)
+    inventory = inventory_in_transaction(db, value,
+        bounds=replace(bounds,max_resident_bytes=bounds.max_resident_bytes-retained), check_deadline=check_deadline)
+    if any(verified[key] != inventory[key] for key in ('inventory_revision','member_count','member_digest')):
+        return False
+    if verified['evidence_kind'] == 'complete_zero_intents':
+        return inventory['coverage'] == 'complete_v3' and inventory['member_count'] == 0
+    return verified['evidence_kind'] == 'physical_unit_exit'

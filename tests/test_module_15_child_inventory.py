@@ -133,6 +133,8 @@ def test_pending_birth_can_retire_only_after_actual_subtree_proof(original):
         _,member=facts.read_member(db,cleanup,'child-1',service._bounds)
     assert member['state']=='retired' and member['birth'] is None and member['sender_id'] is None
     assert len(verified)==1 and verified[0]['birth'] is None
+    published=page(service,journal)['members'][0]
+    assert published['birth'] is None and published['exit_proof']['kind']=='tree_exited'
     with pytest.raises(DataflowError):born(service,work)
 
 
@@ -228,7 +230,8 @@ def test_resource_sender_same_transaction_and_v3_zero_coverage(original):
         db.execute("UPDATE execution_state SET document=json_set(document,'$.attempt',2)")
     journal.claim_execution(journal.recovery_identity(),'next')
     from demiflow.execution.journal.request_sender_history import prior_senders_exited
-    assert prior_senders_exited(journal,run_id='run',prior_attempt=1,bounds=service._bounds)
+    # Parent-only cleanup no longer proves whole-unit recovery, even at zero.
+    assert not prior_senders_exited(journal,run_id='run',prior_attempt=1,bounds=service._bounds)
     with journal.execution_guard('next') as db:
         db.execute('DELETE FROM runtime_sources WHERE action_id=?',(facts.coverage_key('a'),))
     assert not prior_senders_exited(journal,run_id='run',prior_attempt=1,bounds=service._bounds)

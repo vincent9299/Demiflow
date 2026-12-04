@@ -177,3 +177,93 @@ def test_long_valid_index_key_keeps_original_worker_row_small(original):
     value=service._worker_binding(lease.allocation_id)
     assert type(value['restore_index']) is str and len(value['restore_index'])==64
     assert service.dispatch(event(service,binding)).status=='ok'
+
+
+def test_index_io_retirement_retry_and_reauthenticated_replacement(original):
+    service,journal,lease,args,calls=original
+    binding=service.bind_worker_restore_index(lease,**args)
+    replacement={**args,'index_ref':replace(args['index_ref'],key='original-replacement')}
+    with pytest.raises(DataflowError,match='IO must retire'):
+        service.bind_worker_restore_index(lease,**replacement)
+    assert service.dispatch(event(service,binding)).status=='ok'
+    service.retire_worker_restore_index(lease,binding=binding)
+    closed=service._worker_binding('a')
+    service.retire_worker_restore_index(lease,binding=binding)
+    assert service._worker_binding('a')==closed
+    # Retrying the original authenticated delivery cannot restart its IO purpose.
+    assert service.bind_worker_restore_index(lease,**args)==binding
+    service.register_worker(lease,(),business_enabled=False,program_loading=True)
+    assert service.dispatch(event(service,binding)).error_code=='FENCED'
+    before=len(calls)
+    changed=service.bind_worker_restore_index(lease,**replacement)
+    assert len(calls)==before+1 and changed!=binding
+    assert service.dispatch(event(service,changed)).status=='ok'
+    assert service.dispatch(event(service,binding)).error_code=='FENCED'
+    with pytest.raises(DataflowError,match='original authenticated binding'):
+        service.retire_worker_restore_index(lease,binding=binding)
+    assert not service._worker_binding('a')['restore_index_closed']
+    # Cleanup still closes the exact purpose after deadline/cancellation.
+    service._action.context.deadline=time.time()-1
+    service.stop_model_admission('cancelled')
+    service.retire_worker_restore_index(lease,binding=changed)
+    assert service._worker_binding('a')['restore_index_closed']
+
+
+def test_index_pending_authorization_keeps_original_purpose(original):
+    service,_,lease,args,_=original
+    binding=service.bind_worker_restore_index(lease,**args)
+    original=event(service,binding)
+    service._pending_payloads[original.operation_id]=original
+    try:
+        with pytest.raises(DataflowError,match='RPC has not retired'):
+            service.retire_worker_restore_index(lease,binding=binding)
+        assert not service._worker_binding('a')['restore_index_closed']
+    finally:service._pending_payloads.pop(original.operation_id)
+    service.retire_worker_restore_index(lease,binding=binding)
+
+
+def test_actual_m09_index_client_install_and_m15_io_retirement(original,tmp_path,monkeypatch):
+    import threading
+    from test_module_15_typed_closures import stored,put
+    from demiflow.execution.contracts.restore_index import encode_restore_index,MEDIA
+    from demiflow.execution.worker.runtime import WorkerJournalClient
+    from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+    from demiflow.execution.worker.frame_workspace import FrameWorkspace
+    from demiflow.execution.worker.restore_index import release_restore_index
+    service,journal,lease,args,_=original
+    with stored(tmp_path/'materials') as (_,store,bounds):
+        projected=args['coordinator'].project_restore_index(args['image'],image_ref=args['image_ref'],restore_refs={})
+        ref=put(store,encode_restore_index(projected,bounds=bounds),MEDIA)
+        binding=service.bind_worker_restore_index(lease,**{**args,'index_ref':ref})
+        calls=[]
+        class Channel:
+            def request(self,event,*,deadline_ms):
+                calls.append(event)
+                return service.dispatch_reply(event)
+        client=WorkerJournalClient(transport=Channel(),lease=lease,bounds=bounds,action_id='action-1')
+        client._grant_doc=dict(run_id='run',attempt=1,fence='fence',scope_id=runtime_scope_id('c'*64,1),controller_epoch=1,plan_revision=0)
+        assignment=NS(run_id='run',action_id='action-1',plan_id='c'*64,plan_revision=0,restore_index=binding,bounds=bounds)
+        client._grant_assignment=assignment
+        executor=object.__new__(DataflowWorkerExecutor)
+        executor.assignment=assignment
+        executor._instance_services=NS(store=store,bounds=bounds,journal=client,check_stop=lambda:None)
+        executor._control_lock=threading.RLock();executor._work_binding=None;executor._state='loaded'
+        executor._frame_workspace=FrameWorkspace(bounds.max_resident_bytes,lambda _:None)
+        before=executor._frame_workspace.query();reads=[];read_into=store.read_into
+        def exact_read(actual,destination):
+            assert actual==ref and len(calls)==1
+            assert not service._worker_binding('a')['restore_index_closed']
+            reads.append(actual);read_into(actual,destination)
+        monkeypatch.setattr(store,'read_into',exact_read)
+        receipt=executor.restore(restore_index=binding)
+        assert receipt==(ref.digest,) and len(reads)==len(calls)==1
+        service.retire_worker_restore_index(lease,binding=binding)
+        retained=executor._frame_workspace.query()
+        assert retained==before-binding['decoded_upper_bytes']
+        # Lost installation receipt retries installed metadata without reopening
+        # reads, and closing the narrow purpose does not refund resident index.
+        assert executor.restore(restore_index=binding)==receipt
+        assert executor._frame_workspace.query()==retained and len(reads)==1
+        with pytest.raises(DataflowError):client.check_restore_index(binding)
+        release_restore_index(executor)
+        assert executor._frame_workspace.query()==before
