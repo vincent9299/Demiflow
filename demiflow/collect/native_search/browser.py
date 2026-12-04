@@ -1,8 +1,9 @@
 """Optional, worker-owned Chromium rendering with bounded HTTP admission.
 
 One page and one admitted HTTP exchange per worker. CDP pauses *each* request,
-including redirects, before it is sent. The existing parent owns global/host
-permits. Images/fonts/media, service workers, downloads and off-policy hosts
+including redirects, before it is sent. The parent owns domain pacing and
+budget; the actual child consumes its authenticated quota permits.
+Images/fonts/media, service workers, downloads and off-policy hosts
 are excluded. Byte/RSS guards observe delivery and are not hard socket/heap
 limits; request/page/result bounds and the parent deadline remain independent.
 """
@@ -162,7 +163,9 @@ class BrowserTransport:
         main_frame = (await cdp.send('Page.getFrameTree'))['frameTree']['frame']['id']
         lock = asyncio.Semaphore(1)
         tasks = set()
+        completions = set()
         active = {}
+        closing = False
         failure = None
         metrics = {'requests':0, 'blocked':0, 'decoded_bytes':0, 'rss_peak_bytes':0,
                    'context_query':self.queries, 'browser_version':self.browser.version}
@@ -183,18 +186,21 @@ class BrowserTransport:
                 return None
 
         async def close(network_id, *, code=None):
-            item = active.pop(network_id, None)
-            if item is None:
+            item = active.get(network_id)
+            if item is None or item.get('closing'):
                 return
+            item['closing'] = True
             receipt = {'host':item['host'], 'method':item['method'],
                        'http_status':code if code is not None else item['status'],
                        'bytes':item['bytes'], 'elapsed_s':time.monotonic()-item['started'],
                        'retry_after':item.get('retry_after')}
-            http_receipts.append(receipt)
             if child is not None:
                 child.local_closed(item.get('permit'))
                 await asyncio.wrap_future(child.submit(child.drained()))
             self.send({'event':'http_close', 'receipt':receipt, **item['identity']})
+            http_receipts.append(receipt)
+            del active[network_id]
+            item['retired'].set()
             lock.release()
 
         async def paused(event):
@@ -222,7 +228,7 @@ class BrowserTransport:
                 else:
                     await cdp.send('Fetch.continueResponse', {'requestId':request_id})
                 return
-            if (failure or p.scheme not in ('http','https') or p.username or
+            if (closing or failure or p.scheme not in ('http','https') or p.username or
                 not any(p.hostname == h or (p.hostname or '').endswith('.'+h) for h in allowed_hosts) or
                 event.get('resourceType') not in {'Document','Script','XHR','Fetch','Stylesheet'} or
                 (event.get('resourceType') == 'Document' and event.get('frameId') != main_frame)):
@@ -233,6 +239,8 @@ class BrowserTransport:
             # and the SAME Network ID after CONNECT proxy authentication. It
             # is still the admitted exchange, not a second request waiting for
             # its own semaphore. Re-acquiring here deadlocks HTTPS navigation.
+            if network_id in active and active[network_id].get('ending'):
+                await active[network_id]['retired'].wait()
             if network_id in active:
                 item = active[network_id]
                 item['auth_restarts'] = item.get('auth_restarts', 0) + 1
@@ -249,7 +257,7 @@ class BrowserTransport:
                 return
             metrics['requests'] += 1  # reserve before waiting; pending tasks are bounded
             await lock.acquire()
-            if failure:
+            if closing or failure:
                 lock.release()
                 await command('Fetch.failRequest', {'requestId':request_id, 'errorReason':'Aborted'})
                 return
@@ -284,7 +292,8 @@ class BrowserTransport:
                 while (permit := child.try_start(selected)) is None:
                     await asyncio.wrap_future(child.submit(child.ready(selected)))
             active[network_id] = {'host':p.hostname, 'method':request['method'], 'status':None,
-                                  'bytes':0, 'started':time.monotonic(), 'permit':permit, 'identity':expected}
+                                  'bytes':0, 'started':time.monotonic(), 'permit':permit, 'identity':expected,
+                                  'retired':asyncio.Event()}
             # This is the real Chromium send gate: no intervening control await.
             await cdp.send('Fetch.continueRequest', continuation)
 
@@ -354,9 +363,24 @@ class BrowserTransport:
         async def redirected(event):
             if 'redirectResponse' in event:
                 await close(event['requestId'], code=event['redirectResponse']['status'])
-        cdp.on('Network.requestWillBeSent', redirected)
-        cdp.on('Network.loadingFinished', finished)
-        cdp.on('Network.loadingFailed', finished)
+        def completing(callback, event):
+            # Keep the original response owner until its quota return and
+            # domain close ACK have drained. Page.close alone proves neither.
+            if event['requestId'] not in active or len(completions) >= 2:
+                return
+            active[event['requestId']]['ending'] = True
+            task = asyncio.create_task(callback(event))
+            completions.add(task)
+            def done(value):
+                completions.discard(value)
+                if not value.cancelled() and value.exception():
+                    fail('network_error', 'Browser response retirement is unconfirmed')
+            task.add_done_callback(done)
+            return task
+        cdp.on('Network.requestWillBeSent', lambda event:
+            completing(redirected, event) if 'redirectResponse' in event else None)
+        cdp.on('Network.loadingFinished', lambda event: completing(finished, event))
+        cdp.on('Network.loadingFailed', lambda event: completing(finished, event))
         await cdp.send('Network.enable', {'maxTotalBufferSize':1048576, 'maxResourceBufferSize':262144})
         await cdp.send('Network.setCacheDisabled', {'cacheDisabled':True})
         await cdp.send('Fetch.enable', {'handleAuthRequests':True, 'patterns':[{'urlPattern':'*','requestStage':'Request'},
@@ -386,11 +410,23 @@ class BrowserTransport:
             reason = 'Browser navigation did not complete'+(': '+code.group(0) if code else '')
             raise BrowserFailure('network_error', reason, metrics) from None
         finally:
+            closing = True
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
-            await page.close()
-            for task in list(tasks): task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            for key in list(active): await close(key)
+            try:
+                await page.close()
+            finally:
+                for task in list(tasks): task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                if completions:
+                    remaining = max(0., (_State.deadline or time.monotonic()) - time.monotonic())
+                    _, pending = await asyncio.wait(completions, timeout=remaining)
+                    for task in pending: task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+            if active:
+                # No synthetic http_close/local_closed after a CDP failure or
+                # mere page closure. The parent sees the outstanding exchange
+                # and requires 08's whole-tree exit before retiring this child.
+                raise BrowserFailure('network_error', 'Browser HTTP exit is unconfirmed', metrics)
         if failure: raise failure
         return value
