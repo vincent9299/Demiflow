@@ -1082,7 +1082,8 @@ class _Trace:
                     self.work_chunk(decode_wire(raw, type_name='WorkChunk', bounds=self.bounds))
                 elif media == WORK_COMPLETION_MEDIA:
                     self.work_completion(self.read_control_material(store, ref))
-                elif media == 'application/vnd.demiflow.completed_source_boundary.v1':
+                elif media in ('application/vnd.demiflow.completed_source_boundary.v1',
+                               'application/vnd.demiflow.completed_source_boundary.v2'):
                     from ..contracts.local_boundary import completed_source_boundary_roots
                     raw = self.read_control_material(store, ref)
                     self._admit_decode(raw)

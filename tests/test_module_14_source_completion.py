@@ -81,3 +81,15 @@ def test_source_boundary_cannot_complete_with_unproven_material_or_progress(tmp_
             assert not complete(db, operation)
         assert (store._objects / lease.key).is_file()
         store.close()
+
+
+def test_current_source_stop_traces_exact_original_cursor_roots(tmp_path):
+    with store_fixture(tmp_path) as (run, store, _):
+        value, cursor, lease, pending, business = source_value(store)
+        value.update(schema=local.COMPLETED_SOURCE_BOUNDARY_SCHEMA_V2,
+            source_cursor=cursor_json(replace(cursor,end_of_input=False)),
+            completion_reason='terminal_satisfied', satisfaction_ids=['e'*64])
+        boundary = put(store, document(value), local.COMPLETED_SOURCE_BOUNDARY_MEDIA_V2)
+        trace = _Trace(run.journal,store._bounds,typed_roots=True)
+        assert trace.walk(roots=(boundary,)) == {
+            (ref.store_id,ref.digest) for ref in (boundary,lease,pending)}
