@@ -88,7 +88,7 @@ def driver_control_retained_bound(graph, physical, *, bounds):
                     compute_whole_work_id(graph.action_id, physical.plan_revision, stage.stage_id, partition),
                     stage.stage_id, partition, splits, ())
                 limits = work_completion_member_limits(graph, physical, stage=stage, work=work)
-                proof = work_completion_format_bound(limits, schema="demiflow.work_completion.v4")
+                proof = work_completion_format_bound(limits, schema="demiflow.work_completion.v5")
                 if proof is None:
                     return None
                 inputs = [edge for edge in physical.exchanges if partition in edge.consumer_partitions]
@@ -101,6 +101,17 @@ def driver_control_retained_bound(graph, physical, *, bounds):
                 members += 1
         capture = 0
         if physical.chunk_policies:
+            from ..worker.checkpoint_budget import chunk_completion_bound
+            for stage in physical.stages:
+                policies = [cp for cp in physical.chunk_policies.values()
+                            if set(stage.occurrences) <= set(cp.occurrences)]
+                if not policies:
+                    continue
+                completion = chunk_completion_bound(graph, physical, stage=stage)
+                if completion is None:
+                    return None
+                completion_bytes += (sum(cp.max_pending_chunks for cp in policies)
+                                     * len(stage.partitions) * completion.decoded_resident_bytes)
             proof = chunk_snapshot_overhead(graph, physical.stages, exchanges=physical.exchanges,
                 sources=physical.sources, splits=physical.splits, policy=physical.policy,
                 bounds=bounds, chunk_policies=physical.chunk_policies)
@@ -118,7 +129,13 @@ def driver_control_retained_bound(graph, physical, *, bounds):
         # records; capture requests can coexist once for every logical member.
         scalar = 4096 * (32 + len(graph.nodes) + len(graph.edges) + len(physical.splits))
         registration = members * (65536 + 8192 * len(graph.nodes))
-        result = (4 * fixed + scalar + registration + (16 + 2 * members) * work_bytes
+        # R4 keeps bounded disjoint frontier requests and their complete flat
+        # origins/edge projections, plus the actual reply and immutable send.
+        # Each input can be granted once per original work. The 09/16 v5
+        # member proof includes every origin and demand edge, never a sample.
+        r4 = ((8 + 4 * len(graph.edges)) * completion_bytes
+              if any(node.kernel.kind == 'LimitOp' for node in graph.nodes) else 0)
+        result = (r4 + 4 * fixed + scalar + registration + (16 + 2 * members) * work_bytes
                   + completion_bytes + capture + 2 * SMALL_REPLY_BYTES)
         return result if 0 <= result < 2**63 else None
     except DataflowError as error:
@@ -131,7 +148,7 @@ _RETAINED_FIELDS = (
     '_works', '_completed_frontier_coordinates', '_phase_work_assignments',
     '_chunk_domains', '_chunk_gc_cursor', '_chunk_metric_origins', '_restored_chunk_metric_rows',
     '_restored_window_frontiers', '_unavailable_node_metric_bases',
-    '_work_satisfactions', '_whole_registrations', '_terminal_frontier_requests', '_restore_indexes', '_work_restore_refs', '_started_works', '_pending_completions', '_last_released_work',
+    '_work_satisfactions', '_whole_registrations', '_demand_frontier_requests', '_terminal_frontier_requests', '_restore_indexes', '_work_restore_refs', '_started_works', '_pending_completions', '_last_released_work',
     '_lease_by_operation', '_whole_pending', '_terminal_stop_progress', '_terminal_stop_sources', '_terminal_satisfaction',
     '_contributions', '_node_metrics', '_observation_labels', '_graph_finished',
     '_observed_workers', '_current_worker_observations', '_last_checkpoint_outputs',

@@ -87,6 +87,7 @@ def limits_case():
         _physical=NS(plan_id=physical.plan_id,plan_revision=1,stages=(stage,),exchanges=physical.exchanges),
         _graph=NS(nodes=nodes,edges=(*graph.edges,*branches),sources=(),terminals=(terminal,)),
         _phase_work_assignments={work.work_id:owner},_work_satisfactions={},_exchange=exchange,
+        _started_works={work.work_id},_terminal_frontier_requests={},
         _control_residency=NS(reserve_retained=lambda *a,**kw:None),_run_id=lambda:'run',
         _by_partition={},_idle=set())
     frontier={k:thaw_json(boundaries[work.work_id][k]) for k in ('inputs','pending_inputs')}
@@ -95,7 +96,7 @@ def limits_case():
             action_id='action',plan_id=physical.plan_id,plan_revision=1,work_id=work.work_id,
             assignment_epoch=owner[2],kind='local_limit',occurrence_id=occurrence,limit=1,accepted_rows=1,
             satisfied_ports=[dict(occurrence_id=occurrence,input_port='main')],boundary_frontier=frontier),bounds=b)
-        return NS(payload=report,work_id=work.work_id,allocation_id=owner[0],boot_id=owner[1],assignment_epoch=owner[2])
+        return NS(run_id='run',payload=report,work_id=work.work_id,allocation_id=owner[0],boot_id=owner[1],assignment_epoch=owner[2])
     return ex,work,endpoint,sent,limits,event
 
 

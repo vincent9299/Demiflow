@@ -931,6 +931,7 @@ def test_completed_channel_restore_consumes_original_whole_work_in_new_image(sch
     execution._bounds, execution._store = bounds, SimpleNamespace(read=read)
     execution._control_residency = None
     execution._physical = physical
+    execution._graph = SimpleNamespace(nodes=())
     execution._exchange = SimpleNamespace()
     execution._completed_frontier_coordinates = {}
     # This is the coordinator's authenticated image boundary, not a v7 codec
@@ -945,7 +946,7 @@ def test_completed_channel_restore_consumes_original_whole_work_in_new_image(sch
         execution._restore_completed_channels()
 
 
-def test_whole_completion_can_share_original_pending_map_with_inline_chunk():
+def test_whole_completion_can_share_original_pending_map_with_inline_chunk(schema='demiflow.work_completion.v4'):
     from demiflow.execution.contracts.dataflow import ArtifactRef, PartitionWork
     from demiflow.execution.contracts.dataflow_codec import encode_wire
     from demiflow.execution.contracts.recovery_contract import identity
@@ -953,7 +954,7 @@ def test_whole_completion_can_share_original_pending_map_with_inline_chunk():
     value, physical = _completed_whole_fixture()
     from demiflow.execution.contracts.local_boundary import COMPLETED_BOUNDARY_MEDIA
     boundary = ArtifactRef(identity('completed-boundary'), 1, 'store', 'boundary', COMPLETED_BOUNDARY_MEDIA)
-    value = replace(value, schema='demiflow.work_completion.v4', source_window_usage=(),
+    value = replace(value, schema=schema, source_window_usage=(),
         work_satisfactions=(), boundary_ref=boundary)
     bounds = physical.bounds
     work = PartitionWork('demiflow.partition_work.v1', value.work_id, value.stage_id,
@@ -1700,9 +1701,11 @@ def test_source_windows_share_original_run_and_seal_without_refunding():
         a._source_window_credit(ae, source_count=1)
         assert b._source_window_credit(be, source_count=1) is None
         assert sum(g.bytes for w in authority._source_works.values() for g in w.grants.values()) == 60
+        retained_before = a._control_residency._retained.size
         with pytest.raises(DataflowError, match='changed its original grant'):
             a._seal_source_windows(((('run', 1, 'fence', *ab),
                 replace(au, grant=replace(ag, bytes=21))),), commit_id='actual-cut-ack')
+        assert a._control_residency._retained.size == retained_before
         # Only an actual ACK projection returns the old original grant.
         a._seal_source_windows(((('run', 1, 'fence', *ab), au),), commit_id='actual-cut-ack')
         assert b._source_window_credit(be, source_count=1)['grant_id'] == '2'

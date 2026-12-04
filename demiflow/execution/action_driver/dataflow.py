@@ -297,6 +297,7 @@ class DataflowExecution:
         self._started_works = set()
         self._whole_registrations = {}
         self._terminal_frontier_requests = {}
+        self._demand_frontier_requests = {}
         self._pending_completions = {}
         self._last_released_work = {}
         self._awaiting_release_image = None
@@ -2743,6 +2744,8 @@ class DataflowExecution:
                 if registration is not None:
                     self._exchange.activate_whole_inputs(registration, started_event=event)
                 self._started_works.add(event.work_id)
+                from .work_satisfaction import advance_terminal_frontiers
+                advance_terminal_frontiers(self)
             previous = self._current_worker_observations.get(event.allocation_id)
             if previous is not None:
                 physical = ('worker_process_id', 'allocation_id', 'boot_id', 'stage_id', 'partition_ids')
@@ -3139,6 +3142,8 @@ class DataflowExecution:
         image = self._restore_image
         if image is None or image.schema not in (RECOVERY_IMAGE_SCHEMA, 'demiflow.dataflow_recovery_image.v7'):
             return
+        from .downstream_satisfaction import restore_demands
+        restore_demands(self)
         remaining = self._bounds.max_state_bytes
         specs = {item.channel_id: item for item in self._physical.exchanges}
         edges = {item.edge_id: item for item in specs.values()}
@@ -3371,6 +3376,9 @@ class DataflowExecution:
         self._work_satisfactions.pop(event.work_id, None)
         self._whole_registrations.pop(event.work_id, None)
         self._terminal_frontier_requests.pop(event.work_id, None)
+        for key in tuple(self._demand_frontier_requests):
+            if key[0] == event.work_id:
+                del self._demand_frontier_requests[key]
         item['released'] = True
         self._release_completed_hold(item)
         binding = (self._action.action_id, event.allocation_id, event.boot_id,
@@ -3926,8 +3934,7 @@ class DataflowExecution:
         if not entries:
             return
         authority = self._source_window_authority()
-        self._control_residency.reserve_retained(entries)
-        for owner, usage in sorted(entries, key=lambda item: (item[0], int(item[1].grant.grant_id))):
+        for owner, usage in entries:
             if owner[:4] != (self._run_id(), self._attempt(), self._fence(), self._action.action_id):
                 raise DataflowError('INCOMPATIBLE_HISTORY',
                     'Historical source use cannot authorize the current run window')
@@ -3938,6 +3945,15 @@ class DataflowExecution:
                 continue  # This original prefix was already confirmed; no second refund.
             if current is None or current['grants'].get(usage.grant.grant_id) != usage.grant:
                 raise DataflowError('FENCED', 'Stopped source use changed its original grant')
+        # Rejected facts must not consume retained metadata. Check every
+        # original grant before allocating the sorted mutation workspace.
+        self._control_residency.reserve_retained(entries)
+        for owner, usage in sorted(entries, key=lambda item: (item[0], int(item[1].grant.grant_id))):
+            binding = (owner[3], *owner[4:])
+            current = self._source_windows[binding]
+            if int(usage.grant.grant_id) <= current['acknowledged']:
+                continue
+            grant = current['grant']
             authority.seal_source_window(binding, grant_id=usage.grant.grant_id,
                 consumed_rows=usage.consumed_rows, consumed_bytes=usage.consumed_bytes)
             if grant is not None and grant.grant_id == usage.grant.grant_id:

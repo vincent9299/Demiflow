@@ -58,7 +58,7 @@ def accept_limit(ex, event, endpoint, work):
 
 
 def validate_completion(ex, completion):
-    if completion.schema == 'demiflow.work_completion.v4':
+    if completion.schema in ('demiflow.work_completion.v4', 'demiflow.work_completion.v5'):
         from ..contracts.work_satisfaction import validate_work_completion_satisfactions
         values = validate_work_completion_satisfactions(completion, completion.work_satisfactions, bounds=ex._bounds)
         original = ex._work_satisfactions.get(completion.work_id, {})
@@ -132,7 +132,7 @@ def _authorize(ex, event, endpoint, work, report, *, action_take=False):
     old = ex._work_satisfactions.get(work.work_id, {})
     if old and 'schema' in old:
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Single fact cannot prove multiple Limit authorizations')
-    closed = {(p['occurrence_id'], p['input_port']) for v in old.values() for p in v['satisfied_ports']}
+    closed = {(p['occurrence_id'], p['input_port']) for v in old.values() for p in v.get('satisfied_ports', ())}
     closed.update((p['occurrence_id'], p['input_port']) for p in report['satisfied_ports'])
     value = thaw_json(report)
     value['schema'] = 'demiflow.work_satisfaction.v2'
@@ -141,18 +141,27 @@ def _authorize(ex, event, endpoint, work, report, *, action_take=False):
     # another branch has since legitimately stopped or advanced its frontier.
     value['affected_inputs'] = (thaw_json(previous['affected_inputs']) if previous is not None else
         _physical_ports(ex, work, value['boundary_frontier'], closed, action_take=action_take))
+    if not action_take and previous is None:
+        from .downstream_satisfaction import input_evidence
+        value['affected_inputs'] = [port for port in value['affected_inputs']
+            if input_evidence(ex, work, port, (*old.values(), value)) is not None]
     value = make_work_satisfaction(value, bounds=ex._bounds)
     value = validate_work_satisfaction_owner(value, assignment=endpoint.execution_view().assignment,
         work=work, assignment_epoch=event.assignment_epoch, bounds=ex._bounds)
     value = validate_work_satisfaction_replay(previous, value, bounds=ex._bounds)
-    if len(old) >= len(ex._graph.nodes) and previous is None:
+    if sum(v['kind'] != 'downstream_satisfied' for v in old.values()) >= len(ex._graph.nodes) and previous is None:
         raise DataflowError('BUDGET_EXCEEDED', 'Work satisfaction exceeds its original graph')
-    ex._control_residency.reserve_retained(value, copies=4)
+    if previous is None:
+        ex._control_residency.reserve_retained(value, copies=4)
     command = work_satisfied_command(value, run_id=ex._run_id(), allocation_id=event.allocation_id,
         boot_id=event.boot_id, work=work, assignment_epoch=event.assignment_epoch, bounds=ex._bounds)
     ex._work_satisfactions[work.work_id] = {**old, value['satisfaction_id']: value}
     endpoint.send_business(command)
     endpoint.flush_business()
+    if not action_take:
+        from .downstream_satisfaction import publish_inputs
+        publish_inputs(ex, work, value)
+        return value
     for port in (*value['satisfied_ports'], *value['affected_inputs']):
         for edge in ex._graph.edges:
             if (edge.consumer, edge.input_port) != (port['occurrence_id'], port['input_port']):
@@ -172,6 +181,9 @@ def _accept_limits(ex, event, endpoint, work):
     from ..contracts.work_satisfaction import validate_work_satisfaction_report
     if ex._cancelled or ex._publication_stopping or ex._state in ('failed', 'cancelled', 'succeeded'):
         raise DataflowError('FENCED', 'Stopped action cannot authorize a new Limit')
+    if (work.work_id not in ex._started_works or event.work_id != work.work_id
+            or event.run_id != ex._run_id()):
+        raise DataflowError('FENCED', 'Limit report has no original started work')
     value = validate_work_satisfaction_report(event.payload, work_id=work.work_id,
         assignment_epoch=event.assignment_epoch, plan_revision=ex._physical.plan_revision, bounds=ex._bounds)
     node = next((n for n in ex._graph.nodes if n.occurrence_id == value['occurrence_id']), None)
@@ -180,40 +192,71 @@ def _accept_limits(ex, event, endpoint, work):
     if (node is None or node.kernel.kind != 'LimitOp' or node.kernel.configuration['limit'] != value['limit']
             or actual != ports or not actual):
         raise DataflowError('FENCED', 'Limit report differs from its original logical inputs')
-    return _authorize(ex, event, endpoint, work, value)
+    result = _authorize(ex, event, endpoint, work, value)
+    advance_terminal_frontiers(ex)
+    return result
 
 
-def request_terminal_frontier(ex, endpoint, work, epoch):
+def request_terminal_frontier(ex, endpoint, work, epoch, *, demand=None):
+    """One immutable public frontier request per original reason/port set."""
     from ..contracts.work_satisfaction import request_work_frontier
     from ..contracts.recovery_contract import identity
+    from .downstream_satisfaction import frozen
     allocation, boot = endpoint.worker_identity
-    request_id = identity(['action-take-frontier', ex._action.action_id, ex._physical.plan_id,
-        work.work_id, epoch, ex._limit])
+    if demand is None:
+        pending, key = ex._terminal_frontier_requests, work.work_id
+        request_id = identity(['action-take-frontier', ex._action.action_id, ex._physical.plan_id,
+            work.work_id, epoch, ex._limit])
+    else:
+        from .downstream_satisfaction import port_key
+        pending = ex._demand_frontier_requests
+        key = work.work_id, tuple(port_key(p) for p in demand['ports'])
+        request_id = identity(['downstream-frontier', ex._action.action_id, ex._physical.plan_id,
+            ex._physical.plan_revision, work.work_id, epoch, list(key[1])])
     command = request_work_frontier(run_id=ex._run_id(), allocation_id=allocation, boot_id=boot,
         work_id=work.work_id, assignment_epoch=epoch, request_id=request_id, bounds=ex._bounds)
-    previous = ex._terminal_frontier_requests.get(work.work_id)
-    if previous is not None and previous['command'] != command:
+    previous = pending.get(key)
+    if previous is not None and (previous['command'] != command or demand is not None
+            and thaw_demand(previous) != thaw_demand(demand)):
         raise DataflowError('FENCED', 'Frontier request changed its original work or demand')
     if previous is None:
-        ex._control_residency.reserve_retained(command, copies=3)
-        ex._terminal_frontier_requests[work.work_id] = dict(command=command, reply=None)
+        ex._control_residency.reserve_retained((command,demand), copies=4)
+        pending[key] = dict(command=command, reply=None)
+        if demand is not None:
+            pending[key].update(frozen(demand))
     endpoint.request_work_frontier(work_id=work.work_id, assignment_epoch=epoch, request_id=request_id)
+    pending[key]['sent'] = True
+
+
+def thaw_demand(item):
+    from ..contracts.dataflow import thaw_json
+    return thaw_json(dict(ports=item['ports'],evidence=item['evidence']))
 
 
 def accept_terminal_frontier(ex, event, endpoint):
     from ..contracts.work_satisfaction import validate_work_frontier_payload
-    item = ex._terminal_frontier_requests.get(event.work_id)
-    if item is None or ex._limit is None or ex._terminal_seen != ex._limit or not ex._stopping:
-        raise DataflowError('FENCED', 'Work frontier has no original accepted action take')
     payload = validate_work_frontier_payload(event.payload, work_id=event.work_id, bounds=ex._bounds)
+    item = next((v for v in getattr(ex, '_demand_frontier_requests', {}).values()
+                 if v['command']['request_id'] == payload['request_id']), None)
+    downstream = item is not None
+    if item is None:
+        item = ex._terminal_frontier_requests.get(event.work_id)
+        if item is None or ex._limit is None or ex._terminal_seen != ex._limit or not ex._stopping:
+            raise DataflowError('FENCED', 'Work frontier has no original accepted action take')
+    if ex._cancelled or ex._publication_stopping or ex._state in ('failed','cancelled','succeeded'):
+        raise DataflowError('FENCED', 'Stopped action cannot authorize a frontier')
     if any(getattr(event, k) != item['command'][k] for k in
             ('allocation_id', 'boot_id', 'work_id', 'assignment_epoch')) or payload['request_id'] != item['command']['request_id']:
         raise DataflowError('FENCED', 'Work frontier changed its original request owner')
     if item['reply'] is not None and item['reply'] != payload:
         raise DataflowError('FENCED', 'Work frontier retry changed the original common boundary')
-    ex._control_residency.reserve_retained((payload, event), copies=4)
-    item['reply'] = payload
-    item['event'] = event
+    if item['reply'] is None:
+        ex._control_residency.reserve_retained((payload, event), copies=4)
+        item['reply'] = payload
+        item['event'] = event
+    if downstream and item.get('authorized') is None:
+        from .downstream_satisfaction import authorize
+        authorize(ex,item)
     advance_terminal_frontiers(ex)
     return item.get('authorized')
 
@@ -258,6 +301,9 @@ def advance_terminal_frontiers(ex):
     """Propagate 11's actual demand changes through the bounded original work set."""
     if ex._cancelled or ex._publication_stopping or ex._state in ('failed', 'cancelled', 'succeeded'):
         return
+    from .downstream_satisfaction import advance
+    if hasattr(ex, '_demand_frontier_requests'):
+        advance(ex)
     pending = ex._terminal_frontier_requests
     progress = True
     while progress:
