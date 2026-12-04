@@ -335,7 +335,12 @@ def test_v5_control_retained_proof_consumes_owner_grammar_and_counts_r4(monkeypa
     r4=driver_control_retained_bound(graph,physical,bounds=b)
     assert calls
     if unknown:assert ordinary is None and r4 is None
-    else:assert 0<ordinary<r4<2**63
+    else:
+        assert 0 < ordinary < 2**63
+        # This legacy map fixture has no complete whole-window proof. Even
+        # a finite downstream format double cannot turn unknown members into
+        # permission; the real default Limit flow is covered below.
+        assert r4 is None
 
 
 def test_unstarted_local_limit_cannot_mint_a_demand_origin(codecs):

@@ -50,6 +50,12 @@ def prepare_confirmed_execution(request, *, bounds, deadline, track_input_progre
     bundle = load_execution_plan(action.context.directory, action.action_id,
         purpose='confirmed_results', bounds=bounds, deadline=deadline)
     graph, physical, sealed = bundle['graph'], bundle['physical'], bundle['sealed']
+    if any('completion_barrier' in node.kernel.configuration for node in graph.nodes):
+        # A final parent ACK does not replace the original write-target
+        # reconciliation. Keep F's preflight -> target start -> parent recovery
+        # order even when E already has a final output; no read-only shortcut
+        # may bypass an unresolved externally published write scope.
+        return None
     validate_execution_binding(request, graph)
     bounds = intersect_bounds(physical.bounds, bounds)
     services = make_driver_services(action, policy=physical.policy, bounds=bounds,

@@ -53,14 +53,17 @@ class GapHandoff:
                 stream=stream, required=required, bounds=e._bounds)
             from ..exchange.gap_capture import select_gap_coverage
             empty = dict(kind='edge', through_route=0, blocks=[])
-            for delivery in coverage['deliveries']:
-                remaining = delivery['coverage']
-                for old in self.fragments.values():
-                    if old['identity'] == identity:
-                        remaining = select_gap_coverage(remaining, required=remaining,
-                            processed=old['coverage'], pending=empty, bounds=e._bounds)
-                if not remaining['blocks']:
-                    continue
+            remaining = required
+            for old in self.fragments.values():
+                if old['identity'] == identity:
+                    remaining = select_gap_coverage(remaining, required=remaining,
+                        processed=old['coverage'], pending=empty, bounds=e._bounds)
+            if remaining['blocks']:
+                # The fixed producer frontier already names the complete gap.
+                # One original selection covers that range, including blocks
+                # still arriving through ordinary transport. Per-delivery
+                # captures multiply identical work/cut/saver metadata and can
+                # consume the window needed to save their own business cut.
                 if len(self.fragments) >= e._bounds.max_pending_events:
                     raise DataflowError('CAPACITY_PENDING', 'Original gap capture window is full')
                 binding = dict(edge_id=stream['edge_id'], producer_partition=stream['producer_partition'],
@@ -80,7 +83,7 @@ class GapHandoff:
                     bounds=e._bounds)
                 self._hold((remaining, command))
                 self.fragments[registration.capture_id] = dict(identity=identity, coverage=remaining,
-                    command=command, endpoint=endpoint, delivery_id=delivery['delivery_id'],
+                    command=command, endpoint=endpoint, delivery_ids=tuple(block['delivery_id'] for block in remaining['blocks']),
                     installed=False, adoption=None, adopted=None, released=False)
                 # One new selection per control turn. Registration's temporary
                 # validation/encoding copies exit before the next selection;
@@ -102,10 +105,11 @@ class GapHandoff:
                             processed=coverage['registered'], pending=empty, bounds=e._bounds)
                         if missing['blocks']:
                             raise DataflowError('CAPACITY_PENDING', 'Gap awaits its original delivery registration')
-                        for target, command in e._exchange.dispatch_registered(fragment['delivery_id'],
-                                receiver=endpoint, work=work, assignment_epoch=owner[2]):
-                            target.send_business(command)
-                            target.flush_business()
+                        for delivery_id in fragment['delivery_ids']:
+                            for target, command in e._exchange.dispatch_registered(delivery_id,
+                                    receiver=endpoint, work=work, assignment_epoch=owner[2]):
+                                target.send_business(command)
+                                target.flush_business()
                 if fragment['adopted'] is None:
                     raise DataflowError('CAPACITY_PENDING', 'Original gap awaits saved material and actual adoption')
                 adoption = fragment['adoption']

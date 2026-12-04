@@ -535,7 +535,7 @@ def test_whole_dispatch_authorizes_registers_sends_then_activates_exact_receipt(
 
 
 @pytest.mark.parametrize('native_version',['v2','v1'])
-def test_two_gap_fragments_keep_distinct_registration_and_seal_only_actual_adoptions(monkeypatch,native_version):
+def test_complete_gap_keeps_one_registration_and_seals_only_actual_adoption(monkeypatch,native_version):
     """M03-X-dynamic-gap-installation: doubles at 08/11/13 and pending 16 decoder."""
     from copy import deepcopy
     from demiflow.execution.action_driver.gap_handoff import GapHandoff
@@ -613,20 +613,20 @@ def test_two_gap_fragments_keep_distinct_registration_and_seal_only_actual_adopt
         return
     with pytest.raises(DataflowError,match='CAPACITY_PENDING'):advance()
     first_key,=registered
+    assert registered[first_key]['start_range'] == required
     assert not installed and not sent
     with pytest.raises(DataflowError,match='CAPACITY_PENDING'):advance()
-    assert len(installed)==len(sent)==1 and not sealed
-    received(first_key)
-    with pytest.raises(DataflowError,match='material has not arrived'):advance()
+    assert len(installed)==1 and not sent and not sealed
+    # Missing rows keep the same frozen selection and its first deadline.
+    original_command = handoff.fragments[first_key]['command']
     available.append(second)
     with pytest.raises(DataflowError,match='CAPACITY_PENDING'):advance()
-    with pytest.raises(DataflowError,match='CAPACITY_PENDING'):advance()
-    assert len(registered)==len(installed)==2 and not sealed
-    second_key,=set(registered)-{first_key}
-    assert registered[first_key]['start_range']!=registered[second_key]['start_range']
-    received(second_key)
+    assert len(registered)==len(installed)==1 and len(sent)==1 and not sealed
+    assert sent[0]['delivery_id'] == required['blocks'][0]['delivery_id']
+    assert handoff.fragments[first_key]['command'] is original_command
+    received(first_key)
     result=advance()
-    assert result[0]['closed'] and len(result[0]['members'])==2 and len(sealed)==1
+    assert result[0]['closed'] and len(result[0]['members'])==1 and len(sealed)==1
     assert advance()==result and len(sealed)==1
 
 

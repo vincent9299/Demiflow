@@ -100,6 +100,7 @@ def driver_control_retained_bound(graph, physical, *, bounds):
         fixed = owned_control_memory((graph, physical.stages, physical.exchanges,
             physical.splits, physical.chunk_policies), maximum=maximum)
         members, work_bytes, completion_bytes, satisfaction_bytes = 0, 0, 0, 0
+        stage_satisfactions = {}
         chunk_stages = {s.stage_id for s in physical.stages if any(
             set(s.occurrences) <= set(cp.occurrences) for cp in physical.chunk_policies.values())}
         # ArtifactRef's original closed fields: bounded UTF32 text plus field,
@@ -116,6 +117,8 @@ def driver_control_retained_bound(graph, physical, *, bounds):
                     compute_whole_work_id(graph.action_id, physical.plan_revision, stage.stage_id, partition),
                     stage.stage_id, partition, splits, ())
                 limits = work_completion_member_limits(graph, physical, stage=stage, work=work)
+                if limits is None:
+                    return None
                 proof = work_completion_format_bound(limits, schema="demiflow.work_completion.v5")
                 if proof is None:
                     return None
@@ -134,6 +137,7 @@ def driver_control_retained_bound(graph, physical, *, bounds):
                     if satisfaction is None:
                         return None
                     satisfaction_bytes += satisfaction.decoded_resident_bytes
+                    stage_satisfactions[stage.stage_id] = stage_satisfactions.get(stage.stage_id, 0) + satisfaction.decoded_resident_bytes
                 members += 1
         capture = 0
         if physical.chunk_policies:
@@ -173,8 +177,25 @@ def driver_control_retained_bound(graph, physical, *, bounds):
         # member proof includes every origin and demand edge, never a sample.
         # Other completion fields (source cursors, channel/state/sink roots)
         # stay in completion_bytes; R4 does not copy those unrelated members.
-        r4 = ((8 + 4 * len(graph.edges)) * satisfaction_bytes
-              if any(node.kernel.kind == 'LimitOp' for node in graph.nodes) else 0)
+        r4 = 0
+        if any(node.kernel.kind == 'LimitOp' for node in graph.nodes):
+            r4 = 8 * satisfaction_bytes
+            if physical.chunk_policies:
+                r4 += 4 * len(graph.edges) * satisfaction_bytes
+            else:
+                # 11 retains one closure per actual exchange consumer. A
+                # producer's full v3 proof already contains that consumer's
+                # local origin, typed work and complete directed edge table.
+                # Charge those original consumers, not every graph edge times
+                # every unrelated work's facts. The eight original driver /
+                # reply / validation copies above remain unchanged.
+                owners = {occ: stage.stage_id for stage in physical.stages for occ in stage.occurrences}
+                edges = {edge.edge_id: edge for edge in graph.edges}
+                for spec in physical.exchanges:
+                    edge = edges[spec.edge_id]
+                    producer, consumer = owners[edge.producer], owners[edge.consumer]
+                    if stage_satisfactions.get(consumer):
+                        r4 += 4 * len(spec.consumer_partitions) * stage_satisfactions.get(producer, 0)
         result = (r4 + 4 * fixed + scalar + registration + (16 + 2 * members) * work_bytes
                   + completion_bytes + capture + 2 * SMALL_REPLY_BYTES)
         return result if 0 <= result < 2**63 else None
@@ -189,7 +210,7 @@ _RETAINED_FIELDS = (
     '_chunk_domains', '_chunk_gc_cursor', '_chunk_metric_origins', '_restored_chunk_metric_rows',
     '_restored_window_frontiers', '_unavailable_node_metric_bases',
     '_work_satisfactions', '_whole_registrations', '_demand_frontier_requests', '_terminal_frontier_requests', '_restore_indexes', '_work_restore_refs', '_started_works', '_pending_completions', '_last_released_work',
-    '_lease_by_operation', '_whole_pending', '_terminal_stop_progress', '_terminal_stop_sources', '_terminal_satisfaction',
+    '_lease_by_operation', '_worker_renewals', '_whole_pending', '_terminal_stop_progress', '_terminal_stop_sources', '_terminal_satisfaction',
     '_contributions', '_node_metrics', '_observation_labels', '_graph_finished',
     '_observed_workers', '_current_worker_observations', '_last_checkpoint_outputs',
     '_checkpoint_finite_wait', '_checkpoint_wait_sequence', '_checkpoint_pressure_sequences',

@@ -291,13 +291,15 @@ class CaptureRound:
             if 'input_boundary' in facts:
                 self.input_boundaries[event.work_id] = facts['input_boundary']
             e._seal_captured_source_window(event, facts)
-            # Both arrival orders are handled. No frontier is inferred from a
-            # mutable endpoint, and zero-output producers are sent too.
+            # Retain the authenticated coordinates, then let this received
+            # event's decode/handler workspace retire. The original advance()
+            # turn forwards both arrival orders (including zero output) before
+            # new business dispatch, without co-resident event/capture copies.
             for producer_id in self.captured.keys() | self.completion_frontiers.keys():
-                self._forward(event.work_id, producer_id)
+                self._queue_forward(event.work_id, producer_id)
             for receiver_id in self.captured:
                 if receiver_id != event.work_id:
-                    self._forward(receiver_id, event.work_id)
+                    self._queue_forward(receiver_id, event.work_id)
         elif event.kind == 'checkpoint_saved':
             value = decode_checkpoint_saved(event, bounds=e._bounds)
             if event.work_id in self.saved:
@@ -324,6 +326,14 @@ class CaptureRound:
         else:
             raise DataflowError('INVALID_CONTRACT', 'Unexpected business capture event')
 
+    def _queue_forward(self, receiver_id, producer_id):
+        if self.chunk or receiver_id == producer_id:
+            return
+        pair = receiver_id, producer_id
+        if pair not in self.gaps.waiting:
+            self.gaps._hold(pair)
+            self.gaps.waiting.add(pair)
+
     def _forward(self, receiver_id, producer_id):
         if self.chunk or receiver_id == producer_id:
             return
@@ -337,6 +347,7 @@ class CaptureRound:
         edges = [edge for edge in e._physical.exchanges if edge.mode != 'finite_sealed'
                  and receiver.partition_id in edge.consumer_partitions]
         if not edges:
+            self.gaps.waiting.discard((receiver_id, producer_id))
             return
         producer = e._works.get(producer_id)
         if producer is not None:
@@ -361,6 +372,7 @@ class CaptureRound:
                 raise DataflowError('FENCED', 'Completed frontier has no original sealed work coordinates')
         if not any(partition in edge.producer_partitions
                    and receiver.partition_id in exchange_stream_targets(edge, partition) for edge in edges):
+            self.gaps.waiting.discard((receiver_id, producer_id))
             return
         allocation, _, epoch = self.cut.work_assignments[receiver_id]
         frontier = ({'completion_ref': artifact_reference_fields(self.completion_frontiers[producer_id])}

@@ -39,6 +39,16 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
     def observe():
         if handle is None:
             return 0
+        if getattr(handle.execution, '_confirmed_readonly', False):
+            # Final ACK replay has no live observation/control owner. Expose
+            # its authenticated result count, without inventing stage input
+            # counts or allocating execution resources for optional telemetry.
+            rows = handle.execution.execution_metadata()['confirmed_rows']
+            stats._committed_output = rows
+            stats.metrics['committed_output'] = {'rows': rows}
+            stats.stages = {'output': {'in': None, 'input_scope': 'unavailable', 'emitted': None}}
+            stats.metrics['diagnostics'] = {'availability': 'unavailable'}
+            return 0
         from demiflow.execution.journal.run_telemetry import observe_stream_progress
         return observe_stream_progress(handle.execution, stats, labels=labels)
 
@@ -71,7 +81,8 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
                                 track_input_progress=bool(on_progress is not None or on_drain is not None
                                                           or stall_timeout is not None))
         execution = handle.execution
-        labels = execution._load_observation_labels()
+        if not getattr(execution, '_confirmed_readonly', False):
+            labels = execution._load_observation_labels()
         execution._observe_progress = report_progress
         while True:
             if stop_file is not None and Path(stop_file).exists():

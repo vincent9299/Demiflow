@@ -14,6 +14,15 @@ from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from demiflow.execution.pipeline.run_context import RunContext
 
 
+def driver_double():
+    """Explicit original driver state for component-only lifecycle fixtures."""
+    execution = object.__new__(driver.DataflowExecution)
+    execution._worker_renewals = {}
+    execution._confirmed_readonly = False
+    execution._control_residency = None
+    return execution
+
+
 class EndpointDouble(SimpleNamespace):
     """A test provider of 08's public views; private fields are fixture inputs."""
 
@@ -35,6 +44,9 @@ class EndpointDouble(SimpleNamespace):
     def binding_snapshot(self):
         return SimpleNamespace(work_started=getattr(self, '_work_started', False),
             installed_transport=getattr(self, '_transport_endpoint', None))
+
+    def input_dispatch_ready(self, command):
+        return True  # This fixture has no pending material capture.
 
     def retire_receive_buffers(self, *, deadline_ms):
         assert deadline_ms > 0
@@ -270,7 +282,7 @@ def test_renewal_advances_only_after_original_ack_and_stops_unknown_owner(failur
         expires_at_ms: int = 1400 if failure_at != 'expired' else 999
 
     monkeypatch.setattr(placement, 'lease_ttl_ms', lambda policy: 1000)
-    ex = object.__new__(driver.DataflowExecution)
+    ex = driver_double()
     ex._cancelled = False
     ex._policy = SimpleNamespace(control_timeout_ms=200)
     ex._bounds = SimpleNamespace(timeout_ms=10000)
@@ -318,7 +330,7 @@ def test_renewal_advances_only_after_original_ack_and_stops_unknown_owner(failur
 def test_public_observation_snapshot_is_immutable_bounded_and_releases_on_consumer_failure():
     from demiflow.execution.scheduler.control_budget import ControlBudget
 
-    ex = object.__new__(driver.DataflowExecution)
+    ex = driver_double()
     ex._action = SimpleNamespace(action_id='original-action')
     ex._graph = SimpleNamespace(dag_id='original-dag')
     ex._physical = SimpleNamespace(plan_id='original-plan')
@@ -420,7 +432,7 @@ def test_event_json_arrays_use_public_codec_and_preserve_original_owner(monkeypa
         assert sender is endpoint and (work_id, assignment_epoch) == ('original-work', 3)
         calls.append(payload)
         return ()
-    ex = object.__new__(driver.DataflowExecution)
+    ex = driver_double()
     ex._endpoints = {'original-allocation': endpoint}
     ex._scheduler = SimpleNamespace(leases={'original-allocation': object()})
     ex._exchange = SimpleNamespace(receive_admission=admission)
@@ -430,7 +442,7 @@ def test_event_json_arrays_use_public_codec_and_preserve_original_owner(monkeypa
 
 
 def test_activation_revalidates_original_endpoint_view_before_loading_programs():
-    ex = object.__new__(driver.DataflowExecution)
+    ex = driver_double()
     lease = SimpleNamespace(allocation_id='original-allocation')
     view = SimpleNamespace(activated=False, assignment=SimpleNamespace(restore_index=None, stages=(SimpleNamespace(occurrences=('node',)),)), lease=lease)
     changed, registered = [], []
@@ -451,7 +463,7 @@ def test_activation_revalidates_original_endpoint_view_before_loading_programs()
 
 
 def test_current_endpoint_start_fact_gates_routes_even_with_old_driver_start_cache():
-    ex = object.__new__(driver.DataflowExecution)
+    ex = driver_double()
     producer = SimpleNamespace(allocation_id='producer')
     receiver = SimpleNamespace(allocation_id='receiver', controller_id=None)
     def endpoint(transport, work, started):
@@ -484,7 +496,7 @@ def _metric_driver(store, bounds):
     from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
     from demiflow.execution.scheduler.control_budget import ControlBudget
     from demiflow.execution.contracts.recovery_contract import identity
-    ex = object.__new__(driver.DataflowExecution)
+    ex = driver_double()
     for field in _RETAINED_FIELDS:
         setattr(ex, field, None if field in ('_chunk_gc_cursor', '_observation_labels') else {})
     ex._action = SimpleNamespace(action_id='action', context=SimpleNamespace())
@@ -750,7 +762,7 @@ def test_driver_metadata_uses_original_sdk_observer_once_after_close(monkeypatch
 
 
 def test_control_poll_budget_is_global_and_rotates_between_workers():
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     execution._bounds = SimpleNamespace(max_pending_events=3)
     execution._services = SimpleNamespace(journal_service=SimpleNamespace(poll_replies=lambda **kw: ()))
     execution._polled_events = deque()
@@ -779,7 +791,7 @@ def test_control_poll_budget_is_global_and_rotates_between_workers():
 @pytest.mark.parametrize('unavailable', [False, True])
 def test_progress_uses_sealed_counter_shape_and_aggregates_original_chunks(tracking, unavailable):
     # The real M15 sealed validator and graph observer consume every event.
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     stage = SimpleNamespace(occurrences=('source', 'map'))
     endpoint = EndpointDouble(_assignment=SimpleNamespace(stages=(stage,), track_input_progress=tracking))
     execution._endpoints = {'allocation': endpoint}
@@ -867,7 +879,7 @@ def test_graph_result_keeps_missing_and_unknown_historical_counts_unavailable():
     """The original 15/12 projections receive only a proved complete live base."""
     from demiflow.execution.contracts.dataflow_codec import compute_participant_id
 
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     stage = SimpleNamespace(stage_id='stage', occurrences=('node',), partitions=('p0', 'p1', 'p2'))
     execution._physical = SimpleNamespace(stages=(stage,), plan_id='plan')
     config = {'graph_observe': True, 'graph_result': {'ancestor': 'node', 'targets': {
@@ -927,7 +939,7 @@ def test_completed_channel_restore_consumes_original_whole_work_in_new_image(sch
         reads.append(original)
         return iter((raw,))
 
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     execution._bounds, execution._store = bounds, SimpleNamespace(read=read)
     execution._control_residency = None
     execution._physical = physical
@@ -971,7 +983,7 @@ def test_whole_completion_can_share_original_pending_map_with_inline_chunk(schem
     from test_runtime_v3_c import make
     from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
     from demiflow.execution.scheduler.control_budget import ControlBudget
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     for field in _RETAINED_FIELDS:
         setattr(execution, field, None if field in ('_chunk_gc_cursor', '_observation_labels', '_terminal_satisfaction') else {})
     execution._polled_events = deque()
@@ -1015,7 +1027,7 @@ def test_whole_completion_can_share_original_pending_map_with_inline_chunk(schem
 
 
 def test_late_completion_after_actual_release_does_not_reenter_source_grants_or_worker():
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     execution._capture_round = None
     execution._pending_completions = {'original-work': {'released': True}}
     execution._seal_completed_source_window = lambda completion: pytest.fail(
@@ -1027,7 +1039,7 @@ def test_late_completion_after_actual_release_does_not_reenter_source_grants_or_
 
 
 def test_unknown_exit_retains_original_endpoints_and_control_service():
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     endpoint = object()
     execution._endpoints = {'original-allocation': endpoint}
     execution._channels = None
@@ -1261,11 +1273,11 @@ def test_terminal_stop_attempts_all_original_owners_without_inventing_completion
         lambda ex, endpoint, work, epoch: endpoint.send_business({'kind': 'request_work_frontier'}))
     if failed_kind == 'satisfy':
         failed_kind = 'request_work_frontier'
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     calls, held = [], []
     first, second = OSError('first send outcome unknown'), OSError('second send outcome unknown')
     execution._terminal = SimpleNamespace(publication_progress=lambda: ('last-work', 3))
-    execution._control_residency = SimpleNamespace(reserve_retained=held.append)
+    execution._control_residency = SimpleNamespace(finish_control_step=lambda:None, reserve_retained=held.append)
     execution._chunk_domains = {}
     execution._stopping, execution._state = False, 'running'
     execution._action = SimpleNamespace(action_id='action', context=SimpleNamespace(limits={'cancel_grace_s': 2}))
@@ -1323,7 +1335,7 @@ def test_terminal_stop_attempts_all_original_owners_without_inventing_completion
 
 @pytest.mark.parametrize('stopping,cancelled', [(True, False), (False, True)])
 def test_stopped_action_cannot_restart_waiting_fit_or_launch_a_new_phase(stopping, cancelled):
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     execution._stopping, execution._cancelled = stopping, cancelled
     execution._waiting_for_fit = True
     execution._fit = SimpleNamespace(ready=lambda *a, **k: pytest.fail('Stopped action cannot admit training'))
@@ -1334,7 +1346,7 @@ def test_stopped_action_cannot_restart_waiting_fit_or_launch_a_new_phase(stoppin
 
 
 def test_cancelled_pump_still_advances_terminal_release_receipts():
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     released = []
     execution._closed, execution._started, execution._cancelled = False, True, True
     execution._confirmed_rows = 5
@@ -1346,7 +1358,7 @@ def test_cancelled_pump_still_advances_terminal_release_receipts():
 
 
 def test_publication_drain_waits_for_actual_exit_after_other_cleanup_errors():
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     execution._publication_future = object()
     execution._completed_save = None
     execution._current_work_endpoints = lambda: {}
@@ -1379,7 +1391,7 @@ def test_publication_drain_waits_for_actual_exit_after_other_cleanup_errors():
 
 @pytest.mark.parametrize('changed', ['work_id', 'assignment_epoch', None])
 def test_terminal_stop_authority_cannot_cross_reused_worker_work(changed):
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     event = SimpleNamespace(allocation_id='allocation', boot_id='boot', attempt=2,
         fence='fence', plan_revision='revision', work_id='original-work', assignment_epoch=3)
     execution._terminal_stop_sources = {'allocation':
@@ -1390,7 +1402,7 @@ def test_terminal_stop_authority_cannot_cross_reused_worker_work(changed):
 
 
 def test_demand_proof_is_bounded_across_deep_shared_subgraphs():
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     # A deep chain of diamonds used to recurse exponentially before proving
     # the only actual terminal-satisfied edge, or hit Python's stack bound.
     edges = []
@@ -1419,7 +1431,7 @@ def test_close_retries_control_hold_after_physical_exit_without_restarting_clean
     from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
     from demiflow.execution.scheduler.control_budget import ControlBudget
 
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     execution._action = SimpleNamespace(action_id='original-action')
     execution._polled_events = deque()
     for field in _RETAINED_FIELDS:
@@ -1579,7 +1591,7 @@ def test_worker_failure_survives_model_stop_and_publication_cleanup():
     from demiflow.execution.contracts.dataflow_failures import failure_payload
     from demiflow.execution.contracts.control_errors import COOPERATIVE_FAILURE_STOP_REASON
 
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     execution._endpoints = {'allocation': object()}
     execution._scheduler = SimpleNamespace(leases={'allocation': object()})
     execution._publication_future, execution._completed_save = object(), None
@@ -1612,11 +1624,11 @@ def test_worker_failure_survives_model_stop_and_publication_cleanup():
 
 
 def _whole_driver(stages, exchanges=()):
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     execution._action = SimpleNamespace(action_id='action')
     execution._graph = SimpleNamespace(sources=())
     execution._node_metrics = {}
-    execution._control_residency = SimpleNamespace(reserve_retained=lambda value, **kwargs: None)
+    execution._control_residency = SimpleNamespace(finish_control_step=lambda:None, reserve_retained=lambda value, **kwargs: None)
     execution._physical = SimpleNamespace(stages=tuple(stages), splits=(),
         exchanges=tuple(exchanges), plan_revision=1, chunk_policies={}, native_call_schema=None)
     execution._restore_image = None
@@ -1650,7 +1662,7 @@ def _source_window_driver(authority, action):
     from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
     from demiflow.execution.scheduler.control_budget import ControlBudget
     scheduler, _, lease, work, binding = assigned(authority, action)
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     execution._observation_rows = 0
     execution._track_input_progress = False
     for field in _RETAINED_FIELDS:
@@ -1806,7 +1818,7 @@ def test_publication_keeps_frozen_ack_identities_until_original_commit_finishes(
             raise OSError('original-commit-unconfirmed')
         return image
 
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     execution._exchange = exchange
     execution._checkpoint = SimpleNamespace(commit=commit,
         sealed_source_window_usage=lambda cut_id: (), confirmed_source_window_usage=lambda image: ())
@@ -1817,7 +1829,7 @@ def test_publication_keeps_frozen_ack_identities_until_original_commit_finishes(
     execution._stopping = False
     execution._publication_ack_summaries = {}
     execution._publication_stopping = False
-    execution._control_residency = SimpleNamespace(reserve_retained=reserve)
+    execution._control_residency = SimpleNamespace(finish_control_step=lambda:None, reserve_retained=reserve)
     execution._checkpoint_frontiers = lambda: (4, {'downstream': 4})
     execution._publication_receipts = lambda: ()
     execution._fit = execution._durable_residency = execution._terminal_satisfaction = None
@@ -2104,7 +2116,7 @@ def test_capture_registers_actual_completed_owner_only_at_local_admission():
 
 
 def test_stop_broadcasts_before_waiting_and_keeps_original_first_failure():
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     calls = []
     primary = OSError('first-stop-failed')
 
@@ -2173,7 +2185,7 @@ def test_completed_saver_retains_real_workspace_until_thread_exit_and_adoption()
     budget = ControlBudget(capacity_bytes=4096, completion_bytes=1024)
     hold = budget.acquire(('completed-save', 1), 1024)
     future, ready, exit_saver, adopted, polling = Future(), Event(), Event(), Event(), Event()
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     execution._control_residency = SimpleNamespace(_auxiliary={id(hold): hold})
     saved = []
     capture = SimpleNamespace(completed_saved=lambda key, value: saved.append((key, value)))
@@ -2226,7 +2238,7 @@ def test_completed_saver_retains_real_workspace_until_thread_exit_and_adoption()
 def test_completed_saver_preserves_failure_if_workspace_retirement_also_fails():
     from concurrent.futures import Future
     from threading import Thread
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     original = OSError('original-save-failed')
     future = Future()
     future.set_exception(original)
@@ -2262,7 +2274,7 @@ def test_source_probe_uses_remaining_preparation_deadline_and_refuses_late_proof
         return (), {'source': 'actual-domain'}
 
     monkeypatch.setattr(configuration, 'source_access_domains', probe)
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     execution._preparation_deadline = 100.1
     execution._bounds = SimpleNamespace(timeout_ms=10000)
     execution._policy = SimpleNamespace(control_timeout_ms=10000)
@@ -2411,7 +2423,7 @@ def test_training_value_inputs_require_whole_work_or_entire_acknowledged_domain(
 
 def test_result_uses_its_original_sealed_sink_and_keeps_historical_identity(monkeypatch):
     from demiflow.execution.outputs import sinks
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     execution._request = SimpleNamespace(kind='collect')
     execution._sinks, execution._services = {}, object()
     prepared = []
@@ -2599,7 +2611,7 @@ def test_sdk_prepare_keeps_noquota_routing_and_rejects_undeclared_policy(tmp_pat
 
 @pytest.mark.parametrize('writer_still_running', [False, True])
 def test_cancel_reconciles_only_exited_driver_cut_and_stops_remaining_owners(writer_still_running):
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     execution._cancelled = execution._closed = False
     execution._state = 'running'
     execution._cut = object()
@@ -2746,7 +2758,7 @@ def test_original_driver_source_saver_binds_live_w_and_keeps_same_store(tmp_path
     from test_module_11_source_completion import original_source_bodies
     from test_checkpoint_capture_registration import _amounts
     with original_source_bodies(tmp_path) as (done, args, chunks, producer, parent, service):
-        execution = object.__new__(driver.DataflowExecution)
+        execution = driver_double()
         execution._completed_save = execution._publication_future = None
         execution._cancelled = execution._publication_stopping = False
         execution._physical, execution._bounds = args['physical'], args['bounds']
@@ -2883,7 +2895,7 @@ def test_public_actions_reuse_one_run_source_window_across_real_captures(tmp_pat
 @pytest.mark.parametrize('failure', [None, 'run', 'action'])
 def test_source_recovery_checks_original_run_and_selected_prefix_in_owner_order(has_image, failure):
     image, calls = object() if has_image else None, []
-    ex = object.__new__(driver.DataflowExecution)
+    ex = driver_double()
     ex._restore_image = image
     def run():
         calls.append('run')
@@ -2949,7 +2961,7 @@ def test_original_admitted_deployment_is_passed_explicitly_to_resource_assembly(
 @pytest.mark.parametrize('checkpoint_due', [False, True])
 def test_pump_resolves_consumed_progress_and_cut_before_any_work_dispatch(monkeypatch, checkpoint_due):
     from demiflow.execution.action_driver import chunk_domains
-    ex = driver.DataflowExecution.__new__(driver.DataflowExecution)
+    ex = driver_double()
     calls = []
     ex._closed = ex._cancelled = ex._waiting_for_fit = ex._stopping = False
     ex._started = True
@@ -2996,7 +3008,7 @@ def test_deferred_cleanup_failure_cannot_skip_other_original_exit_owners(monkeyp
             return True
     monkeypatch.setattr(threading, 'Thread', Deferred)
     monkeypatch.setattr(thread, 'live_thread_units', lambda provider: [object()])
-    ex = driver.DataflowExecution.__new__(driver.DataflowExecution)
+    ex = driver_double()
     ex._policy = SimpleNamespace(provider='local', worker_mode='thread')
     ex._services = SimpleNamespace(resources=SimpleNamespace(provider=object()))
     ex._action = SimpleNamespace(context=SimpleNamespace(
@@ -3038,7 +3050,7 @@ def test_deferred_cleanup_failure_cannot_skip_other_original_exit_owners(monkeyp
 
 def test_completed_custody_cleanup_visits_all_roots_and_retains_failed_original_owner():
     from test_runtime_v3_c import make
-    ex = driver.DataflowExecution.__new__(driver.DataflowExecution)
+    ex = driver_double()
     first, second = make('ArtifactRef'), make('ArtifactRef', digest='b' * 64, key='other')
     calls = []
     failure = OSError('original completion root is still owned')
@@ -3059,7 +3071,7 @@ def test_completed_custody_cleanup_visits_all_roots_and_retains_failed_original_
 
 
 def test_cleanup_control_errors_preserve_primary_without_skipping_received_siblings():
-    ex = driver.DataflowExecution.__new__(driver.DataflowExecution)
+    ex = driver_double()
     events = [SimpleNamespace(kind='progress', work_id=str(i)) for i in range(3)]
     ex._polled_events, ex._control_residency = deque(events), None
     calls = []
@@ -3135,7 +3147,7 @@ def test_public_control_wait_rotates_original_endpoints_without_poll_or_private_
         def __init__(self, name): self.name = name
         def wait_control(self, *, deadline_ms): calls.append((self.name, deadline_ms))
         def __getattr__(self, name): pytest.fail('Driver read private carrier field ' + name)
-    ex = object.__new__(driver.DataflowExecution)
+    ex = driver_double()
     ex._services = SimpleNamespace(journal_service=SimpleNamespace(reply_waitable=lambda: None))
     ex._endpoints = {key: PublicEndpoint(key) for key in ('first', 'second')}
     ex._wait_endpoint_index = 0
@@ -3144,7 +3156,7 @@ def test_public_control_wait_rotates_original_endpoints_without_poll_or_private_
 
 
 def test_receive_retirement_failure_keeps_parent_services_and_independent_retry():
-    ex = object.__new__(driver.DataflowExecution)
+    ex = driver_double()
     ex._terminal = ex._channels = None
     calls = []
     failure = OSError('original receive hold still owned')
@@ -3399,7 +3411,7 @@ def test_driver_renewal_uses_actual_08_socket_and_09_applied_receipt(monkeypatch
             send_message(right, response)
         except BaseException as error: failures.append(error)
     thread = threading.Thread(target=serve); thread.start()
-    ex = object.__new__(driver.DataflowExecution)
+    ex = driver_double()
     ex._cancelled = False; ex._began_at = time.monotonic()
     ex._policy = SimpleNamespace(control_timeout_ms=400); ex._bounds = SimpleNamespace(timeout_ms=5000)
     ex._scheduler = SimpleNamespace(leases={lease.allocation_id: lease})
@@ -3468,7 +3480,7 @@ def test_dispatch_refuses_missing_completion_proof_before_restore_or_business_io
 
 def test_terminal_proof_failure_still_stops_all_independent_admission_owners(monkeypatch):
     from demiflow.execution.action_driver import chunk_domains
-    ex = object.__new__(driver.DataflowExecution)
+    ex = driver_double()
     ex._stopping = False; ex._state = 'running'; ex._terminal_satisfaction = None
     ex._terminal = SimpleNamespace(publication_progress=lambda: None)
     ex._chunk_domains = {'original': {}}; ex._limit = ex._terminal_seen = 1
@@ -3609,13 +3621,13 @@ def _restore_index_case():
         schema='demiflow.dataflow_recovery_image.v5',completed_work=dict(previous.completed_work),
         resume_work_ids=(work.work_id,),material_roots=previous.material_roots,evidence_refs=(),chunk_frontiers={})
     coordinator,_=bare(physical,store);coordinator._last_image=image;coordinator._last_image_origin=('original-ack',1)
-    ex=object.__new__(driver.DataflowExecution)
+    ex=driver_double()
     ex._restore_image=image;ex._restore_indexes={};ex._work_restore_refs={};ex._restored_window_frontiers={}
     ex._physical=physical;ex._bounds=physical.bounds;ex._checkpoint=coordinator;ex._store=store
     ex._policy=physical.policy
     ex._action=coordinator._action;ex._action.context.attempt=1;ex._endpoints={}
     calls=[]
-    ex._control_residency=SimpleNamespace(reserve_retained=lambda *a,**kw:calls.append('reserve'))
+    ex._control_residency=SimpleNamespace(finish_control_step=lambda:None, reserve_retained=lambda *a,**kw:calls.append('reserve'))
     store.retain_closure=lambda ref,**kw:(calls.append(('retain',ref,kw)) or SimpleNamespace(present=True,charged_bytes=0))
     store.release_closure=lambda ref,**kw:(calls.append(('release',ref,kw)) or SimpleNamespace(present=None,charged_bytes=0))
     return ex,work,calls
@@ -3715,7 +3727,7 @@ def _local_limit_report_case():
         _physical=SimpleNamespace(plan_revision=1,exchanges=(spec,)),
         _graph=SimpleNamespace(nodes=(SimpleNamespace(occurrence_id=occ,kernel=SimpleNamespace(kind='LimitOp',configuration={'limit':1})),),edges=(edge,)),
         _phase_work_assignments={work.work_id:('allocation','boot',1)},_work_satisfactions={},
-        _control_residency=SimpleNamespace(reserve_retained=lambda *a,**kw:None),_run_id=lambda:'run',
+        _control_residency=SimpleNamespace(finish_control_step=lambda:None, reserve_retained=lambda *a,**kw:None),_run_id=lambda:'run',
         _exchange=SimpleNamespace(record_input_satisfied=lambda e,p:satisfied.add((e,p)),close_satisfied_outputs=close),
         _by_partition={},_idle=set())
     event=SimpleNamespace(payload=facts,work_id=work.work_id,allocation_id='allocation',boot_id='boot',assignment_epoch=1)
@@ -3754,7 +3766,7 @@ def test_local_limit_refuses_unproven_or_changed_authorization(fault):
 
 
 def test_chunk_stop_finishes_only_the_original_nonresumed_ack():
-    ex=object.__new__(driver.DataflowExecution);ex._chunk_domains={'domain':{}}
+    ex=driver_double();ex._chunk_domains={'domain':{}}
     ex._publication_stopping=False;ex._stopping=True;ex._publication_resumed=False
     image=object();seen=[];ex._set_result=seen.append
     ex._advance_after_publication(image)
@@ -3768,7 +3780,7 @@ def test_memory_metadata_pressure_keeps_original_w_until_real_checkpoint():
     from demiflow.execution.action_driver.chunk_domains import _retire_confirmed_memory
     ex,state,calls,append=_memory_retirement_case();work,item=append(0)
     def refuse(*args,**kwargs):raise DataflowError('BUDGET_EXCEEDED','original metadata full')
-    ex._control_residency=SimpleNamespace(reserve_retained=refuse)
+    ex._control_residency=SimpleNamespace(finish_control_step=lambda:None, reserve_retained=refuse)
     _retire_confirmed_memory(ex,work.chunk.domain_id)
     assert state['released_position']==(0,0) and work.work_id in ex._works
     assert calls[-1]==('checkpoint',None) and not state['memory_retirements']
@@ -3886,7 +3898,7 @@ def test_start_gates_native_continuation_even_without_kernel_images(monkeypatch,
     image = None if image_kind == 'none' else SimpleNamespace(
         schema=contracts.RECOVERY_IMAGE_SCHEMA, cut=SimpleNamespace(final=image_kind == 'final'),
         confirmed_sinks=('result',) if image_kind == 'final' else (), contributions=())
-    execution = object.__new__(driver.DataflowExecution)
+    execution = driver_double()
     execution._prepared, execution._started = True, False
     execution._confirmed_readonly = False
     execution._closed = execution._cancelled = False
@@ -4020,7 +4032,7 @@ def test_fixed_finite_input_registers_before_start_and_acks_original_delivery_on
             binding_snapshot=lambda:binding,execution_view=lambda:view,
             validate_execution_view=lambda original: None if original is view else pytest.fail('changed view'),
             validate_event_identity=lambda event: None)
-        execution = object.__new__(driver.DataflowExecution)
+        execution = driver_double()
         execution._exchange, execution._by_partition = exchange, {'c0':endpoint}
         execution._works={work.work_id:work}
         endpoint.logical_worker_identity=(binding.worker_identity,(work.work_id,1))

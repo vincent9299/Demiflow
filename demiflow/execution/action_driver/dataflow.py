@@ -302,6 +302,7 @@ class DataflowExecution:
         self._last_released_work = {}
         self._awaiting_release_image = None
         self._lease_by_operation: dict[str, WorkerLease] = {}
+        self._worker_renewals = {}
         self._whole_pending = {}
         self._terminal_stop_progress = {}
         self._terminal_satisfaction = None
@@ -907,9 +908,9 @@ class DataflowExecution:
                       if endpoint.logical_worker_identity[1] is not None)
         from demiflow.execution.worker.checkpoint_budget import checkpoint_work_windows
         physical = self._physical
-        windows = (checkpoint_work_windows(self._graph, physical.stages, exchanges=physical.exchanges,
-            sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=physical.bounds)
-            if physical.checkpoint_storage_bytes is not None else None)
+        windows = checkpoint_work_windows(self._graph, physical.stages, exchanges=physical.exchanges,
+            sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=physical.bounds,
+            chunk_policies=physical.chunk_policies)
         from ..worker.checkpoint_budget import checkpoint_capture_cohort
         cohort = checkpoint_capture_cohort(self._graph, physical, self._phase_capture_cohort)
         self._exchange.bind_admission(physical, self._graph, works,
@@ -1048,7 +1049,7 @@ class DataflowExecution:
                 raw = encode_chunk_restore(contribution, frontier, work=work, bounds=self._bounds)
                 restore_ref = self._store.put(iter((raw,)), max_bytes=self._bounds.max_control_bytes, media_type=MEDIA)
             elif contribution is not None:
-                if contribution.local_boundary_ref is not None and self._physical.checkpoint_storage_bytes is not None:
+                if contribution.local_boundary_ref is not None:
                     prefix = self._checkpoint.confirmed_prefix(self._restore_image, work.work_id)
                     from ..worker.checkpoint_budget import checkpoint_work_windows
                     physical = self._physical
@@ -2225,6 +2226,7 @@ class DataflowExecution:
             # Drain progress must not poll its already removed connector unit.
             # Remove it only after both original retirement owners confirm.
             del self._endpoints[allocation_id]
+            self._worker_renewals.pop(allocation_id, None)
             self._active_worker_allocations.discard(allocation_id)
             self._current_worker_observations.pop(allocation_id, None)
         from .restore_index import release_unused
@@ -2693,19 +2695,35 @@ class DataflowExecution:
             try:
                 if lease.expires_at_ms <= now:
                     raise DataflowError('FENCED', 'Worker authorization expired before driver renewal')
-                remaining = int((self._began_at + self._bounds.timeout_ms / 1000 - time.monotonic()) * 1000)
-                deadline_ms = min(remaining, self._policy.control_timeout_ms, lease.expires_at_ms - now)
+                pending = self._worker_renewals.get(allocation_id)
+                if pending is None:
+                    until = min(self._began_at + self._bounds.timeout_ms / 1000,
+                        time.monotonic() + min(self._policy.control_timeout_ms,
+                            lease.expires_at_ms - now) / 1000)
+                    renewed = replace(lease, expires_at_ms=now + ttl)
+                    self._worker_renewals[allocation_id] = renewed, until
+                else:
+                    renewed, until = pending
+                deadline_ms = int((until - time.monotonic()) * 1000)
                 if deadline_ms <= 0:
                     raise DataflowError('DEADLINE_EXCEEDED', 'No original time remains for worker renewal')
-                renewed = replace(lease, expires_at_ms=now + ttl)
                 endpoint = self._endpoints[allocation_id]
-                endpoint.renew_lease(renewed, deadline_ms=deadline_ms)
+                try:
+                    endpoint.renew_lease(renewed, deadline_ms=deadline_ms)
+                except DataflowError as pending_error:
+                    if pending_error.code != 'CAPACITY_PENDING' or not pending_error.retryable:
+                        raise
+                    #08 retains the same operation/future. Return to the
+                    #original event loop so queued ACKs/results can release
+                    #receive memory; no lease, target or deadline advances.
+                    continue
                 # Only the original worker's applied reply permits local
                 # authority to advance. A partial local update is still owned
                 # by this boot, even when the remote success is already known.
                 self._services.journal_service.renew_worker(renewed)
                 endpoint.update_lease(renewed)
                 self._scheduler.leases[allocation_id] = renewed
+                self._worker_renewals.pop(allocation_id)
             except BaseException as error:
                 self._failure = error
                 from ..contracts.control_errors import COOPERATIVE_FAILURE_STOP_REASON
@@ -4374,8 +4392,13 @@ class DataflowExecution:
                 event.allocation_id, event.boot_id, event.assignment_epoch)
                 or event.work_id != work.work_id or event.payload['partition_id'] != work.partition_id):
             raise DataflowError('FENCED', 'Checkpoint pressure differs from its original work')
-        if self._physical.checkpoint_storage_bytes is None:
-            raise DataflowError('INVALID_CONTRACT', 'Checkpoint pressure requires a sealed hard window and P')
+        from ..worker.checkpoint_budget import checkpoint_work_windows
+        physical = self._physical
+        windows = checkpoint_work_windows(self._graph, physical.stages, exchanges=physical.exchanges,
+            sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=physical.bounds,
+            chunk_policies=physical.chunk_policies)
+        if windows is None or work.stage_id not in windows:
+            raise DataflowError('INVALID_CONTRACT', 'Checkpoint pressure requires its original proved work window')
         previous = self._checkpoint_pressure_sequences.get(event.work_id)
         sequence = event.payload['sequence']
         if previous is not None and previous[0] == event.assignment_epoch and sequence <= previous[1]:
