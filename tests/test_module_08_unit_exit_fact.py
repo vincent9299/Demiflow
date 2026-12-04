@@ -47,7 +47,7 @@ def test_original_resource_fact_and_actual_sender_recovery_agree(original,count,
     with pytest.raises(ResourceError):state.record_unit_exit_verification(SCOPE,'a',dict(expected,member_digest='e'*64),bounds=service._bounds)
 
 
-@pytest.mark.parametrize('budget_bytes',[16<<20,64<<20])
+@pytest.mark.parametrize('budget_bytes',[16<<20,64<<20,None])
 def test_recovery_entry_rechecks_closed_scope_unit_before_releasing_sender(original,budget_bytes):
     import os,subprocess,sys,time,uuid
     from demiflow.resources.process_unit import ManagedProcessUnit,_save,process_identity
@@ -72,11 +72,17 @@ def test_recovery_entry_rechecks_closed_scope_unit_before_releasing_sender(origi
             db.execute('ALTER TABLE resource_scopes ADD COLUMN '+column+' DEFAULT '+default)
         db.execute("UPDATE resource_scopes SET state='CLOSED'")
         db.execute("UPDATE runtime_sources SET document=json_set(document,'$.coverage','legacy_unknown') WHERE action_id=?",(facts.coverage_key('a'),))
-    bounds=replace(service._bounds,max_resident_bytes=budget_bytes,max_open_files=32)
+    bounds=replace(service._bounds,max_resident_bytes=budget_bytes or 32<<20,max_open_files=32)
     store=RunArtifactStore(root=journal.directory/'recovery-files',store_id='recovery',journal=None,bounds=bounds)
-    budget=ControlBudget(capacity_bytes=budget_bytes,completion_bytes=1<<20)
+    if budget_bytes is None:
+        from demiflow.execution.scheduler.driver_control import control_base_capacity,prepare_control_budget
+        budget=prepare_control_budget(None,capacity_bytes=control_base_capacity(bounds),
+            raw_window_bytes=0,operation_bytes=0)
+        assert budget.available()<4<<20  # The former arbitrary4MiB floor failed here.
+    else:
+        budget=ControlBudget(capacity_bytes=budget_bytes,completion_bytes=1<<20)
     account=lambda n:budget.acquire(('recovery',uuid.uuid4().hex),n)
-    kwargs=dict(file_slots=store.file_slots,control_memory=account,max_bytes=budget_bytes)
+    kwargs=dict(file_slots=store.file_slots,control_memory=account,max_bytes=budget.available())
     try:
         with pytest.raises(ResourceError) as error:
             recover_execution_resources(journal,journal.recovery_identity(),'next',deadline=time.monotonic()+5,**kwargs)

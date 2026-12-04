@@ -198,6 +198,9 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
             collector = _OriginalCollectorProbe(descriptor, store.reclamation_binding)
     verified = []
     for host in hosts:
+        from .browser_capability import observe_browser_network
+        host = replace(host, browser_network=observe_browser_network(host, store=store,
+            bounds=bounds, deadline=deadline, provider=provider))
         if host.provider == 'ray_core':
             from .domain_probe import invoke_probe, request
             observed = invoke_probe(host, request('runtime', {}, bounds), store=store,
@@ -710,6 +713,12 @@ def resolve_data_location(ref: "ArtifactRef", *, host: "HostDescriptor", store: 
         raise DataflowError("UNKNOWN_EFFECT", "durable artifact is not readable on this host")
     return DataLocation(domain=store.store_id, temporary_locator=temporary_locator, durable_ref=ref)
 
+
+
+def instance_control_requirements(graph, stages, *, bounds):
+    """Project08's actual physical lifecycle costs without probing a host."""
+    from .instance_control import instance_control_requirements as project
+    return project(graph, stages, bounds=bounds)
 
 
 def control_carrier_requirements(execution, *, bounds):

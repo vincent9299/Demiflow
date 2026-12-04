@@ -364,6 +364,8 @@ class ThreadHostEndpoint(_EndpointBase):
         validate_transport_business_command(command, bounds=self._services.bounds)
         if command.get('kind') == 'receipt':
             self.preflight_receipt(command)
+        prior_unknown = self._activity_send_unknown
+        self._activity_send_unknown = True
         if command.get('kind') == 'assign_work':
             # The host control thread carries the original allocation context.
             if self._pending_work_send is None:
@@ -372,6 +374,10 @@ class ThreadHostEndpoint(_EndpointBase):
         else:
             host.receive(command)
         self._activity_generation = command.get('activity_generation', getattr(self, '_activity_generation', 0))
+        published = command.get('kind') == 'assign_work' or 'activity_generation' in command
+        if published:
+            self._sent_activity_generation = self._activity_generation
+        self._activity_send_unknown = prior_unknown and not published
 
     def poll(self, *, max_events, deadline_ms):
         if self._pending_work_send is not None:

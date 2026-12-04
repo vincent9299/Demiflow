@@ -7,6 +7,7 @@ from functools import wraps
 from threading import RLock
 
 from ..contracts.dataflow_errors import DataflowError
+from .instance_control import OWNER_BYTES, MEMBER_BYTES
 
 
 def _synchronized(method):
@@ -31,13 +32,22 @@ class ProcessOwner:
     poll_retired removes only physically closed, durably retired members.
     close attempts every independent member and retains all unknown results.
     """
-    def __init__(self, *, assignment, constants, journal, check_stop, file_slots, control_memory):
+    def __init__(self, *, assignment, constants, journal, check_stop, file_slots, control_memory, graph=None):
         self.assignment, self.constants, self.journal = assignment, constants, journal
         self.check_stop, self.file_slots, self.control_memory = check_stop, file_slots, control_memory
         self._lock = RLock()
         self._members = {}
         self._member_holds = {}
-        self._instance_hold = control_memory(4096, owner='physical-process-owner')
+        self._launch_slots = {}
+        self._limits = None
+        if graph is not None:
+            from .instance_control import lifecycle_limits
+            self._limits = lifecycle_limits(graph, assignment.stages, bounds=assignment.bounds)
+            if self._limits is None:
+                raise DataflowError('UNSUPPORTED_CAPABILITY', 'Original instance child inventory is unknown')
+        elif getattr(assignment, 'physical_binding', None) is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Composed instance processes require the original sealed graph')
+        self._instance_hold = control_memory(OWNER_BYTES, owner='physical-process-owner')
         self._instance_hold.__enter__()
         self._work = None
         self._closing = False
@@ -79,7 +89,12 @@ class ProcessOwner:
         self.poll_retired()
         if len(self._members) >= self.assignment.bounds.max_pending_events:
             raise DataflowError('CAPACITY_PENDING', 'Original physical child inventory is full', retryable=True)
-        held = self.control_memory(8192, owner='physical-process-member')
+        if self._limits is not None:
+            count = sum(item['count'] for item in self._limits.get(port.occurrence, ()))
+            used = sum(control._occurrence == port.occurrence for control in self._members.values())
+            if used >= count:
+                raise DataflowError('CAPACITY_PENDING', 'Original sealed child lifecycle inventory is full', retryable=True)
+        held = self.control_memory(MEMBER_BYTES, owner='physical-process-member')
         held.__enter__()
         try:
             control = _OwnedProcessControl(constants=self.constants, occurrence_id=port.occurrence,
@@ -93,6 +108,28 @@ class ProcessOwner:
         self._members[control._intent] = control
         self._member_holds[control._intent] = held
         return control
+
+    @_synchronized
+    def admit_launch(self, control, *, limit, inherited_files):
+        """Match this exact child to10's sealed lifecycle before physical IO."""
+        if self._members.get(control._intent) is not control:
+            raise DataflowError('FENCED', 'Child launch lost its original physical controller')
+        if self._limits is None:  # Historical uncomposed local controller.
+            return
+        prior = self._launch_slots.get(control._intent)
+        if prior is not None:
+            if prior[2:] != (limit, inherited_files):
+                raise DataflowError('FENCED', 'Child retry changed its original IPC declaration')
+            return
+        declarations = self._limits.get(control._occurrence, ())
+        candidates = sorted(enumerate(declarations), key=lambda pair: (
+            pair[1]['ipc_limit'], pair[1]['inherited_files']))
+        for index, item in candidates:
+            used = sum(value[:2] == (control._occurrence, index) for value in self._launch_slots.values())
+            if used < item['count'] and limit <= item['ipc_limit'] and inherited_files <= item['inherited_files']:
+                self._launch_slots[control._intent] = (control._occurrence, index, limit, inherited_files)
+                return
+        raise DataflowError('BUDGET_EXCEEDED', 'Child launch exceeds the original sealed IPC inventory')
 
     @_synchronized
     def poll_retired(self):
@@ -109,11 +146,12 @@ class ProcessOwner:
             if process is not None and process._closed and process._retired and not borrowed:
                 retired.append(key)
             elif (process is None and not control._intent_recorded
-                  and (self._work is None or control._process_binding is not self._work.binding)):
+                  and (not borrowed or self._work is None or control._process_binding is not self._work.binding)):
                 control._started = True
                 retired.append(key)
         for key in retired:
             del self._members[key]
+            self._launch_slots.pop(key, None)
             self._member_holds.pop(key).__exit__(None, None, None)
         return len(retired)
 
@@ -150,18 +188,30 @@ class _WorkProcesses:
     def __init__(self, owner, binding, occurrences):
         self.owner, self.binding, self.occurrences = owner, binding, occurrences
         self._ports = {}
+        self._next_port = 0
 
     @_synchronized
     def operator(self, occurrence_id):
-        """Return an occurrence port borrowing the same physical process owner."""
+        """Borrow one child lifecycle of an occurrence on this physical owner.
+
+        Multiple children of one operator require distinct intents (for
+        example its HTTP sender and isolated browser). Retry the returned
+        port to retain one lifecycle; another borrow is a distinct child.
+        """
         self.owner._check(self.binding)
         if occurrence_id not in self.occurrences:
             raise DataflowError('FENCED', 'Process occurrence is outside its original work')
-        if occurrence_id not in self._ports:
-            if len(self._ports) >= self.owner.assignment.bounds.max_pending_events:
-                raise DataflowError('CAPACITY_PENDING', 'Original work process port window is full', retryable=True)
-            self._ports[occurrence_id] = _ProcessPort(self.owner, self.binding, occurrence_id)
-        return self._ports[occurrence_id]
+        self._ports = {key: port for key, port in self._ports.items() if not port._released}
+        if len(self._ports) >= self.owner.assignment.bounds.max_pending_events:
+            raise DataflowError('CAPACITY_PENDING', 'Original work process port window is full', retryable=True)
+        if self.owner._limits is not None:
+            count = sum(item['count'] for item in self.owner._limits.get(occurrence_id, ()))
+            if sum(port.occurrence == occurrence_id for port in self._ports.values()) >= count:
+                raise DataflowError('CAPACITY_PENDING', 'Original sealed child borrow inventory is full', retryable=True)
+        self._next_port += 1
+        port = _ProcessPort(self.owner, self.binding, occurrence_id)
+        self._ports[self._next_port] = port
+        return port
 
 
 class _ProcessPort:
@@ -213,7 +263,10 @@ class _ProcessPort:
 
     async def close(self, process, *, shutdown_timeout_s):
         if self._control is None:
-            raise DataflowError('FENCED', 'Work port does not own this original child')
+            if process is not None:
+                raise DataflowError('FENCED', 'Work port does not own this original child')
+            self._released = True  # Cancellation before any controller/intent exists.
+            return
         await self._control.close(process, shutdown_timeout_s=shutdown_timeout_s)
         self._released = True
         self.owner.poll_retired()

@@ -401,10 +401,14 @@ def recover_execution_resources(journal, configuration, fence, *, preserve_jobs=
     # raw columns are clipped by this same admission, never after json.loads.
     from dataclasses import replace
     from demiflow.resources.contracts import MAX_DOCUMENT_BYTES
-    document_bytes = min(MAX_DOCUMENT_BYTES, max_bytes // 512)
-    if document_bytes < 8192:
+    # Evidence readers retain up to8KiB independently of SQL page sizing.
+    # Reserve their fixed peak first, then select one finite metadata page.
+    # Small lawful runs need not reserve a hypothetical8KiB SQL document.
+    evidence_peak = 32 * 8192
+    document_bytes = min(MAX_DOCUMENT_BYTES, (max_bytes - evidence_peak) // 512)
+    if document_bytes < 1024:
         raise ResourceError('QUOTA_EXCEEDED', 'Original recovery account cannot contain its bounded census')
-    peak = 384 * document_bytes
+    peak = evidence_peak + 384 * document_bytes
     held = control_memory(peak)
     if held is None:
         raise ResourceError('QUOTA_EXCEEDED', 'Original recovery control credit is unavailable')

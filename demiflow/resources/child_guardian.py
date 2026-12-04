@@ -79,6 +79,16 @@ def main(raw, control_fd):
 
     if not parent_alive() or stopping[0]:
         return 1
+    network = None
+    if declaration.get('network_policy') is not None:
+        from .network_isolation import POLICY, enter_isolation, validate_inherited_files
+        if declaration['network_policy'] != POLICY:
+            raise RuntimeError('Unsupported original child network policy')
+        validate_inherited_files((*unit, *declaration['resource_fds'], 0, 1))
+        network = enter_isolation()
+        # Changing credentials/user namespaces may clear parent-death signal.
+        if libc.prctl(1, signal.SIGTERM, 0, 0, 0):
+            raise RuntimeError('Isolated guardian lost parent-death supervision')
     gate_read, gate_write = os.pipe()
     child = None
     gate_opened = False
@@ -105,6 +115,8 @@ def main(raw, control_fd):
         physical = dict(parent=parent, guardian=process_identity(os.getpid()),
                         command=process_identity(pid), unit=declaration['unit'])
         _save(directory / 'physical.json', physical)
+        if network is not None:
+            _save(directory / 'network.json', dict(physical=physical, observation=network))
         send(control, dict(kind='born', **physical))
         while not stopping[0] and parent_alive() and child.poll() is None:
             if time.monotonic() >= declaration['startup_deadline'] and not gate_opened:

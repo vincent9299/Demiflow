@@ -106,6 +106,11 @@ def execute_probe(request, *, root, store_id, host_id, deadline, limits=None):
                     raise DataflowError('INVALID_CONTRACT', 'Runtime probe accepts no claimed revision')
                 from ..seal.program_identity import platform_identity
                 result = dict(runtime_revision=platform_identity())
+            elif kind == 'browser_network':
+                if type(payload) is not dict or payload:
+                    raise DataflowError('INVALID_CONTRACT', 'Browser probe accepts no claimed capability')
+                from .browser_capability import probe_browser_network
+                result = dict(browser_network=probe_browser_network(store=store, bounds=bounds, deadline=deadline))
             elif kind == 'shared_memory':
                 if type(payload) is not dict or payload:
                     raise DataflowError('INVALID_CONTRACT', 'Host shared-memory probe accepts no declarations')

@@ -180,6 +180,8 @@ class _EndpointBase:
         self._business_batch = None
         self._business_bytes = 0
         self._activity_generation = 0
+        self._sent_activity_generation = 0
+        self._activity_send_unknown = False
         self._work_binding = None
         self._work_dispatch = None
         self._last_released_work = None
@@ -373,9 +375,11 @@ class _EndpointBase:
     def execution_view(self):
         """Return a frozen view valid only while this exact endpoint state remains."""
         from .endpoint_views import EndpointExecutionView
-        original = (self._lease, self._assignment, self._activated)
+        if self._activity_send_unknown:
+            raise DataflowError('UNKNOWN_EFFECT', 'Original activity send has no observed transport completion')
+        original = (self._lease, self._assignment, self._activated, self._sent_activity_generation)
         result = EndpointExecutionView(self.binding_snapshot(), *original)
-        if original != (self._lease, self._assignment, self._activated):
+        if original != (self._lease, self._assignment, self._activated, self._sent_activity_generation):
             raise DataflowError('FENCED', 'Endpoint execution changed during observation')
         return result
 
@@ -485,6 +489,9 @@ class _EndpointBase:
             self._frame_admission.drained(0)
         from .physical_binding import retire_binding
         retire_binding(self)
+        from .capture_route import retire as retire_capture
+        for capture_id in tuple(self._capture_confirmations):
+            retire_capture(self, capture_id)
         self._receive_buffers_retired=True
 
     def _build_launch(self, assignment: "WorkerAssignment", *, deadline) -> tuple[dict, dict, dict]:
@@ -844,7 +851,22 @@ class _EndpointBase:
         # original execution failure/recovery path owns that outcome.
         self._business_batch = []
         self._business_bytes = 0
-        self._send_business_frames(pending, batch=True)
+        self._send_observed_frames(pending, batch=True)
+
+    def _send_observed_frames(self, frames, *, batch):
+        """Publish only an actually submitted activity generation in passive views."""
+        prior_unknown = self._activity_send_unknown
+        self._activity_send_unknown = True
+        self._send_business_frames(frames, batch=batch)
+        published = False
+        for command, _ in frames:
+            if command.get('kind') == 'assign_work':
+                self._sent_activity_generation = self._activity_generation
+                published = True
+            elif 'activity_generation' in command:
+                self._sent_activity_generation = command['activity_generation']
+                published = True
+        self._activity_send_unknown = prior_unknown and not published
 
     def _activity_command(self, command):
         # This is a live, per-boot control watermark, never a data identity or
@@ -936,7 +958,7 @@ class _EndpointBase:
                else document({"type": "dataflow_command", "command": command}))
         if getattr(self, '_business_batch', None) is None:
             self._activity_generation = command.get('activity_generation', getattr(self, '_activity_generation', 0))
-            self._send_business_frames(((command, raw),), batch=False)
+            self._send_observed_frames(((command, raw),), batch=False)
             return
         size = len(raw) + 4
         if (self._business_batch and self._business_bytes + size > _MAX_CONTROL_BYTES
@@ -1103,7 +1125,7 @@ class _EndpointBase:
         await_installed(self, value.capture_id)
 
     def adopt_checkpoint_gap(self, command, *, deadline_ms):
-        """Confirm adoption on the original business handle, including after work switch."""
+        """Return the original authenticated adoption event; exact retries replay it."""
         from .capture_route import adopt
         return adopt(self, command, deadline_ms=deadline_ms)
 
@@ -1171,7 +1193,8 @@ class _EndpointBase:
         self._checkpoint_captures.pop(payload['capture_id'], None)
         self._checkpoint_capture_sizes.pop(payload['capture_id'], None)
         self._checkpoint_capture_releases.pop(payload['capture_id'], None)
-        self._capture_confirmations.pop(payload['capture_id'], None)
+        from .capture_route import retire
+        retire(self, payload['capture_id'])
 
     def acknowledge_completed_capture(self, event, *, completion_ref):
         """Retire unused capture routing after 13 authenticates natural completion."""
@@ -1186,7 +1209,8 @@ class _EndpointBase:
         self._checkpoint_captures.pop(payload['capture_id'], None)
         self._checkpoint_capture_sizes.pop(payload['capture_id'], None)
         self._checkpoint_capture_releases.pop(payload['capture_id'], None)
-        self._capture_confirmations.pop(payload['capture_id'], None)
+        from .capture_route import retire
+        retire(self, payload['capture_id'])
 
     def request_checkpoint_storage(self, command):
         """Route original pause/resume; neither command is a quiescence proof."""

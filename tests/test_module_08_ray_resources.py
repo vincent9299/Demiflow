@@ -172,6 +172,10 @@ def test_physical_probe_timeout_keeps_original_future_fd_and_control_hold(actor,
     assert pending['future'] is not None
     assert connector.probe_control.usage()['control'] > 0
     assert connector.probe_store.open_file_slots == 8
+    accounts = connector._probe_accounts
+    connector.bind_probe_accounts(file_slots=accounts.file_slots,
+        control_memory=accounts.control_memory, max_bytes=accounts.max_bytes//2)
+    assert connector._physical_probes[allocation] is pending
     result = connector._physical_probe(allocation, 'unit', args, kwargs,
         node_id=original['node_id'], deadline=time.monotonic()+5)
     assert result['released'] is False
@@ -258,6 +262,7 @@ def test_actual_ray_renewal_keeps_original_rpc_and_reply_budget_until_retirement
         endpoint._cleanup_completed = True
         endpoint._state = NS(read_allocation=lambda *args: dict(cleanup='CONFIRMED', boot_id=lease.boot_id))
         endpoint._receive_buffers_retired, endpoint._frame_admission = False, None
+        endpoint._capture_confirmations = {}
         endpoint.retire_receive_buffers(deadline_ms=2000)
         assert endpoint._lease_renewal is None and budget.usage()['ingress'] == 0
     finally:
@@ -467,6 +472,9 @@ def test_ray_runtime_probe_observes_target_installed_code(tmp_path):
         observed = invoke_probe(host, request('runtime', {}, bounds), store=store,
                                 bounds=bounds, deadline=time.monotonic() + 5)
         assert observed['complete'] and observed['host_id'] == host.host_id
+        browser = invoke_probe(host, request('browser_network', {}, bounds), store=store,
+            bounds=bounds, deadline=time.monotonic()+5)
+        assert browser['complete'] and browser['result']=={'browser_network':None}
         assert observed['result'] == {'runtime_revision': platform_identity()}
 
 
@@ -525,3 +533,28 @@ def test_ray_stop_settles_original_late_k3_without_reissuing():
         assert len(commands) == 2 and commands[0] == original['envelope']['operation_id']
     finally:
         ray.kill(actor, no_restart=True)
+
+
+def test_ray_browser_capability_with_original_probe_startup_allowance(tmp_path):
+    # Separate positive scenario: the helper declares32MiB before its exec.
+    # The original4MiB runtime-probe test above still grants no capability.
+    from contextlib import closing
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from demiflow.execution.hosts.domain_probe import invoke_probe, request
+    from demiflow.execution.storage.objects import RunArtifactStore
+    from demiflow.execution.storage.lease import ObjectLease, record_protocol
+    from test_runtime_v3_x import make_bounds
+    bounds=replace(make_bounds(),max_resident_bytes=32<<20)
+    from demiflow.execution.contracts.control_memory import json_memory
+    # execute_probe retains the authenticated request twice before helper exec.
+    retained=json_memory(request('browser_network',{},bounds),maximum=bounds.max_resident_bytes)
+    bounds=replace(bounds,max_resident_bytes=bounds.max_resident_bytes+2*retained)
+    with closing(ObjectLease(tmp_path,create=True,exclusive=True)) as lease:
+        record_protocol(tmp_path,lease.identity)
+    host=SimpleNamespace(provider='ray_core',host_id='ray-'+ray.get_runtime_context().get_node_id())
+    with closing(RunArtifactStore(root=tmp_path,store_id='store',journal=None,bounds=bounds)) as store:
+        result=invoke_probe(host,request('browser_network',{},bounds),store=store,
+            bounds=bounds,deadline=time.monotonic()+5)
+        assert result['complete'] and result['result']=={'browser_network':'isolated_http_v1'}
+        assert store.open_file_slots==0

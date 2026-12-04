@@ -73,10 +73,29 @@ def test_new_work_without_spawn_has_no_permanent_member_inventory(owner):
 def test_concurrent_port_borrows_use_one_original_controller(owner):
     from concurrent.futures import ThreadPoolExecutor
     view=owner.physical.bind_work(work(1),assignment_epoch=1)
+    port=view.operator('c'*64)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        controls=list(pool.map(lambda _:view.operator('c'*64)._controller(),range(64)))
+        controls=list(pool.map(lambda _:port._controller(),range(64)))
     assert all(control is controls[0] for control in controls)
     assert len(owner.physical._members)==1
+
+
+def test_same_operator_has_two_independent_original_children(owner):
+    async def execute():
+        view=owner.physical.bind_work(work(1),assignment_epoch=1)
+        sender, browser=view.operator('c'*64),view.operator('c'*64)
+        handles=[]
+        for port in (sender,browser):
+            handles.append(await port.spawn_ipc([sys.executable,'-B','-c','import time;time.sleep(30)'],
+                cwd=str(owner.root),env=dict(os.environ),shutdown_timeout_s=2,
+                limit=64,deadline=time.monotonic()+3))
+        assert handles[0].intent_id!=handles[1].intent_id
+        assert handles[0].birth.command!=handles[1].birth.command
+        await browser.close(handles[1],shutdown_timeout_s=2)
+        assert not handles[0]._closed and len(owner.physical._members)==1
+        await sender.close(handles[0],shutdown_timeout_s=2)
+        assert not owner.physical._members
+    asyncio.run(execute())
 
 
 def test_inventory_capacity_precedes_new_controller_or_physical_creation(owner):

@@ -25,7 +25,7 @@ def requirements(provider, worker_mode):
 def control_carrier_requirements(execution, *, bounds):
     """Return immutable raw_window_bytes/operation_bytes, or None if unknown.
 
-    execution is the original RuntimePolicy or a passive execution declaration
+    execution is the original ExecutionConfig, RuntimePolicy or passive execution declaration
     with provider and worker_mode. Explicit thread mode proves the local
     carrier; process mode alone does not identify Native, Ray or local.
     Bounds never authorize a smaller window than the real transport needs.
@@ -33,10 +33,17 @@ def control_carrier_requirements(execution, *, bounds):
     """
     from ..contracts.dataflow import RuntimePolicy, ActionExecutionInputs, Bounds
     from ..contracts.dataflow_errors import DataflowError
+    from ..pipeline.execution_config import ExecutionConfig
     if type(bounds) is not Bounds:
         raise DataflowError('INVALID_CONTRACT', 'Carrier declaration requires original Bounds')
     if type(execution) is RuntimePolicy:
         return requirements(execution.provider, execution.worker_mode)
+    if type(execution) is ExecutionConfig:
+        # A named deployment alone proves neither Native nor Ray carrier.
+        # The pure planner must retain unknown until its owner supplies facts.
+        if execution.worker_host_ref is not None:
+            return None
+        return requirements('local', execution.worker_mode)
     if type(execution) is dict:
         return requirements(execution.get('provider'), execution.get('worker_mode'))
     if type(execution) is ActionExecutionInputs and execution.worker_mode == 'thread':

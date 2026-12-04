@@ -13,6 +13,7 @@ class EndpointExecutionView:
     lease: object
     assignment: object
     activated: bool
+    activity_generation: int
 
 
 @dataclass(frozen=True)

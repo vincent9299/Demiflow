@@ -145,6 +145,8 @@ class GuardedCommand:
         self._retired = False
         self._retirement_proof = None
         self._control_owner = None
+        self._network_binding = None
+        self._network_policy = None
         cost = requirements(limit)
         try:
             self._holds.enter_context(file_slots(cost.file_slots+2*inherited_files))
@@ -156,6 +158,11 @@ class GuardedCommand:
     def _save_owner(self, *, spawn_entered):
         fields={k:v for k,v in self.owner.items() if k not in ('directory','unit_fd')}
         _save(self._directory/'owner.json',dict(fields,spawn_entered=spawn_entered))
+
+    @property
+    def network_binding(self):
+        """Original verified pre-exec isolation, or None for an ordinary child."""
+        return self._network_binding
 
     @property
     def pid(self):
@@ -198,7 +205,7 @@ class GuardedCommand:
         """Read command status for the existing synchronous service consumer."""
         return self.returncode
 
-    def create(self, command, *, cwd, env, shutdown_timeout_s, deadline, resource_fds=(), max_rss_bytes=None, merge_stderr=False):
+    def create(self, command, *, cwd, env, shutdown_timeout_s, deadline, resource_fds=(), max_rss_bytes=None, merge_stderr=False, network_policy=None):
         remaining(deadline)
         if self._creating:
             if self._guardian is None:
@@ -214,10 +221,17 @@ class GuardedCommand:
         if sum(len(v) for v in command)+sum(len(k)+len(v) for k,v in env.items()) > LAUNCH_BYTES//4:
             raise DataflowError('BUDGET_EXCEEDED', 'Child command/environment exceeds bootstrap holding')
         document([list(command),env], LAUNCH_BYTES)
+        if network_policy is not None:
+            from demiflow.resources.network_isolation import POLICY, validate_inherited_files
+            if network_policy != POLICY:
+                raise DataflowError('INVALID_CONTRACT', 'Unknown original child network isolation')
+            validate_inherited_files((self.owner['unit_fd'], *resource_fds))
+        self._network_policy = network_policy
         self._directory.mkdir(parents=True, exist_ok=False)
         declaration = dict(parent=self.owner['parent'], unit=self.owner['unit'], command=list(command),
             directory=str(self._directory), shutdown_timeout_s=shutdown_timeout_s,
-            startup_deadline=deadline, max_rss_bytes=max_rss_bytes,merge_stderr=merge_stderr)
+            startup_deadline=deadline, max_rss_bytes=max_rss_bytes,merge_stderr=merge_stderr,
+            network_policy=network_policy, resource_fds=list(resource_fds))
         raw = document(declaration, LAUNCH_BYTES).decode('utf-8')
         driver, guardian = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         driver.setblocking(False)
@@ -264,6 +278,23 @@ class GuardedCommand:
             'provider_uid','host_id','machine_id','host_boot_id','pid_namespace')}
         fact = ChildProcessBirth('demiflow.child_process_birth.v1', **fields, intent_id=self.intent_id,
             **physical, evidence_ref=evidence_reference(self.owner['directory'],self.intent_id))
+        if self._network_policy is not None:
+            from demiflow.resources.network_isolation import POLICY_DIGEST
+            from ..contracts.browser_network import (
+                SCHEMA, browser_network_policy_digest, validate_network_binding)
+            network = _read(self._directory/'network.json')
+            observed = network['observation']
+            if (network['physical'] != physical or observed['policy'] != self._network_policy
+                    or observed['policy_digest'] != POLICY_DIGEST
+                    or any(os.readlink('/proc/'+str(physical[k]['pid'])+'/ns/net') != observed['network_namespace']
+                           for k in ('guardian', 'command'))):
+                raise DataflowError('FENCED', 'Child isolation differs from its original pre-exec observation')
+            binding = dict(schema=SCHEMA, child_intent=self._control_owner._intent_control,
+                allocation_id=fact.allocation_id, boot_id=fact.boot_id,
+                policy=self._network_policy, policy_digest=browser_network_policy_digest(bounds=bounds),
+                isolation_id=observed['isolation_id'], observation_revision=observed['observation_revision'])
+            self._network_binding = validate_network_binding(binding, birth=fact,
+                occurrence_id=self._control_owner._occurrence, bounds=bounds)
         _save(self._directory/'birth.json', encode_child_process_fact(fact,bounds=bounds))
         self._birth = fact
         return True

@@ -62,6 +62,12 @@ def observe(endpoint, event):
         if adoption is None:
             raise DataflowError('FENCED', 'Gap confirmation has no original pending adoption')
         decode_checkpoint_gap_adopted(event, command=adoption['command'], bounds=endpoint._services.bounds)
+        # Retain the authenticated object, including its original work identity.
+        # A retry must replay this receipt, never fabricate an equivalent event.
+        # The Worker may emit a fresh transport operation for the same exact
+        # authenticated ACK after a lost reply. Keep our first original event.
+        # decode_checkpoint_gap_adopted already checks all command facts.
+        adoption.setdefault('event', event)
         adoption['confirmed'] = True
     return True
 
@@ -70,7 +76,6 @@ def adopt(endpoint, command, *, deadline_ms):
     from .endpoints import _startup_deadline
     from ..contracts.checkpoint_gap_control import decode_checkpoint_gap_adopt
     from ..contracts.dataflow import thaw_json
-    from ..contracts.recovery_contract import document
     deadline = _startup_deadline(deadline_ms)
     value = decode_checkpoint_gap_adopt(command, bounds=endpoint._services.bounds)
     capture = endpoint._checkpoint_captures.get(value['capture_id'])
@@ -84,20 +89,41 @@ def adopt(endpoint, command, *, deadline_ms):
     key = value['material_capture_id']
     adoption = state['adoptions'].get(key)
     if adoption is None:
-        size = 1024 + len(document(thaw_json(value), endpoint._services.bounds.max_control_bytes)) * 8
+        from ..contracts.control_memory import owned_control_memory
+        from ..contracts.checkpoint_gap_control import checkpoint_gap_adopted
+        # Pre-admit both original command and later receipt before sending.
+        # The raw ingress hold can then retire while the actual ACK is replayed.
+        size = (65536 + 4 * owned_control_memory(value, maximum=endpoint._services.bounds.max_control_bytes)
+                + 4 * owned_control_memory(checkpoint_gap_adopted(value, bounds=endpoint._services.bounds),
+                                          maximum=endpoint._services.bounds.max_control_bytes))
         if (len(state['adoptions']) >= endpoint._services.bounds.max_pending_events
                 or sum(endpoint._checkpoint_capture_sizes.values()) + size > endpoint._services.bounds.max_control_bytes):
             raise DataflowError('CAPACITY_PENDING', 'Original capture adoption window is full', retryable=True)
+        account = getattr(endpoint, '_control_residency', None)
+        hold = None if account is None else account.acquire(size, lane='control')
+        if account is not None and hold is None:
+            raise DataflowError('CAPACITY_PENDING', 'Gap adoption awaits original control credit', retryable=True)
         state['adoptions'][key] = adoption = dict(command=value, confirmed=False,
-            deadline=min(deadline, state['deadline']))
+            deadline=min(deadline, state['deadline']), hold=hold)
         endpoint._checkpoint_capture_sizes[capture.capture_id] += size
     elif adoption['command'] != value:
         raise DataflowError('FENCED', 'Gap retry changed its original reliable fragment')
     if adoption['confirmed']:
-        return
+        return adoption['event']
     from .endpoints import _startup_remaining
     _startup_remaining(adoption['deadline'])
     endpoint.send_business(thaw_json(value))
     endpoint.flush_business()
     while not adoption['confirmed']:
         pump(endpoint, deadline=min(deadline, adoption['deadline']))
+    return adoption['event']
+
+
+def retire(endpoint, capture_id):
+    """Retire retained receipts only after authenticated capture/physical exit."""
+    state = endpoint._capture_confirmations.pop(capture_id, None)
+    if state is not None:
+        for adoption in state['adoptions'].values():
+            hold = adoption.get('hold')
+            if hold is not None:
+                hold.release()

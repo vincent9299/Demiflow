@@ -48,8 +48,13 @@ class DataflowRayConnector(_RayControlConnector):
         """Borrow the original active driver's accounts without granting capacity."""
         from .physical_probe import ProbeAccounts
         accounts = ProbeAccounts(file_slots, control_memory, max_bytes)
-        if self._probe_accounts not in (None, accounts):
+        if (type(max_bytes) is not int or not 0 < max_bytes < 2**63):
+            raise DataflowError('INVALID_CONTRACT', 'Physical probe requires finite available control bytes')
+        prior = self._probe_accounts
+        if prior is not None and (prior.file_slots != file_slots or prior.control_memory != control_memory):
             raise DataflowError('FENCED', 'Physical probe cannot replace its original accounts')
+        # Availability changes while this same account retains an unknown
+        # future. Refresh only the admission ceiling; never replace its hold.
         self._probe_accounts = accounts
 
     def _physical_probe(self, allocation_id, operation, args, kwargs, *, node_id, deadline):

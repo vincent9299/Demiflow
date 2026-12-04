@@ -11,6 +11,7 @@ from ..contracts.dataflow_errors import DataflowError
 WIRE_BYTES = 65536
 REPLY_BYTES = 8192
 FILE_SLOTS = 8
+EVIDENCE_BYTES = 8192
 
 
 @dataclass(frozen=True)
@@ -28,8 +29,9 @@ def reserve(accounts, value):
         raise DataflowError('UNKNOWN_EFFECT', 'Original physical probe accounts are unavailable')
     size = json_memory(value, maximum=accounts.max_bytes)
     # Original inputs, encoder/Ray copies and detached remote JSON trees can
-    # coexist. Remote reader evidence has the existing 64KiB hard byte limit.
-    peak = 8 * size + 16 * WIRE_BYTES + 8 * REPLY_BYTES
+    # coexist. Original provider evidence readers cap each file at 8KiB,
+    # independently of the request's 64KiB wire ceiling.
+    peak = 8 * size + 16 * EVIDENCE_BYTES + 8 * REPLY_BYTES
     if peak > accounts.max_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Original physical observation workspace is insufficient')
     held = ExitStack()

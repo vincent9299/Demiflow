@@ -94,6 +94,7 @@ def test_driver_reuses_durable_original_host_fact_after_unknown_record_reply(tmp
             deadline_ms=int((deadline-time.monotonic())*1000), read_domain_proof=read,
             record_domain_proof=record)
         assert len(hosts) == 1 and read(hosts[0]) == (challenge, proof)
+        assert hosts[0].browser_network == 'isolated_http_v1'
         assert consumed(run) == 32 and not store._preparing_host_challenges
         assert not list(store._staging.iterdir())
         def wrong_root(host):

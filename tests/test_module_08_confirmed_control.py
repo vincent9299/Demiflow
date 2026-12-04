@@ -173,7 +173,8 @@ def test_physical_restore_rejects_legacy_state_without_index():
         validate_physical_restore(assignment,recovery_image=object())
 
 
-def test_physical_restore_preserves_one_authenticated_index_through_k3():
+@pytest.mark.parametrize('phase', ['resume', 'parked'])
+def test_physical_restore_preserves_one_authenticated_index_through_k3(phase):
     index=pytest.importorskip('demiflow.execution.contracts.restore_index')
     import hashlib
     from dataclasses import asdict
@@ -186,7 +187,10 @@ def test_physical_restore_preserves_one_authenticated_index_through_k3():
         image_ref=asdict(make('ArtifactRef',media_type='application/x-demiflow-recovery-image-v3')),
         members=[dict(participant_id=wire.compute_participant_id(work.stage_id,work.partition_id),
             work_id=work.work_id,stage_id=work.stage_id,partition_id=work.partition_id,
-            work_digest=wire.wire_digest(work,'PartitionWork',bounds),restore_ref=asdict(make('ArtifactRef')))])
+            work_digest=wire.wire_digest(work,'PartitionWork',bounds),restore_ref=asdict(make('ArtifactRef')),
+            phase=phase,origin_commit_id='b'*64 if phase=='resume' else 'c'*64,
+            origin_image_ref=asdict(make('ArtifactRef',media_type='application/x-demiflow-recovery-image-v3')),
+            prior_assignment_epoch=7)])
     raw=index.encode_restore_index(value,bounds=bounds)
     ref=make('ArtifactRef',digest=hashlib.sha256(raw).hexdigest(),size_bytes=len(raw),media_type=index.MEDIA)
     binding=index.restore_index_binding(value,index_ref=ref,bounds=bounds)
@@ -251,6 +255,10 @@ def test_gap_adoption_unknown_retains_original_handle_and_exact_fragment(monkeyp
     from dataclasses import asdict
     from demiflow.execution.hosts import capture_route
     endpoint,command,sent=capture_case()
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    budget=ControlBudget(capacity_bytes=8<<20,completion_bytes=1<<20)
+    endpoint._control_residency=SimpleNamespace(
+        acquire=lambda size,**kwargs:budget.acquire(('gap',),size,**kwargs))
     from demiflow.execution.contracts import checkpoint_gap_control as gap
     def installed(*args,**kwargs):
         capture=endpoint._checkpoint_captures[command['capture_id']]
@@ -274,6 +282,8 @@ def test_gap_adoption_unknown_retains_original_handle_and_exact_fragment(monkeyp
         endpoint.adopt_checkpoint_gap(adoption,deadline_ms=1000)
     state=endpoint._capture_confirmations[capture.capture_id]['adoptions']['e'*64]
     deadline=state['deadline']
+    held=budget.usage()['control']
+    assert held>0
     with pytest.raises(DataflowError,match='FENCED'):
         endpoint.adopt_checkpoint_gap(dict(adoption,binding_digest='0'*64),deadline_ms=1000)
     endpoint._work_binding=None
@@ -281,9 +291,19 @@ def test_gap_adoption_unknown_retains_original_handle_and_exact_fragment(monkeyp
         payload=gap.checkpoint_gap_adopted(adoption,bounds=endpoint._services.bounds)
         endpoint._check_event_identity(original_event(endpoint,command,'checkpoint_gap_adopted',payload))
     monkeypatch.setattr(capture_route,'pump',actual)
-    endpoint.adopt_checkpoint_gap(adoption,deadline_ms=2000)
+    receipt=endpoint.adopt_checkpoint_gap(adoption,deadline_ms=2000)
+    assert receipt is state['event']
+    assert receipt.kind == 'checkpoint_gap_adopted'
+    assert endpoint.adopt_checkpoint_gap(adoption,deadline_ms=3000) is receipt
+    from dataclasses import replace
+    duplicate=replace(receipt,operation_id='9'*64)
+    endpoint._check_event_identity(duplicate)
+    assert endpoint.adopt_checkpoint_gap(adoption,deadline_ms=3000) is receipt
+    assert budget.usage()['control']==held
     assert state['confirmed'] and state['deadline']==deadline
     assert sent[-2:]==[adoption,adoption]
+    capture_route.retire(endpoint,capture.capture_id)
+    assert budget.usage()['control']==0
 
 
 @pytest.mark.parametrize('terminal_error', [False, True])
@@ -325,6 +345,7 @@ def test_thread_renewal_keeps_actual_reply_hold_until_physical_retirement(termin
     assert budget.usage()['ingress']>0 and endpoint._lease==lease
     endpoint._state=SimpleNamespace(read_allocation=lambda *args:dict(cleanup='CONFIRMED',boot_id=lease.boot_id))
     endpoint._receive_buffers_retired=False;endpoint._frame_admission=None
+    endpoint._capture_confirmations={}
     if terminal_error:
         endpoint._cleanup_completed=True
         with pytest.raises(DataflowError,match='DEADLINE_EXCEEDED'):

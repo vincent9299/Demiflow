@@ -114,6 +114,25 @@ def test_recovery_retries_keep_the_original_pending_probe_and_accounts(monkeypat
     # A new recovery provider must not discard the old future or submit anew.
     retry=_recovery_probe_connector(NS(journal=journal),accounts,900)
     assert retry is first and retry.pending is first.pending
+    retry=_recovery_probe_connector(NS(journal=journal),replace(accounts,max_bytes=8<<20),900)
+    assert retry is first and retry.pending is first.pending
     with pytest.raises(DataflowError,match='FENCED'):
         _recovery_probe_connector(NS(journal=journal),replace(accounts,control_memory=lambda n:None),900)
+
+
+def test_real_execution_config_drives_the_passive_carrier_without_host_io():
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    from demiflow.execution.hosts.configuration import control_carrier_requirements
+    assert control_carrier_requirements(ExecutionConfig(worker_mode='thread'),bounds=make_bounds())['raw_window_bytes']==0
+    assert control_carrier_requirements(ExecutionConfig(),bounds=make_bounds())['raw_window_bytes']>0
+    assert control_carrier_requirements(ExecutionConfig(worker_host_ref='declared-host'),bounds=make_bounds()) is None
+
+
+def test_real_small_run_recovery_uses_its_original_account(tmp_path):
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.scheduler.driver_control import control_base_capacity
+    with RunContext.start(tmp_path/'small-run',limits={'memory_bytes':32<<20}) as run:
+        assert run._driver_control_budget.capacity_bytes==control_base_capacity(run._run_control_bounds)==4<<20
+        assert run._driver_control_budget.available()<4<<20
+        assert not any(run._driver_control_budget.usage().values())
 

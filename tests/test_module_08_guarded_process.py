@@ -38,6 +38,8 @@ class Journal:
     def check_grant(self): pass
     def child_process_intent(self,*,intent_id,occurrence_id):
         self.intents.append(intent_id)
+        return dict(schema='demiflow.child_process_control.v1',
+                    operation_id='original-'+intent_id,intent_id=intent_id,occurrence_id=occurrence_id)
     def child_process_birth(self,*,intent_id,birth):
         from demiflow.execution.contracts.worker_process import child_process_birth_digest
         assert not self.marker.exists(),'business ran before durable birth ACK'
@@ -194,12 +196,13 @@ def test_original_provider_verifies_birth_and_rejects_replaced_unit(original):
             verify_local_child(original.unit,allocation,birth=handle.birth,exit_proof=original.journal.retired[0],**kwargs)
     asyncio.run(run())
 
-def test_unknown_close_keeps_first_deadline_and_actual_holds(original):
+@pytest.mark.parametrize('network_policy',[None,'deny_external_v1'])
+def test_unknown_close_keeps_first_deadline_and_actual_holds(original,network_policy):
     import signal
     async def run():
         control=original.control
         handle=await control.spawn_ipc([sys.executable,'-B','-c','import time; time.sleep(30)'],
-            cwd=str(original.marker.parent),env=dict(os.environ),shutdown_timeout_s=2,limit=64,deadline=time.monotonic()+5)
+            cwd=str(original.marker.parent),env=dict(os.environ),shutdown_timeout_s=2,limit=64,deadline=time.monotonic()+5,network_policy=network_policy)
         os.kill(handle.birth.guardian['pid'],signal.SIGSTOP)
         try:
             with pytest.raises(DataflowError,match='complete tree exit'):
@@ -236,11 +239,12 @@ def test_escaped_descendant_is_drained_before_original_unit_hold_released(origin
     asyncio.run(run())
 
 
-def test_birth_ack_loss_keeps_same_tree_gate_and_holds(original):
+@pytest.mark.parametrize('network_policy',[None,'deny_external_v1'])
+def test_birth_ack_loss_keeps_same_tree_gate_and_holds(original,network_policy):
     async def run():
         control=original.control
         command=[sys.executable,'-B','-c','import pathlib,time,sys; pathlib.Path(sys.argv[1]).touch(); time.sleep(30)',str(original.marker)]
-        args=dict(cwd=str(original.marker.parent),env=dict(os.environ),shutdown_timeout_s=2,limit=64,deadline=time.monotonic()+5)
+        args=dict(cwd=str(original.marker.parent),env=dict(os.environ),shutdown_timeout_s=2,limit=64,deadline=time.monotonic()+5,network_policy=network_policy)
         original.journal.lose_ack=True
         with pytest.raises(DataflowError,match='injected'):
             await control.spawn_ipc(command,**args)

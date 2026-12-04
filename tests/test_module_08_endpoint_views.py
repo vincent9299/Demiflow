@@ -39,6 +39,9 @@ def test_passive_snapshot_distinguishes_dispatch_start_release_and_epoch(snapsho
     endpoint._work_binding=endpoint._work_dispatch=endpoint._transport_endpoint=None
     endpoint._work_started=False
     endpoint._activated=True
+    endpoint._activity_generation=0
+    endpoint._sent_activity_generation=0
+    endpoint._activity_send_unknown=False
     endpoint._lease=('original-lease',)
     endpoint._transport_readers={}
     endpoint.transport_endpoint=lambda **_: pytest.fail('passive snapshot installed a transport')
@@ -51,6 +54,25 @@ def test_passive_snapshot_distinguishes_dispatch_start_release_and_epoch(snapsho
     with pytest.raises(FrozenInstanceError): snapshot.work_started=True
     view=endpoint.execution_view()
     endpoint.validate_execution_view(view)
+    assert view.activity_generation == 0
+    endpoint._sent_activity_generation=1
+    with pytest.raises(DataflowError): endpoint.validate_execution_view(view)
+    assert endpoint.execution_view().activity_generation == 1
+    # Constructing a batch advances its allocation counter, not its public
+    # last-sent watermark. Failed/unknown sends cannot manufacture a view.
+    endpoint._activity_generation=2
+    assert endpoint.execution_view().activity_generation == 1
+    endpoint._send_business_frames=lambda *a,**k:None
+    endpoint._send_observed_frames((({'kind':'data','activity_generation':2},b'wire'),),batch=True)
+    assert endpoint.execution_view().activity_generation == 2
+    def unknown(*args,**kwargs):raise DataflowError('UNKNOWN_EFFECT','lost original send')
+    endpoint._send_business_frames=unknown
+    with pytest.raises(DataflowError,match='UNKNOWN_EFFECT'):
+        endpoint._send_observed_frames((({'kind':'data','activity_generation':3},b'wire'),),batch=True)
+    with pytest.raises(DataflowError,match='UNKNOWN_EFFECT'):endpoint.execution_view()
+    endpoint._send_business_frames=lambda *a,**k:None
+    endpoint._send_observed_frames((({'kind':'data','activity_generation':4},b'wire'),),batch=True)
+    assert endpoint.execution_view().activity_generation == 4
     started=WorkerEvent('demiflow.dataflow_event.v4','work_started','b'*64,'run',1,'fence',
         'allocation','boot',1,'scope',1,None,dict(worker_process_id=123,runner_thread_id=456),work.work_id,1)
     endpoint.validate_event_identity(started)

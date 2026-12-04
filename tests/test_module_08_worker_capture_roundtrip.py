@@ -133,9 +133,11 @@ def test_original_endpoint_adoption_waits_for_actual_saver_after_work_release():
         return tuple(notices.popleft() for _ in range(min(limit, len(notices))))
     endpoint._connector = NS(pull=pull)
     try:
-        endpoint.adopt_checkpoint_gap(command, deadline_ms=1000)
+        event = endpoint.adopt_checkpoint_gap(command, deadline_ms=1000)
+        assert event is state['adoptions'][f.command.capture_id]['event']
+        assert event.kind == 'checkpoint_gap_adopted'
         assert state['adoptions'][f.command.capture_id]['confirmed'] and len(pulls) == 1
-        endpoint.adopt_checkpoint_gap(command, deadline_ms=1000)
+        assert endpoint.adopt_checkpoint_gap(command, deadline_ms=1000) is event
         assert len(pulls) == 1
         h.handoff.close_sets([worker_cases.closed_set(f, command)])
         h.handoff.require_complete()
