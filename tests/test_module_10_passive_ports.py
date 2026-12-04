@@ -77,3 +77,38 @@ def test_fixed_predictor_cache_describes_the_actual_deferred_adapter(tmp_path):
     assert facts['lifecycle']['resolution'] == 'after_construct'
     assert set(facts['lifecycle']['hooks'].values()) == {None}
     assert facts['local_read_roots'] == ()
+
+
+def cold_cache_predicate(batch):
+    raise AssertionError('passive cache facts executed the predicate')
+
+
+def different_cold_cache_predicate(batch):
+    raise AssertionError('different predicate must also remain cold')
+
+
+def test_prediction_cache_projects_same_normalized_options_and_original_code(tmp_path):
+    from test_training_dataset_action import recipe
+    from demiflow.data.result_cache import normalize_cache_configuration
+    declared = recipe()
+    declared = replace(declared, predictor=replace(declared.predictor, output_cardinality='one_to_one'))
+    model = data.from_items([{'x': 1}]).fit(recipe=declared).select(steps=[1])
+    directory = tmp_path / 'must-not-be-created'
+    options = dict(cache_dir=directory, version='v1', when=cold_cache_predicate,
+                   cache_when=cold_cache_predicate, max_entries=7)
+    operation = data.from_items([{'x': 2}]).map(model, cache=options)._plan.operations[-1]
+    def facts(value):
+        return operator_identity_facts(value, projection='operation_identity', describe_value=describe)
+    first = facts(operation)
+    assert first['arguments']['cache'] == describe(normalize_cache_configuration(options))
+    assert facts(replace(operation, cache={**operation.cache, 'version':'v2'})) != first
+    assert facts(replace(operation, cache={**operation.cache, 'when':different_cold_cache_predicate})) != first
+    assert 'cache' not in facts(replace(operation, cache=None))['arguments']
+    from demiflow.execution.seal.program_identity import operation_identity
+    sealed = operation_identity(operation)
+    assert sealed['prediction']['cache'] == first['arguments']['cache']
+    assert operation_identity(replace(operation, cache={**operation.cache, 'version':'v2'})) != sealed
+    assert operation_identity(replace(operation, cache={**operation.cache, 'when':different_cold_cache_predicate})) != sealed
+    assert operation_identity(replace(operation, cache=None)) == {
+        'prediction':{key:value for key,value in sealed['prediction'].items() if key != 'cache'}}
+    assert not directory.exists()
