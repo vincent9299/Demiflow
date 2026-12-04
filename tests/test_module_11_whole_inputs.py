@@ -13,13 +13,75 @@ from demiflow.execution.exchange.deliveries import DeliveryExchange
 from test_finite_boundary_proof import finite_fixture, manifest
 from test_module_11_delivery_identity import original, payload_for
 from test_runtime_v3_artifact_accounting import store_fixture
-from test_whole_channel_completion import _put, _read, _frontier, _completion, _cut
+from test_whole_channel_completion import _put, _read, _frontier, _completion, _cut, _channel, _physical
 
 
 def work_for(partition='c'):
     return PartitionWork('demiflow.partition_work.v1',
         compute_whole_work_id('action', 1, 'stage-' + partition, partition),
         'stage-' + partition, partition, (), ())
+
+
+@pytest.fixture
+def mixed_whole(tmp_path):
+    """Original finite/parked carriers whose sealed order opposes edge sorting."""
+    with store_fixture(tmp_path) as (_, store, _):
+        first = replace(_channel('first', 'q', 'c', mode='finite_sealed'), edge_id='f' * 64)
+        parked = replace(_channel('parked', 'p', 'c'), edge_id='8' * 64)
+        last = replace(_channel('last', 'q', 'c', mode='finite_sealed'), edge_id='0' * 64)
+        physical = _physical(store, tuple(FiniteScope(s.scope_id, s.route_epoch,
+            s.producer_partitions, 'input_eoi') for s in (first, last)), first, parked, last)
+        bounds = store._bounds
+        data = manifest(store, bounds, ['c'])
+        members = (ProducerCompletion('q', first.route_epoch, 'succeeded', 0, data),)
+        seals = {s.channel_id: channels.seal_scope(s.scope_id, members, store=store) for s in (first, last)}
+        payload = payload_for(store, parked)
+        state = channels.open_channels((parked,), services=SimpleNamespace(
+            store=store, bounds=bounds, check_stop=lambda: None))
+        from test_runtime_v3_x import make_record
+        channels._route_record_document(make_record({'value': 'one'}), spec=parked, state=state.routing, bounds=bounds)
+        channels.reserve_credit(parked.channel_id, 'c', rows=1, size_bytes=payload['block']['encoded_bytes'],
+            operation_id=payload['delivery_id'], state=state)
+        producer = _completion(physical, {}, partition='p')
+        refs = channels.snapshot_channels(state, cut=None, store=store, work_id=producer.work_id,
+            frontier=_frontier(emitted=(parked.edge_id,), durable={payload['delivery_id']: payload}))
+        completion = _completion(physical, refs, partition='p')
+        bound = channels.bind_completion_channels(completion, cut=_cut(completion),
+            physical=physical, store=store, bounds=bounds)
+        # Deliberately put the mapping in a different order from the physical plan.
+        carriers = {last.channel_id: seals[last.channel_id], parked.channel_id: bound[parked.channel_id],
+                    first.channel_id: seals[first.channel_id]}
+        yield store, physical, work_for(), carriers, payload
+
+
+def test_mixed_whole_carriers_preserve_sealed_order_and_partial_scope(mixed_whole, monkeypatch):
+    store, physical, work, carriers, payload = mixed_whole
+    bounds = store._bounds
+    def no_write(*args, **kwargs):
+        raise AssertionError('input projection cannot create a second material body')
+    monkeypatch.setattr(store, 'put', no_write)
+    refs = channels.project_whole_input_refs(work, physical=physical, channel_refs=carriers,
+        store=store, bounds=bounds)
+    assert refs == tuple(carriers[s.channel_id] for s in physical.exchanges)
+    fixed = replace(work, input_refs=refs)
+    facts = channels.validate_whole_input_refs(fixed, physical=physical, store=store, bounds=bounds)
+    assert tuple(spec for spec, *_ in facts) == physical.exchanges
+    assert [complete for _, _, complete, _ in facts] == [True, False, True]
+    assert facts[1][3] == (payload,)
+    assert channels.project_whole_input_refs(fixed, physical=physical, channel_refs=carriers,
+        store=store, bounds=bounds) == refs  # Repeated dispatch preparation is observational.
+    for invalid in ((refs[2], refs[1], refs[0]), (refs[0], refs[1]),
+                    (refs[0], refs[1], refs[1], refs[2])):
+        with pytest.raises(DataflowError):
+            channels.validate_whole_input_refs(replace(work, input_refs=invalid),
+                physical=physical, store=store, bounds=bounds)
+    swapped = {**carriers, 'first': refs[2], 'last': refs[0]}
+    with pytest.raises(DataflowError):
+        channels.project_whole_input_refs(work, physical=physical, channel_refs=swapped, store=store, bounds=bounds)
+    # A streaming edge without a saved carrier does not hold up ready finite inputs.
+    assert channels.project_whole_input_refs(work, physical=physical,
+        channel_refs={k: v for k, v in carriers.items() if k != 'parked'},
+        store=store, bounds=bounds) == (refs[0], refs[2])
 
 
 def test_complete_finite_projection_requires_all_producers_and_fixed_input_order(tmp_path):

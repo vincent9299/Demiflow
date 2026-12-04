@@ -339,7 +339,7 @@ def test_direct_handoff_and_refused_direct_use_original_queue_once(bounds):
     locator=a.put((row,),format='records',row_count=1,encoded_bytes=row.encoded_bytes,
         carriers=('local_ref','local_channel'),deadline_ms=500)
     block=TransferBlock('demiflow.transfer_block.v1','a'*64,1,row.encoded_bytes,None,locator)
-    payload=dict(block=transfer_document(block),work_id='b'*64,assignment_epoch=2,kind='data')
+    payload=dict(block=transfer_document(block, bounds=bounds),work_id='b'*64,assignment_epoch=2,kind='data')
     class Receiver:
         def __init__(self):self.accept=False;self.queued=[];self.root=None;self.released=[]
         def direct(self,value,borrowed):
@@ -369,7 +369,7 @@ def test_direct_receiver_may_physically_release_before_acceptance_returns(bounds
     locator = a.put((row,), format='records', row_count=1, encoded_bytes=row.encoded_bytes,
         carriers=('local_ref',), deadline_ms=500)
     block = TransferBlock('demiflow.transfer_block.v1', 'a' * 64, 1, row.encoded_bytes, None, locator)
-    payload = dict(block=transfer_document(block), work_id='b' * 64, assignment_epoch=2, kind='data')
+    payload = dict(block=transfer_document(block, bounds=bounds), work_id='b' * 64, assignment_epoch=2, kind='data')
     released = []
     def direct(value, borrowed):
         assert borrowed.body[0].inline['value'] == 1

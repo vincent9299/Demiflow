@@ -38,9 +38,9 @@ def empty():
     return dict(kind='edge', through_route=0, blocks=[])
 
 
-def payload(block):
+def payload(block, *, bounds):
     return dict(delivery_id='f' * 64, producer_partition='p', target_partition='c', edge_id=EDGE,
-                route_epoch=1, block=transfer_document(block), first_route_sequence=0, last_route_sequence=2)
+                route_epoch=1, block=transfer_document(block, bounds=bounds), first_route_sequence=0, last_route_sequence=2)
 
 
 def descriptor(value, rows=None):
@@ -68,7 +68,7 @@ def test_gap_retains_same_body_after_business_close_and_saves_only_missing_spars
     locator = a.put(records, format='records', row_count=2,
         encoded_bytes=sum(row.encoded_bytes for row in records), carriers=('local_channel',), deadline_ms=500)
     value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2,
-        sum(row.encoded_bytes for row in records), None, locator))
+        sum(row.encoded_bytes for row in records), None, locator), bounds=bounds)
     released = []
     body = read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b, deadline_ms=500,
                      on_released=lambda: released.append(True))
@@ -101,7 +101,7 @@ def test_close_during_real_saver_does_not_release_hold_and_retransmission_is_ide
     records = (record({'n': 1}), record({'n': 2}))
     locator = a.put(records, format='records', row_count=2, encoded_bytes=20,
                     carriers=('local_channel',), deadline_ms=500)
-    value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, None, locator))
+    value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, None, locator), bounds=bounds)
     body = read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b, deadline_ms=500, on_released=lambda: None)
     gap = capture(bounds)
     gap.adopt(value, body.retain()); gap.adopt(value, body.retain())
@@ -125,7 +125,7 @@ def test_existing_durable_gap_reuses_original_frames_without_copy(bounds):
     store = FakeStore()
     raw = b''.join(encode_frame(record({'n': index}), bounds) for index in range(2))
     ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=RECORD_FRAMES_MEDIA_TYPE)
-    value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, ref, None))
+    value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, ref, None), bounds=bounds)
     gap = capture(bounds)
     gap.adopt(value, None, rows=[[1, 2]])
     front = frontier(value)
@@ -143,7 +143,7 @@ def test_unknown_frontier_hole_cannot_be_promoted_from_larger_tail(bounds):
     store = FakeStore()
     raw = b''.join(encode_frame(record({'n': index}), bounds) for index in range(2))
     ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=RECORD_FRAMES_MEDIA_TYPE)
-    value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, ref, None))
+    value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, ref, None), bounds=bounds)
     gap = capture(bounds)
     gap.set_frontier(frontier(value))
     gap.adopt(value, None, rows=[[1, 2]])
@@ -161,7 +161,7 @@ def test_original_queued_body_survives_producer_prefix_compaction(bounds, fronti
     store = FakeStore()
     raw = b''.join(encode_frame(record({'n': index}), bounds) for index in range(2))
     ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=RECORD_FRAMES_MEDIA_TYPE)
-    value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, ref, None))
+    value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, ref, None), bounds=bounds)
     front = frontier(value)
     front['schema'] = contract.LOGICAL_FRONTIER_SCHEMA_V2
     front['prefix'] = dict(inputs=[], outputs=[dict(stream=stream(), through_route=3, rows=2)],
@@ -188,7 +188,7 @@ def test_gap_saver_commits_real_artifact_and_keeps_hold_on_failed_put(bounds, tm
     records = (record({'n': 1}), record({'n': 2}))
     locator = a.put(records, format='records', row_count=2, encoded_bytes=20,
                     carriers=('local_channel',), deadline_ms=500)
-    value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, None, locator))
+    value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, None, locator), bounds=bounds)
     released = []
     body = read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b, deadline_ms=500,
                      on_released=lambda: released.append(True))
@@ -222,7 +222,7 @@ def test_gap_writes_through_actual_registered_p_view_without_general_pin(tmp_pat
         a, b = pair(bounds, shared=True)
         rows = (record({'n': 1}), record({'n': 2}))
         locator = a.put(rows, format='records', row_count=2, encoded_bytes=20, carriers=('local_channel',), deadline_ms=500)
-        value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, None, locator))
+        value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, None, locator), bounds=bounds)
         body = read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b, deadline_ms=500, on_released=lambda: None)
         gap = GapCapture(cut_id=root['cut_id'], capture_id=capture_id, work_id=work.work_id, assignment_epoch=3,
             stream=stream(), downstream_boundary=BOUNDARY, processed=empty(), pending=empty(), bounds=bounds)
@@ -253,7 +253,7 @@ def test_frame_saving_respects_the_callers_other_live_owners(bounds):
     a, b = pair(bounds, shared=True)
     rows = (record({'n': 1}), record({'n': 2}))
     locator = a.put(rows, format='records', row_count=2, encoded_bytes=20, carriers=('local_channel',), deadline_ms=500)
-    value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, None, locator))
+    value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, None, locator), bounds=bounds)
     body = read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b, deadline_ms=500, on_released=lambda: None)
     gap = capture(bounds); gap.adopt(value, body.retain()); body.close()
     def full_physical_window(function, *args, retained=0, **kwargs):
@@ -275,7 +275,7 @@ def test_native_gap_save_uses_same_physical_workspace_for_restore_and_encoding(b
     native = describe_buffer_block(rows, bounds=bounds)
     locator = a.put(native, format='buffer_views', row_count=2,
                     encoded_bytes=sum(row.encoded_bytes for row in rows), carriers=('tcp',), deadline_ms=500)
-    value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, None, locator))
+    value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, None, locator), bounds=bounds)
     body = read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b, deadline_ms=500, on_released=lambda: None)
     gap = capture(bounds); gap.adopt(value, body.retain()); body.close()
     before_frontier = gap.retained_bytes
@@ -306,7 +306,7 @@ def test_rolling_ack_material_keeps_remaining_old_gap_with_new_blocks(bounds,fro
         raw=b''.join(encode_frame(record({'n':value+i}),bounds) for i in range(2))
         return store.put(iter((raw,)),max_bytes=len(raw),media_type=RECORD_FRAMES_MEDIA_TYPE)
     oldref,newref=original(0),original(2)
-    old=payload(TransferBlock('demiflow.transfer_block.v1','1'*64,2,20,oldref,None))
+    old=payload(TransferBlock('demiflow.transfer_block.v1','1'*64,2,20,oldref,None), bounds=bounds)
     first=capture(bounds); first.adopt(old,None); first.set_frontier(frontier(old))
     first.persist(store=store,owner='old-P',frame_call=frame_call)
     acknowledged=first.snapshot(); first.close()
@@ -314,7 +314,7 @@ def test_rolling_ack_material_keeps_remaining_old_gap_with_new_blocks(bounds,fro
     # original body, even though the producer has compressed the whole block.
     current=capture(bounds,dict(kind='edge',through_route=0,blocks=[descriptor(old,[[0,1]])]))
     current.downstream_boundary='8'*64
-    new=payload(TransferBlock('demiflow.transfer_block.v1','2'*64,2,20,newref,None))
+    new=payload(TransferBlock('demiflow.transfer_block.v1','2'*64,2,20,newref,None), bounds=bounds)
     new.update(delivery_id='3'*64,first_route_sequence=4,last_route_sequence=6)
     newblock=dict(delivery_id=new['delivery_id'],block_id='2'*64,first_route_sequence=4,last_route_sequence=6,row_count=2,rows=[[0,2]])
     output=dict(output_id='0'*64,occurrence_id='producer',partition_id='p',output_port='main',

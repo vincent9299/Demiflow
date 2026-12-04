@@ -719,6 +719,28 @@ class DeliveryExchange:
             self._target_last.pop(('chunk', key), None)
         self._trim_recent()
 
+    def chunk_borrows_released(self, *, domain_id, position):
+        """Observe consumer borrow exits for one original memory chunk.
+
+        ``position`` is its (split_ordinal, chunk_ordinal). True means every
+        registered delivery at that position has its authenticated released
+        acknowledgement, including any retained capture/view borrow. Producer
+        custody may still remain. This passive query neither releases it nor
+        acknowledges source/output publication, returns W, or proves that an
+        undispatched chunk completed. 03 must also verify 12's consumed range
+        and all original work releases before retiring execution capacity.
+        """
+        from ..contracts.dataflow import _sha256
+        _sha256(domain_id, 'Delivery chunk domain')
+        policy = self._physical.chunk_policies.get(domain_id)
+        if policy is None or policy.handoff_mode != 'memory_incremental':
+            raise DataflowError('FENCED', 'Borrow exit query requires its original sealed memory domain')
+        if (type(position) is not tuple or len(position) != 2
+                or any(type(n) is not int or not 0 <= n < 2**63 for n in position)):
+            raise DataflowError('INVALID_CONTRACT', 'Borrow exit query requires its exact source position')
+        return not any(entry.chunk_position == (domain_id, *position) and not entry.released
+                       for entry in self._inflight.values())
+
     def can_cut(self, *, domain_id=None, position=None):
         """Query actual delivery release, never eligibility for active capture.
 
