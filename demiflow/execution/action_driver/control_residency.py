@@ -87,7 +87,7 @@ def driver_control_retained_bound(graph, physical, *, bounds):
     """
     from ..contracts.dataflow import Bounds, DataflowGraph, PhysicalDataflow, PartitionWork
     from ..contracts.dataflow_codec import compute_whole_work_id
-    from ..contracts.completion_bounds import work_completion_format_bound
+    from ..contracts.completion_bounds import work_completion_format_bound, control_value_format_bound
     from ..worker.checkpoint_budget import work_completion_member_limits, chunk_snapshot_overhead
     if type(graph) is not DataflowGraph or type(physical) is not PhysicalDataflow or type(bounds) is not Bounds:
         raise DataflowError('INVALID_CONTRACT', 'Driver bound requires the original sealed plan types')
@@ -99,7 +99,7 @@ def driver_control_retained_bound(graph, physical, *, bounds):
         # sample. Nonunique control sizing bounds all copies of shared values.
         fixed = owned_control_memory((graph, physical.stages, physical.exchanges,
             physical.splits, physical.chunk_policies), maximum=maximum)
-        members, work_bytes, completion_bytes = 0, 0, 0
+        members, work_bytes, completion_bytes, satisfaction_bytes = 0, 0, 0, 0
         chunk_stages = {s.stage_id for s in physical.stages if any(
             set(s.occurrences) <= set(cp.occurrences) for cp in physical.chunk_policies.values())}
         # ArtifactRef's original closed fields: bounded UTF32 text plus field,
@@ -126,6 +126,14 @@ def driver_control_retained_bound(graph, physical, *, bounds):
                 # maps; one input also retains its original delivery mapping.
                 work_bytes += owned_control_memory(work, maximum=maximum) + refs * (3 * ref_bytes + 8192)
                 completion_bytes += proof.decoded_resident_bytes
+                limit = limits['work_satisfactions']
+                if limit.count:
+                    satisfaction = control_value_format_bound(
+                        encoded_bytes=2 + limit.count * limit.encoded_bytes,
+                        nodes=1 + limit.count * limit.nodes)
+                    if satisfaction is None:
+                        return None
+                    satisfaction_bytes += satisfaction.decoded_resident_bytes
                 members += 1
         capture = 0
         if physical.chunk_policies:
@@ -138,8 +146,10 @@ def driver_control_retained_bound(graph, physical, *, bounds):
                 completion = chunk_completion_bound(graph, physical, stage=stage)
                 if completion is None:
                     return None
-                completion_bytes += (sum(cp.max_pending_chunks for cp in policies)
-                                     * len(stage.partitions) * completion.decoded_resident_bytes)
+                chunk_bytes = (sum(cp.max_pending_chunks for cp in policies)
+                               * len(stage.partitions) * completion.decoded_resident_bytes)
+                completion_bytes += chunk_bytes
+                satisfaction_bytes += chunk_bytes
             proof = chunk_snapshot_overhead(graph, physical.stages, exchanges=physical.exchanges,
                 sources=physical.sources, splits=physical.splits, policy=physical.policy,
                 bounds=bounds, chunk_policies=physical.chunk_policies)
@@ -161,7 +171,9 @@ def driver_control_retained_bound(graph, physical, *, bounds):
         # origins/edge projections, plus the actual reply and immutable send.
         # Each input can be granted once per original work. The 09/16 v5
         # member proof includes every origin and demand edge, never a sample.
-        r4 = ((8 + 4 * len(graph.edges)) * completion_bytes
+        # Other completion fields (source cursors, channel/state/sink roots)
+        # stay in completion_bytes; R4 does not copy those unrelated members.
+        r4 = ((8 + 4 * len(graph.edges)) * satisfaction_bytes
               if any(node.kernel.kind == 'LimitOp' for node in graph.nodes) else 0)
         result = (r4 + 4 * fixed + scalar + registration + (16 + 2 * members) * work_bytes
                   + completion_bytes + capture + 2 * SMALL_REPLY_BYTES)
@@ -601,6 +613,21 @@ class DriverControlResidency:
         if hold is None:
             raise DataflowError('FENCED', 'Control artifact has no original received event owner')
         return ControlDecode(hold)
+
+    def finish_control_step(self):
+        """Keep actual metadata after all original control callbacks returned.
+
+        Retry-only capture turns also reserve temporaries. They cannot keep
+        accumulating those finished copies while waiting for the next event.
+        Transport, endpoint, completion and service holds remain independent.
+        """
+        if self.execution is None or self._retained.released:
+            return
+        size = self._base + self.retained_bytes()
+        if size > self._retained.size and not self._retained.grow(size - self._retained.size):
+            raise DataflowError('BUDGET_EXCEEDED', 'Control step cannot retain its original metadata')
+        if size < self._retained.size:
+            self._retained.shrink_to(size)
 
     def finish_event(self, event):
         loan = self._prepaid_returns.get(id(event))

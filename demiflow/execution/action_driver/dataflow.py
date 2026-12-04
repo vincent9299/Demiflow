@@ -2321,6 +2321,10 @@ class DataflowExecution:
         if self._chunk_domains:
             from .chunk_domains import dispatch_pending
             dispatch_pending(self)
+        if self._control_residency is not None:
+            # Dispatch/capture callbacks have returned, including retry-only
+            # turns with no received event to settle their ended temporaries.
+            self._control_residency.finish_control_step()
         if not events and not replies:
             pause = min(.002, deadline_ms / 1000)
             next_share_wakeup = getattr(self._services.journal_service, 'next_request_share_wakeup', None)
@@ -2716,7 +2720,6 @@ class DataflowExecution:
         if event.kind == 'checkpoint_gap_saved':
             if self._capture_round is None or not self._capture_round.gaps.observe(event):
                 raise DataflowError('FENCED', 'Gap save has no original driver material route')
-            self._capture_round.advance()
             return
         if event.kind in CHECKPOINT_EVENTS:
             if self._capture_round is None:

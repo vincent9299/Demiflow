@@ -271,7 +271,6 @@ class CaptureRound:
     def observe(self, event):
         e = self.execution
         if self.gaps.observe(event):
-            self.advance()
             return
         registration = self.registrations.get(event.work_id)
         if (registration is None or event.payload['cut_id'] != self.cut.cut_id
@@ -299,7 +298,6 @@ class CaptureRound:
             for receiver_id in self.captured:
                 if receiver_id != event.work_id:
                     self._forward(receiver_id, event.work_id)
-            self.advance()
         elif event.kind == 'checkpoint_saved':
             value = decode_checkpoint_saved(event, bounds=e._bounds)
             if event.work_id in self.saved:
@@ -323,7 +321,6 @@ class CaptureRound:
             if previous is not None and decode_checkpoint_completed(previous, bounds=e._bounds) != ref:
                 raise DataflowError('FENCED', 'Unused capture changed its original completion')
             self.completed[event.work_id] = event
-            self.advance()
         else:
             raise DataflowError('INVALID_CONTRACT', 'Unexpected business capture event')
 
