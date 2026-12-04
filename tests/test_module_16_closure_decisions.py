@@ -84,6 +84,15 @@ def test_shared_loading_keeps_complete_original_members_and_payload():
     with pytest.raises(d.DataflowError): replace(graph, nodes=(nodes[0], changed))
 
 
+def test_loading_graph_rejects_active_subclasses_before_reading_fields():
+    class ActiveNode(d.GraphNode):
+        def __getattribute__(self, name):
+            raise AssertionError('A neutral loading query executed a caller hook')
+    node = object.__new__(ActiveNode)
+    with pytest.raises(d.DataflowError):
+        make('DataflowGraph', schema='demiflow.dataflow_graph.v5', nodes=(node,), program_loads={})
+
+
 @pytest.mark.parametrize('change', [dict(mode='other'), dict(payload_ref=None),
     dict(mode='thread_live'), dict(decoder_profile=None), dict(retained_bytes=-1),
     dict(decode_peak_bytes=99), dict(retained_bytes=True), dict(decode_peak_bytes=2**63),
@@ -134,6 +143,17 @@ def test_origin_cannot_hide_an_ancestor_in_a_typed_material(media):
     value = original()
     value['contribution'] = replace(value['contribution'], buffers=(make('ArtifactRef', media_type=media),))
     with pytest.raises(d.DataflowError): origin.encode_recovery_member_origin(value, bounds=B)
+
+
+@pytest.mark.parametrize('proxy', [False, True])
+def test_origin_projection_rejects_active_mappings_without_callbacks(proxy):
+    from types import MappingProxyType
+    class ActiveMapping(dict):
+        def get(self, *args):
+            raise AssertionError('A typed root projection executed a caller hook')
+    value = ActiveMapping(original())
+    if proxy: value = MappingProxyType(value)
+    with pytest.raises(d.DataflowError): origin.recovery_member_origin_roots(value, bounds=B)
 
 
 def test_restore_index_v3_has_distinct_origin_semantics_and_exact_format_proof():

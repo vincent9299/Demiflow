@@ -41,7 +41,7 @@ def validate_program_load_facts(value):
 
 def freeze_graph_program_loads(graph):
     """Require exact coverage of all original program occurrences in graph v5."""
-    from .dataflow import ProgramLoadFacts, shared_binding
+    from .dataflow import ProgramLoadFacts, GraphNode, FitJobNode, shared_binding
     if graph.schema != 'demiflow.dataflow_graph.v5':
         if graph.program_loads is not None:
             raise DataflowError('INVALID_CONTRACT', 'Historical graph cannot acquire loading facts')
@@ -50,6 +50,8 @@ def freeze_graph_program_loads(graph):
     if facts is None:
         raise DataflowError('INVALID_CONTRACT', 'Graph v5 requires explicit original loading facts')
     occurrences = (*graph.nodes, *graph.jobs)
+    if any(type(node) not in (GraphNode, FitJobNode) for node in occurrences):
+        raise DataflowError('INVALID_CONTRACT', 'Loading facts require exact passive original graph members')
     if len({n.occurrence_id for n in occurrences}) != len(occurrences):
         raise DataflowError('INVALID_CONTRACT', 'Program occurrences must be unique across nodes and jobs')
     programs = {n.occurrence_id: n.program_ref for n in occurrences if n.program_ref is not None}
@@ -63,7 +65,7 @@ def freeze_graph_program_loads(graph):
     for node in occurrences:
         if node.program_ref is None:
             continue
-        configuration = node.configuration if hasattr(node, 'configuration') else node.kernel.configuration
+        configuration = node.configuration if type(node) is FitJobNode else node.kernel.configuration
         shared = shared_binding(configuration, node.occurrence_id)
         fact = facts[node.occurrence_id]
         if fact.shared_owner != (None if shared is None else shared['owner']):

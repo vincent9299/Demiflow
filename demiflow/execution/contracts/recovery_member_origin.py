@@ -101,9 +101,10 @@ def decode_recovery_member_origin(raw, *, bounds):
 
 def recovery_member_origin_roots(value, *, bounds):
     """Return only actual typed work/contribution materials, without IO or ACK."""
+    from demiflow.resources.contracts import _plain_mapping
     if type(value) is bytes:
         value = decode_recovery_member_origin(value, bounds=bounds)
-    elif isinstance(value, (dict, MappingProxyType)) and type(value.get('work')) in (dict, MappingProxyType):
+    elif _plain_mapping(value) is not None and type(value.get('work')) in (dict, MappingProxyType):
         # 14 passes the authenticated document it already decoded; reuse the
         # original wire frames instead of encoding and parsing them again.
         from .bounded_values import copied_metadata
