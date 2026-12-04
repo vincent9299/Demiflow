@@ -88,6 +88,8 @@ def socket_roundtrip(endpoint, pending, *, deadline):
                 endpoint._finish_control_frame(frame)
             else:
                 raise DataflowError('FENCED', 'Renewal received an unrelated control response')
+        if pending['result'] is None and endpoint._events:
+            raise DataflowError('CAPACITY_PENDING', 'Renewal awaits original driver event consumption', retryable=True)
         if not frames:
             endpoint._wait_for_process_control(max(0, deadline-time.monotonic()))
     return pending['result']
@@ -171,6 +173,8 @@ def future_roundtrip(endpoint, pending, *, deadline, ray_backend=False):
                 time.sleep(min(.01, max(0, deadline-time.monotonic())))
         for event in events:
             endpoint._early_event(event)
+        if endpoint._events:
+            raise DataflowError('CAPACITY_PENDING', 'Renewal awaits original driver event consumption', retryable=True)
 
 
 def retire(endpoint, *, deadline):

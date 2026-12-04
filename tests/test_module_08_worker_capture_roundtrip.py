@@ -86,9 +86,10 @@ def test_original_endpoint_waits_for_real_material_installation_and_retains_rele
             assert pending['deadline'] == deadline
 
         assert endpoint._capture_confirmations[key]['installed']
-        assert executor._checkpoint_handle is not None
+        state = executor._material_captures.pending[key]
+        assert state.handle is not None and executor._checkpoint_handle is None
         if late:
-            assert not executor._checkpoint_saved
+            assert not state.saved
             executor._capture_delivery_gap(f.value, None)
         # Logical work release does not retire the original physical capture.
         endpoint._work_binding = executor._work_binding = None
@@ -106,13 +107,19 @@ def test_original_endpoint_waits_for_real_material_installation_and_retains_rele
         assert key in endpoint._checkpoint_captures
         endpoint.request_capture(f.wire)  # Exact retry after work end keeps the same installed route.
         executor._checkpoint_saver.stop(deadline=time.monotonic()+2)
-        executor._checkpoint_release_requested = '9'*64
-        executor._release_checkpoint_handle()
+        executor.receive(dict(kind='receipt', cut_id=f.command.cut_id, capture_id=key,
+            work_id=f.work.work_id, assignment_epoch=2, commit_id='9'*64, next_prefix=dict(inputs=[], outputs=[], output_positions=[])))
+        executor._material_captures.release()
         released = next(event for event in endpoint.poll(max_events=16, deadline_ms=1000)
                         if event.kind == 'checkpoint_released')
         endpoint.acknowledge_checkpoint_release(released)
         assert not endpoint._checkpoint_captures and not endpoint._capture_confirmations
         assert closed == [True]
+        assert not executor._material_captures.pending
+        assert executor._frame_workspace.query() < f.bounds.max_resident_bytes
+        executor._material_captures.advance_cut(f.command.cut_id)
+        assert key in executor._material_captures.released
+        executor._material_captures.advance_cut('e'*64)
         assert executor._frame_workspace.query() == f.bounds.max_resident_bytes
     finally:
         if executor._checkpoint_saver is not None:

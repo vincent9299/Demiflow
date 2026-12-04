@@ -120,8 +120,10 @@ def adopt(endpoint, command, *, deadline_ms):
     _startup_remaining(adoption['deadline'])
     endpoint.send_business(thaw_json(value))
     endpoint.flush_business()
-    while not adoption['confirmed']:
+    if not adoption['confirmed']:
         pump(endpoint, deadline=min(deadline, adoption['deadline']))
+    if not adoption['confirmed']:
+        raise DataflowError('CAPACITY_PENDING', 'Original adoption awaits driver event consumption', retryable=True)
     return adoption['event']
 
 

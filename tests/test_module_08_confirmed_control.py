@@ -146,8 +146,11 @@ def test_capture_installation_unknown_does_not_authorize_or_drop_original(monkey
     key=command['capture_id'];capture=endpoint._checkpoint_captures[key]
     deadline=endpoint._capture_confirmations[key]['deadline']
     assert not endpoint._capture_confirmations[key]['installed']
-    with pytest.raises(DataflowError,match='CAPACITY_PENDING'):
-        endpoint._activity_command({'kind':'data'})
+    # Business capture fixes its boundary on the original worker lock.
+    # Ordinary input remains admissible until that point; unknown install
+    # still cannot authorize gap adoption or manufacture an installed ACK.
+    endpoint._activity_command({'kind':'data'})
+    assert not endpoint._capture_confirmations[key]['installed']
     with pytest.raises(DataflowError,match='FENCED'):
         endpoint.request_capture(dict(command,deadline_ms=command['deadline_ms']+1))
     payload=checkpoint_capture_installed(capture,allocation_id=endpoint._allocation_id,
@@ -369,3 +372,38 @@ def test_thread_renewal_keeps_actual_reply_hold_until_physical_retirement(termin
     endpoint.retire_receive_buffers(deadline_ms=1000)
     assert endpoint._lease_renewal is None and budget.usage()['ingress']==0
     residency.close()
+
+
+def test_renewal_yields_queued_events_and_replays_same_original_request():
+    from demiflow.execution.hosts.lease_renewal import renew
+    from demiflow.execution.contracts.lease_control import encode_lease_renewed
+    bounds = make_bounds()
+    lease = make('WorkerLease', expires_at_ms=int(time.time()*1000)+10000)
+    target = replace(lease, expires_at_ms=lease.expires_at_ms+10000)
+    events, sent = deque(), []
+    endpoint = LocalHostEndpoint.__new__(LocalHostEndpoint)
+    endpoint._lease, endpoint._lease_renewal = lease, None
+    endpoint._activated = True
+    endpoint._closed_flag = endpoint._cleanup_completed = False
+    endpoint._assignment = SimpleNamespace(run_id='run', attempt=1, fence='fence')
+    endpoint._services = SimpleNamespace(bounds=bounds)
+    endpoint._events, endpoint._stop_pending = events, None
+    endpoint._model = None
+    endpoint.flush_business = endpoint.deliver_pending_journal_replies = lambda: None
+    endpoint._write_process_control = lambda frame, deadline: sent.append(frame)
+    endpoint._event_from_control_frame = lambda frame: frame['event']
+    endpoint._early_event = events.append
+    endpoint._capture_stop_reply = lambda frame: False
+    event = object()
+    frames = [({'type':'worker_event', 'event':event},)]
+    endpoint._read_control = lambda **kwargs: frames.pop(0)
+    endpoint._wait_for_process_control = lambda remaining: pytest.fail('driver event was not yielded')
+    with pytest.raises(DataflowError, match='CAPACITY_PENDING') as pending:
+        renew(endpoint, target, deadline_ms=1000)
+    assert pending.value.retryable and tuple(events) == (event,)
+    assert endpoint._lease is lease
+    command = endpoint._lease_renewal['command']
+    events.popleft()  # Original driver handles and releases this actual event.
+    frames.append((dict(response_to=command['operation_id'], receipt=encode_lease_renewed(command, applied_expires_at_ms=target.expires_at_ms, bounds=bounds)),))
+    renew(endpoint, target, deadline_ms=900)
+    assert endpoint._lease == target and sent[0] == sent[1]

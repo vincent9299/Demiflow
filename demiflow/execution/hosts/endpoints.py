@@ -923,10 +923,13 @@ class _EndpointBase:
                 published = True
         self._activity_send_unknown = prior_unknown and not published
 
-    def _activity_command(self, command):
-        # This is a live, per-boot control watermark, never a data identity or
-        # durable frontier. ACK/receipt/lease traffic does not admit work and
-        # must not repeatedly invalidate an otherwise current idle report.
+    def input_dispatch_ready(self, command):
+        """Project the original capture-install gate without IO or admission.
+
+        A false result leaves the exact offer in 11's original delivery ledger;
+        03 retries its registered gap after the actual installation receipt.
+        Other work/start/identity checks remain at the original send boundary.
+        """
         kind = command.get('kind')
         if kind == 'data':
             binding = getattr(self, '_work_binding', None)
@@ -944,7 +947,14 @@ class _EndpointBase:
                         ('edge_id', 'producer_partition', 'target_partition', 'route_epoch'))
                         and any(block['delivery_id'] == command.get('delivery_id')
                                 for block in gap['start_range']['blocks'])):
-                    raise DataflowError('CAPACITY_PENDING', 'Input waits for its original capture installation', retryable=True)
+                    return False
+        return True
+
+    def _activity_command(self, command):
+        # ACK/receipt/lease traffic must continue during capture installation.
+        kind = command.get('kind')
+        if not self.input_dispatch_ready(command):
+            raise DataflowError('CAPACITY_PENDING', 'Input waits for its original capture installation', retryable=True)
         if getattr(self, '_stopping', False) and kind in (
                 'assign_work', 'data', 'finite_input', 'edge_eoi', 'input_drained',
                 'close_output', 'satisfy', 'pause', 'park', 'resume', 'park_policy'):
