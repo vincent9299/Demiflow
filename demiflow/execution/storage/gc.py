@@ -724,12 +724,11 @@ class _Trace:
             for ref in evidence:
                 self.add(ref, role='evidence')
             return
-        if schema in ('demiflow.runtime_wire.v3', 'demiflow.runtime_wire.v4',
-                      'demiflow.runtime_wire.v5', 'demiflow.runtime_wire.v6',
-                      'demiflow.runtime_wire.v7', 'demiflow.runtime_wire.v8', 'demiflow.runtime_wire.v9'):
+        from demiflow.execution.contracts.dataflow_codec import RUNTIME_WIRE_SCHEMAS
+        if schema in RUNTIME_WIRE_SCHEMAS:
             from demiflow.execution.contracts.dataflow_codec import decode_wire_document
             name = value.get('type')
-            if name in ('WorkerAssignment', 'DataflowGraph', 'PhysicalDataflow'):
+            if name in ('WorkerAssignment', 'DataflowGraph', 'PhysicalDataflow', 'WorkCompletion'):
                 from demiflow.execution.contracts.dataflow_codec import wire_artifact_roots
                 for ref in wire_artifact_roots(value, type_name=name, bounds=self.bounds):
                     self.add(ref)
@@ -746,9 +745,6 @@ class _Trace:
                 return
             if name == 'WorkChunk':
                 self.work_chunk(decoded)
-                return
-            if name == 'WorkCompletion':
-                self._work_completion_roots(decoded)
                 return
             raise UnprovenGC('Wire carrier has no declared material roots')
         if schema in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
@@ -913,31 +909,11 @@ class _Trace:
                 self.add(ref)
 
     def work_completion(self, raw):
-        from ..contracts.dataflow_codec import decode_wire
-        self._admit_decode(raw)
-        work = decode_wire(raw, type_name='WorkCompletion', bounds=self.bounds)
-        self._work_completion_roots(work)
-
-    def _work_completion_roots(self, work):
-        from ..contracts.dataflow import WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3
-        if (work.schema == WORK_COMPLETION_SCHEMA_V2
-                or work.schema == WORK_COMPLETION_SCHEMA_V3 and work.chunk is None):
-            self.add(work.boundary_ref)
-        for cursor in work.sources:
-            if cursor.lease_ref is not None:
-                self.add(cursor.lease_ref)
-            for ref in cursor.pending_refs:
-                self.add(ref)
-        if work.chunk is not None:
-            self.work_chunk(work.chunk)
-        for frontier in work.channels.values():
-            if frontier.get('kind') == 'chunk_output':
-                if type(frontier['root_ref']) is not ArtifactRef:
-                    raise UnprovenGC('Persisted chunk completion cannot contain a live peer')
-                self.add(frontier['root_ref'])
-            else:
-                self.add(frontier['state_ref'])
-        for ref in (*work.operator_states.values(), *work.buffers, *work.effects, *work.sinks.values()):
+        from ..contracts.dataflow_codec import wire_artifact_roots
+        #16 owns every version's boundary/source/satisfaction grammar. In
+        # particular R4 origin inputs and demand evidence are not opaque JSON.
+        frame = self.decode(raw)
+        for ref in wire_artifact_roots(frame, type_name='WorkCompletion', bounds=self.bounds):
             self.add(ref)
 
     def channel_evidence(self, raw, *, media_type):
@@ -1143,6 +1119,7 @@ class _Trace:
                                'application/vnd.demiflow.channel_state.v5',
                                'application/vnd.demiflow.channel_state.v6',
                                'application/vnd.demiflow.channel_state.v7',
+                                'application/vnd.demiflow.channel_state.v8',
                                'application/vnd.demiflow.segment.v3', 'application/vnd.demiflow.seal.v3',
                                'application/vnd.demiflow.completed_boundary.v1'):
                     self.channel_evidence(self.read_control_material(store, ref), media_type=media)
@@ -1254,11 +1231,9 @@ class _Trace:
                     self.check(len(raw))
                     decoded = self.decode(raw)
                     if media == 'application/json':
+                        from demiflow.execution.contracts.dataflow_codec import RUNTIME_WIRE_SCHEMAS
                         schemas = {'demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6',
-                                   'demiflow.worker-frontier.v7',
-                                   'demiflow.runtime_wire.v3', 'demiflow.runtime_wire.v4',
-                                   'demiflow.runtime_wire.v5', 'demiflow.runtime_wire.v6',
-                                   'demiflow.runtime_wire.v7', 'demiflow.runtime_wire.v8', 'demiflow.runtime_wire.v9'}
+                                   'demiflow.worker-frontier.v7'} | RUNTIME_WIRE_SCHEMAS
                         if not (type(decoded) is dict and (decoded.get('schema') in schemas
                                 or set(decoded) == {'ref','count','bytes'})):
                             raise UnprovenGC('Unknown generic JSON artifact carrier')

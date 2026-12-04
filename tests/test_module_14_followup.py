@@ -228,6 +228,9 @@ def test_native_full_stream_bound_capture_save_actual_bytes(tmp_path, kind):
         view = store.for_checkpoint(register_cut(journal, bounds))
         saved = restore_record_blocks(captured, services=SimpleNamespace(store=view, bounds=bounds), frame_call=None, blocks_type=TerminalBlocks)
         try:
+            # Q3: these returned snapshots are real additional pins. Release
+            # the observations before asserting the last underlying owner exit.
+            del snapshot, second
             live.close()
             captured.close()
             assert not live.native_holdings(bounds=bounds).holdings
@@ -260,8 +263,10 @@ def test_native_close_with_reader_preserves_snapshot_until_actual_release(tmp_pa
         closed = capture.native_holdings(bounds=bounds)
         assert closed.holdings
         reader.__exit__(None, None, None)
+        closed_revision = closed.revision
+        del closed  # The observation itself pins the original parent under Q3.
         released = capture.native_holdings(bounds=bounds)
-        assert released.revision > closed.revision and not released.holdings
+        assert released.revision > closed_revision and not released.holdings
 
 
 @pytest.mark.parametrize('phase', ['begin_staging', 'prepare_staging', 'settle_staging'])
@@ -389,12 +394,25 @@ def test_public_native_snapshots_feed_actual_frame_union_and_final_release(tmp_p
         assert frame.native_bytes - one < parent.get_total_buffer_size()
         with pytest.raises(DataflowError, match='backwards'):
             frame.update_native_holdings('live', replace(first, revision=first.revision - 1))
+        del first  # The consumer index keeps numeric facts, not this query pin.
         live.close()
         frame.update_native_holdings('live', live.native_holdings(bounds=bounds))
         assert frame.native_bytes >= parent.get_total_buffer_size()
         capture.close()
         frame.update_native_holdings('capture', capture.native_holdings(bounds=bounds))
-        frame.retire_native_owner('live'); frame.retire_native_owner('capture')
+        # The explicit test-owned registrations also own ordinary metadata.
+        # Publish their actual empty lifetime only after the providers disappear.
+        import gc, weakref
+        from demiflow.execution.contracts.buffer_layout import NativeHoldingSnapshot
+        revisions = [live.native_holdings(bounds=bounds).revision,
+                     capture.native_holdings(bounds=bounds).revision]
+        refs = [weakref.ref(live), weakref.ref(capture)]
+        del live, capture
+        gc.collect()
+        assert all(ref() is None for ref in refs)
+        for key, revision in zip(('live', 'capture'), revisions):
+            frame.update_native_holdings(key, NativeHoldingSnapshot(revision + 1, (), 0))
+            frame.retire_native_owner(key)
         assert frame.native_bytes == 0
 
 
@@ -448,6 +466,7 @@ def test_failed_native_save_keeps_original_capture_then_retry_saves_dictionary(t
         after = saved.native_holdings(bounds=bounds)
         assert before.revision == after.revision and before.holdings == after.holdings
         assert saved.rows == 2
+        del before, after  # Keep both original failure assertions, then retire their query pins.
         try:
             assert saved.manifest_partitions()[0]['rows'] == 2
             assert not saved.native_holdings(bounds=bounds).holdings
@@ -479,13 +498,8 @@ def test_native_frame_rejects_before_pending_then_tracks_capture_and_last_exit(t
         wakes = []
         frame = FrameWorkspace(bounds.max_resident_bytes, wakes.append)
         live = TerminalBlocks(SimpleNamespace(store=store,bounds=bounds),'p')
-        owners = {}
         def account(owner, snapshot):
-            key = str(id(owner))
-            if key not in owners:
-                frame.register_native_owner(key,bounds=bounds)
-                owners[key] = owner
-            frame.update_native_holdings(key,snapshot)
+            frame.account_native(owner, snapshot, bounds=bounds)
         live.bind_native_accounting(account,bounds=bounds)
         original = frame.limit
         frame.limit = frame.native_bytes + 1
@@ -498,7 +512,11 @@ def test_native_frame_rejects_before_pending_then_tracks_capture_and_last_exit(t
         live.close()
         assert frame.native_bytes >= 8000
         capture.close()
-        for owner in owners:frame.retire_native_owner(owner)
+        import gc, weakref
+        refs = [weakref.ref(live), weakref.ref(capture)]
+        del live, capture
+        gc.collect()
+        assert all(ref() is None for ref in refs)
         assert frame.native_bytes == 0 and 'native' in wakes
 
 

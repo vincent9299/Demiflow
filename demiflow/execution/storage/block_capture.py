@@ -11,6 +11,7 @@ from demiflow.execution.contracts.dataflow import ArtifactRef, BlockPartition
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes
 from .segments import RecordBlocks, record_tail_storage_bound
+from .resident_snapshot import _ResidentProjection, _resident_mutation
 
 _CAPTURE_FOREST_BYTES = 1024
 _CAPTURE_ROOT_BYTES = 2048
@@ -50,6 +51,7 @@ class FrozenRecordBlocks:
     tail: FrozenTail | None = None
     native: tuple = ()  # Original immutable batch holders, each with its own close.
     kernel_scope: object = None  # Attribution only; saver still needs original capture authority.
+    _resident_projection: object = field(default=None, init=False, compare=False, repr=False)
     _native_revision: int = field(default=0, init=False, compare=False, repr=False)
     _native_wakeup: object = field(default=None, init=False, compare=False, repr=False)
     _native_account: object = field(default=None, init=False, compare=False, repr=False)
@@ -62,8 +64,8 @@ class FrozenRecordBlocks:
 
     def _native_changed(self, hold):
         object.__setattr__(self, '_native_revision', self._native_revision + 1)
-        if self._native_account is not None:
-            self._native_account(self, self.native_holdings(bounds=self._native_bounds))
+        if self._resident_projection is not None:
+            self._resident_projection.changed(force=True)
         if self._native_wakeup is not None:
             self._native_wakeup()
 
@@ -72,31 +74,43 @@ class FrozenRecordBlocks:
         if wakeup is not None and not callable(wakeup):
             raise DataflowError('INVALID_CONTRACT', 'Native wakeup must be callable')
         object.__setattr__(self, '_native_wakeup', wakeup)
+        if self._resident_projection is not None:
+            self._resident_projection.wakeup = wakeup
 
-    def bind_native_accounting(self, account, *, bounds):
-        """Admit this capture's snapshot in its caller's original physical meter."""
-        if not callable(account):
-            raise DataflowError('INVALID_CONTRACT', 'Native account requires its original callback')
-        account(self, self.native_holdings(bounds=bounds))
-        object.__setattr__(self, '_native_account', account)
-        object.__setattr__(self, '_native_bounds', bounds)
+    def _projection(self, bounds):
+        if self._resident_projection is None:
+            object.__setattr__(self, '_native_bounds', bounds)
+            object.__setattr__(self, '_resident_projection', _ResidentProjection(self, bounds, self._resident_values))
+            self._resident_projection.wakeup = self._native_wakeup
+        elif bounds != self._native_bounds:
+            raise DataflowError('INVALID_CONTRACT', 'Capture facts require original bounds')
+        return self._resident_projection
 
-    def native_holdings(self, *, bounds):
-        """Pin this capture's actual live native parents at a monotonic revision.
-
-        A close during an active borrow retains that hold until the reader
-        exits. The caller charges and drops this short snapshot in its original
-        frame; captured bytes are never treated as a new storage authority.
-        """
-        from demiflow.execution.contracts.buffer_layout import NativeHoldingSnapshot, native_buffer_holding_facts
-        admit_workspace(self.retained_bytes + 512 + 256 * len(self.native), bounds)
+    def _resident_values(self):
         values = []
         for hold in self.native:
             with hold.state.lock:
-                if hold.live and hold.state.batch is not None:
-                    values.append((hold.hold_id, native_buffer_holding_facts(hold.state.batch, bounds=bounds)))
-        return NativeHoldingSnapshot(self._native_revision, tuple(values))
+                if hold.live and hold.state.facts is not None:
+                    values.append((hold.hold_id, hold.state.facts))
+        # Native state.retained includes body/layout and is deliberately absent.
+        # Frozen roots/columns, native holder shells and scratch prefix holders
+        # remain ordinary resident objects owned by this capture.
+        ordinary = (metadata_bytes((self.partition_id, self.budget, self.columns, self.layouts))
+            + _CAPTURE_BASE_BYTES + _CAPTURE_FOREST_BYTES * len(self.forests)
+            + _CAPTURE_ROOT_BYTES * sum(len(f.roots) for f in self.forests)
+            + 512 * len(self.native) + (512 if self.tail is not None else 0))
+        return tuple(values), ordinary
 
+    def bind_native_accounting(self, account, *, bounds):
+        """Admit the capture's native union and explicit ordinary residual."""
+        self._projection(bounds).bind(account)
+        object.__setattr__(self, '_native_account', account)
+
+    def native_holdings(self, *, bounds):
+        """Return a complete immutable revision including still-live older pins."""
+        return self._projection(bounds).sample()
+
+    @_resident_mutation
     def close(self):
         failure = None
         try:
@@ -107,12 +121,6 @@ class FrozenRecordBlocks:
         for hold in self.native:
             try:
                 hold.close()
-            except BaseException as exc:
-                if failure is None:
-                    failure = exc
-        if self._native_account is not None:
-            try:
-                self._native_account(self, self.native_holdings(bounds=self._native_bounds))
             except BaseException as exc:
                 if failure is None:
                     failure = exc
@@ -173,37 +181,65 @@ def capture_record_blocks(blocks, *, bounds, capture_limit=None):
             raise DataflowError('INVALID_CONTRACT', 'Capture subwindow exceeds its original state limit')
         if retained > capture_limit:
             raise DataflowError('CAPACITY_PENDING', 'Block capture exceeds its optional retained subwindow')
-    blocks._index_call(admit_workspace, retained, bounds)
-    forests = tuple(FrozenForest(tag,
-        tuple((ArtifactRef(**entry['ref']), entry['rows'], entry['bytes'], entry['height'])
-              for entry in forest.roots), forest.rows, forest.bytes, forest._sealed)
-        for tag, forest in blocks.blocks.values())
-    if (sum(f.rows for f in forests) + blocks._tail_rows + sum(h.state.rows for h in blocks._native_pending) != blocks.rows
-            or sum(f.size for f in forests) + blocks._tail_bytes + sum(h.state.size for h in blocks._native_pending) != blocks.bytes):
-        raise DataflowError('INVALID_CONTRACT', 'Captured forest totals differ from their original blocks')
-    tail = None
-    if blocks._tail is not None:
-        tag = blocks.blocks[blocks._tail_key][0]
-        tail = FrozenTail(tag, blocks._tail_rows, blocks._tail_bytes, blocks._tail_materials,
-                          blocks._tail.retain_prefix(blocks._tail_bytes))
-    native = []
+    if blocks._native_account is None:
+        blocks._index_call(admit_workspace, retained, bounds)
+    # With a complete account the unpublished shell below admits the new
+    # capture directly, so its borrowed native body is not a second copy.
+    # An unpublished shell lets the original account admit the complete new
+    # capture before copying forests or acquiring a scratch/native pin.
+    result = FrozenRecordBlocks(blocks.partition_id, blocks.partitioned,
+        None if blocks._capture_budget is None else tuple(sorted(blocks._capture_budget.items())),
+        None if blocks.columns is None else tuple(blocks.columns), tuple(sorted(blocks._layouts)),
+        (), blocks.rows, blocks.bytes, retained, kernel_scope=getattr(blocks.store, '_kernel_scope', None))
+    projection = result._projection(bounds)
+    native, tail = [], None
     try:
-        for hold in blocks._native_pending:
-            native.append(hold.fork())
-        result = FrozenRecordBlocks(blocks.partition_id, blocks.partitioned,
-            None if blocks._capture_budget is None else tuple(sorted(blocks._capture_budget.items())),
-            None if blocks.columns is None else tuple(blocks.columns), tuple(sorted(blocks._layouts)),
-            forests, blocks.rows, blocks.bytes, retained, tail, tuple(native),
-            getattr(blocks.store, '_kernel_scope', None))
         if blocks._native_account is not None:
             result.bind_native_accounting(blocks._native_account, bounds=bounds)
+        import uuid
+        pins = tuple((uuid.uuid4().hex, hold.state.facts) for hold in blocks._native_pending)
+        projection.admit(extra=_CAPTURE_FOREST_BYTES * len(blocks.blocks) + _CAPTURE_ROOT_BYTES * roots
+            + 512 * len(pins) + (512 if blocks._tail is not None else 0), additions=pins)
+        forests = tuple(FrozenForest(tag,
+            tuple((ArtifactRef(**entry['ref']), entry['rows'], entry['bytes'], entry['height'])
+                  for entry in forest.roots), forest.rows, forest.bytes, forest._sealed)
+            for tag, forest in blocks.blocks.values())
+        if (sum(f.rows for f in forests) + blocks._tail_rows + sum(h.state.rows for h in blocks._native_pending) != blocks.rows
+                or sum(f.size for f in forests) + blocks._tail_bytes + sum(h.state.size for h in blocks._native_pending) != blocks.bytes):
+            raise DataflowError('INVALID_CONTRACT', 'Captured forest totals differ from their original blocks')
+        if blocks._tail is not None:
+            tag = blocks.blocks[blocks._tail_key][0]
+            tail = FrozenTail(tag, blocks._tail_rows, blocks._tail_bytes, blocks._tail_materials,
+                              blocks._tail.retain_prefix(blocks._tail_bytes))
+        for hold, (hold_id, _) in zip(blocks._native_pending, pins):
+            borrowed = hold.fork()
+            borrowed.hold_id = hold_id
+            borrowed.changed = result._native_changed
+            native.append(borrowed)
+        object.__setattr__(result, 'forests', forests)
+        object.__setattr__(result, 'tail', tail)
+        object.__setattr__(result, 'native', tuple(native))
+        projection.changed()
         result.bind_native_wakeup(blocks._native_wakeup)
         return result
-    except BaseException:
+    except BaseException as failure:
         for hold in native:
-            hold.close()
+            try:
+                hold.close()
+            except BaseException as cleanup:
+                failure.add_note('Native capture cleanup also failed: ' + str(cleanup))
         if tail is not None:
-            tail.prefix.close()
+            try:
+                tail.prefix.close()
+            except BaseException as cleanup:
+                # Preserve the actual prefix on the original shell until the
+                # caller's capture lifetime can establish its real exit.
+                object.__setattr__(result, 'tail', tail)
+                failure.add_note('Scratch capture cleanup also failed: ' + str(cleanup))
+        try:
+            projection.changed()
+        except BaseException as cleanup:
+            failure.add_note('Capture projection cleanup also failed: ' + str(cleanup))
         raise
 
 
@@ -225,12 +261,19 @@ def restore_record_blocks(capture, *, services, frame_call, blocks_type):
     else:
         result = blocks_type(services, capture.partition_id, partitioned=capture.partitioned,
                             budget=budget, frame_call=frame_call)
+    return _restore_capture(result, capture, services)
+
+
+@_resident_mutation
+def _restore_capture(result, capture, services):
+    """Keep the original saver reservation until its full projection is installed."""
     try:
         if capture._native_account is not None:
             result.bind_native_accounting(capture._native_account, bounds=services.bounds)
         result.bind_native_wakeup(capture._native_wakeup)
         if capture.kernel_scope is not None:
             result.store = result.store.for_kernel_spill(capture.kernel_scope, bounds=services.bounds)
+        result._resident_projection.admit(extra=capture._resident_values()[1])
         for source in capture.forests:
             key = result._block(source.tag)
             forest = result.blocks[key][1]
@@ -260,6 +303,7 @@ def restore_record_blocks(capture, *, services, frame_call, blocks_type):
             result._tail = tail.prefix.fork()
             result._tail_rows, result._tail_bytes = tail.rows, tail.size
             result._tail_materials = tail.materials
+        result._resident_projection.changed()
         return result
     except BaseException:
         result.close()
