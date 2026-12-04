@@ -115,10 +115,13 @@ def test_actual_host_observation_binding_agrees_with_neutral_assignment_gate():
     binding=assignment.physical_binding
     from demiflow.execution.scheduler.control_budget import ControlBudget
     budget=ControlBudget(capacity_bytes=B.max_resident_bytes,completion_bytes=1)
-    held=budget.acquire(('original-binding',),contract.physical_binding_format_bound(binding,bounds=B)['peak_bytes'])
-    endpoint=SimpleNamespace(_original_grant=grant,_scope_id=binding['scope_id'],
+    endpoint=SimpleNamespace(_original_grant=None,_scope_id=binding['scope_id'],
         _allocation_id=binding['allocation_id'],_boot_id=binding['boot_id'],_physical_binding=None,
-        _binding_hold=held)
+        _control_residency=SimpleNamespace(acquire=lambda size,**kw:budget.acquire(('original-binding',),size,**kw)))
+    from demiflow.execution.hosts.physical_binding import original_grant
+    from demiflow.resources.contracts import document
+    original_grant(endpoint,assignment,grant,document(grant))
+    held=endpoint._binding_hold
     observed=dict(spec_hash=binding['spec_hash'],observation=dict(
         effective_resources=thaw_json(binding['effective_resources']),observation_revision=1))
     bind_observation(endpoint,assignment,observed,grant['resource_profile'])

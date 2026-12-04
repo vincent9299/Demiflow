@@ -68,15 +68,36 @@ def _limits(limits, schema):
     return limits
 
 
+def control_value_format_bound(*, encoded_bytes, nodes, copies=6):
+    """Closed JSON/DTO residency from complete byte and value-node ceilings.
+
+    The original control meter charges 256 per value, at most 256 for its map
+    key and 128 for its table slot. Frozen mappings add at most one 256-byte
+    proxy shell per mapping value: <=896 per value. 1024 also covers traversal
+    identities and DTO shells. Four bytes per encoded byte bound UTF-32 text
+    (keys included) and integer storage. Raw buffers are separate below.
+    Keep all six original reconstruction/validation copies by default.
+    """
+    for value in (encoded_bytes, nodes, copies):
+        if type(value) is not int or value < 0:
+            raise DataflowError('INVALID_CONTRACT', 'Control format needs finite nonnegative ceilings')
+    if nodes > 65536 or max(encoded_bytes, copies) >= 2**63:
+        return None
+    resident = 1024 * nodes + 4 * encoded_bytes
+    peak = copies * resident + 4 * encoded_bytes
+    if peak >= 2**63:
+        return None
+    return CompletionFormatBound(encoded_bytes, resident, peak, peak)
+
+
 def work_completion_format_bound(limits, *, schema='demiflow.work_completion.v3'):
     """Return finite whole-format maxima, or None for an unknown member proof.
 
     4096 bytes/128 nodes cover the closed outer frame, 8 identifiers of at
     most 128 ASCII characters, 2 digests, 3 int63s, literals and field shells.
     Singleton member bounds include their own keys/container punctuation.
-    Each node has at most one mapping key; 2048 bytes covers key/value object,
-    dict/table/tuple and DTO shells. Eight bytes per encoded byte covers text,
-    integer magnitudes and original raw ownership. Six resident copies cover
+    The shared control format proof counts key/value, container/DTO shells and
+    text independently of raw ownership. Six resident copies cover
     original DTO, projection, validation, mutable parse, freeze and traversal;
     four raw copies cover JSON text, bytes and frame/encoding workspaces.
     This deliberately bounds coexistence, never just the final encoded frame.
@@ -86,13 +107,7 @@ def work_completion_format_bound(limits, *, schema='demiflow.work_completion.v3'
         return None
     encoded = 4096 + sum(limit.count * limit.encoded_bytes for limit in limits.values())
     nodes = 128 + sum(limit.count * limit.nodes for limit in limits.values())
-    if nodes > 65536 or encoded >= 2**63:
-        return None
-    resident = 2048 * nodes + 8 * encoded
-    peak = 6 * resident + 4 * encoded
-    if peak >= 2**63:
-        return None
-    return CompletionFormatBound(encoded, resident, peak, peak)
+    return control_value_format_bound(encoded_bytes=encoded, nodes=nodes)
 
 
 def validate_work_completion_limits(completion, limits, *, bounds):

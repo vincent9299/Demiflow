@@ -17,11 +17,11 @@ def measured(value, *, bounds=None):
     bounds = limits(bounds)
     proof = _Projection(bounds, emit=False, exact_only=True)
     proof.json(value, 1)
-    resident = 2048 * proof.nodes + 8 * proof.size
-    peak = 6 * resident + 4 * proof.size
-    if peak >= 2**63 or peak > bounds.max_resident_bytes:
+    from .completion_bounds import control_value_format_bound
+    value = control_value_format_bound(encoded_bytes=proof.size, nodes=proof.nodes)
+    if value is None or value.peak_bytes > bounds.max_resident_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Contract copy/encode/decode peak exceeds its original workspace')
-    return dict(encoded_bytes=proof.size, resident_bytes=resident, peak_bytes=peak)
+    return dict(encoded_bytes=proof.size, resident_bytes=value.decoded_resident_bytes, peak_bytes=value.peak_bytes)
 
 
 def copied(value, *, bounds=None):

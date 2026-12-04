@@ -204,9 +204,16 @@ def validate_physical_assignment(assignment, *, physical, grant, control_bytes, 
 
 
 def physical_binding_format_bound(value, *, bounds):
-    """Return the complete original binding copy/codec peak before transport."""
-    freeze_physical_binding(value, bounds=bounds)
-    return MappingProxyType(measured(value, bounds=bounds))
+    """Pure shape fee before copying; actual binding validation grants nothing.
+
+    Callers acquire this peak before validate_assignment_physical_binding
+    constructs its frozen copies. Measuring must not itself allocate those
+    copies or require the not-yet-admitted binding to have been installed.
+    """
+    fee = measured(value, bounds=bounds)
+    from demiflow.resources.contracts import _plain_mapping
+    _fields(_plain_mapping(value), _BINDING)
+    return MappingProxyType(fee)
 
 
 def encode_physical_binding(value, *, bounds):
