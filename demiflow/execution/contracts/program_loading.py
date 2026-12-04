@@ -59,6 +59,7 @@ def freeze_graph_program_loads(graph):
         if type(fact) is not ProgramLoadFacts or fact.manifest_ref != programs[occurrence]:
             raise DataflowError('INVALID_CONTRACT', 'Loading fact changed its original manifest binding')
         validate_program_load_facts(fact)
+    shared_groups = {}
     for node in occurrences:
         if node.program_ref is None:
             continue
@@ -68,6 +69,9 @@ def freeze_graph_program_loads(graph):
         if fact.shared_owner != (None if shared is None else shared['owner']):
             raise DataflowError('INVALID_CONTRACT', 'Loading facts changed the original shared owner')
         if shared is not None:
+            original_group = (tuple(shared['members']), shared['state_owner'])
+            if shared_groups.setdefault(shared['owner'], original_group) != original_group:
+                raise DataflowError('INVALID_CONTRACT', 'Shared loading declarations disagree on original membership')
             for member in shared['members']:
                 other = facts.get(member)
                 if other is None or (other.shared_owner, other.mode, other.payload_ref) != (

@@ -1,4 +1,4 @@
-"""Strict control JSON with an allocation-free shape pass and one parsed tree.
+"""Strict control JSON with a bounded-state shape pass and one parsed tree.
 
 No complete Unicode document or object-pairs list is built. Immutable scalar
 leaves are shared by validation/projection/freeze; only containers are rebuilt.
@@ -31,11 +31,17 @@ def _proof(size, containers, leaves, token, depth):
 
 
 class _Parser:
-    __slots__ = ('raw', 'pos', 'maximum_depth', 'emit', 'containers', 'leaves', 'token', 'depth', 'nodes')
+    __slots__ = ('raw', 'pos', 'maximum_depth', 'emit', 'containers', 'leaves', 'token', 'depth', 'nodes', 'available')
 
-    def __init__(self, raw, depth, emit):
+    def __init__(self, raw, depth, emit, available=None):
         self.raw, self.pos, self.maximum_depth, self.emit = raw, 0, depth, emit
         self.containers = self.leaves = self.token = self.depth = self.nodes = 0
+        self.available = available
+
+    def preflight(self, depth):
+        if self.available is not None:
+            from .record_codec import _admit
+            _admit(len(self.raw)+4096+2048*(depth+1), self.available)
 
     def white(self):
         raw = self.raw
@@ -102,6 +108,7 @@ class _Parser:
                         _invalid()
                     self.pos += 1
                 self.containers += 64 if mapping else 16
+                self.preflight(depth+1)
                 child = self.value(depth+1)
                 if self.emit:
                     if mapping:
@@ -143,6 +150,7 @@ class _Parser:
             raise DataflowError('INVALID_CONTRACT', 'Invalid control number') from exc
 
     def run(self):
+        self.preflight(1)
         result = self.value(1)
         self.white()
         if self.pos != len(self.raw):
@@ -150,21 +158,29 @@ class _Parser:
         return result
 
 
-def control_document_decode_bound(raw, *, bounds):
-    """Prove parse/validation/freeze peak from original bytes before allocation."""
+def _decode_bound(raw, bounds, available=None):
     if type(raw) is not bytes:
         raise DataflowError('INVALID_CONTRACT', 'Control decoder requires original bytes')
     if len(raw) > bounds.max_control_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Control document exceeds its original byte window')
-    parser = _Parser(raw, bounds.max_depth, False)
+    parser = _Parser(raw, bounds.max_depth, False, available)
     parser.run()
     return _proof(len(raw), parser.containers, parser.leaves, parser.token, parser.depth)
+
+
+def control_document_decode_bound(raw, *, bounds):
+    """Prove parse/validation/freeze peak from bytes without building a tree."""
+    return _decode_bound(raw, bounds)
 
 
 def decode_control_document(raw, *, bounds, maximum, retained):
     """Admit the complete lifecycle, then construct one tree directly from bytes."""
     from .record_codec import _admit
-    proof = control_document_decode_bound(raw, bounds=bounds)
+    # Admit the scanner itself before allocating it, then admit each extra
+    # recursion level before descent. A tiny remaining window cannot hide an
+    # uncharged full-depth preflight stack, even when the tree will be refused.
+    _admit(retained+4096, maximum, retained=retained)
+    proof = _decode_bound(raw, bounds, maximum-retained)
     _admit(retained+proof['load_peak_bytes'], maximum, retained=retained)
     return _Parser(raw, bounds.max_depth, True).run()
 

@@ -68,6 +68,22 @@ def test_loading_preserves_jobs_and_value_edges_and_unknown_is_not_zero():
     assert live.decode_peak_bytes == 200
 
 
+def test_shared_loading_keeps_complete_original_members_and_payload():
+    a, b = 'a'*64, 'b'*64
+    config = {'shared_actor': dict(owner=a, members=[a, b], state_owner=b)}
+    first = program(shared_owner=a)
+    second = replace(first, manifest_ref=replace(first.manifest_ref, digest='c'*64, key='second'), decode_peak_bytes=300)
+    nodes = tuple(make('GraphNode', occurrence_id=occurrence, program_ref=fact.manifest_ref,
+        kernel=replace(make('KernelSpec'), configuration=config)) for occurrence, fact in ((a, first), (b, second)))
+    graph = make('DataflowGraph', schema='demiflow.dataflow_graph.v5', nodes=nodes, program_loads={a: first, b: second})
+    assert wire.decode_wire(wire.encode_wire(graph, type_name='DataflowGraph', bounds=B), type_name='DataflowGraph', bounds=B) == graph
+    with pytest.raises(d.DataflowError):
+        replace(graph, program_loads={a: first, b: replace(second, payload_ref=make('ArtifactRef', key='other'))})
+    changed = replace(nodes[1], kernel=replace(nodes[1].kernel, configuration={
+        'shared_actor': dict(owner=a, members=[a, b, 'd'*64], state_owner=b)}))
+    with pytest.raises(d.DataflowError): replace(graph, nodes=(nodes[0], changed))
+
+
 @pytest.mark.parametrize('change', [dict(mode='other'), dict(payload_ref=None),
     dict(mode='thread_live'), dict(decoder_profile=None), dict(retained_bytes=-1),
     dict(decode_peak_bytes=99), dict(retained_bytes=True), dict(decode_peak_bytes=2**63),
@@ -164,6 +180,26 @@ def test_gap_range_v2_exact_identity_and_v1_golden():
     assert first == checkpoint_gap_capture_key('1'*64, **args, start_range=gap_range())
     assert first != checkpoint_gap_capture_key('1'*64, **args, start_range=gap_range(1, 2))
     with pytest.raises(d.DataflowError): checkpoint_gap_capture_key('1'*64, **args, start_range=dict(kind='edge', through_route=0, blocks=[]))
+
+
+def test_material_control_recomputes_v2_range_and_fences_v1_downgrade():
+    from test_module_16_contract_delivery_20261204 import material_capture_fixture, coverage
+    from demiflow.execution.contracts import checkpoint_control as control
+    work, assignment, legacy, binding = material_capture_fixture()
+    binding = dict(binding, schema='demiflow.checkpoint_capture.v2')
+    lease, gap = assignment.lease, binding['gap']
+    capture = checkpoint_gap_capture_key(binding['cut_key'], plan_revision=assignment.plan_revision,
+        stage_id=work.stage_id, partition_id=work.partition_id, **gap,
+        work_id=work.work_id, allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=2)
+    value = control.checkpoint_capture_command(None, capture_id=capture, role='material_only',
+        work_id=work.work_id, assignment_epoch=2, deadline_ms=1000, gap_binding=None, native_binding=binding, bounds=B)
+    command = control.decode_checkpoint_capture_command(value, bounds=B)
+    control.validate_checkpoint_capture_owner(command, assignment=assignment, work=work, assignment_epoch=2)
+    for changed in (dict(value, capture_id=legacy), dict(value, native_binding=dict(binding,
+            gap=dict(gap, start_range=coverage(rows=((1, 2),)))))):
+        decoded = control.decode_checkpoint_capture_command(changed, bounds=B)
+        with pytest.raises(d.DataflowError, match='FENCED'):
+            control.validate_checkpoint_capture_owner(decoded, assignment=assignment, work=work, assignment_epoch=2)
 
 
 @pytest.mark.parametrize('value', [{'a': [None, True, False, -123, 1.25, '汉字', '\\"\n']},

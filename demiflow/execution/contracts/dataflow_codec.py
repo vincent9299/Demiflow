@@ -1692,6 +1692,7 @@ def _cross_graph(p):
                 p['program_loads'][n['occurrence_id']]['manifest_ref'] != n['program_ref'] for n in programs):
             raise _err('Graph loading facts differ from original program membership')
         from .dataflow import shared_binding
+        shared_groups = {}
         for node in programs:
             config = node['configuration'] if 'configuration' in node else node['kernel']['configuration']
             shared = shared_binding(config, node['occurrence_id'])
@@ -1699,6 +1700,9 @@ def _cross_graph(p):
             if fact['shared_owner'] != (None if shared is None else shared['owner']):
                 raise _err('Loading facts changed the original shared owner')
             if shared is not None:
+                original_group = (tuple(shared['members']), shared['state_owner'])
+                if shared_groups.setdefault(shared['owner'], original_group) != original_group:
+                    raise _err('Shared loading declarations disagree on original membership')
                 for member in shared['members']:
                     other = p['program_loads'].get(member)
                     if other is None or any(other[key] != fact[key] for key in ('shared_owner', 'mode', 'payload_ref')):
