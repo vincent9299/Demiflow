@@ -403,8 +403,11 @@ class RayHostEndpoint(_EndpointBase):
         original = self._assignment
         if self._assignment is None:
             from demiflow.execution.hosts.environment import allocation_environment
+            if self._control_residency is None:
+                raise DataflowError('UNKNOWN_EFFECT', 'Environment preflight has no original control account')
             environment = allocation_environment(assignment, store=self._services.store,
-                                                 bounds=self._services.bounds)
+                bounds=self._services.bounds, deadline=deadline,
+                control_memory=lambda size: self._control_residency.acquire(size, lane='control'))
             _startup_remaining(deadline)
             self._connector.stage_environment(self._allocation_id, environment)
         try:

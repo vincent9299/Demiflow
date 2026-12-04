@@ -137,14 +137,9 @@ class ManagedProcessUnit:
         return resolve_evidence(self.root, scope_id, allocation_id, reference)
 
     def _read_record(self, path):
-        try:
-            with open(path, "rb") as stream:
-                raw = stream.read(8193)
-        except FileNotFoundError:
-            return None
-        if len(raw) > 8192:
-            raise ResourceError("INVALID_SPEC", "process unit record exceeds byte budget")
-        return json.loads(raw)
+        from .evidence import read_evidence_file
+        raw = read_evidence_file(Path(path))
+        return None if raw is None else json.loads(raw)
 
     def prepare(self, scope_id, allocation_id, spec_hash):
         """Durable allocation identity before any spawn: recovery can find it."""

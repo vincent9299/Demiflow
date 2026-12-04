@@ -125,6 +125,7 @@ def capture_case():
     endpoint._last_checkpoint_bundle_release=frozenset()
     endpoint._last_checkpoint_release=endpoint._last_completed_capture=None
     endpoint._capture_confirmations={}
+    endpoint._work_inputs_hold=endpoint._work_whole_inputs=None
     endpoint._work_dispatch=None
     endpoint._scope_id='scope'
     endpoint._lease_renewal=None
@@ -173,8 +174,9 @@ def test_physical_restore_rejects_legacy_state_without_index():
         validate_physical_restore(assignment,recovery_image=object())
 
 
+@pytest.mark.parametrize('version', [2,3])
 @pytest.mark.parametrize('phase', ['resume', 'parked'])
-def test_physical_restore_preserves_one_authenticated_index_through_k3(phase):
+def test_physical_restore_preserves_one_authenticated_index_through_k3(phase,version):
     index=pytest.importorskip('demiflow.execution.contracts.restore_index')
     import hashlib
     from dataclasses import asdict
@@ -182,17 +184,19 @@ def test_physical_restore_preserves_one_authenticated_index_through_k3(phase):
     from demiflow.execution.hosts.restore_binding import physical_restore_payload,validate_physical_restore
     from demiflow.execution.contracts.worker import validate_payload
     bounds=make_bounds();work=make('PartitionWork')
-    value=dict(schema=index.SCHEMA,run_id='run',action_id='action',plan_id='a'*64,
+    value=dict(schema=index.SCHEMA if version==3 else index.SCHEMA_V2,run_id='run',action_id='action',plan_id='a'*64,
         plan_revision=1,commit_id='b'*64,
         image_ref=asdict(make('ArtifactRef',media_type='application/x-demiflow-recovery-image-v3')),
         members=[dict(participant_id=wire.compute_participant_id(work.stage_id,work.partition_id),
             work_id=work.work_id,stage_id=work.stage_id,partition_id=work.partition_id,
             work_digest=wire.wire_digest(work,'PartitionWork',bounds),restore_ref=asdict(make('ArtifactRef')),
             phase=phase,origin_commit_id='b'*64 if phase=='resume' else 'c'*64,
-            origin_image_ref=asdict(make('ArtifactRef',media_type='application/x-demiflow-recovery-image-v3')),
+            origin_image_ref=asdict(make('ArtifactRef',media_type=(
+                'application/x-demiflow-recovery-member-origin-v1' if version==3 and phase=='parked'
+                else 'application/x-demiflow-recovery-image-v3'))),
             prior_assignment_epoch=7)])
     raw=index.encode_restore_index(value,bounds=bounds)
-    ref=make('ArtifactRef',digest=hashlib.sha256(raw).hexdigest(),size_bytes=len(raw),media_type=index.MEDIA)
+    ref=make('ArtifactRef',digest=hashlib.sha256(raw).hexdigest(),size_bytes=len(raw),media_type=index.MEDIA if version==3 else index.MEDIA_V2)
     binding=index.restore_index_binding(value,index_ref=ref,bounds=bounds)
     assignment=make('WorkerAssignment',run_id='run',action_id='action',plan_id='a'*64,
         plan_revision=1,restore_refs=(),restore_index=binding,bounds=bounds)
@@ -346,6 +350,7 @@ def test_thread_renewal_keeps_actual_reply_hold_until_physical_retirement(termin
     endpoint._state=SimpleNamespace(read_allocation=lambda *args:dict(cleanup='CONFIRMED',boot_id=lease.boot_id))
     endpoint._receive_buffers_retired=False;endpoint._frame_admission=None
     endpoint._capture_confirmations={}
+    endpoint._work_inputs_hold=endpoint._work_whole_inputs=None
     if terminal_error:
         endpoint._cleanup_completed=True
         with pytest.raises(DataflowError,match='DEADLINE_EXCEEDED'):

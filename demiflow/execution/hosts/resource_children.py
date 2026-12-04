@@ -25,6 +25,10 @@ def validate_page(page, allocation, *, bounds, limit, run_id, after=None):
 
 
 def inventory(state, scope_id, allocation_id, *, bounds, deadline=None):
+    from demiflow.resources.recovery_workspace import admit_retained
+    if hasattr(state.journal, 'request_child_process_page'):
+        # Only the closed owner/cursor/digest survives any one page.
+        admit_retained(16384)
     while True:
         try:
             return _inventory_once(state, scope_id, allocation_id, bounds=bounds, deadline=deadline)
@@ -47,36 +51,40 @@ def _inventory_once(state, scope_id, allocation_id, *, bounds, deadline):
                     inventory_revision=None, member_digest=None, owner=None)
     from demiflow.execution.contracts.dataflow import thaw_json
     from demiflow.execution.contracts.recovery_contract import document
+    from demiflow.resources.recovery_workspace import reader_phase, reader_bounds
     cursor = expected = original_owner = None
     count = 0
     digest = hashlib.sha256(b'[')
     while True:
         if deadline is not None and time.monotonic() >= deadline:
             raise ResourceError('CLEANUP_UNCONFIRMED', 'Original child census exceeded recovery deadline')
-        page = state.child_process_page(scope_id, allocation_id, after=cursor, limit=1, bounds=bounds)
-        pair = (page['coverage'], page['total_count'], page['inventory_revision'])
-        if expected is None:
-            expected = pair
-        if pair != expected:
-            raise ResourceError('FENCED', 'Original child inventory changed its complete count or revision')
-        admit_workspace(8192+8*json_memory(page, maximum=bounds.max_resident_bytes), bounds)
-        for member in page['members']:
-            if original_owner is None:
-                original_owner = member['owner']
-            elif member['owner'] != original_owner:
-                raise ResourceError('FENCED', 'Child census mixes original physical owners')
-            if count:
-                digest.update(b',')
-            digest.update(document(thaw_json(member), maximum=bounds.max_control_bytes))
-            count += 1
-        next_cursor = page['next_cursor']
-        if next_cursor is None:
-            if count != pair[1]:
-                raise ResourceError('ARTIFACT_MISMATCH', 'Original child inventory omitted members')
-            digest.update(b']')
-            return dict(coverage=pair[0], total_count=count, inventory_revision=pair[2],
-                        member_digest=digest.hexdigest(), owner=original_owner)
-        if next_cursor == cursor:
-            raise ResourceError('ARTIFACT_MISMATCH', 'Original child inventory cursor did not advance')
-        cursor = next_cursor
-        page = member = None
+        with reader_phase(bounds) as page_bounds:
+            page = state.child_process_page(scope_id, allocation_id, after=cursor, limit=1, bounds=page_bounds)
+            pair = (page['coverage'], page['total_count'], page['inventory_revision'])
+            if expected is None:
+                expected = pair
+            if pair != expected:
+                raise ResourceError('FENCED', 'Original child inventory changed its complete count or revision')
+            admit_workspace(8192+8*json_memory(page, maximum=bounds.max_resident_bytes), reader_bounds(page_bounds))
+            for member in page['members']:
+                if original_owner is None:
+                    original_owner = member['owner']
+                elif member['owner'] != original_owner:
+                    raise ResourceError('FENCED', 'Child census mixes original physical owners')
+                if count:
+                    digest.update(b',')
+                digest.update(document(thaw_json(member), maximum=bounds.max_control_bytes))
+                count += 1
+            next_cursor = page['next_cursor']
+            if next_cursor is None:
+                if count != pair[1]:
+                    raise ResourceError('ARTIFACT_MISMATCH', 'Original child inventory omitted members')
+                digest.update(b']')
+                result = dict(coverage=pair[0], total_count=count, inventory_revision=pair[2],
+                              member_digest=digest.hexdigest(), owner=original_owner)
+                page = member = None
+                return result
+            if next_cursor == cursor:
+                raise ResourceError('ARTIFACT_MISMATCH', 'Original child inventory cursor did not advance')
+            cursor = next_cursor
+            page = member = None

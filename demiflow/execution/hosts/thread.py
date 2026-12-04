@@ -365,7 +365,9 @@ class ThreadHostEndpoint(_EndpointBase):
         if command.get('kind') == 'receipt':
             self.preflight_receipt(command)
         prior_unknown = self._activity_send_unknown
-        self._activity_send_unknown = True
+        changes_activity = command.get('kind') == 'assign_work' or 'activity_generation' in command
+        if changes_activity:
+            self._activity_send_unknown = True
         if command.get('kind') == 'assign_work':
             # The host control thread carries the original allocation context.
             if self._pending_work_send is None:

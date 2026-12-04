@@ -47,7 +47,7 @@ def test_original_resource_fact_and_actual_sender_recovery_agree(original,count,
     with pytest.raises(ResourceError):state.record_unit_exit_verification(SCOPE,'a',dict(expected,member_digest='e'*64),bounds=service._bounds)
 
 
-@pytest.mark.parametrize('budget_bytes',[16<<20,64<<20,None])
+@pytest.mark.parametrize('budget_bytes',[1<<20,16<<20,64<<20,None])
 def test_recovery_entry_rechecks_closed_scope_unit_before_releasing_sender(original,budget_bytes):
     import os,subprocess,sys,time,uuid
     from demiflow.resources.process_unit import ManagedProcessUnit,_save,process_identity
@@ -80,7 +80,7 @@ def test_recovery_entry_rechecks_closed_scope_unit_before_releasing_sender(origi
             raw_window_bytes=0,operation_bytes=0)
         assert budget.available()<4<<20  # The former arbitrary4MiB floor failed here.
     else:
-        budget=ControlBudget(capacity_bytes=budget_bytes,completion_bytes=1<<20)
+        budget=ControlBudget(capacity_bytes=budget_bytes,completion_bytes=(128<<10 if budget_bytes==1<<20 else 1<<20))
     account=lambda n:budget.acquire(('recovery',uuid.uuid4().hex),n)
     kwargs=dict(file_slots=store.file_slots,control_memory=account,max_bytes=budget.available())
     try:
@@ -95,3 +95,36 @@ def test_recovery_entry_rechecks_closed_scope_unit_before_releasing_sender(origi
     finally:
         if fd is not None:os.close(fd)
         store.close()
+
+
+@pytest.mark.parametrize('count', [0, 3])
+def test_actual15_census_pages_borrow_one_original_window_and_keep_unknown_hold(original, count):
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    from demiflow.resources.recovery_workspace import phase
+    service, journal, expected = recovery(original, child_count=count, legacy=False)
+    full_resource_columns(journal)
+    state = RunResourceState(journal, cleanup_scope=SCOPE)
+    bounds = replace(service._bounds, max_resident_bytes=1 << 20, max_control_bytes=8192)
+    budget = ControlBudget(capacity_bytes=1 << 20, completion_bytes=128 << 10)
+    available = budget.available()
+    pending = budget.acquire(('unresolved-original-probe',), 128 << 10)
+    read = journal.request_child_process_page
+    pages = []
+    def observed(fence, **kwargs):
+        # The real15 reader sees only a window actually held in the same07
+        # account. Its wire/JSON preflight is not treated as a quota grant.
+        assert sum(budget.usage().values()) >= kwargs['bounds'].max_resident_bytes + pending.size
+        pages.append(kwargs['bounds'].max_resident_bytes)
+        return read(fence, **kwargs)
+    journal.request_child_process_page = observed
+    sequence = iter(range(100))
+    with phase(lambda n: budget.acquire(('recovery', next(sequence)), n),
+               raw_bytes=4096, maximum=available):
+        census = state.child_process_inventory(SCOPE, 'a', bounds=bounds)
+        assert census['total_count'] == count
+        assert census['member_digest'] == expected['member_digest']
+        assert len(pages) == max(1, count)
+        assert not pending.released
+    assert sum(budget.usage().values()) == pending.size
+    pending.release()
+    assert not any(budget.usage().values())

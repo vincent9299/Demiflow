@@ -263,6 +263,7 @@ def test_actual_ray_renewal_keeps_original_rpc_and_reply_budget_until_retirement
         endpoint._state = NS(read_allocation=lambda *args: dict(cleanup='CONFIRMED', boot_id=lease.boot_id))
         endpoint._receive_buffers_retired, endpoint._frame_admission = False, None
         endpoint._capture_confirmations = {}
+        endpoint._work_inputs_hold = endpoint._work_whole_inputs = None
         endpoint.retire_receive_buffers(deadline_ms=2000)
         assert endpoint._lease_renewal is None and budget.usage()['ingress'] == 0
     finally:

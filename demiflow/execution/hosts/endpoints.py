@@ -184,6 +184,8 @@ class _EndpointBase:
         self._activity_send_unknown = False
         self._work_binding = None
         self._work_dispatch = None
+        self._work_whole_inputs = None
+        self._work_inputs_hold = None
         self._last_released_work = None
         self._work_started = False
         self._pending_work_send = None
@@ -492,6 +494,7 @@ class _EndpointBase:
         from .capture_route import retire as retire_capture
         for capture_id in tuple(self._capture_confirmations):
             retire_capture(self, capture_id)
+        self._retire_work_inputs()
         self._receive_buffers_retired=True
 
     def _build_launch(self, assignment: "WorkerAssignment", *, deadline) -> tuple[dict, dict, dict]:
@@ -671,7 +674,7 @@ class _EndpointBase:
                 return  # 15 authenticates the original registered capture in its transaction.
             raise DataflowError("FENCED", "Worker event differs from the dispatched work")
 
-    def assign_work(self, work, *, assignment_epoch, restore_ref=None):
+    def assign_work(self, work, *, assignment_epoch, restore_ref=None, whole_inputs=None):
         """Send one authorized work through the original channel without waiting for startup."""
         from demiflow.execution.contracts.dataflow import PartitionWork
 
@@ -682,10 +685,17 @@ class _EndpointBase:
                 or not 0 < assignment_epoch < 2**63
                 or restore_ref is not None and type(restore_ref) is not ArtifactRef):
             raise DataflowError('INVALID_CONTRACT', 'Invalid authorized work dispatch')
+        registration = None
+        if whole_inputs is not None:
+            from ..contracts.whole_registration import validate_whole_input_registration
+            registration = validate_whole_input_registration(whole_inputs, assignment=assignment,
+                work=work, assignment_epoch=assignment_epoch, bounds=assignment.bounds)
+        elif work.chunk is None and work.input_refs:
+            raise DataflowError('FENCED', 'Whole fixed inputs differ from the original sealed action without their pending registration')
         binding = (work.work_id, assignment_epoch)
         dispatch = (work, assignment_epoch, restore_ref)
         if self._work_binding == binding:
-            if self._work_dispatch != dispatch:
+            if self._work_dispatch != dispatch or self._work_whole_inputs != registration:
                 raise DataflowError('INVALID_CONTRACT', 'Original work dispatch changed its payload')
             if self._work_started:
                 return
@@ -711,22 +721,60 @@ class _EndpointBase:
                 bounds=assignment.bounds)
         else:
             from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
-            if (work.input_refs or work.work_id != compute_whole_work_id(assignment.action_id,
+            if (work.work_id != compute_whole_work_id(assignment.action_id,
                     assignment.plan_revision, work.stage_id, work.partition_id)):
                 raise DataflowError('FENCED', 'Whole work differs from the original sealed action')
         wire = encode_wire(work, type_name='PartitionWork', bounds=assignment.bounds).decode()
+        if self._work_binding is None and registration is not None and self._control_residency is not None:
+            from ..contracts.control_memory import owned_control_memory
+            size = owned_control_memory(registration, maximum=assignment.bounds.max_control_bytes)
+            held = self._control_residency.acquire(size, lane='control')
+            if held is None:
+                raise DataflowError('CAPACITY_PENDING', 'Whole registration awaits original control credit', retryable=True)
+            self._work_inputs_hold = held
         self._work_binding = binding
         self._work_dispatch = dispatch
+        self._work_whole_inputs = registration
         command = {'kind': 'assign_work', 'work': wire, 'assignment_epoch': assignment_epoch,
             'restore_ref': asdict(restore_ref) if restore_ref is not None else None,
             'run_id': assignment.run_id, 'attempt': assignment.attempt, 'fence': assignment.fence,
             'allocation_id': self._allocation_id, 'boot_id': self._boot_id, 'scope_id': self._scope_id,
             'plan_revision': assignment.plan_revision, 'controller_epoch': assignment.attempt}
+        if registration is not None:
+            from ..contracts.dataflow import thaw_json
+            command['whole_inputs'] = thaw_json(registration)
         self._dispatching_work = command
         try:
             self.send_business(command)
         finally:
             self._dispatching_work = None
+
+    def request_work_frontier(self, work_id, assignment_epoch, request_id):
+        """Send the original common-boundary request; poll returns the real event.
+
+        Exact retries keep the same command and09's original pending request.
+        Sending grants no frontier/stop authority and does not advance activity.
+        """
+        if (not self._activated or self._cleanup_completed or self._closed_flag or self._stopping
+                or self._work_binding != (work_id, assignment_epoch)):
+            raise DataflowError('FENCED', 'Frontier request differs from the original active work')
+        if not self._work_started:
+            raise DataflowError('CAPACITY_PENDING', 'Frontier waits for the original work_started', retryable=True)
+        if self._lease.expires_at_ms <= self._services.clock_ms():
+            raise DataflowError('FENCED', 'Physical worker lease has expired')
+        from ..contracts.work_satisfaction import request_work_frontier
+        from ..contracts.dataflow import thaw_json
+        command = request_work_frontier(run_id=self._assignment.run_id,
+            allocation_id=self._allocation_id, boot_id=self._boot_id, work_id=work_id,
+            assignment_epoch=assignment_epoch, request_id=request_id, bounds=self._services.bounds)
+        self.send_business(thaw_json(command))
+
+    def _retire_work_inputs(self):
+        held = self._work_inputs_hold
+        if held is not None:
+            held.release()
+            self._work_inputs_hold = None
+        self._work_whole_inputs = None
 
     def release_work(self, work_id, *, assignment_epoch, completion_ref):
         """Forget only the exact logical binding already released by the worker."""
@@ -746,6 +794,7 @@ class _EndpointBase:
         self._last_released_work = released
         self._work_binding = None
         self._work_dispatch = None
+        self._retire_work_inputs()
         self._work_started = False
 
     def _k3_envelope(self, kind: str, payload: dict) -> dict:
@@ -856,7 +905,10 @@ class _EndpointBase:
     def _send_observed_frames(self, frames, *, batch):
         """Publish only an actually submitted activity generation in passive views."""
         prior_unknown = self._activity_send_unknown
-        self._activity_send_unknown = True
+        changes_activity = any(command.get('kind') == 'assign_work' or 'activity_generation' in command
+                               for command, _ in frames)
+        if changes_activity:
+            self._activity_send_unknown = True
         self._send_business_frames(frames, batch=batch)
         published = False
         for command, _ in frames:

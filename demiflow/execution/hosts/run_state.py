@@ -168,6 +168,8 @@ class RunResourceState:
         bounded = self.cleanup_only if bounded is None else bounded
         if bounded and len(raw) > self.max_document_bytes:
             raise ResourceError('QUOTA_EXCEEDED', 'original resource control document exceeds byte budget')
+        from demiflow.resources.recovery_workspace import admit_document
+        admit_document(len(raw))
         return json.loads(raw)
 
     @staticmethod
@@ -230,12 +232,44 @@ class RunResourceState:
                               "AND scope_id>? ORDER BY scope_id LIMIT ?", (run_id, after, self.page_size)).fetchall()
             return [self._scope_row(db, row[0], bounded=True) for row in rows]
 
+    def recovery_document_bytes(self, run_id):
+        """Inspect only lengths before reading any original recovery documents.
+
+        One scalar per table, independent of inventory cardinality. The run
+        lease fences these rows; new bounded cleanup facts get their own room.
+        None proves the original run has no resource scope, including closed.
+        """
+        identifier(run_id)
+        with self.journal._connection() as db:
+            if not self._tables_exist(db) or db.execute(
+                    'SELECT 1 FROM resource_scopes WHERE run_id=? LIMIT 1', (run_id,)).fetchone() is None:
+                return None
+            size = db.execute('SELECT MAX(length(CAST(document AS BLOB))) FROM execution_state').fetchone()[0] or 0
+            for table, fields in (
+                    ('resource_scopes', ('document','close_document')),
+                    ('resource_allocations', ('spec','effective','document')),
+                    ('resource_intents', ('document',)),
+                    ('resource_operations', ('receipt',))):
+                if db.execute('SELECT 1 FROM sqlite_master WHERE name=?', (table,)).fetchone() is None:
+                    continue
+                for field in fields:
+                    clause = ('run_id=?' if table == 'resource_scopes' else
+                              'scope_id IN (SELECT scope_id FROM resource_scopes WHERE run_id=?)')
+                    value = db.execute('SELECT MAX(length(CAST('+field+' AS BLOB))) FROM '+
+                                       table+' WHERE '+clause, (run_id,)).fetchone()[0]
+                    size = max(size, value or 0)
+            if size > MAX_DOCUMENT_BYTES:
+                raise ResourceError('QUOTA_EXCEEDED', 'Original recovery document exceeds resource format')
+            return min(MAX_DOCUMENT_BYTES, max(2048, size + 2048))
+
     def child_process_page(self, scope_id, allocation_id, *, after=None, limit=32, bounds):
         """Borrow the journal's original complete-count page after scope checking."""
         identifier(scope_id);identifier(allocation_id)
         self._check_cleanup_scope(scope_id)
         before=self.resource_owner()
         row=self.read_cleanup_allocation(scope_id,allocation_id)
+        from demiflow.resources.recovery_workspace import reader_bounds
+        bounds = reader_bounds(bounds)
         page=self.journal.request_child_process_page(before[2],allocation_id=allocation_id,
             after=after,limit=limit,bounds=bounds)
         if before!=self.resource_owner():
