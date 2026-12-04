@@ -76,3 +76,24 @@ def test_model_relaxation_preserves_ordered_branch_material_and_full_cohort_prog
     ordered = [e for e in physical.exchanges if e.edge_id in required]
     assert ordered and all(e.mode == 'finite_sealed' for e in ordered)
     assert validate_model_delivery(physical)
+
+
+def test_fixed_training_reference_keeps_zero_row_participants_and_completion_proof(tmp_path):
+    import lance
+    import pyarrow as pa
+    from demiflow.data.sources import LanceSource
+    from demiflow.lance.model import LanceScanSpec
+    from demiflow.planning.dataflow_training import reference_only_sources
+    from demiflow.planning.dataflow_place import validate_whole_completion_bounds
+    path = str(tmp_path / 'train.lance')
+    fixed = lance.write_dataset(pa.table({'x': ['train']}), path)
+    owner = object()
+    train = Dataset(LanceSource(LanceScanSpec(path, version=fixed.version)), LogicalPlan(), owner)
+    holdout = Dataset(ItemsSource(({'x': 'holdout'},)), LogicalPlan(), owner)
+    graph, physical = placed(holdout.map_batches(train.fit(recipe=recipe()).select(steps=[2])))
+    references = reference_only_sources(graph)
+    assert len(references) == 1
+    assert not references.intersection(occ for stage in physical.stages for occ in stage.occurrences)
+    assert not references.intersection(split.source_id for split in physical.splits)
+    assert references <= {source.source_id for source in physical.sources}
+    validate_whole_completion_bounds(graph, physical)

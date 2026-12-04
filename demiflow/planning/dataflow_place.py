@@ -968,23 +968,11 @@ def _check_bounds(bounds: Bounds) -> None:
             raise _error("BUDGET_EXCEEDED", "bounds field must be a positive int (0 never means unlimited)", field=name)
 
 
-def validate_whole_completion_bounds(graph, physical):
-    """Prove mandatory whole-work formats inside the original sealed grants.
-
-    C excludes publication, driver operations and checkpoint H. This checks
-    the enclosing capacity only; the driver's original ControlBudget still
-    admits and retains each actual completion in its own completion lane.
-    Candidate search calls this only after choosing the full physical layout,
-    so a discarded whole candidate cannot veto a proved chunk alternative.
-    """
+def _whole_completion_proofs(graph, physical):
+    """Query the original owners for each mandatory whole-work identity."""
     from demiflow.execution.compiler_support.capabilities import whole_completion_bound
-    from demiflow.execution.contracts.dataflow import PartitionWork, stage_work_buffer_bytes
+    from demiflow.execution.contracts.dataflow import PartitionWork
     from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
-    from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
-    reservation = PublicationReservation(graph, physical.stages, physical.bounds,
-        declared=physical.residency.control_reserved_bytes,
-        checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes)
-    control = reservation.base - reservation.operation_bytes
     chunk_members = {occ for chunk in physical.chunk_policies.values() for occ in chunk.occurrences}
     sources = {node.occurrence_id for node in graph.nodes if node.kind == 'source'}
     source_splits = {source: tuple(split.split_id for split in physical.splits
@@ -1002,20 +990,99 @@ def validate_whole_completion_bounds(graph, physical):
             work = PartitionWork('demiflow.partition_work.v1',
                 compute_whole_work_id(graph.action_id, physical.plan_revision, stage.stage_id, partition),
                 stage.stage_id, partition, originals, ())
-            proof = whole_completion_bound(graph, physical, stage=stage, work=work)
-            if proof is None:
-                raise _error('UNSUPPORTED_CAPABILITY', 'Whole completion has no complete original member/format proof',
-                             stage_id=stage.stage_id, partition_id=partition)
-            workspace = stage_work_buffer_bytes(physical, work=work)
-            if workspace is None:
-                raise _error('UNSUPPORTED_CAPABILITY', 'Whole completion has no original work workspace',
-                             stage_id=stage.stage_id)
-            if (proof.encoded_bytes > min(physical.bounds.max_control_bytes, physical.bounds.max_state_bytes)
-                    or proof.peak_bytes > min(control, workspace, physical.bounds.max_resident_bytes)):
-                raise _error('RESOURCE_INFEASIBLE', 'Whole completion exceeds its original control or work workspace',
-                    stage_id=stage.stage_id, partition_id=partition,
-                    encoded_bytes=proof.encoded_bytes, peak_bytes=proof.peak_bytes,
-                    control_bytes=control, work_bytes=workspace)
+            yield stage, work, whole_completion_bound(graph, physical, stage=stage, work=work)
+
+
+def validate_whole_completion_bounds(graph, physical):
+    """Recheck mandatory formats against the final original sealed grants.
+
+    C excludes publication, driver operations and checkpoint H. The driver's
+    original ControlBudget still owns admission into its completion lane.
+    """
+    from demiflow.execution.contracts.dataflow import stage_work_buffer_bytes
+    from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
+    reservation = PublicationReservation(graph, physical.stages, physical.bounds,
+        declared=physical.residency.control_reserved_bytes,
+        checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes)
+    control = reservation.base - reservation.operation_bytes
+    for stage, work, proof in _whole_completion_proofs(graph, physical):
+        if proof is None:
+            raise _error('UNSUPPORTED_CAPABILITY', 'Whole completion has no complete original member/format proof',
+                         stage_id=stage.stage_id, partition_id=work.partition_id)
+        workspace = stage_work_buffer_bytes(physical, work=work)
+        if workspace is None:
+            raise _error('UNSUPPORTED_CAPABILITY', 'Whole completion has no original work workspace',
+                         stage_id=stage.stage_id)
+        if (proof.encoded_bytes > min(physical.bounds.max_control_bytes, physical.bounds.max_state_bytes)
+                or proof.peak_bytes > min(control, workspace, physical.bounds.max_resident_bytes)):
+            raise _error('RESOURCE_INFEASIBLE', 'Whole completion exceeds its original control or work workspace',
+                stage_id=stage.stage_id, partition_id=work.partition_id,
+                encoded_bytes=proof.encoded_bytes, peak_bytes=proof.peak_bytes,
+                control_bytes=control, work_bytes=workspace)
+
+
+def _prefer_completion_feasible(graph, current, candidate, *, preferred):
+    """A resource preference never selects a known-unfit completion format."""
+    if candidate is current:
+        return current
+    def fits(value):
+        try:
+            validate_whole_completion_bounds(graph, value)
+        except DataflowError as error:
+            if error.code not in ('RESOURCE_INFEASIBLE', 'UNSUPPORTED_CAPABILITY'):
+                raise
+            return False
+        return True
+    if not fits(candidate):
+        return current
+    return candidate if preferred or not fits(current) else current
+
+
+def _fit_whole_completion_workspace(graph, floor_graph, stages, exchanges, residency, *,
+        snapshots, splits, policy, hosts, bounds, constants_ref, jobs, values, capability,
+        finite_spool_bound, source_domains):
+    """Fit owner-proved completion floors before optional checkpoint/codec room.
+
+    A tentative whole layout is also the input to chunk search. If its full
+    completion floor cannot fit, retain that tentative layout for alternatives;
+    only final selection may pass the mandatory validation above. No runtime
+    account, permission, source read, kernel grant or caller ceiling is changed.
+    """
+    from .dataflow_distribution import bind_layouts
+    original = stages, exchanges, residency
+    # Parking only changes memory edges to durable/finite. Each new layout
+    # gets its own proof; the monotonically increasing floors converge after
+    # at most one such change per edge plus the final unchanged layout.
+    for _ in range(len(exchanges) + 2):
+        stages, exchanges = bind_layouts(graph, stages, exchanges, seal_windows=False)
+        physical = PhysicalDataflow(schema='demiflow.physical_dataflow.v8',
+            dag_id=graph.dag_id, plan_id='0' * 64, plan_revision=0,
+            stages=stages, exchanges=exchanges, residency=residency,
+            scopes=tuple(FiniteScope(scope_id=edge.scope_id, generation=0,
+                membership=edge.producer_partitions, completion_condition='input_eoi')
+                for edge in exchanges if edge.mode == 'finite_sealed'),
+            sources=_join_arrow_snapshots(graph, snapshots, splits, stages), splits=splits,
+            policy=policy, bounds=bounds, constants_ref=constants_ref,
+            recovery=capability.recovery, limitations=capability.reasons, jobs=jobs, value_edges=values)
+        floors = {stage.stage_id: stage.work_buffer_bytes for stage in stages}
+        for stage, work, proof in _whole_completion_proofs(graph, physical):
+            if proof is not None:
+                floors[stage.stage_id] = max(floors[stage.stage_id], proof.peak_bytes)
+        if all(floors[stage.stage_id] == stage.work_buffer_bytes for stage in stages):
+            return stages, exchanges, residency
+        grown = tuple(replace(stage, work_buffer_bytes=floors[stage.stage_id],
+            resident_bytes=stage.instance_resident_bytes + floors[stage.stage_id],
+            profile=replace(stage.profile, requests={**stage.profile.requests,
+                'memory_bytes': stage.instance_resident_bytes + floors[stage.stage_id]})) for stage in stages)
+        try:
+            stages, exchanges, residency = _select_budgeted_residency(
+                floor_graph, snapshots, grown, exchanges, hosts=hosts, bounds=bounds, policy=policy,
+                finite_spool_bound=finite_spool_bound, source_domains=source_domains)
+        except DataflowError as error:
+            if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+                raise
+            return original
+    raise _error('INTERNAL_PROTOCOL', 'Whole completion workspace proof did not converge')
 
 
 def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow, *, progress_bound: bool = True,
@@ -2112,13 +2179,13 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
             if (whole.checkpoint_storage_bytes is None or memory.checkpoint_storage_bytes is not None):
                 before = sum(edge.mode in _DURABLE_MODES for edge in whole.exchanges)
                 after = sum(edge.mode in _DURABLE_MODES for edge in memory.exchanges)
-                if after < before:
-                    whole = memory
+                whole = _prefer_completion_feasible(graph, whole, memory, preferred=after < before)
     if source_domains is None:
         return whole
     from .dataflow_chunks import _compile_chunk_candidate, prefer_chunk_candidate, _domains
     candidate = _compile_chunk_candidate(graph, whole, hosts=hosts, source_domains=source_domains)
-    selected = candidate if prefer_chunk_candidate(graph, whole, candidate) else whole
+    selected = _prefer_completion_feasible(graph, whole, candidate,
+        preferred=prefer_chunk_candidate(graph, whole, candidate))
     # The optional one-worker shortcuts can consume the only reader boundary
     # before chunk evaluation. Preserve a second complete layout at this same
     # search point; never mutate the fused candidate or its partition IDs.
@@ -2136,8 +2203,8 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
                 if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
                     raise
             else:
-                if prefer_chunk_candidate(graph, selected, candidate):
-                    selected = candidate
+                selected = _prefer_completion_feasible(graph, selected, candidate,
+                    preferred=prefer_chunk_candidate(graph, selected, candidate))
     return selected
 
 
@@ -2283,6 +2350,19 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         residency = solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,
             max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
             publication_reservation=PublicationReservation(graph, stages, bounds), source_domains=source_domains, source_snapshots=snapshots)
+    capability = infer_recovery(declared_graph, snapshots, policy=policy, splits=all_splits)
+    if not capability.supported:
+        raise _error(
+            "UNSUPPORTED_CAPABILITY",
+            "required recovery is not provable for this graph: "
+            + (capability.reasons[0] if capability.reasons else "unknown"),
+            reason=capability.reasons[0] if capability.reasons else "unknown",
+        )
+    stages, exchanges, residency = _fit_whole_completion_workspace(
+        declared_graph, graph, stages, exchanges, residency,
+        snapshots=snapshots, splits=splits, policy=policy, hosts=hosts, bounds=bounds,
+        constants_ref=constants_ref, jobs=jobs, values=values, capability=capability,
+        finite_spool_bound=finite_spool_bound, source_domains=source_domains)
     # The saver and its immutable capture coexist with business. Keep their
     # proven owner windows in the same original Worker grant before allocating
     # optional codec slack; do not enlarge a kernel's per-call business window.
@@ -2290,6 +2370,12 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     from demiflow.execution.compiler_support.capabilities import checkpoint_capture_memory
     checkpoint_bytes = checkpoint_storage_requirement(declared_graph, stages, bounds=bounds,
         exchanges=exchanges, residency=residency, policy=policy, splits=splits, sources=snapshots)
+    from demiflow.execution.compiler_support.capabilities import checkpoint_business_minimum
+    if (checkpoint_bytes is not None and checkpoint_bytes + checkpoint_business_minimum(bounds=bounds)
+            > bounds.max_spill_bytes):
+        # Async capture is optional, including for a fused stage with no
+        # exchanges to repartition. Keep the original whole completion route.
+        checkpoint_bytes = None
     checkpoint_exchanges = exchanges
     if (checkpoint_bytes is not None and len(stages) > 1
             and any(exchange.mode == 'finite_sealed' for exchange in exchanges)):
@@ -2373,14 +2459,6 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
         publication_reservation=PublicationReservation(declared_graph, stages, bounds, declared=reserved), source_domains=source_domains, source_snapshots=snapshots)
     graph = declared_graph
-    capability = infer_recovery(graph, snapshots, policy=policy, splits=all_splits)
-    if not capability.supported:
-        raise _error(
-            "UNSUPPORTED_CAPABILITY",
-            "required recovery is not provable for this graph: "
-            + (capability.reasons[0] if capability.reasons else "unknown"),
-            reason=capability.reasons[0] if capability.reasons else "unknown",
-        )
     scopes = tuple(
         FiniteScope(
             scope_id=exchange.scope_id,

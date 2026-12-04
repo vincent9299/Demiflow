@@ -97,3 +97,86 @@ def test_original_capacity_cannot_borrow_publication_or_checkpoint_memory(capaci
             residency=replace(physical.residency, control_reserved_bytes=reservation.maximum))
     with pytest.raises(DataflowError, match='Whole completion exceeds'):
         validate_whole_completion_bounds(graph, changed)
+
+
+def small_original(*, fusion=False, memory_bytes=256 * 1024**2, host_memory=None):
+    from types import SimpleNamespace
+    from demiflow import data
+    from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
+    from demiflow.execution.contracts.dataflow import ArtifactRef, HostDescriptor
+    from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits
+    from demiflow.planning.dataflow_compile import lower_action
+    from demiflow.planning.dataflow_place import compile_physical_dataflow
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    dataset = data.range(8).select_columns(['id'])
+    policy, bounds = resolve_runtime_policy({'fusion': fusion, 'max_active_workers': 1 if fusion else 8},
+        {'max_row_bytes': 128, 'max_batch_bytes': 4096, 'max_state_bytes': 32 * 1024**2,
+         'max_control_bytes': 64 * 1024**2, 'memory_bytes': memory_bytes,
+         'max_scratch_bytes': 512 * 1024**2}, provider='local')
+    action = CompileAction(kind='take_all', source=dataset._source, plan=dataset._plan,
+        arguments={'max_rows': 100, 'max_bytes': 1048576}, action_id='completion-floor')
+    graph = lower_action(action, bounds=bounds, inputs=CompileInputs()).graph
+    snapshot = snapshot_source(dataset._source, action=SimpleNamespace(action_id=action.action_id),
+        store=None, bounds=bounds, source_id=graph.sources[0], policy=policy)
+    splits = plan_source_splits(snapshot, dataset._source, target_partitions=1,
+        bounds=bounds, required_domain='local')
+    host = HostDescriptor('host', 'local', 'test', (policy.store_id,),
+        {'cpu': 64, 'memory_bytes': host_memory or memory_bytes}, ('process',), source_domains=('local',))
+    physical = compile_physical_dataflow(graph, (snapshot,), splits, policy=policy, hosts=(host,),
+        bounds=bounds, constants_ref=ArtifactRef('a' * 64, 1, 'local', 'a', 'application/json'))
+    assert physical.bounds == bounds and physical.splits == splits and physical.sources == (snapshot,)
+    return graph, physical
+
+
+def test_completion_floor_uses_available_original_memory_before_optional_codec_growth():
+    from demiflow.planning.dataflow_budget import minimum_workspace_graph
+    from demiflow.planning.dataflow_place import partition_stages
+    graph, physical = small_original()
+    stage, work = source_work(graph, physical)
+    proof = whole_completion_bound(graph, physical, stage=stage, work=work)
+    floor_graph = minimum_workspace_graph(graph, physical.bounds)
+    floor = next(s for s in partition_stages(floor_graph, policy=physical.policy, bounds=physical.bounds)
+                 if graph.sources[0] in s.occurrences)
+    assert floor.resident_bytes < proof.peak_bytes <= stage.work_buffer_bytes
+    assert stage.instance_resident_bytes + stage.work_buffer_bytes == stage.resident_bytes
+    kernels = {node.occurrence_id: node.kernel for node in graph.nodes}
+    assert all(granted <= kernels[occ].profile.requests['memory_bytes']
+        for value in physical.stages for occ, granted in (value.kernel_memory_bytes or {}).items())
+    validate_physical_dataflow(graph, physical)
+
+
+def test_completion_floor_does_not_enlarge_the_original_host_capacity():
+    graph, physical = small_original()
+    stage, work = source_work(graph, physical)
+    proof = whole_completion_bound(graph, physical, stage=stage, work=work)
+    with pytest.raises(DataflowError) as refused:
+        small_original(host_memory=proof.peak_bytes - 1)
+    assert refused.value.code == 'RESOURCE_INFEASIBLE'
+
+
+def test_unaffordable_optional_fused_checkpoint_keeps_original_whole_plan():
+    from demiflow.execution.compiler_support.capabilities import (
+        checkpoint_storage_requirement, checkpoint_business_minimum,
+    )
+    graph, physical = small_original(fusion=True, memory_bytes=1024**3)
+    assert len(physical.stages) == 1 and not physical.chunk_policies
+    required = checkpoint_storage_requirement(graph, physical.stages, bounds=physical.bounds,
+        sources=physical.sources, splits=physical.splits, exchanges=physical.exchanges,
+        residency=physical.residency, policy=physical.policy)
+    assert required + checkpoint_business_minimum(bounds=physical.bounds) > physical.bounds.max_spill_bytes
+    assert physical.checkpoint_storage_bytes is None
+    validate_physical_dataflow(graph, physical)
+
+
+def test_complete_candidate_comparison_does_not_prefer_an_unfit_completion():
+    from demiflow.planning.dataflow_place import _prefer_completion_feasible
+    graph, physical = small_original()
+    stage, work = source_work(graph, physical)
+    proof = whole_completion_bound(graph, physical, stage=stage, work=work)
+    unfit = replace(physical, stages=tuple(replace(value, work_buffer_bytes=proof.peak_bytes - 1,
+        resident_bytes=value.instance_resident_bytes + proof.peak_bytes - 1)
+        if value.stage_id == stage.stage_id else value for value in physical.stages))
+    # Both directions use the real owner proof. A cost preference cannot pick
+    # the underfunded layout, and a tie cannot keep it over a complete choice.
+    assert _prefer_completion_feasible(graph, physical, unfit, preferred=True) is physical
+    assert _prefer_completion_feasible(graph, unfit, physical, preferred=False) is physical
