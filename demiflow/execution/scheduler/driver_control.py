@@ -60,11 +60,13 @@ def control_budget_layout(*, capacity_bytes, raw_window_bytes, operation_bytes=0
     if capacity_bytes < minimum:
         raise DataflowError('RESOURCE_INFEASIBLE', 'Original control reservation cannot hold this carrier and independent reply workspaces')
     remainder = capacity_bytes - minimum
-    # Preserve each mandatory lane and use the rest for retained driver state.
-    # A proven completion peak is indivisible; no fixed fraction may cap it.
+    # Mandatory retained/completion floors remain indivisible. Ordinary
+    # descriptors also need parse/freeze workspace beside their raw receiver;
+    # share only the uncommitted remainder instead of leaving ingress at its
+    # raw/small-reply floor. Actual frames still pass the original admission.
     arguments = dict(capacity_bytes=capacity_bytes, completion_bytes=completion,
         failure_bytes=failure + min(FAILURE_REPLY_BYTES - failure, remainder // 4),
-        ingress_bytes=ingress, optional_bytes=OPTIONAL_TAIL_BYTES,
+        ingress_bytes=ingress + remainder // 2, optional_bytes=OPTIONAL_TAIL_BYTES,
         operation_bytes=operation_bytes)
     return MappingProxyType(arguments)
 

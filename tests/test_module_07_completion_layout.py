@@ -51,7 +51,7 @@ def test_completion_peak_fits_original_32mib_without_a_fractional_lane_cap():
     assert budget.capacities['control'] >= 4*MIB
     assert budget.capacities['operation'] == 2*MIB
     assert sum(budget.capacities.values()) == 32*MIB
-    assert budget.capacities['ingress'] == 4096 + 3*65540 + 2*SMALL_REPLY_BYTES
+    assert budget.capacities['ingress'] > 4096 + 3*65540 + 2*SMALL_REPLY_BYTES
     assert budget.capacities['optional'] == control.OPTIONAL_TAIL_BYTES
     assert budget.capacities == ControlBudget(**layout).capacities
     completion = budget.acquire(('completion', 'same-work'), 18*MIB, lane='completion')
@@ -111,7 +111,7 @@ def test_every_original_minimum_fits_exactly_and_one_byte_less_refuses(monkeypat
 
 
 @pytest.mark.parametrize('capacity', [8*MIB, 64*MIB])
-def test_failure_expansion_is_capped_and_all_other_spare_goes_to_control(capacity):
+def test_spare_supports_receive_decode_without_reducing_mandatory_floors(capacity):
     raw, peak, retained, operation = 0, 2*MIB, MIB, MIB
     ingress = 4096 + 2*SMALL_REPLY_BYTES
     minimum = retained + peak + SMALL_REPLY_BYTES + ingress + control.OPTIONAL_TAIL_BYTES + operation
@@ -121,8 +121,8 @@ def test_failure_expansion_is_capped_and_all_other_spare_goes_to_control(capacit
     budget = ControlBudget(**layout)
     extra_failure = min(FAILURE_REPLY_BYTES-SMALL_REPLY_BYTES, remainder//4)
     assert budget.capacities['failure'] == SMALL_REPLY_BYTES+extra_failure
-    assert budget.capacities['control'] == retained+remainder-extra_failure
-    assert budget.capacities['completion'] == peak and budget.capacities['ingress'] == ingress
+    assert budget.capacities['control'] == retained+remainder-extra_failure-remainder//2
+    assert budget.capacities['completion'] == peak and budget.capacities['ingress'] == ingress+remainder//2
 
 
 @pytest.mark.parametrize('name', ['completion_peak_bytes', 'control_retained_bytes'])
