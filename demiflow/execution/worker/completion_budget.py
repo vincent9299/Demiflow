@@ -20,7 +20,7 @@ def work_completion_member_limits(graph, physical, *, stage, work):
     from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
     from demiflow.execution.contracts.completion_bounds import CompletionMemberLimit as Limit
     from demiflow.execution.contracts.execution_shares import source_window_usage_bounds
-    from demiflow.execution.sources.chunk_metadata import source_chunk_metadata_bounds, source_control_memory_bound
+    from demiflow.execution.sources.chunk_metadata import source_chunk_metadata_bounds, source_control_memory_bound, source_control_node_bound
 
     bounds = physical.bounds
     if (type(work) is not PartitionWork or work.chunk is not None
@@ -40,7 +40,7 @@ def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
     """Pure member grammar shared by candidate capture and sealed admission."""
     from demiflow.execution.contracts.completion_bounds import CompletionMemberLimit as Limit
     from demiflow.execution.contracts.execution_shares import source_window_usage_bounds
-    from demiflow.execution.sources.chunk_metadata import source_chunk_metadata_bounds, source_control_memory_bound
+    from demiflow.execution.sources.chunk_metadata import source_chunk_metadata_bounds, source_control_memory_bound, source_control_node_bound
     all_splits = splits
     nodes = {node.occurrence_id: node for node in graph.nodes}
     owners = {occ: value.stage_id for value in stages for occ in value.occurrences}
@@ -68,16 +68,16 @@ def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
             return None
         proof = source_chunk_metadata_bounds(source_snapshot, split, bounds=bounds)
         resident = source_control_memory_bound(source_snapshot, split, bounds=bounds)
-        if proof is None or resident is None:
+        node_bound = source_control_node_bound(source_snapshot, split, bounds=bounds)
+        if proof is None or resident is None or node_bound is None:
             return None
         # 05 bounds the complete original cursor including refs, offsets and
         # provenance. A singleton adds two bytes; JSON nodes cannot outnumber
         # bytes (even empty strings/literals require their own syntax).
         source_wire = max(source_wire, proof[0] + 2)
-        # The public source metadata proof charges every primitive/container
-        # occurrence (each at least16 bytes). Its upper resident bound therefore
-        # also bounds node count; do not treat string bytes as separate nodes.
-        source_nodes = max(source_nodes, min(proof[0], resident // 16) + 2)
+        # 05 counts its complete closed cursor, independently of string width.
+        # The singleton sequence contributes one additional value node.
+        source_nodes = max(source_nodes, node_bound + 1)
     edges = {edge.edge_id: edge for edge in graph.edges}
     specs, outputs = {}, []
     for spec in exchanges:
@@ -100,11 +100,11 @@ def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
     if usage is None:
         return None
     # ArtifactRef's closed grammar: 1024 key + 256 media code points, up to
-    # 12 escaped bytes each, 128 ASCII store ID, 64 digest, int63 and framing.
-    # Map keys are bounded original IDs (at most 256 text code points). These
+    # six escaped bytes each, 128 ASCII store ID, 64 digest, int63 and framing.
+    # Map keys are bounded original ASCII IDs (at most 128 characters). These
     # limits cover any legal returned ref, including multiple channel roots.
-    ref_wire, ref_nodes = 12 * (1024 + 256) + 128 + 64 + 19 + 256, 32
-    mapping_wire = ref_wire + 12 * 256 + 16
+    ref_wire, ref_nodes = 6 * (1024 + 256) + 128 + 64 + 19 + 256, 32
+    mapping_wire = ref_wire + 128 + 16
     satisfaction = satisfaction_member_limit(graph, stages=stages, exchanges=exchanges,
         sources=sources, splits=all_splits, bounds=bounds, stage=stage, policy=policy,
         chunk_policies=chunk_policies, snapshot=snapshot)
@@ -163,12 +163,31 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
     exceed the original stage's input-port cardinality.
     """
     from ..contracts.completion_bounds import CompletionMemberLimit as Limit
-    from ..sources.chunk_metadata import source_chunk_metadata_bounds, source_control_memory_bound
+    from ..sources.chunk_metadata import source_chunk_metadata_bounds, source_control_memory_bound, source_control_node_bound
     from ..exchange.gap_capture import checkpoint_transfer_metadata_bound
     from ..exchange.streams import exchange_stream_targets
     nodes = {node.occurrence_id: node for node in graph.nodes}
     limits = [node for node in graph.nodes if node.kernel.kind in ('LimitOp', 'take')]
     if not limits:
+        return Limit(0, 0, 0)
+    local_count = sum(node.occurrence_id in stage.occurrences for node in limits)
+    action_take = any(node.kernel.kind == 'take' for node in limits)
+    # Demand travels upstream only along sealed row edges. A terminal cannot
+    # inherit the Limit before it, nor can an unrelated sibling branch stop
+    # this work. Keep every reachable branch, including all fan-out targets.
+    reachable = set(stage.occurrences)
+    pending = list(reachable)
+    outgoing = {}
+    for edge in graph.edges:
+        outgoing.setdefault(edge.producer, []).append(edge)
+    while pending:
+        for edge in outgoing.get(pending.pop(), ()):
+            if edge.consumer not in reachable:
+                reachable.add(edge.consumer)
+                pending.append(edge.consumer)
+    downstream_limits = [node for node in limits if node.kernel.kind == 'LimitOp'
+        and node.occurrence_id in reachable and node.occurrence_id not in stage.occurrences]
+    if not local_count and not action_take and not downstream_limits:
         return Limit(0, 0, 0)
     from .checkpoint_budget import work_snapshot_bounds
     if _snapshots is not None:
@@ -213,21 +232,29 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
                           if edge.consumer in owner.occurrences}) + sum(
             node.kind == 'source' and node.occurrence_id in owner.occurrences for node in graph.nodes)
         # One immutable boundary_frontier is encoded once. The two v2 port
-        # lists each contain at most every original input: a 64-char occurrence
-        # and a <=128-codepoint port. DTO/parse coexistence belongs to16's
+        # lists each contain at most every original input: a <=128-character occurrence
+        # and a <=128-character ASCII port. The two objects fit 640 bytes;
+        # 4096 bytes/64 nodes cover the closed v2/v3 identity shell.
+        # DTO/parse coexistence belongs to16's
         # format proof, not a second encoded copy of this member.
-        return 8192 + 3328 * port_count + wire, 128 + 6 * port_count + nodes
+        return 4096 + 640 * port_count + wire, 64 + 6 * port_count + nodes
     local_wire, local_nodes = frontier_limit(local, stage)
-    local_count = sum(node.occurrence_id in stage.occurrences for node in limits)
-    ports = {(e.consumer, e.input_port) for e in graph.edges if e.consumer in stage.occurrences}
+    # Local limits already authorize all then-closed physical inputs in
+    # their v2 facts. Only an external Limit requires an additional v3 fact.
+    # Action take is global and still needs one v2 authorization on every work.
+    local_count += int(action_take and not any(nodes[occ].kernel.kind == 'take' for occ in stage.occurrences))
+    if not downstream_limits:
+        return Limit(local_count, local_wire, local_nodes)
+    ports = {(e.consumer, e.input_port) for e in graph.edges
+             if e.consumer in stage.occurrences and e.producer not in stage.occurrences}
     ports.update((n.occurrence_id, None) for n in graph.nodes if n.kind == 'source' and n.occurrence_id in stage.occurrences)
     if not exchanges:
         return Limit(local_count, local_wire, local_nodes)
     origins = sum(len(s.partitions) for s in stages for n in limits
-                  if n.kernel.kind == 'LimitOp' and n.occurrence_id in s.occurrences)
+                  if n.kernel.kind == 'LimitOp' and n.occurrence_id in s.occurrences and n.occurrence_id in reachable)
     if not origins:
         return Limit(max(1, local_count), local_wire, local_nodes)
-    ref_wire, ref_nodes = 12 * (1024 + 256) + 128 + 64 + 19 + 256, 32
+    ref_wire, ref_nodes = 6 * (1024 + 256) + 128 + 64 + 19 + 256, 32
     source_map = {source.source_id: source for source in sources}
     cursor_wire = cursor_nodes = 0
     for split in splits:
@@ -238,11 +265,14 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
         if proof is None or memory is None:
             return None
         cursor_wire = max(cursor_wire, proof[0])
-        cursor_nodes = max(cursor_nodes, min(proof[0], memory // 16))
+        node_bound = source_control_node_bound(source_map[split.source_id], split, bounds=bounds)
+        if node_bound is None:
+            return None
+        cursor_nodes = max(cursor_nodes, node_bound)
     # A whole input may retain multiple original durable carriers. Chunk work
     # adds its complete two-cursor/input-body descriptor, never a source count.
     input_refs = bounds.max_pending_events if any(s.mode == 'durable_incremental' for s in exchanges) else max(
-        (sum(len(s.producer_partitions) for s in exchanges if any(e.edge_id == s.edge_id and e.consumer in stage.occurrences for e in graph.edges)) for stage in stages), default=0)
+        (sum(len(s.producer_partitions) for s in exchanges if s.mode == 'finite_sealed' and any(e.edge_id == s.edge_id and e.consumer in stage.occurrences for e in graph.edges)) for stage in stages), default=0)
     work_wire = 4096 + len(splits) * 68 + input_refs * (ref_wire + 128)
     work_nodes = 128 + len(splits) + input_refs * (ref_nodes + 8)
     if chunk_policies:
@@ -270,13 +300,27 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
         work_nodes += 128 + 2 * cursor_nodes + max(ref_nodes, transfer_nodes)
     origin_wire = origin_nodes = 0
     for s in stages:
-        if not any(n.kernel.kind == 'LimitOp' and n.occurrence_id in s.occurrences for n in limits):
+        if not any(n.kernel.kind == 'LimitOp' and n.occurrence_id in s.occurrences and n.occurrence_id in reachable for n in limits):
             continue
         point = snapshots[s.stage_id]
         point_wire, point_nodes = frontier_limit(point, s)
         origin_wire = max(origin_wire, 1024 + work_wire + point_wire)
         origin_nodes = max(origin_nodes, 32 + work_nodes + point_nodes)
-    routes = sum(len(exchange_stream_targets(spec, producer)) for spec in exchanges for producer in spec.producer_partitions)
+    ancestors = {node.occurrence_id for node in limits
+                 if node.kernel.kind == 'LimitOp' and node.occurrence_id in reachable}
+    pending = list(ancestors)
+    incoming = {}
+    for edge in graph.edges:
+        incoming.setdefault(edge.consumer, []).append(edge)
+    while pending:
+        for edge in incoming.get(pending.pop(), ()):
+            if edge.producer in reachable and edge.producer not in ancestors:
+                ancestors.add(edge.producer)
+                pending.append(edge.producer)
+    route_ids = {edge.edge_id for edge in graph.edges
+                 if edge.producer in reachable and edge.consumer in ancestors}
+    routes = sum(len(exchange_stream_targets(spec, producer)) for spec in exchanges
+                 if spec.edge_id in route_ids for producer in spec.producer_partitions)
     downstream_wire = (local_wire + origins * origin_wire
                        + routes * (2048 + work_wire + 68 * origins))
     downstream_nodes = (local_nodes + origins * origin_nodes

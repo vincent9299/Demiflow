@@ -75,7 +75,7 @@ class WorkCheckpointWindow:
     capture_limits: object = None
 
 
-_SCALAR_KINDS = frozenset({'union', 'MapOp', 'BoundMapOp', 'FlatMapOp', 'FilterOp', 'SelectColumnsOp',
+_SCALAR_KINDS = frozenset({'union', 'MapOp', 'BoundMapOp', 'FlatMapOp', 'FilterOp', 'LimitOp', 'SelectColumnsOp',
                          'DropColumnsOp', 'RenameColumnsOp', 'RandomSampleOp'})
 
 
@@ -945,7 +945,7 @@ def _base_work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, boun
             inputs, pending, gaps, channels = [], [], [], []
             finite_reads = {}
             prefix = dict(inputs=[], outputs=[], output_positions=[])
-            source_bytes = source_cursor_wire = source_cursor_memory = 0
+            source_bytes = source_cursor_wire = source_cursor_memory = source_cursor_nodes = 0
             for node in local_nodes:
                 if node.kind != 'source':
                     continue
@@ -964,6 +964,13 @@ def _base_work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, boun
                         offset = {}
                         source_cursor_wire += native[1][0]
                         source_cursor_memory += native[2]
+                        from ..sources.chunk_metadata import source_control_node_bound
+                        cursor_nodes = source_control_node_bound(
+                            next(source for source in sources if source.source_id == split.source_id),
+                            split, bounds=bounds)
+                        if cursor_nodes is None:
+                            return None
+                        source_cursor_nodes += cursor_nodes
                         source_bytes += native[2]
                     cursor = dict(split_id='f' * 64, offset=offset, next_sequence=maximum,
                                   end_of_input=False, lease_ref=None, pending_refs=[])
@@ -1103,7 +1110,7 @@ def _base_work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, boun
                 if isinstance(value, (list, tuple)):
                     return 1 + sum(json_nodes(child) for child in value)
                 return 1
-            satisfaction_frontier_nodes = json_nodes(satisfaction_frontier) + source_cursor_memory // 16
+            satisfaction_frontier_nodes = json_nodes(satisfaction_frontier) + source_cursor_nodes
             channel_memory = metadata_bytes(channels)
             dynamic = window.capture_limits
             forest = dynamic['forest'] if dynamic is not None else bounds.max_state_bytes

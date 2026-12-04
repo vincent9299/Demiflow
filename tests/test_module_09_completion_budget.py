@@ -89,3 +89,30 @@ def test_source_cursor_does_not_replace_the_original_stop_boundary_proof():
     # A missing boundary cannot be repaired using the unrelated SourceSnapshot.
     assert _member_limits(graph,stages=(stage,),exchanges=(),sources=(source,),splits=(split,),
         bounds=services.bounds,stage=stage,partition='p',snapshot=None) is None
+
+
+def test_stop_proof_follows_directed_demand_and_keeps_global_take():
+    """Passive shape fixtures: unrelated work cannot inflate or authorize demand."""
+    from demiflow.execution.worker.completion_budget import _satisfaction_member_limit
+    from test_module_16_source_completion import bounds
+    def proof(*, extra=(), terminal='take_all', selected='source'):
+        kinds = dict(source='range', limit='LimitOp', end=terminal, **dict(extra))
+        nodes = tuple(NS(occurrence_id=k, kind='source' if k == 'source' else 'terminal'
+                         if k == 'end' else 'operator', kernel=NS(kind=v)) for k, v in kinds.items())
+        stages = tuple(NS(stage_id=k, occurrences=(k,), partitions=(k,)) for k in kinds)
+        edges = tuple(NS(edge_id=a+'-'+b, producer=a, consumer=b, input_port='main')
+                      for a,b in (('source','limit'),('limit','end')))
+        exchanges = tuple(NS(edge_id=e.edge_id, mode='memory_incremental', routing='forward',
+            producer_partitions=(e.producer,), consumer_partitions=(e.consumer,)) for e in edges)
+        snapshots = {k:NS(local_bytes=1024,local_memory=4096,
+            satisfaction_frontier_bytes=512,satisfaction_frontier_nodes=32) for k in kinds}
+        return _satisfaction_member_limit(NS(nodes=nodes,edges=edges), stages=stages,
+            exchanges=exchanges,sources=(),splits=(),bounds=bounds(),
+            stage=next(s for s in stages if s.stage_id==selected),policy=None,_snapshots=snapshots)
+    original=proof()
+    assert original.count==1
+    assert proof(extra=(('unrelated','LimitOp'),))==original
+    assert proof(selected='end').count==0  # No upstream Limit can stop its consumer.
+    assert proof(selected='limit').count==1  # Original local Limit authorization.
+    assert proof(terminal='take',selected='end').count==1
+    assert proof(terminal='take',selected='limit').count==2  # Local Limit plus global take.
