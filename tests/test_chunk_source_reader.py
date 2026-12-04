@@ -48,9 +48,10 @@ def memory_source(count, *, rows=2, window=2):
     peer = PeerBuffers(bounds=bounds, serve=False, endpoint=TransportEndpoint(
         'source', None, 'source-boot', 'local', 'test-source-process', None,
         ('local_ref',), ('records',)))
-    services = SimpleNamespace(store=None, bounds=bounds, assignment=None, work=None,
+    services = SimpleNamespace(store=SimpleNamespace(store_id='local-store'), bounds=bounds, assignment=None, work=None,
         assignment_epoch=1, check_stop=lambda: None, clock_ms=lambda: 0,
-        programs={source: SimpleNamespace(value=RangeSource(count))}, host_source_domains=('local',))
+        programs={source: SimpleNamespace(value=RangeSource(count))}, host_source_domains=('local',),
+        host_store_domains=('local-store',))
     def put(data, **kwargs):
         return peer.put(data, carriers=('local_ref',), deadline_ms=1000, **kwargs)
     reader = open_source_reader(snapshot, split, cursor=None, services=services,
@@ -185,10 +186,11 @@ def test_durable_source_first_write_uses_original_scope_and_complete_ready(tmp_p
         services = SimpleNamespace(store=store, journal=BoundWork(), bounds=ex._bounds, assignment=assignment, work=work,
             assignment_epoch=1, clock_ms=lambda: 0, check_stop=lambda: None,
             programs={snapshot.source_id: SimpleNamespace(value=RangeSource(8))},
-            host_source_domains=next(host.source_domains for host in ex.services.hosts if host.host_id == 'local'))
+            host_source_domains=next(host.source_domains for host in ex.services.hosts if host.host_id == 'local'),
+            host_store_domains=next(host.store_domains for host in ex.services.hosts if host.host_id == 'local'))
         reader = open_source_reader(snapshot, split, cursor=None, services=services, chunk_policy=cp, register_opening=register_opening)
         try:
-            assert reader.reader._services.store._allocation_scope_id == scope
+            assert reader.reader._services.store.allocation_scope_id == scope
             if schema_on_open:
                 assert amounts(ex, scope)[1][2] == 'building'
             else:
@@ -243,6 +245,7 @@ def test_nonempty_memory_capture_saves_actual_frames_and_restores_without_old_pe
     from demiflow.execution.contracts.dataflow_codec import encode_wire
     from demiflow.execution.contracts.dataflow import ArtifactRef, WORK_CHUNK_MEDIA
     store = Files(tmp_path)
+    store.store_id = 'capture-tests'  # 14 forest state checks refs against its store identity
     with memory_source(7) as (reader, peer):
         first = reader.next_chunk(max_records=20, deadline_ms=10)[1]
         assert reader.next_chunk(max_records=1, deadline_ms=10) == ('pending', None, 1)
@@ -267,6 +270,7 @@ def test_nonempty_memory_capture_saves_actual_frames_and_restores_without_old_pe
         ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_CHUNK_MEDIA)
         services = copy(reader.services)
         services.store = store
+        services.host_store_domains = (store.store_id,)  # restoring host's actual store domain
         new_peer = PeerBuffers(bounds=services.bounds, serve=False, endpoint=TransportEndpoint(
             'new-source', None, 'new-source-boot', 'local', 'new-source-process', None,
             ('local_ref',), ('records',)))

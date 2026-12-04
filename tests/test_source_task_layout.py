@@ -64,9 +64,10 @@ def setup(tmp_path, **kwargs):
         {'kind': 'task', 'declaration': source.datasource.snapshot_identity()}, True, 'seek', None)
     b = bounds(max_row_bytes=8192, max_batch_bytes=16384, max_control_bytes=65536,
                max_partitions=4, max_resident_bytes=2**20)
-    splits = plan_source_splits(snapshot, source, target_partitions=2, bounds=b)
-    services = NS(bounds=b, store=None, programs={snapshot.source_id:NS(value=source)},
-                  assignment=None, check_stop=lambda: None)
+    splits = plan_source_splits(snapshot, source, target_partitions=2, bounds=b, required_domain='test-source-domain')
+    services = NS(bounds=b, store=NS(store_id='test-store', allocation_scope_id=None),
+                  programs={snapshot.source_id:NS(value=source)}, assignment=None, check_stop=lambda: None,
+                  host_source_domains=('test-source-domain',), host_store_domains=('test-store',))
     return source, snapshot, splits, services
 
 
@@ -127,7 +128,7 @@ def test_none_is_invalid_and_counter_ceiling_precedes_user_pull(tmp_path, kind):
         plan = IterableSource(lambda: iter((None, {'later':1})))
         snapshot = SourceSnapshot('a'*64, 'iterable', {}, False, 'attempt_only', None)
         services.programs[snapshot.source_id] = NS(value=plan)
-        split = plan_source_splits(snapshot, plan, target_partitions=1, bounds=services.bounds)[0]
+        split = plan_source_splits(snapshot, plan, target_partitions=1, bounds=services.bounds, required_domain='test-source-domain')[0]
         reader = open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     try:
         with pytest.raises(DataflowError, match='null row'):
@@ -171,13 +172,19 @@ def test_independent_source_handles_close_after_first_failure(tmp_path):
         def __init__(self, name, fail=False): self.name, self.fail = name, fail
         def close(self):
             seen.append(self.name)
-            if self.fail: raise RuntimeError(self.name)
-    reader._spooled = Handle('spool', True)
-    reader._cursor = Handle('cursor', True)
+            fail, self.fail = self.fail, False  # fails once, succeeds on retry
+            if fail: raise RuntimeError(self.name)
+    spool, cursor = Handle('spool', True), Handle('cursor', True)
+    reader._spooled, reader._cursor = spool, cursor
     reader._connection = Handle('connection')
     with pytest.raises(RuntimeError, match='spool') as failure:
         reader.close()
     assert seen == ['spool','cursor','connection']
     assert failure.value.__notes__ == ['Additional source close failed: RuntimeError']
+    # M09-M05-SOURCE-OPEN-OWNERSHIP-2: failed handles stay reachable; the
+    # retried close repeats only them, the closed connection is not reclosed.
+    assert reader._spooled is spool and reader._cursor is cursor and reader._connection is None
+    assert not reader.cleanup_complete
     reader.close()
-    assert reader._spooled is reader._cursor is reader._connection is None
+    assert seen == ['spool','cursor','connection','spool','cursor']
+    assert reader._spooled is reader._cursor is reader._connection is None and reader.cleanup_complete

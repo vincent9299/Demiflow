@@ -44,10 +44,16 @@ def example(count=270):
                   'typed': (b'\x00\xff', [i, -0.0, 0.0], None)} for i in range(count))
 
 
+def _policy(store):
+    from test_runtime_v3_s import source_policy
+    return replace(source_policy(), store_id=store.store_id)
+
+
 def services_for(store, bounds, snapshot, reference):
     return NS(store=store, bounds=bounds, assignment=NS(stages=()),
         programs={snapshot.source_id: LoadedProgram('source', reference, identity(['program']))},
-        check_stop=lambda: None)
+        check_stop=lambda: None, host_source_domains=('literal-domain',),
+        host_store_domains=(store.store_id,))
 
 
 def read_all(reader):
@@ -71,10 +77,10 @@ def test_small_literal_has_original_program_and_zero_data_artifacts(tmp_path):
     with store_fixture(tmp_path) as (_,store,_):
         source=ItemsSource(({'x':(b'raw',-0.0)},))
         before=set(store._objects.iterdir())
-        snapshot=snapshot_source(source,action=NS(action_id='literal-small'),store=store,bounds=store._bounds)
+        snapshot=snapshot_source(source,action=NS(action_id='literal-small'),store=store,bounds=store._bounds, policy=_policy(store))
         assert snapshot.manifest_ref is None and literal_reference(source,store._bounds) is None
         assert set(store._objects.iterdir())==before
-        reader=open_source_reader(snapshot,plan_source_splits(snapshot,source,target_partitions=1,bounds=store._bounds)[0],cursor=None,
+        reader=open_source_reader(snapshot,plan_source_splits(snapshot,source,target_partitions=1,bounds=store._bounds, required_domain='literal-domain')[0],cursor=None,
             services=services_for(store,store._bounds,snapshot,source), register_opening=register_opening)
         assert read_all(reader)==[{'x':(b'raw',-0.0)}]
         reader.close()
@@ -103,10 +109,10 @@ def test_split_seek_and_original_cursor_resume_keep_typed_values_and_signed_zero
             max_batch_bytes=16384,max_pending_events=11)
         source=ItemsSource(example())
         reference=literal_reference(source,bounds)
-        snapshot=snapshot_source(source,action=NS(action_id='literal-splits'),store=store,bounds=bounds)
+        snapshot=snapshot_source(source,action=NS(action_id='literal-splits'),store=store,bounds=bounds, policy=_policy(store))
         assert snapshot.manifest_ref is not None
         services=services_for(store,bounds,snapshot,reference)
-        splits=plan_source_splits(snapshot,source,target_partitions=3,bounds=bounds)
+        splits=plan_source_splits(snapshot,source,target_partitions=3,bounds=bounds, required_domain='literal-domain')
         actual=[]
         for split in splits:
             reader=open_source_reader(snapshot,split,cursor=None,services=services, register_opening=register_opening)
@@ -129,21 +135,23 @@ def test_literal_reader_uses_real_worker_credit_and_releases_buffer_on_failure(t
         bounds=replace(store._bounds,max_resident_bytes=256*1024,max_control_bytes=4096,
             max_state_bytes=4096,max_row_bytes=8192,max_batch_bytes=16384)
         source=ItemsSource(example(40))
-        snapshot=snapshot_source(source,action=NS(action_id='literal-credit'),store=store,bounds=bounds)
+        snapshot=snapshot_source(source,action=NS(action_id='literal-credit'),store=store,bounds=bounds, policy=_policy(store))
         services=services_for(store,bounds,snapshot,literal_reference(source,bounds))
-        split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds)[0]
+        split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds, required_domain='literal-domain')[0]
         reader=open_source_reader(snapshot,split,cursor=None,services=services, register_opening=register_opening)
         runner=WorkerGraphRunner.__new__(WorkerGraphRunner)
         from test_runtime_v3_finite_reader_credit import HeldState
         held=HeldState()
         runner.e=NS(_readers={'source':reader},_kernels={'held':held})
+        runner._source_readers=dict(runner.e._readers)  # 09's original source set
+        runner._queue=__import__('collections').deque()
         runner.services,runner.bounds=services,bounds
         runner._condition=threading.Condition();runner._wake_generation=0
         runner._peer=NS(_bytes=0, retained_bytes=0);runner._finite_input=None
         runner._checkpoint_metadata_bytes=0
         from demiflow.execution.worker.frame_workspace import FrameWorkspace
         runner.e._frame_workspace=FrameWorkspace(bounds.max_resident_bytes, lambda _: None)
-        reader._shared_frame_call=runner._frame_call
+        reader.bind_frame_call(runner._frame_call)
         assert reader.next_record().status=='record'
         assert reader.retained_bytes>0
         held.retain(bounds.max_resident_bytes-32)
@@ -158,7 +166,7 @@ def test_source_data_quota_rejects_before_snapshot_or_program_can_publish_a_resu
         bounds=replace(store._bounds,max_state_bytes=4096)
         source=ItemsSource(example())
         with pytest.raises((DataflowError,RecoveryContractError),match='budget|max_bytes|staging|limit'):
-            snapshot_source(source,action=NS(action_id='literal-spill'),store=store,bounds=bounds)
+            snapshot_source(source,action=NS(action_id='literal-spill'),store=store,bounds=bounds, policy=_policy(store))
         assert not run.journal.execution_commits('action-1')
         assert not list(store._staging.glob('*.part'))
 
@@ -181,10 +189,10 @@ def test_materialized_literal_uses_original_handle_digest_and_declared_schema(tm
         reference=literal_reference(source,bounds)
         assert reference.kind=='materialized'
         original=hashlib.sha256(pickle.dumps(handle,protocol=4)).hexdigest()
-        snapshot=snapshot_source(source,action=NS(action_id='materialized-literal'),store=store,bounds=bounds)
+        snapshot=snapshot_source(source,action=NS(action_id='materialized-literal'),store=store,bounds=bounds, policy=_policy(store))
         assert snapshot.immutable_identity['handle_digest']==original==reference.items_digest
         services=services_for(store,bounds,snapshot,reference)
-        split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds)[0]
+        split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds, required_domain='literal-domain')[0]
         reader=open_source_reader(snapshot,split,cursor=None,services=services, register_opening=register_opening)
         rows=[];schemas=[]
         while True:
@@ -290,19 +298,21 @@ def test_other_finished_split_pending_record_shares_original_worker_grant(tmp_pa
         bounds=replace(store._bounds,max_resident_bytes=256*1024,max_control_bytes=4096,
             max_state_bytes=4096,max_row_bytes=8192,max_batch_bytes=16384)
         source=ItemsSource(example(4))
-        snapshot=snapshot_source(source,action=NS(action_id='literal-peer-pending'),store=store,bounds=bounds)
+        snapshot=snapshot_source(source,action=NS(action_id='literal-peer-pending'),store=store,bounds=bounds, policy=_policy(store))
         services=services_for(store,bounds,snapshot,literal_reference(source,bounds))
-        splits=plan_source_splits(snapshot,source,target_partitions=4,bounds=bounds)
+        splits=plan_source_splits(snapshot,source,target_partitions=4,bounds=bounds, required_domain='literal-domain')
         readers=[open_source_reader(snapshot,s,cursor=None,services=services, register_opening=register_opening) for s in splits]
         runner=WorkerGraphRunner.__new__(WorkerGraphRunner)
         held=HeldState();runner.e=NS(_readers=dict(enumerate(readers)),_kernels={'held':held})
+        runner._source_readers=dict(runner.e._readers)  # 09's original source set
+        runner._queue=__import__('collections').deque()
         runner.services,runner.bounds=services,bounds
         runner._condition=threading.Condition();runner._wake_generation=0
         runner._peer=NS(_bytes=0, retained_bytes=0);runner._finite_input=None
         runner._checkpoint_metadata_bytes=0
         from demiflow.execution.worker.frame_workspace import FrameWorkspace
         runner.e._frame_workspace=FrameWorkspace(bounds.max_resident_bytes, lambda _: None)
-        for reader in readers:reader._shared_frame_call=runner._frame_call
+        for reader in readers:reader.bind_frame_call(runner._frame_call)
         try:
             assert readers[0].next_record().status=='record'
             assert readers[0]._literal_rows.retained_bytes==0  # Its one-row split ended.
@@ -322,9 +332,9 @@ def test_literal_pending_snapshot_replays_exact_original_record(tmp_path):
     with store_fixture(tmp_path) as (_,store,_):
         bounds=replace(store._bounds,max_state_bytes=4096,max_row_bytes=8192,max_batch_bytes=16384)
         source=ItemsSource(example(40))
-        snapshot=snapshot_source(source,action=NS(action_id='literal-pending'),store=store,bounds=bounds)
+        snapshot=snapshot_source(source,action=NS(action_id='literal-pending'),store=store,bounds=bounds, policy=_policy(store))
         services=services_for(store,bounds,snapshot,literal_reference(source,bounds))
-        split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds)[0]
+        split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds, required_domain='literal-domain')[0]
         reader=open_source_reader(snapshot,split,cursor=None,services=services, register_opening=register_opening)
         first=reader.next_record().record
         cursor=reader.snapshot()  # No downstream acknowledgement happened.
@@ -345,7 +355,7 @@ def test_small_public_input_keeps_legacy_source_without_data_artifacts(tmp_path)
     source=data.from_items([{'typed':(b'raw',-0.0)}])._source
     with store_fixture(tmp_path) as (_,store,_):
         before=set(store._objects.iterdir())
-        snapshot=snapshot_source(source,action=NS(action_id='literal-small-public'),store=store,bounds=store._bounds)
+        snapshot=snapshot_source(source,action=NS(action_id='literal-small-public'),store=store,bounds=store._bounds, policy=_policy(store))
         assert literal_reference(source,store._bounds) is None and snapshot.manifest_ref is None
         assert set(store._objects.iterdir())==before
 
@@ -363,11 +373,11 @@ def test_legacy_large_program_and_source_carriers_remain_readable(tmp_path,monke
             patch.setattr(literal,'literal_reference',lambda *_a:None)
             declaration=ProgramDeclaration('b'*64,None,source,None,pin)
             ref=_stage_one_program(declaration,store=store,bounds=bounds)
-            snapshot=snapshot_source(source,action=NS(action_id='literal-legacy'),store=store,bounds=bounds)
+            snapshot=snapshot_source(source,action=NS(action_id='literal-legacy'),store=store,bounds=bounds, policy=_policy(store))
         assert snapshot.manifest_ref is None and literal_reference(source,bounds) is not None
         loaded=verify_dataflow_program(ref,expected_pin=pin,store=store,bounds=bounds)
         services=services_for(store,bounds,snapshot,loaded.value)
-        split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds)[0]
+        split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds, required_domain='literal-domain')[0]
         reader=open_source_reader(snapshot,split,cursor=None,services=services, register_opening=register_opening)
         try:
             assert reader._literal_rows is None
@@ -381,14 +391,14 @@ def test_literal_leaf_is_authenticated_before_first_row(tmp_path):
     with store_fixture(tmp_path) as (_,store,_):
         bounds=replace(store._bounds,max_state_bytes=4096,max_row_bytes=8192,max_batch_bytes=16384)
         source=ItemsSource(example(40))
-        snapshot=snapshot_source(source,action=NS(action_id='literal-corrupt'),store=store,bounds=bounds)
+        snapshot=snapshot_source(source,action=NS(action_id='literal-corrupt'),store=store,bounds=bounds, policy=_policy(store))
         manifest=json.loads(b''.join(store.read(snapshot.manifest_ref,max_bytes=bounds.max_control_bytes)))
         root=ArtifactRef(**manifest['data_ref'])
         leaf=next(segment_refs(store,root,bounds))
         path=store._objects/leaf.key
         damaged=bytearray(path.read_bytes());damaged[-3]^=1;path.write_bytes(damaged)
         services=services_for(store,bounds,snapshot,literal_reference(source,bounds))
-        split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds)[0]
+        split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds, required_domain='literal-domain')[0]
         reader=open_source_reader(snapshot,split,cursor=None,services=services, register_opening=register_opening)
         with pytest.raises(DataflowError,match='artifact bytes do not match its reference'):
             reader.next_record()
@@ -403,12 +413,14 @@ def test_literal_root_authentication_failure_releases_manifest_workspace(tmp_pat
         bounds=replace(store._bounds,max_resident_bytes=256*1024,max_control_bytes=4096,
             max_state_bytes=4096,max_row_bytes=8192,max_batch_bytes=16384)
         source=ItemsSource(example(40))
-        snapshot=snapshot_source(source,action=NS(action_id='literal-root-credit'),store=store,bounds=bounds)
+        snapshot=snapshot_source(source,action=NS(action_id='literal-root-credit'),store=store,bounds=bounds, policy=_policy(store))
         services=services_for(store,bounds,snapshot,literal_reference(source,bounds))
-        split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds)[0]
+        split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds, required_domain='literal-domain')[0]
         reader=open_source_reader(snapshot,split,cursor=None,services=services, register_opening=register_opening)
         runner=WorkerGraphRunner.__new__(WorkerGraphRunner)
         held=HeldState();runner.e=NS(_readers={'source':reader},_kernels={'held':held})
+        runner._source_readers=dict(runner.e._readers)  # 09's original source set
+        runner._queue=__import__('collections').deque()
         runner.services,runner.bounds=services,bounds
         runner._condition=threading.Condition();runner._wake_generation=0
         runner._peer=NS(_bytes=0, retained_bytes=0);runner._finite_input=None
@@ -421,7 +433,7 @@ def test_literal_root_authentication_failure_releases_manifest_workspace(tmp_pat
                 observed.append(reader.retained_bytes)
                 held.retain(bounds.max_resident_bytes-32)
             return runner._frame_call(function,*args,**kwargs)
-        reader._shared_frame_call=shared
+        reader.bind_frame_call(shared)
         with pytest.raises(DataflowError,match='resident budget'):
             reader.next_record()
         assert observed and observed[0]>0

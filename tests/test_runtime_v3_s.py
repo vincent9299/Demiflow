@@ -278,6 +278,9 @@ def make_bounds(**overrides):
 
 
 class FakeStore:
+    store_id = "test-store"
+    allocation_scope_id = None  # 16 K13-1: an ordinary parent view has no scope
+
     def __init__(self):
         self.blobs = {}
         self.charged = 0
@@ -342,6 +345,8 @@ def make_services(store, plan, source_id, *, journal=None, bounds=None, action_i
         bounds=bounds, assignment=make_assignment(action_id, bounds),
         clock_ms=lambda: 0, check_stop=lambda: None, constants={}, programs=programs,
         host_source_domains=("test-source-domain",),
+        # M05-K1-T1: the host's verified artifact store domain (16 K1-1).
+        host_store_domains=("test-store",),
     )
 
 

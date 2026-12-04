@@ -103,19 +103,57 @@ def test_partial_ack_advances_only_the_real_prefix(tmp_path):
         reader.close()
 
 
-def test_next_pull_confirms_previous_slice_and_hold_released_at_end(tmp_path):
+def test_later_read_waits_for_actual_transfer_and_hold_released_at_end(tmp_path):
+    # 16 SourceReader: a later read is allowed only after the prior remainder
+    # actually transfers; capture or a new pull never acknowledges it.
     snapshot, split, services = _lance(tmp_path, rows=5, batch_size=8)
     reader = _open(snapshot, split, services)
     try:
         assert reader.supports_native_batches()
         first = reader.next_arrow_batch(3, services.bounds.max_batch_bytes)
+        sequence = reader.read_sequence
+        for pull in (lambda: reader.next_arrow_batch(3, services.bounds.max_batch_bytes), reader.next_record):
+            with pytest.raises(DataflowError) as caught:
+                pull()
+            assert caught.value.code == 'CAPACITY_PENDING'
+        capture_source_state(reader, bounds=services.bounds)
+        assert reader.read_sequence == sequence and reader.pending_native.row_count == 3
+        reader.acknowledge_native_rows(3)
         second = reader.next_arrow_batch(3, services.bounds.max_batch_bytes)
         assert first.num_rows == 3 and second.num_rows == 2
         assert reader.pending_native.start_sequence == 3
+        reader.acknowledge_native_rows(2)
         assert reader.next_arrow_batch(3, services.bounds.max_batch_bytes) is None
-        assert reader.pending_native is None and reader.buffered_bytes == 0
+        assert reader.pending_native is None and reader.buffered_bytes == 0 and reader.native_holdings == ()
     finally:
         reader.close()
+
+
+def test_identity_at_and_native_holdings_follow_the_real_parent(tmp_path):
+    snapshot, split, services = _lance(tmp_path, rows=6, batch_size=8)
+    expected = _ordinary(snapshot, split, services)
+    reader = _open(snapshot, split, services)
+    try:
+        assert reader.supports_native_batches()
+        reader.next_arrow_batch(2, services.bounds.max_batch_bytes)
+        native = reader.pending_native
+        lineage = [native.identity_at(i) for i in range(native.row_count)]
+        assert [x.record_id for x in lineage] == [r.record_id for r in expected[:2]]
+        assert [dict(x.source_position) for x in lineage] == [dict(r.source_position) for r in expected[:2]]
+        assert [x.sequence for x in lineage] == [0, 1]
+        with pytest.raises(DataflowError):
+            native.identity_at(2)
+        holdings = reader.native_holdings
+        # One live parent (remainder and returned slice share it), charged once.
+        assert len(holdings) == 1 and holdings[0].backing_bytes > 0
+        assert holdings[0].backing_bytes == holdings[0].body_charge
+        assert reader.hydration_bytes == 0
+        assert reader.retained_bytes >= reader.buffered_bytes > 0
+        reader.acknowledge_native_rows(1)
+        assert reader.pending_native.identity_at(0).record_id == expected[1].record_id
+    finally:
+        reader.close()
+    assert reader.native_holdings == ()
 
 
 def test_slice_never_exceeds_the_capturable_pending_window(tmp_path):
@@ -156,7 +194,12 @@ def test_probe_slice_is_pending_until_confirmed_and_captured_with_identity(tmp_p
         capture = capture_source_state(reader, bounds=services.bounds)
         assert [r.record_id for r in capture.pending_records] == [r.record_id for r in expected[:2]]
         assert [r.inline for r in capture.pending_records] == [dict(r.inline) for r in expected[:2]]
-        scan.advance(2, services.bounds.max_row_bytes)  # confirms the first probe slice
+        with pytest.raises(DataflowError) as caught:
+            scan.advance(2, services.bounds.max_row_bytes)
+        assert caught.value.code == 'CAPACITY_PENDING' and reader.read_sequence == 2
+        assert len(reader.native_holdings) == 1
+        reader.acknowledge_native_rows(2)  # the probe output actually transferred
+        scan.advance(2, services.bounds.max_row_bytes)
         assert reader.pending_native.start_sequence == 2
     finally:
         scan.close()

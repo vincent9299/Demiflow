@@ -70,26 +70,82 @@ class SourceNativePending:
     row_offset: int
     start_sequence: int
     rows: Any
+    # Original Record identity context of this reader (16 SourceNativePending).
+    version: int = 0
+    source_id: str = ''
+    split_id: str = ''
+    schema_ref: Any = None
+    material_refs: tuple = ()
 
     @property
     def row_count(self) -> int:
         return self.rows.num_rows
 
+    def identity_at(self, index: int):
+        """05's original Record identity of row ``index``; no payload hydration."""
+        from demiflow.execution.contracts.source_native import SourceNativeIdentity
+        from demiflow.execution.contracts.recovery_contract import identity as _identity
+        if type(index) is not int or not 0 <= index < self.row_count:
+            raise DataflowError('INVALID_CONTRACT', 'Native identity index lies outside the returned slice')
+        offset = source_control_integer(self.row_offset, 'Native pending row_offset', advance=index)
+        sequence = source_control_integer(self.start_sequence, 'Native pending sequence', advance=index)
+        position = {'version': self.version, 'fragment_id': self.fragment_id, 'row_offset': offset}
+        return SourceNativeIdentity(_identity([self.source_id, self.split_id, position]), position,
+                                    sequence, self.schema_ref, self.material_refs)
+
+    def advanced(self, count: int) -> 'SourceNativePending':
+        """The same slice without its first ``count`` actually transferred rows."""
+        return replace(self,
+            row_offset=source_control_integer(self.row_offset, 'Native pending row_offset', advance=count),
+            start_sequence=source_control_integer(self.start_sequence, 'Native pending sequence', advance=count),
+            rows=self.rows.slice(count))
+
+
+def _native_pending(reader, fragment_id, row_offset, start_sequence, rows):
+    return SourceNativePending(fragment_id, row_offset, start_sequence, rows, reader._version,
+        reader._snapshot.source_id, reader._split.split_id, reader._schema_ref, reader._material_refs)
+
+
+def _arrow_holding_facts(parent):
+    """BufferHoldingFacts for one live Arrow parent batch held by this reader.
+
+    Spans are the complete distinct backing ranges of its buffers (parents
+    followed, overlapping views merged); the reader charges that body itself.
+    """
+    from demiflow.execution.contracts.buffer_layout import BufferHoldingFacts
+    import pyarrow as pa
+    spans = set()
+    def visit(array):
+        for buffer in array.buffers():
+            while buffer is not None and isinstance(buffer, pa.Buffer) and buffer.parent is not None:
+                buffer = buffer.parent
+            if buffer is not None and buffer.size:
+                spans.add((buffer.address, buffer.address + buffer.size))
+        dictionary = getattr(array, 'dictionary', None)
+        if dictionary is not None:
+            visit(dictionary)
+    for column in parent.columns:
+        visit(column)
+    merged = []
+    for start, stop in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(stop, merged[-1][1]))
+        else:
+            merged.append((start, stop))
+    backing = sum(stop - start for start, stop in merged)
+    return BufferHoldingFacts(parent, id(parent), tuple(merged), backing, 0, backing)
+
 
 def _native_pending_records(reader, native, bounds):
     """Hydrate unconfirmed native rows into their original Record form."""
     from demiflow.execution.sources.arrow_payload import fallback_row
-    from demiflow.execution.contracts.recovery_contract import identity as _identity
     records = []
     for index in range(native.row_count):
-        offset = source_control_integer(native.row_offset, 'Native pending row_offset', advance=index)
-        sequence = source_control_integer(native.start_sequence, 'Native pending sequence', advance=index)
-        position = {'version': reader._version, 'fragment_id': native.fragment_id, 'row_offset': offset}
+        lineage = native.identity_at(index)
         row = fallback_row(native.rows, index)
         encoded = _encoded_size(row, max_bytes=bounds.max_row_bytes)
-        records.append(Record(_identity([reader._snapshot.source_id, reader._split.split_id, position]),
-                              position, None, row, encoded, sequence, reader._schema_ref,
-                              material_refs=reader._material_refs))
+        records.append(Record(lineage.record_id, dict(lineage.source_position), None, row, encoded,
+                              lineage.sequence, lineage.schema_ref, material_refs=lineage.material_refs))
     return tuple(records)
 
 
@@ -231,6 +287,9 @@ class _BaseReader:
         self._pending_record = None
         self._native_pending = None
         self._native_batch_hold = 0
+        self._native_parent = None
+        self._pinned_scan = None
+        self._hydration_bytes = 0
         self._lease_ref: ArtifactRef | None = None
         # _stopped: no further read/open/scope switch. _closed: physical
         # cleanup finished. A failed cleanup leaves _stopped without _closed,
@@ -286,8 +345,29 @@ class _BaseReader:
         return self._native_source_hold + self._native_batch_hold
 
     @property
+    def hydration_bytes(self):
+        """Live source/probe hydration objects, excluding native_holdings."""
+        return self._hydration_bytes
+
+    @property
+    def native_holdings(self) -> tuple:
+        """Original BufferHoldingFacts for every live native parent (remainders too)."""
+        from demiflow.execution.contracts.buffer_layout import buffer_block_holding_facts
+        facts, seen = [], set()
+        block = self._native_source_block
+        if block is not None:
+            facts.append(buffer_block_holding_facts(block))
+            seen.add(id(block))
+        scan = self._pinned_scan
+        for parent in (self._native_parent, None if scan is None else scan._current_parent):
+            if parent is not None and id(parent) not in seen:
+                seen.add(id(parent))
+                facts.append(_arrow_holding_facts(parent))
+        return tuple(facts)
+
+    @property
     def retained_bytes(self):
-        return self.buffered_bytes + self.pending_record_bytes
+        return self.buffered_bytes + self.pending_record_bytes + self._hydration_bytes
 
     # -- D16 public ports for the Worker (09); no caller reads private state --
     def bind_frame_call(self, frame_call) -> None:
@@ -336,17 +416,16 @@ class _BaseReader:
         if (native is None or type(count) is not int
                 or not 0 < count <= native.row_count):
             raise DataflowError('INVALID_CONTRACT', 'Native acknowledgement exceeds the returned slice')
-        if count == native.row_count:
-            self._native_pending = None
-        else:
-            self._native_pending = SourceNativePending(native.fragment_id,
-                source_control_integer(native.row_offset, 'Native pending row_offset', advance=count),
-                source_control_integer(native.start_sequence, 'Native pending sequence', advance=count),
-                native.rows.slice(count))
+        self._native_pending = None if count == native.row_count else native.advanced(count)
         self._native_released()
 
     def _native_released(self) -> None:
         """Hook: drop a native parent hold once no slice or remainder uses it."""
+
+    def _require_native_transferred(self) -> None:
+        """A later read waits until the prior native slice actually transferred."""
+        if self._native_pending is not None:
+            raise DataflowError('CAPACITY_PENDING', 'Source native slice awaits its actual transfer acknowledgement')
 
     def _pending_window(self) -> int:
         """Rows a native step may return and still be captured as pending refs."""
@@ -386,7 +465,7 @@ class _BaseReader:
                 return
             if self._chunk_services_base is None:
                 raise DataflowError('FENCED', 'Ordinary source has no chunk scope to detach')
-            schema = self._schemas._output[0]
+            schema = self._schemas.output_schema
             if schema is None and self._schema_ref is not None:
                 schema = self._schemas.read(self._schema_ref)
             if schema is not None:
@@ -396,13 +475,13 @@ class _BaseReader:
                 encode_schema(schema, bounds=self._services.bounds)
             self._chunk_schema = schema
             self._schema_ref = None
-            self._schemas._input = self._schemas._output = (None, None)
+            self._schemas.clear_cache()
             self._chunk_detached = True
             return
         base = self._services if self._chunk_services_base is None else self._chunk_services_base
         if (services.bounds != base.bounds or services.assignment != base.assignment
                 or services.work != base.work or services.assignment_epoch != base.assignment_epoch
-                or not getattr(services.store, '_allocation_scope_id', None)):
+                or not services.store.allocation_scope_id):
             raise DataflowError('FENCED', 'Source scope must retain its original work and narrow bounds')
         if self._chunk_services_base is not None and not self._chunk_detached:
             if services.store is self._services.store:
@@ -450,7 +529,7 @@ class _BaseReader:
         if not self._chunk_setup_pending:
             return
         self._check_open()
-        if not getattr(self._services.store, '_allocation_scope_id', None) or self._chunk_detached:
+        if not self._services.store.allocation_scope_id or self._chunk_detached:
             raise DataflowError('FENCED', 'Deferred source setup requires its original admitted chunk scope')
         # If setup raises after acquiring a resource, ordinary close still runs
         # its teardown; a failed setup never becomes a successful source pull.
@@ -538,11 +617,9 @@ class _BaseReader:
         if self._eoi:
             return SourcePoll("eoi", None, 0)
         # Pulling again confirms the previous record reached the ordered output.
+        self._require_native_transferred()
         self._pending = ()
         self._pending_record = None
-        if self._native_pending is not None:
-            self._native_pending = None
-            self._native_released()
         validate_source_control(self._snapshot, self._offset, self._next_sequence, advance=1)
         result = self._advance()
         validate_source_control(self._snapshot, self._offset, self._next_sequence)
@@ -690,12 +767,14 @@ class _BaseReader:
         self._pending_record = None
         self._native_pending = None
         self._native_batch_hold = 0
+        self._native_parent = None
+        self._hydration_bytes = 0
         self._replay_pending.clear()
         self._pending = ()
         self._schema_ref = None
         self._material_refs = ()
         self._chunk_schema = None
-        self._schemas._input = self._schemas._output = (None, None)
+        self._schemas.clear_cache()
         self._closed = True
 
     # -- hooks -------------------------------------------------------------
@@ -1580,17 +1659,16 @@ class LanceReader(_BaseReader):
         if (type(max_rows) is not int or type(max_bytes) is not int
                 or max_rows <= 0 or max_bytes <= 0):
             raise DataflowError('INVALID_CONTRACT', 'native scan needs positive integer row and byte credit')
-        # Pulling again confirms the previous slice reached the ordered output,
-        # exactly like next_record; a partial delivery is acknowledged first.
-        if self._native_pending is not None:
-            self._native_pending = None
-            self._native_released()
+        # 16 SourceReader: a later read is allowed only after the prior slice
+        # actually transferred (acknowledge_native_rows / acknowledge_output).
+        self._require_native_transferred()
         window = self._pending_window()
         if not hasattr(self, '_batch_scan'):
             self._batch_scan = self._native_batches()
             self._batch_remainder = None
         if self._batch_remainder is None:
             self._batch_remainder = next(self._batch_scan, None)
+            self._native_parent = None if self._batch_remainder is None else self._batch_remainder[2]
         if self._batch_remainder is None:
             self._native_released()
             self._eoi = True
@@ -1629,12 +1707,13 @@ class LanceReader(_BaseReader):
         self._fragment_id, self._row_offset = fragment, following
         self._offset = {'version': self._version, 'fragment_id': fragment, 'row_offset': following}
         self._next_sequence = following_sequence
-        self._native_pending = SourceNativePending(fragment, offset, start_sequence, piece)
+        self._native_pending = _native_pending(self, fragment, offset, start_sequence, piece)
         return piece
 
     def _native_released(self) -> None:
         if self._native_pending is None and getattr(self, '_batch_remainder', None) is None:
             self._native_batch_hold = 0
+            self._native_parent = None
 
     def _iter_rows(self) -> Iterator[tuple[int, int, Any]]:
         from dataclasses import replace
@@ -1789,7 +1868,7 @@ class LanceReader(_BaseReader):
         # open; they are dropped only after every scan close returned.
         _close_source_handles(self, ('_batch_scan', '_rows', '_scan_rows'))
         self._batch_remainder = self._native_dataset = self._arrow_cursor = None
-        self._native_pending, self._native_batch_hold = None, 0
+        self._native_pending, self._native_batch_hold, self._native_parent = None, 0, None
 
 
 class SqlReader(_BaseReader):
@@ -2302,6 +2381,8 @@ class PinnedKeyScan:
         self.count, self.chunk_bound = total, chunks
         self._replay = source_control_integer(reader._next_sequence, 'Pinned key replay sequence')
         self._pending = None
+        self._current_parent = None
+        reader._pinned_scan = self
         self._scan = self._batches()
 
     def _batches(self):
@@ -2330,8 +2411,11 @@ class PinnedKeyScan:
     def close(self):
         """Close the scan; pending/hydration holding is kept until it closed."""
         self._scan.close()
-        self._pending = self._admitted = None
+        self._pending = self._admitted = self._current_parent = None
         self.reader._native_pending = None
+        self.reader._hydration_bytes = 0
+        if self.reader._pinned_scan is self:
+            self.reader._pinned_scan = None
         self.reader._native_source_hold = self._previous_native_hold
 
     def _projection(self, batch):
@@ -2374,8 +2458,8 @@ class PinnedKeyScan:
             raise DataflowError('INVALID_CONTRACT', 'pinned key scan needs positive integer row and byte credit')
         self.reader._services.check_stop()
         source_control_integer(self.reader._next_sequence, 'Source next_sequence', advance=1)
-        # Advancing again confirms the previous probe slice reached its output.
-        self.reader._native_pending = None
+        # A later read waits until the prior probe slice actually transferred.
+        self.reader._require_native_transferred()
         window = self.reader._pending_window()
         new = None
         if self._pending is None:
@@ -2390,6 +2474,7 @@ class PinnedKeyScan:
                 self.reader._eoi = True
                 return None
             frag, start, batch = item
+            self._current_parent = batch
             self._pending = (frag, start, batch, 0)
             new = frag, start, self._projection(batch)
         frag, start, batch, consumed = self._pending
@@ -2417,7 +2502,7 @@ class PinnedKeyScan:
             # The accepted rows stay a pending native slice (full sealed
             # columns over the same parent batch) until the next advance or
             # an acknowledgement confirms their probe output.
-            self.reader._native_pending = SourceNativePending(frag, start + consumed,
+            self.reader._native_pending = _native_pending(self.reader, frag, start + consumed,
                 self.reader._next_sequence, batch.select(self.columns).slice(consumed, n))
             self.reader._next_sequence = following_sequence
             self.reader._fragment_id, self.reader._row_offset = frag, following
@@ -2477,28 +2562,37 @@ class PinnedKeyScan:
         sequence = reader._next_sequence - projection.num_rows
         source_control_integer(sequence, 'Pinned projection sequence')
         source_control_integer(offset, 'Pinned projection row_offset')
-        for start in range(0, len(matches), maximum):
-            indices = matches.slice(start, maximum)
-            table = _take_pinned(self.dataset, columns, pc.take(projection.column('_rowid'), indices),
-                                 reader._services)
-            reader._schema_ref = reader._schemas.put(table.schema)
-            ordinal = 0
-            for batch in table.to_batches():
-                for i in range(batch.num_rows):
-                    reader._services.check_stop()
-                    local = indices[ordinal].as_py()
-                    if type(local) is not int or not 0 <= local < projection.num_rows:
-                        raise DataflowError('INVALID_CONTRACT', 'pinned match lies outside its admitted projection')
-                    row_offset = source_control_integer(offset, 'Pinned match row_offset', advance=local)
-                    record_sequence = source_control_integer(sequence, 'Pinned match sequence', advance=local)
-                    pos = {'version': reader._version, 'fragment_id': fragment, 'row_offset': row_offset}
-                    row = fallback_row(batch, i)
-                    encoded = reader.measured_row_size(row)
-                    box = [Record(identity([reader._snapshot.source_id,reader._split.split_id,pos]), pos,
-                        None,row,encoded,record_sequence,reader._schema_ref)]
-                    del row
-                    yield box.pop()
-                    ordinal += 1
+        try:
+            for start in range(0, len(matches), maximum):
+                indices = matches.slice(start, maximum)
+                table = _take_pinned(self.dataset, columns, pc.take(projection.column('_rowid'), indices),
+                                     reader._services)
+                # The hydrated table is live temporary source holding until its
+                # rows were handed over; it is published as hydration_bytes.
+                reader._hydration_bytes = table.get_total_buffer_size()
+                reader._schema_ref = reader._schemas.put(table.schema)
+                ordinal = 0
+                for batch in table.to_batches():
+                    for i in range(batch.num_rows):
+                        reader._services.check_stop()
+                        local = indices[ordinal].as_py()
+                        if type(local) is not int or not 0 <= local < projection.num_rows:
+                            raise DataflowError('INVALID_CONTRACT', 'pinned match lies outside its admitted projection')
+                        row_offset = source_control_integer(offset, 'Pinned match row_offset', advance=local)
+                        record_sequence = source_control_integer(sequence, 'Pinned match sequence', advance=local)
+                        pos = {'version': reader._version, 'fragment_id': fragment, 'row_offset': row_offset}
+                        row = fallback_row(batch, i)
+                        encoded = reader.measured_row_size(row)
+                        box = [Record(identity([reader._snapshot.source_id,reader._split.split_id,pos]), pos,
+                            None,row,encoded,record_sequence,reader._schema_ref)]
+                        del row
+                        yield box.pop()
+                        ordinal += 1
+                table = batch = None
+                reader._hydration_bytes = 0
+        finally:
+            # Exit (or close) of this generator ends every temporary hydration.
+            reader._hydration_bytes = 0
 
 def _take_pinned(dataset, columns, row_ids, services):
     services.check_stop()

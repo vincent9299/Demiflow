@@ -95,6 +95,11 @@ def literal_reference(source, bounds):
 
 
 def _forest_workspace(forest, reference, bounds):
+    # Pending root ruling (M05-K13-6 sub-item): 14 snapshot_state() admits a
+    # state copy (1024 + 4096 per root) and refuses below that max_state_bytes;
+    # this sizing needs only the live root count/metadata of 05's own local
+    # manifest forest, so it keeps reading them until 14 offers a no-copy fact.
+    roots = forest.roots
     # Only one bounded index document is built at a time. Its largest fanout is
     # the final forest (or a two-child merge). Use the declared upper counts and
     # fixed artifact-reference field widths, not the unrelated full control cap.
@@ -104,10 +109,10 @@ def _forest_workspace(forest, reference, bounds):
              'bytes': bounds.max_spill_bytes, 'height': bounds.max_depth}
     value = {'schema': 'demiflow.terminal-segments.v1', 'height': bounds.max_depth,
              'rows': reference.count, 'bytes': bounds.max_spill_bytes,
-             'children': [entry] * max(2, len(forest.roots) + 1)}
+             'children': [entry] * max(2, len(roots) + 1)}
     encoded, tree = _json_shape(value, bounds.max_control_bytes)
     # Existing roots, prospective JSON tree, ASCII text and encoded bytes coexist.
-    return metadata_bytes(forest.roots) + tree + 2 * encoded
+    return metadata_bytes(roots) + tree + 2 * encoded
 
 
 def stage_literal(source, reference, *, source_id, store, bounds):
@@ -208,7 +213,9 @@ class LiteralRows:
         # The decoded declaration and its typed root coexist during conversion.
         root_bytes = metadata_bytes(manifest.get('data_ref')) if type(manifest) is dict else 0
         self._call(admit_workspace, root_bytes + 512, bounds)
-        root = self._call(literal_manifest_root, manifest, bounds=bounds)
+        # Pure closed-shape validation of the already admitted declaration;
+        # it takes no workspace, so it is not routed through the frame meter.
+        root = literal_manifest_root(manifest, bounds=bounds)
         if (manifest['source_id'] != self.snapshot.source_id
                 or manifest['count'] != self.reference.count or manifest['kind'] != self.reference.kind
                 or manifest['items_digest'] != self.reference.items_digest):

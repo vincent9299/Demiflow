@@ -137,8 +137,9 @@ def probe_source_access(snapshot, *, store, bounds, deadline):
             raise DataflowError('SOURCE_CHANGED', 'Lance access version changed')
         # The native manifest is already bounded by its cache; no row scanner
         # or payload decoder is constructed by this metadata-only operation.
-        if dataset._ds.count_fragments() > bounds.max_partitions:
-            raise DataflowError('BUDGET_EXCEEDED', 'Lance access fragment topology exceeds its bound')
+        # 12 K14-1: the connector's bounded fact port (count only, no scan).
+        from demiflow.lance.read import lance_fragment_count
+        lance_fragment_count(dataset, bounds=bounds)
         fragments = dataset.get_fragments()
         def read(directory, value):
             nonlocal checked

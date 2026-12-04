@@ -140,12 +140,12 @@ def test_pinned_key_scan_keeps_holding_until_its_scan_closed():
     scan._scan = OneShot(log, 'scan', OSError('scan close'))
     scan._pending, scan._admitted = object(), 5
     scan._previous_native_hold = 0
-    scan.reader = NS(_native_source_hold=11)
+    scan.reader = NS(_native_source_hold=11, _native_pending=None, _hydration_bytes=0, _pinned_scan=scan)
     with pytest.raises(OSError):
         scan.close()
     assert scan._pending is not None and scan._admitted == 5 and scan.reader._native_source_hold == 11
     scan.close()
-    assert scan._pending is None and scan.reader._native_source_hold == 0
+    assert scan._pending is None and scan.reader._native_source_hold == 0 and scan.reader._pinned_scan is None
 
 
 # -- -1: opening owner ------------------------------------------------------------
@@ -220,9 +220,10 @@ def _memory_chunk(count, monkeypatch=None, *, mode='memory_incremental'):
         2, bounds.max_resident_bytes, 2, mode, bounds.max_resident_bytes,
         0 if mode == 'memory_incremental' else bounds.max_resident_bytes,
         bounds.max_control_bytes, cb, rb)
-    services = NS(store=None, bounds=bounds, assignment=None, work=None, assignment_epoch=1,
-        check_stop=lambda: None, clock_ms=lambda: 0,
-        programs={sid: NS(value=RangeSource(count))}, host_source_domains=('local',))
+    services = NS(store=NS(store_id='local-store'), bounds=bounds, assignment=None, work=None,
+        assignment_epoch=1, check_stop=lambda: None, clock_ms=lambda: 0,
+        programs={sid: NS(value=RangeSource(count))}, host_source_domains=('local',),
+        host_store_domains=('local-store',))
     return snapshot, split, policy, services
 
 

@@ -51,12 +51,24 @@ def validate_chunk_source_open(snapshot, split, policy, *, bounds, next_chunk_or
     proof = source_chunk_metadata_bounds(snapshot, split, bounds=bounds)
     if proof is None or proof[0] > policy.source_cursor_metadata_bytes or proof[1] > policy.source_record_metadata_bytes:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Source lacks its sealed chunk metadata proof')
+    if _row_reservation(policy, bounds, proof) > policy.max_input_bytes:
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Chunk cannot admit one complete source frame')
+
+
+def _row_reservation(policy, bounds, proof):
+    """Per-row input reservation in the chunk's actual handoff representation.
+
+    M05-K2-2 with 09 K2-1: memory chunks count original Record.encoded_bytes,
+    so one row reserves its original logical bound max_row_bytes; durable
+    chunks append complete frames and keep the full F0 frame bound. Parent,
+    layout, live retention and reliable save peaks stay in their own proofs.
+    """
+    if policy.handoff_mode == 'memory_incremental':
+        return bounds.max_row_bytes
     from demiflow.execution.contracts.record_codec import frame_storage_bound, _json_shape
     outer = _json_shape(dict(record_id='f' * 64, sequence=CONTROL_INT_MAX), bounds.max_control_bytes)[0]
-    frame = frame_storage_bound(1, bounds.max_row_bytes, bounds=bounds,
+    return frame_storage_bound(1, bounds.max_row_bytes, bounds=bounds,
                                metadata_bytes=proof[1], outer_metadata_bytes=outer)
-    if frame > policy.max_input_bytes:
-        raise DataflowError('RESOURCE_INFEASIBLE', 'Chunk cannot admit one complete source frame')
 
 
 def _validate_restored_window(snapshot, split, policy, *, frontier, chunks, building,
@@ -165,11 +177,8 @@ class SourceChunkReader:
         self._start = None
         self._source_eof = reader._eoi and next_chunk_ordinal > 0
         self._building_started_ms = None
-        from demiflow.execution.contracts.record_codec import frame_storage_bound, _json_shape
-        outer = _json_shape(dict(record_id='f' * 64, sequence=CONTROL_INT_MAX),
-                            services.bounds.max_control_bytes)[0]
-        self._frame_bound = frame_storage_bound(1, services.bounds.max_row_bytes,
-            bounds=services.bounds, metadata_bytes=proof[1], outer_metadata_bytes=outer)
+        # Memory: original logical row bound; durable: complete F0 frame.
+        self._frame_bound = _row_reservation(policy, services.bounds, proof)
         if self._frame_bound > policy.max_input_bytes:
             raise DataflowError('RESOURCE_INFEASIBLE', 'Chunk cannot admit one complete source frame')
         if type(ready_refs) is not tuple or len(ready_refs) > policy.max_pending_chunks:
@@ -195,7 +204,7 @@ class SourceChunkReader:
         if policy.handoff_mode == 'durable_incremental' and not reader._chunk_setup_pending:
             expected = compute_chunk_allocation_scope_id(services.assignment.run_id,
                 services.assignment.action_id, policy.domain_id, split_ordinal, next_chunk_ordinal)
-            if getattr(reader._services.store, '_allocation_scope_id', None) != expected:
+            if reader._services.store.allocation_scope_id != expected:
                 raise DataflowError('FENCED', 'Durable source was opened before its original chunk scope')
             self._view = reader._services.store
         if building is not None:
@@ -264,10 +273,11 @@ class SourceChunkReader:
             assignment=self.services.assignment, check_stop=self.services.check_stop,
             partitioned=False, metadata_accounted=False, reconcile_tail=True,
             frame_call=getattr(self.reader, '_shared_frame_call', None))
-        if self._blocks._frame_call is not None:
+        frame = getattr(self.reader, '_shared_frame_call', None)
+        if frame is not None:
             # Once bound, this reader's index is part of the same runner's
-            # retained source set; keep its original finite workspace cap.
-            self._blocks._metadata_accounted = True
+            # retained source set (14 K13-3 accounting port).
+            self._blocks.bind_frame_accounting(frame, metadata_accounted=True)
 
     def next_chunk(self, *, max_records, deadline_ms, flush=False,
                    before_source_read=None, after_source_accept=None):
@@ -299,9 +309,10 @@ class SourceChunkReader:
         self._open_building()
         self.services.check_stop()
         for _ in range(max_records):
-            represented = (self._rows * self._frame_bound if self._blocks is None else self._bytes)
+            # Both modes count actually admitted bytes (memory: original
+            # encoded_bytes; durable: real frames) and reserve one more row.
             if self._rows and (self._rows >= self.policy.max_rows
-                    or represented + self._frame_bound > self.policy.max_input_bytes):
+                    or self._bytes + self._frame_bound > self.policy.max_input_bytes):
                 return 'chunk', self._seal(), 0
             if self.services.clock_ms() >= deadline_ms:
                 return 'pending', None, 1
@@ -429,6 +440,22 @@ class SourceChunkReader:
     def pending_record(self):
         return self.reader.pending_record
 
+    @property
+    def pending_native(self):
+        """Always None: a chunk source never returns native slices."""
+        return None
+
+    def acknowledge_native_rows(self, count):
+        raise DataflowError('INVALID_CONTRACT', 'Chunk source has no native slice to acknowledge')
+
+    @property
+    def native_holdings(self):
+        return () if self.reader._chunk_setup_pending else self.reader.native_holdings
+
+    @property
+    def hydration_bytes(self):
+        return 0 if self.reader._chunk_setup_pending else self.reader.hydration_bytes
+
     def ready_reference(self, chunk):
         """Return the exact held descriptor for the original Worker's event."""
         found = self._ready.get(chunk.chunk_ordinal)
@@ -490,10 +517,10 @@ class SourceChunkReader:
 
     def bind_frame_call(self, frame_call):
         """Use the existing Worker's accounting hook for the original reader."""
-        self.reader._shared_frame_call = frame_call
+        self.reader.bind_frame_call(frame_call)
         if self._blocks is not None:
-            self._blocks._frame_call = frame_call
-            self._blocks._metadata_accounted = True
+            # Accounted by the same aggregate only while an original meter is bound.
+            self._blocks.bind_frame_accounting(frame_call, metadata_accounted=frame_call is not None)
 
     def acknowledge_output(self):
         """Confirm no ordinary pending row remains outside the chunk owner."""

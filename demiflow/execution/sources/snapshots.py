@@ -1046,6 +1046,62 @@ def _resolve_reader(reader_symbol: str) -> type:
     return reader
 
 
+def _source_material_refs(snapshot, *, cursor, building, ready_refs, restored_window, restore_frontier):
+    """Typed ArtifactRefs an open may read; no business JSON scan and no I/O."""
+    refs = []
+    def add(ref):
+        if type(ref) is ArtifactRef:
+            refs.append(ref)
+    def add_cursor(value):
+        if type(value) is SourceCursor:
+            for ref in value.pending_refs:
+                add(ref)
+            add(value.lease_ref)
+    def add_chunk(chunk):
+        if chunk is not None and hasattr(chunk, 'input_ref'):
+            add(chunk.input_ref)
+            add_cursor(chunk.start_cursor)
+            add_cursor(chunk.end_cursor)
+    add(snapshot.manifest_ref)
+    add_cursor(cursor)
+    add_chunk(building)
+    for ref in (ready_refs if type(ready_refs) is tuple else ()):
+        add(ref)
+    for chunk in (restored_window if type(restored_window) is tuple else ()):
+        add_chunk(chunk)
+    if restore_frontier is not None:
+        for value in (*restore_frontier.completed.values(), *restore_frontier.retained_deliveries.values()):
+            add(value)
+            add_chunk(getattr(value, 'chunk', None))
+        for value in restore_frontier.source_cursors:
+            add_cursor(value)
+        for chunk in restore_frontier.building_chunks:
+            add_chunk(chunk)
+        for work in restore_frontier.ready_work:
+            for ref in work.input_refs:
+                add(ref)
+            add_chunk(work.chunk)
+    return refs
+
+
+def _check_store_domains(snapshot, services, *, cursor, building, ready_refs, restored_window,
+                         restore_frontier):
+    """Current store and every typed material ref lie in the host's store domain.
+
+    The store domain is the original store_id (08 HostDescriptor.store_domains,
+    09 host_store_domains). A ref from another store is refused under the
+    original single-store rule; nothing is inferred from source domains.
+    """
+    domains = getattr(services, 'host_store_domains', None)
+    store_id = getattr(getattr(services, 'store', None), 'store_id', None)
+    if type(domains) is not tuple or type(store_id) is not str or store_id not in domains:
+        raise DataflowError('FENCED', 'Actual worker host lacks the current artifact store domain')
+    for ref in _source_material_refs(snapshot, cursor=cursor, building=building, ready_refs=ready_refs,
+                                     restored_window=restored_window, restore_frontier=restore_frontier):
+        if ref.store_id != store_id:
+            raise DataflowError('FENCED', 'Source material belongs to another artifact store')
+
+
 class SourceOpenOwnership:
     """Local lifecycle owner of one ``open_source_reader`` call.
 
@@ -1187,6 +1243,13 @@ def _open_source_reader(
     domains = getattr(services, 'host_source_domains', None)
     if type(domains) is not tuple or split.required_domain not in domains:
         raise DataflowError('FENCED', 'Actual worker host lacks the fixed source access domain')
+    # M05-K1-4: the actual host's artifact store domains (16 host_store_domains,
+    # from 08's verified HostDescriptor through 09) must cover the current
+    # store and every typed material ref this open may read, all before any
+    # verify, restore read, adapter construction or body read.
+    _check_store_domains(snapshot, services, cursor=cursor, building=building,
+                         ready_refs=ready_refs, restored_window=restored_window,
+                         restore_frontier=restore_frontier)
     if chunk_policy is not None:
         from .chunk_reader import validate_chunk_source_open
         validate_chunk_source_open(snapshot, split, chunk_policy, bounds=services.bounds,

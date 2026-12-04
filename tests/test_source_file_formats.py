@@ -349,15 +349,15 @@ def test_default_csv_admits_each_logical_record_read(tmp_path):
 # -- public SDK -------------------------------------------------------------
 
 def test_public_sdk_reads_through_current_file_reader(tmp_path):
-    from demiflow.execution.pipeline.local_kernel import local_execution
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
     from demiflow.execution.pipeline.run_context import RunContext
     text = tmp_path / 't.txt'
     text.write_bytes(b'x\r\ny\n')
     array = tmp_path / 'a.json'
     array.write_text('[{"k":1},{"k":2}]')
     parquet, table = _parquet(tmp_path, rows=5, group=2)
-    with RunContext.start(tmp_path / 'run'), local_execution(workers=1, worker_mode='thread',
-                                                             temp_directory=str(tmp_path)):
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=1, worker_mode='thread',
+                                                                         resource_root=tmp_path)):
         assert data.read_text(str(text)).take_all(max_rows=10, max_bytes=65536) == [{'text': 'x'}, {'text': 'y'}]
         assert data.read_json(str(array)).take_all(max_rows=10, max_bytes=65536) == [{'k': 1}, {'k': 2}]
         assert data.read_parquet(str(parquet)).take_all(max_rows=10, max_bytes=65536) == table.to_pylist()
@@ -477,7 +477,7 @@ def test_parquet_oversized_footer_rejected_before_metadata_decode(tmp_path, monk
 # -- public SDK under a small grant -----------------------------------------
 
 def test_public_read_parquet_small_grant_rejects_row_group_before_decode(tmp_path, monkeypatch):
-    from demiflow.execution.pipeline.local_kernel import local_execution
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
     from demiflow.execution.pipeline.run_context import RunContext
     path = tmp_path / 'big.parquet'
     pq.write_table(pa.table({'s': ['%06d' % i + 'v' * 2000 for i in range(2000)]}), path,
@@ -487,8 +487,8 @@ def test_public_read_parquet_small_grant_rejects_row_group_before_decode(tmp_pat
     monkeypatch.setattr(pq.ParquetFile, 'iter_batches',
                         lambda self, *a, **k: decoded.append(1) or original(self, *a, **k))
     with pytest.raises(DataflowError) as caught:
-        with RunContext.start(tmp_path / 'run'), local_execution(workers=1, worker_mode='thread',
-                                                                 memory_bytes=16 << 20):
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=1, worker_mode='thread',
+                memory_bytes=16 << 20, resource_root=tmp_path)):
             data.read_parquet(str(path)).map(lambda row: row).take_all(max_rows=10 ** 6, max_bytes=1 << 30)
     assert caught.value.code == 'BUDGET_EXCEEDED' and decoded == []
 
@@ -496,7 +496,7 @@ def test_public_read_parquet_small_grant_rejects_row_group_before_decode(tmp_pat
 def test_public_downstream_admissions_include_reader_holding(tmp_path, monkeypatch):
     import threading
     from demiflow.execution.contracts import record_codec
-    from demiflow.execution.pipeline.local_kernel import local_execution
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.sources.source_readers import FileReader
     path = tmp_path / 'p.parquet'
@@ -518,8 +518,8 @@ def test_public_downstream_admissions_include_reader_holding(tmp_path, monkeypat
         return original_admit(peak, maximum, retained=retained)
     monkeypatch.setattr(FileReader, '_admit_decode', decode)
     monkeypatch.setattr(record_codec, '_admit', admit)
-    with RunContext.start(tmp_path / 'run'), local_execution(workers=1, worker_mode='thread',
-                                                             memory_bytes=64 << 20):
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=1, worker_mode='thread',
+            memory_bytes=64 << 20, resource_root=tmp_path)):
         rows = data.read_parquet(str(path)).map(lambda row: row).take_all(max_rows=100, max_bytes=1 << 30)
     assert rows == table.to_pylist()
     # Other owners' admissions on the same grant include the reader's live

@@ -52,7 +52,7 @@ def fixture(plan, *, bounds=None):
     services = NS(store=store, bounds=bounds, assignment=make_assignment('act', bounds),
         check_stop=lambda: None, clock_ms=lambda: 0, constants={}, work=None, assignment_epoch=None,
         programs={snapshot.source_id: LoadedProgram('source', plan, identity(['program', snapshot.source_id]))},
-        host_source_domains=(DOMAIN,), output_buffer=None)
+        host_source_domains=(DOMAIN,), host_store_domains=(store.store_id,), output_buffer=None)
     return snapshot, split, services
 
 
@@ -272,6 +272,9 @@ def test_pinned_scan_uses_same_exact_payload_bytes_as_ordinary_source(tmp_path, 
                 assert matched.record_id == records[offset].record_id
                 assert matched.encoded_bytes == records[offset].encoded_bytes
                 assert dict(matched.inline) == dict(records[offset].inline)
+                assert reader.hydration_bytes == 0  # hydration ended with its generator
+            # The probe output for this slice actually transferred.
+            reader.acknowledge_native_rows(count)
             offset += count
         assert scan.next_probe(1, services.bounds.max_row_bytes) is None
         assert reader._next_sequence == len(records)

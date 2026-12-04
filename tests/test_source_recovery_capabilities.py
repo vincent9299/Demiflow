@@ -11,7 +11,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.sources import snapshots as source
 from demiflow.execution.sources.source_readers import LanceReader, SqlReader
 from test_runtime_v3_p import _policy
-from test_runtime_v3_s import FakeStore, make_bounds, make_services, first_split, load_inline, drain
+from test_runtime_v3_s import source_policy, FakeStore, make_bounds, make_services, first_split, load_inline, drain
 
 # M09-M05-SOURCE-OPEN-OWNERSHIP-T1: this file's writer keeps every source
 # opening owner handed to register_opening and cleans it through that owner.
@@ -58,7 +58,7 @@ def test_sql_seek_cannot_be_authorized_by_option_strings(tmp_path):
     for options in ({'snapshot_id':'claimed'}, {'keyset':['a','b']}):
         plan = SqlSource('SELECT 1', lambda: (_ for _ in ()).throw(AssertionError('opened SQL')), options)
         with pytest.raises(DataflowError, match='proven connector'):
-            source.snapshot_source(plan, action=NS(action_id='action'), store=FakeStore(), bounds=make_bounds())
+            source.snapshot_source(plan, action=NS(action_id='action'), store=FakeStore(), bounds=make_bounds(), policy=source_policy())
 
 
 def test_sql_attempt_only_delivers_directly_and_cannot_resume(tmp_path):
@@ -111,7 +111,7 @@ def test_file_uses_sealed_path_and_rejects_resume_past_actual_eof(tmp_path, monk
     monkeypatch.chdir(home)
     plan = FileSource('json', ('rows.jsonl',), {'include_paths': True})
     store = FakeStore()
-    snapshot = source.snapshot_source(plan, action=NS(action_id='action'), store=store, bounds=make_bounds())
+    snapshot = source.snapshot_source(plan, action=NS(action_id='action'), store=store, bounds=make_bounds(), policy=source_policy())
     split = first_split(snapshot, plan)
     services = make_services(store, plan, snapshot.source_id)
     monkeypatch.chdir(other)
