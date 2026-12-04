@@ -46,4 +46,3 @@ def register_transaction_seal(graph, physical):
     assert physical.checkpoint_storage_bytes is not None
     prior = plans.setdefault(physical.plan_id, (graph, physical))
     assert prior == (graph, physical)
-
