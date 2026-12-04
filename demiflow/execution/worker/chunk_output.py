@@ -189,7 +189,7 @@ class ChunkOutput:
             self._closed = True
 
 
-def put_chunk_records(runner, records, *, format, row_count, encoded_bytes):
+def put_chunk_records(runner, records, *, format, row_count, encoded_bytes, before_publish=None):
     """Publish a bounded original tuple for a receiver that may be placed later.
 
     Carrier offers follow the sealed edge requirement. Actual deployment and
@@ -255,7 +255,7 @@ def put_chunk_records(runner, records, *, format, row_count, encoded_bytes):
                     parts.close()
             body, kind = bytes(data), 'record_frames'
     return runner._peer.put(body, format=kind, row_count=row_count, encoded_bytes=encoded_bytes,
-                            carriers=offers, deadline_ms=runner.bounds.timeout_ms)
+                            carriers=offers, deadline_ms=runner.bounds.timeout_ms, before_publish=before_publish)
 
 
 def register_chunk_body(runner, block):

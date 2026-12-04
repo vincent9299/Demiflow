@@ -892,7 +892,7 @@ class WorkSnapshotBound:
     satisfaction_frontier_nodes: int | None = None
 
 
-def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds,
+def _base_work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds,
                          chunk_policy=None, chunk_policies=None, sources=()):
     """Compose original owner formats for the enforced scalar work windows.
 
@@ -1177,6 +1177,41 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds,
                 max(value.local_memory for value in values),
                 max(value.satisfaction_frontier_bytes for value in values),
                 max(value.satisfaction_frontier_nodes for value in values))
+    return MappingProxyType(result)
+
+
+def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds,
+                         chunk_policy=None, chunk_policies=None, sources=()):
+    """Compose original work state and all possible channel-v8 demand proofs.
+
+    Frontier shape is independent of channel evidence. Derive it first, then
+    add11's complete demand carrier cost without recursively growing its own
+    proof. Every original channel can retain the full authenticated flat table.
+    """
+    base = _base_work_snapshot_bounds(graph, stages, exchanges=exchanges, splits=splits,
+        policy=policy, bounds=bounds, chunk_policy=chunk_policy, chunk_policies=chunk_policies, sources=sources)
+    if base is None or not exchanges or not any(n.kernel.kind == 'LimitOp' for n in graph.nodes):
+        return base
+    from .completion_budget import _satisfaction_member_limit
+    from ..exchange.demand_evidence import demand_evidence_format_bound
+    policies = _chunk_policies(graph, stages, exchanges, splits, bounds=bounds,
+        chunk_policy=chunk_policy, chunk_policies=chunk_policies)
+    edges = {e.edge_id:e for e in graph.edges}
+    result = {}
+    for stage in stages:
+        original = base.get(stage.stage_id)
+        if original is None:return None
+        limit = _satisfaction_member_limit(graph, stages=stages, exchanges=exchanges,
+            sources=sources, splits=splits, bounds=bounds, stage=stage, policy=policy,
+            chunk_policies=policies, _snapshots=base)
+        copies=sum(edges[spec.edge_id].producer in stage.occurrences or
+                   edges[spec.edge_id].consumer in stage.occurrences for spec in exchanges)
+        demand=demand_evidence_format_bound(satisfaction_limit=limit,copies=copies)
+        if demand is None:return None
+        result[stage.stage_id]=replace(original,
+            channel_bytes=original.channel_bytes+demand['channel_bytes'],
+            memory=CheckpointMemory(original.memory.capture_bytes+demand['peak_bytes'],
+                original.memory.save_bytes+demand['peak_bytes']))
     return MappingProxyType(result)
 
 

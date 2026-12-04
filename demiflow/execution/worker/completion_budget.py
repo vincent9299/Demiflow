@@ -153,8 +153,8 @@ def validate_completion_members(runner, limits):
         raise DataflowError('BUDGET_EXCEEDED', 'Actual completion roots exceed the original pre-business member proof')
 
 
-def satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bounds,
-                              stage, policy, chunk_policies=None, snapshot=None):
+def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bounds,
+                              stage, policy, chunk_policies=None, snapshot=None, _snapshots=None):
     """Complete v2/v3 provenance widths from the finite original sealed graph.
 
     Every possible origin and directed consumer edge is included. Work and
@@ -171,7 +171,9 @@ def satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, boun
     if not limits:
         return Limit(0, 0, 0)
     from .checkpoint_budget import work_snapshot_bounds
-    if len(stages) == 1 and not exchanges and snapshot is not None:
+    if _snapshots is not None:
+        snapshots = _snapshots
+    elif len(stages) == 1 and not exchanges and snapshot is not None:
         snapshots = {stage.stage_id: snapshot}
     elif len(stages) == 1 and not exchanges:
         from ..contracts.dataflow import DataflowGraph, StageSpec
@@ -280,3 +282,11 @@ def satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, boun
     downstream_nodes = (local_nodes + origins * origin_nodes
                         + routes * (64 + work_nodes + origins))
     return Limit(local_count + len(ports), max(local_wire, downstream_wire), max(local_nodes, downstream_nodes))
+
+
+def satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bounds,
+                              stage, policy, chunk_policies=None, snapshot=None):
+    """Complete original satisfaction grammar; source/work bounds are unchanged."""
+    return _satisfaction_member_limit(graph, stages=stages, exchanges=exchanges, sources=sources,
+        splits=splits, bounds=bounds, stage=stage, policy=policy, chunk_policies=chunk_policies,
+        snapshot=snapshot)
