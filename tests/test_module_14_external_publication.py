@@ -11,7 +11,7 @@ from demiflow.execution.contracts.dataflow import DomainProof, ExternalContent, 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.outputs.sinks import write_external_content_declarations
 from demiflow.execution.storage.owned_content import publish_external_challenge
-from test_checkpoint_work_window import prepared
+from test_module_14_runtime_fixture import prepared
 from test_module_14_external_challenge import prepared as stopped_before_publication
 from test_module_15_external_challenge import external_reader, original
 

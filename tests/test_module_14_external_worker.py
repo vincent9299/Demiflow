@@ -8,7 +8,7 @@ from demiflow import data
 from demiflow.objects import LocalObjectStore
 from demiflow.execution.contracts.dataflow import ExternalContent, thaw_json
 from demiflow.execution.storage.streams import materialize_row
-from test_checkpoint_work_window import prepared
+from test_module_14_runtime_fixture import prepared
 from test_module_15_external_challenge import external_reader
 
 

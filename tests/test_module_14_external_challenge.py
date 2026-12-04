@@ -10,7 +10,7 @@ import pytest
 from demiflow import data
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.storage.owned_content import external_challenge_here, publish_external_challenge
-from test_checkpoint_work_window import prepared as _prepared
+from test_module_14_runtime_fixture import prepared as _prepared
 from test_module_15_external_challenge import external_reader, original
 
 

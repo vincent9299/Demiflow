@@ -14,7 +14,7 @@ from demiflow.execution.storage.staging import StagingLease, staging_paths, appl
 from demiflow.execution.storage.segments import SegmentForest, block_totals
 from demiflow.execution.storage.gc import material_closure_members
 from test_chunk_scope_accounting import original_source, amounts
-from test_runtime_v3_record_materials import record
+from test_module_14_runtime_fixture import record
 
 
 def command(execution, binding, scope, kind, ref, owner, *, transfer=None):

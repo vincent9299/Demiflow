@@ -15,7 +15,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.storage.staging import StagingLease, staging_paths, apply_artifact_command
-from test_checkpoint_work_window import prepared
+from test_module_14_runtime_fixture import prepared
 from test_chunk_physical_candidate import LIMITS
 from demiflow.execution.hosts.capacity import local_capacity_domain
 from test_host_domain_proofs import declaration
