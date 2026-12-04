@@ -82,12 +82,16 @@ def whole_completion_bound(graph, physical, *, stage, work):
 
     The work is an immutable declaration from the same original plan. This
     query neither authorizes its inputs nor constructs any execution service.
+    V5 includes the bounded R4 origins and demand-edge evidence in the
+    original work_satisfactions member.09 proves that complete envelope;16
+    owns its encoding/decoding coexistence. Never fall back to the cheaper
+    historical format when a current proof is missing.
     Unknown members remain unknown through the format proof.
     """
     from demiflow.execution.worker.checkpoint_budget import work_completion_member_limits
     from demiflow.execution.contracts.completion_bounds import work_completion_format_bound
     return _checked_completion_format(work_completion_format_bound(work_completion_member_limits(
-        graph, physical, stage=stage, work=work), schema='demiflow.work_completion.v4'))
+        graph, physical, stage=stage, work=work), schema='demiflow.work_completion.v5'))
 
 
 def check_action(kind, arguments=None):
