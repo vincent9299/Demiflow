@@ -41,6 +41,8 @@ class ObjectSink(Datasink):
         owner = object_action_id or action.action_id
         if owner not in {action.action_id, action.action_id + '-stream'}:
             raise RecoveryContractError('Object owner must be the action or its native stream child')
+        # The action under whose directory this root physically lives.
+        self.owner_action_id = owner
         self.root=Path(self.resource['physical_root'])/owner/sink_id
         self.store = LocalObjectStore(self.root)
         if self.store.directory != self.root:
@@ -65,16 +67,26 @@ class ObjectSink(Datasink):
         self._record_object(fact['sha256'], fact)
         return reference.to_dict()
 
-    def stage_material(self, raw, *, store):
-        """Return original business reference and its typed material dependency."""
-        from dataclasses import asdict
-        from demiflow.execution.storage.owned_content import bind_owned_content
-        value = self.stage(raw, admitted=True)
-        sha = value['sha256']
-        fact = dict(path=object_name(self.resource, self.root / sha[:2] / sha),
-                    bytes=len(raw), sha256=sha)
-        ref = bind_owned_content(self.run, store, fact=fact)
-        return {'value': value, 'material_ref': asdict(ref)}
+    def stage_material(self, raw, *, store, bounds):
+        """Return original business reference and its typed material dependency.
+
+        The new body is registered as run-owned content through the storage
+        module's engine-owned binding, with this sink's own namespace, the
+        fact its staging registered and the original ObjectRef; no root is
+        guessed from a business URI. The reply keeps its ``value`` /
+        ``material_ref`` shape. A registration that does not confirm raises:
+        the paid result and its storage charge stay, nothing is re-requested.
+        """
+        from demiflow.execution.contracts.dataflow_codec import encode_record_material_reference
+        from demiflow.execution.storage.owned_content import bind_engine_owned_content
+        reference, fact = stage_object(self.run, raw, root=self.root, resource=self.resource,
+            store=self.store, maximum=self.maximum, synced=self._synced_directories, admitted=True)
+        self._record_object(fact['sha256'], fact)
+        # The registration is bound to the original sealed dataflow action,
+        # also when the root physically lives under its native stream child.
+        material = bind_engine_owned_content(self.run, store, action_id=self.action.action_id,
+            resource=self.resource, content_store=self.store, object_ref=reference, fact=fact, bounds=bounds)
+        return {'value': reference.to_dict(), 'material_ref': encode_record_material_reference(material)}
 
     def reference_name(self, path, sha, *, register=False):
         """Verify an owned output reference and optionally adopt its receipt."""
@@ -612,12 +624,13 @@ def _block_object_references(block, bounds):
             yield from walk(column[index], 0, remaining)
 
 
-def bind_object_outputs(action, sinks, passive_specs, effect_watermark, *, store):
+def bind_object_outputs(action, sinks, passive_specs, effect_watermark, *, store, bounds):
     """Bind finite object destinations before the original row participant.
 
-    Trusted assembly binds ``action`` and ``sinks``. The domain sees only a
-    root-to-received-byte writer mapping, never a participant or run owner.
-    Existing object query consumers keep the original action.object_sinks.
+    Trusted assembly binds ``action``, ``sinks``, the artifact ``store`` and
+    the same original ``bounds``. The domain sees only a root-to-received-byte
+    writer mapping, never a participant or run owner. Existing object query
+    consumers keep the original action.object_sinks.
     """
     from functools import partial
     from collections.abc import Mapping
@@ -634,7 +647,7 @@ def bind_object_outputs(action, sinks, passive_specs, effect_watermark, *, store
     owner.sink_id = key
     sinks[key] = owner
     action.object_sinks = owner.object_sinks
-    return {root: partial(sink.stage_material, store=store)
+    return {root: partial(sink.stage_material, store=store, bounds=bounds)
             for root, sink in owner.object_sinks.items()}
 
 

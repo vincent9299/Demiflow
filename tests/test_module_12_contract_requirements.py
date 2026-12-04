@@ -464,3 +464,118 @@ def test_handle_exposes_advance_and_a_read_only_execution_port():
         handle.advance(10)
     assert error.value.code == 'CANCELLED' and execution.pumped == [50, 10]
     assert handle.execution is execution
+
+
+# -- M09-M16-PUBLIC-BACKING-HOLDING-FACTS-3 ----------------------------------------------------
+# Needs module 16's buffer_block_holding_facts. Where this tree does not yet carry it, the
+# test installs the same projection (as written in the contracts owner's tree) at that seam.
+
+def test_terminal_native_admission_reads_backing_through_the_public_projection():
+    import inspect
+    from demiflow.execution.outputs import terminals
+    source = inspect.getsource(terminals)
+    # No private BufferBlock field is read here any more.
+    assert '_layout_resident_bytes' not in source and '_retained_spans' not in source
+    hold = source[source.index('def hold(record, block=None):'):source.index('def workspace(size, base=0):')]
+    assert 'buffer_block_holding_facts(native)' in hold
+    assert 'facts.backing_bytes + facts.layout_bytes' in hold and 'facts.identity' in hold
+
+
+# -- M06-Q02-G-3 -------------------------------------------------------------------------------
+# Needs module 14's bind_engine_owned_content (and its 15/08 dependencies), absent from this tree.
+
+def test_staged_material_is_bound_as_engine_owned_content_with_the_original_bounds(monkeypatch, tmp_path):
+    import inspect
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.outputs import object_sink
+    from demiflow.execution.storage import owned_content
+    assert list(inspect.signature(object_sink.ObjectSink.stage_material).parameters) == ['self', 'raw', 'store', 'bounds']
+    parameters = inspect.signature(object_sink.bind_object_outputs).parameters
+    assert parameters['bounds'].default is inspect.Parameter.empty and parameters['bounds'].kind.name == 'KEYWORD_ONLY'
+    calls = []
+    digest = 'c' * 64
+    material = ArtifactRef(digest, 3, 'store', 'objects/' + digest, 'application/octet-stream')
+
+    def bind(run, artifact_store, **options):
+        calls.append((run, artifact_store, options))
+        return material
+    monkeypatch.setattr(owned_content, 'bind_engine_owned_content', bind, raising=False)
+    monkeypatch.setattr(owned_content, 'bind_owned_content',
+                        lambda *a, **k: pytest.fail('the old descriptor artifact binding must not be used'), raising=False)
+    reference = SimpleNamespace(to_dict=lambda: {'uri': 'file:///x', 'sha256': digest})
+    fact = dict(path='objects/x', bytes=3, sha256=digest)
+    monkeypatch.setattr(object_sink, 'stage_object', lambda run, raw, **options: (reference, fact))
+    sink = object.__new__(object_sink.ObjectSink)
+    sink.run, sink.root, sink.resource = 'run', tmp_path, {'root_id': 'r', 'logical_root': 'l'}
+    sink.store, sink.maximum, sink._synced_directories = 'content-store', 16, {}
+    sink.owner_action_id = 'action-stream'
+    sink.action = SimpleNamespace(action_id='action')
+    recorded = []
+    sink._record_object = lambda sha, value: recorded.append((sha, value))
+    bounds = _bounds()
+    reply = sink.stage_material(b'abc', store='artifact-store', bounds=bounds)
+    # The reply keeps its shape; the material is the typed reference 16 encodes.
+    assert set(reply) == {'value', 'material_ref'} and reply['value'] == {'uri': 'file:///x', 'sha256': digest}
+    assert reply['material_ref']['digest'] == digest
+    (run, artifact_store, options), = calls
+    assert (run, artifact_store) == ('run', 'artifact-store')
+    assert options == dict(action_id='action', resource=sink.resource, content_store='content-store',
+                           object_ref=reference, fact=fact, bounds=bounds)
+    assert recorded == [(digest, fact)]
+    # A registration that does not confirm raises; nothing is re-requested or dropped.
+    monkeypatch.setattr(owned_content, 'bind_engine_owned_content',
+                        lambda *a, **k: (_ for _ in ()).throw(DataflowError('UNKNOWN_EFFECT', 'registration unknown')),
+                        raising=False)
+    with pytest.raises(DataflowError) as error:
+        sink.stage_material(b'abc', store='artifact-store', bounds=bounds)
+    assert error.value.code == 'UNKNOWN_EFFECT' and len(recorded) == 2
+
+
+def test_staged_material_registers_run_owned_content_with_the_real_providers(tmp_path):
+    """Real run, artifact store, object sink and the storage/journal/host providers."""
+    from demiflow.execution.storage import owned_content
+    if not hasattr(owned_content, 'bind_engine_owned_content'):
+        pytest.skip('needs the storage, journal and host providers of the assembled candidate')
+    from demiflow.execution.contracts.dataflow import ExternalContent
+    from demiflow.execution.contracts.dataflow_codec import decode_record_material_reference
+    from demiflow.execution.outputs.block_sink import BlockSink
+    from demiflow.execution.outputs.object_sink import bind_object_outputs
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.storage.objects import RunArtifactStore
+    from demiflow.execution.storage.staging import DriverArtifactPort
+    from demiflow.objects import ObjectRef
+    from demiflow.execution.contracts.errors import PlanContractError
+    proved = []
+    # The fixture records only the driver's sealing binding, not a real sealed
+    # plan. Registration is fully real; the run-exit reclamation of this new
+    # run-owned body then asks for that sealed plan and stops there.
+    with pytest.raises(PlanContractError, match='seal generation'):
+        with RunContext.start(tmp_path / 'run') as run:
+            with run.action({'kind': 'materialize', 'source': {'fixture': 'owned-content'}}) as action:
+                policy, bounds = resolve_runtime_policy({}, run.limits, provider='local')
+                store = RunArtifactStore(root=run.directory / '.dataflow-store', store_id=policy.store_id,
+                                         journal=DriverArtifactPort(action, bounds=bounds), bounds=bounds)
+                try:
+                    # The sealing fact the driver records for this action's artifact store.
+                    run.journal.bind_source(run.fence, action.action_id + '-dataflow-sealed',
+                                            {'physical_ref': {'store_id': policy.store_id}})
+                    sinks = {'output': BlockSink(action, 'rows')}
+                    outputs = bind_object_outputs(action, sinks, {str(tmp_path / 'objects'): 4096}, lambda: 1,
+                                                  store=store, bounds=bounds)
+                    publish, = outputs.values()
+                    reply = publish(b'payload')
+                    assert set(reply) == {'value', 'material_ref'}
+                    material = decode_record_material_reference(reply['material_ref'])
+                    # The new body is run-owned content, not the old descriptor artifact.
+                    assert type(material) is ExternalContent
+                    assert (material.provider, material.retention, material.size_bytes) == (
+                        'run_owned_sha256_v1', 'engine_owned', 7)
+                    assert dict(material.object_ref) == reply['value']
+                    assert ObjectRef(**reply['value']).read(max_bytes=4096) == b'payload'
+                    binding = run.journal.engine_owned_content_binding(material, bounds=bounds)
+                    assert binding['fact']['bytes'] == 7 and binding['fact']['sha256'] == reply['value']['sha256']
+                    proved.append('registered')
+                    action.complete({'fixture': True})
+                finally:
+                    store.close()
+    assert proved == ['registered']

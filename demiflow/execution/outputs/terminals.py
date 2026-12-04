@@ -767,16 +767,20 @@ class TerminalSubscription:
             value, key = record.inline, None
             if type(value) is BufferRowRef:
                 native = value.block
-                key = (id(native), id(native.owner))
+                # The contracts module's read-only holding projection: backing,
+                # layout shell and a stable identity for counting a block once.
+                from demiflow.execution.contracts.buffer_layout import buffer_block_holding_facts
+                facts = buffer_block_holding_facts(native)
+                key = (facts.identity, id(native.owner))
                 if key in shared:
-                    amount -= native.resident_bytes + native._layout_resident_bytes
+                    amount -= facts.backing_bytes + facts.layout_bytes
                 else:
                     borrowed = getattr(block, '_borrowed', None)
                     if (borrowed is not None and self._transport is not None
                             and getattr(borrowed.body, 'owner', None) is native.owner):
                         # These rows are views of that borrow. It stays in
                         # transport.retained_bytes until its last view exits.
-                        amount -= min(native.resident_bytes, borrowed.held_bytes)
+                        amount -= min(facts.backing_bytes, borrowed.held_bytes)
                 if value.field_map is not None:
                     amount += metadata_bytes(value.field_map)
             return amount, key
