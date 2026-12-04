@@ -1,6 +1,8 @@
-"""Integration regression tests: real C/G/P/D/H values, no lane doubles.
+"""Integration regressions with real C/G/P/D/H values.
 
 These tests certify compilation and sealing, not a successful hosted run.
+Direct reader/kernel components use explicitly simulated host observations;
+their scheduler grants, composition selection and loading proofs remain real.
 All run state is isolated beneath pytest's /tmp/demiflow-* basetemp.
 """
 from contextlib import contextmanager
@@ -24,7 +26,6 @@ from demiflow.execution.action_driver.dataflow import DataflowExecution
 from demiflow.execution.executors.dataflow_api import declare_action_v3, make_action_request
 from demiflow.execution.sources.materialized_input import build_input_handle
 from demiflow.execution.seal.plan import load_dataflow
-from demiflow.execution.seal.plan import verify_dataflow_program
 from demiflow.execution.action_driver.services import admitted_worker_host, make_driver_services
 from demiflow.execution.sources.snapshots import spool_record
 from demiflow.execution.sources.snapshots import open_source_reader
@@ -78,7 +79,12 @@ def prepared(tmp_path, dataset, *, kind="take", arguments=None, limits=None, opt
                         execution.prepare()
                         yield execution, services
                 finally:
-                    execution.close()
+                    try:
+                        for scheduler in getattr(execution, '_reader_component_schedulers', ()):
+                            for lease in tuple(scheduler.leases.values()):
+                                scheduler.retire_worker(lease, deadline_ms=policy.control_timeout_ms)
+                    finally:
+                        execution.close()
                 raise PreparationOnly()
 
 
@@ -161,19 +167,62 @@ def test_nested_literal_input_budget_is_checked_before_copy():
         InputMaterializedHandle([{"nested": {"wide": "x" * 10000}}], format="items", max_bytes=1024)
 
 
-def reader_services(ex, services, *, occurrence_id=None):
-    # This test exercises loading/reader/kernel contracts directly. It does not
-    # claim this lease was allocated by a host or verified by a worker transport.
+def reader_assignment(ex, services, stage):
+    """Real selected grant/assignment, with only the physical host simulated."""
+    from copy import copy
+    from demiflow.execution.contracts.dataflow import ReadyWork
+    from demiflow.execution.scheduler.placement import DataflowScheduler
+    from test_module_07_physical_compositions import ObservedResources, actual_binding
+    resources = ObservedResources()
+    resources.state.resource_owner = services.resources.state.resource_owner
+    resources.state.runtime_revision = services.resources.state.runtime_revision
+    scheduler = DataflowScheduler(ex._physical, action_id=ex._action.action_id,
+        resources=resources, sealed=ex._sealed, hosts=services.hosts,
+        source_domains=ex._source_access_domains, scope_id=ex._scheduler.scope_id)
+    owners = getattr(ex, '_reader_component_schedulers', None)
+    if owners is None:
+        owners = ex._reader_component_schedulers = []
+    owners.append(scheduler)
+    work = ex._initial_work(stage, stage.partitions[0])
+    def prepare(lease, selected_stage, *, deadline_ms):
+        raw = scheduler.grants[lease.allocation_id]
+        ref = services.store.put(iter((raw,)), max_bytes=services.bounds.max_control_bytes,
+                                 media_type='application/json')
+        return resources.prepare(replace(lease, grant_ref=ref), selected_stage, deadline_ms=deadline_ms)
+    lease = scheduler.place(ReadyWork(work=work, resident_bytes=stage.resident_bytes),
+        prepare=prepare, deadline_ms=ex._policy.control_timeout_ms)
+    binding = actual_binding(scheduler, resources, lease)
+    binding['action_id'] = ex._action.action_id
+    scheduler.confirm_physical_binding(lease, binding, deadline_ms=ex._policy.control_timeout_ms)
+    driver = copy(ex)
+    driver._scheduler = scheduler
+    return replace(driver._assignment(lease, stage), physical_binding=scheduler.physical_binding(lease))
+
+
+def reader_loading_window(ex, assignment, services):
+    """Consume06's actual bound inside the selected, retained composition."""
+    from demiflow.execution.seal.plan import program_loading_bound
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    proof = program_loading_bound(ex._graph, assignment.stages,
+        constants_ref=assignment.sealed.constants_ref, bounds=services.bounds)
+    if proof is None:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Reader component lacks original loading proof')
+    composition = ex._physical.physical_compositions[assignment.physical_binding['composition_id']]
+    amount = proof['loading_bytes']
+    if type(amount) is not int or not 0 <= amount <= composition['fixed_bytes']:
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Reader loading exceeds its selected fixed window')
+    return amount
+
+
+def reader_services(ex, services, *, occurrence_id=None, load_programs=True):
+    # Direct component boundary; the host observations above are not a real K3.
     stage = (ex._physical.stages[0] if occurrence_id is None else
              next(stage for stage in ex._physical.stages if occurrence_id in stage.occurrences))
-    lease = WorkerLease("reader-test", "reader-boot", stage.stage_id, stage.partitions,
-                        "local", "reader-test", ex._sealed.code_pin_ref, 2**62)
-    assignment = ex._assignment(lease, stage)
-    pin = json.loads(b"".join(services.store.read(ex._sealed.code_pin_ref,
-                                              max_bytes=services.bounds.max_control_bytes)))
-    programs = {node.occurrence_id: verify_dataflow_program(node.program_ref,
-                expected_pin=pin["programs"][node.occurrence_id], store=services.store,
-                bounds=services.bounds) for node in ex._graph.nodes if node.program_ref}
+    assignment = reader_assignment(ex, services, stage)
+    from demiflow.execution.seal.plan import load_worker_programs
+    programs = (load_worker_programs(assignment, store=services.store, bounds=services.bounds,
+        loading_bytes=reader_loading_window(ex, assignment, services),
+        deadline=time.monotonic() + ex._policy.control_timeout_ms / 1000) if load_programs else {})
     runtime = RuntimeServices(services.store, services.journal_service, services.bounds,
                            assignment, lambda: int(time.time() * 1000), lambda: None, {}, programs,
                            host_source_domains=tuple(sorted({split.required_domain for split in ex._physical.splits})),
@@ -258,11 +307,10 @@ def test_real_reader_and_callable_kernel_receive_sealed_parameters(tmp_path):
 def test_assignment_only_contains_sources_owned_by_its_stage(tmp_path):
     with prepared(tmp_path, data.from_iter(lambda: iter([{"x": 1}])).map(lambda r: r)) as (ex, services):
         for stage in ex._physical.stages:
-            lease = WorkerLease("lease", "boot", stage.stage_id, stage.partitions,
-                                "local", "endpoint", ex._sealed.code_pin_ref, 2**62)
-            assignment = ex._assignment(lease, stage)
-            assert all(split.source_id in stage.occurrences for split in assignment.source_splits)
-            if not (set(stage.occurrences) & set(ex._graph.sources)):
+            assignment = reader_assignment(ex, services, stage)
+            owned = {occ for member in assignment.stages for occ in member.occurrences}
+            assert all(split.source_id in owned for split in assignment.source_splits)
+            if not (owned & set(ex._graph.sources)):
                 assert assignment.source_splits == ()
 
 
@@ -272,20 +320,27 @@ def test_worker_reads_original_sealed_refs_without_opening_journal(tmp_path, mon
     from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
     from demiflow.execution.worker.mailbox import ControlMailbox
     with prepared(tmp_path, data.from_items([{"x": 1}]).map(lambda r: r)) as (ex, services):
-        runtime = reader_services(ex, services)
+        runtime = reader_services(ex, services, load_programs=False)
         def forbidden(*args, **kwargs):
             raise AssertionError("worker opened the driver database")
         with monkeypatch.context() as patch:
             patch.setattr("demiflow.execution.seal.plan.RunJournal", forbidden)
             graph, physical, pin = load_sealed_dataflow(ex._sealed,
                 action_id=ex._action.action_id, store=services.store, bounds=services.bounds)
-            programs = _load_programs(runtime.assignment, store=services.store, bounds=services.bounds)
+            programs = _load_programs(runtime.assignment, store=services.store, bounds=services.bounds,
+                loading_bytes=reader_loading_window(ex, runtime.assignment, services),
+                deadline=time.monotonic() + ex._policy.control_timeout_ms / 1000)
             owned = {occurrence for stage in runtime.assignment.stages for occurrence in stage.occurrences}
             unassigned_programs = set(pin["programs"]) - owned
             assert unassigned_programs, "fixture must include a program owned by another stage"
             assert set(programs) == set(pin["programs"]).intersection(owned)
             assert set(programs).isdisjoint(unassigned_programs)
-            runtime = replace(runtime, programs=programs)
+            from types import SimpleNamespace
+            from demiflow.execution.worker.runtime import WorkerJournalClient
+            journal = WorkerJournalClient(transport=SimpleNamespace(store=services.store),
+                lease=runtime.assignment.lease, bounds=services.bounds,
+                action_id=runtime.assignment.action_id, assignment=runtime.assignment)
+            runtime = replace(runtime, programs=programs, journal=journal)
             worker = DataflowWorkerExecutor(services=runtime,
                 mailbox=ControlMailbox(bounds=services.bounds, check_stop=lambda: None))
             try:

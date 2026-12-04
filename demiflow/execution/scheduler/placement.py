@@ -502,51 +502,14 @@ class DataflowScheduler(CompositionPlacement):
                                + sum(capacity['gpu'] for _, _, capacity in live)}
         if any(key in budget and amount > budget[key] for key, amount in requested.items()):
             reject('Resident group exceeds original allocator scope budget')
-        descriptors = {h.host_id: h for h in (self._hosts if hosts is None else hosts)}
-        remaining = {key: dict(host.logical_resources) for key, host in descriptors.items()}
-        for stage_id, host, capacity in live:
-            if host not in remaining:
-                raise DataflowError('CAPACITY_PENDING', 'Original live allocation has no current verified host', retryable=True)
-            for key, amount in capacity.items():
-                remaining[host][key] = remaining[host].get(key, 0) - amount
-                if remaining[host][key] < 0:
-                    raise DataflowError('RESOURCE_INFEASIBLE', 'Observed allocation exceeds verified host capacity')
-        assigned, groups = {}, {}
-        for demand in pending:
-            affinity = frozenset(stage for member in members[demand[2]]
-                for stage in self._transport_groups.get(member, ())
-                if len(self._transport_groups.get(member, ())) > 1)
-            key = ('group', tuple(sorted(affinity))) if len(affinity) > 1 else ('work', demand[2])
-            groups.setdefault(key, []).append(demand)
-        for group, demands in sorted(groups.items(), key=lambda pair: (
-                -sum(max(item[3], item[1].requests['memory_bytes']) for item in pair[1]),
-                -sum(item[1].requests['cpu_millis'] for item in pair[1]), pair[0])):
-            need = {key: sum(item[1].requests[key] for item in demands)
-                    for key in ('cpu_millis', 'memory_bytes')}
-            need['memory_bytes'] = sum(max(item[3], item[1].requests['memory_bytes']) for item in demands)
-            need['gpu'] = sum(gpu_count(item[1]) for item in demands)
-            affinity = group[1] if group[0] == 'group' else ()
-            pinned = {host for stages, host, _ in live if set(stages).intersection(affinity)}
-            feasible = [host for host, capacity in remaining.items()
-                        if (not pinned or pinned == {host})
-                        and all(requested_hosts.get(operation, host) == host
-                                for _, _, operation, _ in demands)
-                        and all(need[key] <= capacity.get(key, 0) for key in need)
-                        and all(self._host_allowed(stage, profile, descriptors[host],
-                                                  input_refs=work_inputs.get(operation, ()), provider=provider)
-                            and self._transport_host_allowed(stage, host)
-                            for _, profile, operation, _ in demands for stage in members[operation])]
-            if not feasible:
-                reject('No verified host satisfies worker capacity and sealed transport placement')
-            upstream, nearby = self._producer_hosts({stage for stage, _, _, _ in demands})
-            nearby.update(assigned[operation] for stage, _, operation, _ in pending
-                          if stage in upstream and operation in assigned)
-            host = min(feasible, key=lambda key: (key not in nearby, -remaining[key]['cpu_millis'], key))
-            for _, _, operation_id, _ in demands:
-                assigned[operation_id] = host
-            for key, amount in need.items():
-                remaining[host][key] = remaining[host].get(key, 0) - amount
-        return assigned
+        from .host_packing import pack_host_demands
+        def allowed(stage, profile, host, operation):
+            return (self._host_allowed(stage, profile, host,
+                        input_refs=work_inputs.get(operation, ()), provider=provider)
+                    and self._transport_host_allowed(stage, host.host_id))
+        return pack_host_demands(pending, hosts=self._hosts if hosts is None else hosts,
+            live=live, members=members, transport_groups=self._transport_groups,
+            requested_hosts=requested_hosts, allowed=allowed, producer_hosts=self._producer_hosts)
 
     def _fits_resident(self, resident, active_stages):
         reserved = (self._publication_reservation.reserved(active_stages)

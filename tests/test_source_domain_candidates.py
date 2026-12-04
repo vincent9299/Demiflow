@@ -6,19 +6,12 @@ import pytest
 
 from demiflow import data
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.scheduler.placement import DataflowScheduler
 from demiflow.planning.dataflow_compile import lower_action
-from demiflow.planning.dataflow_place import compile_physical_dataflow
+from test_module_07_candidate_boundaries import candidate_plan, place_candidate_groups
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits
 from test_runtime_v3_codec_profile_groups import request
 from test_runtime_v3_p import _constants, _host as original_host
-from test_runtime_v3_e import ResourceObservations
-from demiflow.execution.pipeline.execution_config import ExecutionConfig
-
-
-EXECUTION = ExecutionConfig(workers=1)
-
 
 def _driver_splits(snapshots, bounds):
     """One split per source, as the driver always plans (empty sources included)."""
@@ -46,17 +39,9 @@ def capture(dataset, *, fusion=True):
 def compile_and_place(graph, snapshots, policy, bounds, hosts, domains):
     splits = tuple(replace(split, required_domain=domains.get(split.source_id, split.required_domain))
                    for split in _driver_splits(snapshots, bounds))
-    selected = compile_physical_dataflow(graph, snapshots, splits, policy=policy, bounds=bounds,
-        hosts=hosts, constants_ref=_constants(), source_domains=domains, execution=EXECUTION)
-    resources = ResourceObservations()
-    resources.state.runtime_revision = lambda: 'rev-1'  # Same explicit original runtime as _host's fixture.
-    scheduler = DataflowScheduler(selected, action_id=graph.action_id, resources=resources, hosts=hosts,
-                                  source_domains=domains)
-    stages = {stage.stage_id: stage for stage in selected.stages}
-    placements = {}
-    for group in selected.residency.simultaneous_groups:
-        demands = [(key, stages[key].profile, key, stages[key].resident_bytes) for key in group]
-        placements.update(scheduler._place_demands(demands))
+    selected = candidate_plan(graph, snapshots, splits, policy=policy, bounds=bounds,
+        hosts=hosts, constants_ref=_constants(), source_domains=domains)
+    placements = place_candidate_groups(selected, hosts=hosts, domains=domains)
     return selected, placements
 
 
@@ -104,6 +89,6 @@ def test_fallback_never_discards_missing_or_malformed_source_access(bad):
     graph, snapshots, policy, bounds = capture(data.range(8).select_columns(['id']))
     domains = {graph.sources[0]: 'missing' if bad == 'missing-host' else True}
     with pytest.raises(DataflowError) as failure:
-        compile_physical_dataflow(graph, snapshots, _driver_splits(snapshots, bounds), policy=policy, bounds=bounds,
-            hosts=(_host(),), constants_ref=_constants(), source_domains=domains, execution=EXECUTION)
+        candidate_plan(graph, snapshots, _driver_splits(snapshots, bounds), policy=policy, bounds=bounds,
+            hosts=(_host(),), constants_ref=_constants(), source_domains=domains)
     assert failure.value.code == ('RESOURCE_INFEASIBLE' if bad == 'missing-host' else 'INVALID_CONTRACT')
