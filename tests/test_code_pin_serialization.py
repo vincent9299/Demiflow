@@ -13,7 +13,7 @@ pickle roundtrip alone:
   (public registry, parent-package aware) + the opcode-exact ``code_global_names``
   (mirrors cloudpickle ``_extract_code_globals``) unify both sides. Bound by a REAL
   workbench prepare/start/show run (fixed-version Lance -> normalize_question
-  map(concurrency=1) -> materialize -> write_lance) through an independent managed
+  map(concurrency=1) -> materialize -> write declaration/action) through an independent managed
   worker, plus a by-value registration roundtrip whose driver/worker pins are equal
   and whose externally by-reference helper edit is still detected.
 
@@ -171,7 +171,8 @@ def run(*, source, target):
     d = data.read_lance(source['uri'], version=source['version'], columns=['case_id', 'question'])
     m = d.map(normalize_question, inputs={'text': 'question'}, output='normalized_question',
               fn_kwargs={'max_chars': 4096}, concurrency=1).materialize()
-    return m.write_lance(target['uri'], mode='create', return_receipt=True)
+    from demiflow.lance.model import LanceWriteSpec
+    return m.write(LanceWriteSpec(target['uri'], mode='create'), mode='create').run()
 ''')
     rules = root / 'operators/question_rules.py'
     before = rules.read_bytes()
@@ -218,6 +219,19 @@ def run(*, source, target):
         assert commits[-1]['prepared']['state']['dataflow-cut-v3']
         assert journal.execution_action(seal['action_id'])['result'] is not None
     assert witnessed_map
+
+
+def _worker_loader(fixture, spec):
+    # The original helper predates mandatory loading windows. Preserve its
+    # actual store/declaration and pass the original fixture's explicit limits.
+    from functools import partial
+    import time
+    from runtime_v3_program_probe import stage_callable
+    from demiflow.execution.seal.plan import verify_dataflow_program
+    ref, manifest = stage_callable(spec, store=fixture.store, bounds=fixture.bounds)
+    return partial(verify_dataflow_program, ref, expected_pin=manifest['code_identity'],
+        store=fixture.store, bounds=fixture.bounds, loading_bytes=fixture.bounds.max_resident_bytes,
+        deadline=time.monotonic() + fixture.bounds.timeout_ms / 1000)
 
 
 # === F9 acceptance 4: by-value registration roundtrip, driver pin == worker pin ===
@@ -304,13 +318,12 @@ def test_f7c_default_edit_same_run_resume_refuses(tmp_path, monkeypatch, form):
 @pytest.mark.parametrize("form", FORMS)
 def test_f7c_default_edit_worker_load_gate_refuses(sealed, tmp_path, monkeypatch, form):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
-    from runtime_v3_program_probe import worker_loader
     from demiflow.execution.seal.business_sources import _business_dependency_manifest
     helper_mod, paths, helper = _helper_graph(tmp_path, monkeypatch, "f7cg3_" + form)
     transform = FACTORIES[form](helper_mod)
     plan = _map_plan(transform)
     assert helper in _business_dependency_manifest(plan), "default-arg helper must be pinned"
-    load = worker_loader(sealed, plan.operations[0].callable)
+    load = _worker_loader(sealed, plan.operations[0].callable)
     load()      # unedited passes
     paths[helper].write_text("def delta():\n    return 9999\n")
     importlib.reload(sys.modules[helper])
@@ -358,7 +371,6 @@ def test_regression_cell_capture_still_pinned(tmp_path, monkeypatch):
 
 
 def test_regression_no_capture_by_value_dependencies_empty(sealed):
-    from runtime_v3_program_probe import worker_loader
     from demiflow.execution.seal.business_sources import _business_dependency_manifest
 
     def v1(row):
@@ -366,5 +378,5 @@ def test_regression_no_capture_by_value_dependencies_empty(sealed):
 
     plan = _map_plan(v1)
     assert _business_dependency_manifest(plan) == {}
-    load = worker_loader(sealed, plan.operations[0].callable)
+    load = _worker_loader(sealed, plan.operations[0].callable)
     load()

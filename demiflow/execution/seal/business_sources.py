@@ -91,7 +91,13 @@ class SourceFile:
     size: int
 
     @classmethod
-    def capture(cls, path):
+    def capture(cls, path, *, deadline=None):
+        def check():
+            if deadline is not None:
+                from time import monotonic
+                if monotonic() >= deadline:
+                    raise DataflowError('DEADLINE_EXCEEDED', 'Source authentication exceeded original deadline')
+        check()
         path = Path(path)
         captured = _SOURCE_CAPTURE.get()
         if captured is not None and path in captured:
@@ -101,8 +107,10 @@ class SourceFile:
         digest = hashlib.sha256()
         size = 0
         for chunk in _member_chunks(path):
+            check()
             digest.update(chunk)
             size += len(chunk)
+        check()
         result = cls(path, digest.hexdigest(), size)
         if captured is not None:
             captured[path] = result
@@ -218,7 +226,7 @@ def stage_sources(sources, *, store):
             for name, source in sorted(sources.items())}
 
 
-def mount_sources(refs, expected, *, store, cache):
+def mount_sources(refs, expected, *, store, cache, deadline=None):
     """Populate the managed worker cache only from sealed, hash-verified bytes."""
     from demiflow.execution.contracts.dataflow_codec import artifact_reference_from_fields
     from demiflow.execution.storage.reading import read_sealed_chunks
@@ -226,9 +234,14 @@ def mount_sources(refs, expected, *, store, cache):
     if not isinstance(refs, dict) or set(refs) != set(expected) or len(refs) > MAX_SOURCES:
         raise DataflowError('CORRUPT_ARTIFACT', 'Business import membership differs')
     if not refs:
-        return
+        return {}
     root = Path(cache) / 'business' / identity(expected)
+    paths = {}
     for name, fact in expected.items():
+        if deadline is not None:
+            from time import monotonic
+            if monotonic() >= deadline:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Source mounting exceeded original loading deadline')
         if ':' in name:
             package, _, item = name.partition(':')
             member = _relative_member(item)
@@ -239,16 +252,28 @@ def mount_sources(refs, expected, *, store, cache):
             relative = Path(*_package_name(name).split('.'))
             relative = relative / '__init__.py' if fact['package'] else relative.with_suffix('.py')
         target = root / relative
+        paths[name] = target
         if any(path.is_symlink() for path in (target, *target.parents)):
             raise DataflowError('CORRUPT_ARTIFACT', 'Business code cache contains a symlink')
         ref = artifact_reference_from_fields(refs[name])
         if ref.digest != fact['sha256'] or ref.size_bytes != fact['bytes']:
             raise DataflowError('CODE_MISMATCH', 'Business source differs from the program pin')
-        chunks = read_sealed_chunks(store, ref, media_type=source_media(name))
+        def checked_chunks():
+            chunks = read_sealed_chunks(store, ref, media_type=source_media(name))
+            try:
+                for chunk in chunks:
+                    if deadline is not None:
+                        from time import monotonic
+                        if monotonic() >= deadline:
+                            raise DataflowError('DEADLINE_EXCEEDED', 'Source mounting exceeded original deadline')
+                    yield chunk
+            finally:
+                chunks.close()
+        chunks = checked_chunks()
         if target.exists():
             for _ in chunks:
                 pass
-            cached = SourceFile.capture(target)
+            cached = SourceFile.capture(target, deadline=deadline)
             if cached.size != ref.size_bytes or cached.digest != ref.digest:
                 raise DataflowError('CODE_MISMATCH', 'Cached business code differs')
         else:
@@ -281,6 +306,7 @@ def mount_sources(refs, expected, *, store, cache):
                 raise DataflowError('CODE_MISMATCH', 'Business namespace is occupied by another package')
             if location not in module.__path__:
                 module.__path__.append(location)
+    return paths
 
 
 _DEP_MAX_MODULES = 64

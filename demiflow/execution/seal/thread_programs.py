@@ -32,7 +32,7 @@ def marker(occurrence_id, code_identity):
             'program_key': identity(['thread-program-v3', occurrence_id, code_identity])}
 
 
-def register(value, *, binding, occurrence_id, max_entries, program_marker=None):
+def register(value, *, binding, occurrence_id, max_entries, program_marker=None, recipe_digest=None):
     program_marker = marker(occurrence_id, {}) if program_marker is None else program_marker
     key = _key(binding, occurrence_id, program_marker['program_key'])
     with _LOCK:
@@ -44,7 +44,7 @@ def register(value, *, binding, occurrence_id, max_entries, program_marker=None)
         if len(_VALUES) >= min(_MAX_VALUES, max_entries):
             raise DataflowError('BUDGET_EXCEEDED', 'live thread program registry is full')
         token = secrets.token_hex(32)
-        _VALUES[token] = (dict(binding), occurrence_id, value, key)
+        _VALUES[token] = (dict(binding), occurrence_id, value, key, recipe_digest)
         _KEYS[key] = token
         return program_marker
 
@@ -69,3 +69,14 @@ def release(binding):
         for token in [key for key, item in _VALUES.items() if item[0] == binding]:
             item = _VALUES.pop(token)
             _KEYS.pop(item[3], None)
+
+
+def verify_recipe(program_marker, *, binding, occurrence_id, digest):
+    """Authenticate passive current live state against this attempt's seal."""
+    key = _key(binding, occurrence_id, program_marker['program_key'])
+    with _LOCK:
+        item = _VALUES.get(_KEYS.get(key))
+        if item is None or item[:2] != (dict(binding), occurrence_id):
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Live program has no original attempt owner')
+        if item[4] is None or item[4] != digest:
+            raise DataflowError('CODE_MISMATCH', 'Live declaration differs from its original passive seal')

@@ -127,7 +127,7 @@ def test_cached_predictor_seals_and_reloads_the_original_condition_code(env, tmp
                               media_type=seal.PROGRAM_MEDIA)
     assert describe(cache_condition)['code'].encode() in document(manifest['code_identity'])
     loaded = seal.verify_dataflow_program(node.program_ref, expected_pin=manifest['code_identity'],
-                                         store=env.store, bounds=bounds)
+                                         store=env.store, bounds=bounds, loading_bytes=(bounds).max_resident_bytes, deadline=time.monotonic() + (bounds).timeout_ms / 1000)
     assert loaded.kind == 'callable' and loaded.value.is_class
     assert not (tmp_path / 'cache').exists()
 
@@ -175,6 +175,21 @@ def prepared_plan(env, *, historical=False, compiled=None, seal_plan=True):
         source_domains={source: 'local' for source in graph.sources},
         execution=env.run.execution)
     if historical:
+        # Build the entire unpublished historical carrier consistently. v5
+        # loading facts did not exist in this fixture's original tiny budget.
+        nodes = []
+        for node in graph.nodes:
+            if node.program_ref is None:
+                nodes.append(node)
+                continue
+            manifest = seal._read_json(env.store, node.program_ref,
+                max_bytes=bounds.max_control_bytes, media_type=seal.PROGRAM_MEDIA)
+            manifest.pop('loading')
+            manifest['schema'] = seal.LEGACY_PROGRAM_SCHEMA
+            raw = document(manifest)
+            ref = env.store.put(iter([raw]), max_bytes=len(raw), media_type=seal.LEGACY_PROGRAM_MEDIA)
+            nodes.append(replace(node, program_ref=ref))
+        graph = replace(graph, schema='demiflow.dataflow_graph.v3', nodes=tuple(nodes), program_loads=None)
         # This is an unpublished historical-format fixture. New v9 control
         # layouts/compositions cannot be retrofitted into its original budget.
         physical = replace(physical, schema='demiflow.physical_dataflow.v8',
@@ -292,7 +307,7 @@ def test_worker_load_requires_the_same_original_native_version(env, historical, 
         native_call_schema=NATIVE_WORK_SCOPE_SCHEMA if assigned else None)
     if historical or not assigned:
         with pytest.raises(DataflowError, match='INCOMPATIBLE_HISTORY|FENCED'):
-            seal.load_worker_programs(assignment, store=env.store, bounds=physical.bounds)
+            seal.load_worker_programs(assignment, store=env.store, bounds=physical.bounds, loading_bytes=(physical.bounds).max_resident_bytes, deadline=time.monotonic() + (physical.bounds).timeout_ms / 1000)
     else:
-        programs = seal.load_worker_programs(assignment, store=env.store, bounds=physical.bounds)
+        programs = seal.load_worker_programs(assignment, store=env.store, bounds=physical.bounds, loading_bytes=(physical.bounds).max_resident_bytes, deadline=time.monotonic() + (physical.bounds).timeout_ms / 1000)
         assert programs.native_limits == physical.policy.native_limits

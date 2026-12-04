@@ -472,8 +472,10 @@ def operation_identity(operation):
     """One semantic projection for action identity and code pins.
 
     Newly supported stream specializations include their complete batch policy.
-    Existing prompt identities retain their historical representation. Invalid
-    native declarations must never fall back to describing a mutable actor.
+    Native domain JSON remains literal, including long prompt enumerations.
+    Current stream options participate in current identities; historical
+    carriers retain their original policy projection. Invalid native
+    declarations must never fall back to describing a mutable actor.
     """
     from demiflow.data import plan as ops
     if type(operation) is ops.AggregateOp:

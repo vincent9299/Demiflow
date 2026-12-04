@@ -111,17 +111,20 @@ def test_payload_final_verification_cannot_extend_loading_deadline(tmp_path, mon
     from demiflow.execution.seal.program_pickle import load_payload
     from test_runtime_v3_artifact_accounting import store_fixture
     instant = [0.0]
-    raw = pickle.dumps({'original': 'value'})
+    from demiflow.execution.seal import program_codec as codec
+    raw, retained, peak = codec.encode({'original': 'value'}, maximum=32 * 1024**2)
+    proof = dict(decoder_profile=codec.PROFILE, retained_bytes=retained, decode_peak_bytes=peak)
     with store_fixture(tmp_path) as (_, store, _):
         ref = store.put([raw], max_bytes=len(raw), media_type=seal.PAYLOAD_MEDIA)
         def chunks():
             yield raw
             instant[0] = 2.0
         import cloudpickle
-        monkeypatch.setattr(cloudpickle, 'load', lambda _stream: pytest.fail('pickle executed after deadline'))
+        monkeypatch.setattr(codec, 'decode', lambda *a, **k: pytest.fail('program decoded after deadline'))
         monkeypatch.setattr(time, 'monotonic', lambda: instant[0])
         with pytest.raises(DataflowError, match='original deadline'):
-            load_payload(chunks(), store=store, payload_ref=ref, bounds=replace(store._bounds, timeout_ms=1000))
+            load_payload(chunks(), store=store, payload_ref=ref, bounds=replace(store._bounds, timeout_ms=1000),
+                loading_bytes=store._bounds.max_resident_bytes, deadline=1.0, proof=proof)
         assert not list((store.root / store.store_id / 'staging').iterdir())
 
 
@@ -130,14 +133,17 @@ def test_unpickle_resource_failure_is_not_misreported_as_corruption(tmp_path, mo
     import cloudpickle
     from demiflow.execution.seal.program_pickle import load_payload
     from test_runtime_v3_artifact_accounting import store_fixture
-    raw = pickle.dumps({'original': 'value'})
+    from demiflow.execution.seal import program_codec as codec
+    raw, retained, peak = codec.encode({'original': 'value'}, maximum=32 * 1024**2)
+    proof = dict(decoder_profile=codec.PROFILE, retained_bytes=retained, decode_peak_bytes=peak)
     with store_fixture(tmp_path) as (_, store, _):
         ref = store.put([raw], max_bytes=len(raw), media_type=seal.PAYLOAD_MEDIA)
-        def fail(_stream):
+        def fail(*a, **k):
             raise MemoryError('admitted process memory exhausted')
-        monkeypatch.setattr(cloudpickle, 'load', fail)
+        monkeypatch.setattr(codec, 'decode', fail)
         with pytest.raises(MemoryError, match='memory exhausted'):
-            load_payload([raw], store=store, payload_ref=ref, bounds=store._bounds)
+            load_payload([raw], store=store, payload_ref=ref, bounds=store._bounds,
+                loading_bytes=store._bounds.max_resident_bytes, deadline=time.monotonic() + 30, proof=proof)
         assert not list((store.root / store.store_id / 'staging').iterdir())
 
 
@@ -254,7 +260,7 @@ def test_shared_actor_members_are_not_captured_again_after_shared_payload(env, b
         manifest = seal._read_json(env.store, node.program_ref, max_bytes=bounds.max_control_bytes,
                                    media_type=seal.PROGRAM_MEDIA)
         program = seal.verify_dataflow_program(node.program_ref, expected_pin=manifest['code_identity'],
-            store=env.store, bounds=bounds, shared_cache=cache)
+            store=env.store, bounds=bounds, shared_cache=cache, loading_bytes=(bounds).max_resident_bytes, deadline=time.monotonic() + (bounds).timeout_ms / 1000)
         assert program.value.instantiate()({'x': 1}) == {'x': 1}
     assert len(cache) == 1
 

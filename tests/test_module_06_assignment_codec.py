@@ -1,4 +1,5 @@
 """Program loading uses the codec owner's closed assignment version gate."""
+import time
 import pytest
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -16,4 +17,4 @@ def test_malformed_assignment_is_rejected_before_any_sealed_io(field, value):
     # constructor rejects this too; loading must not rely on that past check.
     object.__setattr__(assignment, field, value)
     with pytest.raises(DataflowError):
-        load_worker_programs(assignment, store=object(), bounds=assignment.bounds)
+        load_worker_programs(assignment, store=object(), bounds=assignment.bounds, loading_bytes=(assignment.bounds).max_resident_bytes, deadline=time.monotonic() + (assignment.bounds).timeout_ms / 1000)
