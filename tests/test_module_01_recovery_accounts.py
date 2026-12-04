@@ -187,7 +187,8 @@ def test_actual_m13_binary_recovery_reads_through_run_verifier_and_retries(tmp_p
     bounds = resolve_runtime_policy({}, {}, provider='local')[1]
     assert history._source_recovery_disposed(run, 'private_artifacts', row, state, bounds, ())
     path.write_bytes(b'x' * len(raw))
-    with pytest.raises(RecoveryContractError, match='checksum'):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with pytest.raises(DataflowError, match='CORRUPT_ARTIFACT'):
         history._source_recovery_disposed(run, 'private_artifacts', row, state, bounds, ())
     path.write_bytes(raw)
     assert history._source_recovery_disposed(run, 'private_artifacts', row, state, bounds, ())
