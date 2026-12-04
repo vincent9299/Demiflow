@@ -47,7 +47,7 @@ def test_completion_peak_fits_original_32mib_without_a_fractional_lane_cap():
                 completion_peak_bytes=18*MIB, control_retained_bytes=4*MIB)
     layout = control.control_budget_layout(**args)
     budget = control.prepare_control_budget(None, **args)
-    assert layout['completion_bytes'] == 18*MIB
+    assert layout['completion_bytes'] == 18*MIB+2*SMALL_REPLY_BYTES
     assert budget.capacities['control'] >= 4*MIB
     assert budget.capacities['operation'] == 2*MIB
     assert sum(budget.capacities.values()) == 32*MIB
@@ -59,7 +59,10 @@ def test_completion_peak_fits_original_32mib_without_a_fractional_lane_cap():
     failure = budget.acquire(('failure', 'stop'), SMALL_REPLY_BYTES, lane='failure')
     diagnostic = budget.acquire(('diagnostic', 'tail'), 1024, lane='optional')
     assert failure is not None and diagnostic is not None
+    reply = budget.acquire(('completion', 'final-replies'), 2*SMALL_REPLY_BYTES, lane='completion')
+    assert reply is not None
     assert budget.acquire(('completion', 'next'), 1, lane='completion') is None
+    reply.release()
     assert not completion.released
     failure.release()
     completion.release()
@@ -75,7 +78,10 @@ def test_two_concurrent_completions_charge_the_proven_sum_and_keep_stop_room():
     first = budget.acquire(('work', 'a'), 3*MIB, lane='completion')
     second = budget.acquire(('work', 'b'), 4*MIB, lane='completion')
     assert first is not None and second is not None
+    reply = budget.acquire(('reply',), 2*SMALL_REPLY_BYTES, lane='completion')
+    assert reply is not None
     assert budget.acquire(('work', 'c'), 1, lane='completion') is None
+    reply.release()
     assert budget.usage()['completion'] == 7*MIB
     stop = budget.acquire(('stop',), SMALL_REPLY_BYTES, lane='failure')
     assert stop is not None
@@ -94,12 +100,12 @@ def test_two_concurrent_completions_charge_the_proven_sum_and_keep_stop_room():
 def test_every_original_minimum_fits_exactly_and_one_byte_less_refuses(monkeypatch):
     raw, operation, peak, retained = 65540, 2*MIB, 6*MIB, 3*MIB
     ingress = 4096 + 3*raw + 2*SMALL_REPLY_BYTES
-    minimum = retained + peak + SMALL_REPLY_BYTES + ingress + control.OPTIONAL_TAIL_BYTES + operation
+    minimum = retained + peak + 3*SMALL_REPLY_BYTES + ingress + control.OPTIONAL_TAIL_BYTES + operation
     args = dict(capacity_bytes=minimum, raw_window_bytes=raw, operation_bytes=operation,
                 completion_peak_bytes=peak, control_retained_bytes=retained)
     layout = control.control_budget_layout(**args)
     budget = control.prepare_control_budget(None, **args)
-    assert budget.capacities == dict(control=retained, completion=peak, failure=SMALL_REPLY_BYTES,
+    assert budget.capacities == dict(control=retained, completion=peak+2*SMALL_REPLY_BYTES, failure=SMALL_REPLY_BYTES,
                                    ingress=ingress, optional=control.OPTIONAL_TAIL_BYTES, operation=operation)
     def forbidden(*args, **kwargs):
         pytest.fail('Impossible layout created an account before rejecting')
@@ -114,7 +120,7 @@ def test_every_original_minimum_fits_exactly_and_one_byte_less_refuses(monkeypat
 def test_spare_supports_receive_decode_without_reducing_mandatory_floors(capacity):
     raw, peak, retained, operation = 0, 2*MIB, MIB, MIB
     ingress = 4096 + 2*SMALL_REPLY_BYTES
-    minimum = retained + peak + SMALL_REPLY_BYTES + ingress + control.OPTIONAL_TAIL_BYTES + operation
+    minimum = retained + peak + 3*SMALL_REPLY_BYTES + ingress + control.OPTIONAL_TAIL_BYTES + operation
     remainder = capacity - minimum
     layout = control.control_budget_layout(capacity_bytes=capacity, raw_window_bytes=raw,
         operation_bytes=operation, completion_peak_bytes=peak, control_retained_bytes=retained)
@@ -122,7 +128,7 @@ def test_spare_supports_receive_decode_without_reducing_mandatory_floors(capacit
     extra_failure = min(FAILURE_REPLY_BYTES-SMALL_REPLY_BYTES, remainder//4)
     assert budget.capacities['failure'] == SMALL_REPLY_BYTES+extra_failure
     assert budget.capacities['control'] == retained+remainder-extra_failure-remainder//2
-    assert budget.capacities['completion'] == peak and budget.capacities['ingress'] == ingress+remainder//2
+    assert budget.capacities['completion'] == peak+2*SMALL_REPLY_BYTES and budget.capacities['ingress'] == ingress+remainder//2
 
 
 @pytest.mark.parametrize('name', ['completion_peak_bytes', 'control_retained_bytes'])
@@ -163,7 +169,7 @@ def test_real_recovery_and_business_rebind_keep_the_original_account_and_unknown
         args = dict(capacity_bytes=32*MIB, raw_window_bytes=65540,
                     completion_peak_bytes=18*MIB, control_retained_bytes=4*MIB)
         assert control.bind_run_control(run, **args) is original
-        assert original.capacities['completion'] == 18*MIB
+        assert original.capacities['completion'] == 18*MIB+2*SMALL_REPLY_BYTES
         held = original.acquire(('completion', 'unknown-work'), 18*MIB, lane='completion')
         assert held is not None
         capacities = original.capacities

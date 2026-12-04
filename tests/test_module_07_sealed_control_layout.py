@@ -80,7 +80,7 @@ def test_real_driver_binds_the_sealed_layout_on_the_recovered_run_account(tmp_pa
             actual_execution=run.execution, reservation=reservation)
         layout = physical.control_layout
         assert account.capacity_bytes == reservation.base == layout['capacity_bytes']
-        assert account.capacities['completion'] == layout['completion_peak_bytes']
+        assert account.capacities['completion'] == layout['completion_peak_bytes'] + 2*(64<<10)
         hold = account.acquire(('original-work',), layout['completion_bytes'], lane='completion')
         assert hold is not None
         with pytest.raises(DataflowError, match='CAPACITY_PENDING'):

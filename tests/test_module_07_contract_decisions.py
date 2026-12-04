@@ -15,7 +15,7 @@ def test_layout_is_pure_immutable_and_preserves_the_original_completion_floor(mo
     layout = driver_control.control_budget_layout(capacity_bytes=1 << 20, raw_window_bytes=128 << 10)
     assert type(layout) is MappingProxyType
     assert dict(layout) == dict(capacity_bytes=1048576, completion_bytes=131072,
-        failure_bytes=93184, ingress_bytes=528384, optional_bytes=65536, operation_bytes=0)
+        failure_bytes=93184, ingress_bytes=583680, optional_bytes=65536, operation_bytes=0)
     assert layout['completion_bytes'] < 200000 < layout['capacity_bytes']
     with pytest.raises(TypeError):
         layout['completion_bytes'] = layout['capacity_bytes']

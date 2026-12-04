@@ -53,7 +53,9 @@ def control_budget_layout(*, capacity_bytes, raw_window_bytes, operation_bytes=0
                    for value in (operation_bytes, completion_peak_bytes, control_retained_bytes))):
         raise ValueError('Original control capacity and layout peaks must be finite bytes')
     control = max(2 * SMALL_REPLY_BYTES + 16384, control_retained_bytes)
-    completion = max(2 * SMALL_REPLY_BYTES, completion_peak_bytes)
+    # WorkCompletion reservations remain live while the original worker is
+    # drained. Its independent final replies must coexist with that full sum.
+    completion = completion_peak_bytes + 2 * SMALL_REPLY_BYTES
     failure = SMALL_REPLY_BYTES
     ingress = 4096 + 3 * raw_window_bytes + 2 * SMALL_REPLY_BYTES
     minimum = control + completion + failure + ingress + OPTIONAL_TAIL_BYTES + operation_bytes
