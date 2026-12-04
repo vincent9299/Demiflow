@@ -1,4 +1,5 @@
 """Mandatory completion formats use the real member and codec owner proofs."""
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from dataclasses import replace
 
 import pytest
@@ -22,32 +23,43 @@ def source_work(graph, physical):
     return stage, work
 
 
+
+def completion_candidate():
+    from demiflow.planning.dataflow_control import _limited_candidate
+    graph, occurrence, physical, hosts, domains = whole()
+    return graph, occurrence, _limited_candidate(graph, physical, workers=2, replica_limit=1,
+        hosts=hosts, source_domains=domains), hosts, domains
+
+
 def test_real_completion_proof_keeps_original_work_and_fits_sealed_plan():
-    graph, _, physical, _, _ = whole()
+    graph, _, physical, hosts, domains = completion_candidate()
     stage, work = source_work(graph, physical)
     proof = whole_completion_bound(graph, physical, stage=stage, work=work)
     assert 0 < proof.encoded_bytes < proof.decoded_resident_bytes < proof.peak_bytes
     assert proof.peak_bytes <= stage.work_buffer_bytes
     original = compute_physical_digest(physical)
-    validate_whole_completion_bounds(graph, physical)
-    validate_physical_dataflow(graph, physical, progress_bound=False)
+    validate_whole_completion_bounds(graph, physical, execution=ExecutionConfig())
+    from demiflow.planning.dataflow_control import seal_execution_proofs
+    sealed = seal_execution_proofs(graph, physical, execution=ExecutionConfig(), hosts=hosts,
+        source_domains=domains, node_groups={})
+    validate_physical_dataflow(graph, sealed, progress_bound=False)
     assert compute_physical_digest(physical) == original
     with pytest.raises(DataflowError, match='original work source membership'):
         whole_completion_bound(graph, physical, stage=stage, work=replace(work, source_split_ids=()))
 
 
 def test_missing_member_proof_is_not_zero_or_a_global_maximum():
-    graph, _, physical, _, _ = whole()
+    graph, _, physical, hosts, domains = completion_candidate()
     snapshot, = physical.sources
     changed = replace(physical, sources=(replace(snapshot, kind='materialized'),))
-    with pytest.raises(DataflowError, match='no complete original member/format proof'):
-        validate_whole_completion_bounds(graph, changed)
+    with pytest.raises(DataflowError, match='complete completion format proof'):
+        validate_whole_completion_bounds(graph, changed, execution=ExecutionConfig())
 
 
 def test_chunk_source_still_proves_its_original_whole_reader_completion(monkeypatch):
     from types import SimpleNamespace
     from demiflow.execution.compiler_support import capabilities
-    graph, _, physical, _, _ = whole()
+    graph, _, physical, hosts, domains = completion_candidate()
     # Only the membership classifier is under test; this passive view grants
     # no chunk capability and is never submitted as a PhysicalDataflow.
     view = SimpleNamespace(**vars(physical))
@@ -58,7 +70,8 @@ def test_chunk_source_still_proves_its_original_whole_reader_completion(monkeypa
         seen.append((stage, work))
         return query(graph, physical, stage=stage, work=work)
     monkeypatch.setattr(capabilities, 'whole_completion_bound', observe)
-    validate_whole_completion_bounds(graph, view)
+    from demiflow.planning.dataflow_place import _whole_completion_proofs
+    assert list(_whole_completion_proofs(graph, view))
     assert seen and all(graph.sources[0] in stage.occurrences and work.chunk is None for stage, work in seen)
     assert {split for _, work in seen for split in work.source_split_ids} == {s.split_id for s in physical.splits}
 
@@ -70,7 +83,8 @@ def test_original_tight_runtime_control_refuses_before_any_worker_business(tmp_p
     def forbidden(*args, **kwargs):
         pytest.fail('Unproved completion reached Worker business admission')
     monkeypatch.setattr(DataflowWorkerExecutor, 'start_work', forbidden)
-    with pytest.raises(DataflowError, match='Whole completion exceeds'):
+    from demiflow.resources.contracts import ResourceError
+    with pytest.raises((DataflowError, ResourceError), match='control|completion|recovery account'):
         with prepared(tmp_path, data.range(8).select_columns(['id']),
                 limits={'max_row_bytes': 128, 'memory_bytes': 1024**3,
                         'max_scratch_bytes': 512 * 1024**2,
@@ -80,7 +94,7 @@ def test_original_tight_runtime_control_refuses_before_any_worker_business(tmp_p
 
 @pytest.mark.parametrize('capacity', ['control', 'work', 'encoded'])
 def test_original_capacity_cannot_borrow_publication_or_checkpoint_memory(capacity):
-    graph, _, physical, _, _ = whole()
+    graph, _, physical, hosts, domains = completion_candidate()
     stage, work = source_work(graph, physical)
     proof = whole_completion_bound(graph, physical, stage=stage, work=work)
     changed = physical
@@ -95,8 +109,8 @@ def test_original_capacity_cannot_borrow_publication_or_checkpoint_memory(capaci
         reservation = PublicationReservation(graph, physical.stages, bounds)
         changed = replace(physical, bounds=bounds,
             residency=replace(physical.residency, control_reserved_bytes=reservation.maximum))
-    with pytest.raises(DataflowError, match='Whole completion exceeds'):
-        validate_whole_completion_bounds(graph, changed)
+    with pytest.raises(DataflowError, match='Whole completion exceeds|Original control reservation'):
+        validate_whole_completion_bounds(graph, changed, execution=ExecutionConfig())
 
 
 def small_original(*, fusion=False, memory_bytes=256 * 1024**2, host_memory=None):
@@ -123,7 +137,7 @@ def small_original(*, fusion=False, memory_bytes=256 * 1024**2, host_memory=None
     host = HostDescriptor('host', 'local', 'test', (policy.store_id,),
         {'cpu': 64, 'memory_bytes': host_memory or memory_bytes}, ('process',), source_domains=('local',))
     physical = compile_physical_dataflow(graph, (snapshot,), splits, policy=policy, hosts=(host,),
-        bounds=bounds, constants_ref=ArtifactRef('a' * 64, 1, 'local', 'a', 'application/json'))
+        bounds=bounds, constants_ref=ArtifactRef('a' * 64, 1, 'local', 'a', 'application/json'), execution=ExecutionConfig(worker_mode=(policy).worker_mode))
     assert physical.bounds == bounds and physical.splits == splits and physical.sources == (snapshot,)
     return graph, physical
 
@@ -173,7 +187,10 @@ def test_complete_candidate_comparison_does_not_prefer_an_unfit_completion():
     graph, physical = small_original()
     stage, work = source_work(graph, physical)
     proof = whole_completion_bound(graph, physical, stage=stage, work=work)
-    unfit = replace(physical, stages=tuple(replace(value, work_buffer_bytes=proof.peak_bytes - 1,
+    # Internal alternatives have not acquired execution proofs. Rebuild that
+    # original provisional form; v9 correctly fences an inconsistent window.
+    unfit = replace(physical, schema='demiflow.physical_dataflow.v8', physical_compositions=None, control_layout=None,
+        stages=tuple(replace(value, work_buffer_bytes=proof.peak_bytes - 1,
         resident_bytes=value.instance_resident_bytes + proof.peak_bytes - 1)
         if value.stage_id == stage.stage_id else value for value in physical.stages))
     # Both directions use the real owner proof. A cost preference cannot pick

@@ -87,7 +87,7 @@ def whole_completion_bound(graph, physical, *, stage, work):
     from demiflow.execution.worker.checkpoint_budget import work_completion_member_limits
     from demiflow.execution.contracts.control_memory import work_completion_format_bound
     return work_completion_format_bound(work_completion_member_limits(
-        graph, physical, stage=stage, work=work))
+        graph, physical, stage=stage, work=work), schema='demiflow.work_completion.v4')
 
 
 def check_action(kind, arguments=None):
@@ -192,3 +192,38 @@ def validate_source_request_policy(reference):
             raise DataflowError('INVALID_CONTRACT', 'Source request_policy is not a valid named reference') from None
         raise DataflowError('UNSUPPORTED_CAPABILITY',
             'This source connector has no controlled_attempts adapter for request_policy')
+
+
+def driver_control_retained_bound(graph, physical, *, bounds):
+    """Read 03's original dispatch/registry/handler coexistence proof."""
+    from demiflow.execution.action_driver.control_residency import driver_control_retained_bound as query
+    value = query(graph, physical, bounds=bounds)
+    if value is not None and (type(value) is not int or not 0 <= value < 2**63):
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        raise DataflowError('INVALID_CONTRACT', 'Driver retained bound must be nonnegative int63 or unknown')
+    return value
+
+
+def chunk_completion_bound(graph, physical, *, stage):
+    """Read 09's complete chunk format from its original member proof."""
+    from demiflow.execution.worker import checkpoint_budget
+    from demiflow.execution.contracts.completion_bounds import CompletionFormatBound
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    query = getattr(checkpoint_budget, 'chunk_completion_bound', None)
+    if query is None:
+        return None
+    value = query(graph, physical, stage=stage)
+    if value is None:
+        return None
+    if (type(value) is not CompletionFormatBound or any(type(amount) is not int
+            or not 0 < amount < 2**63 for amount in (value.encoded_bytes,
+                value.decoded_resident_bytes, value.encode_peak_bytes, value.decode_peak_bytes))
+            or value.peak_bytes < max(value.encoded_bytes, value.decoded_resident_bytes)):
+        raise DataflowError('INVALID_CONTRACT', 'Chunk completion requires its complete int63 format proof')
+    return value
+
+
+def source_frame_storage_bound(*, source_record_metadata_bytes, bounds):
+    """Consume the same complete durable F0 as the original source reader."""
+    from demiflow.execution.worker.checkpoint_budget import source_frame_storage_bound as query
+    return query(source_record_metadata_bytes=source_record_metadata_bytes, bounds=bounds)

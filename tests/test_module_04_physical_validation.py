@@ -1,4 +1,5 @@
 """Final validation must independently reject stale resource/source proofs."""
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from dataclasses import replace
 
 import pytest
@@ -95,6 +96,6 @@ def test_execution_requires_real_consumption_terminals(plans, corruption, entry)
         if entry == 'compile':
             # Terminal admission precedes all source/host capability queries.
             compile_physical_dataflow(graph, physical.sources, physical.splits,
-                policy=physical.policy, hosts=(), bounds=physical.bounds, constants_ref=physical.constants_ref)
+                policy=physical.policy, hosts=(), bounds=physical.bounds, constants_ref=physical.constants_ref, execution=ExecutionConfig(worker_mode=(physical.policy).worker_mode))
         else:
             validate(graph, replace(physical, dag_id=graph.dag_id))

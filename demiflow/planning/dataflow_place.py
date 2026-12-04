@@ -117,6 +117,16 @@ def _isolation_tokens(profile: ResourceProfile) -> tuple[str, ...]:
     return required_isolation(profile)
 
 
+
+def _host_profile_capable(profile, host):
+    """Consume 08's proved browser declaration beside original isolation."""
+    required = (profile.requirements or {}).get('browser_network')
+    if required is not None and required != 'isolated_http_v1':
+        raise _error('UNSUPPORTED_CAPABILITY', 'Unknown sealed browser network requirement')
+    return (set(_isolation_tokens(profile)) <= set(host.isolation_capabilities)
+            and (required is None or getattr(host, 'browser_network', None) == required))
+
+
 def _partition_ids(stage_id: str, count: int) -> tuple[str, ...]:
     # Native K3/K4 identifiers exclude ':'; the physical plan must be usable
     # by both frozen protocols without rewriting its partition identities.
@@ -356,7 +366,7 @@ def select_fusion_groups(
                     combined <= host.logical_resources.get('memory_bytes', 0)
                     and current.profile.requests['cpu_millis'] <= host.logical_resources.get(
                         'cpu_millis', host.logical_resources.get('cpu', 0) * 1000)
-                    and set(_isolation_tokens(current.profile)) <= set(host.isolation_capabilities)
+                    and _host_profile_capable(current.profile, host)
                     for host in _source_hosts(hosts,
                         (occ for item in (*group, downstream) for occ in item.occurrences), source_domains)):
                 break
@@ -645,7 +655,7 @@ def _prove_host_groups(ordered_components, *, hosts, source_domains, transport_g
             # A sealed same_host_shared edge may only run where the actual
             # 08 probe proved host-local shared memory; B rechecks the pair.
             eligible = tuple(sorted(host.host_id for host in _source_hosts(hosts, stage.occurrences, source_domains)
-                if set(_isolation_tokens(stage.profile)) <= set(host.isolation_capabilities)
+                if _host_profile_capable(stage.profile, host)
                 and (stage.stage_id not in shared_stages or getattr(host, 'shared_memory', False) is True)))
             need = (stage.profile.requests['cpu_millis'],
                     max(stage.resident_bytes, stage.profile.requests['memory_bytes']), gpu_count(stage.profile))
@@ -993,28 +1003,120 @@ def _whole_completion_proofs(graph, physical):
             yield stage, work, whole_completion_bound(graph, physical, stage=stage, work=work)
 
 
-def completion_control_layout(graph, physical, *, execution=None):
-    """Project the sole driver account from its original sealed carrier declaration.
+def completion_peak_bytes(graph, physical):
+    """Sum simultaneous original work peaks under the sealed dispatch ceiling.
 
-    An explicit capture declaration must agree with the original RuntimePolicy.
-    No connector, account, live balance or resource reservation is created.
+    Independent cohorts may overlap at runtime. Only the original active-worker
+    ceiling and each stage's actual replica bound limit the sum; a largest-work
+    maximum alone cannot authorize concurrent dispatch. Source waves preserve
+    every original partition, and chunk readers keep their whole completion.
     """
+    peaks = {}
+    for stage, work, proof in _whole_completion_proofs(graph, physical):
+        if proof is None:
+            raise _error('UNSUPPORTED_CAPABILITY', 'Original work lacks its complete completion format proof',
+                         stage_id=stage.stage_id, partition_id=work.partition_id)
+        peaks.setdefault(stage.stage_id, []).append(proof.peak_bytes)
+    slots, stage_slots = [], {}
+    stage_map = {stage.stage_id: stage for stage in physical.stages}
+    groups_by_stage = {sid: tuple(stage_map[key] for key in group)
+        for group in physical.residency.simultaneous_groups for sid in group}
+    chunk_members = {occ for chunk in physical.chunk_policies.values() for occ in chunk.occurrences}
+    chunk_stages = {stage.stage_id for stage in physical.stages if chunk_members.intersection(stage.occurrences)}
+    source_widths = _source_widths(physical.stages, physical.sources)
+    for stage in physical.stages:
+        values = peaks.get(stage.stage_id)
+        if values is None:
+            # Chunk completion has its own member grammar. Its owner must
+            # supply the handling peak; H/capture bytes are not driver C.
+            from demiflow.execution.compiler_support.capabilities import chunk_completion_bound
+            proof = chunk_completion_bound(graph, physical, stage=stage)
+            if proof is None:
+                raise _error('UNSUPPORTED_CAPABILITY', 'Chunk work lacks its complete completion format proof')
+            if (stage.work_buffer_bytes is None
+                    or proof.encoded_bytes > min(physical.bounds.max_control_bytes, physical.bounds.max_state_bytes)
+                    or proof.peak_bytes > min(stage.work_buffer_bytes, physical.bounds.max_resident_bytes)):
+                raise _error('RESOURCE_INFEASIBLE', 'Chunk completion exceeds its original format or work workspace')
+            values = [proof.peak_bytes] * stage.replica_max
+            stage_slots[stage.stage_id] = values
+        else:
+            count = _resident_replicas(stage, groups_by_stage[stage.stage_id],
+                chunk_stages=chunk_stages, source_widths=source_widths)
+            stage_slots[stage.stage_id] = sorted(values, reverse=True)[:count]
+        slots.extend(stage_slots[stage.stage_id])
+    # 03 retires every original phase completion hold before dispatching its
+    # finite successors. 07 may pack independent ready cohorts together, so
+    # they must still be summed. A chain cover of the dependency DAG gives a
+    # safe upper bound: max inside each proven sequential chain, sum between
+    # chains. It never infers exclusivity merely from stage list order.
+    from demiflow.execution.scheduler.residency import finite_phases, exchange_stage_owners, value_predecessors
+    groups = finite_phases(physical)
+    owners = {sid: index for index, group in enumerate(groups) for sid in group}
+    parents = {index: set() for index in range(len(groups))}
+    for edge, producer, consumer in exchange_stage_owners(physical):
+        if owners[producer] != owners[consumer]:
+            parents[owners[consumer]].add(owners[producer])
+    for consumer, producers in value_predecessors(physical).items():
+        parents[owners[consumer]].update(owners[sid] for sid in producers if owners[sid] != owners[consumer])
+    chains = []
+    for index, group in enumerate(groups):
+        peak = sum(sum(stage_slots[sid]) for sid in group)
+        ancestors, pending = set(), list(parents[index])
+        while pending:
+            parent = pending.pop()
+            if parent not in ancestors:
+                ancestors.add(parent)
+                pending.extend(parents[parent] - ancestors)
+        possible = [chain for chain in chains if chain[0] in ancestors]
+        if possible:
+            chain = min(possible, key=lambda item: max(item[1], peak) - item[1])
+            chain[:] = index, max(chain[1], peak)
+        else:
+            chains.append([index, peak])
+    return min(sum(value for _, value in chains),
+               sum(sorted(slots, reverse=True)[:physical.policy.max_active_workers]))
+
+
+def completion_control_layout(graph, physical, *, execution=None):
+    """Project original C from the frozen ExecutionConfig and real owner peaks.
+
+    During replay, the sealed carrier bytes are used unchanged. No policy
+    projection substitutes for the original deployment declaration, and no
+    connector, live account, source reader or resource grant is constructed.
+    """
+    from types import MappingProxyType
     from demiflow.execution.hosts.configuration import control_carrier_requirements
     from demiflow.execution.scheduler.driver_control import control_budget_layout
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
-    carrier = control_carrier_requirements(physical.policy, bounds=physical.bounds)
-    if carrier is None:
-        raise _error('UNSUPPORTED_CAPABILITY', 'Original execution has no complete control carrier declaration')
-    if execution is not None:
-        declared = control_carrier_requirements(execution, bounds=physical.bounds)
-        if declared is None or declared != carrier:
-            raise _error('INVALID_CONTRACT', 'Original execution and sealed policy disagree on control carrier requirements')
+    from demiflow.execution.compiler_support.capabilities import driver_control_retained_bound
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    sealed = getattr(physical, 'control_layout', None)
     reservation = PublicationReservation(graph, physical.stages, physical.bounds,
         declared=physical.residency.control_reserved_bytes,
         checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes)
-    return control_budget_layout(capacity_bytes=reservation.base,
-        raw_window_bytes=carrier['raw_window_bytes'],
-        operation_bytes=reservation.operation_bytes + carrier['operation_bytes'])
+    if execution is None:
+        if sealed is None:
+            raise _error('INVALID_CONTRACT', 'Completion planning requires the original ExecutionConfig')
+        carrier = dict(raw_window_bytes=sealed['raw_window_bytes'],
+                       operation_bytes=sealed['operation_bytes'] - reservation.operation_bytes)
+    else:
+        if type(execution) is not ExecutionConfig:
+            raise _error('INVALID_CONTRACT', 'Completion planning requires the original ExecutionConfig')
+        carrier = control_carrier_requirements(execution, bounds=physical.bounds)
+        if carrier is None:
+            raise _error('UNSUPPORTED_CAPABILITY', 'Original ExecutionConfig has no complete control carrier declaration')
+    peak = completion_peak_bytes(graph, physical)
+    retained = driver_control_retained_bound(graph, physical, bounds=physical.bounds)
+    if retained is None:
+        raise _error('UNSUPPORTED_CAPABILITY', 'Original driver has no complete retained control bound')
+    arguments = dict(capacity_bytes=reservation.base, raw_window_bytes=carrier['raw_window_bytes'],
+        operation_bytes=reservation.operation_bytes + carrier['operation_bytes'],
+        completion_peak_bytes=peak, control_retained_bytes=retained)
+    layout = MappingProxyType(dict(schema='demiflow.control_budget_layout.v2', **arguments,
+        **{key: value for key, value in control_budget_layout(**arguments).items() if key not in arguments}))
+    if sealed is not None and sealed != layout:
+        raise _error('FENCED', 'Original completion/control layout differs from its sealed owner proofs')
+    return layout
 
 
 def validate_whole_completion_bounds(graph, physical, *, execution=None):
@@ -1037,13 +1139,27 @@ def validate_whole_completion_bounds(graph, physical, *, execution=None):
                 completion_bytes=control, work_bytes=workspace)
 
 
-def _prefer_completion_feasible(graph, current, candidate, *, preferred):
+def _prefer_completion_feasible(graph, current, candidate, *, preferred, execution=None, hosts=(), source_domains=None):
     """A resource preference never selects a known-unfit completion format."""
     if candidate is current:
         return current
     def fits(value):
         try:
-            validate_whole_completion_bounds(graph, value)
+            if execution is None:
+                # Internal tentative search can compare mandatory work floors
+                # before the original capture declaration reaches final seal.
+                # This is not control admission or new execution eligibility.
+                from demiflow.execution.contracts.dataflow import stage_work_buffer_bytes
+                for stage, work, proof in _whole_completion_proofs(graph, value):
+                    workspace = stage_work_buffer_bytes(value, work=work)
+                    if (proof is None or workspace is None
+                            or proof.encoded_bytes > min(value.bounds.max_control_bytes, value.bounds.max_state_bytes)
+                            or proof.peak_bytes > min(workspace, value.bounds.max_resident_bytes)):
+                        return False
+            else:
+                from .dataflow_control import seal_execution_proofs
+                seal_execution_proofs(graph, value, execution=execution, hosts=hosts,
+                    source_domains=source_domains, node_groups=execution.node_groups)
         except DataflowError as error:
             if error.code not in ('RESOURCE_INFEASIBLE', 'UNSUPPORTED_CAPABILITY'):
                 raise
@@ -1115,13 +1231,13 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
         validate_physical_identity(graph, physical)
         return
     _validate_execution_terminals(graph)
-    if physical.schema not in ("demiflow.physical_dataflow.v8", "demiflow.physical_dataflow.v7", "demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v5",
+    if physical.schema not in ("demiflow.physical_dataflow.v9", "demiflow.physical_dataflow.v8", "demiflow.physical_dataflow.v7", "demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v5",
                               "demiflow.physical_dataflow.v4" if graph.jobs else "demiflow.physical_dataflow.v3"):
         raise _error("INVALID_CONTRACT", "unexpected physical schema")
     if physical.dag_id != graph.dag_id:
         raise _error("INVALID_CONTRACT", "physical dag_id does not match the graph")
     _check_bounds(physical.bounds)
-    if physical.schema == 'demiflow.physical_dataflow.v8':
+    if physical.schema in ('demiflow.physical_dataflow.v8', 'demiflow.physical_dataflow.v9'):
         from .dataflow_distribution import validate_layouts
         validate_layouts(graph, physical)
     _validate_execution_progress(graph, physical, bound=progress_bound)
@@ -1307,11 +1423,11 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
         if split.split_id in split_ids:
             raise _error("INVALID_CONTRACT", "duplicate split_id", split_id=split.split_id)
         split_ids.add(split.split_id)
-        if physical.schema == 'demiflow.physical_dataflow.v8':
+        if physical.schema in ('demiflow.physical_dataflow.v8', 'demiflow.physical_dataflow.v9'):
             previous = split_domains.setdefault(split.source_id, split.required_domain)
             if previous != split.required_domain:
                 raise _error('INVALID_CONTRACT', 'Sealed source splits disagree on access domain')
-    if physical.schema == 'demiflow.physical_dataflow.v8' and set(split_domains) != snapshot_ids - refs:
+    if physical.schema in ('demiflow.physical_dataflow.v8', 'demiflow.physical_dataflow.v9') and set(split_domains) != snapshot_ids - refs:
         raise _error('SOURCE_CHANGED', 'Sealed splits must cover every executable source, including empty sources')
 
     # Re-derive source-only waves from the original sealed source facts. Every
@@ -1322,7 +1438,7 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
             or any(not group for group in physical.residency.simultaneous_groups)):
         raise _error('INVALID_CONTRACT', 'Residency must cover each original stage exactly once')
     reservation = None
-    if physical.schema == 'demiflow.physical_dataflow.v8':
+    if physical.schema in ('demiflow.physical_dataflow.v8', 'demiflow.physical_dataflow.v9'):
         # A digest binds the supplied claims, not their consistency. A memory
         # channel still needs both endpoints in the same runnable cohort even
         # when a caller supplies a newly digested, otherwise valid plan.
@@ -1369,7 +1485,7 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
         if (physical.policy.max_active_workers is not None
                 and sum(counts.values()) > physical.policy.max_active_workers):
             raise _error('INVALID_CONTRACT', 'Sealed memory cohort exceeds its original active worker ceiling')
-        if physical.schema == 'demiflow.physical_dataflow.v8':
+        if physical.schema in ('demiflow.physical_dataflow.v8', 'demiflow.physical_dataflow.v9'):
             reserved = (reservation.reserved(keys) if reservation is not None
                         else physical.residency.control_reserved_bytes)
             footprint = sum(max(stage.resident_bytes, stage.profile.requests['memory_bytes'])
@@ -1406,7 +1522,11 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
         raise _error("INVALID_CONTRACT", "physical plan lacks constants_ref")
     if compute_physical_digest(physical) != physical.plan_id:
         raise _error("INVALID_CONTRACT", "plan_id does not match the canonical physical projection")
-    if completion_bound and physical.schema == 'demiflow.physical_dataflow.v8':
+    if completion_bound and physical.schema in ('demiflow.physical_dataflow.v8', 'demiflow.physical_dataflow.v9'):
+        if physical.schema != 'demiflow.physical_dataflow.v9':
+            raise _error('INCOMPATIBLE_HISTORY', 'New execution requires sealed v9 control and physical composition proofs')
+        from .dataflow_compositions import validate_physical_compositions
+        validate_physical_compositions(graph, physical)
         validate_whole_completion_bounds(graph, physical)
 
 
@@ -1821,18 +1941,23 @@ def compile_physical_dataflow(
     ``node_groups`` is the frozen run table supplied by the driver. A failed
     execution proof never retries with fewer partitions or a different handoff.
     """
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    if type(execution) is not ExecutionConfig:
+        raise _error('INVALID_CONTRACT', 'Physical compilation requires the original ExecutionConfig')
+    if node_groups is not None and node_groups != execution.node_groups:
+        raise _error('INVALID_CONTRACT', 'Physical compilation changed the original execution group declaration')
     _validate_execution_terminals(graph)
     restricted = False
     try:
         # D11: the universal (any) candidate is always proved first.
         physical = _select_physical_dataflow(graph, snapshots, splits, policy=policy,
-            hosts=hosts, bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound, source_domains=source_domains)
+            hosts=hosts, bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound, source_domains=source_domains, execution=execution)
     except DataflowError as error:
         if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
             raise
         physical = _restricted_transport_selection(graph, snapshots, splits, policy=policy, hosts=hosts,
             bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
-            source_domains=source_domains, error=error)
+            source_domains=source_domains, error=error, execution=execution)
         restricted = True
     if source_domains is not None or restricted:
         # Source access is a current deployment proof. Recheck the actual
@@ -1849,13 +1974,13 @@ def compile_physical_dataflow(
                            chunk_stages={stage.stage_id for stage in physical.stages
                                if any(set(stage.occurrences).intersection(chunk.occurrences)
                                       for chunk in physical.chunk_policies.values())})
-    if execution is not None:
-        completion_control_layout(graph, physical, execution=execution)
-    return _bind_execution_progress(graph, physical, node_groups={} if node_groups is None else node_groups)
+    from .dataflow_control import seal_execution_proofs
+    return seal_execution_proofs(graph, physical, execution=execution, hosts=hosts,
+        source_domains=source_domains, node_groups=execution.node_groups)
 
 
 def _restricted_transport_selection(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
-                                    finite_spool_bound, source_domains, error):
+                                    finite_spool_bound, source_domains, error, execution=None):
     """Select the restricted candidate after the universal (any) proof failed.
 
     Only consumers whose every input is a proved native shared edge may use
@@ -1873,7 +1998,7 @@ def _restricted_transport_selection(graph, snapshots, splits, *, policy, hosts, 
     try:
         physical = _select_physical_dataflow(relieved, snapshots, splits, policy=policy, hosts=hosts,
             bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
-            source_domains=source_domains)
+            source_domains=source_domains, execution=execution)
     except DataflowError as second:
         if second.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
             raise
@@ -1903,7 +2028,7 @@ def _restricted_transport_selection(graph, snapshots, splits, *, policy, hosts, 
     return physical
 
 
-def _bind_execution_progress(graph, physical, *, node_groups):
+def _bind_execution_progress(graph, physical, *, node_groups, completion_bound=True):
     """Prove actual simultaneous callback frontiers of supported streaming paths."""
     from .dataflow_policy import PREFLIGHT_BOUNDS
     from demiflow.execution.contracts.dataflow import ExecutionLimits
@@ -1916,13 +2041,13 @@ def _bind_execution_progress(graph, physical, *, node_groups):
         ExecutionLimits(maximum, group=group)
     derived = _derive_execution_progress(graph, physical, node_groups=node_groups)
     if derived is None:
-        validate_physical_dataflow(graph, physical)
+        validate_physical_dataflow(graph, physical, completion_bound=completion_bound)
         return physical
     progress, group_progress = derived
     residency = replace(physical.residency, execution_progress=progress, execution_group_progress=group_progress)
     result = replace(physical, residency=residency, plan_id='0' * 64)
     result = replace(result, plan_id=compute_physical_digest(result))
-    validate_physical_dataflow(graph, result)
+    validate_physical_dataflow(graph, result, completion_bound=completion_bound)
     return result
 
 
@@ -2054,7 +2179,7 @@ def _validate_execution_progress(graph, physical, *, bound=True):
             raise _error('INVALID_CONTRACT', 'Execution progress is bound only on the final physical plan')
         return
     if physical.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6',
-                               'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8'):
+                               'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8', 'demiflow.physical_dataflow.v9'):
         return  # Earlier schemas cannot carry shared execution progress (contracts PhysicalDataflow).
     derived = _derive_execution_progress(graph, physical, node_groups=None)
     progress, group_progress = derived if derived is not None else ({}, {})
@@ -2065,7 +2190,7 @@ def _validate_execution_progress(graph, physical, *, bound=True):
 
 def _select_physical_dataflow(
     graph, snapshots, splits, *, policy, hosts, bounds, constants_ref, finite_spool_bound=None,
-    source_domains=None,
+    source_domains=None, execution=None,
 ) -> PhysicalDataflow:
     """Select and seal one physical layout.
 
@@ -2080,7 +2205,7 @@ def _select_physical_dataflow(
     allocation. Without it, optional finite residency is not provable.
     """
     arguments = dict(policy=policy, hosts=hosts, bounds=bounds, constants_ref=constants_ref,
-                     finite_spool_bound=finite_spool_bound, source_domains=source_domains)
+                     finite_spool_bound=finite_spool_bound, source_domains=source_domains, execution=execution)
     selected = refused = None
     try:
         selected = _compile_physical(graph, snapshots, splits, **arguments, _measured_relational=False)
@@ -2183,7 +2308,7 @@ def _ordered_union_material_edges(graph, snapshots, *, all_ordered=False):
 def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
                       finite_spool_bound=None,
                       _allow_specialized_relations=True, _measured_relational=False,
-                      _source_width=None, _ordered_finite=False, _measured_terminal=False, source_domains=None) -> PhysicalDataflow:
+                      _source_width=None, _ordered_finite=False, _measured_terminal=False, source_domains=None, execution=None) -> PhysicalDataflow:
     """Compare complete whole/chunk layouts for this bounded search point.
 
     Whole keeps precedence on a tie. A chunk may remove a parked handoff or
@@ -2193,7 +2318,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     arguments = dict(policy=policy, hosts=hosts, bounds=bounds, constants_ref=constants_ref,
         finite_spool_bound=finite_spool_bound, _allow_specialized_relations=_allow_specialized_relations,
         _measured_relational=_measured_relational, _source_width=_source_width,
-        _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal, source_domains=source_domains)
+        _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal, source_domains=source_domains, execution=execution)
     whole = _compile_whole_physical(graph, snapshots, splits, **arguments)
     if (not graph.jobs and policy.durability != 'durable'
             and any(node.kernel.inputs and all(port.requirement == 'finite_complete'
@@ -2209,13 +2334,13 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
             if (whole.checkpoint_storage_bytes is None or memory.checkpoint_storage_bytes is not None):
                 before = sum(edge.mode in _DURABLE_MODES for edge in whole.exchanges)
                 after = sum(edge.mode in _DURABLE_MODES for edge in memory.exchanges)
-                whole = _prefer_completion_feasible(graph, whole, memory, preferred=after < before)
+                whole = _prefer_completion_feasible(graph, whole, memory, preferred=after < before, execution=execution, hosts=hosts, source_domains=source_domains)
     if source_domains is None:
         return whole
     from .dataflow_chunks import _compile_chunk_candidate, prefer_chunk_candidate, _domains
     candidate = _compile_chunk_candidate(graph, whole, hosts=hosts, source_domains=source_domains)
     selected = _prefer_completion_feasible(graph, whole, candidate,
-        preferred=prefer_chunk_candidate(graph, whole, candidate))
+        preferred=prefer_chunk_candidate(graph, whole, candidate), execution=execution, hosts=hosts, source_domains=source_domains)
     # The optional one-worker shortcuts can consume the only reader boundary
     # before chunk evaluation. Preserve a second complete layout at this same
     # search point; never mutate the fused candidate or its partition IDs.
@@ -2234,7 +2359,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
                     raise
             else:
                 selected = _prefer_completion_feasible(graph, selected, candidate,
-                    preferred=prefer_chunk_candidate(graph, selected, candidate))
+                    preferred=prefer_chunk_candidate(graph, selected, candidate), execution=execution, hosts=hosts, source_domains=source_domains)
     return selected
 
 
@@ -2242,7 +2367,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                       finite_spool_bound=None,
                       _allow_specialized_relations=True, _measured_relational=False,
                       _source_width=None, _ordered_finite=False, _measured_terminal=False,
-                      source_domains=None, _preserve_chunk_sources=False, _finite_memory=False) -> PhysicalDataflow:
+                      source_domains=None, _preserve_chunk_sources=False, _finite_memory=False, execution=None) -> PhysicalDataflow:
     _check_bounds(bounds)
     snapshot_ids = {snapshot.source_id for snapshot in snapshots}
     if snapshot_ids != set(graph.sources):
@@ -2360,7 +2485,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                                  _measured_relational=_measured_relational, _source_width=_source_width,
                                  _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal,
                                  source_domains=source_domains, _preserve_chunk_sources=_preserve_chunk_sources,
-                                 _finite_memory=_finite_memory)
+                                 _finite_memory=_finite_memory, execution=execution)
     from .dataflow_training import relax_model_exchanges
     stages, exchanges, residency = relax_model_exchanges(graph, stages, exchanges, residency,
         policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains,
@@ -2468,10 +2593,16 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                 bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
                 _allow_specialized_relations=_allow_specialized_relations,
                 _measured_relational=_measured_relational, _source_width=_source_width,
-                _ordered_finite=True, source_domains=source_domains)
+                _ordered_finite=True, source_domains=source_domains, execution=execution)
     stages = _seal_whole_replica_targets(stages, residency, source_snapshots=snapshots)
+    fixed_costs = {}
+    if execution is not None:
+        from .dataflow_compositions import physical_instance_overhead
+        fixed_costs = {stage.stage_id: physical_instance_overhead(declared_graph, (stage,),
+            bounds=bounds, constants_ref=constants_ref) for stage in stages}
     stages, reserved = allocate_workspace_slack(declared_graph, graph, stages, residency,
-                                                hosts=hosts, bounds=bounds, source_domains=source_domains, source_snapshots=snapshots)
+        hosts=hosts, bounds=bounds, source_domains=source_domains,
+        source_snapshots=snapshots, instance_overheads=fixed_costs)
     # Seal channel windows against the final endpoint grants, after optional
     # workspace allocation. Explicit graph ceilings and storage constraints
     # already present in exchanges remain upper bounds.

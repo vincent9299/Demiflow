@@ -238,12 +238,90 @@ def _chunk_replica_bounds(graph, stages, chunk):
     return tuple(result)
 
 
+
+def _validate_source_input_proof(policies, overhead, *, snapshots, splits, bounds):
+    """Keep 05 metadata and 09's complete F0 in the same sealed source share."""
+    from demiflow.execution.compiler_support.capabilities import source_frame_storage_bound
+    for key, chunk in policies.items():
+        local_splits = tuple(split for split in splits if split.split_id in chunk.source_split_ids)
+        local_sources = tuple(source for source in snapshots if source.source_id in chunk.occurrences)
+        facts = chunk_source_metadata(local_sources, local_splits, bounds=bounds)
+        if (not facts or max(value[0] for value in facts) > chunk.source_cursor_metadata_bytes
+                or max(value[1] for value in facts) > chunk.source_record_metadata_bytes):
+            raise DataflowError('INVALID_CONTRACT', 'Chunk source metadata differs from its original owner proof')
+        frame = (bounds.max_row_bytes if chunk.handoff_mode == 'memory_incremental' else
+            source_frame_storage_bound(source_record_metadata_bytes=chunk.source_record_metadata_bytes,
+                                       bounds=bounds))
+        if frame is None or overhead.domains[key].input_bytes != chunk.max_rows * frame:
+            raise DataflowError('INVALID_CONTRACT', 'Chunk input share differs from complete original source F0')
+
+
+
+
+def _release_whole_capture(graph, stages, *, bounds, snapshots, splits, exchanges, policy):
+    """Replace the compiler-added whole capture with the new complete cut.
+
+    This is candidate arithmetic before allocation. No live owner is released,
+    and ordinary business/work/format floors remain in the same stage grant.
+    """
+    from demiflow.execution.compiler_support.capabilities import checkpoint_capture_memory
+    result = []
+    for stage in stages:
+        proof = checkpoint_capture_memory(graph, stage, bounds=bounds, splits=splits,
+            sources=snapshots, stages=stages, exchanges=exchanges, policy=policy)
+        if proof is None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Original whole capture has no complete owner proof')
+        resident = stage.resident_bytes - proof.additional_bytes
+        work = stage.work_buffer_bytes - proof.additional_bytes
+        if min(resident, work) <= 0:
+            raise DataflowError('INVALID_CONTRACT', 'Original whole capture overlaps required business work')
+        result.append(replace(stage, resident_bytes=resident, work_buffer_bytes=work,
+            profile=replace(stage.profile, requests={**stage.profile.requests, 'memory_bytes': resident})))
+    return tuple(result)
+
+
+def _chunk_working_floors(graph, stages, *, bounds):
+    """Return optional whole codec slack before reserving the complete cut H.
+
+    Keep original business maxima, partitions, mandatory work and all other
+    stage costs. Only the compiler's already-proved optional kernel capacity
+    may be redistributed; the new owner proof grows actual capture windows.
+    """
+    from .dataflow_budget import minimum_workspace_graph
+    floors = {node.occurrence_id: node.kernel.profile.requests['memory_bytes']
+              for node in minimum_workspace_graph(graph, bounds).nodes}
+    originals = {node.occurrence_id: node.kernel.profile.requests['memory_bytes'] for node in graph.nodes}
+    result = []
+    for stage in stages:
+        grants = dict(stage.kernel_memory_bytes or {})
+        released = 0
+        for occurrence in stage.occurrences:
+            old = grants.get(occurrence, originals[occurrence])
+            new = min(old, floors[occurrence])
+            if new < old:
+                grants[occurrence] = new
+                released += old - new
+        if released:
+            resident = max(stage.resident_bytes, stage.profile.requests['memory_bytes']) - released
+            if resident <= stage.instance_resident_bytes:
+                raise DataflowError('INVALID_CONTRACT', 'Optional codec slack overlaps original instance residency')
+            stage = replace(stage, resident_bytes=resident, kernel_memory_bytes=grants,
+                work_buffer_bytes=resident - stage.instance_resident_bytes,
+                profile=replace(stage.profile, requests={**stage.profile.requests, 'memory_bytes': resident}))
+        result.append(stage)
+    return tuple(result)
+
+
 def _prove_policies(graph, stages, snapshots, splits, exchanges, residency, policies, *,
-                    policy, bounds, hosts, source_domains):
+                    policy, bounds, hosts, source_domains, whole_capture=False):
     """Prove one complete graph, tightening each domain from its own owner facts."""
     from .dataflow_place import solve_residency
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
     from demiflow.execution.contracts.dataflow import sealed_execution_ceilings
+    if whole_capture:
+        stages = _release_whole_capture(graph, stages, bounds=bounds, snapshots=snapshots,
+            splits=splits, exchanges=exchanges, policy=policy)
+    stages = _chunk_working_floors(graph, stages, bounds=bounds)
     rewritten = _exchanges(graph, exchanges, policies)
 
     def query(trial, selected):
@@ -256,6 +334,7 @@ def _prove_policies(graph, stages, snapshots, splits, exchanges, residency, poli
     works, overhead, progress = proof
     if set(overhead.domains) != set(policies):
         raise DataflowError('INVALID_CONTRACT', 'Chunk owner omitted an original domain')
+    _validate_source_input_proof(policies, overhead, snapshots=snapshots, splits=splits, bounds=bounds)
     policies = {key: replace(chunk, max_input_bytes=overhead.domains[key].input_bytes,
         max_chunk_resident_bytes=overhead.domains[key].chunk_resident_bytes,
         max_chunk_spill_bytes=overhead.domains[key].chunk_spill_bytes,
@@ -300,7 +379,7 @@ def _prove_policies(graph, stages, snapshots, splits, exchanges, residency, poli
 
 
 def _evaluate(graph, stages, snapshots, splits, exchanges, residency, *, plan_revision,
-              policy, bounds, hosts, source_domains):
+              policy, bounds, hosts, source_domains, whole_capture=False):
     paths = _domains(graph, stages, snapshots, splits, source_domains)
     original_edges = {edge.edge_id: edge for edge in graph.edges}
     seeds = {}
@@ -335,7 +414,8 @@ def _evaluate(graph, stages, snapshots, splits, exchanges, residency, *, plan_re
                 for key, (path, ids, source_bounds) in seeds.items()}
             try:
                 value = _prove_policies(graph, stages, snapshots, splits, exchanges, residency,
-                    policies, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
+                    policies, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains,
+                    whole_capture=whole_capture)
             except DataflowError as exc:
                 if exc.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
                     raise
@@ -366,7 +446,7 @@ def _compile_chunk_candidate(graph, whole, *, hosts, source_domains):
         raise DataflowError('INVALID_CONTRACT', 'Chunk evaluation requires the complete original whole candidate')
     value = _evaluate(graph, whole.stages, whole.sources, whole.splits, whole.exchanges, whole.residency,
         plan_revision=whole.plan_revision, policy=whole.policy, bounds=whole.bounds,
-        hosts=hosts, source_domains=source_domains)
+        hosts=hosts, source_domains=source_domains, whole_capture=whole.checkpoint_storage_bytes is not None)
     if value is None:
         return whole
     policies, progress, stages, exchanges, residency = value
@@ -438,6 +518,7 @@ def validate_chunk_candidate(graph, physical):
             source_widths=_source_widths(physical.stages, physical.sources)))
     if set(overhead.domains) != set(policies):
         raise DataflowError('INVALID_CONTRACT', 'Sealed chunk lacks an original domain proof')
+    _validate_source_input_proof(policies, overhead, snapshots=physical.sources, splits=physical.splits, bounds=physical.bounds)
     for key, chunk in policies.items():
         facts = overhead.domains[key]
         if (chunk.max_input_bytes != facts.input_bytes

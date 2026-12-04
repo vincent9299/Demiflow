@@ -343,6 +343,13 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         contract['business_wait'] = business_wait
     ordered = kind in {'SortOp', 'WriteOp'} or kind == 'union' and spec.configuration.get('ordered', False)
     fields = dict(execution_contract=contract, ordered_output=ordered, binding_adapter=adapter)
+    if 'process_lifecycle' in facts:
+        fields['process_lifecycle'] = facts['process_lifecycle']
+    network = facts.get('browser_network')
+    if network is not None:
+        if network != 'isolated_http_v1':
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Operator browser network declaration is not supported')
+        fields['browser_network'] = network
     if external_stores:
         from demiflow.execution.contracts.dataflow import thaw_json
         fields.update(external_content_stores=thaw_json(external_stores), material_output=True)

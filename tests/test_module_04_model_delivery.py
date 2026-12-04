@@ -1,4 +1,5 @@
 """Model readiness and row delivery have separate static progress proofs."""
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from demiflow.data.dataset import Dataset
 from demiflow.data.plan import LogicalPlan
 from demiflow.data.sources import ItemsSource
@@ -32,7 +33,7 @@ def placed(dataset):
         {'cpu': 64, 'memory_bytes': 1 << 46}, (), source_domains=('local',))
     physical = compile_physical_dataflow(graph, tuple(snapshots), tuple(splits), policy=policy,
         hosts=(host,), bounds=bounds, constants_ref=ArtifactRef('a' * 64, 1, 'local', 'a', 'application/json'),
-        source_domains={source: 'local' for source in graph.sources})
+        source_domains={source: 'local' for source in graph.sources}, execution=ExecutionConfig(worker_mode=(policy).worker_mode))
     return graph, physical
 
 

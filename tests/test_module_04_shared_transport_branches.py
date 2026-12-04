@@ -3,6 +3,7 @@
 Two real binary source snapshots exercise the real source, codec, LimitOp and
 host proofs. The artifact store is in memory; no model or Worker is started.
 """
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -71,7 +72,7 @@ def compile_branches(root, *, memory, shared=True, inspect_rejected=False):
     def compile():
         return compile_physical_dataflow(graph, tuple(snapshots), tuple(splits), policy=policy,
             bounds=bounds, hosts=(host,), constants_ref=ArtifactRef('a' * 64, 1, policy.store_id, 'a', 'application/json'),
-            source_domains={occ: 'local' for occ in graph.sources})
+            source_domains={occ: 'local' for occ in graph.sources}, execution=ExecutionConfig(worker_mode=(policy).worker_mode))
     if not inspect_rejected:
         return graph, compile()
     # Keep the original tight transport counterexamples. Their enclosing C

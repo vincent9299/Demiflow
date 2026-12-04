@@ -76,7 +76,9 @@ def test_service_declarations_and_the_configuration_they_add(tmp_path):
     assert declaration.target is NativeSearchCall
     found=_facts(operation,bounds=bounds())['variant']
     assert found.name=='resource_effect' and found.state=='none'
-    assert list(found.configuration)==['resource_budget']
+    assert set(found.configuration) == {'resource_budget', 'process_lifecycle'}
+    from demiflow.execution.operator_bindings.process_lifecycle import declaration_requirements
+    assert tuple(found.configuration['process_lifecycle']) == declaration_requirements(declaration, bounds=bounds())
     assert found.configuration['resource_budget']['max_object_bytes']==0
     assert found.configuration['resource_budget']['max_transfer_bytes']>0
     assert _facts(MapOp(CallableSpec.create(len)))['variant'] is None

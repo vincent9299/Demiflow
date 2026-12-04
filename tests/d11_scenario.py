@@ -11,6 +11,7 @@ nonrecoverable stage: compile_limit_private_prompt adds a legal private-journal
 prompt downstream. compile_range_unparkable is a component case whose
 non-replayable source bound is a stand-in (05 certifies only seek file sources).
 """
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
 from dataclasses import replace
 from types import SimpleNamespace as NS
@@ -45,7 +46,7 @@ def compile_limit(tmp_path, memory, *, shared, consumer='limit', size=4096, pend
     splits = (first_split(snapshot, plan, bounds=bounds),)
     host = replace(_host(), source_domains=(splits[0].required_domain,), shared_memory=shared)
     physical = place.compile_physical_dataflow(graph, (snapshot,), splits, policy=policy, bounds=bounds,
-        hosts=(host,), constants_ref=_constants(), source_domains={graph.sources[0]: splits[0].required_domain})
+        hosts=(host,), constants_ref=_constants(), source_domains={graph.sources[0]: splits[0].required_domain}, execution=ExecutionConfig(worker_mode=(policy).worker_mode))
     return graph, physical
 
 
@@ -71,7 +72,7 @@ def compile_range_unparkable(memory, *, shared, monkeypatch, bound, pending=2, b
     splits = (SourceSplit(identity([graph.sources[0], locator]), graph.sources[0], locator, {'next': 0}, None, 'range'),)
     host = replace(_host(), source_domains=('range',), shared_memory=shared)
     physical = place.compile_physical_dataflow(graph, (snapshot,), splits, policy=policy, bounds=bounds,
-        hosts=(host,), constants_ref=_constants(), source_domains={graph.sources[0]: 'range'})
+        hosts=(host,), constants_ref=_constants(), source_domains={graph.sources[0]: 'range'}, execution=ExecutionConfig(worker_mode=(policy).worker_mode))
     return graph, physical
 
 
@@ -99,5 +100,5 @@ def compile_limit_private_prompt(tmp_path, memory, *, shared, pending=2, row=1 <
     splits = (first_split(snapshot, plan, bounds=bounds),)
     host = replace(_host(), source_domains=(splits[0].required_domain,), shared_memory=shared)
     physical = place.compile_physical_dataflow(graph, (snapshot,), splits, policy=policy, bounds=bounds,
-        hosts=(host,), constants_ref=_constants(), source_domains={graph.sources[0]: splits[0].required_domain})
+        hosts=(host,), constants_ref=_constants(), source_domains={graph.sources[0]: splits[0].required_domain}, execution=ExecutionConfig(worker_mode=(policy).worker_mode))
     return graph, physical

@@ -623,13 +623,14 @@ def minimum_workspace_graph(graph, bounds, *, allow_measured_terminal=False, mea
 
 
 def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bounds, source_domains=None,
-                             source_snapshots=()):
+                             source_snapshots=(), instance_overheads=None):
     """Expand optional codec capacity inside each selected co-resident group.
 
     A worker in a phased group need not share its slack with unrelated phases.
     Publication is a single driver grant, shared across the phases that use it.
     """
     from fractions import Fraction
+    instance_overheads = instance_overheads or {}
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation, graph_workspace_bytes
     from demiflow.execution.contracts.relational_region import MEASURED_KINDS, owns_member_windows
     reservation = PublicationReservation(floor_graph, stages, bounds)
@@ -664,15 +665,15 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
                 values[occ] = target - minimum
         extras[stage.stage_id] = values
 
-    from .dataflow_place import _source_hosts, _isolation_tokens, _resident_replicas, _source_widths
+    from .dataflow_place import _source_hosts, _host_profile_capable, _resident_replicas, _source_widths
     source_widths = _source_widths(stages, source_snapshots)
     eligible_hosts = {}
     for stage in stages:
         eligible = tuple(host for host in _source_hosts(hosts, stage.occurrences, source_domains)
-            if set(_isolation_tokens(stage.profile)) <= set(host.isolation_capabilities)
+            if _host_profile_capable(stage.profile, host)
             and stage.profile.requests['cpu_millis'] <= host.logical_resources.get(
                 'cpu_millis', host.logical_resources.get('cpu', 0) * 1000)
-            and max(stage.resident_bytes, stage.profile.requests['memory_bytes'])
+            and max(stage.resident_bytes, stage.profile.requests['memory_bytes']) + instance_overheads.get(stage.stage_id, 0)
                 <= host.logical_resources.get('memory_bytes', 0))
         if not eligible:
             raise _error('RESOURCE_INFEASIBLE', 'No source-capable host can hold the original stage floor')
@@ -687,7 +688,8 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
             if count != min(len(stage.partitions), stage.replica_target):
                 raise _error('INVALID_CONTRACT', 'Whole codec slack requires finalized actual replica targets')
             return count
-        footprint = sum(max(s.resident_bytes, s.profile.requests['memory_bytes']) * replicas(s) for s in group)
+        footprint = sum((max(s.resident_bytes, s.profile.requests['memory_bytes'])
+                         + instance_overheads.get(s.stage_id, 0)) * replicas(s) for s in group)
         # Aggregate cluster headroom may strand an indivisible worker. Only
         # grow optional windows from room safe under any existing placement.
         smallest_host = min(int(host.logical_resources.get('memory_bytes', 0))

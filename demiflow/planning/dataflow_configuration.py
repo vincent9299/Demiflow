@@ -53,7 +53,7 @@ STAGES = ('capture', 'graph', 'budget', 'final')
 # or future 'invariant' category. The shape predicates remain in COMPILER_KEYS.
 _REJECT_BINDINGS = frozenset({'occurrence_binding', 'program_binding', 'terminal_kind',
                               'external_content_binding', 'publication_range'})
-_REJECT_SHAPES = frozenset({'actor_binding_version', 'occurrence_id', 'program',
+_REJECT_SHAPES = frozenset({'process_lifecycle', 'browser_network', 'actor_binding_version', 'occurrence_id', 'program',
     'fixed_dataset_source', 'local_read_roots', 'external_content_stores', 'publication_workspace',
     'publication_min_bytes', 'driver_workspace_bytes', 'row_result', 'task_batch_rows', 'task_group', 'task_origin', 'terminal_memory'})
 _NEW = object()
@@ -93,6 +93,15 @@ PUBLICATION_SCHEMAS = frozenset({'demiflow.native_publication_workspace.v1',
 
 def _mapping(value) -> bool:
     return isinstance(value, Mapping)
+
+
+def _process_lifecycle(value):
+    # 10 owns the inventory and its Bounds-aware query; 04 checks the sealed
+    # field's closed shape without constructing a child/controller.
+    return value is None or (isinstance(value, (tuple, list)) and all(
+        isinstance(item, Mapping) and set(item) == {'count', 'ipc_limit', 'inherited_files'}
+        and all(type(v) is int and 0 <= v < 2**63 for v in item.values())
+        and item['count'] > 0 and item['ipc_limit'] > 0 for item in value))
 
 
 def _sequence(value) -> bool:
@@ -234,6 +243,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('node_concurrency', 'capture', lambda value: value is None or _count(value), 'run-wide node call limit'),
     _key('concurrency_group', 'capture', lambda value: value is None or _text(value), 'reference to the frozen run execution group'),
     *PREDICTION_KEYS.values(),
+    _key('process_lifecycle', 'lowering', _process_lifecycle, 'original operator child/IPC/FD inventory; None is unknown'),
     _key('resource_budget', 'lowering', _mapping, 'sealed cumulative sender admission'),
     _key('request_policy_ref', 'lowering', _text, 'declared request policy of the authenticated sender occurrence'),
     _key('request_policy_refs', 'lowering', _policy_refs, 'canonical bounded policies of one authenticated sender occurrence'),
@@ -254,6 +264,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('payload_columns', 'capture', _sequence, 'the columns the excluded side originally selected'),
     _key('default_batch_size', 'capture', _count, 'map_batches batch size taken from the executor when none is declared; rows'),
     _key('batch_size', 'capture', _count, 'fixed write batch size taken from the executor; rows'),
+    _key('browser_network', 'lowering', lambda value: value == 'isolated_http_v1', 'original isolated HTTP browser capability required before process startup'),
     _key('local_read_roots', 'lowering', _local_read_roots, 'sealed local filesystem reads requiring actual deployment access proof'),
     _key('request_budgets', 'lowering', _sequence, 'sealed passive model quota alternatives; no request bodies or runtime clients'),
     _key('driver_workspace_bytes', 'lowering', lambda value: type(value) is int and 0 <= value < 2**63, 'serial driver operation peak reserved beside workers and publication'),
@@ -311,7 +322,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
 STREAM_KEYS = frozenset({'streaming_map', 'concurrency', 'callable_scope', 'execution', 'queue_depth', 'catch',
                          'row_result', 'hard_timeout', 'node_concurrency', 'concurrency_group'})
 CONTROL_KEYS = frozenset({'concurrency', 'node_concurrency', 'concurrency_group', 'control_declaration_id'})
-VARIANT_KEYS = frozenset({'resource_budget', 'request_policy_ref', 'request_policy_refs', 'explicit_request_resources'})
+VARIANT_KEYS = frozenset({'process_lifecycle', 'resource_budget', 'request_policy_ref', 'request_policy_refs', 'explicit_request_resources'})
 GRAPH_MARKS = frozenset({'graph_route', 'graph_reader', 'graph_observe', 'graph_private_tag', 'graph_literal_prefix'})
 SHARED_KEYS = frozenset({'actor_binding_version', 'actor_recovery_rows', 'shared_actor', 'shared_auxiliary_state'})
 
@@ -396,7 +407,7 @@ def _admitted(node) -> frozenset | None:
     kind = node.kernel.kind
     if node.kind == 'terminal':
         return TERMINAL_KEYS | {'occurrence_id', 'codec_min_bytes', 'publication_min_bytes'} | ({'sink_id'} if kind == 'fixed_dataset' else set())
-    contract = {'execution_contract', 'ordered_output', 'binding_adapter', 'instance_resident_bytes', 'shared_instance_resident_bytes', 'local_read_roots', 'request_budgets', 'driver_workspace_bytes'}
+    contract = {'execution_contract', 'ordered_output', 'binding_adapter', 'instance_resident_bytes', 'shared_instance_resident_bytes', 'local_read_roots', 'request_budgets', 'driver_workspace_bytes', 'browser_network', 'process_lifecycle'}
     if node.kind in ('source', 'relational'):
         keys = SOURCE_KEYS.get(kind)
         return None if keys is None else (keys | {'occurrence_id', SCHEMA_KEY, 'graph_observe', 'codec_min_bytes'}

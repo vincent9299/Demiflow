@@ -22,10 +22,14 @@ from demiflow.planning.dataflow_place import validate_physical_dataflow
 
 @pytest.fixture(scope='module')
 def original():
+    return original_domains()
+
+
+def original_domains(counts=(8, 10, 12), *, opaque_tail=True):
     owner = object()
-    datasets = tuple(Dataset(RangeSource(n), LogicalPlan(), owner) for n in (8, 10, 12))
-    datasets = (datasets[0].select_columns(['id']), datasets[1].select_columns(['id']),
-                datasets[2].map(lambda row: row))
+    datasets = tuple(Dataset(RangeSource(n), LogicalPlan(), owner) for n in counts)
+    datasets = tuple(dataset.map(lambda row: row) if opaque_tail and index == len(datasets) - 1
+        else dataset.select_columns(['id']) for index, dataset in enumerate(datasets))
     policy, bounds = resolve_runtime_policy({'fusion': False, 'worker_mode': 'thread'},
         {'memory_bytes': 2 * 1024**3, 'max_row_bytes': 128, 'max_batch_bytes': 4096,
          'max_state_bytes': 32 * 1024**2, 'max_control_bytes': 64 * 1024**2}, provider='local')
@@ -63,7 +67,7 @@ def original():
         bounds=bounds, constants_ref=ArtifactRef('a' * 64, 1, 'local', 'a', 'application/json'),
         source_domains=domains, _preserve_chunk_sources=True)
     candidate = _compile_chunk_candidate(graph, whole, hosts=hosts, source_domains=domains)
-    assert len(candidate.chunk_policies) == 2
+    assert len(candidate.chunk_policies) == len(counts) - int(opaque_tail)
     return graph, whole, candidate, hosts, domains, paths
 
 
@@ -102,7 +106,7 @@ def test_distinct_domain_windows_never_enlarge_the_other_domain(original):
         max_chunk_metadata_bytes=before.bounds.max_control_bytes)}
     value = _prove_policies(graph, whole.stages, whole.sources, whole.splits,
         whole.exchanges, whole.residency, selected, policy=whole.policy, bounds=whole.bounds,
-        hosts=hosts, source_domains=domains)
+        hosts=hosts, source_domains=domains, whole_capture=whole.checkpoint_storage_bytes is not None)
     assert value is not None
     policies, progress, stages, exchanges, residency = value
     assert policies[first.domain_id] == first

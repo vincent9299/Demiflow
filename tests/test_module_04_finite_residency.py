@@ -26,14 +26,15 @@ def whole(*, count=32, workers=None):
     return graph, occurrence, physical, (host,), domains
 
 
-def selected(graph, original, hosts, domains):
+def selected(graph, original, hosts, domains, *, execution=None):
     return _compile_physical(graph, original.sources, original.splits, policy=original.policy,
-        hosts=hosts, bounds=original.bounds, constants_ref=original.constants_ref, source_domains=domains)
+        hosts=hosts, bounds=original.bounds, constants_ref=original.constants_ref, source_domains=domains, execution=execution)
 
 
 def test_complete_input_uses_actual_grant_and_keeps_original_partitions():
     graph, occurrence, original, hosts, domains = whole()
-    physical = selected(graph, original, hosts, domains)
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    physical = selected(graph, original, hosts, domains, execution=ExecutionConfig())
     incoming = {edge.edge_id for edge in graph.edges if edge.consumer == occurrence}
     assert all(edge.mode == 'finite_sealed' for edge in original.exchanges if edge.edge_id in incoming)
     assert all(edge.mode == 'memory_incremental' for edge in physical.exchanges if edge.edge_id in incoming)
@@ -47,6 +48,10 @@ def test_complete_input_uses_actual_grant_and_keeps_original_partitions():
         for occ, granted in (stage.kernel_memory_bytes or {}).items():
             assert granted <= kernels[occ].profile.requests['memory_bytes']
     assert physical.residency.required_spill_bytes < original.residency.required_spill_bytes
+    from demiflow.planning.dataflow_control import seal_execution_proofs
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    physical = seal_execution_proofs(graph, physical, execution=ExecutionConfig(), hosts=hosts,
+        source_domains=domains, node_groups={})
     validate_physical_dataflow(graph, physical, progress_bound=False)
 
     # Leaving a large outer allocation cannot rescue a forged smaller kernel
@@ -134,7 +139,8 @@ def test_real_sort_storage_proof_survives_fusion_and_reaches_selected_candidate(
         constants_ref=ArtifactRef('a' * 64, 1, 'local', 'a', 'application/json'),
         source_domains={graph.sources[0]: 'local'})
     baseline = _compile_whole_physical(graph, (snapshot,), splits, **args)
-    physical = _compile_physical(graph, (snapshot,), splits, **args)
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    physical = _compile_physical(graph, (snapshot,), splits, **args, execution=ExecutionConfig())
     occurrence, = (node.occurrence_id for node in graph.nodes if node.kernel.kind == 'SortOp')
     stage, = (stage for stage in physical.stages if occurrence in stage.occurrences)
     assert stage.occurrences == (occurrence,)
@@ -146,6 +152,11 @@ def test_real_sort_storage_proof_survives_fusion_and_reaches_selected_candidate(
     assert physical.residency.required_spill_bytes == proof['storage_bytes']
     assert physical.residency.required_spill_bytes < baseline.residency.required_spill_bytes
     assert physical.bounds == bounds and physical.splits == splits
+    from demiflow.planning.dataflow_control import seal_execution_proofs
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    physical = seal_execution_proofs(graph, physical, execution=ExecutionConfig(), hosts=hosts,
+        source_domains=args['source_domains'], node_groups={})
+    stage = next(value for value in physical.stages if value.stage_id == stage.stage_id)
     validate_physical_dataflow(graph, physical, progress_bound=False)
     forged_stage = replace(stage, kernel_spill_bytes={occurrence: proof['storage_bytes'] - 1})
     forged = replace(physical, stages=tuple(forged_stage if value == stage else value for value in physical.stages))

@@ -273,6 +273,9 @@ def _with_operator_facts(kernel, *, operation=None, facts=None, bounds=None):
         elif 'concurrency' in configuration:
             configuration['concurrency'] = limits.replica
     profile = kernel.profile
+    if fields.get('browser_network') is not None:
+        profile = replace(profile, requirements={**_plain(profile.requirements or {}),
+            'browser_network': fields['browser_network']})
     additional = (facts or {}).get('additional_instance_bytes', 0)
     if type(additional) is not int or additional < 0:
         raise _error('INVALID_CONTRACT', 'Additional instance bytes must be a finite nonnegative fact')
