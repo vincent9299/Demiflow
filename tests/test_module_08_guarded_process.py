@@ -104,6 +104,44 @@ def test_legacy_spawn_preserves_actual_command_logs_and_same_birth_exec_gate(ori
     assert len(original.journal.retired) == 1 and original.counts == dict(files=0, memory=0)
 
 
+def test_work_processes_use_actual_instance_file_and_frame_accounts(original):
+    from dataclasses import replace
+    from demiflow.execution.hosts.managed_http_child import bind_work_processes
+    from demiflow.execution.storage.objects import RunArtifactStore
+    from demiflow.execution.worker.frame_workspace import FrameWorkspace
+    bounds = replace(original.control._assignment.bounds, max_resident_bytes=16<<20, max_open_files=64)
+    workspace = FrameWorkspace(bounds.max_resident_bytes, lambda why: None)
+    store = RunArtifactStore(root=original.marker.parent/'store', store_id='store', journal=None, bounds=bounds)
+    old = original.control._assignment
+    assignment = SimpleNamespace(**{**vars(old), 'bounds':bounds,
+        'lease':SimpleNamespace(**vars(old.lease), stage_id='stage', partition_ids=('partition',)),
+        'stages':(SimpleNamespace(stage_id='stage', occurrences=('c'*64,)),)})
+    work = SimpleNamespace(stage_id='stage', partition_id='partition')
+    processes = bind_work_processes(assignment=assignment, work=work, assignment_epoch=1,
+        constants={}, journal=original.journal, check_stop=lambda:None,
+        file_slots=store.file_slots, control_memory=workspace.hold_child_control)
+    control = processes.operator('c'*64)
+    async def run():
+        required = control.ipc_requirements(limit=64)
+        handle = await control.spawn_ipc([sys.executable, '-B', '-c', 'print("original-accounts",flush=True)'],
+            cwd=str(original.marker.parent), env=dict(os.environ), shutdown_timeout_s=2,
+            limit=64, deadline=time.monotonic()+3)
+        try:
+            assert store.open_file_slots == required.file_slots
+            assert workspace.query() == workspace.limit-required.resident_bytes
+            assert await handle.stdout.readline(deadline=time.monotonic()+2) == b'original-accounts\n'
+            await handle.wait(deadline=time.monotonic()+2)
+            # Command exit alone cannot return the original physical IPC holds.
+            assert store.open_file_slots == required.file_slots
+        finally:
+            await processes.close(shutdown_timeout_s=2)
+        assert store.open_file_slots == 0 and workspace.query() == workspace.limit
+    try:
+        asyncio.run(run())
+    finally:
+        store.close()
+
+
 def test_real_birth_ack_gate_bounded_io_and_complete_exit(original):
     async def run():
         control=original.control
