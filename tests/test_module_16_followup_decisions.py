@@ -346,3 +346,33 @@ def test_parked_ref_can_group_deliveries_but_not_reorder_or_rebind_them():
     with pytest.raises(d.DataflowError):whole.make_whole_input_registration(dict(values,entries=[entry,entry]),bounds=B)
     with pytest.raises(d.DataflowError):whole.make_whole_input_registration(dict(values,
         entries=[entry,dict(entry,delivery_id='e'*64,channel_id='foreign')]),bounds=B)
+
+
+def test_original_recovery_member_preserves_epoch_and_phase_without_new_authority():
+    from test_module_16_fixtures import image
+    value=image();c=value.contributions[0];w=value.cut.work_specs[c.work_id]
+    item=dict(work=w,participant_id=c.participant_id,phase='parked',origin_commit_id=value.commit_id,
+        origin_image_ref=make('ArtifactRef',media_type='application/x-demiflow-recovery-image-v3'),
+        assignment_epoch=c.assignment_epoch,contribution=c)
+    frozen=ri.freeze_recovery_members((item,),bounds=B)
+    assert frozen[0]['work'] is w and frozen[0]['contribution'] is c
+    assert ri.freeze_recovery_members((dict(item,phase='resume'),),bounds=B)[0]['phase']=='resume'
+    with pytest.raises(d.DataflowError):ri.freeze_recovery_members((dict(item,assignment_epoch=c.assignment_epoch+1),),bounds=B)
+    with pytest.raises(d.DataflowError):ri.freeze_recovery_members((item,item),bounds=B)
+
+
+def test_source_restore_frontier_keeps_all_typed_roots_and_original_cursor():
+    from test_module_16_fixtures import image,frontier
+    from demiflow.execution.contracts.chunk_restore import chunk_work_restore_roots,SCHEMA
+    original=image().contributions[0]
+    cursor=replace(original.sources[0],lease_ref=make('ArtifactRef',key='source-lease'),
+        pending_refs=(make('ArtifactRef',key='source-pending'),))
+    contribution=replace(original,chunk=None,sources=(cursor,))
+    source_frontier=frontier(source_cursors=(cursor,))
+    def body(f):
+        return dict(schema=SCHEMA,contribution=json.loads(wire.encode_wire(contribution,type_name='CutContribution',bounds=B)),
+            source_frontier=json.loads(wire.encode_wire(f,type_name='ChunkFrontier',bounds=B)))
+    roots=set(chunk_work_restore_roots(body(source_frontier),bounds=B))
+    assert {cursor.lease_ref,*cursor.pending_refs,contribution.local_boundary_ref}<=roots
+    with pytest.raises(d.DataflowError):
+        chunk_work_restore_roots(body(replace(source_frontier,source_cursors=(replace(cursor,next_sequence=1),))),bounds=B)
