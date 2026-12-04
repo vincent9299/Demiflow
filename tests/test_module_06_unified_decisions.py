@@ -14,8 +14,37 @@ from demiflow.execution.contracts.recovery_contract import document
 from demiflow.execution.seal.business_sources import plan_code_pin
 from demiflow.execution.seal.program_identity import operation_identity, plan_identity
 from demiflow.execution.seal.sealed_plans import load_execution_plan, sealed_read_bounds
-from test_runtime_v3_d import ACTION, env
+from test_runtime_v3_d import ACTION, make_bounds
 from test_training_dataflow_plan import recipe
+
+
+@pytest.fixture
+def env(tmp_path):
+    # Keep the original D fixture's run, budget, store and action; declare the
+    # default configuration at run creation so the compiler receives that
+    # same persisted object rather than synthesizing one during compilation.
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    from demiflow.execution.pipeline.run_context import RunAction, RunContext
+    from demiflow.execution.storage.objects import RunArtifactStore
+    from demiflow.execution.storage.staging import DriverArtifactPort
+
+    run_dir = tmp_path / 'run'
+    with RunContext.start(run_dir, execution=ExecutionConfig()) as run:
+        declaration = {'kind': 'dataflow', 'source': {'source_id': 'fixed'}}
+        run.journal.bind_execution_action(run.fence, ACTION, declaration)
+        action = RunAction(run, ACTION, declaration)
+        bounds = make_bounds()
+        store = RunArtifactStore(root=run_dir / '.dataflow-store', store_id='test',
+            journal=DriverArtifactPort(action, bounds=bounds), bounds=bounds)
+        try:
+            yield types.SimpleNamespace(run=run, action=action, store=store, run_dir=run_dir)
+        finally:
+            store.close()
+            with run.journal._connection() as db:
+                pending = [row[0] for row in db.execute(
+                    'SELECT action_id FROM runtime_actions WHERE result IS NULL').fetchall()]
+            for action_id in pending:
+                run.journal.complete_execution_action(run.fence, action_id, {'kind': 'test-complete'})
 
 
 def cache_condition(batch):
@@ -143,7 +172,8 @@ def prepared_plan(env, *, historical=False, compiled=None, seal_plan=True):
         {'cpu': 64, 'memory_bytes': 1 << 46}, (), source_domains=('local',))
     physical = compile_physical_dataflow(graph, tuple(snapshots), tuple(splits),
         policy=policy, hosts=(host,), bounds=bounds, constants_ref=constants,
-        source_domains={source: 'local' for source in graph.sources})
+        source_domains={source: 'local' for source in graph.sources},
+        execution=env.run.execution)
     if historical:
         physical = replace(physical, native_call_schema=None,
             residency=replace(physical.residency, checkpoint_workspace_bytes=None))

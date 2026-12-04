@@ -10,7 +10,8 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.dataflow import thaw_json
 from demiflow.execution.contracts.record_schema import KEY, encode
 from demiflow.execution.seal import plan as seal
-from test_runtime_v3_d import ACTION, env, compile_programs, current_program_bounds, _stage_graph
+from test_runtime_v3_d import ACTION, compile_programs, current_program_bounds, _stage_graph
+from test_module_06_unified_decisions import env
 
 
 def sealed_action(env):
