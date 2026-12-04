@@ -178,8 +178,15 @@ def test_multirun_sort_proof_covers_original_inputs_merge_and_unpublished_write(
     class MeteredStore(FakeStore):
         peak = 0
         fail_next = False
+        operations = []
         def put(self, chunks, **kwargs):
+            # This algorithm fixture does not authenticate storage. It verifies
+            # that every original run/merge uses its stable scoped operation.
+            operation = kwargs.pop('operation_id')
+            assert len(operation) == 64
+            self.operations.append(operation)
             live = sum(map(len,self.objects.values()))
+            assert live + kwargs['max_bytes'] <= proof
             def measured():
                 pending = 0
                 for chunk in chunks:
@@ -197,6 +204,12 @@ def test_multirun_sort_proof_covers_original_inputs_merge_and_unpublished_write(
     store = MeteredStore()
     services = SimpleNamespace(bounds=bounds,store=store,check_stop=lambda:None)
     spec = compile_kernel_spec(SortOp(('id',)),program_ref=None,bounds=bounds)
+    spec = replace(spec,configuration={**_thaw_json(spec.configuration),'occurrence_id':'a'*64})
+    from demiflow.execution.contracts.kernel_spill import make_kernel_spill_scope
+    services.kernel_spill_scope = make_kernel_spill_scope(dict(schema='demiflow.kernel_spill_scope.v1',
+        run_id='run',action_id='action',plan_id='b'*64,plan_revision=1,allocation_id='allocation',
+        boot_id='boot',work_id='c'*64,assignment_epoch=1,stage_id='stage',occurrence_id='a'*64,
+        kernel_spill_bytes=proof),bounds=bounds)
     def records():
         for value in reversed(range(fact['rows'])):
             row = {'id':value}
@@ -209,11 +222,51 @@ def test_multirun_sort_proof_covers_original_inputs_merge_and_unpublished_write(
     if write_failure:
         with pytest.raises(OSError,match='unpublished sort write'):
             list(merge_sort_runs(runs,spec=spec,services=services))
+        unknown = store.operations[-1]
+        store.fail_next = False
+        first_retry = len(store.operations)
+        assert [record.inline['id'] for record in merge_sort_runs(runs,spec=spec,services=services)] == \
+            list(range(fact['rows']))
+        assert store.operations[first_retry] == unknown
     else:
         assert [record.inline['id'] for record in merge_sort_runs(runs,spec=spec,services=services)] == \
             list(range(fact['rows']))
+    assert len(set(store.operations)) == len(store.operations) - int(write_failure)
     assert 0 < store.peak <= proof
     assert set(store.objects) == originals  # Caller-owned input runs survive.
     for run in runs:
         store.release(run,owner='kernel-sort')
     assert not store.objects
+
+
+def test_consumer_combines_provider_spool_and_algorithm_under_one_sealed_cap(monkeypatch):
+    # Frozen shared-spill contract, FOLLOWUP20261204. Only09's pure proof is
+    # substituted: the current provider cannot yet prove its adaptive segments
+    # for this source.10's real input grammar/algorithm/combined-cap query runs.
+    import demiflow.execution.kernels.operator as provider
+    from demiflow.operators.ordering import closed_sort_run_bound
+    _,facts,bounds,policy=setup(512)
+    grant=256*1024**2
+    spec=compile_kernel_spec(SortOp(('id',)),program_ref=None,bounds=bounds)
+    windows=finite_spool_windows(spec,bounds=bounds,memory_bytes=grant)
+    calls=[]
+    storage=facts['main']['rows']*facts['main']['record_bytes']*2
+    def proof(**kwargs):
+        calls.append(kwargs)
+        assert kwargs['rows']==facts['main']['rows']
+        assert kwargs['memory_bytes']==windows['port_bytes']
+        return {'resident_bytes':windows['port_bytes']+windows['codec_bytes'],
+                'storage_bytes':storage,'segment_count':facts['main']['rows']}
+    monkeypatch.setattr(provider,'finite_spool_storage_proof',proof)
+    algorithm=closed_sort_run_bound(**facts['main'],key_count=1,bounds=bounds,
+                                    grant=windows['execution_bytes'])
+    assert algorithm is not None
+    total=storage+algorithm
+    assert finite_input_residency(spec,input_bounds=facts,bounds=bounds,
+        memory_bytes=grant,policy=policy)=={'resident_bytes':sum(windows.values()),'storage_bytes':total}
+    assert finite_input_residency(spec,input_bounds=facts,bounds=replace(bounds,max_spill_bytes=total-1),
+        memory_bytes=grant,policy=policy) is None
+    monkeypatch.setattr(provider,'finite_spool_storage_proof',lambda **kw:None)
+    assert finite_input_residency(spec,input_bounds=facts,bounds=bounds,
+        memory_bytes=grant,policy=policy) is None
+    assert calls

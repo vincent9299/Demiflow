@@ -566,7 +566,10 @@ def merge_sort_runs(runs, *, bounds, fan_in, final_fan_in, window,
                 raise _ordering_error("BUDGET_EXCEEDED", "merge spill exceeds max_spill_bytes")
 
             with closing(merge_frames(group, window)) as output_frames:
-                ref = put_frames(output_frames, remaining)
+                # A merge only reorders the same canonical frames. Reserve
+                # their exact encoded sum, not every remaining spill byte: the
+                # same kernel scope also holds the original input spools.
+                ref = put_frames(output_frames, sum(ref_size(item) for item in group))
             owned.append(ref)
             check_metadata(merged, group, ref)
             merged.append(ref)

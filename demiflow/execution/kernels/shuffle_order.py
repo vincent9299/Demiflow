@@ -82,20 +82,22 @@ def seeded_shuffle(records, *, spec, services, windows=None, retain=None):
     canonical = ordered = None
     try:
         first = build_sort_runs(records, spec=spec, services=services, window=window,
-            key_for_record=_TypedKeys(services, window))
+            key_for_record=_TypedKeys(services, window), operation_namespace='shuffle-canonical')
         close = getattr(records, 'close', None)
         if close is not None:
             close()
-        canonical = merge_sort_runs(first, spec=spec, services=services, window=window)
+        canonical = merge_sort_runs(first, spec=spec, services=services, window=window,
+                                    operation_namespace='shuffle-canonical')
         keys = _TypedKeys(services, window, seed=_seed(spec, services))
         second = build_sort_runs(canonical, spec=spec, services=services, window=window,
-            key_for_record=keys)
+            key_for_record=keys, operation_namespace='shuffle-random')
         canonical.close()
         canonical = None
         keys.key.clear()
         _release_runs(first, services)
         first = ()
-        ordered = merge_sort_runs(second, spec=spec, services=services, window=window)
+        ordered = merge_sort_runs(second, spec=spec, services=services, window=window,
+                                  operation_namespace='shuffle-random')
         if retain is not None:
             retain(windows.output_retained_bytes)
         yield from ordered

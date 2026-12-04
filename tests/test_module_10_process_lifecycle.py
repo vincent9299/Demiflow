@@ -56,3 +56,23 @@ def test_original_managed_service_inventory():
     value = process_lifecycle_requirements(kernel,bounds=bounds)
     assert value == managed_http_requirements()
     assert value[0] == {'count':1,'ipc_limit':65536,'inherited_files':2}
+
+
+def test_real08_cost_query_consumes_real10_inventory_without_launch():
+    from demiflow.execution.hosts.configuration import instance_control_requirements
+    from demiflow.execution.hosts.guarded_process import requirements
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    from test_runtime_v3_d import make_graph
+    _,bounds=resolve_runtime_policy({}, {},provider='local')
+    graph=make_graph('action',kinds=('source',))
+    node=graph.nodes[0]
+    stage=replace(make('StageSpec'),occurrences=(node.occurrence_id,))
+    baseline=instance_control_requirements(graph,(stage,),bounds=bounds)
+    assert baseline is not None
+    node=replace(node,kernel=replace(node.kernel,configuration={'process_lifecycle':[
+        dict(count=2,ipc_limit=65536,inherited_files=0)]}))
+    changed=replace(graph,nodes=(node,))
+    actual=instance_control_requirements(changed,(stage,),bounds=bounds)
+    #08 owns the fixed per-member inventory and real pipe formula. This test
+    #checks monotonic composition, not a second copy of its private constants.
+    assert actual['control_bytes']-baseline['control_bytes'] >= 2*requirements(65536).resident_bytes
