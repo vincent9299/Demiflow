@@ -133,7 +133,8 @@ def test_real_inherited_ceiling_tightens_recovery_before_io(tmp_path, monkeypatc
     assert not (context.directory / '.dataflow-store').exists()
 
 
-def test_unknown_hold_survives_failed_entry_gc_and_explicit_maintenance_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize('retry_entry', ['maintenance', 'resume'])
+def test_unknown_hold_survives_failed_entry_gc_and_explicit_maintenance_retry(tmp_path, monkeypatch, retry_entry):
     """Inject only the unknown transport boundary; account/journal/claim are real."""
     from demiflow.execution.hosts import execution_recovery
     original, holds, calls = execution_recovery.recover_execution_resources, [], []
@@ -152,14 +153,22 @@ def test_unknown_hold_survives_failed_entry_gc_and_explicit_maintenance_retry(tm
     with pytest.raises(TimeoutError):
         context.__enter__()
     account_ref = weakref.ref(context._recovery_account)
+    reference = context.ref
     directory = context.directory
     del context
     gc.collect()
     assert account_ref() is not None and not holds[0].released
-    journal = RunJournal(directory, _maintenance_deadline=time.monotonic() + 10)
-    with journal.connection_scope(), run_context._maintenance_owner(
-            journal, journal.recovery_identity(), recover_resources=True):
-        pass
+    if retry_entry == 'resume':
+        with RunContext.resume(reference) as resumed:
+            assert resumed._driver_control_budget is account_ref().budget
+            resumed.assert_execution_control_ready()
+            assert holds[0].released
+    else:
+        deadline = time.monotonic() + 10
+        journal = RunJournal(directory, _maintenance_deadline=deadline)
+        with run_context._stopped_maintenance(journal, None, None, deadline) as native:
+            with run_context._maintenance_owner(native, native.recovery_identity(), recover_resources=True):
+                pass
     assert holds[0].released and not run_context._RECOVERY_ACCOUNTS
 
 
