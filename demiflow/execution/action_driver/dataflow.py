@@ -1262,7 +1262,8 @@ class DataflowExecution:
         # load it exactly as on resume instead of compiling a second plan.
         # start() still requires original cut proof for an actual replay.
         if existing is not None:
-            from ..seal.plan import load_dataflow, verify_action_programs
+            from ..seal.plan import load_dataflow
+            from .control_residency import verify_replay_programs
             graph, physical, sealed = load_dataflow(self._action.context.directory,
                 self._action.action_id, store=self._store, bounds=self._bounds)
             _startup_remaining(self._preparation_deadline)
@@ -1279,8 +1280,9 @@ class DataflowExecution:
                                           compiled=replay_compiled)
             from demiflow.execution.seal.plan import validate_execution_binding
             validate_execution_binding(self._request, graph)
-            completed_live_nodes, self._unverified_business_import = verify_action_programs(
-                self._action, graph, physical, sealed, store=self._store, bounds=self._bounds)
+            completed_live_nodes, self._unverified_business_import = verify_replay_programs(
+                self._action, graph, physical, sealed, store=self._store, bounds=self._bounds,
+                deadline=self._preparation_deadline)
         else:
             compiled = self._compile_execution_controls()
             from ..hosts.configuration import validate_local_read_access

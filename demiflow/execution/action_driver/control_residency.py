@@ -48,6 +48,34 @@ def bind_control_budget(run, *, physical, actual_execution, reservation):
     return bind_run_control(run, **arguments)
 
 
+def verify_replay_programs(action, graph, physical, sealed, *, store, bounds, deadline):
+    """Verify restored code under a live hold in the original run account.
+
+    The restored DTOs remain resident beside the sequential loader. Release
+    the temporary hold only after the loader drops every temporary program;
+    the normal driver then binds this same account and its retained owners.
+    """
+    from ..scheduler.dataflow_publication_budget import PublicationReservation
+    from ..seal.plan import verify_action_programs
+    reservation = PublicationReservation(graph, physical.stages, physical.bounds,
+        declared=physical.residency.control_reserved_bytes,
+        checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes)
+    budget = bind_control_budget(action.context, physical=physical,
+        actual_execution=action.context.execution, reservation=reservation)
+    metadata = owned_control_memory((graph, physical, sealed), maximum=bounds.max_resident_bytes)
+    room = budget.available('control')
+    if room <= metadata:
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Original replay control window cannot retain its plan and loader')
+    hold = budget.acquire(('replay-program-loading', action.action_id), room)
+    if hold is None:
+        raise DataflowError('CAPACITY_PENDING', 'Original replay control window is still occupied', retryable=True)
+    try:
+        return verify_action_programs(action, graph, physical, sealed, store=store, bounds=bounds,
+            loading_bytes=room - metadata, deadline=deadline)
+    finally:
+        hold.release()
+
+
 def driver_control_retained_bound(graph, physical, *, bounds):
     """Pure closed-shape bound for driver maps and one capture/control turn.
 
