@@ -171,6 +171,20 @@ def _function_source_hash(filename):
     return hashlib.sha256(source).hexdigest()
 
 
+def _identity_fields(value):
+    """Keep the original eight-field identity of an exact whole Lance target."""
+    from demiflow.lance.model import LanceWriteSpec
+    for field in fields(value):
+        if field.name in {'runtime_contract', 'label'}:
+            continue
+        if field.name == '_execution_token' and type(value).__module__ == 'demiflow.data.plan':
+            continue
+        if (type(value) is LanceWriteSpec and field.name == 'commit_scope'
+                and value.commit_scope == 'whole'):
+            continue
+        yield field
+
+
 def describe(value, depth=0):
     if depth > 32:
         raise RecoveryContractError("Plan identity exceeds depth budget")
@@ -297,8 +311,7 @@ def describe(value, depth=0):
         # Runtime validators/observation coordinates are not semantic parameters.
         return {"type": type(value).__module__ + "." + type(value).__qualname__,
                 "fields": {f.name: describe(getattr(value, f.name), depth + 1)
-                           for f in fields(value) if f.name not in {"runtime_contract", "label"}
-                           and not (f.name == '_execution_token' and type(value).__module__ == 'demiflow.data.plan')}}
+                           for f in _identity_fields(value)}}
     native = getattr(value, "recovery_identity", None)
     if callable(native):
         return {"native": describe(type(value), depth + 1), "declaration": native()}
@@ -459,8 +472,10 @@ def operation_identity(operation):
     """One semantic projection for action identity and code pins.
 
     Newly supported stream specializations include their complete batch policy.
-    Existing prompt identities retain their historical representation. Invalid
-    native declarations must never fall back to describing a mutable actor.
+    Native domain JSON remains literal, including long prompt enumerations.
+    Current stream options participate in current identities; historical
+    carriers retain their original policy projection. Invalid native
+    declarations must never fall back to describing a mutable actor.
     """
     from demiflow.data import plan as ops
     if type(operation) is ops.AggregateOp:
@@ -480,14 +495,21 @@ def operation_identity(operation):
                 parent = {"fit": fit_identity(parent.declaration, ancestors | {decl}), "step": parent.steps[0]}
             return {"inputs": {name: plan_identity("input", source, plan) for name, source, plan in decl.inputs},
                     "recipe": describe(decl.recipe), "retrain_id": decl.retrain_id, "parent": describe(parent)}
-        return {"prediction": {"fit": fit_identity(operation.fit, set()), "steps": list(operation.steps),
+        prediction = {"fit": fit_identity(operation.fit, set()), "steps": list(operation.steps),
                                "inputs": describe(operation.inputs), "parameters": describe(operation.parameters),
                                "native_options": describe(operation.native_options),
                                "concurrency": operation.concurrency, "node_concurrency": operation.node_concurrency,
                                "concurrency_group": operation.concurrency_group,
                                "batch_semantics": operation.batch_semantics, "flush_interval": operation.flush_interval,
                                "queue_depth": operation.queue_depth, "catch": describe(operation.catch),
-                               "hard_timeout": operation.hard_timeout, "request_policy": operation.request_policy}}
+                               "hard_timeout": operation.hard_timeout, "request_policy": operation.request_policy}
+        # The SDK owns normalization; the operator's passive facts use this
+        # same descriptor. Include predicates as code, never invoke them.
+        # Absence preserves the exact pre-cache action and program identity.
+        cache = getattr(operation, 'cache', None)
+        if cache is not None:
+            prediction['cache'] = describe(cache)
+        return {"prediction": prediction}
     from demiflow.execution.seal.plan_facts import operation_facts
     specialized = type(operation) in {ops.EmbeddingMapOp, ops.VectorSearchOp,
         ops.StreamGroupBatchesOp, ops.DeduplicateOp}
@@ -608,9 +630,7 @@ def literal_source_digest(value, *, max_bytes=256 * 1024**2):
             # The canonical wrapper has fields before type. Its wrapper is not
             # another semantic depth level in the existing describe function.
             emit(b'{"fields":{', sink)
-            members = sorted(f.name for f in fields(item)
-                             if f.name not in {'runtime_contract', 'label'}
-                             and not (f.name == '_execution_token' and type(item).__module__ == 'demiflow.data.plan'))
+            members = sorted(f.name for f in _identity_fields(item))
             for index, name in enumerate(members):
                 if index:
                     emit(b',', sink)

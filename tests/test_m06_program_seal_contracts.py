@@ -10,16 +10,15 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.dataflow import thaw_json
 from demiflow.execution.contracts.record_schema import KEY, encode
 from demiflow.execution.seal import plan as seal
-from test_runtime_v3_d import ACTION, env, compile_programs, current_program_bounds, _stage_graph
-from test_work_completion_contract import make_physical
+from test_runtime_v3_d import ACTION, compile_programs, current_program_bounds, _stage_graph
+from test_module_06_unified_decisions import env
 
 
 def sealed_action(env):
+    from test_module_06_unified_decisions import prepared_plan
     bounds = current_program_bounds(env.action)
     compiled = compile_programs(env.action, bounds=bounds)
-    physical = make_physical(ACTION, compiled.graph, env.store, bounds=bounds)
-    graph = _stage_graph(env.action, compiled, env.store, bounds=bounds)
-    sealed = seal.seal_dataflow(env.action, graph, physical, store=env.store)
+    graph, physical, sealed = prepared_plan(env, compiled=compiled)
     return bounds, graph, physical, sealed
 
 
@@ -112,17 +111,20 @@ def test_payload_final_verification_cannot_extend_loading_deadline(tmp_path, mon
     from demiflow.execution.seal.program_pickle import load_payload
     from test_runtime_v3_artifact_accounting import store_fixture
     instant = [0.0]
-    raw = pickle.dumps({'original': 'value'})
+    from demiflow.execution.seal import program_codec as codec
+    raw, retained, peak = codec.encode({'original': 'value'}, maximum=32 * 1024**2)
+    proof = dict(decoder_profile=codec.PROFILE, retained_bytes=retained, decode_peak_bytes=peak)
     with store_fixture(tmp_path) as (_, store, _):
         ref = store.put([raw], max_bytes=len(raw), media_type=seal.PAYLOAD_MEDIA)
         def chunks():
             yield raw
             instant[0] = 2.0
         import cloudpickle
-        monkeypatch.setattr(cloudpickle, 'load', lambda _stream: pytest.fail('pickle executed after deadline'))
+        monkeypatch.setattr(codec, 'decode', lambda *a, **k: pytest.fail('program decoded after deadline'))
         monkeypatch.setattr(time, 'monotonic', lambda: instant[0])
         with pytest.raises(DataflowError, match='original deadline'):
-            load_payload(chunks(), store=store, payload_ref=ref, bounds=replace(store._bounds, timeout_ms=1000))
+            load_payload(chunks(), store=store, payload_ref=ref, bounds=replace(store._bounds, timeout_ms=1000),
+                loading_bytes=store._bounds.max_resident_bytes, deadline=1.0, proof=proof)
         assert not list((store.root / store.store_id / 'staging').iterdir())
 
 
@@ -131,14 +133,17 @@ def test_unpickle_resource_failure_is_not_misreported_as_corruption(tmp_path, mo
     import cloudpickle
     from demiflow.execution.seal.program_pickle import load_payload
     from test_runtime_v3_artifact_accounting import store_fixture
-    raw = pickle.dumps({'original': 'value'})
+    from demiflow.execution.seal import program_codec as codec
+    raw, retained, peak = codec.encode({'original': 'value'}, maximum=32 * 1024**2)
+    proof = dict(decoder_profile=codec.PROFILE, retained_bytes=retained, decode_peak_bytes=peak)
     with store_fixture(tmp_path) as (_, store, _):
         ref = store.put([raw], max_bytes=len(raw), media_type=seal.PAYLOAD_MEDIA)
-        def fail(_stream):
+        def fail(*a, **k):
             raise MemoryError('admitted process memory exhausted')
-        monkeypatch.setattr(cloudpickle, 'load', fail)
+        monkeypatch.setattr(codec, 'decode', fail)
         with pytest.raises(MemoryError, match='memory exhausted'):
-            load_payload([raw], store=store, payload_ref=ref, bounds=store._bounds)
+            load_payload([raw], store=store, payload_ref=ref, bounds=store._bounds,
+                loading_bytes=store._bounds.max_resident_bytes, deadline=time.monotonic() + 30, proof=proof)
         assert not list((store.root / store.store_id / 'staging').iterdir())
 
 
@@ -255,7 +260,7 @@ def test_shared_actor_members_are_not_captured_again_after_shared_payload(env, b
         manifest = seal._read_json(env.store, node.program_ref, max_bytes=bounds.max_control_bytes,
                                    media_type=seal.PROGRAM_MEDIA)
         program = seal.verify_dataflow_program(node.program_ref, expected_pin=manifest['code_identity'],
-            store=env.store, bounds=bounds, shared_cache=cache)
+            store=env.store, bounds=bounds, shared_cache=cache, loading_bytes=(bounds).max_resident_bytes, deadline=time.monotonic() + (bounds).timeout_ms / 1000)
         assert program.value.instantiate()({'x': 1}) == {'x': 1}
     assert len(cache) == 1
 
@@ -294,6 +299,7 @@ def test_legacy_seal_keeps_original_bytes_and_honors_carrier_budget(tmp_path, le
 def test_legacy_carrier_read_stops_on_original_deadline_or_reader_cancel(
         tmp_path, legacy_seal_writer, monkeypatch, failure):
     from pathlib import Path
+    from demiflow.execution.seal import sealed_plans
     from test_sealed_execution_bindings import _sealed, chain_fixture
     from demiflow.execution.seal.sealed_plans import load_sealed_plan
     from demiflow.execution.journal.run_reader import _ReadonlyJournal
@@ -302,41 +308,35 @@ def test_legacy_carrier_read_stops_on_original_deadline_or_reader_cancel(
     reader = _ReadonlyJournal(original.root)
     facts = reader.source_binding(original.action_id + '-sealed-plan')
     logical = original.root / facts['logical_dag_ref']['path']
-    physical = original.root / facts['physical_plan_ref']['path']
     instant = [time.monotonic()]
     deadline = instant[0] + 10
     cancelled = False
     opened = []
-    open_file = Path.open
+    read_carrier = sealed_plans.read_plan_artifact
 
-    class OriginalRead:
-        def __init__(self, stream):
-            self.stream = stream
-        def __enter__(self):
-            return self
-        def __exit__(self, *_):
-            self.stream.close()
-        def read(self, size):
-            nonlocal cancelled
-            value = self.stream.read(size)
-            assert size <= 65536, 'historical carrier must use bounded chunks'
-            if failure == 'deadline':
-                instant[0] = deadline
-            else:
-                cancelled = True
-            return value
-
-    def open_then_expire(path, *args, **kwargs):
-        stream = open_file(path, *args, **kwargs)
-        if path in (logical, physical):
-            opened.append(path)
-        return OriginalRead(stream) if path == logical else stream
+    def expire_within_original_read(directory, ref, **kwargs):
+        # Fault the declared reader callback, not M14's choice of Path.open
+        # versus no-follow os.open descriptors. Keep the real reader running.
+        opened.append(Path(directory) / ref['path'])
+        check = kwargs['check_read']
+        checks = 0
+        def while_reading():
+            nonlocal checks, cancelled
+            checks += 1
+            if checks == 2:
+                if failure == 'deadline':
+                    instant[0] = deadline
+                else:
+                    cancelled = True
+            check()
+        kwargs['check_read'] = while_reading
+        return read_carrier(directory, ref, **kwargs)
 
     def check_read():
         if cancelled:
             raise DataflowError('CANCELLED', 'original history reader cancelled')
 
-    monkeypatch.setattr(Path, 'open', open_then_expire)
+    monkeypatch.setattr(sealed_plans, 'read_plan_artifact', expire_within_original_read)
     monkeypatch.setattr(time, 'monotonic', lambda: instant[0])
     monkeypatch.setattr(reader, 'check_read', check_read)
     with pytest.raises(DataflowError) as error:

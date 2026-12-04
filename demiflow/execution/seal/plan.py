@@ -48,12 +48,15 @@ from demiflow.execution.journal.run_journal import RunJournal
 
 SEAL_SCHEMA = "demiflow.dataflow_seal.v3"
 TRAINING_SEAL_SCHEMA = "demiflow.dataflow_seal.v4"
-PROGRAM_SCHEMA = "demiflow.dataflow_program.v3"
+LEGACY_PROGRAM_SCHEMA = "demiflow.dataflow_program.v3"
+PROGRAM_SCHEMA = "demiflow.dataflow_program.v4"
 CODE_PIN_SCHEMA = "demiflow.dataflow_code_pin.v3"
 CONSTANTS_SCHEMA = "demiflow.dataflow_constants.v3"
 GRAPH_MEDIA = "application/x-demiflow-graph-v3"
 PHYSICAL_MEDIA = "application/x-demiflow-physical-v3"
-PROGRAM_MEDIA = "application/x-demiflow-program-v3"
+LEGACY_PROGRAM_MEDIA = "application/x-demiflow-program-v3"
+PROGRAM_MEDIA = "application/x-demiflow-program-v4"
+from .loading import program_loading_bound
 PAYLOAD_MEDIA = "application/x-demiflow-program-payload-v3"
 CODE_PIN_MEDIA = "application/x-demiflow-code-pin-v3"
 BRIDGE_MEDIA = "application/x-demiflow-bridge-v3"
@@ -132,6 +135,8 @@ def _read_bytes(store, ref: ArtifactRef, *, max_bytes: int, media_type: str) -> 
 
 def _read_json(store, ref: ArtifactRef, *, max_bytes: int, media_type: str):
     import json
+    if media_type == PROGRAM_MEDIA and ref.media_type == LEGACY_PROGRAM_MEDIA:
+        media_type = LEGACY_PROGRAM_MEDIA
     raw = _read_bytes(store, ref, max_bytes=max_bytes, media_type=media_type)
     try:
         return json.loads(raw)
@@ -180,7 +185,7 @@ def _node_program_kind(node):
 
 def _verify_node_program_manifest(node, manifest, *, expected_pin=None):
     """Check one graph occurrence's program metadata without loading its code."""
-    if type(manifest) is not dict or manifest.get('schema') != PROGRAM_SCHEMA:
+    if type(manifest) is not dict or manifest.get('schema') not in (PROGRAM_SCHEMA, LEGACY_PROGRAM_SCHEMA):
         raise DataflowError('CORRUPT_ARTIFACT', 'Unsupported node program manifest')
     if manifest.get('occurrence_id') != node.occurrence_id:
         raise DataflowError('CORRUPT_ARTIFACT', 'Program manifest belongs to another occurrence')
@@ -250,18 +255,18 @@ def _code_identity_from_value(kind, value, *, sources=None, discovery=PROJECT_IM
     return {**policy, **base, 'imports': source_identity(sources)}
 
 
-def _matches_original_program(kind, value, expected):
+def _matches_original_program(kind, value, expected, *, sources=None):
     """Recompute exactly the discovery policy bound by the original pin."""
     if 'import_policy' in expected:
         policy = expected['import_policy']
         return (policy in (MODULE_IMPORTS, PROJECT_IMPORTS)
-                and identity(_code_identity_from_value(kind, value, discovery=policy)) == identity(expected))
-    if any(identity(_code_identity_from_value(kind, value, discovery=policy)) == identity(expected)
+                and identity(_code_identity_from_value(kind, value, discovery=policy, sources=sources)) == identity(expected))
+    if any(identity(_code_identity_from_value(kind, value, discovery=policy, sources=sources)) == identity(expected)
            for policy in (EAGER_IMPORTS, LOADED_IMPORTS)):
         return True
     # An older writer could pin a helper already loaded in its driver. A
     # cold reader can authenticate precisely that same complete set by path.
-    cold = _code_identity_from_value(kind, value)
+    cold = _code_identity_from_value(kind, value, sources=sources)
     cold.pop('import_policy')
     return identity(cold) == identity(expected)
 
@@ -272,6 +277,8 @@ def _stage_one_program(declaration: ProgramDeclaration, *, store, bounds: Bounds
     kind = _program_kind(declaration)
     value = _program_value(declaration)
     if kind == 'source':
+        from demiflow.execution.sources.declarations import passive_source_declaration
+        value = passive_source_declaration(value)
         from demiflow.execution.sources.literal_source import literal_reference
         literal = literal_reference(value, bounds)
         if literal is not None:
@@ -282,26 +289,40 @@ def _stage_one_program(declaration: ProgramDeclaration, *, store, bounds: Bounds
     code_identity = _code_identity_from_value(kind, value, sources=sources)
     manifest = {"schema": PROGRAM_SCHEMA, "occurrence_id": declaration.occurrence_id,
                 "kind": kind, "code_identity": code_identity}
+    proof = {}
+    live_recipe_digest = None
     if shared_payload is not None:
-        payload_ref, binding, shared_sources, imports = shared_payload
+        payload_ref, binding, shared_sources, imports, proof = shared_payload
         manifest['shared_actor'] = binding
         manifest['shared_sources'] = {'refs': shared_sources, 'imports': imports}
     else:
         payload_ref = None if force_live else stage_payload(
             value, store=store, media_type=PAYLOAD_MEDIA, bounds=bounds,
-            allow_live=live_binding is not None)
+            allow_live=live_binding is not None, proof=proof, identities={declaration.occurrence_id: code_identity})
     if payload_ref is None:
         from demiflow.execution.seal.thread_programs import marker
         manifest['thread_attempt'] = marker(declaration.occurrence_id, code_identity)
     else:
         manifest['payload_ref'] = artifact_reference_fields(payload_ref)
     manifest['business_sources'] = stage_sources(sources, store=store)
+    if payload_ref is None:
+        from .program_codec import encode, LIVE_PROFILE
+        try:
+            _raw, retained, peak = encode(value, maximum=bounds.max_resident_bytes, allow_live=True, identities={declaration.occurrence_id: code_identity})
+            from hashlib import sha256
+            live_recipe_digest = sha256(_raw).hexdigest()
+            proof = dict(decoder_profile=LIVE_PROFILE, retained_bytes=retained, decode_peak_bytes=peak)
+        except DataflowError as exc:
+            if exc.code != 'UNSUPPORTED_CAPABILITY':
+                raise
+    from .loading import manifest_loading
+    manifest['loading'] = manifest_loading(manifest, proof)
     raw = document(manifest, bounds.max_control_bytes)
     ref = store.put(iter([raw]), max_bytes=bounds.max_control_bytes, media_type=PROGRAM_MEDIA)
     if 'thread_attempt' in manifest:
         from demiflow.execution.seal.thread_programs import register
         register(value, binding=live_binding, occurrence_id=declaration.occurrence_id,
-                 max_entries=bounds.max_nodes, program_marker=manifest['thread_attempt'])
+                 max_entries=bounds.max_nodes, program_marker=manifest['thread_attempt'], recipe_digest=live_recipe_digest)
     return ref
 
 
@@ -313,6 +334,8 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
     if not isinstance(action, RunAction):
         raise DataflowError("INVALID_CONTRACT", "Program staging requires a driver RunAction")
     graph = compiled.graph
+    if graph.action_id != action.action_id:
+        raise DataflowError('INVALID_CONTRACT', 'Program graph action differs from the staging action')
     from demiflow.execution.contracts.operator_execution import require_execution_contract
     require_execution_contract(graph, historical=False)
     declarations = {}
@@ -337,6 +360,7 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
                 raise DataflowError('CORRUPT_ARTIFACT', 'Declared program artifact is absent')
             manifest = _read_json(store, node.program_ref, max_bytes=bounds.max_control_bytes,
                                   media_type=PROGRAM_MEDIA)
+            sealed_material_refs(manifest, media_type=(PROGRAM_MEDIA if manifest.get('schema') == PROGRAM_SCHEMA else LEGACY_PROGRAM_MEDIA), bounds=bounds)
             _verify_node_program_manifest(node, manifest)
             if declaration is not None:
                 value, kind = _program_value(declaration), _program_kind(declaration)
@@ -378,10 +402,13 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
                 if len(sources) > MAX_SOURCES:
                     raise DataflowError('BUDGET_EXCEEDED', 'Shared actor business imports exceed original source budget')
         members = tuple(_program_value(declarations[o]) for o in binding['members'])
-        payload_ref = stage_payload(members, store=store, media_type=PAYLOAD_MEDIA, bounds=bounds,
+        proof = {}
+        identities = {occ: _code_identity_from_value(_program_kind(declarations[occ]),
+            _program_value(declarations[occ]), sources=captured_members[occ]) for occ in binding['members']}
+        payload_ref = stage_payload(members, store=store, media_type=PAYLOAD_MEDIA, bounds=bounds, proof=proof, identities=identities,
             serialization_error='Shared actor requires a serializable recoverable declaration')
         shared_payloads[binding['owner']] = (payload_ref, binding,
-            stage_sources(sources, store=store), source_identity(sources))
+            stage_sources(sources, store=store), source_identity(sources), proof)
     nodes = []
     shared_stream = worker_mode == 'thread' and any(n.kernel.configuration.get('streaming_map')
         and n.kernel.configuration.get('execution') == 'thread' for n in graph.nodes)
@@ -426,8 +453,7 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
         manifest = _read_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=PROGRAM_MEDIA)
         _verify_node_program_manifest(node, manifest)
         if 'thread_attempt' in manifest:
-            from ...planning.dataflow_compile import _plain
-            configuration = {**_plain(config), 'thread_attempt': True}
+            configuration = {**thaw_json(config), 'thread_attempt': True}
             capabilities = configuration.get('execution_contract')
             if capabilities is not None:
                 capabilities.update(row_local=False, state_ownership='semantic_owner',
@@ -450,7 +476,15 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
             raise DataflowError("INVALID_CONTRACT", "fit requires an original trainer declaration")
         ref = _stage_one_program(declaration, store=store, bounds=bounds)
         jobs.append(replace(job, program_ref=ref, configuration=thaw_json(job.configuration)))
-    staged = replace(graph, nodes=tuple(nodes), jobs=tuple(jobs))
+    from .loading import facts_from_manifest
+    loads = {}
+    for node in (*nodes, *jobs):
+        if node.program_ref is not None:
+            manifest = _read_json(store, node.program_ref, max_bytes=bounds.max_control_bytes,
+                                  media_type=PROGRAM_MEDIA)
+            loads[node.occurrence_id] = facts_from_manifest(node.program_ref, manifest, bounds=bounds)
+    staged = replace(graph, schema='demiflow.dataflow_graph.v5', nodes=tuple(nodes), jobs=tuple(jobs),
+                     program_loads=loads)
     for node in (*staged.nodes, *staged.jobs):
         if node.program_ref is not None and not store.inspect(node.program_ref):
             raise DataflowError("CORRUPT_ARTIFACT", "Staged program artifact is absent")
@@ -461,7 +495,7 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
 def _verified_program_manifest(ref, *, expected_pin, store, bounds):
     """Read and pin the original manifest without loading its business payload."""
     manifest = _read_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=PROGRAM_MEDIA)
-    if type(manifest) is not dict or manifest.get("schema") != PROGRAM_SCHEMA:
+    if type(manifest) is not dict or manifest.get("schema") not in (PROGRAM_SCHEMA, LEGACY_PROGRAM_SCHEMA):
         raise DataflowError("INVALID_CONTRACT", "Unsupported program artifact schema")
     from demiflow.execution.contracts.dataflow import _sha256
     if manifest.get("kind") not in ("callable", "source", "aggregate", "sink"):
@@ -472,7 +506,7 @@ def _verified_program_manifest(ref, *, expected_pin, store, bounds):
         raise DataflowError("INVALID_CONTRACT", "Program code identity must be a declaration")
     if identity(code_identity) != identity(expected_pin):
         raise DataflowError("INVALID_CONTRACT", "Program code pin differs from the sealed expectation")
-    sealed_material_refs(manifest, media_type=PROGRAM_MEDIA, bounds=bounds)
+    sealed_material_refs(manifest, media_type=(PROGRAM_MEDIA if manifest.get('schema') == PROGRAM_SCHEMA else LEGACY_PROGRAM_MEDIA), bounds=bounds)
     return manifest
 
 
@@ -482,8 +516,10 @@ def _program_material_refs(manifest):
     from .business_sources import MAX_SOURCES, source_media
     required = {'schema', 'occurrence_id', 'kind', 'code_identity'}
     optional = {'payload_ref', 'thread_attempt', 'business_sources', 'shared_actor', 'shared_sources'}
+    if manifest.get('schema') == PROGRAM_SCHEMA:
+        required.add('loading')
     if (type(manifest) is not dict or not required <= set(manifest) <= required | optional
-            or manifest['schema'] != PROGRAM_SCHEMA
+            or manifest['schema'] not in (PROGRAM_SCHEMA, LEGACY_PROGRAM_SCHEMA)
             or manifest['kind'] not in ('callable', 'source', 'aggregate', 'sink')
             or type(manifest['code_identity']) is not dict):
         raise DataflowError('CORRUPT_ARTIFACT', 'Invalid sealed program fields')
@@ -539,6 +575,30 @@ def _program_material_refs(manifest):
     sources(manifest.get('business_sources', {}), manifest['code_identity'].get('imports', {}))
     if shared_sources is not None:
         sources(shared_sources['refs'], shared_sources['imports'])
+    if manifest['schema'] == PROGRAM_SCHEMA:
+        from .loading import source_refs
+        from demiflow.execution.contracts.dataflow import _ident
+        loading = manifest.get('loading')
+        fields = {'schema', 'mode', 'payload_ref', 'source_refs', 'shared_owner',
+                  'decoder_profile', 'retained_bytes', 'decode_peak_bytes'}
+        if type(loading) is not dict or set(loading) != fields:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Invalid loading projection fields')
+        expected_sources = {name: artifact_reference_fields(ref) for name, ref in source_refs(manifest).items()}
+        if (loading['schema'] != 'demiflow.program_load_facts.v1'
+                or loading['mode'] != ('thread_live' if 'thread_attempt' in manifest else 'pickle')
+                or loading['payload_ref'] != manifest.get('payload_ref')
+                or loading['source_refs'] != expected_sources
+                or loading['shared_owner'] != manifest.get('shared_actor', {}).get('owner')):
+            raise DataflowError('INVALID_CONTRACT', 'Loading projection changes original program materials')
+        if loading['decoder_profile'] is None:
+            if loading['retained_bytes'] is not None or loading['decode_peak_bytes'] is not None:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Unknown loading profile cannot claim a byte bound')
+        else:
+            _ident(loading['decoder_profile'], 'program decoder profile')
+            if (any(type(loading[k]) is not int or not 0 <= loading[k] < 2**63
+                    for k in ('retained_bytes', 'decode_peak_bytes'))
+                    or loading['decode_peak_bytes'] < loading['retained_bytes']):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Invalid loading projection byte bound')
     return tuple(refs[key] for key in sorted(refs))
 
 
@@ -553,10 +613,19 @@ def sealed_material_refs(value, *, media_type, bounds):
     from demiflow.execution.contracts.dataflow import _ident, _sha256
     from demiflow.execution.contracts.dataflow_codec import _check_bounds, _measure_document
     _check_bounds(bounds)
-    _measure_document(value, bounds)
+    if media_type in (PROGRAM_MEDIA, LEGACY_PROGRAM_MEDIA):
+        # Preserve the original recovery document's structural contract, not
+        # the distinct graph/wire carrier depth. Resident/byte admission stays
+        # in the caller's original SealReadBudget.
+        document(value, bounds.max_control_bytes)
+    else:
+        _measure_document(value, bounds)
     if type(value) is not dict:
         raise DataflowError('CORRUPT_ARTIFACT', 'Sealed material carrier must be an object')
-    if media_type == PROGRAM_MEDIA:
+    if media_type in (PROGRAM_MEDIA, LEGACY_PROGRAM_MEDIA):
+        expected = PROGRAM_SCHEMA if media_type == PROGRAM_MEDIA else LEGACY_PROGRAM_SCHEMA
+        if value.get('schema') != expected:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Program media and schema differ')
         return _program_material_refs(value)
     if media_type == CONSTANTS_MEDIA:
         _validate_execution_constants(value)
@@ -617,23 +686,96 @@ def program_load_scratch_bytes(ref: ArtifactRef, *, expected_pin, store, bounds:
     return payload.size_bytes
 
 
-def verify_dataflow_program(ref: ArtifactRef, *, expected_pin, store, bounds: Bounds, cache=None, live_binding=None, shared_cache=None) -> LoadedProgram:
-    manifest = _verified_program_manifest(ref, expected_pin=expected_pin, store=store, bounds=bounds)
+def verify_dataflow_program(ref: ArtifactRef, *, expected_pin, store, bounds: Bounds, loading_bytes, deadline, cache=None, live_binding=None, shared_cache=None) -> LoadedProgram:
+    """Authenticate and reconstruct one program in an already-held window.
+
+    loading_bytes is the caller's remaining original loading capacity. deadline
+    is its absolute monotonic cutoff, including subsequent private loads. No
+    constructor, execution permission or new allocation is created here.
+    """
+    from .program_codec import check_window, PROFILE, LIVE_PROFILE, encode
+    from .loading import facts_from_manifest, identity_workspace
+    check_window(loading_bytes, deadline)
+    from .read_budget import SealReadBudget
+    read_budget = SealReadBudget(replace(bounds, max_resident_bytes=min(bounds.max_resident_bytes, loading_bytes)), deadline=deadline)
+    manifest = read_budget.read_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=PROGRAM_MEDIA)
+    if identity(manifest.get('code_identity')) != identity(expected_pin):
+        raise DataflowError('INVALID_CONTRACT', 'Program code pin differs from the sealed expectation')
+    sealed_material_refs(manifest, media_type=PROGRAM_MEDIA, bounds=bounds)
+    facts = facts_from_manifest(ref, manifest, bounds=bounds)
+    if facts.decoder_profile != (LIVE_PROFILE if facts.mode == 'thread_live' else PROFILE):
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Program has no supported bounded decoder profile')
+    from .loading import manifest_workspace
+    manifest_bytes = manifest_workspace(ref, manifest)
+    read_budget.check(manifest_bytes + facts.decode_peak_bytes)
+    proof = dict(manifest['loading'])
+    proof['decode_peak_bytes'] -= identity_workspace(manifest['code_identity'], facts.source_refs)
+    check_window(loading_bytes, deadline, required=manifest_bytes + facts.decode_peak_bytes + (0 if facts.payload_ref is None else 3 * facts.payload_ref.size_bytes))
     kind, code_identity = manifest['kind'], manifest['code_identity']
     shared_sources = manifest.get('shared_sources')
+    mounted = {}
     if cache is not None:
         from .business_sources import mount_sources
         if shared_sources is not None:
-            mount_sources(shared_sources['refs'], shared_sources['imports'], store=store, cache=cache)
-        mount_sources(manifest.get('business_sources', {}), code_identity.get('imports', {}),
-                      store=store, cache=cache)
+            mounted.update(mount_sources(shared_sources['refs'], shared_sources['imports'],
+                                          store=store, cache=cache, deadline=deadline))
+        mounted.update(mount_sources(manifest.get('business_sources', {}), code_identity.get('imports', {}),
+                                     store=store, cache=cache, deadline=deadline))
+    # Authenticate the declared source closure, rather than rediscovering a
+    # different closure from reconstructed, deliberately minimal globals.
+    import sys
+    from .business_sources import SourceFile
+    authenticated_sources = {}
+    for name, source_ref in facts.source_refs.items():
+        check_window(loading_bytes, deadline)
+        chunks = read_sealed_chunks(store, source_ref, media_type=source_ref.media_type)
+        try:
+            for _chunk in chunks:
+                check_window(loading_bytes, deadline)
+        finally:
+            chunks.close()
+        module = sys.modules.get(name)
+        path = vars(module).get('__file__') if module is not None else None
+        path = path or mounted.get(name)
+        if path is None:
+            from .business_sources import _file_import_chain, _relative_member
+            def roots():
+                for entry in sys.path:
+                    if type(entry) is not str:
+                        continue
+                    check_window(loading_bytes, deadline)
+                    if 512 * (len(entry) + len(name)) + 4096 > 1024**2:
+                        raise DataflowError('RESOURCE_INFEASIBLE', 'Source lookup path exceeds original workspace')
+                    yield Path(entry).absolute()
+            package, separator, member = name.partition(':')
+            path = next((file for candidate, file in _file_import_chain(package, roots(), require_origin=True, workspace_bytes=1024**2, deadline=deadline)
+                         if candidate == package), None)
+            if path is not None and separator:
+                path = path.parent / _relative_member(member)
+        if path is None:
+            raise DataflowError('CODE_MISMATCH', 'Original source has no authenticated mounted location')
+        source = SourceFile.capture(path, deadline=deadline)
+        if (source.digest, source.size) != (source_ref.digest, source_ref.size_bytes):
+            raise DataflowError('INVALID_CONTRACT', 'Loaded program identity differs from the sealed pin; equivalence is unproven. Start a new run')
+        authenticated_sources[name] = source
+    source_paths = {name: source.path for name, source in authenticated_sources.items()}
     load_private = None
+    pending_shared = None
     if 'thread_attempt' in manifest:
         if 'payload_ref' in manifest:
             raise DataflowError('CORRUPT_ARTIFACT', 'live program cannot also claim a pickle payload')
         from demiflow.execution.seal.thread_programs import lookup
         value = lookup(manifest['thread_attempt'], binding=live_binding,
                        occurrence_id=manifest['occurrence_id'])
+        _raw, retained, peak = encode(value, maximum=loading_bytes, allow_live=True,
+            identities={manifest['occurrence_id']: code_identity})
+        if (retained, peak) != (proof['retained_bytes'], proof['decode_peak_bytes']):
+            raise DataflowError('CODE_MISMATCH', 'Live declaration inventory changed within its original attempt')
+        from hashlib import sha256
+        from .thread_programs import verify_recipe
+        verify_recipe(manifest['thread_attempt'], binding=live_binding,
+                      occurrence_id=manifest['occurrence_id'], digest=sha256(_raw).hexdigest())
+        del _raw
     else:
         payload_ref = artifact_reference_from_fields(manifest["payload_ref"])
         from demiflow.execution.contracts.dataflow import shared_binding
@@ -644,6 +786,8 @@ def verify_dataflow_program(ref: ArtifactRef, *, expected_pin, store, bounds: Bo
         from ..contracts.dataflow_errors import MAX_MESSAGE_CHARS
         from demiflow.execution.seal.program_pickle import load_payload, load_private_payload
         occurrence = manifest['occurrence_id']
+        loaded_identities = {}
+        shared_members = None if binding is None else binding['members']
 
         def load(*, private=False):
             if private and payload_ref.size_bytes > bounds.max_resident_bytes:
@@ -652,9 +796,16 @@ def verify_dataflow_program(ref: ArtifactRef, *, expected_pin, store, bounds: Bo
                                              'available_bytes': bounds.max_resident_bytes})
             try:
                 if private:
-                    return load_private_payload(store, payload_ref)
+                    # The original program and manifest still have owners
+                    # while its private copy is being reconstructed.
+                    remaining = loading_bytes - manifest_bytes - facts.retained_bytes
+                    check_window(loading_bytes, deadline, required=manifest_bytes + facts.retained_bytes
+                                 + 3 * payload_ref.size_bytes + proof['decode_peak_bytes'])
+                    return load_private_payload(store, payload_ref, loading_bytes=remaining, deadline=deadline, proof=proof, source_paths=source_paths,
+                        expected_pin=code_identity, occurrence_id=occurrence, shared_members=shared_members, identities_out=loaded_identities)
                 return load_payload(read_sealed_chunks(store, payload_ref, media_type=PAYLOAD_MEDIA),
-                                    store=store, payload_ref=payload_ref, bounds=bounds)
+                                    store=store, payload_ref=payload_ref, bounds=bounds, loading_bytes=loading_bytes, deadline=deadline, proof=proof, source_paths=source_paths,
+                        expected_pin=code_identity, occurrence_id=occurrence, shared_members=shared_members, identities_out=loaded_identities)
             except DataflowError as exc:
                 if exc.code not in {'CORRUPT_ARTIFACT', 'INVALID_CONTRACT', 'UNKNOWN_EFFECT'}:
                     raise
@@ -662,6 +813,8 @@ def verify_dataflow_program(ref: ArtifactRef, *, expected_pin, store, bounds: Bo
                 raise DataflowError(exc.code, detail[:MAX_MESSAGE_CHARS], retryable=exc.retryable,
                                     context={'occurrence_id': occurrence, 'payload_digest': payload_ref.digest}) from exc
 
+        if cached is not None and cached[3].get(occurrence) != code_identity:
+            raise DataflowError('CODE_MISMATCH', 'Shared payload differs from its original member code pin')
         value = cached[2] if cached is not None else load()
         if kind == 'callable' and not binding:
             from functools import partial
@@ -670,11 +823,12 @@ def verify_dataflow_program(ref: ArtifactRef, *, expected_pin, store, bounds: Bo
             if type(value) is not tuple or len(value) != len(binding['members']):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Invalid shared actor program membership')
             if shared_cache is not None:
-                shared_cache[binding['owner']] = (payload_ref, binding, value)
+                pending_shared = (binding['owner'], (payload_ref, binding, value, cached[3] if cached is not None else loaded_identities))
             value = value[binding['members'].index(manifest['occurrence_id'])]
-    if not _matches_original_program(kind, value, code_identity):
-        raise DataflowError("INVALID_CONTRACT",
-                            "Loaded program identity differs from the sealed pin; equivalence is unproven. Start a new run")
+    check_window(loading_bytes, deadline)
+    check_window(loading_bytes, deadline)
+    if pending_shared is not None:
+        shared_cache[pending_shared[0]] = pending_shared[1]
     return LoadedProgram(kind=kind, value=value, digest=identity(code_identity), load_private=load_private)
 
 
@@ -690,8 +844,9 @@ def verify_completed_live_program(ref, *, expected_pin, declaration, store, boun
     manifest = _read_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=PROGRAM_MEDIA)
     if type(manifest) is not dict:
         raise DataflowError('CORRUPT_ARTIFACT', 'completed live program manifest must be an object')
+    sealed_material_refs(manifest, media_type=(PROGRAM_MEDIA if manifest.get('schema') == PROGRAM_SCHEMA else LEGACY_PROGRAM_MEDIA), bounds=bounds)
     code = manifest.get('code_identity')
-    if (manifest.get('schema') != PROGRAM_SCHEMA or 'payload_ref' in manifest
+    if (manifest.get('schema') not in (PROGRAM_SCHEMA, LEGACY_PROGRAM_SCHEMA) or 'payload_ref' in manifest
             or declaration is None or manifest.get('occurrence_id') != declaration.occurrence_id
             or manifest.get('thread_attempt') != marker(declaration.occurrence_id, code)
             or identity(code) != identity(expected_pin)):
@@ -828,6 +983,7 @@ def seal_dataflow(action: RunAction, graph: DataflowGraph, physical: PhysicalDat
             raise DataflowError("CORRUPT_ARTIFACT", "Sealed program artifact is absent")
         manifest = _read_json(store, node.program_ref, max_bytes=bounds.max_control_bytes,
                               media_type=PROGRAM_MEDIA)
+        sealed_material_refs(manifest, media_type=(PROGRAM_MEDIA if manifest.get('schema') == PROGRAM_SCHEMA else LEGACY_PROGRAM_MEDIA), bounds=bounds)
         _verify_node_program_manifest(node, manifest)
         programs.append(node.program_ref)
         code_pin[node.occurrence_id] = manifest["code_identity"]
@@ -845,8 +1001,13 @@ def seal_dataflow(action: RunAction, graph: DataflowGraph, physical: PhysicalDat
                   "action_id": action.action_id, "dag_id": graph.dag_id, "plan_id": physical.plan_id,
                   "available": False, "reason": "checked_report_binding_missing"}
     else:
-        if bridge.get("action_id") != action.action_id or bridge.get("dag_id") != graph.dag_id:
+        if (type(bridge) is not dict or bridge.get("action_id") != action.action_id
+                or bridge.get("dag_id") != graph.dag_id):
             raise DataflowError("INVALID_CONTRACT", "report bridge differs from executed graph")
+        # Check the original graph membership before publishing the immutable
+        # report sidecar too; a bad bridge must not poison a later valid seal.
+        sealed_material_refs(bridge, media_type=BRIDGE_MEDIA, bounds=bounds)
+        _verify_history_bridge(bridge, graph, {'plan_id': physical.plan_id})
         from demiflow.execution.seal.identity_bridge import seal_identity_bridge
         seal_identity_bridge(context, action, bridge)
     bridge_raw = document(bridge, bounds.max_control_bytes)
@@ -902,9 +1063,24 @@ def seal_dataflow(action: RunAction, graph: DataflowGraph, physical: PhysicalDat
 
 
 # -- D013 -----------------------------------------------------------------
+def _validate_load_purpose(purpose):
+    if type(purpose) is not str or purpose not in ('execute', 'confirmed_results'):
+        raise DataflowError('INVALID_CONTRACT', 'Plan load purpose must be execute or confirmed_results')
+
+
 def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _reader=None,
-                  _max_carrier_bytes=None, _deadline=None):
+                  _max_carrier_bytes=None, _deadline=None, _read_budget=None, purpose='execute'):
+    """Authenticate the original plan and validate it for the declared purpose.
+
+    confirmed_results keeps all seal/member/read-budget checks but asks the
+    compiler only for structural authentication. It never loads business code
+    or supplies missing historical resource/version facts. Starting work always
+    requires the separate strict execute checks and original runtime authority.
+    """
+    _validate_load_purpose(purpose)
     identifier(action_id)
+    if _max_carrier_bytes is not None and (type(_max_carrier_bytes) is not int or _max_carrier_bytes <= 0):
+        raise DataflowError('INVALID_CONTRACT', 'Invalid carrier read budget')
     def check_read():
         import time
         import math
@@ -916,7 +1092,18 @@ def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _re
     check_read()
     from demiflow.execution.journal.run_reader import _ReadonlyJournal
     journal = _ReadonlyJournal(directory, deadline=_deadline) if _reader is None else _reader
+    _reader = journal
     original_store = store
+
+    def read_fact(method, *args):
+        check_read()
+        if _read_budget is None:
+            result = method(*args)
+        else:
+            result = method(*args, bounds=_read_budget.remaining_bounds())
+            _read_budget.retain(result)
+        check_read()
+        return result
 
     class CheckedStore:
         # Carry the one caller's read scope through constants, pins and every
@@ -942,39 +1129,42 @@ def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _re
                 if close is not None:
                     close()
 
-        def inspect(self, ref):
+        def inspect(self, ref, *, deadline=None):
             check_read()
+            if deadline is not None and _deadline is not None and deadline != _deadline:
+                raise DataflowError("INVALID_CONTRACT", "Nested seal inspection changed the original deadline")
             if _max_carrier_bytes is not None and ref.size_bytes > _max_carrier_bytes:
                 raise DataflowError('BUDGET_EXCEEDED', 'Sealed carrier exceeds read budget')
-            result = (original_store.inspect(ref) if _deadline is None else
-                      original_store.inspect(ref, deadline=_deadline))
+            cutoff = _deadline if _deadline is not None else deadline
+            result = (original_store.inspect(ref) if cutoff is None else
+                      original_store.inspect(ref, deadline=cutoff))
             check_read()
             return result
 
     store = CheckedStore()
     if not journal.path.is_file():
         raise DataflowError("INCOMPATIBLE_HISTORY", "Run journal is absent")
-    facts = journal.source_binding(action_id + _SEAL_KEY)
+    facts = read_fact(journal.source_binding, action_id + _SEAL_KEY)
     if facts is None:
-        from demiflow.execution.seal.history import load_native_binding
-        native = journal.source_binding(action_id + "-sealed-plan")
+        native = read_fact(journal.source_binding, action_id + "-sealed-plan")
         if native is None:
             raise DataflowError("INCOMPATIBLE_HISTORY",
                                "action has no sealed plan facts (pre-seal run); cannot bind a historical execution")
-        identity = journal.recovery_identity()
-        run_id = identity.get("run_id") if type(identity) is dict else None
-        binding = load_native_binding(run_id, Path(directory), action_id, native,
-                                      max_bytes=bounds.max_state_bytes)
+        # This entry returns the typed dataflow bundle. Earlier sealed-plan
+        # schemas keep their original read-only projection entry; neither
+        # reader grants execution authority or upgrades historical records.
+        schema = native.get('schema') if type(native) is dict else None
         raise DataflowError("INCOMPATIBLE_HISTORY",
-                            "Historical action schema " + str(binding.schema_version)
+                            "Historical action schema " + str(schema)
                             + " is not a v3 sealed dataflow")
-    _validate_seal_marker(facts)
-    run_identity = journal.recovery_identity()
+    if _read_budget is None:
+        _validate_seal_marker(facts)
+    else:
+        _read_budget.validate(_validate_seal_marker, facts)
+    run_identity = read_fact(journal.recovery_identity)
     if type(run_identity) is not dict or facts['run_id'] != run_identity.get('run_id'):
         raise DataflowError('CORRUPT_ARTIFACT', 'Sealed run differs from its original journal')
     if _max_carrier_bytes is not None:
-        if type(_max_carrier_bytes) is not int or _max_carrier_bytes <= 0:
-            raise DataflowError('INVALID_CONTRACT', 'Invalid carrier read budget')
         references = [facts[key] for key in ('logical_ref','physical_ref','code_pin_ref','identity_bridge_ref','constants_ref')]
         references.extend(facts['programs']); references.extend(facts['source_refs'])
         for raw_ref in references:
@@ -984,14 +1174,25 @@ def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _re
     if facts.get("action_id") != action_id:
         raise DataflowError("INVALID_CONTRACT", "Sealed action differs from the requested action")
     logical_ref = artifact_reference_from_fields(facts["logical_ref"])
-    graph = decode_wire(_read_bytes(store, logical_ref, max_bytes=bounds.max_control_bytes,
-                                    media_type=GRAPH_MEDIA),
-                        type_name="DataflowGraph", bounds=bounds)
-    check_read()
     physical_ref = artifact_reference_from_fields(facts["physical_ref"])
-    physical = decode_wire(_read_bytes(store, physical_ref, max_bytes=bounds.max_control_bytes,
-                                       media_type=PHYSICAL_MEDIA),
-                           type_name="PhysicalDataflow", bounds=bounds)
+    if _read_budget is None:
+        graph = decode_wire(_read_bytes(store, logical_ref, max_bytes=bounds.max_control_bytes,
+                                        media_type=GRAPH_MEDIA),
+                            type_name="DataflowGraph", bounds=bounds)
+        check_read()
+        physical = decode_wire(_read_bytes(store, physical_ref, max_bytes=bounds.max_control_bytes,
+                                           media_type=PHYSICAL_MEDIA),
+                               type_name="PhysicalDataflow", bounds=bounds)
+    else:
+        graph = _read_budget.read_wire(store, logical_ref, media_type=GRAPH_MEDIA,
+                                       type_name='DataflowGraph')
+        _read_budget.retain(graph)
+        physical = _read_budget.read_wire(store, physical_ref, media_type=PHYSICAL_MEDIA,
+                                          type_name='PhysicalDataflow')
+        _read_budget.retain(physical)
+        # Digest and membership validation create transient projections while
+        # both original decoded plans and journal facts are still retained.
+        _read_budget.check(4 * _read_budget.measure((graph, physical)))
     verify_fit_membership(facts, graph)
     if compute_graph_digest(graph) != facts["graph_digest"]:
         raise DataflowError("CORRUPT_ARTIFACT", "Sealed graph digest differs")
@@ -1018,7 +1219,16 @@ def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _re
                              identity_bridge_ref=identity_bridge_ref, source_refs=source_refs,
                              constants_ref=constants_ref)
     check_read()
-    _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds)
+    if _read_budget is not None:
+        _read_budget.retain(sealed)
+    _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds,
+                              _read_budget=_read_budget)
+    check_read()
+    from demiflow.planning.dataflow_place import validate_physical_dataflow
+    if _read_budget is None:
+        validate_physical_dataflow(graph, physical, purpose=purpose)
+    else:
+        _read_budget.validate(validate_physical_dataflow, graph, physical, purpose=purpose)
     check_read()
     return graph, physical, sealed
 
@@ -1073,10 +1283,15 @@ def read_sealed_projection(directory: Path, action_id: str, *, store, bounds: Bo
         except (ValueError, UnicodeError) as exc:
             raise DataflowError('CORRUPT_ARTIFACT', 'Invalid sealed history JSON') from exc
 
-    check_read()
-    facts = journal.source_binding(action_id + _SEAL_KEY)
+    def read_fact(method, *args):
+        check_read()
+        result = method(*args)
+        check_read()
+        return result
+
+    facts = read_fact(journal.source_binding, action_id + _SEAL_KEY)
     _validate_seal_marker(facts)
-    original_identity = journal.recovery_identity()
+    original_identity = read_fact(journal.recovery_identity)
     if (not isinstance(original_identity, Mapping) or facts['run_id'] != original_identity.get('run_id')
             or facts['action_id'] != action_id):
         raise DataflowError('CORRUPT_ARTIFACT', 'Historical seal run/action identity differs')
@@ -1135,8 +1350,8 @@ def read_sealed_projection(directory: Path, action_id: str, *, store, bounds: Bo
         check_read()
         if not store.inspect(ref, deadline=_deadline):
             raise DataflowError('CORRUPT_ARTIFACT', 'Historical sealed material is absent')
-    if (journal.source_binding(action_id + _SEAL_KEY) != facts
-            or journal.recovery_identity() != original_identity):
+    if (read_fact(journal.source_binding, action_id + _SEAL_KEY) != facts
+            or read_fact(journal.recovery_identity) != original_identity):
         raise DataflowError('CORRUPT_ARTIFACT', 'Historical identity changed during read')
     check_read()
     return MappingProxyType(dict(facts=_freeze_json(facts, 'Historical seal'), graph=graph, physical=physical, sealed=sealed))
@@ -1165,7 +1380,7 @@ def _verify_history_bridge(bridge, graph, physical):
         raise DataflowError('CORRUPT_ARTIFACT', 'Historical bridge membership differs') from exc
 
 
-def load_sealed_dataflow(sealed: SealedExecution, *, action_id: str, store, bounds: Bounds):
+def load_sealed_dataflow(sealed: SealedExecution, *, action_id: str, store, bounds: Bounds, deadline=None):
     """Read the driver's sealed refs without opening its journal on a worker.
 
     The assignment is the authenticated root. Content hashes, semantic IDs,
@@ -1175,13 +1390,14 @@ def load_sealed_dataflow(sealed: SealedExecution, *, action_id: str, store, boun
     identifier(action_id)
     if not isinstance(sealed, SealedExecution):
         raise DataflowError("INVALID_CONTRACT", "Expected a sealed execution")
-    graph = decode_wire(_read_bytes(store, sealed.logical_ref,
-                        max_bytes=bounds.max_control_bytes, media_type=GRAPH_MEDIA),
-                        type_name="DataflowGraph", bounds=bounds)
-    physical = decode_wire(_read_bytes(store, sealed.physical_ref,
-                           max_bytes=bounds.max_control_bytes, media_type=PHYSICAL_MEDIA),
-                           type_name="PhysicalDataflow", bounds=bounds)
-    pin = _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds)
+    from .read_budget import SealReadBudget
+    budget = SealReadBudget(bounds, deadline=deadline)
+    graph = budget.read_wire(store, sealed.logical_ref, media_type=GRAPH_MEDIA, type_name='DataflowGraph')
+    with budget.holding(graph):
+        physical = budget.read_wire(store, sealed.physical_ref, media_type=PHYSICAL_MEDIA, type_name='PhysicalDataflow')
+        with budget.holding(physical):
+            pin = _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds, _read_budget=budget)
+    budget.check()
     return graph, physical, pin
 
 
@@ -1194,7 +1410,7 @@ def verify_fit_membership(marker, graph):
         raise DataflowError("CORRUPT_ARTIFACT", "seal marker differs from original fit occurrences")
 
 
-def _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds):
+def _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds, *, _read_budget=None):
     if graph.action_id != action_id:
         raise DataflowError("CODE_MISMATCH", "Sealed action differs from assignment")
     if graph.dag_id != compute_graph_digest(graph):
@@ -1207,30 +1423,74 @@ def _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds)
     programs = tuple(node.program_ref for node in (*graph.nodes, *graph.jobs) if node.program_ref is not None)
     if programs != sealed.programs or physical.constants_ref != sealed.constants_ref:
         raise DataflowError("CORRUPT_ARTIFACT", "Sealed program/constants membership differs")
-    _verify_constants_graph(read_execution_constants(sealed.constants_ref, store=store, bounds=bounds), graph)
+    from contextlib import nullcontext
+
+    def read_json(ref, media, *, max_bytes=None):
+        if media == PROGRAM_MEDIA and ref.media_type == LEGACY_PROGRAM_MEDIA:
+            media = LEGACY_PROGRAM_MEDIA
+        maximum = bounds.max_control_bytes if max_bytes is None else min(bounds.max_control_bytes, max_bytes)
+        if _read_budget is None:
+            return _read_json(store, ref, max_bytes=maximum, media_type=media)
+        return _read_budget.read_json(store, ref, max_bytes=maximum, media_type=media)
+
+    def holding(value):
+        return nullcontext() if _read_budget is None else _read_budget.holding(value)
+
+    def validate(callback, *args, **kwargs):
+        if _read_budget is None:
+            return callback(*args, **kwargs)
+        return _read_budget.validate(callback, *args, **kwargs)
+
+    constants = read_json(sealed.constants_ref, CONSTANTS_MEDIA, max_bytes=bounds.max_state_bytes)
+    with holding(constants):
+        validate(_validate_execution_constants, constants)
+        validate(_verify_constants_graph, constants, graph)
+    del constants
     if tuple(s.manifest_ref for s in physical.sources if s.manifest_ref is not None) != sealed.source_refs:
         raise DataflowError("CORRUPT_ARTIFACT", "Sealed source membership differs")
-    pin = _read_json(store, sealed.code_pin_ref, max_bytes=bounds.max_control_bytes,
-                     media_type=CODE_PIN_MEDIA)
-    expected = {node.occurrence_id for node in (*graph.nodes, *graph.jobs) if node.program_ref is not None}
-    if (pin.get("schema") != CODE_PIN_SCHEMA or pin.get("action_id") != action_id
-            or type(pin.get("programs")) is not dict or set(pin["programs"]) != expected):
-        raise DataflowError("CODE_MISMATCH", "Code-pin manifest membership differs")
-    for node in (*graph.nodes, *graph.jobs):
-        if node.program_ref is None:
-            continue
-        manifest = _read_json(store, node.program_ref, max_bytes=bounds.max_control_bytes,
-                              media_type=PROGRAM_MEDIA)
-        _verify_node_program_manifest(node, manifest, expected_pin=pin['programs'][node.occurrence_id])
-    for ref in (*programs, sealed.identity_bridge_ref, *sealed.source_refs, sealed.constants_ref):
-        if not store.inspect(ref):
-            raise DataflowError("CORRUPT_ARTIFACT", "Sealed artifact is absent")
+    pin = read_json(sealed.code_pin_ref, CODE_PIN_MEDIA)
+    with holding(pin):
+        validate(sealed_material_refs, pin, media_type=CODE_PIN_MEDIA, bounds=bounds)
+        expected = {node.occurrence_id for node in (*graph.nodes, *graph.jobs) if node.program_ref is not None}
+        with holding(expected):
+            if (pin.get("schema") != CODE_PIN_SCHEMA or pin.get("action_id") != action_id
+                    or type(pin.get("programs")) is not dict or set(pin["programs"]) != expected):
+                raise DataflowError("CODE_MISMATCH", "Code-pin manifest membership differs")
+        del expected
+        for node in (*graph.nodes, *graph.jobs):
+            if node.program_ref is None:
+                continue
+            manifest = read_json(node.program_ref, PROGRAM_MEDIA)
+            with holding(manifest):
+                validate(sealed_material_refs, manifest, media_type=node.program_ref.media_type, bounds=bounds)
+                validate(_verify_node_program_manifest, node, manifest,
+                         expected_pin=pin['programs'][node.occurrence_id])
+                if graph.program_loads is not None:
+                    from .loading import facts_from_manifest
+                    actual = facts_from_manifest(node.program_ref, manifest, bounds=bounds)
+                    if actual != graph.program_loads[node.occurrence_id]:
+                        raise DataflowError('CORRUPT_ARTIFACT', 'Graph and manifest loading proof differ')
+            del manifest
+        bridge = read_json(sealed.identity_bridge_ref, BRIDGE_MEDIA)
+        with holding(bridge):
+            validate(sealed_material_refs, bridge, media_type=BRIDGE_MEDIA, bounds=bounds)
+            validate(_verify_history_bridge, bridge, graph, {'plan_id': physical.plan_id})
+        del bridge
+        for ref in (*programs, *sealed.source_refs, sealed.constants_ref):
+            if _read_budget is not None:
+                _read_budget.check()
+            if not store.inspect(ref, **({} if _read_budget is None else {"deadline": _read_budget.deadline})):
+                raise DataflowError("CORRUPT_ARTIFACT", "Sealed artifact is absent")
     return pin
 
 
-def verify_action_programs(action, graph, physical, sealed, *, store, bounds):
+def verify_action_programs(action, graph, physical, sealed, *, store, bounds, loading_bytes, deadline):
     """Verify programs from the journal-authenticated plan. Defer attempt-only code to final ACK proof."""
-    pin = _verify_sealed_membership(sealed, action.action_id, graph, physical, store, bounds)
+    from .program_codec import check_window
+    from .read_budget import SealReadBudget
+    check_window(loading_bytes, deadline)
+    read_budget = SealReadBudget(replace(bounds, max_resident_bytes=min(bounds.max_resident_bytes, loading_bytes)), deadline=deadline)
+    pin = _verify_sealed_membership(sealed, action.action_id, graph, physical, store, bounds, _read_budget=read_budget)
     if action.record['result'] is None:
         from demiflow.execution.contracts.operator_execution import require_execution_contract
         require_execution_contract(graph)
@@ -1248,7 +1508,7 @@ def verify_action_programs(action, graph, physical, sealed, *, store, bounds):
             from demiflow.execution.seal.thread_programs import owner
             live_binding = owner(action)
         program = verify_dataflow_program(node.program_ref, expected_pin=expected, store=store,
-                                          bounds=bounds, live_binding=live_binding)
+                                          bounds=bounds, loading_bytes=loading_bytes, deadline=deadline, live_binding=live_binding)
         if missing_import is None and expected.get('import_policy') != PROJECT_IMPORTS:
             from .business_sources import HISTORY_IMPORTS, business_sources
             # The historical pin above still authenticates the original record.
@@ -1258,6 +1518,8 @@ def verify_action_programs(action, graph, physical, sealed, *, store, bounds):
                 missing_import = next((name for name in sources if name not in expected.get('imports', {})), None)
             except (RecoveryContractError, DataflowError, OSError) as exc:
                 missing_import = str(exc)
+        del program
+        check_window(loading_bytes, deadline)
     return pending, missing_import
 
 
@@ -1300,10 +1562,18 @@ def load_native_execution(run, action_id, *, execution_id):
     return layout, matches[0]
 
 
-def read_execution_constants(ref: "ArtifactRef", *, store: RunArtifactStore, bounds: Bounds) -> dict:
-    value = _read_json(store, ref, max_bytes=min(bounds.max_control_bytes, bounds.max_state_bytes),
-                      media_type=CONSTANTS_MEDIA)
-    _validate_execution_constants(value)
+def read_execution_constants(ref: "ArtifactRef", *, store: RunArtifactStore, bounds: Bounds, loading_bytes=None, deadline=None) -> dict:
+    from .read_budget import SealReadBudget
+    if loading_bytes is not None:
+        from .program_codec import check_window
+        check_window(loading_bytes, deadline)
+        bounds = replace(bounds, max_resident_bytes=min(bounds.max_resident_bytes, loading_bytes))
+    budget = SealReadBudget(bounds, deadline=deadline)
+    value = budget.read_json(store, ref, max_bytes=min(bounds.max_control_bytes, bounds.max_state_bytes),
+                            media_type=CONSTANTS_MEDIA)
+    with budget.holding(value):
+        budget.validate(_validate_execution_constants, value)
+    budget.check()
     return value
 
 
@@ -1329,12 +1599,26 @@ class _VerifiedPrograms(dict):
     """Programs and policy returned from the same authenticated sealed plan."""
     native_limits = None
 
-def load_worker_programs(assignment: WorkerAssignment, *, store: RunArtifactStore, bounds: Bounds, cache=None) -> dict[str, LoadedProgram]:
+def load_worker_programs(assignment: WorkerAssignment, *, store: RunArtifactStore, bounds: Bounds, loading_bytes, deadline, cache=None) -> dict[str, LoadedProgram]:
+    """Load only sealed assignment members within the original fixed window.
+
+    The caller first authenticates the physical binding/grant and retains
+    loading_bytes until the programs and private copies have really exited.
+    The same absolute deadline applies to all reads and reconstruction.
+    """
+    from .program_codec import check_window
+    check_window(loading_bytes, deadline)
+    # The codec owner authenticates the current assignment version and its
+    # typed domain fields. Do not freeze a second version allow-list here:
+    # future closed formats must still prove the same sealed domain equality.
+    from demiflow.execution.contracts.dataflow_codec import validate_dataflow_record
+    validate_dataflow_record(assignment, type_name='WorkerAssignment', bounds=bounds)
     graph, physical, pin = load_sealed_dataflow(assignment.sealed,
-        action_id=assignment.action_id, store=store, bounds=bounds)
-    if physical.chunk_policies and (assignment.schema not in (
-            'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')
-            or dict(assignment.chunk_policies) != dict(physical.chunk_policies)):
+        action_id=assignment.action_id, store=store, bounds=bounds, deadline=deadline)
+    if physical.native_call_schema is not None or assignment.native_call_schema is not None:
+        from demiflow.execution.contracts.dataflow_kinds import require_native_work_identity
+        require_native_work_identity(physical, assignment=assignment)
+    if physical.chunk_policies and dict(assignment.chunk_policies) != dict(physical.chunk_policies):
         raise DataflowError('FENCED', 'Chunk programs lack the original sealed assignment domain')
     from demiflow.execution.contracts.operator_execution import require_execution_contract
     require_execution_contract(graph)
@@ -1345,6 +1629,10 @@ def load_worker_programs(assignment: WorkerAssignment, *, store: RunArtifactStor
     sealed_stages = {stage.stage_id: stage for stage in physical.stages}
     if any(sealed_stages.get(stage.stage_id) != stage for stage in assignment.stages):
         raise DataflowError('CODE_MISMATCH', 'Program assignment stage differs from its sealed physical plan')
+    proof = program_loading_bound(graph, assignment.stages, constants_ref=assignment.sealed.constants_ref, bounds=bounds)
+    if proof is None:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Worker programs have no complete loading proof')
+    check_window(loading_bytes, deadline, required=proof['loading_bytes'])
     if physical.policy.worker_mode == "thread":
         cache = None  # Never mutate sys.path/module namespaces in the hosting process.
     programs = _VerifiedPrograms()
@@ -1352,6 +1640,8 @@ def load_worker_programs(assignment: WorkerAssignment, *, store: RunArtifactStor
     programs.request_policy_refs = {}
     programs.native_limits = physical.policy.native_limits
     shared_cache = {}
+    retained_program_bytes = 0
+    retained_owners = set()
     owned = {occurrence for stage in assignment.stages for occurrence in stage.occurrences}
     if assignment.diagnostics:
         windows = {occ: (stage.kernel_memory_bytes or {}).get(occ)
@@ -1370,9 +1660,16 @@ def load_worker_programs(assignment: WorkerAssignment, *, store: RunArtifactStor
             continue
         programs[node.occurrence_id] = verify_dataflow_program(
             node.program_ref, expected_pin=pin["programs"][node.occurrence_id],
-            store=store, bounds=bounds, cache=cache, shared_cache=shared_cache,
+            store=store, bounds=bounds, loading_bytes=loading_bytes - retained_program_bytes, deadline=deadline, cache=cache, shared_cache=shared_cache,
             live_binding={"run_id": assignment.run_id, "action_id": assignment.action_id,
                           "attempt": assignment.attempt, "fence": assignment.fence})
+        fact = graph.program_loads[node.occurrence_id]
+        owner = fact.shared_owner or node.occurrence_id
+        if owner not in retained_owners:
+            from .loading import program_retained_bound
+            retained_program_bytes += program_retained_bound(fact)
+            retained_owners.add(owner)
+        check_window(loading_bytes, deadline, required=retained_program_bytes)
     if graph.jobs:
         from demiflow.execution.contracts.dataflow import thaw_record_value
         from demiflow.data.plan import CallableSpec
