@@ -42,7 +42,7 @@ def test_failed_initialization_does_not_claim_action(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('reserved', [None, 65536])
-def test_every_begin_path_preserves_one_owned_candidate(tmp_path, reserved):
+def test_transaction_every_begin_path_preserves_one_owned_candidate(tmp_path, reserved):
     with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
         coordinator = _coordinator(store, service, work, checkpoint_storage_bytes=reserved)
         try:
@@ -71,7 +71,7 @@ def test_begin_cannot_reopen_participant_only_execution(tmp_path):
             coordinator.close()
 
 
-def test_empty_final_candidate_uses_original_completed_scope_without_new_capture(tmp_path):
+def test_transaction_empty_final_candidate_uses_original_completed_scope_without_new_capture(tmp_path):
     from demiflow.execution.contracts.dataflow import RecoveryImage, WORK_COMPLETION_MEDIA
     from demiflow.execution.contracts.dataflow_codec import encode_wire, compute_participant_id
     from demiflow.execution.contracts.recovery_contract import identity
@@ -113,7 +113,7 @@ def test_empty_final_candidate_uses_original_completed_scope_without_new_capture
 
 
 @pytest.mark.parametrize('failure', ['incomplete', 'charged', 'lost_reply'])
-def test_final_root_requires_complete_retain_receipt_before_prepare_record(tmp_path, monkeypatch, failure):
+def test_transaction_final_root_requires_complete_retain_receipt_before_prepare_record(tmp_path, monkeypatch, failure):
     with saved_boundary(tmp_path, rows=({'value': 4},)) as (
             coordinator, registration, captured, saved, value, store, service):
         coordinator.observe_captured(captured)
@@ -146,7 +146,7 @@ def test_final_root_requires_complete_retain_receipt_before_prepare_record(tmp_p
         coordinator.abort_pending(registration.request, reason='retention was not confirmed')
 
 
-def test_completion_reference_counts_towards_candidate_metadata_limit(tmp_path, monkeypatch):
+def test_transaction_completion_reference_counts_towards_candidate_metadata_limit(tmp_path, monkeypatch):
     with saved_boundary(tmp_path) as (coordinator, _, _, _, value, _, _):
         value = replace(value, schema='demiflow.dataflow_cut_contribution.v4', local_boundary_ref=None)
         monkeypatch.setattr(checkpoint, '_MAX_CONTRIBUTION_REFS', 1)
@@ -155,7 +155,7 @@ def test_completion_reference_counts_towards_candidate_metadata_limit(tmp_path, 
             coordinator._validate_contribution_bounds(replace(value, completion_ref=value.sinks[SINK_ID]))
 
 
-def test_contribution_control_budget_is_checked_before_digest_or_retention(tmp_path, monkeypatch):
+def test_transaction_contribution_control_budget_is_checked_before_digest_or_retention(tmp_path, monkeypatch):
     with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
         coordinator = _coordinator(store, service, work, checkpoint_storage_bytes=65536)
         physical = coordinator._physical
@@ -180,7 +180,7 @@ def test_contribution_control_budget_is_checked_before_digest_or_retention(tmp_p
 
 @pytest.mark.parametrize('failure', ['before_release', 'lost_reply', 'unconfirmed_reply'])
 @pytest.mark.parametrize('method', ['abort', 'close'])
-def test_candidate_root_cleanup_continues_and_retries_only_unknown_roots(tmp_path, monkeypatch, failure, method):
+def test_transaction_candidate_root_cleanup_continues_and_retries_only_unknown_roots(tmp_path, monkeypatch, failure, method):
     with saved_boundary(tmp_path, rows=({'value': 4},)) as (
             coordinator, registration, captured, saved, value, store, service):
         coordinator.observe_captured(captured)
@@ -275,7 +275,7 @@ def test_corrupt_latest_checkpoint_is_not_reported_as_absent(tmp_path):
 
 
 @pytest.mark.parametrize('retired_queue', [None, {}, {'pending': ['original-unknown-effect']}])
-def test_history_rejects_retired_queue_without_erasing_original_carrier(tmp_path, retired_queue):
+def test_transaction_history_rejects_retired_queue_without_erasing_original_carrier(tmp_path, retired_queue):
     import copy
     import json
     from demiflow.execution.contracts.dataflow import RecoveryImage
@@ -309,7 +309,7 @@ def test_history_rejects_retired_queue_without_erasing_original_carrier(tmp_path
         assert carrier == original
 
 
-def test_latest_current_image_reads_only_its_original_acked_carrier(tmp_path, monkeypatch):
+def test_transaction_latest_current_image_reads_only_its_original_acked_carrier(tmp_path, monkeypatch):
     from demiflow.execution.journal.run_reader import _ReadonlyJournal
     with saved_boundary(tmp_path) as (coordinator, registration, captured, saved, value, store, service):
         coordinator.observe_captured(captured)
@@ -427,7 +427,7 @@ def test_chunk_model_membership_uses_original_work_stage(tmp_path):
 
 
 @pytest.mark.parametrize('failure', ['completion', 'register_reply'])
-def test_failed_begin_closes_original_storage_and_stops_same_attempt_retry(tmp_path, monkeypatch, failure):
+def test_transaction_failed_begin_closes_original_storage_and_stops_same_attempt_retry(tmp_path, monkeypatch, failure):
     with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
         coordinator = _coordinator(store, service, work, checkpoint_storage_bytes=65536)
         original = service._journal.register_checkpoint_storage
@@ -543,7 +543,7 @@ def test_durable_frontier_callback_carries_only_frozen_original_work_identity(tm
 
 
 @pytest.mark.parametrize('invalid', [None, 'completed_assignment', 'foreign_attempt', 'wrong_work_key'])
-def test_local_capture_uses_completed_evidence_owner_without_current_assignment(tmp_path, invalid):
+def test_transaction_local_capture_uses_completed_evidence_owner_without_current_assignment(tmp_path, invalid):
     from demiflow.execution.contracts.dataflow_codec import compute_participant_id, compute_whole_work_id
     from test_work_completion_contract import completion
     with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
@@ -588,7 +588,7 @@ def test_local_capture_uses_completed_evidence_owner_without_current_assignment(
             coordinator.close()
 
 
-def test_repeated_registration_finishes_interrupted_completion_adoption(tmp_path, monkeypatch):
+def test_transaction_repeated_registration_finishes_interrupted_completion_adoption(tmp_path, monkeypatch):
     from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA, CutContribution
     from demiflow.execution.contracts.dataflow_codec import encode_wire, compute_participant_id
     from test_work_completion_contract import completion
@@ -686,7 +686,7 @@ def test_driver_completed_store_requires_exact_registered_inline_completion(faul
         assert not pending.contributions and not pending.captured_events and not pending.driver_completed
 
 
-def test_prepared_carrier_root_projection_preserves_material_and_evidence_roles(tmp_path):
+def test_transaction_prepared_carrier_root_projection_preserves_material_and_evidence_roles(tmp_path):
     import json
     from dataclasses import asdict
     from demiflow.execution.contracts.dataflow import RecoveryImage
@@ -1273,7 +1273,7 @@ def test_real_whole_completion_proof_keeps_original_terminal_output_through_fina
     (1 << 20, True, 'finite', 'missing_close_proof'),
     (1 << 20, True, 'finite', 'retirement_reply_lost'),
 ])
-def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(
+def test_transaction_native_whole_v2_completion_uses_original_p_ack_and_recovery(
         tmp_path, monkeypatch, storage_bytes, register, residency_kind, handoff):
     """Actual 13/14/15 candidate custody and original ACK, without a live capture."""
     from demiflow.execution.contracts import local_boundary as local

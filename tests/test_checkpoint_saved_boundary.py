@@ -81,7 +81,7 @@ def saved_boundary(tmp_path, *, rows=(), legacy_manifest=False, storage_bytes=1 
             coordinator.close()
 
 
-def test_saved_boundary_uses_original_lease_and_fixed_digest_before_contribution(tmp_path):
+def test_transaction_saved_boundary_uses_original_lease_and_fixed_digest_before_contribution(tmp_path):
     with saved_boundary(tmp_path) as (coordinator, registration, captured, saved, value, _, _):
         with pytest.raises(DataflowError, match='authenticated saved capture'):
             coordinator.contribute(value)
@@ -103,7 +103,7 @@ def test_saved_boundary_uses_original_lease_and_fixed_digest_before_contribution
 
 
 @pytest.mark.parametrize('rows', [(), ({'value': 4}, {'value': 5})])
-def test_original_ack_and_recovery_recheck_saved_boundary_and_terminal_manifest(tmp_path, rows):
+def test_transaction_original_ack_and_recovery_recheck_saved_boundary_and_terminal_manifest(tmp_path, rows):
     with saved_boundary(tmp_path, rows=rows) as (coordinator, registration, captured, saved, value, store, service):
         coordinator.observe_captured(captured)
         coordinator.contribute_saved(registration.capture_id, value, event=saved)
@@ -127,7 +127,7 @@ def test_original_ack_and_recovery_recheck_saved_boundary_and_terminal_manifest(
 
 
 @pytest.mark.parametrize('kind', ['captured', 'completed'])
-def test_active_checkpoint_rejects_legacy_manifest_without_original_work_identity(tmp_path, kind):
+def test_transaction_active_checkpoint_rejects_legacy_manifest_without_original_work_identity(tmp_path, kind):
     from demiflow.execution.outputs.checkpoint_evidence import completed_terminal_evidence
     from test_work_completion_contract import completion
     with saved_boundary(tmp_path, rows=({'value': 4},), legacy_manifest=True) as (
@@ -154,7 +154,7 @@ def test_active_checkpoint_rejects_legacy_manifest_without_original_work_identit
         coordinator.abort_pending(registration.request, reason='legacy output rejected')
 
 
-def test_actual_natural_completion_can_finish_unused_capture_but_not_replace_fixed_boundary(tmp_path):
+def test_transaction_actual_natural_completion_can_finish_unused_capture_but_not_replace_fixed_boundary(tmp_path):
     from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
     from test_work_completion_contract import completion
     with saved_boundary(tmp_path) as (coordinator, registration, captured, _, value, store, service):

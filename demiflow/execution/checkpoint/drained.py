@@ -279,7 +279,7 @@ def validate_outputs(coordinator, cut, completions, outputs, *, store, confirmed
         validate_satisfaction(coordinator, value)
         from .satisfaction import all_facts
         facts = all_facts(value)
-        if facts and all(f['kind'] == 'local_limit' for f in facts):
+        if facts and all(f['kind'] in ('local_limit', 'downstream_satisfied') for f in facts):
             continue  # Original work completion, never a whole-action take.
         from demiflow.execution.contracts.terminal_prefix import terminal_satisfaction_digest
         matches = [prefix for prefix in prefixes if (

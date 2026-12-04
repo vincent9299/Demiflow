@@ -93,8 +93,14 @@ def _validate_fact(coordinator, completion, facts, *, prefix):
             coordinator._action.action_id, coordinator._physical.plan_id, coordinator._physical.plan_revision):
         raise DataflowError('FENCED', 'Work satisfaction belongs to another sealed action')
     graph = coordinator._boundary_graph(retained=completion)
-    node = next((n for n in graph.nodes if n.occurrence_id == facts['occurrence_id']), None)
-    if facts['kind'] == 'action_take':
+    downstream = facts['kind'] == 'downstream_satisfied'
+    node = None if downstream else next((n for n in graph.nodes if n.occurrence_id == facts['occurrence_id']), None)
+    if downstream:
+        from .downstream_satisfaction import validate as validate_downstream
+        if prefix is not None:
+            raise DataflowError('FENCED', 'Downstream demand cannot authorize a whole-action prefix')
+        validate_downstream(coordinator, completion, facts, graph)
+    elif facts['kind'] == 'action_take':
         declaration = coordinator._action.declaration
         if (node is None or node.kind != 'terminal' or node.occurrence_id not in graph.terminals
                 or declaration.get('kind') != 'take'
@@ -115,16 +121,15 @@ def _validate_fact(coordinator, completion, facts, *, prefix):
         if expanded == reachable:
             break
         reachable = expanded
-    if facts['occurrence_id'] not in reachable:
+    if not downstream and facts['occurrence_id'] not in reachable:
         raise DataflowError('FENCED', 'Work satisfaction names an unrelated graph branch')
     if 'satisfied_ports' in facts:
         expected = {(edge.consumer, edge.input_port) for edge in graph.edges if edge.consumer == facts['occurrence_id']}
         actual = {(port['occurrence_id'], port['input_port']) for port in facts['satisfied_ports']}
         if actual != expected:
             raise DataflowError('FENCED', 'Satisfaction changed the sealed logical input ports')
-        entries = (*facts['boundary_frontier']['inputs'], *facts['boundary_frontier']['pending_inputs'])
-    else:
-        entries = facts['consumption_frontier']
+    entries = ((*facts['boundary_frontier']['inputs'], *facts['boundary_frontier']['pending_inputs'])
+               if 'boundary_frontier' in facts else facts['consumption_frontier'])
     for entry in entries:
         port, stream = entry['port'], entry['stream']
         if port['occurrence_id'] not in stage.occurrences:
@@ -150,3 +155,12 @@ def _validate_fact(coordinator, completion, facts, *, prefix):
                      and edge.input_port == port['input_port'] for edge in graph.edges):
             raise DataflowError('FENCED', 'Work satisfaction changed the sealed input port')
     return facts
+
+
+def satisfied_source_splits(completion):
+    """Project explicit directed source stops; do not manufacture source EOF."""
+    return frozenset(entry['stream']['split_id']
+        for fact in all_facts(completion) if fact['kind'] == 'downstream_satisfied'
+        for role in ('inputs', 'pending_inputs')
+        for entry in fact['boundary_frontier'][role]
+        if entry['stream']['kind'] == 'source' and entry['port'] in fact['affected_inputs'])

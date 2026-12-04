@@ -35,8 +35,10 @@ class _Loopback:
 
 
 @contextmanager
-def _bound_worker(tmp_path, *, partitions=('partition-1',), configure=None, occurrence='occurrence'):
-    with store_fixture(tmp_path) as (run, root, port):
+def _bound_worker(tmp_path, *, partitions=('partition-1',), configure=None, occurrence='occurrence',
+                  ceiling=4 * 1024**2):
+    from test_module_13_p_fixture_support import transaction_seal_scope
+    with transaction_seal_scope(), store_fixture(tmp_path, ceiling=ceiling) as (run, root, port):
         service = DriverJournalService(port._action, store=root, bounds=root._bounds)
         if configure is not None:
             configure(service)

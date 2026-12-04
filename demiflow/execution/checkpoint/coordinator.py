@@ -723,7 +723,7 @@ class DataflowCheckpointCoordinator:
             value = self._read_boundary_completion(contribution)
             if (value.run_id, value.attempt, value.fence) != origin:
                 raise DataflowError('FENCED', 'Source completion differs from its original cut authority')
-            if value.schema not in ('demiflow.work_completion.v3', 'demiflow.work_completion.v4'):
+            if value.schema not in ('demiflow.work_completion.v3', 'demiflow.work_completion.v4', 'demiflow.work_completion.v5'):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Original completion has no source window usage proof')
             return value.source_window_usage
         from demiflow.execution.storage.reading import read_json_artifact
@@ -787,7 +787,7 @@ class DataflowCheckpointCoordinator:
             elif completed is not None and work_id in completed:
                 _, value, request = completed[work_id]
                 self._validate_completion_owner(request, value)
-                if value.schema not in ('demiflow.work_completion.v3', 'demiflow.work_completion.v4'):
+                if value.schema not in ('demiflow.work_completion.v3', 'demiflow.work_completion.v4', 'demiflow.work_completion.v5'):
                     raise DataflowError('INCOMPATIBLE_HISTORY', 'Original completion has no source stop-use proof')
                 usage = value.source_window_usage
             else:
@@ -2605,13 +2605,21 @@ class DataflowCheckpointCoordinator:
             raise DataflowError('FENCED', 'Completion differs from its frozen work and original run authority')
         from .satisfaction import validate as validate_satisfaction
         validate_satisfaction(self, value, require=True)
+        from .satisfaction import all_facts
+        for fact in all_facts(value):
+            if fact['kind'] == 'downstream_satisfied':
+                from .downstream_satisfaction import validate as validate_downstream
+                validate_downstream(self, value, fact, self._boundary_graph(retained=value), cut=request)
+        from .satisfaction import satisfied_source_splits
+        directed_stops = satisfied_source_splits(value)
         deferred_terminal = (request.schema == 'demiflow.dataflow_cut_request.v5'
-            and value.schema in ('demiflow.work_completion.v3', 'demiflow.work_completion.v4')
+            and value.schema in ('demiflow.work_completion.v3', 'demiflow.work_completion.v4', 'demiflow.work_completion.v5')
             and value.completion_reason == 'terminal_satisfied' and value.terminal_stop_digest is not None)
         if request.final and not deferred_terminal and any(
-                not cursor.end_of_input and cursor.split_id not in self._operator_complete for cursor in value.sources):
+                not cursor.end_of_input and cursor.split_id not in self._operator_complete
+                and cursor.split_id not in directed_stops for cursor in value.sources):
             raise DataflowError('INVALID_CONTRACT', 'Final work completion lacks source or downstream completion proof')
-        if (value.schema in ('demiflow.work_completion.v3', 'demiflow.work_completion.v4') and value.source_window_usage
+        if (value.schema in ('demiflow.work_completion.v3', 'demiflow.work_completion.v4', 'demiflow.work_completion.v5') and value.source_window_usage
                 and not work.source_split_ids):
             raise DataflowError('FENCED', 'Source usage belongs to a completed work with no source splits')
         # A non-final terminal_satisfied prefix is admitted only by the trusted
@@ -2649,7 +2657,7 @@ class DataflowCheckpointCoordinator:
             if contribution is not None and contribution.completion_ref != completion_ref:
                 raise DataflowError('INVALID_CONTRACT', 'Whole work completion changed while its cut was adopting it')
             if contribution is None:
-                complete_boundary = value.schema in ('demiflow.work_completion.v2', 'demiflow.work_completion.v3', 'demiflow.work_completion.v4')
+                complete_boundary = value.schema in ('demiflow.work_completion.v2', 'demiflow.work_completion.v3', 'demiflow.work_completion.v4', 'demiflow.work_completion.v5')
                 local_ref = None
                 if complete_boundary:
                     from demiflow.execution.exchange.local_capture import bind_completed_boundary
@@ -2897,9 +2905,13 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError("INVALID_CONTRACT", "final cut lacks actual contributions from every stage")
             if request.final:
                 for contribution in contributions:
+                    from .satisfaction import satisfied_source_splits
+                    directed_stops = (satisfied_source_splits(self._read_boundary_completion(contribution))
+                                      if contribution.completion_ref is not None else ())
                     for cursor in contribution.sources:
                         if (not cursor.end_of_input and cursor.split_id not in self._operator_complete
-                                and cursor.split_id not in terminal_splits and cursor.split_id in {s.split_id for s in self._physical.splits}):
+                                and cursor.split_id not in terminal_splits and cursor.split_id not in directed_stops
+                                and cursor.split_id in {s.split_id for s in self._physical.splits}):
                             raise DataflowError("INVALID_CONTRACT",
                                                 "final cut committed without full source EOI")
             self._verify_model_bindings(model_bindings, contributions, work_specs=request.work_specs)
@@ -2994,6 +3006,11 @@ class DataflowCheckpointCoordinator:
                         drained_outputs=pending.drained_outputs)
                         if chunk_cut else self._project_whole_image(context.commit_id, request, contributions,
                             source_vector, confirmed, model_bindings, pending.residency, store=publication_store))
+                    from .downstream_satisfaction import image_material
+                    from dataclasses import replace
+                    r4_roots = image_material(self, image, require_roots=False)
+                    if r4_roots:
+                        image = replace(image, material_roots=tuple(set(image.material_roots) | set(r4_roots)))
                     self._validate_whole_residency(image, pending.residency, recovering=False)
                     self._verify_whole_material(image)
                     # Already completed members own no live Worker capture
@@ -3309,6 +3326,8 @@ class DataflowCheckpointCoordinator:
                     != (c.sources, c.operator_states, c.buffers, c.effects, c.sinks)
                     or not matches_completion_lane(value, c)):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Whole completion differs from its ACKed work origin')
+        from .downstream_satisfaction import image_material
+        image_material(self, image, require_roots=True)
 
     def _validate_whole_residency(self, image, residency, *, recovering):
         from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA
@@ -3319,6 +3338,9 @@ class DataflowCheckpointCoordinator:
             if image.cut.final:
                 from .drained import satisfied_domains
                 satisfied = satisfied_domains(self, image.cut, image.drained_outputs)
+                from .downstream_satisfaction import satisfied_domains as directed_domains
+                if set(image.chunk_frontiers) - satisfied:
+                    satisfied = satisfied | directed_domains(self, image)
                 splits = {split for domain in satisfied
                           for split in self._physical.chunk_policies[domain].source_split_ids}
                 if (any(not value.finished and domain not in satisfied

@@ -914,8 +914,17 @@ def test_private_task_loads_large_program_with_small_checkpoint(env, opaque):
     assert node.kernel.configuration.get("task_load_bytes") == (payload.size_bytes if opaque else None)
     program = seal.verify_dataflow_program(node.program_ref, expected_pin=manifest["code_identity"],
                                            store=env.store, bounds=bounds, loading_bytes=bounds.max_resident_bytes, deadline=time.monotonic()+bounds.timeout_ms/1000)
-    kernel = OperatorKernel(node.kernel, services=services(programs={key: program}, bounds=bounds),
-                            partition_id="p0")
+    runtime = services(programs={key: program}, bounds=bounds)
+    from demiflow.execution.contracts.dataflow import PartitionWork
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+    # This program/snapshot component has one original work. Keep its real
+    # identity and epoch throughout all three calls and the saved snapshots.
+    runtime.work = PartitionWork('demiflow.partition_work.v1',
+        compute_whole_work_id(env.action.action_id, 0, 'program-stage', 'p0'),
+        'program-stage', 'p0', (), ())
+    runtime.assignment_epoch = 1
+    runtime.assignment.action_id = env.action.action_id
+    kernel = OperatorKernel(node.kernel, services=runtime, partition_id="p0")
     observed = []
     try:
         kernel.start()
