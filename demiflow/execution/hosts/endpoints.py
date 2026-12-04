@@ -830,6 +830,9 @@ class _EndpointBase:
         self._provider.confirm_running_observation(self._scope_id, self._allocation_id,
                                                    self._boot_id, observed or {})
         _startup_remaining(deadline)
+        # This is the exact admitted assignment sent to the Worker. Expose
+        # it to03/07 only after the actual activation/observation succeeds.
+        self._assignment = assignment
         self._activated = True
 
     def _running_allocation(self, assignment):
