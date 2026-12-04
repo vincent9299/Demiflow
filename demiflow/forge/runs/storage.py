@@ -148,17 +148,14 @@ def remove_attempt_work(work, *, deadline):
     work = no_symlinks(Path(work).absolute())
     check(deadline)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    lookup = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    parts = work.parent.parts[1:]
-    parent = os.open('/', lookup if parts else flags)
+    parent = os.open('/', flags)
     try:
         # Every component is resolved from its already-held parent. A replaced
         # ancestor cannot redirect this cleanup into a foreign work directory.
-        # Ancestors are only looked up (O_PATH): a sandbox may grant no directory read on them.
-        for index, part in enumerate(parts):
+        for part in work.parent.parts[1:]:
             check(deadline)
             previous = parent
-            parent = os.open(part, flags if index == len(parts) - 1 else lookup, dir_fd=previous)
+            parent = os.open(part, flags, dir_fd=previous)
             os.close(previous)
     except FileNotFoundError:
         os.close(parent)

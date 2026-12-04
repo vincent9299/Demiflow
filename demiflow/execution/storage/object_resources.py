@@ -144,12 +144,11 @@ def verify_object(fact, *, root, resource, store, maximum):
         raise RecoveryContractError('Object reference escapes its owner')
     if type(size) is not int or not 0 <= size <= maximum:
         raise RecoveryContractError('Object descriptor exceeds byte ceiling')
-    # Held directory descriptors prevent parent substitution into symlinks. They are only looked up (O_PATH):
-    # a sandbox may let the object be read while / and other ancestors grant no directory read.
-    parent = os.open('/', os.O_PATH | os.O_DIRECTORY)
+    # Held directory descriptors prevent parent substitution into symlinks.
+    parent = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
     try:
         for part in expected.parts[1:-1]:
-            child = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             os.close(parent)
             parent = child
         descriptor = os.open(expected.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)

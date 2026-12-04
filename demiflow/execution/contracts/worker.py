@@ -31,11 +31,11 @@ _TRANSITIONS = {
 
 MESSAGE_KINDS = frozenset({
     "Register", "VerifyArtifactAndCapabilities", "Restore", "Ready", "Activate",
-    "Assign", "Quiesce", "Drain", "Cancel", "Heartbeat",
+    "Assign", "CheckpointRequest", "Quiesce", "Drain", "Cancel", "Heartbeat",
 })
 COORD_COMMANDS = frozenset({
     "VerifyArtifactAndCapabilities", "Restore", "Activate", "Assign",
-    "Quiesce", "Drain", "Cancel",
+    "CheckpointRequest", "Quiesce", "Drain", "Cancel",
 })
 
 _ASSIGNMENT_KEYS = frozenset({
@@ -145,6 +145,7 @@ _PAYLOAD_KEYS = {
     "Ready": {"boot_id", "assignment_id"},
     "Activate": {"grant_ref", "controller_epoch", "operation_id"},
     "Assign": {"assignment"},
+    "CheckpointRequest": {"checkpoint_id", "epoch", "cut", "topology_revision", "deadline_ms"},
     "Quiesce": {"deadline_ms", "reason"},
     "Drain": {"deadline_ms", "reason"},
     "Cancel": {"operation_id", "reason", "deadline_ms"},
@@ -214,6 +215,17 @@ def validate_payload(kind, payload):
             raise ProtocolError("INVALID_SPEC", "controller_epoch must be nonnegative")
     elif kind == "Assign":
         validate_assignment(payload["assignment"])
+    elif kind == "CheckpointRequest":
+        identifier(payload["checkpoint_id"])
+        for name in ("epoch", "topology_revision", "deadline_ms"):
+            if type(payload[name]) is not int or payload[name] < 0:
+                raise ProtocolError("INVALID_SPEC", name + " must be a nonnegative int")
+        cut = payload["cut"]
+        if type(cut) is not dict or not {"producer_sequence_bound"} <= set(cut) \
+                or set(cut) - {"producer_sequence_bound", "source_progress_ref"}:
+            raise ProtocolError("INVALID_SPEC", "checkpoint cut is unsupported")
+        if type(cut["producer_sequence_bound"]) is not int or cut["producer_sequence_bound"] < 0:
+            raise ProtocolError("INVALID_SPEC", "producer_sequence_bound must be nonnegative")
     elif kind in ("Quiesce", "Drain"):
         if type(payload["deadline_ms"]) is not int or payload["deadline_ms"] <= 0:
             raise ProtocolError("INVALID_SPEC", "deadline_ms must be positive")

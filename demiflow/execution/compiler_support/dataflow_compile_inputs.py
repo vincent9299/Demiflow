@@ -142,22 +142,28 @@ class CompileInputs:
         object.__setattr__(self, 'node_groups', MappingProxyType(groups))
 
 
-def compile_inputs(request, *, control_declarations=None, control_replay=None, node_groups=None) -> CompileInputs:
+def compile_inputs(request, *, report_bindings=None, control_declarations=None, control_replay=None, node_groups=None) -> CompileInputs:
     """Combine frozen execution defaults with the driver's control declarations.
 
     Control mappings are copied and frozen. The caller supplies the run table
     and any original topology replay; this helper does not allocate or commit IDs.
+    report_bindings is the original action's read-only identity view. None means
+    no report binding and never consults an ambient execution context.
     """
-    from demiflow.execution.pipeline.checked import current
-    context = current()
     execution = request.execution
+    from demiflow.planning.dataflow_policy import DEFAULT_LIMITS
+    limits = execution.limits if execution.limits is not None else DEFAULT_LIMITS
+    batch_limit = limits.get('batch_rows', DEFAULT_LIMITS['batch_rows'])
+    aggregate_rows = min(batch_limit, execution.block_size or batch_limit,
+                         execution.batch_rows or batch_limit)
     return CompileInputs(
         defaults=CompileDefaults(batch_rows=execution.batch_rows,
                                  block_size=execution.block_size,
                                  partitions=execution.partitions),
-        report=ReportBindings(context) if context is not None else None,
+        report=report_bindings,
         explicit_limits=execution.explicit_limits,
         control_declarations={} if control_declarations is None else control_declarations,
         control_replay=control_replay,
         node_groups={} if node_groups is None else node_groups,
+        aggregate_batch_rows=aggregate_rows,
     )

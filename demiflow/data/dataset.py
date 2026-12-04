@@ -351,18 +351,15 @@ class Dataset:
         chosen from the complete plan. Resource-only backend options remain
         supported; retired Ray Data compute/pool controls are rejected.
 
-        execution is 'inline' (the default) or 'thread', nothing else:
         execution='thread' moves synchronous calls to a stage-owned bounded
-        thread pool. callable_scope is 'stage' (the default) or 'worker'. With
-        callable_scope='stage' the node shares one callable and its explicit
-        arguments, which must be thread-safe under execution='thread'. With
-        callable_scope='worker', fn must be a callable class: each logical
-        worker lazily constructs its own instance using fn_constructor_args/
-        kwargs. concurrency defaults to 1, queue_depth to concurrency and catch
-        to (). Constructors and astart/astop/aclose hooks run on the event loop;
-        thread affinity is not guaranteed. Hooks must be nonblocking, and thread
-        calls must have their own I/O deadlines. Cancellation drains calls
-        before cleanup; threads cannot be killed.
+        thread pool. concurrency defaults to 1, queue_depth to concurrency,
+        catch to (), and callable_scope to 'stage'. Stage-scoped callables and
+        explicit arguments are shared and must be thread-safe. 'worker' requires
+        a callable class: each logical worker lazily constructs its own instance
+        using fn_constructor_args/kwargs. Constructors and astart/astop/aclose
+        hooks run on the event loop; thread affinity is not guaranteed. Hooks
+        must be nonblocking, and thread calls must have their own I/O deadlines.
+        Cancellation drains calls before cleanup; threads cannot be killed.
 
         Concurrent output is unordered. catch only accepts Exception subclasses;
         listed row errors are dropped and counted, other errors stop the stream.

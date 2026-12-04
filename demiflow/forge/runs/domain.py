@@ -34,26 +34,13 @@ MANAGEMENT_RESERVE = 512 * MiB
 SEALED_BYTES = 192 * MiB
 
 
-def _domain_file(path, name):
-    """Open a lock in the host Forge domain, saying so when this process cannot write it (a session sandbox)."""
-    try:
-        no_symlinks(path)
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fsync_directory(path.parent)
-        return os.open(path / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    except PermissionError as exc:
-        raise ForgeError(
-            f"Managed runs use the host Forge domain {path}, which this process cannot write. Inside a development "
-            "session, try a Flow directly (its test with demiflow.forge.testing.bind, or python) and leave managed "
-            "runs (forge run prepare/start) to the Workbench or a terminal outside the session",
-            code="operation_rejected",
-        ) from exc
-
-
 @contextmanager
 def lock(path=None):
     path = host_partition.location() if path is None else Path(path)
-    fd = _domain_file(path, "admission.lock")
+    no_symlinks(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fsync_directory(path.parent)
+    fd = os.open(path / "admission.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -70,7 +57,11 @@ def lock(path=None):
 def preparation_lock():
     """One bounded inspector/seal operation per participating deployment."""
     path = host_partition.location()
-    fd = _domain_file(path, "preparation.lock")
+    no_symlinks(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(
+        path / "preparation.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600
+    )
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -614,14 +605,11 @@ class _HistoryScan:
         path = Path(path).absolute()
         if ".." in path.parts or len(os.fsencode(path)) > 4096:
             raise ForgeError("Historical root path exceeds budget")
-        # Ancestors are only looked up (O_PATH): a sandbox may grant no directory read on / or other parents.
-        parts = path.parts[1:]
-        lookup, use = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        fd = os.open("/", lookup if parts else use)
+        fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            for index, name in enumerate(parts):
+            for name in path.parts[1:]:
                 self.check()
-                child = os.open(name, use if index == len(parts) - 1 else lookup, dir_fd=fd)
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
                 os.close(fd)
                 fd = child
             return fd

@@ -34,9 +34,8 @@ def local_path(uri):
 @contextmanager
 def open_regular_file(path):
     # Traverse by descriptor so a staged symlink or renamed ancestor cannot
-    # redirect an input into credentials or another project's file. Ancestors are
-    # only looked up (O_PATH): a sandbox may grant no directory read on them.
-    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    # redirect an input into credentials or another project's file.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     parent = os.open('/', flags)
     try:
         for component in path.parts[1:-1]:

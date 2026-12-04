@@ -1487,15 +1487,11 @@ class _StorageObservation:
             if self._watch_fd < 0:
                 self._watch_fd = None
                 raise RunReadError('Storage namespace observation is unavailable')
-            # Ancestors are only looked up (O_PATH): a sandbox may grant no directory read on / or other parents.
-            parts = path.parts[1:]
-            lookup = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-            use = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-            parent = os.open('/', lookup if parts else use)
+            parent = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
             self._fds.append(parent)
-            for index, part in enumerate(parts):
+            for part in path.parts[1:]:
                 self._watch(parent, part)
-                child = os.open(part, use if index == len(parts) - 1 else lookup, dir_fd=parent)
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
                 self._fds.append(child)
                 info = os.fstat(child)
                 self._chain.append((parent, part, (info.st_dev, info.st_ino)))

@@ -56,9 +56,8 @@ def _relative_member(value):
 
 
 def _member_chunks(path):
-    # Anchor every directory descriptor before opening the next component. Directories are only looked up
-    # (O_PATH): a sandbox may let the file be read while / and other ancestors grant no directory read.
-    flags = os.O_PATH | os.O_NOFOLLOW | os.O_DIRECTORY
+    # Anchor every directory descriptor before opening the next component.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
     fd = os.open(path.anchor, flags)
     try:
         for component in path.parts[1:-1]:
