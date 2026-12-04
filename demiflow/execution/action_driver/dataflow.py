@@ -236,6 +236,8 @@ class DataflowExecution:
         self._phase_work_assignments = {}
         self._phase_capture_cohort = ()
         self._work_restore_refs = {}
+        self._restore_indexes = {}
+        self._work_satisfactions = {}
         self._restored_window_frontiers = {}
         self._started_works = set()
         self._pending_completions = {}
@@ -669,6 +671,7 @@ class DataflowExecution:
             lease=lease, sealed=self._sealed, stages=(stage,), inputs=inputs, outputs=outputs,
             source_splits=splits, restore_refs=restore_refs, bounds=self._bounds,
             native_call_schema=self._physical.native_call_schema,
+            restore_index=self._physical_restore_binding(),
             native_limits=self._native_limits,
             exchange_shared_min_bytes=self.services.exchange_shared_min_bytes)
 
@@ -709,6 +712,10 @@ class DataflowExecution:
             return contribution
         raise DataflowError('CORRUPT_ARTIFACT', 'Parked work lacks its original phase and snapshot evidence')
 
+    def _physical_restore_binding(self):
+        from .restore_index import prepare
+        return prepare(self)
+
     def _prepare_launch(self, lease: WorkerLease, stage, *, deadline_ms) -> WorkerLease:
         deadline = _startup_deadline(deadline_ms)
         grant_bytes = self._scheduler.grants.get(lease.allocation_id)
@@ -741,15 +748,36 @@ class DataflowExecution:
         view = endpoint.execution_view()
         if view.lease != lease:
             raise DataflowError('FENCED', 'Activation differs from the original endpoint lease')
-        if view.activated:
-            return
         assignment = view.assignment
         journal = self._services.journal_service
+        if view.activated:
+            if assignment.restore_index is not None:
+                from .restore_index import retire_loading
+                if retire_loading(self, lease, assignment.restore_index):
+                    journal.register_worker(lease, stage.occurrences, business_enabled=False)
+            self._active_worker_allocations.add(lease.allocation_id)
+            self._peak_active_workers = max(self._peak_active_workers, len(self._active_worker_allocations))
+            endpoint.transport_endpoint(deadline_ms=_startup_remaining(deadline))
+            _startup_remaining(deadline)
+            return
         journal.register_worker(lease, stage.occurrences, business_enabled=False, program_loading=True)
         try:
+            if assignment.restore_index is not None:
+                from .restore_index import bind_loading
+                bind_loading(self, lease, assignment.restore_index)
             endpoint.validate_execution_view(view)
             endpoint.activate(assignment, deadline_ms=_startup_remaining(deadline))
-        finally:
+            if assignment.restore_index is not None:
+                # 08 verifies the original 09 Restored digest before returning.
+                from .restore_index import retire_loading
+                retire_loading(self, lease, assignment.restore_index)
+        except BaseException:
+            # Unknown index installation keeps its narrow IO purpose and
+            # material roots alive through physical cleanup.
+            if assignment.restore_index is None:
+                journal.register_worker(lease, stage.occurrences, business_enabled=False)
+            raise
+        else:
             journal.register_worker(lease, stage.occurrences, business_enabled=False)
         # A successful activation receipt means the original leased worker is
         # resident. EOI is not an exit; only confirmed retirement removes it.
@@ -899,21 +927,10 @@ class DataflowExecution:
         sender.bind_transport(producer, receiver, shared_allowed=shared,
             routes=tuple(routes), deadline_ms=_startup_remaining(deadline))
 
-    def _dispatch_work(self, lease, stage, work, *, chunk_frontiers=None, startup_deadline=None):
-        """Freeze the original recovery input, then authorize one logical work."""
+    def _prepare_work_restore(self, work, stage, *, refresh=False):
         from ..contracts.dataflow_codec import encode_wire
-
-        endpoint = self._endpoints[lease.allocation_id]
-        journal = self._services.journal_service
-        residency = getattr(self, '_control_residency', None)
-        if residency is not None:
-            # Same immutable work references enter three original driver maps.
-            # Reserve before their dictionaries/identity tuples are constructed.
-            residency.reserve_retained((work, lease.allocation_id, lease.boot_id, 2**63 - 1), copies=3)
-        if residency is None:
-            raise DataflowError('FENCED', 'Work dispatch lost its original control reservation')
-        residency.reserve_completion(work, lease, graph=self._graph, physical=self._physical, stage=stage)
-        if work.work_id not in self._work_restore_refs:
+        residency = self._control_residency
+        if refresh or work.work_id not in self._work_restore_refs:
             image = self._restore_image
             chunk_image = image is not None and image.schema == 'demiflow.dataflow_recovery_image.v6'
             if chunk_image:
@@ -924,6 +941,11 @@ class DataflowExecution:
                         raise DataflowError('FENCED', 'Chunk restore differs from the exact ACKed resume selection')
                 elif contribution is not None or work.work_id in image.cut.handoff_completions:
                     raise DataflowError('FENCED', 'Completed chunk cannot be assigned again')
+            elif image is not None and work.work_id in image.resume_work_ids:
+                contribution = next((v for v in image.contributions if v.work_id == work.work_id), None)
+                if (image.cut.work_specs.get(work.work_id) != work or contribution is None
+                        or contribution.completion_ref is not None):
+                    raise DataflowError('FENCED', 'Whole restore differs from the exact verified resume member')
             else:
                 contribution = self._recovery_contribution(stage, work.partition_id) if work.chunk is None else None
             restore_ref = None
@@ -959,7 +981,26 @@ class DataflowExecution:
                 restore_ref = self._store.put(iter((raw,)), max_bytes=self._bounds.max_control_bytes,
                     media_type='application/x-demiflow-cut-contribution-v4')
             self._work_restore_refs[work.work_id] = restore_ref
-        restore_ref = self._work_restore_refs[work.work_id]
+        return self._work_restore_refs[work.work_id]
+
+    def _dispatch_work(self, lease, stage, work, *, chunk_frontiers=None, startup_deadline=None):
+        """Freeze the original recovery input, then authorize one logical work."""
+        from ..contracts.dataflow_codec import encode_wire
+
+        endpoint = self._endpoints[lease.allocation_id]
+        journal = self._services.journal_service
+        residency = getattr(self, '_control_residency', None)
+        if residency is not None:
+            # Same immutable work references enter three original driver maps.
+            # Reserve before their dictionaries/identity tuples are constructed.
+            residency.reserve_retained((work, lease.allocation_id, lease.boot_id, 2**63 - 1), copies=3)
+        if residency is None:
+            raise DataflowError('FENCED', 'Work dispatch lost its original control reservation')
+        residency.reserve_completion(work, lease, graph=self._graph, physical=self._physical, stage=stage)
+        restore_ref = self._prepare_work_restore(work, stage)
+        if restore_ref is not None:
+            from .restore_index import validate_work
+            validate_work(self, endpoint, work, restore_ref)
         if self._services.execution_shares is not None:
             self._action.context.record_execution_control_admission()
         if chunk_frontiers is None:
@@ -1995,7 +2036,10 @@ class DataflowExecution:
         for allocation_id, endpoint in self._endpoints.items():
             stage_id = endpoint.execution_view().assignment.lease.stage_id
             last = self._last_released_work.get(allocation_id)
-            if (endpoint.execution_view().assignment.capture_cohort == next_cohort
+            binding = endpoint.execution_view().assignment.restore_index
+            same_generation = (not image.resume_work_ids or binding is not None
+                               and binding['commit_id'] == image.commit_id)
+            if (same_generation and endpoint.execution_view().assignment.capture_cohort == next_cohort
                     and needed.get(stage_id, 0) > 0 and endpoint.logical_worker_identity[1] is None and last is not None
                     and image.completed_work.get(last[0]) == last[2]):
                 keep.add(allocation_id)
@@ -2034,6 +2078,8 @@ class DataflowExecution:
             del self._endpoints[allocation_id]
             self._active_worker_allocations.discard(allocation_id)
             self._current_worker_observations.pop(allocation_id, None)
+        from .restore_index import release_unused
+        release_unused(self)
         from ..storage.staging import recover_staging
         recover_staging(self._request.action, bounds=self._bounds)
         self._active_worker_allocations.intersection_update(keep)
@@ -2619,6 +2665,10 @@ class DataflowExecution:
                 event.allocation_id, event.boot_id, event.assignment_epoch):
             raise DataflowError('FENCED', 'Business observation lacks its current logical work')
         active_partitions = (work.partition_id,)
+        if event.kind == 'work_satisfaction':
+            from .work_satisfaction import accept_limit
+            accept_limit(self, event, endpoint, work)
+            return
         if event.kind == 'checkpoint_pressure':
             self._accept_checkpoint_pressure(event, work)
             return
@@ -3062,6 +3112,8 @@ class DataflowExecution:
         residency.check_completion(work, owner=owner, encoded_bytes=ref.size_bytes)
         value = decode_wire(b''.join(self._store.read(ref, max_bytes=self._bounds.max_control_bytes)),
             type_name='WorkCompletion', bounds=self._bounds)
+        from .work_satisfaction import validate_completion
+        validate_completion(self, value)
         from ..worker.checkpoint_budget import work_completion_member_limits
         from ..contracts.control_memory import validate_work_completion_limits
         stage = next(stage for stage in self._physical.stages if stage.stage_id == work.stage_id)
@@ -3173,6 +3225,7 @@ class DataflowExecution:
         self._done.discard(event.allocation_id)
         self._source_done.discard(event.allocation_id)
         self._checkpoint_pressure_sequences.pop(event.work_id, None)
+        self._work_satisfactions.pop(event.work_id, None)
         item['released'] = True
         self._release_completed_hold(item)
         binding = (self._action.action_id, event.allocation_id, event.boot_id,
@@ -3488,6 +3541,9 @@ class DataflowExecution:
             for entry in state['retained'].values():
                 if entry['completion'].work_id in image.chunk_frontiers[output.domain_id].retained_deliveries:
                     entry['output_acknowledged'] = True
+        if self._chunk_domains:
+            from .chunk_domains import acknowledge_memory_retirements
+            acknowledge_memory_retirements(self, image)
         self._checkpoint_deadline = None
         self._clear_checkpoint_wait()
         self._last_checkpoint_rows, self._last_checkpoint_outputs, deliveries, self._last_edge_acks = self._publication_frontiers
@@ -3536,6 +3592,14 @@ class DataflowExecution:
     def _advance_after_publication(self, image):
         if self._chunk_domains:
             if not self._publication_stopping:
+                if self._stopping:
+                    if self._publication_resumed:
+                        self._cut = None
+                        self._contributions.clear()
+                        self._checkpoint_requested = True
+                    else:
+                        self._set_result(image)
+                    return
                 # Natural finishes that arrived after the fixed capture retain
                 # their original owner until its real saver handle is gone.
                 from .chunk_domains import observe_completion
@@ -4645,10 +4709,13 @@ class DataflowExecution:
             cleanup(endpoint.discard_prepared)
         from ..storage.staging import recover_staging
         cleanup(lambda: recover_staging(self._request.action, bounds=self._bounds))
+        from .restore_index import release_unused
+        indexes_released, _ = cleanup(lambda: release_unused(self, physical_closed=True))
         unconfirmed_cuts_cleared = False
-        material_cleanup_complete = True
+        material_cleanup_complete = indexes_released
         if self._checkpoint is not None:
             material_cleanup_complete, unconfirmed_cuts_cleared = cleanup(self._checkpoint.close)
+            material_cleanup_complete &= indexes_released
         for item in self._pending_completions.values():
             released, _ = cleanup(lambda: self._release_completed_hold(item))
             material_cleanup_complete &= released

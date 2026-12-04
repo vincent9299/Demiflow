@@ -431,7 +431,7 @@ def test_event_json_arrays_use_public_codec_and_preserve_original_owner(monkeypa
 def test_activation_revalidates_original_endpoint_view_before_loading_programs():
     ex = object.__new__(driver.DataflowExecution)
     lease = SimpleNamespace(allocation_id='original-allocation')
-    view = SimpleNamespace(activated=False, assignment=object(), lease=lease)
+    view = SimpleNamespace(activated=False, assignment=SimpleNamespace(restore_index=None), lease=lease)
     changed, registered = [], []
     def validate(original):
         assert original is view and changed
@@ -3462,3 +3462,366 @@ def test_terminal_proof_failure_still_stops_all_independent_admission_owners(mon
     with pytest.raises(DataflowError) as caught: ex.satisfy_terminal()
     assert caught.value is error and ex._stopping and ex._terminal_satisfaction is None
     assert calls == ['ready', 'model', 'fit']
+
+
+def _memory_retirement_case():
+    from dataclasses import replace
+    from test_module_13_terminal_prefix import setup
+    from demiflow.execution.contracts.dataflow import PartitionWork
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id, compute_chunk_work_id, compute_participant_id
+    owner, cut, completions, _ = setup()
+    base = next(iter(cut.work_specs.values()))
+    domain = base.chunk.domain_id
+    policy = replace(owner._physical.chunk_policies[domain], handoff_mode='memory_incremental', max_pending_chunks=1, max_chunk_spill_bytes=0)
+    physical = replace(owner._physical, chunk_policies={domain:policy},
+        exchanges=tuple(replace(e,mode='memory_incremental') for e in owner._physical.exchanges))
+    source = PartitionWork('demiflow.partition_work.v1',
+        compute_whole_work_id(owner._action.action_id, physical.plan_revision, 'stage-p', 'p'),
+        'stage-p', 'p', policy.source_split_ids, ())
+    state = dict(retained={}, memory_retirements={}, released_position=(0,0), next_delivery=(0,0),
+                 source_closed=False, last_ready=None)
+    calls, custody = [], {}
+    endpoint = SimpleNamespace(worker_identity=('source-a','source-b'),
+        logical_worker_identity=(('source-a','source-b'),(source.work_id,1)),
+        send_business=lambda value:calls.append(('consumed',value)), flush_business=lambda:None)
+    ex = SimpleNamespace(_physical=physical, _action=owner._action, _bounds=physical.bounds,
+        _restore_image=None, _control_residency=None, _chunk_domains={domain:state},
+        _works={source.work_id:source}, _phase_work_assignments={source.work_id:('source-a','source-b',1)},
+        _pending_completions={}, _work_restore_refs={}, _started_works=set(), _contributions={},
+        _endpoints={'source-a':endpoint},
+        _scheduler=SimpleNamespace(retire_memory_releases=lambda **kw:calls.append(('retired',kw))),
+        _exchange=SimpleNamespace(release_chunk_material=lambda **kw:calls.append(('peer',kw)),can_cut=lambda **kw:True),
+        _terminal=SimpleNamespace(output_custody=lambda key:custody.get(key)),
+        request_checkpoint=lambda:calls.append(('checkpoint',None)))
+    def append(ordinal):
+        chunk = replace(base.chunk, chunk_ordinal=ordinal,
+            start_cursor=replace(base.chunk.start_cursor,next_sequence=ordinal*2,offset={'index':ordinal*2}),
+            end_cursor=replace(base.chunk.end_cursor,next_sequence=ordinal*2+2,offset={'index':ordinal*2+2}))
+        work = replace(base,chunk=chunk,work_id=compute_chunk_work_id(owner._action.action_id,
+            physical.plan_revision,base.stage_id,base.partition_id,domain,0,ordinal))
+        completion = replace(next(iter(completions.values())),work_id=work.work_id,chunk=chunk,
+            participant_id=compute_participant_id(work.stage_id,work.partition_id,work_id=work.work_id))
+        item = dict(completion=completion,ref='original-inline-digest',owner='original-completion',
+                    released=True,committed=False,hold_released=False)
+        ex._works[work.work_id]=work; ex._phase_work_assignments[work.work_id]=('compute-a','compute-b',1)
+        ex._pending_completions[work.work_id]=item
+        entry=dict(chunk=chunk,work=work,completion=completion,source_owner=(source.work_id,('source-a','source-b',1)),
+                   source_ref='original-inline-source-digest',source_hold='original-source-holder')
+        state['retained'][(0,ordinal)]=entry;state['next_delivery']=(0,ordinal+1)
+        custody[work.work_id]=dict(work_id=work.work_id,domain_id=domain,
+            chunk=dict(domain_id=domain,split_ordinal=0,chunk_ordinal=ordinal),source=chunk,sink_id='sink',
+            total_rows=2,consumed_range=(0,2),read_rows=2,end_of_output=True,complete=True,
+            manifest={'total_rows':2},held='accepted',prepared=())
+        return work,item
+    return ex,state,calls,append
+
+
+def test_memory_w_cycles_without_ack_and_retains_original_custody():
+    from demiflow.execution.action_driver.chunk_domains import _retire_confirmed_memory,memory_retirement_facts
+    ex,state,calls,append=_memory_retirement_case()
+    original=[]
+    for ordinal in range(3):
+        work,item=append(ordinal);original.append(item)
+        _retire_confirmed_memory(ex,work.chunk.domain_id)
+        assert not state['retained'] and state['released_position']==(0,ordinal+1)
+        assert work.work_id not in ex._works and work.work_id not in ex._pending_completions
+    facts=memory_retirement_facts(ex)
+    assert len(facts)==3 and all(not item['committed'] and not item['hold_released'] for item in original)
+    assert [kind for kind,_ in calls].count('retired')==3
+    assert all(value['work_id']==facts[0].source_work_id and value['assignment_epoch']==1
+               for kind,value in calls if kind=='consumed')
+    assert all(f.source_ref is None for f in facts)  # Inline identity is not an artifact authority.
+
+
+@pytest.mark.parametrize('blocked', ['work','peer','custody'])
+def test_memory_w_waits_for_each_real_owner(blocked):
+    from demiflow.execution.action_driver.chunk_domains import _retire_confirmed_memory
+    ex,state,calls,append=_memory_retirement_case();work,item=append(0)
+    if blocked=='work':item['released']=False
+    elif blocked=='peer':ex._exchange.can_cut=lambda **kw:False
+    else:ex._terminal.output_custody=lambda key:None
+    _retire_confirmed_memory(ex,work.chunk.domain_id)
+    assert state['released_position']==(0,0) and work.work_id in ex._works
+    assert not state['memory_retirements'] and not any(kind=='retired' for kind,_ in calls)
+
+
+def test_memory_ack_cleanup_retries_same_transferred_owner():
+    from demiflow.execution.action_driver.chunk_domains import _retire_confirmed_memory,acknowledge_memory_retirements
+    ex,state,calls,append=_memory_retirement_case();work,item=append(0)
+    _retire_confirmed_memory(ex,work.chunk.domain_id)
+    chunk=work.chunk
+    output=SimpleNamespace(domain_id=chunk.domain_id,sink_id='sink',
+        start_cursors={chunk.start_cursor.split_id:chunk.start_cursor},
+        end_cursors={chunk.end_cursor.split_id:chunk.end_cursor})
+    image=SimpleNamespace(chunk_frontiers={chunk.domain_id:SimpleNamespace(released_position=(0,1))},drained_outputs=(output,))
+    original=state['memory_retirements'][(0,0)]
+    def fail(value):
+        assert value is item
+        raise DataflowError('UNKNOWN_EFFECT','original output release pending')
+    ex._release_completion_custody=fail
+    with pytest.raises(DataflowError,match='UNKNOWN_EFFECT'):acknowledge_memory_retirements(ex,image)
+    assert state['memory_retirements'][(0,0)] is original and not item['committed']
+    ex._release_completion_custody=lambda value:value.update(hold_released=True)
+    acknowledge_memory_retirements(ex,image)
+    assert not state['memory_retirements'] and item['hold_released'] and not item['committed']
+
+
+def _restore_index_case():
+    from test_module_13_work_residency import setup, bare
+    from test_module_13_input_gap_contracts import FakeStore
+    from demiflow.execution.contracts.dataflow import CutContribution,RecoveryImage
+    from demiflow.execution.contracts.recovery_contract import identity
+    physical,_,cut,previous,_,_,work=setup();store=FakeStore()
+    contribution=CutContribution(cut.cut_id,cut.participants[0],'boot',(),{}, {},(),(),{},False,
+        schema='demiflow.dataflow_cut_contribution.v4',work_id=work.work_id,allocation_id='allocation',assignment_epoch=2)
+    image=RecoveryImage(identity('commit2'),cut,(*previous.contributions,contribution),{},(),
+        schema='demiflow.dataflow_recovery_image.v5',completed_work=dict(previous.completed_work),
+        resume_work_ids=(work.work_id,),material_roots=previous.material_roots,evidence_refs=(),chunk_frontiers={})
+    coordinator,_=bare(physical,store);coordinator._last_image=image
+    ex=object.__new__(driver.DataflowExecution)
+    ex._restore_image=image;ex._restore_indexes={};ex._work_restore_refs={};ex._restored_window_frontiers={}
+    ex._physical=physical;ex._bounds=physical.bounds;ex._checkpoint=coordinator;ex._store=store
+    ex._action=coordinator._action;ex._action.context.attempt=1;ex._endpoints={}
+    calls=[]
+    ex._control_residency=SimpleNamespace(reserve_retained=lambda *a,**kw:calls.append('reserve'))
+    store.retain_closure=lambda ref,**kw:(calls.append(('retain',ref,kw)) or SimpleNamespace(present=True,charged_bytes=0))
+    store.release_closure=lambda ref,**kw:(calls.append(('release',ref,kw)) or SimpleNamespace(present=None,charged_bytes=0))
+    return ex,work,calls
+
+
+def test_restore_index_builds_all_verified_members_before_dispatch_and_retains_same_root():
+    from demiflow.execution.action_driver.restore_index import prepare,validate_work,release_unused
+    ex,work,calls=_restore_index_case()
+    binding=prepare(ex)
+    assert binding is prepare(ex) and len([c for c in calls if type(c) is tuple and c[0]=='retain'])==1
+    state=ex._restore_indexes[ex._restore_image.commit_id]
+    assert set(state['refs'])==set(ex._restore_image.resume_work_ids)
+    endpoint=SimpleNamespace(execution_view=lambda:SimpleNamespace(activated=True,assignment=SimpleNamespace(restore_index=binding)))
+    ex._endpoints={'original':endpoint}
+    validate_work(ex,endpoint,work,state['refs'][work.work_id])
+    release_unused(ex)
+    assert ex._restore_indexes and not any(type(c) is tuple and c[0]=='release' for c in calls)
+    from dataclasses import replace
+    with pytest.raises(DataflowError,match='FENCED'):
+        validate_work(ex,endpoint,work,replace(state['refs'][work.work_id],digest='f'*64))
+    ex._endpoints.clear();release_unused(ex)
+    assert not ex._restore_indexes
+
+
+def test_restore_index_unknown_retention_and_release_preserve_original_owner():
+    from demiflow.execution.action_driver.restore_index import prepare,release_unused
+    ex,work,calls=_restore_index_case()
+    ex._store.retain_closure=lambda *a,**kw:SimpleNamespace(present=None)
+    with pytest.raises(DataflowError,match='UNKNOWN_EFFECT'):prepare(ex)
+    state=next(iter(ex._restore_indexes.values()));owner=state['owner']
+    ex._store.retain_closure=lambda ref,**kw:SimpleNamespace(present=True)
+    binding=prepare(ex)
+    assert state['held'] and state['owner']==owner
+    ex._store.release_closure=lambda ref,**kw:SimpleNamespace(present=True,charged_bytes=0)
+    with pytest.raises(DataflowError,match='UNKNOWN_EFFECT'):release_unused(ex,physical_closed=True)
+    assert ex._restore_indexes[binding['commit_id']] is state
+    ex._store.release_closure=lambda ref,**kw:SimpleNamespace(present=None,charged_bytes=0)
+    release_unused(ex,physical_closed=True)
+    assert not ex._restore_indexes
+
+
+@pytest.mark.parametrize('unknown', [False,True])
+def test_restore_activation_retires_read_purpose_only_after_original_installed_receipt(monkeypatch,unknown):
+    from demiflow.execution.action_driver import restore_index
+    ex,work,calls=_restore_index_case();binding=restore_index.prepare(ex)
+    lease=SimpleNamespace(allocation_id='allocation',boot_id='boot');stage=SimpleNamespace(occurrences=('source',))
+    assignment=SimpleNamespace(restore_index=binding)
+    view=SimpleNamespace(lease=lease,assignment=assignment,activated=False)
+    def activate(*a,**kw):
+        calls.append('install')
+        if unknown:raise DataflowError('UNKNOWN_EFFECT','original Restore receipt pending')
+    endpoint=SimpleNamespace(execution_view=lambda:view,validate_execution_view=lambda v:None,
+        activate=activate,transport_endpoint=lambda **kw:None)
+    ex._endpoints={'allocation':endpoint};ex._active_worker_allocations=set();ex._peak_active_workers=0
+    journal=SimpleNamespace(register_worker=lambda *a,**kw:calls.append(('register',kw)),
+        bind_worker_restore_index=lambda *a,**kw:(calls.append('authorize') or binding),
+        retire_worker_restore_index=lambda *a,**kw:calls.append('retire-purpose'))
+    ex._services=SimpleNamespace(journal_service=journal)
+    if unknown:
+        with pytest.raises(DataflowError,match='UNKNOWN_EFFECT'):ex._activate(lease,stage,deadline_ms=1000)
+        assert 'retire-purpose' not in calls
+        assert [c[1] for c in calls if type(c) is tuple and c[0]=='register']==[dict(business_enabled=False,program_loading=True)]
+    else:
+        ex._activate(lease,stage,deadline_ms=1000)
+        assert calls.index('authorize')<calls.index('install')<calls.index('retire-purpose')
+        assert ex._active_worker_allocations=={'allocation'}
+    assert ex._restore_indexes[binding['commit_id']]['held']
+
+
+def _local_limit_report_case():
+    from demiflow.execution.contracts import work_satisfaction as ws
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+    from test_runtime_v3_c import make,bounds
+    b=bounds();occ='c'*64;work=make('PartitionWork',work_id=compute_whole_work_id('action',1,'stage','p'),
+        stage_id='stage',partition_id='p',source_split_ids=())
+    edge=SimpleNamespace(edge_id='input',producer='a'*64,consumer=occ,input_port='in')
+    spec=SimpleNamespace(edge_id='input',route_epoch=1,producer_partitions=('producer',),consumer_partitions=('p','other'))
+    assignment=SimpleNamespace(action_id='action',plan_id='b'*64,plan_revision=1,
+        stages=(SimpleNamespace(stage_id='stage',occurrences=(occ,)),),inputs=(spec,))
+    port=dict(occurrence_id=occ,input_port='in')
+    facts=ws.make_work_satisfaction(dict(schema=ws.SCHEMA,action_id='action',plan_id='b'*64,plan_revision=1,
+        work_id=work.work_id,assignment_epoch=1,kind='local_limit',occurrence_id=occ,limit=1,accepted_rows=1,
+        affected_inputs=[port],consumption_frontier=[dict(port=port,
+            stream=dict(kind='edge',edge_id='input',route_epoch=1,producer_partition='producer',target_partition='p'),
+            coverage=dict(kind='edge',through_route=1,blocks=[]),cursor=None)]),bounds=b)
+    commands=[];satisfied=set();checks=[]
+    def close(spec,by_partition):
+        checks.append(spec.edge_id)
+        assert ('input','other') not in satisfied
+        return ()  # The original 11 all-consumer predicate keeps its live sibling.
+    endpoint=SimpleNamespace(execution_view=lambda:SimpleNamespace(assignment=assignment),
+        send_business=lambda c:commands.append(c),flush_business=lambda:None)
+    ex=SimpleNamespace(_cancelled=False,_publication_stopping=False,_state='running',_bounds=b,
+        _physical=SimpleNamespace(plan_revision=1,exchanges=(spec,)),
+        _graph=SimpleNamespace(nodes=(SimpleNamespace(occurrence_id=occ,kernel=SimpleNamespace(kind='LimitOp',configuration={'limit':1})),),edges=(edge,)),
+        _phase_work_assignments={work.work_id:('allocation','boot',1)},_work_satisfactions={},
+        _control_residency=SimpleNamespace(reserve_retained=lambda *a,**kw:None),_run_id=lambda:'run',
+        _exchange=SimpleNamespace(record_input_satisfied=lambda e,p:satisfied.add((e,p)),close_satisfied_outputs=close),
+        _by_partition={},_idle=set())
+    event=SimpleNamespace(payload=facts,work_id=work.work_id,allocation_id='allocation',boot_id='boot',assignment_epoch=1)
+    return ex,event,endpoint,work,commands,satisfied,checks
+
+
+def test_local_limit_authorizes_only_reported_port_and_keeps_other_demand():
+    from demiflow.execution.action_driver.work_satisfaction import accept_limit
+    ex,event,endpoint,work,commands,satisfied,checks=_local_limit_report_case()
+    accept_limit(ex,event,endpoint,work);accept_limit(ex,event,endpoint,work)
+    assert commands[0]==commands[1] and commands[0]['schema']=='demiflow.terminal_satisfied_control.v2'
+    assert satisfied=={('input','p')} and checks==['input','input']
+    assert not ex._cancelled and ex._state=='running'
+
+
+@pytest.mark.parametrize('fault',['cancelled','epoch','sealed_limit','other_port','changed_replay'])
+def test_local_limit_refuses_unproven_or_changed_authorization(fault):
+    from demiflow.execution.action_driver.work_satisfaction import accept_limit
+    from demiflow.execution.contracts.work_satisfaction import make_work_satisfaction
+    from demiflow.execution.contracts.dataflow import thaw_json
+    ex,event,endpoint,work,commands,satisfied,checks=_local_limit_report_case()
+    if fault=='cancelled':ex._cancelled=True
+    elif fault=='epoch':event.assignment_epoch=2
+    elif fault=='sealed_limit':ex._graph.nodes[0].kernel.configuration['limit']=2
+    else:
+        if fault=='changed_replay':accept_limit(ex,event,endpoint,work)
+        value=thaw_json(event.payload);value.pop('proof_digest')
+        if fault=='other_port':
+            value['affected_inputs'][0]['input_port']='foreign'
+            value['consumption_frontier'][0]['port']['input_port']='foreign'
+        else:value['consumption_frontier'][0]['coverage']['through_route']=2
+        event.payload=make_work_satisfaction(value,bounds=ex._bounds)
+    previous=len(commands)
+    with pytest.raises(DataflowError,match='FENCED'):accept_limit(ex,event,endpoint,work)
+    assert len(commands)==previous
+
+
+def test_chunk_stop_finishes_only_the_original_nonresumed_ack():
+    ex=object.__new__(driver.DataflowExecution);ex._chunk_domains={'domain':{}}
+    ex._publication_stopping=False;ex._stopping=True;ex._publication_resumed=False
+    image=object();seen=[];ex._set_result=seen.append
+    ex._advance_after_publication(image)
+    assert seen==[image]
+    ex._publication_resumed=True;ex._cut=object();ex._contributions={'old':object()};ex._checkpoint_requested=False
+    ex._advance_after_publication(image)
+    assert seen==[image] and ex._cut is None and not ex._contributions and ex._checkpoint_requested
+
+
+def test_memory_metadata_pressure_keeps_original_w_until_real_checkpoint():
+    from demiflow.execution.action_driver.chunk_domains import _retire_confirmed_memory
+    ex,state,calls,append=_memory_retirement_case();work,item=append(0)
+    def refuse(*args,**kwargs):raise DataflowError('BUDGET_EXCEEDED','original metadata full')
+    ex._control_residency=SimpleNamespace(reserve_retained=refuse)
+    _retire_confirmed_memory(ex,work.chunk.domain_id)
+    assert state['released_position']==(0,0) and work.work_id in ex._works
+    assert calls[-1]==('checkpoint',None) and not state['memory_retirements']
+    assert not item['committed'] and not item['hold_released']
+
+
+def test_stopping_chunk_still_starts_its_original_capture(monkeypatch):
+    from demiflow.execution.action_driver import chunk_domains,checkpoint_capture
+    ex,state,calls,append=_memory_retirement_case();work,item=append(0)
+    ex._checkpoint_requested=False;ex._stopping=True;ex._cancelled=False;ex._publication_stopping=False
+    ex._ensure_checkpoint_capacity=lambda:True
+    monkeypatch.setattr(chunk_domains,'capture_frontiers',lambda execution:{'original':'frontier'})
+    def capture(execution,works,owners,**kw):
+        assert execution is ex and works[work.work_id] is work
+        assert owners==ex._phase_work_assignments and kw['completed'][work.work_id] is item['completion']
+        assert kw['chunk_frontiers']=={'original':'frontier'}
+        return SimpleNamespace(cut='original-cut',advance=lambda:calls.append(('capture',None)))
+    monkeypatch.setattr(checkpoint_capture,'CaptureRound',capture)
+    chunk_domains.start_capture(ex)
+    assert ex._cut=='original-cut' and calls[-1]==('capture',None)
+    ex._cancelled=True;calls.clear();chunk_domains.start_capture(ex)
+    assert not calls
+
+
+@pytest.mark.parametrize('late_release',[False,True])
+def test_actual_advance_cycles_memory_w_without_forcing_checkpoint(monkeypatch,late_release):
+    from demiflow.execution.action_driver import chunk_domains
+    ex,state,calls,append=_memory_retirement_case()
+    ex._cut=None;ex._checkpoint_requested=False;ex._stopping=False
+    state.update(ready={},active={},completed={},head_output_rows=2)
+    ex._terminal.publication_progress=lambda:None;ex._terminal.replay_pending=False
+    pending=deque();ex._terminal.poll_drained_work=lambda:pending.popleft() if pending else None
+    monkeypatch.setattr(chunk_domains,'next_phase',lambda execution:None)
+    def checkpoint():
+        ex._checkpoint_requested=True
+        calls.append(('checkpoint',None))
+    ex.request_checkpoint=checkpoint
+    for ordinal in range(3):
+        work,item=append(ordinal)
+        state['completed'][(0,ordinal)]=state['retained'].pop((0,ordinal))
+        state['next_delivery']=(0,ordinal);state['head_output_rows']=2
+        item['released']=not late_release;pending.append(work.work_id)
+        chunk_domains.advance(ex,work.chunk.domain_id)
+        assert not ex._checkpoint_requested
+        if late_release:
+            assert state['released_position']==(0,ordinal)
+            item['released']=True
+            chunk_domains.advance(ex,work.chunk.domain_id)
+        assert state['released_position']==(0,ordinal+1) and not state['retained']
+    assert len(state['memory_retirements'])==3 and not any(k=='checkpoint' for k,_ in calls)
+
+
+def test_installed_restore_retries_original_read_retirement_without_reinstall():
+    from demiflow.execution.action_driver import restore_index
+    ex,work,calls=_restore_index_case();binding=restore_index.prepare(ex)
+    lease=SimpleNamespace(allocation_id='allocation',boot_id='boot');stage=SimpleNamespace(occurrences=('source',))
+    assignment=SimpleNamespace(restore_index=binding)
+    view=SimpleNamespace(lease=lease,assignment=assignment,activated=False)
+    def install(*a,**kw):view.activated=True;calls.append('install')
+    endpoint=SimpleNamespace(execution_view=lambda:view,validate_execution_view=lambda v:None,
+        activate=install,transport_endpoint=lambda **kw:None)
+    ex._endpoints={'allocation':endpoint};ex._active_worker_allocations=set();ex._peak_active_workers=0
+    state=ex._restore_indexes[binding['commit_id']]
+    def retire(*a,**kw):raise DataflowError('UNKNOWN_EFFECT','original index read retirement pending')
+    journal=SimpleNamespace(register_worker=lambda *a,**kw:calls.append(('register',kw)),
+        bind_worker_restore_index=lambda *a,**kw:binding,retire_worker_restore_index=retire)
+    ex._services=SimpleNamespace(journal_service=journal)
+    with pytest.raises(DataflowError,match='UNKNOWN_EFFECT'):ex._activate(lease,stage,deadline_ms=1000)
+    assert state['loading']=={('allocation','boot')} and state['held']
+    journal.retire_worker_restore_index=lambda *a,**kw:calls.append('retired')
+    ex._activate(lease,stage,deadline_ms=1000)
+    assert not state['loading'] and calls.count('install')==1 and calls.count('retired')==1
+
+
+def test_new_verified_index_refreshes_original_work_carrier_without_reusing_old_snapshot():
+    from dataclasses import replace
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.action_driver.restore_index import prepare
+    ex,work,calls=_restore_index_case();first=prepare(ex)
+    old=ex._restore_image;old_ref=ex._work_restore_refs[work.work_id]
+    cut=replace(old.cut,cut_id=identity('cut3'),sequence=old.cut.sequence+1,
+        work_assignments={work.work_id:('allocation','boot',3)})
+    contributions=tuple(replace(c,cut_id=cut.cut_id,assignment_epoch=3) if c.work_id==work.work_id else c
+                        for c in old.contributions)
+    newer=replace(old,commit_id=identity('commit3'),cut=cut,contributions=contributions)
+    ex._restore_image=ex._checkpoint._last_image=newer
+    second=prepare(ex)
+    assert second['commit_id']!=first['commit_id'] and ex._work_restore_refs[work.work_id]!=old_ref
+    assert ex._restore_indexes[first['commit_id']]['refs'][work.work_id]==old_ref
+    assert all(s['held'] for s in ex._restore_indexes.values())

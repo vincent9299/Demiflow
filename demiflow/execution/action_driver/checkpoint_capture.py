@@ -73,7 +73,10 @@ class CaptureRound:
             if execution._durable_residency is not None:
                 residency_inputs = execution._durable_metadata_inputs(False,
                     owners=global_owners, works=global_works, chunk_frontiers=chunk_frontiers)
+        from .chunk_domains import memory_retirement_facts
+        retirements = memory_retirement_facts(execution) if self.chunk else ()
         self.cut = execution._checkpoint.begin(final=final, residency=residency,
+            **({'memory_retirements': retirements} if retirements else {}),
             **({'residency_inputs': residency_inputs} if residency_inputs is not None else {}),
             participants=tuple(participant(w) for w in global_works.values()),
             work_specs=global_works, work_assignments=global_owners, completed_work={},

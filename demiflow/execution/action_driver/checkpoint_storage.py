@@ -39,7 +39,7 @@ class StoragePauseRound:
             lease = execution._scheduler.leases.get(allocation)
             if lease is None:
                 raise DataflowError('FENCED', 'Storage user has no original physical lease')
-            work, epoch = endpoint._work_binding or (None, None)
+            work, epoch = endpoint.logical_worker_identity[1] or (None, None)
             owners.append((lease, work, epoch))
         self.bindings = execution._services.journal_service.checkpoint_storage_bindings(tuple(owners))
         for allocation, boot, work, epoch, revision in self.bindings:
