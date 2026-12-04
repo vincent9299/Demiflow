@@ -88,7 +88,19 @@ class KernelScratch:
             # A definitive rejection owns no reservation. An unknown reply
             # retains its locked-inode evidence for the original reconciler.
             try:
-                if self.begun:
+                if self._retryable:
+                    # Opening a retry must not destroy an existing prefix if
+                    # admission, file reopening or growth fails. Only a
+                    # successfully entered scratch has cleanup authority here.
+                    try:
+                        if self.fd is not None:
+                            os.close(self.fd)
+                            self.fd = None
+                    finally:
+                        self.lease.close()
+                        self.lease = None
+                        self.begun = False
+                elif self.begun:
                     self.__exit__(type(exc), exc, exc.__traceback__)
                 else:
                     try:
@@ -219,6 +231,10 @@ class KernelScratch:
     @scratch_operation
     def __exit__(self, kind, value, traceback):
         if self._promoting:
+            return
+        if self._retryable and not self.begun:
+            # __enter__ already released local descriptors. An unknown begin
+            # may still own its original reservation; close grants no refund.
             return
         if self._retryable and self.begun and self.lease is None:
             from .operation_retry import operation_status, claim

@@ -297,7 +297,8 @@ def test_same_operation_lost_reply_retries_original_inode_and_charge(tmp_path, m
 
 
 def test_same_scratch_operation_unknown_begin_and_close_are_retryable(tmp_path, monkeypatch):
-    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.contracts.recovery_contract import identity, RecoveryContractError
+    from demiflow.execution.storage.staging import staging_paths
     with original_store(tmp_path) as (journal, store, bounds):
         operation = identity('scratch-retry')
         actual = store._journal.artifact
@@ -313,6 +314,14 @@ def test_same_scratch_operation_unknown_begin_and_close_are_retryable(tmp_path, 
             with store.scratch(max_bytes=32, max_io_bytes=16, operation_id=operation):
                 pytest.fail('unknown admission returned success')
         before = journal.dataflow_staging_owner('fence', operation)
+        owner, _ = staging_paths(store.root, store.store_id, operation)
+        original_inode, charged = owner.stat().st_ino, journal.storage_admission_usage()
+        wrong = store.scratch(max_bytes=64, max_io_bytes=16, operation_id=operation)
+        with pytest.raises(RecoveryContractError):
+            wrong.__enter__()
+        wrong.__exit__(None, None, None)
+        assert owner.stat().st_ino == original_inode
+        assert journal.storage_admission_usage() == charged
         scratch = store.scratch(max_bytes=32, max_io_bytes=16, operation_id=operation)
         scratch.__enter__()
         scratch.append(b'actual bytes')
@@ -322,6 +331,42 @@ def test_same_scratch_operation_unknown_begin_and_close_are_retryable(tmp_path, 
         scratch.__exit__(None, None, None)
         assert journal.storage_usage() == 0 and not journal.pending_dataflow_staging('fence')
         assert store.open_file_slots == 1
+
+
+def test_retryable_scratch_failed_reopen_preserves_original_extent(tmp_path, monkeypatch):
+    """Q1: reopening failure preserves crashed scratch bytes and its charge."""
+    import os
+    from demiflow.execution.contracts.recovery_contract import identity
+    with original_store(tmp_path) as (journal, store, bounds):
+        operation = identity('reopen-original-scratch')
+        first = store.scratch(max_bytes=32, max_io_bytes=16, operation_id=operation)
+        first.__enter__()
+        first.append(b'original prefix')
+        # Simulate loss of only the process's local descriptors, keeping the
+        # actual original journal, owner inode and file for recovery.
+        os.close(first.fd)
+        first.fd = None
+        first.lease.close()
+        first.lease = None
+        first._release_file_slots()
+        store._io_gate.remove_scratch(first)
+        charged, inode = journal.storage_admission_usage(), first.owner.stat().st_ino
+        original_open = os.open
+        def unavailable(path, flags, *args, **kwargs):
+            if path == first.path:
+                raise OSError('original file reopening unavailable')
+            return original_open(path, flags, *args, **kwargs)
+        retry = store.scratch(max_bytes=32, max_io_bytes=16, operation_id=operation)
+        with monkeypatch.context() as patch:
+            patch.setattr(os, 'open', unavailable)
+            with pytest.raises(OSError, match='reopening unavailable'):
+                retry.__enter__()
+        retry.__exit__(None, None, None)
+        assert first.path.read_bytes() == b'original prefix'
+        assert first.owner.stat().st_ino == inode and journal.storage_admission_usage() == charged
+        with store.scratch(max_bytes=32, max_io_bytes=16, operation_id=operation) as recovered:
+            assert recovered.read_at(0, 15) == b'original prefix'
+        assert not first.path.exists() and store.open_file_slots == 1
 
 
 def test_public_native_snapshots_feed_actual_frame_union_and_final_release(tmp_path):
