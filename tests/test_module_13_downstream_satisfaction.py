@@ -39,36 +39,6 @@ def r4_provider():
     return seal
 
 
-@pytest.fixture
-def source_stop_format(monkeypatch):
-    """R4 source-boundary codec seam while 16 still insists on actual EOF.
-
-    Only the newly allowed directed-stop reason uses this boundary. The full
-    v5 facts, non-EOF cursor and original fields run through real 16; no EOF,
-    root, assignment, ACK or 13 decision is supplied by this fixture.
-    """
-    original_encode,original_decode=codec.encode_wire,codec.decode_wire
-    source_media='application/vnd.demiflow.completed_source_boundary.v1'
-    ordinary_media='application/vnd.demiflow.completed_boundary.v1'
-    def encode(value,*,type_name,bounds):
-        if type_name!='WorkCompletion' or value.boundary_ref is None or value.boundary_ref.media_type!=source_media or all(c.end_of_input for c in value.sources):
-            return original_encode(value,type_name=type_name,bounds=bounds)
-        surrogate=replace(value,boundary_ref=replace(value.boundary_ref,media_type=ordinary_media))
-        frame=json.loads(original_encode(surrogate,type_name=type_name,bounds=bounds))
-        frame['payload']['boundary_ref']['media_type']=source_media
-        return json.dumps(frame,separators=(',',':')).encode()
-    def decode(raw,*,type_name,bounds):
-        frame=json.loads(raw)
-        payload=frame['payload'];ref=payload.get('boundary_ref')
-        if type_name!='WorkCompletion' or not ref or ref['media_type']!=source_media or all(c['end_of_input'] for c in payload['sources']):
-            return original_decode(raw,type_name=type_name,bounds=bounds)
-        ref['media_type']=ordinary_media
-        value=original_decode(json.dumps(frame).encode(),type_name=type_name,bounds=bounds)
-        object.__setattr__(value,'boundary_ref',replace(value.boundary_ref,media_type=source_media))
-        return value
-    monkeypatch.setattr(codec,'encode_wire',encode)
-    monkeypatch.setattr(codec,'decode_wire',decode)
-
 
 def scenario(seal, *, branches=1, hops=1, chunk=False):
     from test_runtime_v3_c import make
@@ -232,8 +202,11 @@ def current_image(owner,cut,value,*,material=(),frontier=None):
     """Store the original completion; real 13 reads it through the public codec."""
     from demiflow.execution.contracts.dataflow import CutContribution,RecoveryImage,WORK_COMPLETION_MEDIA
     if frontier is not None:
-        value=copy(value)
-        object.__setattr__(value,'boundary_ref',replace(value.boundary_ref,media_type='application/vnd.demiflow.completed_source_boundary.v1'))
+        from demiflow.execution.exchange.local_capture import persist_completed_source_boundary
+        boundary = persist_completed_source_boundary(work=cut.work_specs[value.work_id],
+            domain_id=frontier.domain_id, source_cursor=value.sources[0], store=owner._store,
+            bounds=owner._physical.bounds, satisfaction_ids=tuple(f['satisfaction_id'] for f in value.work_satisfactions))
+        value=replace(value, boundary_ref=boundary)
         cut=replace(cut,schema='demiflow.dataflow_cut_request.v5',chunk_frontiers={frontier.domain_id:frontier})
     raw=codec.encode_wire(value,type_name='WorkCompletion',bounds=owner._physical.bounds)
     ref=owner._store.put(iter((raw,)),max_bytes=len(raw),media_type=WORK_COMPLETION_MEDIA)
@@ -242,11 +215,9 @@ def current_image(owner,cut,value,*,material=(),frontier=None):
         schema='demiflow.dataflow_cut_contribution.v7',work_id=value.work_id,allocation_id=value.allocation_id,
         assignment_epoch=value.assignment_epoch,completion_ref=ref,local_boundary_ref=local_ref)
     if frontier is not None:
-        # The same R4 source format seam includes16's old v6 EOF-only DTO guard.
-        # Preserve the original non-EOF cursor; substitute only the fixed lane.
         local_ref=replace(local_ref,media_type='application/x-demiflow-local-boundary-v3')
-        object.__setattr__(contribution,'schema','demiflow.dataflow_cut_contribution.v6')
-        object.__setattr__(contribution,'local_boundary_ref',local_ref)
+        contribution=replace(contribution,schema='demiflow.dataflow_cut_contribution.v6',
+            local_boundary_ref=local_ref)
     image=RecoveryImage(identity('current-ack'),cut,(contribution,),{},value.sources,
         schema='demiflow.dataflow_recovery_image.v7' if frontier is None else 'demiflow.dataflow_recovery_image.v6',
         completed_work={value.work_id:ref},resume_work_ids=(),chunk_frontiers={} if frontier is None else {frontier.domain_id:frontier},
@@ -280,7 +251,7 @@ def test_current_ack_holds_all_retired_origin_material_without_history(r4_provid
 
 
 @pytest.mark.parametrize('fault',[None,'active-work','building','missing-source-stop','changed-frontier'])
-def test_final_chunk_domain_requires_directed_source_stop_and_actual_drain(r4_provider,source_stop_format,fault):
+def test_final_chunk_domain_requires_directed_source_stop_and_actual_drain(r4_provider,fault):
     from demiflow.execution.contracts.dataflow import ChunkPolicy,ChunkFrontier,SourceSplit
     owner,cut,value,graph,fact,entry=scenario(r4_provider)
     domain=identity('domain');split=value.sources[0].split_id

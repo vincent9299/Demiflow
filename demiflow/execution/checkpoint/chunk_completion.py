@@ -10,7 +10,8 @@ def is_source_completion(value):
     from demiflow.execution.contracts.dataflow import WorkCompletion
     return (type(value) is WorkCompletion and value.schema in ('demiflow.work_completion.v3', 'demiflow.work_completion.v4', 'demiflow.work_completion.v5')
             and value.chunk is None and value.boundary_ref is not None
-            and value.boundary_ref.media_type == 'application/vnd.demiflow.completed_source_boundary.v1')
+            and value.boundary_ref.media_type in ('application/vnd.demiflow.completed_source_boundary.v1',
+                                                  'application/vnd.demiflow.completed_source_boundary.v2'))
 
 
 def verify_source_completion(coordinator, value, work):
