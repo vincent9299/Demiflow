@@ -459,6 +459,15 @@ class DriverControlResidency:
                 return False
             if size < loan.size:
                 loan.shrink_to(size)
+            # Journal submit transfers ownership and the driver does not call
+            # finish_event afterwards. Parsing has returned; this same DTO is
+            # now covered by the original completion suballocation through
+            # the handler and reply. Retire only its separate receive peak.
+            received = self._events.get(id(event))
+            if received is not None:
+                received.release()
+                del self._events[id(event)]
+                self._received_values.pop(id(received), None)
             loan.claimed = True
             return loan
         hold = self._events.get(id(event))

@@ -42,12 +42,15 @@ def test_prepaid_return_uses_real_07_hold_and_real_15_lifetime_without_second_ch
     assert service._reserve_control_locked(event)
     loan=service._control_holds[event.operation_id]
     assert loan.claimed and loan._budget is budget
+    assert id(event) not in owner._events
+    if socket:assert ingress.released and id(ingress) not in owner._received_values
     assert budget.usage()['completion']==proof.peak_bytes
     from test_runtime_v3_c import make
     finished=replace(event,kind='work_finished',payload=None,
         payload_ref=make('ArtifactRef',media_type='application/x-demiflow-work-completion-v1'))
     assert not owner.admit_event(finished)
-    owner.finish_event(event)  # Handler admission is not asynchronous retirement.
+    # Journal submit owns this event now; real driver deliberately does not
+    # call finish_event for it. Its receive peak must already be transferred.
     assert not loan.released and budget.usage()['completion']==proof.peak_bytes
     with pytest.raises(DataflowError,match='Pending completion'):owner.retire_completion(work.work_id)
     with pytest.raises(DataflowError,match='processor still owns'):owner.close()
