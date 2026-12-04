@@ -1,4 +1,5 @@
 """Real Dataset admission and lease progress, using private capacity domains."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import time
 from dataclasses import replace
 
@@ -55,8 +56,8 @@ def test_pending_admission_retries_same_allocation_then_executes(tmp_path, monke
                 pool.cancel_reservation('other-run')
         return result
     monkeypatch.setattr(LocalResourceProvider, 'ensure_present', place)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
-        assert data.from_items([{'x': 1}]).map(lambda row: {'x': row['x'] + 1}).take_all() == [{'x': 2}]
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
+        assert data.from_items([{'x': 1}]).map(lambda row: {'x': row['x'] + 1}).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'x': 2}]
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     assert pending and (pending[0], 'RUNNING') in observed
     assert len({allocation for allocation, _ in observed}) == 3
@@ -83,8 +84,8 @@ def test_unavailable_capacity_times_out_without_business_effect(tmp_path, monkey
         return row
     before = time.monotonic()
     with pytest.raises(DataflowError) as error:
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution():
-            data.from_items([{'x': 1}]).map(call).take_all()
+        with RunContext.start(tmp_path / 'run') as run, _local_execution():
+            data.from_items([{'x': 1}]).map(call).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert error.value.code == 'CAPACITY_PENDING'
     assert not effect.exists()
     assert time.monotonic() - before < 10
@@ -108,8 +109,8 @@ def test_long_call_renews_same_worker_and_commits(tmp_path, monkeypatch):
         import time
         time.sleep(5)
         return row
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
-        assert data.from_items([{'x': 1}]).map(slow).take_all() == [{'x': 1}]
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
+        assert data.from_items([{'x': 1}]).map(slow).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'x': 1}]
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     assert len({allocation for allocation, _, _ in renewals}) == 3
     assert all(new > old for _, old, new in renewals)

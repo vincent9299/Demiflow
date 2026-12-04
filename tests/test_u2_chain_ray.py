@@ -43,7 +43,7 @@ from demiflow.resources.contracts import (
 )
 from demiflow.resources.manager import ResourceManager
 from demiflow.resources.ray import RayResourceProvider
-from demiflow.execution.hosts.ray_worker_host import RayControlConnector
+from _ray_resource_shell import ResourceShellConnector
 
 pytestmark = [
     pytest.mark.ray,
@@ -188,7 +188,7 @@ def test_sem_local_ray_equivalence(tmp_path, ray_cluster, monkeypatch):
     local_executor = LocalDatasetExecutor(workers=1)
     local_dataset = Dataset(ItemsSource(items), plan, local_executor)
     with RunContext.start(local_dir, limits=limits) as local_run:
-        local_rows = local_dataset.materialize().take_all()
+        local_rows = local_dataset.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         local_commits = _commit_shape(local_run)
         with local_run.journal._connection() as db:
             local_owner = db.execute("SELECT attempt,fence FROM runtime_owner").fetchone()
@@ -201,7 +201,7 @@ def test_sem_local_ray_equivalence(tmp_path, ray_cluster, monkeypatch):
     ray_executor = RayDatasetExecutor(workers=1)
     ray_dataset = Dataset(ItemsSource(items), plan, ray_executor)
     with RunContext.start(ray_dir, limits=limits) as ray_run:
-        ray_rows = ray_dataset.materialize().take_all()
+        ray_rows = ray_dataset.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         ray_commits = _commit_shape(ray_run)
         with ray_run.journal._connection() as db:
             ray_owner = db.execute("SELECT attempt,fence FROM runtime_owner").fetchone()
@@ -250,7 +250,7 @@ def test_ray_actor_death_recovers_acked_prefix_exactly_once(tmp_path, ray_cluste
         with RunContext.start(tmp_path / "run",
                               limits={"checkpoint_rows": 2, "checkpoint_interval_ms": 60000}) as run:
             reference = run.ref
-            dataset.materialize().take_all()
+            dataset.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert failure.value.code == 'UNKNOWN_EFFECT'
     assert isinstance(failure.value.__cause__, RayActorError)
     death = json.loads(crash_marker.read_text())
@@ -264,7 +264,7 @@ def test_ray_actor_death_recovers_acked_prefix_exactly_once(tmp_path, ray_cluste
         before = {f['commit_id']:f for f in run2.journal.execution_commits(_chain_child_id(run2))
                   if f['status'] == 'acked'}
         assert before, 'no original ACK prefix survived the actor death'
-        rows = dataset.materialize().take_all()
+        rows = dataset.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == expected
         facts = run2.journal.execution_commits(_chain_child_id(run2))
         sequences = [f["sequence"] for f in facts]
@@ -288,11 +288,8 @@ def test_ray_actor_death_recovers_acked_prefix_exactly_once(tmp_path, ray_cluste
 # ---------------- Ray fault: single-host node-loss simulation + confirmed cleanup ----------------
 
 def _launch_spec(run, scope_id, allocation_id, boot_id):
-    return {
-        "directory": str(run.directory), "run_id": run.ref.run_id, "scope_id": scope_id,
-        "allocation_id": allocation_id, "boot_id": boot_id, "controller_epoch": run.attempt,
-        "capabilities": ["cpu-map"], "grant": None,
-    }
+    # This fixture only tests physical placement/exit, never business execution.
+    return {"boot_id": boot_id}
 
 
 def _immutable_spec(provider, scope_id, allocation_id, cpu_millis=1000):
@@ -312,7 +309,7 @@ def _immutable_spec(provider, scope_id, allocation_id, cpu_millis=1000):
 
 
 def test_ray_node_loss_simulation_inspect_lost_and_confirmed_cleanup(tmp_path, ray_cluster):
-    connector = RayControlConnector()
+    connector = ResourceShellConnector()
     provider = RayResourceProvider(connector, provision_timeout_s=15)
     scope_id, allocation_id, boot_id = uuid.uuid4().hex, uuid.uuid4().hex, uuid.uuid4().hex
     with RunContext.start(tmp_path / "run") as run:
@@ -350,7 +347,7 @@ def test_ray_node_loss_simulation_inspect_lost_and_confirmed_cleanup(tmp_path, r
 # ---------------- Ray fault: scheduling with no capacity stays PENDING ----------------
 
 def test_ray_scheduling_no_capacity_pending_not_running(tmp_path, ray_cluster):
-    connector = RayControlConnector()
+    connector = ResourceShellConnector()
     provider = RayResourceProvider(connector, provision_timeout_s=3)
     scope_id, allocation_id, boot_id = uuid.uuid4().hex, uuid.uuid4().hex, uuid.uuid4().hex
     # num_cpus = 100 exceeds the 2-CPU single-host cluster: Ray Core cannot place

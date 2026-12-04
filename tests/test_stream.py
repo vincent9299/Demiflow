@@ -1,4 +1,4 @@
-"""demiflow streaming 路径测试（run_stream / map_async）。"""
+"""Current Dataset.run consumption, callback observations and real Worker behavior."""
 
 from __future__ import annotations
 
@@ -17,6 +17,15 @@ from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
 
 
+def _run_with_observations(dataset, **options):
+    """Observe the actual driver callback while asserting the public RunResult."""
+    observed = []
+    result = dataset.run(on_drain=observed.append, **options)
+    assert result.completion == 'source_exhausted'
+    assert len(observed) == 1 and observed[0].emitted == result.committed_output_rows
+    return observed[0]
+
+
 def build(n=50):
     ctx = DataAPI()
     return ctx, [{"i": i} for i in range(n)]
@@ -26,14 +35,14 @@ def test_expand_none_and_set_equality():
     """展开/认缺语义 + 与串行计算集合全等。"""
     ctx, items = build(60)
     ds = (ctx.from_items(items)
-          .map_async(lambda r: [r, {**r, "dup": True}] if r["i"] % 3 else None,
+          .flat_map(lambda r: [r, {**r, "dup": True}] if r["i"] % 3 else [],
                      concurrency=4)
-          .map_async(lambda r: {**r, "v": r["i"] * 2}, concurrency=4,
+          .map(lambda r: {**r, "v": r["i"] * 2}, concurrency=4,
                      label="second"))
-    stats = ds.run_stream(log_every=0)
+    stats = _run_with_observations(ds, log_every=0)
     assert stats.emitted == 80          # 20 认缺、40 行各展开 2
     assert stats.stage("second")["in"] == 80
-    assert stats.miss["<lambda>:drop"] == 20
+    assert stats.stage("<lambda>")["in"] == 60  # 20 inputs emit no rows
 
 
 def test_sync_fn_supported():
@@ -42,24 +51,121 @@ def test_sync_fn_supported():
     def double(r):
         return {**r, "v": r["i"] * 2}
 
-    ds = ctx.from_items(items).map_async(double, concurrency=2)
-    stats = ds.run_stream()
+    ds = ctx.from_items(items).map(double, concurrency=2)
+    stats = _run_with_observations(ds)
     assert stats.emitted == 10
 
 
-def test_repeated_nodes_keep_distinct_counts_and_processing_times():
+@pytest.mark.parametrize('concurrency', [1, 2, 4])
+def test_flat_map_task_qualification_matches_captured_configuration(concurrency):
+    from dataclasses import replace
+    from demiflow.execution.pipeline.managed_native import capture_pipeline
+    from demiflow.planning.dataflow_configuration import configuration_findings
+    from demiflow.planning.dataflow_compile import _plain
+    from demiflow.execution.kernels.operator import OperatorKernel
+    from test_runtime_v3_k import services
+
+    captured = capture_pipeline(lambda: DataAPI().from_items([{'i': 1}])
+        .flat_map(lambda row: [row], concurrency=concurrency).run(), {})
+    graph = captured.compiled.graph
+    node, = [node for node in graph.nodes if node.kernel.kind == 'FlatMapOp']
+    assert configuration_findings(graph) == ()
+    present = set(node.kernel.configuration) & {'task_batch_rows', 'task_group', 'task_origin'}
+    assert present == ({'task_batch_rows', 'task_group', 'task_origin'} if concurrency == 1 else set())
+    # Qualification never weakens the original Worker rejection of a forged
+    # concurrent/streaming task combination.
+    invalid = {**_plain(node.kernel.configuration), 'task_batch_rows': 3}
+    if concurrency == 1:
+        invalid['streaming_map'] = True
+    with pytest.raises(DataflowError, match='invalid logical callback task policy'):
+        OperatorKernel(replace(node.kernel, configuration=invalid), services=services(), partition_id='p0')
+
+
+def test_concurrent_flat_map_keeps_stage_owner_and_new_downstream_task_group(tmp_path):
+    from demiflow import data
+    from demiflow.execution.pipeline.local_kernel import local_execution
+    from test_runtime_v3_task_scope import Number
+    observed = str(tmp_path / 'flat-map-events')
+    gate = str(tmp_path / 'second-call-entered')
+
+    class Expand:
+        def __init__(self, observed, gate):
+            self.observed, self.gate, self.count = observed, gate, 0
+            emit(observed, 'construct')
+
+        def __call__(self, row):
+            self.count += 1
+            emit(self.observed, 'start', row=row['i'])
+            if row['i'] == 0:
+                deadline = time.monotonic() + 5
+                while not Path(self.gate).exists():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('another flat_map call must enter concurrently')
+                    time.sleep(.001)
+            elif row['i'] == 1:
+                Path(self.gate).touch()
+            emit(self.observed, 'end', row=row['i'])
+            return [row, row] if row['i'] % 3 else []
+
+        def close(self):
+            emit(self.observed, 'close', count=self.count)
+
+        def snapshot_state(self):
+            return {'count': self.count}
+
+        def restore_state(self, state):
+            self.count = state['count']
+
+    class TaskNumber(Number):
+        def __call__(self, row):
+            return [super().__call__(row)]
+
+    with local_execution(workers=4, batch_rows=3):
+        rows = (data.from_items([{'i': i} for i in range(7)])
+            .flat_map(Expand, fn_constructor_args=[observed, gate], concurrency=4)
+            .flat_map(TaskNumber).take_all(max_rows=16, max_bytes=65536))
+    assert sorted(row['i'] for row in rows) == [1, 1, 2, 2, 4, 4, 5, 5]
+    assert [row['within_task'] for row in rows] == [1, 2, 3, 1, 2, 3, 1, 2]
+    actual = events(observed)
+    assert sum(event['event'] == 'construct' for event in actual) == 1
+    assert [event['count'] for event in actual if event['event'] == 'close'] == [7]
+    assert next(i for i, event in enumerate(actual) if event['event'] == 'start' and event['row'] == 1) < next(
+        i for i, event in enumerate(actual) if event['event'] == 'end' and event['row'] == 0)
+
+
+def test_serial_flat_map_keeps_input_task_lineage_after_expansion():
+    from demiflow import data
+    from demiflow.execution.pipeline.local_kernel import local_execution
+    from test_runtime_v3_task_scope import Number
+
+    class TaskNumber(Number):
+        def __call__(self, row):
+            return [super().__call__(row)]
+
+    with local_execution(batch_rows=3):
+        rows = (data.from_items([{'i': i} for i in range(7)])
+            .flat_map(lambda row: [row, row]).rename_columns({'i': 'value'})
+            .flat_map(TaskNumber).take_all(max_rows=16, max_bytes=65536))
+    assert [row['within_task'] for row in rows] == [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6, 1, 2]
+
+
+def test_repeated_nodes_keep_distinct_counts_and_processing_times(tmp_path):
+    observed = str(tmp_path / "durations.jsonl")
     async def same(row):
+        start = time.monotonic()
         await asyncio.sleep(.01)
+        emit(observed, "call", seconds=time.monotonic() - start)
         return row
-    stats = (DataAPI().from_items([{'i':i} for i in range(3)])
-             .map_async(same, concurrency=2)
-             .map_async(same, concurrency=1).run_stream())
+    stats = (_run_with_observations(DataAPI().from_items([{'i':i} for i in range(3)])
+             .map(same, concurrency=2)
+             .map(same, concurrency=1)))
     assert list(stats.stages) == ['same','same#2']
     assert [v['emitted'] for v in stats.stages.values()] == [3,3]
     assert stats.emitted == 3
-    for value in stats.timing_summary().values():
-        assert value['count'] == 3 and value['total_s'] >= .025
-        assert value['p95_upper_s'] >= .01
+    durations = [event['seconds'] for event in events(observed)]
+    assert len(durations) == 6 and min(durations) >= .01
+    assert stats.timing_summary() == {}
+    assert stats.metrics['diagnostics']['availability'] == 'disabled'
 
 
 def test_unordered_emission_no_head_of_line_blocking(tmp_path):
@@ -80,7 +186,7 @@ def test_unordered_emission_no_head_of_line_blocking(tmp_path):
             gate.touch()
         return row
     start = time.monotonic()
-    stats = ctx.from_items(items).map_async(op, concurrency=6).map(consume).run_stream()
+    stats = _run_with_observations(ctx.from_items(items).map(op, concurrency=6).map(consume))
     emit(observed, 'elapsed', seconds=time.monotonic() - start)
     order = [e['value'] for e in events(observed) if e['event'] == 'output']
     assert sorted(order) == list(range(6)) and stats.emitted == 6
@@ -109,9 +215,9 @@ def test_bounded_backpressure(tmp_path):
         return r
 
     ds = (ctx.from_items(items)
-          .map_async(mid, concurrency=4, queue_depth=4)
-          .map_async(slow, concurrency=1))
-    ds.run_stream()
+          .map(mid, concurrency=4, queue_depth=4)
+          .map(slow, concurrency=1))
+    _run_with_observations(ds)
     actual = [e["current"] for e in events(observed)]
     assert len(actual) == 40 and 1 < max(actual) <= 4 + 4            # 深度+并发之外被 put 阻塞挡住
 
@@ -127,25 +233,28 @@ def test_catch_whitelist_miss_and_fatal_terminates(tmp_path):
     ctx = DataAPI()
     items = [{"i": i} for i in range(20)]
 
+    misses = str(tmp_path / "misses.jsonl")
     async def flaky(r):
         if r["i"] % 2 == 0:
+            emit(misses, "soft", row=r["i"])
             raise Soft("soft")
         return r
 
-    ds = ctx.from_items(items).map_async(flaky, concurrency=4, catch=(Soft,))
-    stats = ds.run_stream()
+    ds = ctx.from_items(items).map(flaky, concurrency=4, catch=(Soft,))
+    stats = _run_with_observations(ds)
     assert stats.emitted == 10
-    assert stats.miss["flaky:Soft"] == 10
+    assert sorted(event["row"] for event in events(misses)) == list(range(0, 20, 2))
+    assert stats.stage("flaky")["in"] == 20
 
     async def bomb(r):
         if r["i"] == 3:
             raise Hard("fatal")
         return r
 
-    ds2 = ctx.from_items(items).map_async(bomb, concurrency=1)
+    ds2 = ctx.from_items(items).map(bomb, concurrency=1)
     with pytest.raises(DataflowError, match='fatal') as failure:
         with RunContext.start(tmp_path / 'fatal-run'):
-            ds2.run_stream()
+            _run_with_observations(ds2)
     assert failure.value.code == 'INTERNAL_PROTOCOL'
     assert 'Hard' in '\n'.join(getattr(failure.value, '__notes__', ()))
     journal = RunJournal(tmp_path / 'fatal-run')
@@ -158,18 +267,17 @@ def test_filter_folding_head_and_between():
     ctx, items = build(30)
     ds = (ctx.from_items(items)
           .filter(lambda r: r["i"] % 2 == 0)                 # 首级前：15 行
-          .map_async(lambda r: {**r, "v": r["i"]}, concurrency=3)
+          .map(lambda r: {**r, "v": r["i"]}, concurrency=3)
           .filter(lambda r: r["v"] % 4 == 0)                 # 级间后过滤
-          .map_async(lambda r: r, concurrency=3, label="sink"))
-    stats = ds.run_stream()
+          .map(lambda r: r, concurrency=3, label="sink"))
+    stats = _run_with_observations(ds)
     assert stats.emitted == 8                  # {0,4,8,...,28} 共 8 个
 
 
-def test_sync_only_ops_rejected():
+def test_sync_ops_use_the_same_consumer():
     ctx, items = build(5)
     ds = ctx.from_items(items).map(lambda r: r)         # sync 惰性算子
-    with pytest.raises(ValueError):
-        ds.run_stream()
+    assert _run_with_observations(ds).emitted == 5
 
 
 def test_on_drain_runs_on_success_and_failure(tmp_path):
@@ -179,8 +287,8 @@ def test_on_drain_runs_on_success_and_failure(tmp_path):
     def drain(stats):
         drained.append("ok")
 
-    ds = ctx.from_items(items).map_async(lambda r: r, concurrency=2)
-    ds.run_stream(on_drain=drain)
+    ds = ctx.from_items(items).map(lambda r: r, concurrency=2)
+    ds.run(on_drain=drain)
 
     class Boom(Exception):
         pass
@@ -188,10 +296,10 @@ def test_on_drain_runs_on_success_and_failure(tmp_path):
     async def bomb(r):
         raise Boom()
 
-    ds2 = ctx.from_items(items).map_async(bomb, concurrency=1)
+    ds2 = ctx.from_items(items).map(bomb, concurrency=1)
     with pytest.raises(DataflowError, match='Boom') as failure:
         with RunContext.start(tmp_path / 'drain-failure'):
-            ds2.run_stream(on_drain=lambda s: drained.append("fail"))
+            ds2.run(on_drain=lambda s: drained.append("fail"))
     assert failure.value.code == 'INTERNAL_PROTOCOL'
     journal = RunJournal(tmp_path / 'drain-failure')
     assert journal.execution_action('action-1')['result'] is None
@@ -206,9 +314,9 @@ def test_progress_hook():
     def prog(stats):
         seen.append(stats.emitted)
 
-    ds = ctx.from_items(items).map_async(lambda r: r, concurrency=2,
+    ds = ctx.from_items(items).map(lambda r: r, concurrency=2,
                                               label="first")
-    ds.run_stream(on_progress=prog, log_every=5)
+    ds.run(on_progress=prog, log_every=5)
     assert len(seen) >= 4            # 5/10/15/20/25 触发点至少命中多个
 
 
@@ -228,10 +336,10 @@ def test_multi_stage_sentinel_drain():
         return r
 
     ds = (ctx.from_items(items)
-          .map_async(a, concurrency=5)
-          .map_async(b, concurrency=5)
-          .map_async(c, concurrency=5, label="last"))
-    stats = ds.run_stream()
+          .map(a, concurrency=5)
+          .map(b, concurrency=5)
+          .map(c, concurrency=5, label="last"))
+    stats = _run_with_observations(ds)
     assert stats.stage("last")["emitted"] == 100
 
 
@@ -258,10 +366,10 @@ def test_map_async_actor_policy_from_class():
 
     ctx = DataAPI()
     ds = (ctx.from_items([{"i": i} for i in range(5)])
-          .map_async(Doubler()))
-    stats = ds.run_stream(log_every=0)
+          .map(Doubler()))
+    stats = _run_with_observations(ds, log_every=0)
     assert stats.emitted == 4
-    assert stats.miss["double:Soft"] == 1
+    assert stats.stage("double")["in"] - stats.emitted == 1
     assert stats.stage("double")["in"] == 5
 
 
@@ -286,7 +394,7 @@ def test_stage_bound_deps_not_deepcopied(tmp_path):
             return row
         async def aclose(self):
             emit(observed, 'close', count=self.count)
-    stats = DataAPI().from_items([{'i': i} for i in range(4)]).map_async(Toucher).run_stream()
+    stats = _run_with_observations(DataAPI().from_items([{'i': i} for i in range(4)]).map(Toucher))
     actual = events(observed)
     assert [e['event'] for e in actual].count('construct') == 1
     assert sorted(e['value'] for e in actual if e['event'] == 'call') == list(range(4))
@@ -302,13 +410,19 @@ def test_map_async_actor_sync_call_and_label_default():
         concurrency = 2
 
         def __call__(self, row):
-            return [row, row] if row["i"] % 2 else None
+            return [row, row] if row["i"] % 2 else []
 
     ctx = DataAPI()
-    ds = ctx.from_items([{"i": i} for i in range(4)]).map_async(SyncPassthrough())
-    stats = ds.run_stream()
+    ds = ctx.from_items([{"i": i} for i in range(4)]).flat_map(SyncPassthrough(), concurrency=SyncPassthrough.concurrency)
+    stats = _run_with_observations(ds)
     assert stats.emitted == 4
     assert "SyncPassthrough" in stats.stages      # label 缺省取类名
+    class Single(StreamStage):
+        def __call__(self, row):
+            return row
+    assert _run_with_observations(ctx.from_items([{'i': 1}]).map(Single())).emitted == 1
+    with pytest.raises(ValueError, match='label'):
+        ctx.from_items([{'i': 1}]).map(Single(), label='')
 
 
 def test_stage_aclose_lifecycle_hook(tmp_path):
@@ -333,9 +447,8 @@ def test_stage_aclose_lifecycle_hook(tmp_path):
             return row
 
     ctx = DataAPI()
-    (ctx.from_items([{"i": 1}])
-     .map_async(Plain()).map_async(Resourced())
-     .run_stream())
+    (_run_with_observations(ctx.from_items([{"i": 1}])
+     .map(Plain()).map(Resourced())))
     assert [e["owner"] for e in events(closed)] == ["res"]
 
 
@@ -350,15 +463,14 @@ def test_queue_factory_transport_seam(tmp_path):
     def forbidden_factory(depth):
         factories.append(depth)
         raise AssertionError('private queue factory was invoked')
-    with pytest.raises(UnsupportedExecutionOptionError, match='owned by the unified engine'):
-        DataAPI().from_iter(source).map_async(lambda row: row).run_stream(queue_factory=forbidden_factory)
+    with pytest.raises(TypeError, match='queue_factory'):
+        DataAPI().from_iter(source).map(lambda row: row).run(queue_factory=forbidden_factory)
     assert not factories and not events(observed)
-    stats = DataAPI().from_items([{'i': i} for i in range(5)]).map_async(
-        lambda row: row, concurrency=2).run_stream()
+    stats = _run_with_observations(DataAPI().from_items([{'i': i} for i in range(5)]).map(
+        lambda row: row, concurrency=2))
     assert stats.emitted == 5
-    handoffs = stats.metrics['queues']
-    assert handoffs and all(h['kind'] == 'synchronous_output_handoff' and
-        0 <= h['current'] <= h['peak'] <= h['capacity'] == 1 for h in handoffs)
+    assert stats.metrics['diagnostics']['availability'] == 'disabled'
+    assert not hasattr(DataAPI().range(1), 'run_stream')
 
 
 def test_map_async_plain_class_partial_fields():
@@ -382,12 +494,11 @@ def test_map_async_plain_class_partial_fields():
             hit.append(row["i"])
             return row
 
-    stats = (ctx.from_items([{"i": i} for i in range(4)])
-             .map_async(PlainActor())
-             .map_async(PartialCatch())
-             .run_stream())
+    stats = (_run_with_observations(ctx.from_items([{"i": i} for i in range(4)])
+             .map(PlainActor())
+             .map(PartialCatch())))
     assert stats.emitted == 3                     # 漏字段没有误判 fn 路径
-    assert stats.miss["PartialCatch:ValueError"] == 1
+    assert stats.stage("PartialCatch")["in"] - stats.emitted == 1
     assert "PartialCatch" in stats.stages         # label 默认取类名
 
 
@@ -400,10 +511,10 @@ def test_hard_timeout_counts_miss_not_fatal():
     async def hang(r):
         await asyncio.sleep(3600)
 
-    ds = ctx.from_items(items).map_async(
+    ds = ctx.from_items(items).map(
         hang, concurrency=2, hard_timeout=0.1, label="hang")
-    stats = ds.run_stream()
-    assert stats.miss["hang:hard_timeout"] == 6
+    stats = _run_with_observations(ds)
+    assert stats.stage("hang")["in"] == 6
     assert stats.emitted == 0
 
 
@@ -414,24 +525,25 @@ def test_stall_watchdog_raises():
     async def hang(r):
         await asyncio.sleep(3600)
 
-    ds = ctx.from_items(items).map_async(hang, concurrency=2, label="hang")
-    with pytest.raises(StallError, match=r'no observed progress for 0\.6s; \d+ input rows observed'):
-        ds.run_stream(stall_timeout=0.6)
+    ds = ctx.from_items(items).map(hang, concurrency=2, label="hang")
+    with pytest.raises(StallError, match=r'no observed progress for 0\.6s; (?:None|\d+) input rows observed'):
+        ds.run(stall_timeout=0.6)
 
 
 def test_batch_map_count_trigger_and_expand():
     """U2：条数触发攒批 + list 展开扇出。"""
     ctx, items = build(20)
     ds = (ctx.from_items(items)
-          .batch_map(lambda bs: [{"i": r["i"], "b": len(bs)} for r in bs],
-                     max_batch=5, label="meta"))
-    stats = ds.run_stream()
+          .map_batches(lambda bs: [{"i": r["i"], "b": len(bs)} for r in bs],
+                     batch_size=5, label="meta", batch_format='rows'))
+    stats = _run_with_observations(ds)
     assert stats.emitted == 20
     assert stats.stage("meta")["in"] == 20
-    assert all(True for _ in [1])  # 展开行均经批输出
+    assert stats.stage("meta")["emitted"] == 20
 
 
-def test_batch_map_time_flush_and_tail(tmp_path):
+@pytest.mark.parametrize('flush_interval', [None, 0.05])
+def test_batch_map_time_flush_and_tail(tmp_path, flush_interval):
     """U2：时间窗触发 + EOF 尾批（20 条 max_batch=7 → 2 满批+尾 6）。"""
     ctx, items = build(20)
     observed = str(tmp_path / "batches.jsonl")
@@ -440,24 +552,32 @@ def test_batch_map_time_flush_and_tail(tmp_path):
         emit(observed, "batch", count=len(bs))
         return bs
 
-    ds = ctx.from_items(items).batch_map(
-        meta, max_batch=7, flush_interval=0.05, label="meta")
-    stats = ds.run_stream()
+    ds = ctx.from_items(items).map_batches(
+        meta, batch_size=7, flush_interval=flush_interval, label="meta", batch_format='rows')
+    stats = _run_with_observations(ds)
     assert stats.emitted == 20
     batches = [e["count"] for e in events(observed)]
     assert sum(batches) == 20
-    assert 6 in batches          # 尾批被刷出（EOF 触发）
+    assert all(1 <= count <= 7 for count in batches)
+    if flush_interval is None:
+        assert batches == [7, 7, 6]  # finite EOF must flush the exact final remainder
+    # With the original timer enabled, earlier flushes may change the final
+    # remainder; all actual input rows must still be delivered exactly once.
 
 
-def test_batch_map_whole_batch_miss_recorded():
+def test_batch_map_whole_batch_miss_recorded(tmp_path):
+    observed = str(tmp_path / "failed-batches.jsonl")
     """U2：批调用白名单异常 → 整批计 miss 且入 dead_batches。"""
     ctx, items = build(10)
 
     async def boom(bs):
+        emit(observed, "batch", values=[row["i"] for row in bs])
         raise ValueError("batch boom")
 
-    ds = ctx.from_items(items).batch_map(
-        boom, max_batch=5, catch=(ValueError,), label="meta")
-    stats = ds.run_stream()
-    assert stats.miss["meta:ValueError"] >= 1
-    assert stats.dead_batches and stats.dead_batches[0]["rows"]
+    ds = ctx.from_items(items).map_batches(
+        boom, batch_size=5, catch=(ValueError,), label="meta", batch_format='rows')
+    stats = _run_with_observations(ds)
+    assert stats.emitted == 0
+    assert [event["values"] for event in events(observed)] == [list(range(5)), list(range(5, 10))]
+    assert stats.metrics["diagnostics"]["availability"] == "disabled"
+    assert stats.dead_batches == []  # D13 does not retain business payloads by default

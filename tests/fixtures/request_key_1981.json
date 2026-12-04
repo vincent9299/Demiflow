@@ -1,0 +1,78 @@
+{
+  "commit": "1981f2948ae62822e3016e221928d16715195a5b",
+  "method": "pure functions extracted from fixed prechange Git blob; fixture payloads, not production traffic",
+  "cases": [
+    {
+      "name": "empty",
+      "canonical_utf8": "{}",
+      "key": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "plain_key": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    },
+    {
+      "name": "null",
+      "canonical_utf8": "{\"input\":null}",
+      "key": "73c92acd67f108f29ffc7b792c22978979900de72197dd828950c5c98456efb6",
+      "plain_key": "73c92acd67f108f29ffc7b792c22978979900de72197dd828950c5c98456efb6"
+    },
+    {
+      "name": "empty-input",
+      "canonical_utf8": "{\"input\":{}}",
+      "key": "2ee71518fa57cadce964961f1cf04d9ffb68f7016ee332a6d2ba8d5b4f825d24",
+      "plain_key": "2ee71518fa57cadce964961f1cf04d9ffb68f7016ee332a6d2ba8d5b4f825d24"
+    },
+    {
+      "name": "empty-array",
+      "canonical_utf8": "{\"input\":[]}",
+      "key": "124f3224d333f88449868a48866e07428a85d5bfca4360ea27eee73073ffb40d",
+      "plain_key": "124f3224d333f88449868a48866e07428a85d5bfca4360ea27eee73073ffb40d"
+    },
+    {
+      "name": "unicode",
+      "canonical_utf8": "{\"model\":\"模型\",\"prompt\":\"你好\\\\n\"}",
+      "key": "33d0a4d6080d7671eef4866347bd1f1392956e7f7db641842da423b0048e8c20",
+      "plain_key": "33d0a4d6080d7671eef4866347bd1f1392956e7f7db641842da423b0048e8c20"
+    },
+    {
+      "name": "ordered-keys",
+      "canonical_utf8": "{\"a\":1,\"b\":2}",
+      "key": "43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777",
+      "plain_key": "43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777"
+    },
+    {
+      "name": "reordered-keys",
+      "canonical_utf8": "{\"a\":1,\"b\":2}",
+      "key": "43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777",
+      "plain_key": "43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777"
+    },
+    {
+      "name": "prompt-scope",
+      "canonical_utf8": "{\"body\":{\"messages\":[{\"content\":\"x\",\"role\":\"user\"}]},\"model_contract\":{\"name\":\"fixture\"},\"native_occurrence\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"native_response_bytes\":1048576,\"protocol\":\"openai\"}",
+      "key": "6da3d2415b49b3f3f8904009166ed2d8c0c130bed0b8288ee2053967ebf660d2",
+      "plain_key": "6da3d2415b49b3f3f8904009166ed2d8c0c130bed0b8288ee2053967ebf660d2"
+    },
+    {
+      "name": "same-business-next-scope",
+      "canonical_utf8": "{\"body\":{\"messages\":[{\"content\":\"x\",\"role\":\"user\"}]},\"model_contract\":{\"name\":\"fixture\"},\"native_occurrence\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"native_response_bytes\":1048576,\"protocol\":\"openai\"}",
+      "key": "7639fe9d29eaaa14fd259a21ba2ff4e8e1062d008242a187925a7883b304d495",
+      "plain_key": "7639fe9d29eaaa14fd259a21ba2ff4e8e1062d008242a187925a7883b304d495"
+    },
+    {
+      "name": "embedding-parts",
+      "canonical_utf8": "{\"body\":{\"input\":[\"a\",\"b\"]},\"model_contract\":{\"dimensions\":2},\"protocol\":\"embedding\"}",
+      "key": "e1f0c1e6405752dcdfbe02f882139cf43558b5b3491ad3906d57a3430f9c46b7",
+      "plain_key": "e1f0c1e6405752dcdfbe02f882139cf43558b5b3491ad3906d57a3430f9c46b7"
+    },
+    {
+      "name": "binary-inline",
+      "canonical_utf8": "{\"body\":{\"input\":[{\"image\":\"data:image/png;base64,YQ==\"}]},\"model_contract\":{\"dimension\":2,\"name\":\"fixture\"},\"protocol\":\"embeddings\"}",
+      "key": "c2c54b74535aeeb89b88725e67bbf30ce14f2704a21c19d090edbf2e4ca38efb",
+      "plain_key": "c2c54b74535aeeb89b88725e67bbf30ce14f2704a21c19d090edbf2e4ca38efb"
+    },
+    {
+      "name": "nested-empty",
+      "canonical_utf8": "{\"body\":{\"input\":[{},null,[]]},\"model_contract\":{\"dimension\":2,\"name\":\"fixture\"},\"protocol\":\"embeddings\"}",
+      "key": "0e40f1a1dbe72d3e538f10a74581e43855181db25bcec380776a1dd575125ccd",
+      "plain_key": "0e40f1a1dbe72d3e538f10a74581e43855181db25bcec380776a1dd575125ccd"
+    }
+  ]
+}

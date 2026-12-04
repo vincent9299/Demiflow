@@ -13,6 +13,14 @@ import re
 from demiflow.execution.contracts.recovery_contract import document, identity
 
 
+class FitConflict(RecoveryContractError):
+    """A training ownership or quota fact conflicts with the admitted request.
+
+    The bounded message describes the original rejection; this declaration
+    performs no lookup, quota mutation, retry or publication.
+    """
+
+
 def _text(value, label):
     if type(value) is not str or not value or len(value) > 4096 or "\0" in value:
         raise ValueError(f"Invalid {label}")

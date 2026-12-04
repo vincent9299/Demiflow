@@ -8,6 +8,7 @@ digest (the source side of gap④), and the function stays read-only — no jour
 write, no artifact, no business call. Budget/unpinnable failures propagate
 fail-closed rather than degrading to a weaker pin.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import importlib.util
 import os
 import sys
@@ -24,7 +25,7 @@ from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 
 @pytest.fixture(autouse=True)
 def local_executor():
-    with data.local_execution(workers=1, worker_mode="thread", partitions=1):
+    with _local_execution(workers=1, worker_mode="thread", partitions=1):
         yield
 
 

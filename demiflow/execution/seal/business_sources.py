@@ -1,5 +1,7 @@
 """Bounded, content-pinned business imports delivered with each program."""
 from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import inspect
 import os
@@ -17,6 +19,21 @@ MODULE_IMPORTS = 'project-python-v1'
 HISTORY_IMPORTS = 'audit-unversioned-imports'
 EAGER_IMPORTS = 'legacy-eager'
 LOADED_IMPORTS = 'legacy-loaded'
+
+
+_SOURCE_CAPTURE = ContextVar('demiflow_program_source_capture', default=None)
+
+
+@contextmanager
+def _source_capture():
+    """Share captured file identities only for this program or shared group."""
+    current = _SOURCE_CAPTURE.get()
+    token = _SOURCE_CAPTURE.set({}) if current is None else None
+    try:
+        yield
+    finally:
+        if token is not None:
+            _SOURCE_CAPTURE.reset(token)
 
 
 def source_media(name):
@@ -76,12 +93,21 @@ class SourceFile:
 
     @classmethod
     def capture(cls, path):
+        path = Path(path)
+        captured = _SOURCE_CAPTURE.get()
+        if captured is not None and path in captured:
+            return captured[path]
+        if captured is not None and len(captured) >= MAX_SOURCES:
+            raise DataflowError('BUDGET_EXCEEDED', 'Business capture exceeds its source count budget')
         digest = hashlib.sha256()
         size = 0
         for chunk in _member_chunks(path):
             digest.update(chunk)
             size += len(chunk)
-        return cls(path, digest.hexdigest(), size)
+        result = cls(path, digest.hexdigest(), size)
+        if captured is not None:
+            captured[path] = result
+        return result
 
     def chunks(self):
         """Recheck the pinned bytes before the receiver publishes the file."""
@@ -136,12 +162,26 @@ def _add_declared_members(target, sources):
 
 
 def business_sources(kind, value, *, discovery=PROJECT_IMPORTS):
+    with _source_capture():
+        return _business_sources(kind, value, discovery=discovery)
+
+
+def _business_sources(kind, value, *, discovery):
     from ...data.plan import LogicalPlan, MapOp
     if kind == 'callable':
         sources = business_dependency_modules(LogicalPlan((MapOp(callable=value),)), discovery=discovery)
         _add_declared_members(value.target, sources)
     elif kind == 'source':
         sources = business_dependency_modules(LogicalPlan(()), source=value, discovery=discovery)
+    elif kind in ('aggregate', 'sink'):
+        # These declarations carry business classes, method globals and
+        # captured factories just like a callable. Seed the same bounded,
+        # passive walk; do not invent a second dependency discovery policy.
+        roots = value if kind == 'aggregate' and type(value) is tuple else (value,)
+        sources = business_dependency_modules(LogicalPlan(()), declaration_roots=roots,
+                                              discovery=discovery)
+        for root in roots:
+            _add_declared_members(root, sources)
     else:
         sources = {}
     # A package initializer executes before its member; pin it as actual code.
@@ -970,7 +1010,7 @@ def _ast_import_dependencies(module_name: str, path: Path, *, discovery=PROJECT_
     return tuple(discovered)
 
 
-def business_dependency_modules(plan, *, source=None, discovery=PROJECT_IMPORTS):
+def business_dependency_modules(plan, *, source=None, discovery=PROJECT_IMPORTS, declaration_roots=()):
     """Transitive closure of business modules a plan's pure UDF maps import.
 
     ``describe`` binds a UDF's own source/bytecode/closure but never ``__globals__``,
@@ -1040,6 +1080,12 @@ def business_dependency_modules(plan, *, source=None, discovery=PROJECT_IMPORTS)
     # through cells + composite state and seed the SAME module BFS (unchanged).
     for function in by_value_udfs():
         pending.extend(_by_value_business_modules(function, discovery=discovery))
+    if type(declaration_roots) is not tuple or len(declaration_roots) > _DEP_MAX_NODES:
+        raise RecoveryContractError('Program dependency roots exceed the original declaration budget')
+    if declaration_roots:
+        # One walk keeps the original aggregate function/value budget shared
+        # by all declared members and handles instance/class cycles once.
+        pending.extend(_by_value_business_modules(declaration_roots, discovery=discovery))
     # Source side of gap④: a native source's reducer/factory imports business
     # helpers through its own __globals__/captures, which describe(source) never
     # walks. Same roots, same by-reference split, same BFS and budgets.
@@ -1097,17 +1143,19 @@ def business_dependency_modules(plan, *, source=None, discovery=PROJECT_IMPORTS)
     return {name: found[name] for name in sorted(found)}
 
 
-def _business_dependency_manifest(plan, *, source=None, discovery=PROJECT_IMPORTS):
+def _business_dependency_manifest(plan, *, source=None, discovery=PROJECT_IMPORTS, sources=None):
     """Code-pin dependency digest: business module source identities, no paths.
 
     Paths are excluded so the driver-sealed and worker-recomputed manifests are
     identical for unedited code regardless of how each side resolved the module.
     """
+    if sources is None:
+        sources = business_dependency_modules(plan, source=source, discovery=discovery)
     return {name: {"sha256": file.digest, "bytes": file.size}
-            for name, file in business_dependency_modules(plan, source=source, discovery=discovery).items()}
+            for name, file in sorted(sources.items())}
 
 
-def plan_code_pin(plan, *, source=None, discovery=PROJECT_IMPORTS):
+def plan_code_pin(plan, *, source=None, discovery=PROJECT_IMPORTS, sources=None):
     """Code-sensitive identity of the plan's actually-executed operations.
 
     Mirrors ``plan_identity``'s operation identity: native domain facts for native
@@ -1120,9 +1168,10 @@ def plan_code_pin(plan, *, source=None, discovery=PROJECT_IMPORTS):
     The worker recomputes it from the loaded plan alone, so it is the load-time
     code-pin authority. ``source`` adds the native source declaration's own
     callable dependencies (reducer/factory) to the same manifest; omitting it
-    keeps the historical bytes exactly.
+    keeps the historical bytes exactly. A supplied ``sources`` capture binds
+    its complete necessary collection without discovering or reading it again.
     """
     from demiflow.execution.seal.program_identity import operation_identity
     operations = [operation_identity(operation) for operation in plan.operations]
     return {"operations": stable_code_identity(operations),
-            "dependencies": _business_dependency_manifest(plan, source=source, discovery=discovery)}
+            "dependencies": _business_dependency_manifest(plan, source=source, discovery=discovery, sources=sources)}

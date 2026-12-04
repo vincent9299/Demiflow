@@ -1,4 +1,5 @@
 """Crash recovery must settle the original physical allocations before replay."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import fcntl
 import os
@@ -34,13 +35,22 @@ def write_graph(root, mode, crash=None):
     if crash:
         from demiflow.execution.checkpoint import commit
         def fault(point, commit_id):
-            if point == crash:
+            # Target the original graph-write child commit, not an earlier
+            # parent checkpoint without the native publication under test.
+            fact = context.journal.execution_commit(commit_id)
+            if point == crash and fact['action_id'] != 'action-1':
                 os._exit(37)
         commit.fault_point = fault
-    with context, data.local_execution(workers=2, worker_mode=mode):
-        return data.from_items([{'value': 2}, {'value': None}, {'value': 2}]).write_lance(
-            str(root / 'out.lance'), mode='create',
-            schema=pa.schema([('value', pa.int64())]), return_receipt=True)
+    from demiflow.lance.model import LanceWriteSpec
+    target = LanceWriteSpec(str(root / 'out.lance'), mode='create',
+                            schema=pa.schema([('value', pa.int64())]))
+    with context, _local_execution(workers=2, worker_mode=mode):
+        result = data.from_items([{'value': 2}, {'value': None}, {'value': 2}]).write(
+            target, mode='create', commit_scope='whole').run()
+        assert result.completion == 'source_exhausted' and result.committed_output_rows == 3
+        receipt, = result.write_receipts.values()
+        assert receipt['status'] == 'committed'
+        return result
 
 
 def crash_graph(root, mode='process', window='after_sink_commit_before_receipt'):
@@ -69,7 +79,7 @@ def test_crash_then_receipt_replay_returns_original_capacity(tmp_path, monkeypat
     assert pool.snapshot()['charged']['cpu_millis'] > 0
     before = RunJournal(tmp_path / 'run').execution_commits('action-1')
     receipt = write_graph(tmp_path, mode)
-    assert receipt.status == 'committed'
+    assert receipt.completion == 'source_exhausted'
     target = lance.dataset(str(tmp_path / 'out.lance'))
     assert target.version == 1
     assert target.to_table()['value'].to_pylist() == [2, None, 2]
@@ -259,12 +269,12 @@ def test_cleanup_state_rejects_admission_and_cross_scope_dispatch(original_unit)
     for operation in [dict(kind='ensure_present', scope_id='scope-1'),
                       dict(kind='ensure_absent', scope_id='another-scope')]:
         with pytest.raises(ResourceError, match='cannot dispatch'):
-            manager._reconcile_operation(operation)
+            manager._reconcile_operation(operation, deadline=time.monotonic() + 1)
     with pytest.raises(ResourceError, match='admission observation'):
         state.record_observations(run.fence, [dict(allocation_id='worker', phase='RUNNING')])
 
 
-def leave_claimed_cleanup(original_unit):
+def leave_claimed_cleanup(original_unit, *, release_owner=True):
     run, _, _, _, state, manager = original_unit
     configuration = run.journal.recovery_identity()
     run.journal.claim_execution(configuration, 'setup')
@@ -273,7 +283,8 @@ def leave_claimed_cleanup(original_unit):
         terminate_deadline_ms=1000, reason='original_driver_stopped'))
     operations = state.claim_operations('setup', int(time.time() * 1000), 1)
     assert len(operations) == 1 and operations[0]['kind'] == 'ensure_absent'
-    run.journal.release_execution('setup')
+    if release_owner:
+        run.journal.release_execution('setup')
 
 
 def test_resumed_epoch_reclaims_original_cleanup_without_waiting_crash_lease(original_unit):
@@ -288,13 +299,39 @@ def test_resumed_epoch_reclaims_original_cleanup_without_waiting_crash_lease(ori
     assert time.monotonic() - before < 3  # Original claim lease is 30 seconds.
 
 
-def test_current_epoch_claim_is_not_stolen_by_maintenance(original_unit):
-    run, pool, *_ = original_unit
+def test_stopped_lease_handoff_reclaims_same_epoch_cleanup(original_unit):
+    run, pool, _, _, state, _ = original_unit
     leave_claimed_cleanup(original_unit)
-    with pytest.raises(ResourceError, match='cleanup deadline'):
-        maintain(run.journal)
+    before = time.monotonic()
+    maintain(run.journal)
+    assert run.journal.execution_status()['attempt'] == 1
+    assert state.cleanup_complete('scope-1')
+    assert pool.snapshot()['charged']['cpu_millis'] == 0
+    assert not owner_rows(run.journal)
+    assert time.monotonic() - before < 3  # Original claim is 30s; real grace remains 1s.
+
+
+@pytest.mark.parametrize('unconfirmed', [False, True])
+def test_same_fence_keeps_active_cleanup_claim_and_unconfirmed_backoff(original_unit, unconfirmed):
+    run, pool, _, _, state, _ = original_unit
+    leave_claimed_cleanup(original_unit, release_owner=False)
+    cleanup = RunResourceState(run.journal, cleanup_scope='scope-1')
+    if unconfirmed:
+        allocation = state.read_allocation('scope-1', 'worker')
+        cleanup.record_observations('setup', [dict(allocation_id='worker', cleanup='UNCONFIRMED',
+            observation_revision=allocation['observation_revision'] + 1,
+            observed_at_ms=int(time.time() * 1000), conditions=['original exit still unknown'])])
+    def claim():
+        with run.journal._connection() as db:
+            return db.execute("SELECT status,claimed_epoch,claimed_until_ms FROM resource_intents "
+                "WHERE kind='ensure_absent'").fetchone()
+    before = claim()
+    run.journal._claim_execution(run.journal.recovery_identity(), 'setup', handoff_cleanup=True)
+    assert claim() == before and before[0] == 'claimed'
+    assert cleanup.claim_operations('setup', before[2] - 1, 1) == []
     assert pool.snapshot()['charged']['cpu_millis'] == 1000
     assert owner_rows(run.journal)
+    assert not state.cleanup_complete('scope-1')
 
 
 def test_cleanup_claims_only_its_scope_and_never_ensure_present(original_unit):
@@ -310,12 +347,45 @@ def test_cleanup_claims_only_its_scope_and_never_ensure_present(original_unit):
     cleanup = RunResourceState(run.journal, cleanup_scope='scope-1')
     operations = cleanup.claim_operations('setup', int(time.time() * 1000), 64)
     assert [(op['scope_id'], op['kind']) for op in operations] == [('scope-1', 'ensure_absent')]
-    result = ResourceManager(provider, cleanup)._reconcile_operation(operations[0])
+    result = ResourceManager(provider, cleanup)._reconcile_operation(operations[0], deadline=time.monotonic() + 1)
     cleanup.record_observations('setup', [result])
     assert cleanup.cleanup_complete('scope-1')
     with run.journal._connection() as db:
         assert db.execute("SELECT status FROM resource_intents WHERE scope_id='scope-2'").fetchall() == [('pending',)]
     run.journal.release_execution('setup')
+
+
+def test_fence_handoff_reclaims_only_original_closing_absence_claims(original_unit):
+    from test_u2_resources_local import plan_payload, sleep_argv
+    run, pool, _, provider, state, manager = original_unit
+    configuration = run.journal.recovery_identity()
+    run.journal.claim_execution(configuration, 'setup')
+    state.open_scope('setup', ResourceScope('scope-2', run.ref.run_id, {'provider': 'local'}, 'setup',
+        {'cpu_millis': 4000, 'memory_bytes': 4 * 1024 ** 3, 'max_workers': 4}))
+    manager.apply(MutationContext(RESOURCE_PROTOCOL_VERSION, 'scope-2', 1, 'setup', 'other', 0),
+                  plan_payload('scope-2', ['other'], sleep_argv(30)))
+    manager.close(MutationContext(RESOURCE_PROTOCOL_VERSION, 'scope-1', 1, 'setup', 'close', 1),
+        dict(mode='ABANDON', engine_receipt_ref='original-close', terminate_deadline_ms=1000, reason='test'))
+    claimed = state.claim_operations('setup', int(time.time() * 1000), 64)
+    assert {item['kind'] for item in claimed} == {'ensure_present', 'ensure_absent'}
+    with run.journal._connection() as db:
+        admission = db.execute("SELECT * FROM resource_intents WHERE scope_id='scope-2'").fetchall()
+    original_observation = state.read_allocation('scope-1', 'worker')
+    run.journal._claim_execution(configuration, 'replacement', handoff_cleanup=True)
+    with run.journal._connection() as db:
+        assert db.execute("SELECT * FROM resource_intents WHERE scope_id='scope-2'").fetchall() == admission
+        assert db.execute("SELECT status FROM resource_intents WHERE kind='ensure_absent'").fetchall() == [('pending',)]
+        assert db.execute("SELECT cleanup FROM resource_allocations WHERE allocation_id='worker'").fetchone() == ('REQUESTED',)
+    assert pool.snapshot()['charged']['cpu_millis'] == 1000
+    assert state.read_allocation('scope-1', 'worker') == original_observation
+    cleanup = RunResourceState(run.journal, cleanup_scope='scope-1')
+    with pytest.raises(ResourceError, match='Stale execution owner'):
+        cleanup.claim_operations('setup', int(time.time() * 1000), 1)
+    operations = cleanup.claim_operations('replacement', int(time.time() * 1000), 1)
+    result = ResourceManager(provider, cleanup)._reconcile_operation(operations[0], deadline=time.monotonic() + 1)
+    cleanup.record_observations('replacement', [result])
+    assert cleanup.cleanup_complete('scope-1') and pool.snapshot()['charged']['cpu_millis'] == 0
+    run.journal.release_execution('replacement')
 
 
 def test_unrecorded_spawn_cannot_release_an_inherited_busy_unit_lock(original_unit):
@@ -441,10 +511,10 @@ def test_full_original_pool_is_freed_before_replay_and_next_normal_run(tmp_path,
     # needs no spare worker, and subsequent ordinary SDK work can use it again.
     capacity = {'cpu_millis': charged['cpu_millis'], 'memory_bytes': 8 * 1024 ** 3}
     monkeypatch.setattr(dataflow_capacity, 'local_capacity', lambda: (domain, capacity))
-    assert write_graph(tmp_path, 'process').status == 'committed'
+    assert write_graph(tmp_path, 'process').completion == 'source_exhausted'
     assert pool.snapshot()['charged']['cpu_millis'] == 0
-    with RunContext.start(tmp_path / 'next'), data.local_execution(workers=2):
-        assert data.from_items([{'value': 9}]).take_all() == [{'value': 9}]
+    with RunContext.start(tmp_path / 'next'), _local_execution(workers=2):
+        assert data.from_items([{'value': 9}]).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': 9}]
     assert pool.snapshot()['charged'] == {'cpu_millis': 0, 'memory_bytes': 0}
 
 
@@ -458,7 +528,7 @@ def test_legacy_thread_scope_recovers_only_matching_original_evidence(tmp_path, 
             value = json.loads(raw)
             value['provider_binding'] = {'provider': 'local'}
             db.execute('UPDATE resource_scopes SET document=? WHERE scope_id=?', (json.dumps(value), scope))
-    assert write_graph(tmp_path, 'thread').status == 'committed'
+    assert write_graph(tmp_path, 'thread').completion == 'source_exhausted'
     assert pool_for(domain).snapshot()['charged'] == {'cpu_millis': 0, 'memory_bytes': 0}
 
 
@@ -542,7 +612,7 @@ def test_cleanup_claim_and_observation_keep_fenced_transaction(original_unit, mo
             assert db.execute("SELECT status FROM resource_intents WHERE kind='ensure_absent'").fetchall() == [('pending',)]
     else:
         operations = cleanup.claim_operations('setup', int(time.time() * 1000), 1)
-        result = ResourceManager(provider, cleanup)._reconcile_operation(operations[0])
+        result = ResourceManager(provider, cleanup)._reconcile_operation(operations[0], deadline=time.monotonic() + 1)
         assert result['cleanup'] == 'CONFIRMED'
         monkeypatch.setattr(cleanup, '_emit_event', fail)
         with pytest.raises(RuntimeError, match='after mutation fault'):

@@ -8,7 +8,6 @@ import pytest
 import yaml
 
 from demiflow import data
-from demiflow.execution.pipeline.checked import CheckedExecution
 from demiflow.execution.pipeline.local_kernel import local_execution
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.forge.flow_check import FlowChecker
@@ -36,12 +35,12 @@ def contract(tmp_path, definition, *, options=None):
                 'max_request_bytes': 1048576, 'max_response_bytes': 1048576, 'model_revision': 'fixture-v1',
                 'input_limits': {'max_images': 1, 'max_image_bytes': 1024, 'max_total_image_bytes': 1024}}
     settings.update(options or {})
-    body = "from demiflow import data\ndef run(*, target):\n    rows = data.from_items(" + repr([
+    body = 'from demiflow import data\nfrom demiflow.lance import LanceWriteSpec\ndef run(*, target):\n    rows = data.from_items(' + repr([
         {'candidates': ITEMS, 'image': 'data:image/png;base64,aW1hZ2U='}]) + ")\n"
-    body += "    result = rows.map_prompt_async('match', config='flows/prompt.yaml', inputs={'candidates': 'candidates', 'image': 'image'}, output='answer', call_output='call', error_output='error', concurrency=1, request_policy={'initial_concurrency': 1, 'max_concurrency': 1}, max_requests=2, token_budget={'unit': 'chars', 'max_input': 10000}, options=" + repr(settings) + ").materialize()\n"
-    body += "    return result.select_columns(['answer']).write_lance(target, mode='create', return_receipt=True)\n"
+    body += "    result = rows.map_prompt('match', config='flows/prompt.yaml', inputs={'candidates': 'candidates', 'image': 'image'}, output='answer', call_output='call', error_output='error', concurrency=1, max_requests=2, token_budget={'unit': 'chars', 'max_input': 10000}, options=" + repr(settings) + ").materialize()\n"
+    body += "    return result.select_columns(['answer']).write(LanceWriteSpec(target, mode='create'), mode='create').run()\n"
     (tmp_path / 'flows/model.py').write_text(body)
-    catalog = inspect_modules(['demiflow.data'], Path(data.__file__).resolve().parents[1], LIMITS)
+    catalog = inspect_modules(['demiflow.data', 'demiflow.lance'], Path(data.__file__).resolve().parents[1], LIMITS)
     target = str(tmp_path / 'out.lance')
     report = FlowChecker(tmp_path, catalog, {}, [target], resource_resolver=lambda tree, refs, bindings:
         resolve_flow_resources(tmp_path, tree, refs, bindings)).inspect('flows/model.py:run', {'target': target})
@@ -60,14 +59,10 @@ def test_managed_questions_preserve_partial_answers_and_exact_replay(server, tmp
     monkeypatch.chdir(tmp_path)
     (tmp_path / 'work').mkdir()
     def execute():
-        context = CheckedExecution(nodes=report['nodes'], edges=report['edges'], actions=report['actions'],
-            operators=report['operators'], source_root=tmp_path, limits=DEFAULT_LIMITS,
-            record=lambda *args: None, check_stop=lambda: None)
         with local_execution(workers=1, worker_mode='thread', partitions=1, memory_bytes=128 * 1024**2,
                              temp_directory=str(tmp_path / 'work')) as session:
             session._executor.resource_root = tmp_path
-            with context.bind_context():
-                flow.run(target=target)
+            flow.run(target=target)
     class Interrupted(Exception):
         pass
     # Replay the original native run. A second business SQLite journal and

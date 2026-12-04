@@ -14,70 +14,46 @@ def test_native_capacity_retry_preserves_exact_type():
 
 
 def test_native_capacity_refusal_is_not_memoized_or_charged(tmp_path, monkeypatch):
-    with interrupted_run(tmp_path/'run') as run, service(run) as (authority, store, _):
-        journal = authority._native_journal()
-        def full(request):
+    import pytest
+    from test_release_work_authority import _bound_worker
+    from test_native_request_budget import _declarations, _command
+    from demiflow.execution.journal import request_budget
+    with _bound_worker(tmp_path, configure=_declarations) as (_, authority, _, _, client, _):
+        request = _command(authority)
+        def full(*args, **kwargs):
             raise _CapacityPending()
-        request = event(run, store)
         with monkeypatch.context() as patch:
-            patch.setattr(journal, 'reserve', full)
-            try:
-                authority.dispatch(request)
-            except _CapacityPending:
-                pass
-            else:
-                raise AssertionError('The original capacity refusal must reach the RPC encoder')
+            patch.setattr(request_budget, 'reserve', full)
+            with pytest.raises(_CapacityPending):
+                client.native_request(request)
         assert request.operation_id not in authority._native_reserve_replies
-        with run.journal._connection() as db:
-            assert db.execute('SELECT count(*) FROM calls').fetchone()[0] == 0
-            assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone() is None
-        # The exact same command can be admitted when capacity becomes free.
-        reply = authority.dispatch(request)
-        assert reply.payload['value'] is True
-        assert authority.dispatch(request) == reply
-        with run.journal._connection() as db:
-            assert db.execute('SELECT count(*) FROM calls').fetchone()[0] == 1
-            assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0] == 1
+        assert authority._journal.budget_consumed('requests') == 0
+        with authority._journal._connection() as db:
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
+        assert client.native_request(request).value is True
+        assert client.native_request(request).value is True
+        assert authority._journal.budget_consumed('requests') == 1
 
 
-def test_real_eight_concurrent_prompts_wait_for_original_response_capacity(tmp_path, native_server, monkeypatch):
-    from demiflow.execution.journal.prompt import RunPromptJournal
+def test_real_eight_concurrent_prompts_use_quota_without_response_store(tmp_path, native_server, monkeypatch):
     import time
     from types import SimpleNamespace
+    from test_native_budget_without_records import _reject_record_store, _no_records
+    _reject_record_store(monkeypatch)
     native_server.barrier = SimpleNamespace(wait=lambda timeout: time.sleep(.05))
-    pending, runs = [], []
-    apply = RunPromptJournal._apply_operation
-    def observe(journal, db, item, effects):
-        if not runs:
-            runs.append(journal.run)
-        try:
-            return apply(journal, db, item, effects)
-        except _CapacityPending:
-            # Observe the real pre-admission branch, do not manufacture it.
-            pending.append(item.payload[0])
-            assert db.execute('SELECT 1 FROM calls WHERE request_key=?', (item.payload[0],)).fetchone() is None
-            raise
-    monkeypatch.setattr(RunPromptJournal, '_apply_operation', observe)
-    # Keep the original test's 64 MiB control budget and 8 MiB+64 KiB response
-    # bound: eight concurrent calls cannot all reserve responses at once.
     from demiflow.data.api import DataAPI
-    # Supply the plan's resident workspace while keeping its response budget unchanged.
+    # Preserve the original 64 MiB control budget and 8 MiB response limit.
     with RunContext.start(tmp_path/'run', limits={'memory_bytes': 512*1024**2,
-            'max_row_bytes': 16*1024**2, 'max_batch_bytes': 16*1024**2}):
-        saved = DataAPI().from_items([{'item': str(i)} for i in range(8)]).map_prompt_async('enrich',
+            'max_row_bytes': 16*1024**2, 'max_batch_bytes': 16*1024**2}) as run:
+        saved = DataAPI().from_items([{'item': str(i)} for i in range(8)]).map_prompt('enrich',
                 config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer', concurrency=8,
                 max_requests=8, options={'trust_env': False}).materialize()
     try:
-        run = runs[0]
         assert run.limits['max_control_bytes'] == 64*1024**2
-        assert run.directory.is_relative_to('/tmp')
-        assert len(saved.take_all()) == len(native_server) == 8
-        assert all(row['answer'] == 'ok' for row in saved.take_all())
-        assert pending
-        with run.journal._connection() as db:
-            assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0] == 8
-            assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0] == 8
-            assert int(db.execute("SELECT value FROM journal_state WHERE name='native_response_reserved'").fetchone()[0]) == 0
+        rows = saved.take_all(max_rows=1_000_000, max_bytes=1024**3)
+        assert len(rows) == len(native_server) == 8
+        assert all(row['answer'] == 'ok' for row in rows)
+        _no_records(run, 8)
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     finally:
         saved.release()

@@ -87,7 +87,7 @@ def test_f2_worker_crash_recovers_acked_prefix_exactly_once(tmp_path):
         with RunContext.start(tmp_path / "run",
                               limits={"checkpoint_rows": 2, "checkpoint_interval_ms": 60000}) as run:
             reference = run.ref
-            dataset.materialize().take_all()  # worker SIGKILLs mid-chain
+            dataset.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)  # worker SIGKILLs mid-chain
     from runtime_v3_owned_crash import assert_worker_loss
     assert_worker_loss(failure.value)
     assert_worker_killed(crash_marker, tmp_path / 'run')
@@ -102,7 +102,7 @@ def test_f2_worker_crash_recovers_acked_prefix_exactly_once(tmp_path):
         assert len(sources) == 1 and not sources[0]['pending_refs']
         acknowledged_prefix = sources[0]['next_sequence']
         assert 0 < acknowledged_prefix <= 4
-        rows = dataset.materialize().take_all()
+        rows = dataset.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == expected
         facts = run2.journal.execution_commits(_chain_child_id(run2))
         sequences = [fact["sequence"] for fact in facts]
@@ -156,13 +156,13 @@ def test_f3_driver_restart_recovers_prepared_before_recompute(tmp_path, monkeypa
                               limits={"checkpoint_rows": 4, "checkpoint_interval_ms": 60000}) as run:
             reference = run.ref
             old_fence = run.fence
-            dataset.materialize().take_all()  # faults after the first cut is prepared
+            dataset.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)  # faults after the first cut is prepared
     assert faulted, "the after_prepared fault window did not fire"
 
     # Real driver restart: a new attempt/fence resumes the interrupted run.
     with RunContext.resume(reference) as run2:
         assert run2.attempt == 2 and run2.fence != old_fence
-        rows = dataset.materialize().take_all()
+        rows = dataset.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == expected
         with run2.journal._connection() as db:
             owner = db.execute("SELECT attempt,fence FROM runtime_owner").fetchone()
@@ -191,13 +191,13 @@ def test_f3_completed_chain_short_circuits_reentry(tmp_path):
         with RunContext.start(tmp_path / "run",
                               limits={"checkpoint_rows": 4, "checkpoint_interval_ms": 60000}) as run:
             reference = run.ref
-            assert dataset.materialize().take_all() == expected
+            assert dataset.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == expected
             before_records = process_records(run.directory)
             raise RuntimeError("later action failed")
     with RunContext.resume(reference) as run2:
         # terminal.complete short-circuits before any worker provisioning or
         # duplicate commit (the restart-after-completion exactly-once gap).
-        assert dataset.materialize().take_all() == expected
+        assert dataset.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == expected
         facts = run2.journal.execution_commits(_chain_child_id(run2))
         assert all(fact["status"] == "acked" for fact in facts)
         assert process_records(run2.directory) == before_records

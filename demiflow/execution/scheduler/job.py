@@ -23,7 +23,16 @@ class JobAllocation:
                                self.run.fence, operation + '-' + self.key, revision)
 
     def admit(self, scheduler, occurrence, profile, launch, *, authority, timeout_ms):
+        scratch = profile.requests.get('scratch_bytes', 0)
+        if scratch:
+            capacity = self.manager.provider.pool.capacity.get('scratch_bytes')
+            if capacity is None:
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Managed job deployment declares no scratch capacity')
+            if scratch > capacity or scratch > self.run.limits['max_scratch_bytes']:
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Managed job scratch exceeds original deployment or run capacity')
         host, budget = scheduler.place_job(occurrence, profile, self.key)
+        if 'scratch_bytes' in profile.requests:
+            budget = {**budget, 'scratch_bytes': min(profile.requests['scratch_bytes'], self.run.limits['max_scratch_bytes'])}
         if host != 'local':
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'The managed process carrier needs one local resource host')
         binding = job_provider_binding(self.manager, profile, authority)
@@ -49,7 +58,7 @@ class JobAllocation:
         if not observe_only:
             self.manager.reconcile_once(self.run.fence, deadline, 1)
         status = self.manager.state.read_allocation(self.scope_id, self.key)
-        return observe_job_phase(self.manager.provider, self.scope_id, self.key, status)
+        return observe_job_phase(self.manager.provider, self.scope_id, self.key, status, deadline=deadline)
 
     def retire(self, *, cancelled, timeout_ms):
         scope = self.manager.state.scope(self.scope_id)

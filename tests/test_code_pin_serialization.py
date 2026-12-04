@@ -31,6 +31,7 @@ edit it. F10/workbench.js is D's. No paid model, no network. Real-workbench test
 use the self-contained forge demo workspace; recovery tests write only under
 pytest tmp_path and kill only their own managed worker.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import importlib
 import os
 import sys
@@ -216,15 +217,15 @@ def test_f7c_default_edit_same_run_resume_refuses(tmp_path, monkeypatch, form):
     rows_in = [{"x": i} for i in range(8)]
 
     def pipeline():
-        return (data.from_items(rows_in).map_async(transform, concurrency=1)
-                .map_async(hook, concurrency=1))
+        return (data.from_items(rows_in).map(transform, concurrency=1)
+                .map(hook, concurrency=1))
 
     root = tmp_path / "run"
     with pytest.raises(DataflowError) as crashed:
         with RunContext.start(root, limits=LIMITS) as run:
             reference = run.ref
-            with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                pipeline().materialize().take_all()
+            with _local_execution(workers=1, worker_mode="process", partitions=1):
+                pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     # SIGKILL belongs to an actual managed child, never pytest's thread host.
     assert crashed.value.code == 'UNKNOWN_EFFECT'
     assert 'worker connection closed' in str(crashed.value)
@@ -238,10 +239,10 @@ def test_f7c_default_edit_same_run_resume_refuses(tmp_path, monkeypatch, form):
     # Edit ONLY the default-arg-referenced helper; the closure's pickle bytes unchanged.
     paths[helper].write_text("def delta():\n    return 9999\n")
     importlib.reload(sys.modules[helper])
-    with pytest.raises(DataflowError, match="Loaded program code differs from the sealed pin") as excinfo:
+    with pytest.raises(DataflowError, match="Loaded program identity differs.*Start a new run") as excinfo:
         with RunContext.resume(reference):
-            with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                pipeline().materialize().take_all()
+            with _local_execution(workers=1, worker_mode="process", partitions=1):
+                pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not isinstance(excinfo.value, TimeoutError)
     assert excinfo.value.code == 'INVALID_CONTRACT'  # existing v3 code-pin rejection vocabulary
     assert journal.execution_commits('action-1') == commits
@@ -263,8 +264,9 @@ def test_f7c_default_edit_worker_load_gate_refuses(sealed, tmp_path, monkeypatch
     load()      # unedited passes
     paths[helper].write_text("def delta():\n    return 9999\n")
     importlib.reload(sys.modules[helper])
-    with pytest.raises(DataflowError, match="Loaded program code differs"):
+    with pytest.raises(DataflowError, match="Loaded program identity differs.*Start a new run") as error:
         load()
+    assert error.value.code == 'INVALID_CONTRACT'
 
 
 # === F7c: unedited manifest stable + a clean capturing run succeeds (no false refuse) ===
@@ -287,9 +289,9 @@ def test_f7c_default_clean_run_succeeds(tmp_path, monkeypatch, form):
     rows_in = [{"x": i} for i in range(8)]
     root = tmp_path / "run"
     with RunContext.start(root, limits=LIMITS):
-        with data.local_execution(workers=1, worker_mode="thread", partitions=1):
-            out = (data.from_items(rows_in).map_async(transform, concurrency=1)
-                   .materialize().take_all())
+        with _local_execution(workers=1, worker_mode="thread", partitions=1):
+            out = (data.from_items(rows_in).map(transform, concurrency=1)
+                   .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert {r["input"]: r["value"] for r in out} == {i: i + 1 for i in range(8)}
 
 

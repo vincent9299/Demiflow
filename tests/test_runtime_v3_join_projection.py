@@ -1,4 +1,5 @@
 """Original finite scope proof, typed key projection, and original join scratch."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 import math
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ from test_runtime_v3_finite_borrow import fixture, make_seal, record
 
 
 def port_for(svc, seal, spec):
-    port = _SpoolPort('input', svc, 4)
+    port = _SpoolPort('input', svc, 4, memory_bytes=svc.bounds.max_resident_bytes // 2, allow_spill=False)
     for entry in validate_finite_members(svc, seal, spec, target='c0'):
         port.adopt(entry)
     port.finish()
@@ -36,7 +37,7 @@ def test_join_projection_keeps_original_routes_and_revalidates_after_restore(tmp
             raw = state_codec.dumps(port.snapshot(), max_bytes=svc.bounds.max_state_bytes)
             saved = state_codec.loads(raw, max_bytes=svc.bounds.max_state_bytes)
             assert all(type(item['input']) is dict for item in saved['borrowed'])
-            port = _SpoolPort('restored', svc, 4)
+            port = _SpoolPort('restored', svc, 4, memory_bytes=svc.bounds.max_resident_bytes // 2, allow_spill=False)
             port.restore(saved)
             assert port._borrowed_proofs == {}
         calls = []
@@ -215,7 +216,7 @@ def test_fixed_lance_probe_filters_before_finite_port_and_preserves_right_multip
         reads.clear()
         ports.clear()
         with RunContext.start(tmp_path/case,limits={'memory_bytes':1<<30,'max_row_bytes':65536,
-                'max_batch_bytes':2<<20}), data.local_execution(workers=2,partitions=1,
+                'max_batch_bytes':2<<20}), _local_execution(workers=2,partitions=1,
                 worker_mode='thread',memory_bytes=1<<30):
             left = data.read_lance(uri,version=source.version)
             right_table = pa.table({'rk':pa.array(right,type=pa.int64()), 'v':range(len(right))})
@@ -253,7 +254,7 @@ def test_fixed_lance_join_rebuilds_filter_from_closed_right_after_source_cut(tmp
             raise Interrupted()
         return result
     def local():
-        return data.local_execution(workers=2,partitions=1,worker_mode='thread',memory_bytes=1<<30)
+        return _local_execution(workers=2,partitions=1,worker_mode='thread',memory_bytes=1<<30)
     with pytest.raises(Interrupted), RunContext.start(tmp_path/'run',limits={'memory_bytes':1<<30,
             'checkpoint_rows':16,'max_row_bytes':65536,'max_batch_bytes':2<<20}) as run, local():
         ref = run.ref
@@ -276,7 +277,7 @@ def test_fixed_join_does_not_skip_unrepresentable_source_payloads(tmp_path):
     lance.write_dataset(pa.table({'k':[4,5], 'wide':pa.array([b'x'*8192]*2, type=pa.binary(8192))}),uri)
     with pytest.raises(DataflowError, match='BUDGET_EXCEEDED|exceeds max_row_bytes|byte budget'):
         with RunContext.start(tmp_path/'run',limits={'memory_bytes':1<<30,'max_row_bytes':4096,
-                'max_batch_bytes':65536}),data.local_execution(worker_mode='thread',workers=2,partitions=1):
+                'max_batch_bytes':65536}),_local_execution(worker_mode='thread',workers=2,partitions=1):
             right = data.from_items([{'rk':27}])
             list(data.read_lance(uri,version=1).join(right,on='k',right_on='rk',how='semi').iter_rows())
 
@@ -294,7 +295,7 @@ def test_early_close_fixed_join_can_read_complete_result_on_resume(tmp_path):
         left = data.read_lance(source.uri,version=1,batch_size=32)
         return left.join(data.from_items([{'rk':1,'v':8},{'rk':1,'v':4}]),on='k',right_on='rk').iter_rows()
     def local():
-        return data.local_execution(workers=2,partitions=1,worker_mode='thread',memory_bytes=1<<30)
+        return _local_execution(workers=2,partitions=1,worker_mode='thread',memory_bytes=1<<30)
     with pytest.raises(InterruptedAfterAction):
         with RunContext.start(tmp_path/'run',limits={'memory_bytes':1<<30,'checkpoint_rows':32}) as run, local():
             ref = run.ref
@@ -318,7 +319,7 @@ def test_fixed_join_take_completes_at_its_declared_limit(tmp_path):
     from demiflow.execution import RunContext
 
     source = lance.write_dataset(pa.table({'seq':range(24),'k':[1]*24}),str(tmp_path/'left.lance'))
-    with RunContext.start(tmp_path/'run',limits={'memory_bytes':1<<30}) as run, data.local_execution(
+    with RunContext.start(tmp_path/'run',limits={'memory_bytes':1<<30}) as run, _local_execution(
             workers=2,partitions=1,worker_mode='thread',memory_bytes=1<<30):
         joined = data.read_lance(source.uri,version=1).join(data.from_items([{'k':1}]),on='k',how='semi')
         assert [row['seq'] for row in joined.take(3)] == [0,1,2]
@@ -340,7 +341,7 @@ def test_fixed_join_honors_original_source_credit_once(tmp_path, right_key):
     encoded = _encoded_size(row,max_bytes=65536)
     def evaluate(cap):
         with RunContext.start(tmp_path/str(cap),limits={'memory_bytes':1<<30,'max_row_bytes':65536,
-                'checkpoint_unconfirmed_rows':1,'checkpoint_unconfirmed_bytes':cap}),data.local_execution(
+                'checkpoint_unconfirmed_rows':1,'checkpoint_unconfirmed_bytes':cap}),_local_execution(
                 worker_mode='thread',workers=1,partitions=1,memory_bytes=1<<30):
             right = data.from_items([{'rk':right_key}])
             return list(data.read_lance(source.uri,version=1).join(right,on='k',right_on='rk').iter_rows())

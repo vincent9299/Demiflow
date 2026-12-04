@@ -1,4 +1,5 @@
 """Bounded source/spool execution through real Dataset and committed cursors."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import sqlite3
 import pytest
 
@@ -29,16 +30,16 @@ def test_sql_recovery_reuses_sealed_spool_after_database_changes(tmp_path, monke
             raise Interrupted()
         return result
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2}) as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2}) as run, _local_execution():
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, 'pump', interrupt)
-                pipeline().take_all()
+                pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     with sqlite3.connect(path) as db:
         db.execute('delete from records')
         db.execute('insert into records values (99)')
-    with RunContext.resume(reference), data.local_execution():
-        assert pipeline().take_all() == [{'n': n} for n in range(6)]
+    with RunContext.resume(reference), _local_execution():
+        assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(6)]
     assert connects.read_text().splitlines() == ['connect']
 
 
@@ -56,6 +57,6 @@ def test_batch_generator_streams_first_result_before_producing_rest(tmp_path):
     def downstream(row):
         consumed.write_text('delivered')
         return row
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
-        rows = data.from_items([{'n': 1}]).map_batches(expand, batch_size=1).map(downstream).take_all()
+    with RunContext.start(tmp_path / 'run'), _local_execution():
+        rows = data.from_items([{'n': 1}]).map_batches(expand, batch_size=1).map(downstream).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'n': 0}, {'n': 1}]

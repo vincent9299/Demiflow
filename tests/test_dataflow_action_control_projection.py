@@ -12,7 +12,7 @@ def test_deep_action_retains_original_journal_but_control_reply_is_narrow(tmp_pa
     source = {'leaf': 'original prompt schema'}
     for _ in range(30):
         source = {'source': source}
-    declaration = {'kind': 'write_lance', 'source': source}
+    declaration = {'kind': 'run', 'source': source}
     # A control read must not complete the action; the run correctly remains
     # unconfirmed when this intentionally execution-free probe exits.
     with pytest.raises(RecoveryContractError, match='unconfirmed actions'), RunContext.start(tmp_path / 'run') as run:
@@ -21,6 +21,7 @@ def test_deep_action_retains_original_journal_but_control_reply_is_narrow(tmp_pa
             # workers/store are needed for this side-effect-free control read.
             authority = object.__new__(DriverJournalService)
             authority._action = action
+            authority._journal = run.journal
             original = action.record['declaration']
             with pytest.raises(DataflowError, match='depth budget'):
                 ControlReply(operation_id='0' * 64, status='ok', payload={

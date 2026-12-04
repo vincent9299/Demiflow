@@ -141,3 +141,139 @@ def compact_scan_batches(batches, *, services, target_rows):
 def fallback_row(batch, index):
     """The existing typed-row path, also the pure-copy negative-test seam."""
     return batch.slice(index, 1).to_pylist()[0]
+
+
+def native_source_rows(batch, *, reader, extra_fields=()):
+    """Keep fixed Arrow parents in bounded, unbound native row layouts.
+
+    None permits the original fallback for unsupported physical types. An
+    invalid layout or exceeded budget is an error. No artifact, column copy,
+    fabricated source identity or transport is created here.
+    """
+    import pyarrow as pa
+    from demiflow.execution.contracts.record_schema import encode
+    from demiflow.execution.contracts.record_codec import _encode_value
+    bounds = reader._services.bounds
+    schemas = {}
+
+    def supported(array):
+        kind = array.type
+        if pa.types.is_struct(kind):
+            if array.offset or any(not supported(array.field(i)) for i in range(kind.num_fields)):
+                return False
+        elif pa.types.is_list(kind) or pa.types.is_large_list(kind):
+            if not supported(array.values):
+                return False
+        elif not (pa.types.is_boolean(kind) or pa.types.is_integer(kind) or pa.types.is_floating(kind)
+                  or pa.types.is_decimal(kind) or pa.types.is_temporal(kind)
+                  or pa.types.is_fixed_size_binary(kind) or pa.types.is_binary(kind)
+                  or pa.types.is_string(kind) or pa.types.is_large_binary(kind) or pa.types.is_large_string(kind)):
+            return False
+        schemas[kind] = encode(pa.schema([pa.field('value', kind)]), bounds=bounds)
+        return True
+
+    if len(set(batch.schema.names)) != len(batch.schema.names):
+        return None
+    if any(not supported(column) for column in batch.columns):
+        return None
+    additions = tuple((name, _encode_value(value)) for name, value in extra_fields)
+    replaced = {name for name, _ in additions}
+
+    def rows():
+        from demiflow.execution.contracts.buffer_layout import (
+            BufferBlock, BufferRowRef, retained_buffer_bytes, layout_bytes, validate_buffer_layout)
+        from demiflow.execution.contracts.record_codec import metadata_structure_bound, admit_workspace
+        from demiflow.execution.contracts.dataflow_codec import _walk_budget
+        from demiflow.execution.contracts.dataflow import stage_resident_bytes
+        from .source_readers import FileReader
+        values, buffers, spans, indices = [], [], [], {}
+
+        def array_node(array):
+            kind = array.type
+            children = ([array_node(array.field(i)) for i in range(kind.num_fields)]
+                        if pa.types.is_struct(kind) else [array_node(array.values)]
+                        if pa.types.is_list(kind) or pa.types.is_large_list(kind) else [])
+            slots = []
+            for buffer in array.buffers()[:kind.num_buffers]:
+                if buffer is None:
+                    slots.append(None)
+                    continue
+                key = buffer.address, buffer.size
+                if key not in indices:
+                    indices[key] = len(buffers)
+                    buffers.append(memoryview(buffer).cast('B').toreadonly())
+                    spans.append(dict(length=buffer.size, alignment=1))
+                slots.append(indices[key])
+            values.append(dict(kind='arrow_array', type_schema=schemas[kind], length=len(array),
+                offset=array.offset, null_count=array.null_count, buffer_indices=slots, children=children))
+            return len(values) - 1
+
+        columns = [(name, array_node(column)) for name, column in zip(batch.schema.names, batch.columns)]
+        columns = [(name, column) for name, column in columns if name not in replaced]
+        extras = []
+        for name, value in additions:
+            values.append(dict(kind='scalar', value=value))
+            extras.append([name, len(values) - 1])
+        views = tuple(buffers)
+        # Include projected-away columns retained by the original batch owner.
+        backing = max(batch.get_total_buffer_size(), retained_buffer_bytes(views))
+        base = dict(schema='demiflow.buffer_layout.v1', records=[], values=values, buffers=spans)
+        maximum = 2**63 - 1
+        row_nodes = [dict(kind='arrow_element', array_index=maximum, row_index=maximum)
+                     for _ in columns]
+        row_nodes.append(dict(kind='mapping', fields=[[name, maximum] for name, _ in columns] + extras))
+        row_template = [dict(value_index=maximum), row_nodes]
+        def nodes(value):
+            if type(value) is dict:
+                return 1 + sum(nodes(key) + nodes(item) for key, item in value.items())
+            if type(value) in (tuple, list):
+                return 1 + sum(nodes(item) for item in value)
+            return 1
+        base_nodes, row_count = nodes(base), nodes(row_template)
+        base_bytes = max(len(layout_bytes(base)), _walk_budget(base, bounds.max_depth)[1])
+        row_bytes = max(len(layout_bytes(row_template)), _walk_budget(row_template, bounds.max_depth)[1]) + 2
+        count = min(512, (min(65536, bounds.max_nodes) - base_nodes) // row_count,
+                    (min(1024 * 1024, bounds.max_control_bytes) - base_bytes) // row_bytes)
+        if count < 1:
+            raise DataflowError('BUDGET_EXCEEDED', 'Arrow source layout cannot fit one bounded row')
+        base_memory = metadata_structure_bound(base)
+        row_memory = metadata_structure_bound(row_template)
+        previous_block = reader._native_source_block
+        previous_hold = reader._native_source_hold
+        try:
+            for start in range(0, batch.num_rows, count):
+                reader._services.check_stop()
+                size = min(count, batch.num_rows - start)
+                metadata = 3 * (base_memory + size * row_memory)
+                # FileReader already holds this batch in its decoder window.
+                extra = metadata + (0 if isinstance(reader, FileReader) else backing)
+                peak = reader.buffered_bytes + extra
+                shared = getattr(reader, '_shared_frame_call', None)
+                if shared is not None:
+                    shared(admit_workspace, peak, bounds, _frame_source_reader_growth=reader)
+                else:
+                    admit_workspace(peak, bounds,
+                        resident_bytes=stage_resident_bytes(getattr(reader._services, 'assignment', None)),
+                        retained=reader.retained_bytes - reader.buffered_bytes)
+                current, records = list(values), []
+                for index in range(start, start + size):
+                    fields = []
+                    for name, column in columns:
+                        current.append(dict(kind='arrow_element', array_index=column, row_index=index))
+                        fields.append([name, len(current) - 1])
+                    current.append(dict(kind='mapping', fields=fields + extras))
+                    records.append(dict(value_index=len(current) - 1))
+                layout = dict(schema='demiflow.buffer_layout.v1', records=records, values=current, buffers=spans)
+                validate_buffer_layout(layout, views, bounds=bounds, allow_unbound=True)
+                block = BufferBlock(layout, views, batch, backing)
+                reader._native_source_block = block
+                reader._native_source_hold = metadata + (0 if isinstance(reader, FileReader) else backing)
+                del current, records, layout
+                for index in range(size):
+                    yield BufferRowRef(block, index)
+                del block
+        finally:
+            reader._native_source_block = previous_block
+            reader._native_source_hold = previous_hold
+
+    return rows()

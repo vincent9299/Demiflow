@@ -20,9 +20,9 @@ from .schema import ForgeError
 
 
 PUBLIC_MODULES = (
-    "demiflow", "demiflow.data", "demiflow.execution", "demiflow.operator_llm", "demiflow.agent",
+    "demiflow", "demiflow.data", "demiflow.lance", "demiflow.execution", "demiflow.operator_llm", "demiflow.agent",
     "demiflow.inference", "demiflow.services", "demiflow.objects", "demiflow.embeddings",
-    "demiflow.collect.raw_contract", "demiflow.secrets", "demiflow.queue",
+    "demiflow.collect", "demiflow.collect.raw_contract", "demiflow.secrets",
 )
 _SDK_ROOT = Path(__file__).resolve().parents[1]
 
@@ -31,6 +31,7 @@ def discover_public_sdk_modules(*, include_unlisted: bool = False) -> tuple[str,
     """Return active public SDK modules, including `demiflow.training` whenever public."""
     candidates = (
         'demiflow.data',
+        'demiflow.lance',
         'demiflow.training',
         'demiflow.execution',
         'demiflow.operator_llm',
@@ -167,6 +168,12 @@ def _signature(value, kind, maximum):
                 if (type(declared) is dataclasses.Field and p.default is dataclasses._HAS_DEFAULT_FACTORY
                         and any(declared.default_factory is factory for factory in (dict, list, tuple))):
                     declared_default = {} if declared.default_factory is dict else [] if declared.default_factory is list else ()
+                elif (type(declared) is dataclasses.Field and p.default is dataclasses._HAS_DEFAULT_FACTORY
+                        and 'demiflow_flow_default' in declared.metadata):
+                    # A native pure declaration may provide an accepted literal
+                    # equivalent. Catalogue inspection never runs its factory.
+                    declared_default = declared.metadata['demiflow_flow_default']
+                    bounded_json(declared_default, maximum)
             item["default"] = _literal(declared_default)
             item["default_value"] = default_value(declared_default)
             label += " = " + item["default"]
@@ -276,7 +283,7 @@ def _record(identifier, value, owner_module, root, limits, member_owner=None, *,
 
 
 def _public_export(module, label, root, *, depth=0):
-    """Resolve the two owned lazy facades without calling arbitrary getters.
+    """Resolve the declared owned lazy facades without calling arbitrary getters.
 
     Public names and canonical targets are data declarations. Underlying module
     imports remain trusted platform imports; class descriptors are not evaluated.
@@ -286,6 +293,7 @@ def _public_export(module, label, root, *, depth=0):
         return namespace[label]
     expected = {"demiflow": root / "__init__.py",
                 "demiflow.data": root / "data/__init__.py",
+                "demiflow.collect": root / "collect/__init__.py",
                 "demiflow.execution": root / "execution/__init__.py",
                 "demiflow.execution.contracts": root / "execution/contracts/__init__.py"}
     name = namespace.get("__name__")

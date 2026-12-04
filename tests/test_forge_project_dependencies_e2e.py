@@ -850,8 +850,9 @@ def run(*, digest, target):
     )
     fitted = data.from_items([{'x': 1}]).fit(recipe=recipe)
     holdout = data.from_items([{'x': 5}])
-    scores = fitted.checkpoints.select(steps=[100, 200]).predict(on=holdout)
-    return scores.write_lance(target, mode='create', schema=pa.schema([('x', pa.int64()), ('decoded', pa.int64())]), return_receipt=True)
+    scores = holdout.map_batches(fitted.select(steps=[100, 200]))
+    from demiflow.lance import LanceWriteSpec
+    return scores.write(LanceWriteSpec(target, mode='create', schema=pa.schema([('x', pa.int64()), ('decoded', pa.int64())])), mode='create').run()
 ''', encoding='utf-8')
 
     _, binding = setup_request(tmp_path, managed=True)
@@ -874,7 +875,9 @@ def run(*, digest, target):
     registry.set_python(reg_path, wid, expected=digest, python=sys.executable)
     auth = WebAuthority(str(proj.resolve()), wid, str(reg_path.resolve()), 'run_submit', True, True)
 
-    prepared = runs.prepare(proj, 'flows/train.py:run', params='configs/train.json', authority=auth)
+    from demiflow.execution.hosts.capacity import local_capacity_domain
+    with local_capacity_domain(str(tmp_path / 'training-capacity'), scratch_bytes=2 << 20):
+        prepared = runs.prepare(proj, 'flows/train.py:run', params='configs/train.json', authority=auth)
     assert prepared['status'] == 'prepared'
     monkeypatch.delenv('DEMIFLOW_TRAINING_DEPLOYMENT')
     runs.start(proj, prepared['run_id'], expected=prepared['digest'], authority=auth)

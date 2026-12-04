@@ -8,7 +8,6 @@ objects are given this tree-resident test file as their __file__ so the IL012
 in-process tree-binding assertion still holds for every loaded demiflow module.
 """
 from __future__ import annotations
-from demiflow.execution.outputs import terminal_scalar as terminal_output
 
 import hashlib
 import math
@@ -262,6 +261,11 @@ def _bind_tree():
 # Fake store / services / record helpers (test domain).
 # ---------------------------------------------------------------------------
 class FakeStore:
+    store_id = 'fake'
+    def file_window(self, *, maximum):
+        from demiflow.execution.contracts.dataflow import ArtifactFileWindow
+        return ArtifactFileWindow(maximum, 0, 0, 0)
+
     def __init__(self):
         self.objects = {}
         self.released = []
@@ -310,7 +314,7 @@ class FakeStore:
         self.objects[key] = data
         return ArtifactRef(digest, len(data), "fake", key, media_type)
 
-    def read(self, ref, *, max_bytes):
+    def read(self, ref, *, max_bytes, chunk_bytes=None):
         data = self.objects[ref.key]
         if hashlib.sha256(data).hexdigest() != ref.digest:
             raise DataflowError("CORRUPT_ARTIFACT", "digest mismatch")
@@ -365,7 +369,17 @@ def spec(kind, configuration=None, inputs=None, **kw):
                   profile=ResourceProfile(requests={"cpu_millis": 1000, "memory_bytes": 8 << 20}),
                   output_bound_bytes=10 ** 9, mergeable=True)
     values.update(kw)
-    return real_dto.KernelSpec(kind=kind, configuration=cfg, inputs=tuple(inputs or ()), **values)
+    value = real_dto.KernelSpec(kind=kind, configuration=cfg, inputs=tuple(inputs or ()), **values)
+    from demiflow.execution.contracts.dataflow_kinds import kind_records
+    if kind in kind_records() and not any(key in cfg for key in
+            ('execution_contract', 'binding_adapter', 'ordered_output')):
+        # New executable fixtures consume the same passive compiler facts as
+        # real plans. Explicit malformed/legacy DTO tests keep their inputs.
+        from dataclasses import replace
+        from demiflow.execution.compiler_support.dataflow_native import operator_execution_fields
+        fields, effect = operator_execution_fields(value)
+        value = replace(value, configuration={**cfg, **fields}, effect=effect)
+    return value
 
 
 def rid(label):
@@ -402,7 +416,7 @@ def program(value, kind="callable"):
 # ---------------------------------------------------------------------------
 def test_k001():
     svc = services()
-    for kind in ("MapOp", "join", "reduce", "groups", "union", "SortOp", "aggregate", "RepartitionOp"):
+    for kind in ("MapOp", "join", "reduce", "groups", "union", "SortOp", "AggregateOp", "RepartitionOp"):
         kernel = kdf.make_kernel(spec(kind), services=svc, partition_id="p0")
         assert isinstance(kernel, OperatorKernel), kind
         assert kernel._instance is None  # construction performs no execution
@@ -442,7 +456,7 @@ def test_k002():
         list(kdf.invoke_unary(s, rec({"v": 5}), instance=lambda r: [{"i": i} for i in range(r["v"])], services=svc_small))
     assert exc.value.code == "BUDGET_EXCEEDED"
 
-    s = spec("DropColumnsOp", {"columns": ["missing"]})
+    s = spec("DropColumnsOp", {"columns": ["missing"]}, inputs=[InputPort("input", "incremental")])
     with pytest.raises(DataflowError) as exc:
         list(kdf.invoke_unary(s, rec({"v": 1}), instance=None, services=svc))
     assert exc.value.code == "INVALID_CONTRACT"
@@ -457,7 +471,8 @@ def test_k003():
     s = spec("MapBatchesOp", {"batch_format": "default"})
     out = list(kdf.invoke_batch(s, records, instance=lambda b: [{"v": v * 10} for v in b["v"]], services=svc))
     assert rows_of(out) == [{"v": 10}, {"v": 20}]
-    assert out[0].record_id == records[0].record_id  # positional provenance
+    assert out[0].record_id != records[0].record_id  # arbitrary cardinality has no positional proof
+    assert len({record.record_id for record in out}) == len(out)
 
     # Arrow/pandas cast keeps source rows alive alongside converted buffers.
     s = spec("MapBatchesOp", {"batch_format": "pyarrow"})
@@ -466,7 +481,7 @@ def test_k003():
         list(kdf.invoke_batch(s, records, instance=lambda b: b, services=svc_tight))
     assert exc.value.code == "BUDGET_EXCEEDED"
 
-    s = spec("BatchMapOp")
+    s = spec("MapBatchesOp", {"batch_format": "rows"})
     out = list(kdf.invoke_batch(s, records, instance=lambda b: [{"sum": sum(r["v"] for r in b)}], services=svc))
     assert rows_of(out) == [{"sum": 3}]
 
@@ -474,19 +489,20 @@ def test_k003():
 # ---------------------------------------------------------------------------
 # K004 finish_kernel
 # ---------------------------------------------------------------------------
-def test_k004():
+def test_k004(monkeypatch):
     svc = services()
-
-    class Dummy:
-        def finish(self, port):
-            yield rec({"port": port})
-
-    out = list(kdf.finish_kernel(Dummy(), port="left", services=svc))
-    assert rows_of(out) == [{"port": "left"}]
+    calls = []
+    from demiflow.execution.outputs import write_operator
+    monkeypatch.setattr(write_operator, 'submit_write_batch',
+        lambda declaration, rows, **kwargs: calls.append((declaration, rows, kwargs)))
+    declaration = spec('WriteOp', {'completion_barrier': 'ordered_fixed_write', 'commit_scope': 'batch'},
+                       inputs=[InputPort('input', 'incremental')])
+    assert list(kdf.finish_kernel(declaration, mode='fixed_batch', ordinal=7, services=svc)) == []
+    assert calls == [(declaration, (), {'services': svc, 'ordinal': 7, 'finish': True})]
     svc.stopped = True
     with pytest.raises(DataflowError) as exc:
-        list(kdf.finish_kernel(Dummy(), port="left", services=svc))
-    assert exc.value.code == "CANCELLED"
+        list(kdf.finish_kernel(declaration, mode='fixed_batch', ordinal=7, services=svc))
+    assert exc.value.code == "CANCELLED" and len(calls) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -669,92 +685,53 @@ def test_k012():
 
 
 # ---------------------------------------------------------------------------
-# K013 accumulate_partial
+# K013-K015 current ordinary aggregate fold; old partial/terminal path retired.
 # ---------------------------------------------------------------------------
+def aggregate_values(aggregates, rows, *, bounds=None):
+    svc = services(bounds=bounds or Bounds())
+    def read_records(*, codec_call):
+        for row in rows:
+            yield row, len(pickle.dumps(row)), 1024, 0
+    return ka.aggregate_records(tuple(aggregates), read_records, services=svc,
+        workspace=svc.bounds.max_resident_bytes // 2, batch_eligible=False, node_empty=True)
+
+
 def test_k013():
-    svc = services()
-    s = spec("aggregate", {"aggregates": [{"builtin": "count"}]})
-    state = ka.accumulate_partial(iter([]), spec=s, services=svc)
-    assert state.count == 0  # empty input count 0
-
-    s = spec("aggregate", {"aggregates": [{"builtin": "sum", "on": "v"}]})
-    state = ka.accumulate_partial(iter([rec({"v": 2}), rec({"v": 3})]), spec=s, services=svc)
-    assert state.count == 2
-
-    # Oversized user state is rejected before combine copies it.
+    from demiflow.data.aggregate import Count, Sum
+    assert aggregate_values((Count(),), []) == {'count()': 0}
+    assert aggregate_values((Sum('v'),), [{'v': 2}, {'v': 3}]) == {'sum(v)': 5}
     class Huge(AggregateFnV2):
         def __init__(self):
-            super().__init__("huge", lambda: 0, on="v", ignore_nulls=True)
-
+            super().__init__('huge', lambda: 0, on='v', ignore_nulls=True)
         def aggregate_block(self, block):
-            return "x" * 100000
-
+            return 'x' * 100000
         def combine(self, a, b):
-            return a + b
-
-    svc_tight = services(bounds=Bounds(max_state_bytes=1000), programs={"huge": program(Huge(), "aggregate")})
-    s = spec("aggregate", {"aggregates": [{"program": "huge"}]})
+            pytest.fail('oversized partial must fail before user combine')
     with pytest.raises(DataflowError) as exc:
-        ka.accumulate_partial(iter([rec({"v": 1})]), spec=s, services=svc_tight)
-    assert exc.value.code == "BUDGET_EXCEEDED"
+        aggregate_values((Huge(),), [{'v': 1}], bounds=Bounds(max_state_bytes=1000))
+    assert exc.value.code == 'BUDGET_EXCEEDED'
 
 
-# ---------------------------------------------------------------------------
-# K014 merge_partials
-# ---------------------------------------------------------------------------
 def test_k014():
-    svc = services()
-    s = spec("aggregate", {"aggregates": [{"builtin": "mean", "on": "v"}, {"builtin": "std", "on": "v"}]})
-    data = [rec({"v": v}, sequence=i) for i, v in enumerate([1, 2, 3, 4, 5, 6])]
-    p1 = ka.accumulate_partial(iter(data[:3]), spec=s, services=svc)
-    p2 = ka.accumulate_partial(iter(data[3:]), spec=s, services=svc)
-    merged = ka.merge_partials(iter([p2, p1]), spec=s, services=svc)  # deterministic reorder
-    assert merged.count == 6
-    with terminal_output.bind_finalize(svc):
-        result = terminal_output.finalize_aggregate(merged, spec=s)
-    direct = ka.accumulate_partial(iter(data), spec=s, services=svc)
-    with terminal_output.bind_finalize(svc):
-        direct_result = terminal_output.finalize_aggregate(direct, spec=s)
-    assert result.scalar["mean(v)"] == pytest.approx(direct_result.scalar["mean(v)"])
-    assert result.scalar["std(v)"] == pytest.approx(direct_result.scalar["std(v)"], rel=1e-9)
-
-    nonmerge = spec("aggregate", {"aggregates": [{"builtin": "count"}]}, mergeable=False)
+    from demiflow.data.aggregate import Mean, Std
+    result = aggregate_values((Mean('v'), Std('v')), [{'v': v} for v in range(1, 7)])
+    assert result['mean(v)'] == pytest.approx(3.5)
+    assert result['std(v)'] == pytest.approx(math.sqrt(3.5), rel=1e-9)
+    # No parallel partial authority survives behind a synthetic old kind.
     with pytest.raises(DataflowError) as exc:
-        ka.merge_partials(iter([p1]), spec=nonmerge, services=svc)
-    assert exc.value.code == "UNSUPPORTED_CAPABILITY"
+        kdf.make_kernel(spec('aggregate'), services=services(), partition_id='p0')
+    assert exc.value.code == 'INVALID_CONTRACT'
 
 
-# ---------------------------------------------------------------------------
-# K015 finalize_aggregate
-# ---------------------------------------------------------------------------
 def test_k015():
-    svc = services()
-    dup = spec("aggregate", {"aggregates": [{"builtin": "count"}, {"builtin": "count"}]})
-    with pytest.raises(DataflowError) as exc:
-        ka.accumulate_partial(iter([]), spec=dup, services=svc)
-    assert exc.value.code == "INVALID_CONTRACT"  # duplicate names rejected first
-
-    s = spec("aggregate", {"aggregates": [{"builtin": "sum", "on": "v"}, {"builtin": "mean", "on": "v"}]})
-    empty = ka.accumulate_partial(iter([]), spec=s, services=svc)
-    with terminal_output.bind_finalize(svc):
-        result = terminal_output.finalize_aggregate(empty, spec=s)
-    assert result.scalar is None and result.rows == 0  # empty -> None, not fabricated zero
-
-    allnull = ka.accumulate_partial(iter([rec({"v": None}), rec({"v": None})]), spec=s, services=svc)
-    with terminal_output.bind_finalize(svc):
-        result = terminal_output.finalize_aggregate(allnull, spec=s)
-    assert result.scalar["sum(v)"] is None  # all-null not faked to zero
-    assert result.scalar["mean(v)"] is None
-
-    s = spec("aggregate", {"aggregates": [{"builtin": "sum", "on": "v"}, {"builtin": "min", "on": "v"},
-                                          {"builtin": "max", "on": "v"}, {"builtin": "std", "on": "v"}]})
-    state = ka.accumulate_partial(iter([rec({"v": v}) for v in [2, 4, 6]]), spec=s, services=svc)
-    with terminal_output.bind_finalize(svc):
-        result = terminal_output.finalize_aggregate(state, spec=s)
-    assert result.scalar["sum(v)"] == 12
-    assert result.scalar["min(v)"] == 2
-    assert result.scalar["max(v)"] == 6
-    assert result.scalar["std(v)"] == pytest.approx(2.0)
+    from demiflow import data
+    from demiflow.data.aggregate import Count, Sum, Mean, Min, Max, Std
+    with pytest.raises(ValueError):
+        data.from_items([]).aggregate(Count(), Count())
+    assert aggregate_values((Sum('v'), Mean('v')), []) == {'sum(v)': None, 'mean(v)': None}
+    assert aggregate_values((Sum('v'), Mean('v')), [{'v': None}] * 2) == {'sum(v)': None, 'mean(v)': None}
+    result = aggregate_values((Sum('v'), Min('v'), Max('v'), Std('v')), [{'v': v} for v in (2, 4, 6)])
+    assert result == {'sum(v)': 12, 'min(v)': 2, 'max(v)': 6, 'std(v)': pytest.approx(2.0)}
 
 
 # ---------------------------------------------------------------------------
@@ -832,13 +809,13 @@ def test_k018():
 # K019 finish
 # ---------------------------------------------------------------------------
 def test_k019():
-    svc = services()
-    s = spec("aggregate", {"aggregates": [{"builtin": "count"}]},
-             inputs=[InputPort("input", "finite_complete")])
-    kernel = OperatorKernel(s, services=svc, partition_id="p0")
+    from demiflow.data.aggregate import Count
+    svc = services(programs={'occ-AggregateOp': program((Count(),), 'aggregate')})
+    s = spec('AggregateOp', {'aggregate_names': ['count()']},
+             inputs=[InputPort('main', 'finite_complete')])
+    kernel = OperatorKernel(s, services=svc, partition_id='p0')
     kernel.start()
-    assert list(kernel.finish("input")) == []
-    assert kernel.aggregate_state.count == 0  # empty input count 0
+    assert rows_of(kernel.finish('main')) == [{'count()': 0}]
 
     # One side EOI does not end all ports.
     js = spec("join", {"on": ["k"], "how": "inner"},
@@ -855,12 +832,13 @@ def test_k019():
 # ---------------------------------------------------------------------------
 def test_k020():
     svc = services(programs={"fn": program(lambda b: [{"v": r["v"]} for r in b])})
-    s = spec("BatchMapOp", {"program": "fn", "max_batch": 4}, inputs=[InputPort("input", "incremental")])
+    s = spec("MapBatchesOp", {"program": "fn", "batch_size": 4, "batch_format": "rows"}, inputs=[InputPort("input", "incremental")])
     kernel = OperatorKernel(s, services=svc, partition_id="p0")
     kernel.start()
     list(kernel.push("input", rec({"v": 1})))
     list(kernel.push("input", rec({"v": 2})))  # partial batch (max_batch=4 not reached)
-    ref = kernel.snapshot()
+    raw = kernel.snapshot()
+    ref = svc.store.put(iter((raw,)), max_bytes=len(raw), media_type='application/x-demiflow-kernel-image-v3')
     assert ref is not None
     from demiflow.execution.contracts import state_codec
     image = state_codec.loads(b"".join(svc.store.read(ref, max_bytes=ref.size_bytes)), max_bytes=ref.size_bytes)
@@ -879,7 +857,8 @@ def test_k021():
     kernel = OperatorKernel(s, services=svc, partition_id="p0")
     kernel.start()
     list(kernel.push("input", rec({"v": 1})))
-    ref = kernel.snapshot()
+    raw = kernel.snapshot()
+    ref = svc.store.put(iter((raw,)), max_bytes=len(raw), media_type='application/x-demiflow-kernel-image-v3')
 
     restored = OperatorKernel(s, services=svc, partition_id="p0")
     restored.restore(ref)
@@ -910,7 +889,8 @@ def test_k022():
 
         def close(self):
             closed.append(True)
-            raise RuntimeError("business close error")
+            if len(closed) == 1:
+                raise RuntimeError("business close error")
 
     svc = services(programs={"fn": program(Fn())})
     s = spec("MapOp", {"program": "fn"}, inputs=[InputPort("input", "incremental")])
@@ -919,8 +899,12 @@ def test_k022():
     with pytest.raises(RuntimeError):
         kernel.close()  # business exception preserved
     assert closed == [True]
-    kernel.close()  # idempotent: no second close, no raise
-    assert closed == [True]
+    original = kernel._instance
+    assert not kernel._closed and original is not None and not original._closed
+    kernel.close()  # The original failed owner retains its real retry path.
+    assert closed == [True, True] and kernel._closed and original._closed
+    kernel.close()
+    assert closed == [True, True]
 
     # finite-complete spool ownership is released on close.
     svc2 = services()
@@ -932,8 +916,13 @@ def test_k022():
     for i in range(50):
         list(jk.push("input", rec({"g": "x", "v": i}, sequence=i)))
     jk._ports["input"]._flush()
-    refs = list(jk._ports["input"]._refs)
+    port = jk._ports['input']
+    held = next(port.records())
+    assert all(type(segment) is tuple for segment in port._refs)
+    assert not svc2.store.objects
     jk.close()
-    assert all(not svc2.store.inspect(r) for r in refs)
+    assert not port._refs and not port._pending and port._holding.rows == 0
+    assert held.inline['v'] == 0  # Closing this port cannot close another view.
+    assert not svc2.store.objects
 # Integrated lanes use the one production error vocabulary.
 from demiflow.execution.contracts.dataflow_errors import DataflowError

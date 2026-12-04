@@ -1,4 +1,5 @@
 """Cooperative effect drain uses original admission and lifecycle authorities."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -16,8 +17,8 @@ from demiflow.execution.operator_bindings.dataflow_model_journal import _rpc_ope
 from demiflow.execution.kernels.async_instance import AsyncInstance
 from demiflow.services.request_limits import COOPERATIVE_FAILURE_STOP_REASON, COOPERATIVE_STOP_REASON, COOPERATIVE_RUN_STOP_REASON, ServiceStopped, drain_on_service_stop
 from test_runtime_v3_private_embedding_journal import (
-    service, interrupted_run, private_graph, private_event, bind_private_embedding_contracts, charged)
-from test_runtime_v3_native_rpc_replay import event
+    interrupted_run, private_graph, private_event, charged)
+from driver_operator_test_support import private_service
 from test_embeddings import server
 
 
@@ -53,32 +54,29 @@ def test_async_owner_drains_only_fixed_service_reason(reason, settled):
 @pytest.mark.parametrize('private', [False, True])
 @pytest.mark.parametrize('reason', [COOPERATIVE_STOP_REASON, COOPERATIVE_RUN_STOP_REASON, COOPERATIVE_FAILURE_STOP_REASON])
 def test_stop_closes_fresh_driver_reserve_but_allows_original_receipt_and_response(tmp_path, private, reason):
-    from demiflow.execution.journal.dataflow_authority import bind_private_storage
-    with interrupted_run(tmp_path/'run') as run, service(run) as (authority, store, _):
-        if private:
-            authority._action.declaration['kind'] = 'take_all'
-            bind_private_embedding_contracts(authority, private_graph(tmp_path/'calls.sqlite'))
-            bind_private_storage(authority)
-        make = private_event if private else event
-        request = make(run, store, 'a')
+    if not private:
+        from test_native_request_budget import _command, _declarations
+        from test_release_work_authority import _bound_worker
+        with _bound_worker(tmp_path, configure=_declarations) as (_, authority, _, _, client, _):
+            request = _command(authority)
+            original = client.native_request(request)
+            authority.stop_model_admission(reason)
+            assert client.native_request(request) == original
+            with pytest.raises(ServiceStopped, match='operator_stop_file|run_cancelled|action_failed'):
+                client.native_request(_command(authority, 'second'))
+            assert authority._journal.budget_consumed('requests') == 1
+        return
+    with interrupted_run(tmp_path/'run') as run, private_service(run, private_graph(tmp_path/'calls.sqlite')) as (authority, store, _):
+        request = private_event(run, store, 'a')
         original = authority.dispatch(request)
         assert original.status == 'ok'
         authority.stop_model_admission(reason)
-        assert authority.dispatch(request) == original  # Lost original ACK is not a second HTTP lease.
+        assert authority.dispatch(request) == original
         with pytest.raises(ServiceStopped, match='operator_stop_file|run_cancelled|action_failed'):
-            authority.dispatch(make(run, store, 'b'))
-        assert charged(run) == 1
+            authority.dispatch(private_event(run, store, 'b'))
         value = b'{"output":"confirmed"}'
         ref = store.put(iter([value]), max_bytes=len(value), media_type='application/json')
-        payload = _thaw_json(request.payload)
-        payload.update(operation='response', reservation=None, value_ref=_ref_to_json(ref))
-        if private:
-            response = private_event(run, store, operation='response', value_ref=ref)
-            payload = _thaw_json(response.payload)
-        else:
-            payload['operation_id'] = _rpc_operation_id('action-1', 'node-1', payload['request_key'], 'response')
-        response = replace(request, operation_id=payload['operation_id'], payload=payload)
-        assert authority.dispatch(response).status == 'ok'
+        assert authority.dispatch(private_event(run, store, operation='response', value_ref=ref)).status == 'ok'
         assert charged(run) == 1
 
 
@@ -103,25 +101,19 @@ def test_real_native_and_private_admitted_responses_survive_cooperative_stop(tmp
     options = {'sqlite_journal': {'path': str(path)}} if private else {}
     with pytest.raises(ServiceStopped, match='operator_stop_file'):
         with RunContext.start(tmp_path/'run', limits={'max_requests': 2}) as run, \
-                data.local_execution(workers=4, worker_mode=mode):
+                _local_execution(workers=4, worker_mode=mode):
             data.from_items([{'text': str(i)} for i in range(10)]).map_embeddings(
                 model=server['model'], inputs={'text': 'text'}, batch_size=1, concurrency=2,
-                options=options).run_stream(stop_file=stop)
+                options=options).run(stop_file=stop)
     assert len(server['bodies']) == 2
+    assert run.journal.budget_consumed('requests') == 2
     if private:
-        connection = sqlite3.connect(path)
+        with sqlite3.connect(path) as connection:
+            assert connection.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0] == 2
+            assert connection.execute('SELECT count(*) FROM calls WHERE error_json IS NOT NULL').fetchone()[0] == 0
     else:
-        from demiflow.execution.journal.run_journal import RunJournal
-        context = RunJournal(tmp_path/'run')._connection()
-        connection = context.__enter__()
-    try:
-        assert connection.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0] == 2
-        assert connection.execute('SELECT count(*) FROM calls WHERE error_json IS NOT NULL').fetchone()[0] == 0
-    finally:
-        if private:
-            connection.close()
-        else:
-            context.__exit__(None, None, None)
+        with run.journal._connection() as connection:
+            assert connection.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
 
 
 def test_cooperative_drain_remains_bounded_by_original_instance_deadline():
@@ -164,17 +156,17 @@ def test_native_paid_stop_without_cut_cannot_invent_recovery(tmp_path, server):
     with pytest.raises(ServiceStopped, match='operator_stop_file'):
         with RunContext.start(tmp_path/'run', limits={'max_requests': 2}) as run:
             reference = run.ref
-            flow().run_stream(stop_file=stop)
+            flow().run(stop_file=stop)
     assert len(server['bodies']) == 2
     assert not RunJournal(tmp_path/'run').execution_commits('action-1')
     stop.unlink()
     from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-    with pytest.raises(RecoveryContractError, match='P3 native sink adapter'):
+    with pytest.raises(DataflowError, match='No committed cut with journal proof'):
         with RunContext.resume(reference):
-            flow().run_stream(stop_file=stop)
+            flow().run(stop_file=stop)
     assert len(server['bodies']) == 2
     with RunJournal(tmp_path/'run')._connection() as db:
-        assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0] == 2
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
         assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0] == 2
 
 
@@ -216,10 +208,11 @@ def test_only_a_failed_stage_turns_an_ordinary_cancel_into_a_bounded_drain(state
     seen = []
     execution = SimpleNamespace(
         _cancelled=False, _closed=False, _state=state, _fit=None, _cut=None,
-        _services=SimpleNamespace(journal_service=SimpleNamespace(
+        _services=SimpleNamespace(execution_shares=None,journal_service=SimpleNamespace(
             stop_model_admission=lambda reason: seen.append(('admission', reason)))),
         _settle_polled_controls=lambda: None, _drain_publication=lambda: None, _cleanup_grace_ms=lambda: 1000,
-        _endpoints={'only': SimpleNamespace(cancel=lambda reason, deadline_ms: seen.append(('endpoint', reason)))})
+        _progress_cleanup_controls=lambda *args: None,
+        _endpoint_drain_order=lambda: [SimpleNamespace(cancel=lambda reason, deadline_ms, progress: seen.append(('endpoint', reason)))])
     DataflowExecution.cancel(execution, given)
     assert seen == [('admission', sent), ('endpoint', sent)] and execution._state == 'cancelled'
 
@@ -230,7 +223,8 @@ def test_original_worker_cancel_reason_survives_cleanup_drain(reason):
     from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
     from demiflow.services.request_limits import cooperative_stop_error
     services=SimpleNamespace(bounds=SimpleNamespace(timeout_ms=1000,max_pending_events=8,
-        max_row_bytes=1024,max_batch_bytes=4096),check_stop=lambda:None)
+        max_row_bytes=1024,max_batch_bytes=4096,max_resident_bytes=8192),
+        store=SimpleNamespace(),assignment=None,check_stop=lambda:None)
     executor=DataflowWorkerExecutor(services=services,mailbox=SimpleNamespace())
     instance=AsyncInstance(lambda value:value,services)
     executor._kernels={'owner':instance}

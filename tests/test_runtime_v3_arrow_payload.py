@@ -1,4 +1,7 @@
 """Arrow batches remain in the original source/graph/commit/recovery path."""
+from _publication_consumer_fixtures import consume_lance
+from demiflow.lance.model import LanceWriteSpec
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 import tempfile
 
@@ -128,7 +131,7 @@ def test_tiny_legal_row_uses_original_inline_when_reference_frame_does_not_fit(t
 @pytest.mark.parametrize('provider', ['process','thread','ray_core'])
 def test_real_multiline_copy_keeps_schema_batch_and_ack(tmp_path, monkeypatch, provider):
     from demiflow.data.api import DataAPI
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     path = install_arrow_probe(tmp_path, monkeypatch)
     table = source_table()
     source, target = str(tmp_path/'source.lance'), str(tmp_path/'target.lance')
@@ -152,10 +155,9 @@ def test_real_multiline_copy_keeps_schema_batch_and_ack(tmp_path, monkeypatch, p
         try:
             api = DataAPI(executor)
             with RunContext.start(tmp_path/'run', limits=LIMITS) as run:
-                result = api.read_lance(source, version=1, filter='id >= 2', limit=17, batch_size=8).write_lance(
-                    target, mode='create', return_receipt=True)
+                result = consume_lance(api.read_lance(source, version=1, filter='id >= 2', limit=17, batch_size=8), LanceWriteSpec(target, mode='create'))
                 assert result.status == 'committed' and result.written_rows == 17
-                sealed = load_sealed_plan(run.directory, 'action-1', version='v3')
+                sealed = load_execution_plan(run.directory, 'action-1')
                 assert sealed['physical'].policy.provider == ('ray_core' if ray else 'local')
                 assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
             assert lance.dataset(target).to_table().equals(table.slice(2,17), check_metadata=True)
@@ -179,11 +181,11 @@ def test_mixed_sources_materialize_udf_and_early_close_keep_original_rows(tmp_pa
     source = str(tmp_path/'source.lance')
     table = source_table(16)
     lance.write_dataset(table, source)
-    with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution(workers=2, batch_rows=8):
+    with RunContext.start(tmp_path/'run', limits=LIMITS) as run, _local_execution(workers=2, batch_rows=8):
         ds = data.read_lance(source, version=1, batch_size=8)
         result = ds.union(data.from_items(table.slice(0,2).to_pylist())).materialize()
-        assert result.take_all() == table.to_pylist() + table.slice(0,2).to_pylist()
-        assert ds.select_columns(['id']).rename_columns({'id':'n'}).map(lambda row: {'n':row['n']+1}).take_all() == [dict(n=i+1) for i in range(16)]
+        assert result.take_all(max_rows=1_000_000, max_bytes=1024**3) == table.to_pylist() + table.slice(0,2).to_pylist()
+        assert ds.select_columns(['id']).rename_columns({'id':'n'}).map(lambda row: {'n':row['n']+1}).take_all(max_rows=1_000_000, max_bytes=1024**3) == [dict(n=i+1) for i in range(16)]
         iterator = ds.iter_rows()
         assert next(iterator) == table.to_pylist()[0]
         iterator.close()
@@ -198,8 +200,8 @@ def test_medium_binary_payload_keeps_one_artifact_per_real_batch(tmp_path, monke
     source, target = str(tmp_path/'input.lance'), str(tmp_path/'output.lance')
     table = pa.table({'id':list(range(16)), 'value':[b'x'*2000]*16})
     lance.write_dataset(table, source)
-    with RunContext.start(tmp_path/'run', limits=LIMITS), data.local_execution(workers=2, batch_rows=8):
-        data.read_lance(source, version=1, batch_size=8).write_lance(target, mode='create')
+    with RunContext.start(tmp_path/'run', limits=LIMITS), _local_execution(workers=2, batch_rows=8):
+        consume_lance(data.read_lance(source, version=1, batch_size=8), LanceWriteSpec(target, mode='create'))
     assert lance.dataset(target).to_table().equals(table)
     observed = events(proof)
     pubs = [e for e in observed if e['event']=='publish']
@@ -214,8 +216,8 @@ def test_native_copy_through_limit_preserves_batch_reference(tmp_path, monkeypat
     source, target = str(tmp_path/'input.lance'), str(tmp_path/'output.lance')
     table = source_table(24)
     lance.write_dataset(table, source)
-    with RunContext.start(tmp_path/'run', limits=LIMITS), data.local_execution(workers=2, batch_rows=8):
-        data.read_lance(source, version=1, batch_size=8).limit(11).write_lance(target, mode='create')
+    with RunContext.start(tmp_path/'run', limits=LIMITS), _local_execution(workers=2, batch_rows=8):
+        consume_lance(data.read_lance(source, version=1, batch_size=8).limit(11), LanceWriteSpec(target, mode='create'))
     assert lance.dataset(target).to_table().equals(table.slice(0,11), check_metadata=True)
     observed = events(proof)
     assert any(e['event']=='publish' and e['rows']>1 and e['carried'] for e in observed)
@@ -238,7 +240,7 @@ def test_original_gc_keeps_shared_batch_reachable_from_real_materialized_result(
             captured.append((execution, orphan))
         return value
     monkeypatch.setattr(DataflowExecution, 'prepare', prepare)
-    with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution(batch_rows=8):
+    with RunContext.start(tmp_path/'run', limits=LIMITS) as run, _local_execution(batch_rows=8):
         materialized = data.read_lance(source, version=1, batch_size=8).materialize()
         try:
             execution, orphan = captured[0]
@@ -251,7 +253,7 @@ def test_original_gc_keeps_shared_batch_reachable_from_real_materialized_result(
             from demiflow.execution.storage.gc import _Trace
             reachable = _Trace(run.journal, execution._bounds).walk()
             assert all((execution._store.store_id, digest) in reachable for digest in digests)
-            assert materialized.take_all() == table.to_pylist()
+            assert materialized.take_all(max_rows=1_000_000, max_bytes=1024**3) == table.to_pylist()
             assert run.journal.execution_commits('action-1') == commits
         finally:
             materialized.release()
@@ -265,7 +267,7 @@ def test_nonsequential_graphs_use_original_rows_without_batch_rereads(tmp_path, 
     lance.write_dataset(pa.Table.from_pylist(rows), uri)
     if kind == 'split':
         lance.write_dataset(pa.Table.from_pylist(rows), uri, mode='append')
-    with RunContext.start(tmp_path/'run', limits=LIMITS), data.local_execution(workers=2, partitions=2, batch_rows=8):
+    with RunContext.start(tmp_path/'run', limits=LIMITS), _local_execution(workers=2, partitions=2, batch_rows=8):
         ds = data.read_lance(uri, batch_size=8)
         if kind == 'sort':
             result, expected = ds.sort('id', descending=True), rows[::-1]
@@ -279,7 +281,7 @@ def test_nonsequential_graphs_use_original_rows_without_batch_rereads(tmp_path, 
             expected = [dict(row, value=row['value']+'!') for row in rows]
         else:
             result, expected = ds, rows+rows
-        actual = result.take_all()
+        actual = result.take_all(max_rows=1_000_000, max_bytes=1024**3)
         if kind in ('join', 'split'):
             actual = sorted(actual, key=lambda row: (row['id'], row['value']))
             expected = sorted(expected, key=lambda row: (row['id'], row['value']))
@@ -320,16 +322,16 @@ def test_wide_parent_buffers_use_original_rows_within_narrow_window(tmp_path, mo
         return result
     monkeypatch.setattr(batch_conversion, 'admit_batch_conversion', checked)
     larger = str(tmp_path/'batch8.lance')
-    with RunContext.start(tmp_path/'batch8-run', limits=limits), data.local_execution(batch_rows=8):
-        data.read_lance(uri, version=1, batch_size=8).write_lance(larger, mode='create')
+    with RunContext.start(tmp_path/'batch8-run', limits=limits), _local_execution(batch_rows=8):
+        consume_lance(data.read_lance(uri, version=1, batch_size=8), LanceWriteSpec(larger, mode='create'))
     assert lance.dataset(larger).to_table().to_pylist() == rows
     assert sum(n for n, _, _ in conversions) == len(rows)
     assert all(0 < n < 8 and used <= maximum for n, (used, maximum), _ in conversions)
     assert all(k['resident_workspace'] and k['writer_copies']==2 for _, _, k in conversions)
     target = str(tmp_path/'output.lance')
-    with RunContext.start(tmp_path/'run', limits=limits), data.local_execution(
+    with RunContext.start(tmp_path/'run', limits=limits), _local_execution(
             batch_rows=1, native_resources={'batch_rows':1}):
-        data.read_lance(uri, version=1, batch_size=8).write_lance(target, mode='create')
+        consume_lance(data.read_lance(uri, version=1, batch_size=8), LanceWriteSpec(target, mode='create'))
     assert lance.dataset(target).to_table().to_pylist() == rows
     proof = events(path)
     assert any(e['event']=='publish' and not e['carried'] for e in proof)
@@ -349,8 +351,8 @@ def test_conservative_estimate_and_unsupported_type_fallback_do_not_reject_valid
     upper = row_upper(table.to_batches()[0], 0)
     assert upper is None if kind=='unsupported' else upper > limits['max_row_bytes']
     target = str(tmp_path/'output.lance')
-    with RunContext.start(tmp_path/'run', limits=limits), data.local_execution(batch_rows=8):
-        data.read_lance(uri, version=1).write_lance(target, mode='create')
+    with RunContext.start(tmp_path/'run', limits=limits), _local_execution(batch_rows=8):
+        consume_lance(data.read_lance(uri, version=1), LanceWriteSpec(target, mode='create'))
     assert lance.dataset(target).to_table().to_pylist() == rows
     assert any(e['event']=='publish' and not e['carried'] for e in events(path))
     assert any(e['event']=='python_fallback' for e in events(path))
@@ -362,7 +364,7 @@ def test_slow_consumer_and_early_close_release_original_grants(tmp_path, monkeyp
     table = source_table(40)
     uri = str(tmp_path/'input.lance')
     lance.write_dataset(table, uri)
-    with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution(batch_rows=8, workers=2):
+    with RunContext.start(tmp_path/'run', limits=LIMITS) as run, _local_execution(batch_rows=8, workers=2):
         iterator = data.read_lance(uri, version=1, batch_size=8).iter_rows()
         got=[]
         try:
@@ -413,21 +415,21 @@ def test_real_committed_cut_inside_arrow_batch_resumes_once(tmp_path, monkeypatc
         return image
     limits = {**LIMITS, 'checkpoint_rows':3}
     with pytest.raises(Interrupted, match='within an Arrow batch'):
-        with RunContext.start(tmp_path/'run', limits=limits) as run, data.local_execution(batch_rows=8, workers=2):
+        with RunContext.start(tmp_path/'run', limits=limits) as run, _local_execution(batch_rows=8, workers=2):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', stop)
-                data.read_lance(uri, version=1, batch_size=8).write_lance(target, mode='create', return_receipt=True)
+                consume_lance(data.read_lance(uri, version=1, batch_size=8), LanceWriteSpec(target, mode='create'))
     assert boundary and not (tmp_path/'output.lance'/'_versions').exists()
     before=run.journal.execution_commits('action-1')
     assert before[-1]['commit_id']==boundary['commit'] and before[-1]['status']=='acked'
     lance.write_dataset(table, uri, mode='append')  # history must stay on v1
-    with RunContext.resume(ref) as resumed, data.local_execution(batch_rows=8, workers=2):
-        receipt=data.read_lance(uri, version=1, batch_size=8).write_lance(target, mode='create', return_receipt=True)
+    with RunContext.resume(ref) as resumed, _local_execution(batch_rows=8, workers=2):
+        receipt=consume_lance(data.read_lance(uri, version=1, batch_size=8), LanceWriteSpec(target, mode='create'))
         assert receipt.committed_version==1 and receipt.written_rows==64
         after=resumed.journal.execution_commits('action-1')
         assert after[:len(before)]==before and after[-1]['status']=='acked'
-        final=StateArtifacts(resumed).read(after[-1]['prepared']['state']['dataflow-cut-v3'])
+        final=StateArtifacts(resumed).read(after[-1]['prepared']['state']['dataflow-cut-v3'])['image']['payload']
         assert final['cut']['final']
     assert lance.dataset(target).to_table().equals(table, check_metadata=True)
     assert all(e['event'] not in {'python_fallback','python_decode'} for e in events(proof))
@@ -463,7 +465,7 @@ def test_real_store_sha_failure_precedes_native_publication(tmp_path, monkeypatc
 
     monkeypatch.setattr(dataflow_sinks, 'publication_blocks', corrupt)
     with pytest.raises(DataflowError, match='artifact bytes do not match'):
-        with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution(batch_rows=8, workers=2):
-            data.read_lance(uri, version=1, batch_size=8).write_lance(target, mode='create')
+        with RunContext.start(tmp_path/'run', limits=LIMITS) as run, _local_execution(batch_rows=8, workers=2):
+            consume_lance(data.read_lance(uri, version=1, batch_size=8), LanceWriteSpec(target, mode='create'))
     assert len(tampered)==1 and not (tmp_path/'output.lance'/'_versions').exists()
     assert run.journal.execution_action('action-1')['result'] is None

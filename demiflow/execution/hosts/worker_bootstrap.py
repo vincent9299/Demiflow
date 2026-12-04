@@ -19,7 +19,6 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
-from demiflow.execution.storage.artifacts import read
 from demiflow.execution.contracts.errors import ProtocolError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, document
 from demiflow.execution.worker.runtime import validate_worker_launch
@@ -89,12 +88,20 @@ class ControlFrameReader:
         self._partial_at = None
         self._eof = False
 
-    def read_ready(self, *, max_messages):
+    def read_ready(self, *, max_messages, admission=None):
+        """Decode only an admitted frame; byte backpressure leaves it here.
+
+        An optional trusted driver admission uses acquire(raw)/accept(value,
+        hold). It borrows the original control account, not a new transport
+        authority. No admission object means the existing Worker/read path.
+        The original finite raw window pays its temporary undecoded slice.
+        """
         import select
         if type(max_messages) is not int or max_messages < 1:
             raise RecoveryContractError('Control read needs a positive event budget')
         maximum = min(max_messages, _CONTROL_BATCH_EVENTS)
         messages, decoded_bytes, read_bytes = [], 0, 0
+        drained = getattr(admission, 'drained', None)
         while len(messages) < maximum:
             length = int.from_bytes(self._buffer[:4], 'big') if len(self._buffer) >= 4 else None
             if length is not None and length > _MAX_CONTROL_BYTES:
@@ -103,7 +110,20 @@ class ControlFrameReader:
             if frame_bytes is not None and len(self._buffer) >= frame_bytes:
                 if messages and decoded_bytes + frame_bytes > _MAX_CONTROL_BYTES:
                     break
-                if len(self._buffer) == frame_bytes:
+                hold = None
+                if admission is not None:
+                    before_read = getattr(admission, 'before_read', None)
+                    if before_read is not None and not before_read(sys.getsizeof(self._buffer), 0):
+                        break
+                    # This finite raw slice is covered by the reader's raw
+                    # workspace. No JSON tree exists until acquire succeeds.
+                    raw = self._buffer[4:frame_bytes]
+                    hold = admission.acquire(raw)
+                    if hold is None:
+                        del raw
+                        break
+                    del self._buffer[:frame_bytes]
+                elif len(self._buffer) == frame_bytes:
                     raw, self._buffer = self._buffer, bytearray()
                     del raw[:4]
                 else:
@@ -111,10 +131,23 @@ class ControlFrameReader:
                     # and the remaining input together remain bounded.
                     raw = self._buffer[4:frame_bytes]
                     del self._buffer[:frame_bytes]
-                messages.append(json.loads(raw))
+                try:
+                    value = json.loads(raw)
+                    if admission is not None:
+                        admission.accept(value, hold)
+                    messages.append(value)
+                except BaseException:
+                    if hold is not None:
+                        hold.release()
+                    raise
                 del raw
+                if drained is not None:
+                    drained(sys.getsizeof(self._buffer) if self._buffer else 0)
                 decoded_bytes += frame_bytes
                 self._partial_at = None
+                more_frames = getattr(admission, 'more_frames', None)
+                if more_frames is not None and not more_frames():
+                    break
                 continue
             if self._eof:
                 if self._buffer:
@@ -127,24 +160,57 @@ class ControlFrameReader:
                     raise TimeoutError('Partial control message deadline elapsed')
             if read_bytes >= _MAX_CONTROL_BYTES or not select.select([self.sock], [], [], 0)[0]:
                 break
-            needed = (_CONTROL_READ_CHUNK if frame_bytes is None
+            # An admitted reader shares raw storage with the current frame's
+            # decode workspace. Do not pin later frames in that lane before
+            # the first frame's size and demand are known: read its header,
+            # then its body. The unmetered Worker receiver keeps read-ahead.
+            header_bytes = 4 - len(self._buffer) if admission is not None else _CONTROL_READ_CHUNK
+            needed = (header_bytes if frame_bytes is None
                       else min(_CONTROL_READ_CHUNK, frame_bytes - len(self._buffer)))
             needed = min(needed, _MAX_CONTROL_BYTES - read_bytes)
+            read_room = getattr(admission, 'read_room', None)
+            if read_room is not None:
+                needed = read_room(sys.getsizeof(self._buffer), needed)
+                if not needed:
+                    break
+            before_read = getattr(admission, 'before_read', None)
+            if before_read is not None and not before_read(sys.getsizeof(self._buffer), needed):
+                break
             chunk = self.sock.recv(needed)
             if not chunk:
                 self._eof = True
+                del chunk
+                if drained is not None:
+                    drained(sys.getsizeof(self._buffer) if self._buffer else 0)
                 continue
             self._buffer.extend(chunk)
             read_bytes += len(chunk)
             del chunk
+            if drained is not None:
+                drained(sys.getsizeof(self._buffer))
+        if drained is not None:
+            drained(sys.getsizeof(self._buffer) if self._buffer else 0)
         return tuple(messages)
 
 
-def _recv_exactly(sock, count):
+def _recv_exactly(sock, count, *, deadline=None):
     chunks = []
     remaining = count
     while remaining:
-        chunk = sock.recv(remaining)
+        if deadline is None:
+            chunk = sock.recv(remaining)
+        else:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise TimeoutError('Control receive deadline expired')
+            original = sock.gettimeout()
+            sock.settimeout(timeout if original is None else min(original, timeout))
+            try:
+                chunk = sock.recv(remaining)
+            finally:
+                sock.settimeout(original)
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Control receive deadline expired')
         if not chunk:
             if remaining == count:
                 return None
@@ -154,23 +220,22 @@ def _recv_exactly(sock, count):
     return b"".join(chunks)
 
 
-def recv_message(sock):
-    header = _recv_exactly(sock, 4)
+def recv_message(sock, *, deadline=None):
+    """Read one bounded control frame within an optional absolute deadline.
+
+    Both the header and every payload fragment spend the same monotonic
+    deadline; the caller's socket timeout is restored after each read.
+    """
+    header = _recv_exactly(sock, 4, deadline=deadline)
     if header is None:
         return None
     length = int.from_bytes(header, "big")
     if length > _MAX_CONTROL_BYTES:
         raise RecoveryContractError("Control message exceeds byte budget")
-    raw = _recv_exactly(sock, length)
+    raw = _recv_exactly(sock, length, deadline=deadline)
     if raw is None:
         raise RecoveryContractError("Truncated control message")
     return json.loads(raw)
-
-
-def _manifest_loader(directory):
-    def load(ref):
-        return read(Path(directory) / (ref["sha256"] + ".json"))
-    return load
 
 
 def _run_v3_worker(launch_spec, sock):
@@ -223,10 +288,12 @@ def _run_v3_worker(launch_spec, sock):
     # The initial store only reads the authenticated grant; RuntimeServices
     # replaces it with the worker journal port before any write is admitted.
     mailbox.store = RunArtifactStore(root=Path(config["store_root"]),
-        store_id=config["store_id"], journal=None, bounds=bounds)
+        store_id=config["store_id"], journal=None, bounds=bounds,
+        reclamation_binding=config['reclamation_binding'])
     config.update(transport=mailbox, mailbox=mailbox)
     launch_spec = dict(launch_spec, dataflow_v3=config)
-    runtime = WorkerRuntime(launch_spec, control=send)
+    runtime = WorkerRuntime(launch_spec, control=send,
+                            peer_bind_host=config.get("peer_bind_host", "127.0.0.1"))
     commands = queue.Queue(maxsize=bounds.max_pending_events)
 
     def serve_commands():
@@ -292,39 +359,10 @@ def _run_v3_worker(launch_spec, sock):
 
 
 def run_worker(launch_spec, sock):
-    if "dataflow_v3" in launch_spec:
-        return _run_v3_worker(launch_spec, sock)
-    from demiflow.execution.worker.runtime import WorkerRuntime
-
-    def send(frame):
-        send_message(sock, frame)
-
-    runtime = WorkerRuntime(
-        launch_spec, control=send,
-        manifest_loader=_manifest_loader(launch_spec["directory"]))
-    runtime.register()
-    try:
-        while True:
-            message = recv_message(sock)
-            if message is None:
-                break
-            if "kind" not in message:
-                continue
-            operation_id = message["operation_id"]
-            try:
-                receipt = runtime.handle(message, now_ms=int(time.time() * 1000))
-                send({"response_to": operation_id, "receipt": receipt})
-            except ProtocolError as exc:
-                send({"response_to": operation_id, "error": exc.to_dict()})
-            kind = message["kind"]
-            if kind == "Restore":
-                runtime.ready(message["payload"]["assignment_ref"])
-            if kind in ("Drain", "Quiesce", "Cancel"):
-                break
-    finally:
-        runtime.close()
-        sock.close()
-    return runtime
+    """Serve only the current sealed Worker through the common socket protocol."""
+    validate_worker_launch(launch_spec)
+    _validate_v3_launch(launch_spec)
+    return _run_v3_worker(launch_spec, sock)
 
 
 def _validate_v3_launch(launch_spec):
@@ -337,23 +375,40 @@ def _validate_v3_launch(launch_spec):
         raise DataflowError("INVALID_CONTRACT", "unsupported v3 worker entrypoint",
                             context={"entrypoint": str(v3.get("entrypoint"))})
     pin = v3.get("code_pin")
-    if not isinstance(pin, str) or len(pin) != 64:
+    if not isinstance(pin, str) or len(pin) != 64 or any(char not in '0123456789abcdef' for char in pin):
         raise DataflowError("CODE_MISMATCH", "v3 code pin must be a 64-hex digest")
     if "assignment" not in v3:
         raise DataflowError("INVALID_CONTRACT", "v3 assignment artifact is missing")
+    if 'reclamation_binding' not in v3:
+        raise DataflowError('INVALID_CONTRACT', 'v3 launch is missing its original reclamation binding')
+    from demiflow.execution.storage.lease import validate_reclamation_binding
+    validate_reclamation_binding(v3['reclamation_binding'], store_id=v3['store_id'])
+    from demiflow.execution.contracts.dataflow import Bounds
+    from demiflow.execution.contracts.recovery_contract import identifier
+    domains = v3.get('source_domains')
+    bounds = Bounds(**v3['bounds'])
+    if (type(domains) is not list or len(domains) > bounds.max_nodes
+            or any(type(domain) is not str for domain in domains)
+            or domains != sorted(set(domains))):
+        raise DataflowError('INVALID_CONTRACT', 'v3 launch lacks canonical original source domains')
+    identifier(v3['host_id'])
+    for domain in domains:
+        identifier(domain)
 
 
 def main():
-    launch_path = os.environ[LAUNCH_ENV]
+    launch_path = Path(os.environ[LAUNCH_ENV])
     control_fd = int(os.environ[CONTROL_FD_ENV])
-    raw = Path(launch_path).read_bytes()
-    if len(raw) > _MAX_LAUNCH_BYTES:
-        raise RecoveryContractError("Worker launch spec exceeds byte budget")
-    launch_spec = json.loads(raw)
-    Path(launch_path).unlink(missing_ok=True)
-    if "dataflow_v3" in launch_spec:
-        _validate_v3_launch(launch_spec)
-    run_worker(launch_spec, socket.socket(fileno=control_fd))
+    with socket.socket(fileno=control_fd) as sock:
+        try:
+            with launch_path.open('rb') as stream:
+                raw = stream.read(_MAX_LAUNCH_BYTES + 1)
+            if len(raw) > _MAX_LAUNCH_BYTES:
+                raise RecoveryContractError("Worker launch spec exceeds byte budget")
+            launch_spec = json.loads(raw)
+        finally:
+            launch_path.unlink(missing_ok=True)
+        run_worker(launch_spec, sock)
 
 
 def spawn_local_worker(launch_spec, *, log_path=None):
@@ -410,6 +465,8 @@ class LocalControlConnector:
 
     def stage(self, allocation_id, launch_spec):
         validate_worker_launch(launch_spec)
+        if allocation_id in self._staged and self._staged[allocation_id] != launch_spec:
+            raise ProtocolError('FENCED', 'Original allocation launch changed after staging')
         self._staged[allocation_id] = launch_spec
 
     def spawn_payload(self, allocation_id):

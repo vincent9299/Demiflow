@@ -92,7 +92,7 @@ def test_new_root_flow_is_reported_without_guessing_from_function_names(tmp_path
     from demiflow.forge.pipeline_check import check_project
 
     (tmp_path / 'misplaced.py').write_text(
-        "from demiflow.data import from_items\ndef compute():\n    return from_items([{'id': 1}]).count()\n")
+        "from demiflow.data import from_items\ndef compute():\n    return from_items([{'id': 1}]).count().take(1)\n")
     (tmp_path / 'helper.py').write_text('def run():\n    return 42\n')
     (tmp_path / 'source.py').write_text(
         "from demiflow.data import from_items\ndef build_source():\n    return from_items([{'id': 1}])\n")

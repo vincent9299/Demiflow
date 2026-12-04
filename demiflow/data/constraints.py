@@ -9,8 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .plan import (
-    AddColumnOp, BoundMapOp, DropColumnsOp, FilterOp, FlatMapOp, LimitOp,
-    LogicalPlan, MapBatchesOp, MapOp, OperatorLLMMapOp, RandomSampleOp,
+    BoundMapOp, DropColumnsOp, FilterOp, FlatMapOp, LimitOp,
+    LogicalPlan, MapBatchesOp, MapOp, RandomSampleOp,
     RandomShuffleOp, RandomizeBlockOrderOp, RenameColumnsOp, RepartitionOp,
     SelectColumnsOp, SortOp,
 )
@@ -53,8 +53,8 @@ def analyze_stage_work_units(
     bound = _source_upper_bound(source)
     values: list[int | None] = [bound]
     non_expanding = (
-        MapOp, BoundMapOp, OperatorLLMMapOp, FilterOp, SelectColumnsOp,
-        DropColumnsOp, RenameColumnsOp, AddColumnOp, RandomSampleOp, SortOp,
+        MapOp, BoundMapOp, FilterOp, SelectColumnsOp,
+        DropColumnsOp, RenameColumnsOp, RandomSampleOp, SortOp,
         RepartitionOp, RandomShuffleOp, RandomizeBlockOrderOp,
     )
     for operation in plan.operations:

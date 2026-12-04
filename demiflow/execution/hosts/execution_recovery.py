@@ -4,6 +4,7 @@ The caller holds the original runtime lease and has claimed its native fence.
 This only coordinates existing Journal intents and provider exit proofs. It
 never admits workers, scans a deployment pool, or changes a business receipt.
 """
+from contextlib import ExitStack
 import json
 import time
 import uuid
@@ -64,7 +65,8 @@ class _OriginalLocalExit:
         remaining = min(terminate_deadline_ms, _remaining(self.deadline))
         scope, allocation = exact_identity['scope_id'], exact_identity['allocation_id']
         row = self.state.read_cleanup_allocation(scope, allocation)
-        if row['effective'].get('accelerators') and 'job_authority' not in self.binding:
+        if (row['effective'].get('accelerators')
+                and not {'job_authority', 'device_authority'}.intersection(self.binding)):
             raise ResourceError('UNSUPPORTED_CAPABILITY', 'original device cleanup binding is unavailable')
         if self.binding.get('provider') != 'local':
             raise ResourceError('UNSUPPORTED_CAPABILITY', 'original provider is unavailable for stopped cleanup')
@@ -139,6 +141,101 @@ class _OriginalLocalExit:
         return provider.ensure_absent(exact_identity, min(remaining, _remaining(self.deadline)))
 
 
+class _OriginalRayExit:
+    """Only the original Ray actor's physical exit can retire its allocation."""
+
+    def __init__(self, state, binding, deadline):
+        if (binding.get('provider') != 'ray_core'
+                or set(binding) - {'provider', 'device_authority', 'ray_cluster_id', 'ray_namespace'}):
+            raise ResourceError('INVALID_SPEC', 'unknown original Ray resource binding')
+        self.state, self.binding, self.deadline = state, binding, deadline
+
+    def ensure_absent(self, exact_identity, terminate_deadline_ms):
+        remaining = min(terminate_deadline_ms, _remaining(self.deadline))
+        scope, allocation = exact_identity['scope_id'], exact_identity['allocation_id']
+        row = self.state.read_cleanup_allocation(scope, allocation)
+        original = self.state.read_allocation_identity(scope, allocation)
+        placement = {} if original is None else original['observation'].get('placement') or {}
+        required = ('ray_cluster_id', 'actor_id', 'expected_boot_id', 'expected_spec_hash')
+        if (any(type(placement.get(key)) is not str or not placement[key] for key in required)
+                or type(placement.get('ray_namespace')) is not str):
+            raise ResourceError('CLEANUP_UNCONFIRMED', 'original Ray actor identity is incomplete')
+        if (original['spec_hash'] != row['spec_hash']
+                or placement['expected_spec_hash'] != row['spec_hash']
+                or exact_identity.get('boot_id') not in (None, placement['expected_boot_id'])):
+            raise ResourceError('ARTIFACT_MISMATCH', 'original Ray actor binding differs from its allocation')
+        try:
+            import ray
+        except ImportError as exc:
+            raise ResourceError('PROVIDER_UNAVAILABLE', 'original Ray Core provider is unavailable') from exc
+        if not ray.is_initialized():
+            raise ResourceError('PROVIDER_UNAVAILABLE', 'connect to the original Ray Core cluster before recovery')
+        cluster = ray._private.worker.global_worker.node.cluster_id.hex()
+        if (self.binding.get('ray_cluster_id', cluster) != cluster
+                or self.binding.get('ray_namespace', placement.get('ray_namespace')) != placement.get('ray_namespace')):
+            raise ResourceError('ARTIFACT_MISMATCH', 'Original Ray scope deployment changed')
+        if placement['ray_cluster_id'] != cluster:
+            raise ResourceError('ARTIFACT_MISMATCH', 'original Ray cluster differs from the current connection')
+        devices = None
+        if row['effective'].get('accelerators'):
+            from demiflow.execution.hosts.devices import device_configuration
+            from demiflow.execution.contracts.recovery_contract import identity
+            devices, _ = device_configuration('ray_core')
+            if (devices is None or self.binding.get('device_authority') != identity(devices.authority())
+                    or devices.reservation_view(allocation) is None):
+                raise ResourceError('CLEANUP_UNCONFIRMED', 'original Ray device authority cannot be verified')
+        from demiflow.resources.ray import RayResourceProvider
+        from demiflow.execution.hosts.ray_endpoints import DataflowRayConnector
+        # This original connector has no staged or adopted endpoints. Recovery
+        # creates no host, LocalCapacityPool, or business execution.
+        # The existing provider verifies original actor ID / boot / spec and
+        # reports positive death evidence; a missing name stays unconfirmed.
+        provider = RayResourceProvider(
+            DataflowRayConnector(command_timeout_s=remaining / 1000), device_pool=devices,
+            allocation_reader=self.state.read_allocation_identity)
+        return provider.ensure_absent(exact_identity, min(remaining, _remaining(self.deadline)))
+
+
+class _OriginalNativeExit:
+    def __init__(self, journal, scope, sessions, cleanup):
+        self.journal, self.scope = journal, scope
+        self.sessions, self.cleanup = sessions, cleanup
+
+    def reconcile_claim(self, operation, *, deadline):
+        from demiflow.execution.hosts.native_deployment import resolve_native_deployment
+        from demiflow.execution.hosts.native_provider import allocation_binding_name, claim_operation_id
+
+        scope, allocation = operation['scope_id'], operation['allocation_id']
+        binding = self.journal.source_binding(allocation_binding_name(allocation))
+        scope_provider = self.scope['provider_binding']
+        if (type(binding) is not dict or set(binding) != {'schema', 'scope', 'allocation', 'deployment',
+                'host_id', 'host_boot', 'run_id', 'attempt', 'fence', 'worker_boot'}
+                or binding.get('schema') != 'demiflow.native-allocation-binding.v1'
+                or binding.get('scope') != scope or binding.get('allocation') != allocation
+                or binding.get('run_id') != self.scope['run_id']
+                or binding.get('fence') != self.scope['authority_ref']
+                or binding.get('attempt') != scope_provider.get('native_attempt')
+                or binding.get('deployment') != scope_provider.get('worker_host_ref')):
+            raise ResourceError('ARTIFACT_MISMATCH', 'original native Worker allocation binding is missing or changed')
+        key = (binding['host_id'], binding['host_boot'], binding['attempt'], binding['fence'])
+        session = self.sessions.get(key)
+        if session is None:
+            deployment = resolve_native_deployment(binding['deployment'])
+            session = self.cleanup.enter_context(deployment.open_original_host(binding, deadline=deadline))
+            self.sessions[key] = session
+        elif session.closed:
+            session = self.cleanup.enter_context(session.reconnect(deadline=deadline))
+            self.sessions[key] = session
+        document = operation['document']
+        if document.get('boot_id') not in (None, binding['worker_boot']):
+            raise ResourceError('ARTIFACT_MISMATCH', 'original native Worker boot differs from its recorded allocation')
+        return session.ensure_absent(
+            scope, allocation, worker_boot_id=binding['worker_boot'], provider_uid=document.get('provider_uid'),
+            operation_id=claim_operation_id(operation),
+            deadline=min(deadline, time.monotonic() + document['terminate_deadline_ms'] / 1000),
+        )
+
+
 def retained_process_units(journal, *, expected_attempt):
     """Identify separately journaled, live allocations after their driver exits.
 
@@ -193,15 +290,25 @@ def retained_process_units(journal, *, expected_attempt):
     return tuple(retained)
 
 
-def recover_execution_resources(journal, configuration, fence, *, preserve_jobs=False):
+def recover_execution_resources(journal, configuration, fence, *, preserve_jobs=False, deadline):
     """Called only by an owner claim made while holding the original run lease."""
+    from demiflow.resources.capacity import _check_deadline
+    _check_deadline(deadline, required=True)
     reader = RunResourceState(journal)
     scopes = reader.unfinished_scopes(configuration['run_id'])
     if not scopes:
         return
-    deadline = time.monotonic() + configuration['limits']['cancel_grace_s']
     if journal._maintenance_deadline is not None:
         deadline = min(deadline, journal._maintenance_deadline)
+    with ExitStack() as cleanup:
+        native_sessions = {}
+        _recover_scopes(journal, configuration, fence, reader, scopes, deadline,
+                        preserve_jobs=preserve_jobs, native_sessions=native_sessions, cleanup=cleanup)
+        for session in native_sessions.values():
+            session.finish_attempt(deadline=deadline)
+
+
+def _recover_scopes(journal, configuration, fence, reader, scopes, deadline, *, preserve_jobs, native_sessions, cleanup):
     attempt = journal.execution_status()['attempt']
     while scopes:
         for scope in scopes:
@@ -229,7 +336,15 @@ def recover_execution_resources(journal, configuration, fence, *, preserve_jobs=
                     # original scope and will be observed by its fenced owner.
                     continue
             state = RunResourceState(journal, cleanup_scope=scope['scope_id'])
-            provider = _OriginalLocalExit(journal, state, original['provider_binding'], deadline)
+            binding = original['provider_binding']
+            if binding.get('provider') == 'native_remote':
+                if binding.get('worker_host_ref') != configuration.get('worker_host_ref'):
+                    raise ResourceError('ARTIFACT_MISMATCH', 'original native Worker scope deployment differs')
+                provider = _OriginalNativeExit(journal, original, native_sessions, cleanup)
+            elif binding.get('provider') == 'ray_core':
+                provider = _OriginalRayExit(state, binding, deadline)
+            else:
+                provider = _OriginalLocalExit(journal, state, binding, deadline)
             manager = ResourceManager(provider, state)
             if scope['state'] == 'OPEN':
                 context = MutationContext(RESOURCE_PROTOCOL_VERSION, scope['scope_id'], attempt, fence,

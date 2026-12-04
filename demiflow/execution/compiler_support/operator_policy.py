@@ -97,13 +97,14 @@ def _json_fields(value, maximum):
 def _auto_json_eligible(owner):
     """Decide plain-data adaptability from type structure, without probing code."""
     cls = type(owner)
-    if cls.__getattribute__ is not object.__getattribute__:
+    if inspect.getattr_static(cls, '__getattribute__') is not object.__getattribute__:
         return False, "custom __getattribute__ requires a native state adapter"
-    if not any(isinstance(vars(k).get("__dict__"), types.GetSetDescriptorType)
-               for k in cls.__mro__):
+    classes = type.__getattribute__(cls, '__mro__')
+    if not any(isinstance(type.__getattribute__(k, '__dict__').get("__dict__"), types.GetSetDescriptorType)
+               for k in classes):
         return False, "auto_json requires a plain __dict__ instance; slots are unsupported"
-    for klass in cls.__mro__:
-        for name, attr in vars(klass).items():
+    for klass in classes:
+        for name, attr in type.__getattribute__(klass, '__dict__').items():
             if name in ("__dict__", "__weakref__"):
                 continue
             if isinstance(attr, property):
@@ -114,9 +115,16 @@ def _auto_json_eligible(owner):
                     or isinstance(attr, (classmethod, staticmethod)):
                 continue
             attr_type = type(attr)
-            if hasattr(attr_type, "__set__") or hasattr(attr_type, "__delete__"):
+            if any(inspect.getattr_static(attr_type, name, None) is not None for name in ("__set__", "__delete__")):
                 return False, "custom data descriptors require a native state adapter"
     return _json_fields(vars(owner), MAX_DOCUMENT_BYTES)
+
+
+def _declared_state_method(owner, name):
+    method = inspect.getattr_static(owner, name, None)
+    if type(method) in (classmethod, staticmethod):
+        method = method.__func__
+    return callable(method)
 
 
 def classify_operator_state(target, *, phase, ownership="none"):
@@ -132,8 +140,12 @@ def classify_operator_state(target, *, phase, ownership="none"):
         # the real instance is still verified after construction. Never built here.
         return StatePolicy("factory", _resolved_ownership("factory", ownership), True, None)
     owner = target.__self__ if inspect.ismethod(target) else target
-    snapshot = callable(getattr(owner, "snapshot_state", None))
-    restore = callable(getattr(owner, "restore_state", None))
+    if phase == 'declaration':
+        snapshot = _declared_state_method(owner, 'snapshot_state')
+        restore = _declared_state_method(owner, 'restore_state')
+    else:
+        snapshot = callable(getattr(owner, "snapshot_state", None))
+        restore = callable(getattr(owner, "restore_state", None))
     if snapshot and restore:
         return StatePolicy("hooks", _resolved_ownership("hooks", ownership), True, None)
     if snapshot != restore:
@@ -260,6 +272,10 @@ def _resident_slots(target, *, call_args=(), call_kwargs=None, task_private=Fals
             return 'function state slots exceed structural budget'
         if value is function:
             return None  # The cloned function self-reference is rebound, not serialized.
+        if name.startswith(('call:arg:', 'call:keyword:')):
+            from demiflow.operators.request_client import RequestClient
+            if type(value) is RequestClient:
+                return None  # Explicit resource, rebound before use; never checkpoint live HTTP state.
         mutable = type(value) in (list, dict)
         if not (mutable or written or attribute):
             if dependency(value):
@@ -365,6 +381,50 @@ def function_residency_kind(function, *, call_args=(), call_kwargs=None):
     fields, _, reason = _resident_slots(function, call_args=call_args, call_kwargs=call_kwargs)
     return 'nonrecoverable' if reason else 'adapter' if fields else 'none'
 
+
+def callback_state_owner(value):
+    """Return the semantic callback owner without constructing or invoking it."""
+    import functools
+    while isinstance(value, functools.partial):
+        if vars(value):
+            raise TypeError('Callback partial with mutable wrapper attributes needs an explicit adapter')
+        value = value.func
+    return value.__self__ if inspect.ismethod(value) else value
+
+
+def callback_state_policy(value, *, call_args=(), call_kwargs=None):
+    """Classify the original callback, bound arguments and semantic owner.
+
+    Returns (owner, mode, reason); partial function slots remain owned by their
+    original callback while actor hooks cannot silently own outside arguments.
+    """
+    import functools
+    owner = callback_state_owner(value)
+    if owner is None:
+        return owner, 'none', None
+    policy = classify_operator_state(owner, phase='declaration')
+    if policy.mode == 'unsupported':
+        return owner, policy.mode, policy.reason
+    if policy.mode == 'function':
+        kind = function_residency_kind(value, call_args=call_args, call_kwargs=call_kwargs)
+        if kind == 'nonrecoverable':
+            _, _, reason = _resident_slots(value, call_args=call_args, call_kwargs=call_kwargs)
+            return owner, kind, reason
+        return owner, 'function_slots_v1' if kind == 'adapter' else 'none', None
+    # Actor hooks own the actor, not mutable values bound outside that actor.
+    # Reuse the existing function call-binding admission without serializing an
+    # actor into a new state format. Immutable partial bindings remain usable.
+    partial = value
+    while isinstance(partial, functools.partial):
+        if function_residency_kind(lambda: None, call_args=partial.args,
+                                   call_kwargs=partial.keywords) != 'none':
+            return owner, 'nonrecoverable', 'Callback partial actor has unadapted bound argument state'
+        partial = partial.func
+    if function_residency_kind(lambda: None, call_args=call_args, call_kwargs=call_kwargs) != 'none':
+        return owner, 'nonrecoverable', 'Callback actor hooks do not own mutable call arguments'
+    return owner, policy.mode, policy.reason
+
+
 def task_uses_function_slots(declaration):
     """Can this task share its program and isolate state through declared slots?
 
@@ -372,7 +432,13 @@ def task_uses_function_slots(declaration):
     opaque dependency graphs from the sealed payload to preserve their aliases.
     """
     from demiflow.data.plan import CallableSpec
-    if type(declaration) is not CallableSpec or type(declaration.target) is not FunctionType:
+    import functools
+    if type(declaration) is not CallableSpec:
+        return False
+    target = declaration.target
+    while type(target) is functools.partial:
+        target = target.func
+    if type(target) is not FunctionType:
         return False
     _, _, reason = _resident_slots(declaration.target, call_args=declaration.call_args,
                                   call_kwargs=declaration.call_kwargs, task_private=True)
@@ -466,7 +532,7 @@ def _lifecycle_facts(target):
             target if kind == "actor" else None))
     hooks = {}
     for name in ("astart", "astop", "aclose"):
-        hooks[name] = owner is not None and callable(getattr(owner, name, None))
+        hooks[name] = owner is not None and _declared_state_method(owner, name)
     return {"kind": kind, **hooks}
 
 def _adapter_present(target):
@@ -480,7 +546,7 @@ def _adapter_present(target):
         return True
     if inspect.ismethod(owner):
         owner = owner.__self__
-    return callable(getattr(owner, "snapshot_state", None)) and callable(getattr(owner, "restore_state", None))
+    return _declared_state_method(owner, "snapshot_state") and _declared_state_method(owner, "restore_state")
 
 def compile_operator_spec(callable_spec, *, logical_node_id, occurrence_id,
                           artifact_manifest_ref, module_key, traits=None,

@@ -136,7 +136,7 @@ def _service_command(spec, model, root):
 
 
 class VLLMService:
-    """A deferred service declaration for map_prompt_async / map_embeddings.
+    """A deferred service declaration for map_prompt / map_embeddings.
 
     ``config`` is copied and normalized by :func:`vllm_config`. ``root`` resolves
     local paths and the cooperative GPU/port lock directory. Use the same root
@@ -157,8 +157,8 @@ class VLLMService:
         self.log_path = self.root / log_path if log_path is not None else None
         self.log = log
 
-    def bind(self, model):
-        """Bind a fresh execution owner; still no process or network side effects."""
+    def declaration(self, model):
+        """Resolve the existing model/argv/environment into a passive HTTP declaration."""
         if model.transport != 'openai_compatible':
             raise ValueError('VLLMService requires openai_compatible transport')
         endpoint = model.base_url or os.environ.get(model.base_url_env, '')
@@ -176,4 +176,11 @@ class VLLMService:
             readiness_timeout_s=cfg['readiness_timeout_s'], poll_interval_s=cfg['poll_interval_s'],
             resource_wait_timeout_s=cfg['resource_wait_timeout_s'],
             startup_log_interval_s=cfg['startup_log_interval_s'])
-        return declaration.bind(model)
+        return declaration
+
+    def bind(self, model):
+        """Bind a fresh execution owner using the same resolved declaration."""
+        return self.declaration(model).bind(model)
+
+
+_NATIVE_VLLM_METHODS = (VLLMService.__init__, VLLMService.declaration, VLLMService.bind)

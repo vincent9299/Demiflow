@@ -17,6 +17,11 @@ def test_public_shared_models_original_ack_worker_loss(fx):
     result=scenarios.public_shared_models(fx)
     assert result['verified_suffix'] and len(result['http_requests'])==12
 
+def test_default_model_recovery_preserves_confirmed_prefix_and_cumulative_budget(fx):
+    result=scenarios.public_shared_models(fx, reuse=False)
+    assert result['recovery_failure']['type']=='PromptBudgetExceededError'
+    assert result['committed_shared_prefix_rows']>0
+
 def test_public_hash_rebalance_original_ack_worker_loss(fx):
     result=scenarios.public_hash_rebalance(fx)
     assert result['verified_suffix']

@@ -9,11 +9,13 @@ from types import MappingProxyType
 import inspect
 from pathlib import Path
 import types
+import functools
 from contextvars import ContextVar
+from contextlib import contextmanager
 from demiflow.execution.contracts.recovery_contract import code_record
 from demiflow.execution.contracts.recovery_contract import identity, document, RecoveryContractError, MAX_DOCUMENT_BYTES
 
-from demiflow.data.plan import actor_owner
+from demiflow.execution.operator_bindings.dataflow_model_factory import operator_owner_facts
 from demiflow.execution.contracts.dataflow import shared_binding
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
@@ -60,12 +62,14 @@ def _recipe_actor_relation(request, *, bounds):
     from dataclasses import replace
     from demiflow.data.plan import CallableSpec
     from demiflow.data.sources import KeyedSource, UnionSource
-    from demiflow.execution.contracts.dataflow import NativeOperation
-    from demiflow.planning.dataflow_compile import expand_relational_inputs, expand_operation_inputs, _hash
+    from demiflow.data.dataflow_operation import NativeOperation
+    from demiflow.planning.dataflow_compile import expand_relational_inputs, _hash
     from demiflow.execution.operator_bindings.dataflow_model_factory import native_model_declaration
-    if (request.kind == 'take' and request.arguments.get('limit') == 0
-            or request.kind == 'take_batch' and request.arguments.get('batch_size') == 0):
-        return {}
+    if request.kind == 'take' and request.arguments.get('limit') == 0:
+        from demiflow.planning.dataflow_compile import _lower_request
+        request = _lower_request(request)
+        if not request.plan.operations and type(request.source).__name__ == 'ItemsSource' and not request.source.items:
+            return {}
     sources, operations, visiting, owners, retained = {}, {}, set(), {}, []
     next_index = 0
     def add(spec=None):
@@ -74,7 +78,7 @@ def _recipe_actor_relation(request, *, bounds):
             raise DataflowError('BUDGET_EXCEEDED', 'Actor relation exceeds original node budget')
         occurrence = _hash(['dataflow-occurrence-v3', request.action.action_id, next_index])
         next_index += 1
-        owner = actor_owner(spec.target) if isinstance(spec, CallableSpec) else None
+        owner, _auxiliary = operator_owner_facts(spec)
         if owner is not None:
             # Keep declaration owners alive while using object identity as the
             # alias key; structural adapters may create temporary wrappers.
@@ -94,7 +98,8 @@ def _recipe_actor_relation(request, *, bounds):
                 selected = item.source
                 if isinstance(source, KeyedSource) and source.kind == 'exclude_keys' and item.port == 'left':
                     from demiflow.execution.sources.lance_key_source import LanceKeySource
-                    selected = LanceKeySource(replace(item.source.query, columns=tuple(source.on)))
+                    selected = LanceKeySource(replace(item.source.query, columns=tuple(source.on)),
+                                              request_policy=item.source.request_policy)
                     retained.append(selected)
                 chain(selected, item.plan, item.path)
             if isinstance(source, KeyedSource) and source.kind == 'reduce':
@@ -119,8 +124,6 @@ def _recipe_actor_relation(request, *, bounds):
             if isinstance(operation, NativeOperation):
                 spec = operation.factory
             occurrence = add(spec)
-            for item in expand_operation_inputs(operation, path=path, bounds=bounds):
-                chain(item.source, item.plan, item.path)
             operations[key] = occurrence
         return occurrence
     chain(request.source, request.plan, ())
@@ -130,9 +133,49 @@ def _recipe_actor_relation(request, *, bounds):
 _SOURCE_WALK = ContextVar('demiflow_source_identity_walk', default=None)
 
 
+_SOURCE_HASHES = ContextVar('demiflow_program_source_hashes', default=None)
+
+
+@contextmanager
+def _captured_source_identity(sources):
+    # The caller's captured content is also the source_hash of each function
+    # from those files. Keep only identities, never another whole-source copy.
+    hashes = {str(source.path.absolute()): (source.digest, source.size)
+              for source in sources.values()}
+    token = _SOURCE_HASHES.set(hashes)
+    try:
+        yield
+    finally:
+        _SOURCE_HASHES.reset(token)
+
+
+def _function_source_hash(filename):
+    if not filename:
+        return None
+    path = Path(filename)
+    key = str(path.absolute())
+    captured = _SOURCE_HASHES.get()
+    known = captured.get(key) if captured is not None else None
+    if known is not None:
+        digest, size = known
+        if size > 8 * 1024**2:
+            raise RecoveryContractError('Callable source exceeds identity byte budget')
+        return digest
+    if not path.is_file():
+        return None
+    if path.stat().st_size > 8 * 1024**2:
+        raise RecoveryContractError('Callable source exceeds identity byte budget')
+    source = path.read_bytes()
+    if len(source) > 8 * 1024**2:
+        raise RecoveryContractError('Callable source exceeds identity byte budget')
+    return hashlib.sha256(source).hexdigest()
+
+
 def describe(value, depth=0):
     if depth > 32:
         raise RecoveryContractError("Plan identity exceeds depth budget")
+    if type(value) is str and len(value) > MAX_DOCUMENT_BYTES:
+        raise RecoveryContractError('Plan declaration exceeds byte budget')
     if value is None or type(value) in (str, int, float, bool):
         return value
     from enum import Enum
@@ -153,11 +196,28 @@ def describe(value, depth=0):
                 digest.update(document(describe(item, depth + 1)))
                 digest.update(b"\n")
             return {"items": len(value), "sha256": digest.hexdigest()}
-        return [describe(v, depth + 1) for v in value]
-    if type(value) is dict:
-        return {str(k): describe(v, depth + 1) for k, v in value.items()}
-    if isinstance(value, types.MappingProxyType):
-        return {str(k): describe(v, depth + 1) for k, v in value.items()}
+        result, size = [], 2
+        for item in value:
+            described = describe(item, depth + 1)
+            size += len(document(described)) + bool(result)
+            if size > MAX_DOCUMENT_BYTES:
+                raise RecoveryContractError('Plan declaration exceeds byte budget')
+            result.append(described)
+        return result
+    if type(value) in (dict, types.MappingProxyType):
+        if len(value) > 16384:
+            raise RecoveryContractError('Plan declaration exceeds item budget')
+        result, size = {}, 2
+        for key, item in value.items():
+            key = str(key)
+            if len(key) > MAX_DOCUMENT_BYTES or key in result:
+                raise RecoveryContractError('Plan declaration has an oversized or ambiguous key')
+            described = describe(item, depth + 1)
+            size += len(document(key)) + len(document(described)) + 1 + bool(result)
+            if size > MAX_DOCUMENT_BYTES:
+                raise RecoveryContractError('Plan declaration exceeds byte budget')
+            result[key] = described
+        return result
     if type(value) in (set, frozenset):
         # Canonicalize only unordered value identities, never Dataset rows.
         # Retain at most 16384 fixed-size hashes and one bounded descriptor.
@@ -189,6 +249,10 @@ def describe(value, depth=0):
         return {"path": str(value.absolute())}
     if isinstance(value, types.ModuleType):
         return {"module": value.__name__}
+    if type(value) is functools.partial:
+        return {'partial': describe(value.func, depth + 1),
+                'args': describe(value.args, depth + 1),
+                'keywords': describe(value.keywords, depth + 1)}
     if inspect.ismethod(value):
         return {"method": value.__name__, "owner": describe(value.__self__, depth + 1)}
     if inspect.isfunction(value):
@@ -200,13 +264,7 @@ def describe(value, depth=0):
                 item = None
             closure.append(describe(item, depth + 1))
         filename = inspect.getsourcefile(value)
-        source = None
-        source_hash = None
-        if filename and Path(filename).is_file():
-            if Path(filename).stat().st_size > 8 * 1024**2:
-                raise RecoveryContractError("Callable source exceeds identity byte budget")
-            source = Path(filename).read_bytes()
-            source_hash = hashlib.sha256(source).hexdigest()
+        source_hash = _function_source_hash(filename)
         code = identity(code_record(value.__code__))
         return dict(module=value.__module__, name=value.__qualname__, source_hash=source_hash,
                     code=code,
@@ -222,6 +280,9 @@ def describe(value, depth=0):
     from demiflow.data.sources import PlanInput
     if isinstance(value, PlanInput):
         return plan_identity('input', value.source, value.plan)
+    from demiflow.data.datasource import Datasource
+    if isinstance(value, Datasource):
+        return _datasource_identity(value, depth=depth)
     if type(value).__module__.startswith('numpy') and hasattr(value, 'dtype'):
         if getattr(value.dtype, 'hasobject', False):
             raise RecoveryContractError('Object arrays need a fixed source adapter')
@@ -236,7 +297,8 @@ def describe(value, depth=0):
         # Runtime validators/observation coordinates are not semantic parameters.
         return {"type": type(value).__module__ + "." + type(value).__qualname__,
                 "fields": {f.name: describe(getattr(value, f.name), depth + 1)
-                           for f in fields(value) if f.name not in {"runtime_contract", "label"}}}
+                           for f in fields(value) if f.name not in {"runtime_contract", "label"}
+                           and not (f.name == '_execution_token' and type(value).__module__ == 'demiflow.data.plan')}}
     native = getattr(value, "recovery_identity", None)
     if callable(native):
         return {"native": describe(type(value), depth + 1), "declaration": native()}
@@ -246,7 +308,6 @@ def describe(value, depth=0):
     # Native CSV option objects are previously unsupported declarations. Bind
     # every native field, preserving the old identity path for all other types.
     if type(value).__module__ == "pyarrow._csv":
-        import functools
         import pyarrow as pa
         import pyarrow.csv as pacsv
         declarations = {
@@ -290,11 +351,10 @@ def describe(value, depth=0):
             return {'arrow_csv_options': type(value).__name__, 'fields': state}
     # Nested native prompts were previously unrepresentable (live runtime).
     # Reuse their guarded native facts; existing operation identities are unchanged.
-    from demiflow.operator_llm.native_actor import is_native_prompt_actor
-    if is_native_prompt_actor(value):
-        from demiflow.operator_llm.flow_contract import agent_facts, prompt_facts
-        return {'native_prompt': prompt_facts(value) if value.environment is None
-                else agent_facts(value, value.environment)}
+    from demiflow.execution.compiler_support.dataflow_native import describe_operator
+    native_identity = describe_operator(value, projection='value_identity', describe_value=describe)
+    if native_identity is not None:
+        return native_identity
     if callable(value):
         # C04 identity rule 1: a plain callable's config/constructor args/
         # initial_state must not disappear for lack of hooks. Instance data
@@ -322,6 +382,34 @@ def describe(value, depth=0):
         return {"runtime_resource": type(value).__module__ + "." + type(value).__qualname__}
     raise RecoveryContractError("No native semantic identity for " + type(value).__name__)
 
+def _datasource_identity(datasource, *, depth=0):
+    """The original passive source declaration, also valid inside ReadTasks.
+
+    Configuration stays strict: capturing a live runtime or opaque handle does
+    not become legal merely because its parent implements Datasource. Snapshot
+    facts are the source's declared metadata, not permission to read its rows.
+    """
+    facts = datasource.snapshot_identity()
+    document(facts)
+    configuration = describe(vars(datasource), depth + 1)
+    slots = {}
+    for owner in type(datasource).__mro__:
+        for name, descriptor in vars(owner).items():
+            if not isinstance(descriptor, types.MemberDescriptorType):
+                continue
+            try:
+                item = descriptor.__get__(datasource, type(datasource))
+            except AttributeError:
+                continue
+            key = owner.__module__ + '.' + owner.__qualname__ + '.' + name
+            slots[key] = describe(item, depth + 1)
+            document(slots)
+    if slots:
+        configuration = {'attributes': configuration, 'slots': slots}
+    return {'datasource': describe(type(datasource), depth + 1),
+            'snapshot': facts, 'declaration': identity(configuration)}
+
+
 def source_identity(source):
     prior = _SOURCE_WALK.get()
     stack, count = prior if prior is not None else ((), [0])
@@ -335,7 +423,9 @@ def source_identity(source):
         _SOURCE_WALK.reset(token)
 
 def _source_identity(source):
-    from demiflow.data.sources import DatasourceSource, FileSource, ItemsSource, KeyedSource, MaterializedSource, UnionSource
+    from demiflow.execution.compiler_support.capabilities import validate_source_request_policy
+    validate_source_request_policy(getattr(source, 'request_policy', None))
+    from demiflow.data.sources import DatasourceSource, ItemsSource, KeyedSource, MaterializedSource, UnionSource
     # Composite plans bind child identities, never runtime handles/executors.
     # In particular a captured materialization is identified by its receipts,
     # not by serializing the lazy _CheckpointBlocks reader into a declaration.
@@ -359,18 +449,11 @@ def _source_identity(source):
         return {'literal_materialization': literal_source_digest(source.handle.blocks),
                 'rows': source.handle.row_count}
     if isinstance(source, DatasourceSource):
-        from demiflow.execution.native_queue.queue_source import QueueDatasource
-        from demiflow.execution.sources.queue_history import QueueHistoryDatasource
-        if type(source.datasource) in {QueueDatasource,QueueHistoryDatasource}:
-            return source.datasource.declaration()
-        facts = source.datasource.snapshot_identity()
-        return {"datasource": describe(type(source.datasource)),
-                "snapshot": facts, "declaration": identity(describe(vars(source.datasource)))}
-    if isinstance(source, FileSource):
-        from demiflow.execution.sources.snapshots import file_source_contents
-        files = file_source_contents(source)
-        return {"source": describe(source), "files": files}
-    return describe(source)
+        return _datasource_identity(source.datasource)
+    from demiflow.execution.sources.declarations import describe_source_program
+    declaration = describe_source_program(source, describe=describe)
+    return describe(source) if declaration is None else declaration
+
 
 def operation_identity(operation):
     """One semantic projection for action identity and code pins.
@@ -380,6 +463,13 @@ def operation_identity(operation):
     native declarations must never fall back to describing a mutable actor.
     """
     from demiflow.data import plan as ops
+    if type(operation) is ops.AggregateOp:
+        methods = ("initial_state", "create_zero", "aggregate_partial", "aggregate_block",
+                   "merge_states", "combine", "finalize_state", "finalize")
+        return {"aggregate_node": [
+            {"type": describe(type(a)), "configuration": describe(vars(a)),
+             "methods": {name: describe(getattr(type(a), name)) for name in methods}}
+            for a in operation.aggregates]}
     if type(operation) is ops.PredictOp:
         from demiflow.data.training import ModelSelection
         def fit_identity(decl, ancestors):
@@ -391,30 +481,38 @@ def operation_identity(operation):
             return {"inputs": {name: plan_identity("input", source, plan) for name, source, plan in decl.inputs},
                     "recipe": describe(decl.recipe), "retrain_id": decl.retrain_id, "parent": describe(parent)}
         return {"prediction": {"fit": fit_identity(operation.fit, set()), "steps": list(operation.steps),
-                               "inputs": describe(operation.inputs), "parameters": describe(operation.parameters)}}
+                               "inputs": describe(operation.inputs), "parameters": describe(operation.parameters),
+                               "native_options": describe(operation.native_options),
+                               "concurrency": operation.concurrency, "node_concurrency": operation.node_concurrency,
+                               "concurrency_group": operation.concurrency_group,
+                               "batch_semantics": operation.batch_semantics, "flush_interval": operation.flush_interval,
+                               "queue_depth": operation.queue_depth, "catch": describe(operation.catch),
+                               "hard_timeout": operation.hard_timeout, "request_policy": operation.request_policy}}
     from demiflow.execution.seal.plan_facts import operation_facts
     specialized = type(operation) in {ops.EmbeddingMapOp, ops.VectorSearchOp,
-        ops.StreamGroupBatchesOp, ops.DeduplicateOp, ops.StreamPrependOp}
+        ops.StreamGroupBatchesOp, ops.DeduplicateOp}
     try:
         fact = operation_facts(operation)
     except (RuntimeError, ValueError, TypeError):
-        if specialized or type(operation) is ops.OperatorLLMMapOp:
+        if specialized:
             raise
         return describe(operation)
     native = fact.get('native')
     if native is None:
-        if type(operation) is ops.OperatorLLMMapOp:
-            # UUID node coordinates are execution ownership, not prompt semantics.
-            return {'model_map': fact['arguments']}
         return describe(operation)
-    names = ('concurrency', 'queue_depth', 'catch', 'hard_timeout', 'execution')
+    names = ('concurrency', 'queue_depth', 'catch', 'hard_timeout', 'execution',
+             'node_concurrency', 'concurrency_group')
     if specialized:
-        names += ('max_batch', 'flush_interval')
+        names += ('max_batch', 'batch_size', 'batch_format', 'batch_semantics', 'flush_interval')
     # Native producers already own their canonical JSON declaration. Running it
     # through describe would hash long enums/lists and rewrite accepted history.
     # New domains must normalize their own non-JSON configuration at the producer.
-    return {'native': native, 'policy': {name: describe(getattr(operation, name))
-                                        for name in names if hasattr(operation, name)}}
+    policy = {name: describe(getattr(operation, name)) for name in names if hasattr(operation, name)}
+    if getattr(operation, 'request_policy', None) is not None:
+        policy['request_policy'] = describe(operation.request_policy)
+    if getattr(operation, 'stream_options', None) is not None:
+        policy['stream_options'] = describe(operation.stream_options)
+    return {'native': native, 'policy': policy}
 
 def plan_identity(kind, source, plan, spec=None, arguments=None):
     operations = []
@@ -511,7 +609,8 @@ def literal_source_digest(value, *, max_bytes=256 * 1024**2):
             # another semantic depth level in the existing describe function.
             emit(b'{"fields":{', sink)
             members = sorted(f.name for f in fields(item)
-                             if f.name not in {'runtime_contract', 'label'})
+                             if f.name not in {'runtime_contract', 'label'}
+                             and not (f.name == '_execution_token' and type(item).__module__ == 'demiflow.data.plan'))
             for index, name in enumerate(members):
                 if index:
                     emit(b',', sink)

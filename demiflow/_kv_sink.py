@@ -110,6 +110,8 @@ def _locked_extent(db, path, *, rows=0, payload_bytes=0):
 
 
 class DurableKVSink:
+    sink_id = 'sqlite-kv'
+
     def recovery_identity(self):
         return dict(kind='sqlite_kv', store=asdict(self.store), key=self.key,
                     value=self.value, batch_rows=self.batch_rows, batch_bytes=self.batch_bytes)

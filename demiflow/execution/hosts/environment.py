@@ -6,8 +6,6 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 import os
 from typing import Mapping
 from demiflow.execution.seal.pipeline_sources import uses_lance
-from demiflow.operator_llm import load_referenced_prompt_packs
-from demiflow.operator_llm.errors import PromptProviderUnavailableError
 from demiflow.pipeline.discovery import discover_pipeline_definition
 
 
@@ -18,8 +16,8 @@ LANCE_STORAGE_CREDENTIAL_ENV_NAMES=frozenset({
 })
 
 def prompt_environment_names(bundle_root)->tuple[str,...]:
-    packs=load_referenced_prompt_packs(bundle_root)
-    return tuple(sorted({name for pack in packs.values() for name in pack.required_environment_names}))
+    from demiflow.execution.operator_bindings.deployment import bundle_environment_names
+    return bundle_environment_names(bundle_root)
 
 def pipeline_environment_names(bundle_root)->tuple[str,...]:
     definition=discover_pipeline_definition(__import__('pathlib').Path(bundle_root))
@@ -34,10 +32,8 @@ def missing_required_environment_names(required_names,environment:Mapping[str,st
 def select_pipeline_environment(names,environment:Mapping[str,str]|None=None,*,required_names=())->dict[str,str]:
     source=os.environ if environment is None else environment
     missing=missing_required_environment_names(required_names, source)
-    if missing:
-        raise PromptProviderUnavailableError(
-            "Operator LLM requires environment variables: "+", ".join(sorted(missing))
-        )
+    from demiflow.execution.operator_bindings.deployment import require_environment_names
+    require_environment_names(missing)
     return {name:str(source[name]) for name in names if str(source.get(name) or "").strip()}
 
 __all__=["LANCE_STORAGE_CREDENTIAL_ENV_NAMES","missing_required_environment_names","pipeline_environment_names","prompt_environment_names","select_pipeline_environment"]
@@ -45,6 +41,7 @@ __all__=["LANCE_STORAGE_CREDENTIAL_ENV_NAMES","missing_required_environment_name
 
 def allocation_environment(assignment, *, store, bounds):
     from demiflow.execution.operator_bindings.dataflow_model_factory import native_environment_names
+    from demiflow.execution.operator_bindings.deployment import environment_preflight_allowed
     from demiflow.execution.seal.plan import load_sealed_dataflow, verify_dataflow_program
     from demiflow.execution.contracts.recovery_contract import document
     graph, physical, pin = load_sealed_dataflow(assignment.sealed,
@@ -54,9 +51,10 @@ def allocation_environment(assignment, *, store, bounds):
     owned = {occ for stage in assignment.stages for occ in stage.occurrences}
     names = set()
     for node in graph.nodes:
-        # Do not deserialize arbitrary user source/callable objects as an env
-        # preflight. These native kinds are produced by the platform compiler.
-        if node.occurrence_id not in owned or node.kernel.kind not in {'prompt', 'agent', 'embedding'} or node.program_ref is None:
+        # Only the operator owner decides which verified declarations are safe
+        # to inspect. Ineligible payloads are never deserialized for preflight.
+        if (node.occurrence_id not in owned or node.program_ref is None
+                or not environment_preflight_allowed(node.kernel)):
             continue
         program = verify_dataflow_program(node.program_ref,
             expected_pin=pin['programs'][node.occurrence_id], store=store, bounds=bounds)

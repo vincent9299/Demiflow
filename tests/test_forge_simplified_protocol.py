@@ -376,7 +376,7 @@ def test_thin_operator_wrapper_shim_detection(tmp_path):
         'from demiflow.data import range\n'
         'from operators import wrapped\n'
         'def run():\n'
-        '    return range(2).map(wrapped.pool_group, inputs={"row": "id"}, output="y").count()\n',
+        '    return range(2).map(wrapped.pool_group, inputs={"row": "id"}, output="y").count().take(1)\n',
         encoding='utf-8',
     )
     (proj / 'operators' / '_util.py').write_text(
@@ -474,7 +474,7 @@ def test_mece_operator_richness_anti_bypass_rules(tmp_path):
         'from demiflow.data import range\n'
         'from operators import wrapped, _codec\n'
         'def run():\n'
-        '    return range(2).map(wrapped.pool_group, inputs={"row": "id"}, output="y").count()\n',
+        '    return range(2).map(wrapped.pool_group, inputs={"row": "id"}, output="y").count().take(1)\n',
         encoding='utf-8',
     )
     (proj / 'operators' / '_codec.py').write_text(
@@ -545,7 +545,7 @@ def test_mece_operator_richness_anti_bypass_rules(tmp_path):
         'from demiflow.data import range\n'
         'from operators import wrapped\n'
         'def run():\n'
-        '    return range(2).map(wrapped.pool_group, inputs={"row": "id"}, output="y").count()\n',
+        '    return range(2).map(wrapped.pool_group, inputs={"row": "id"}, output="y").count().take(1)\n',
         encoding='utf-8',
     )
     (proj / 'operators' / 'wrapped.py').write_text(
@@ -638,7 +638,7 @@ def test_op_e1_example_and_ast_field_flow_extraction(tmp_path):
         'from demiflow.data import range\n'
         'from operators import transforms\n'
         'def run():\n'
-        '    return range(2).map(transforms.enrich, inputs={"row": "id"}, output="y").count()\n',
+        '    return range(2).map(transforms.enrich, inputs={"row": "id"}, output="y").count().take(1)\n',
         encoding='utf-8',
     )
     (proj / 'operators' / 'transforms.py').write_text(
@@ -788,9 +788,10 @@ def test_slim_workspace_read_object_without_locations_and_static_raise_handling(
         '    if type(expected_cases) is not int or expected_cases < 1:\n'
         '        raise ValueError("expected_cases 必须是正整数")\n'
         '    data.require(execution_approved, "execution_approved=false：拒绝运行")\n'
-        '    return data.read_lance(answers["uri"], version=answers["version"]).read_object(\n'
-        '        reference="image", output="image_bytes", root=image_root, max_bytes=65536\n'
-        '    ).materialize()\n',
+        '    from demiflow.collect import FetchPolicy, LocalSource\n'
+        '    return data.read_lance(answers["uri"], version=answers["version"]).map_fetch(\n'
+        '        request="image", output="fetched", policy=FetchPolicy(local=LocalSource(image_root)), layout="bytes", max_bytes=65536, concurrency=1\n'
+        '    ).map(lambda row: {**row, "image_bytes": row["fetched"]["body"]}).materialize()\n',
         encoding='utf-8',
     )
     # 1. Valid config with project tests/fixtures root passes WITHOUT locations in workspace.json.

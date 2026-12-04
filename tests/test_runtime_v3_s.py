@@ -103,37 +103,13 @@ class SourcePoll:
     retry_after_ms: int
 
 
-@dataclass(frozen=True)
-class QueueBinding:
-    action_id: str
-    source_id: str | None
-    mode: str
-    contract_digest: str
-    generation: str | None
-    pool: str | None
-    source_occurrence: str | None
-    fetch_occurrence: str
-    final_occurrence: str | None
 
 
-@dataclass(frozen=True)
-class QueueCommand:
-    operation_id: str
-    operation: str
-    binding: QueueBinding
-    record_id: str | None
-    delivery_ref: ArtifactRef | None
-    row_ref: ArtifactRef | None
 
 
-@dataclass(frozen=True)
-class QueueReply:
-    operation_id: str
-    status: str
-    delivery_ref: ArtifactRef | None
-    row_ref: ArtifactRef | None
-    native_fact_ref: ArtifactRef | None
-    retry_after_ms: int
+
+
+
 
 
 @dataclass(frozen=True)
@@ -219,8 +195,7 @@ _install(
     "demiflow.execution.contracts.dataflow",
     ArtifactRef=ArtifactRef, Bounds=Bounds, SourceSnapshot=SourceSnapshot,
     SourceSplit=SourceSplit, SourceCursor=SourceCursor, Record=Record,
-    SourcePoll=SourcePoll, QueueBinding=QueueBinding, QueueCommand=QueueCommand,
-    QueueReply=QueueReply, LoadedProgram=LoadedProgram, SourceDefinition=SourceDefinition,
+    SourcePoll=SourcePoll, LoadedProgram=LoadedProgram, SourceDefinition=SourceDefinition,
     WorkerAssignment=WorkerAssignment, RuntimeServices=RuntimeServices, SourceReader=SourceReader,
 )
 _install("demiflow.execution.contracts.dataflow_errors", DataflowError=DataflowError)
@@ -233,18 +208,14 @@ _REGISTRY = {
     "LanceSource": SourceDefinition("LanceSource", "demiflow.execution.source_readers.LanceReader", ("version", "fragment_id", "row_offset")),
     "SqlSource": SourceDefinition("SqlSource", "demiflow.execution.source_readers.SqlReader", ("snapshot_id", "partition", "last_key")),
     "task": SourceDefinition("task", "demiflow.execution.source_readers.TaskReader", ("index",)),
-    "history": SourceDefinition("history", "demiflow.execution.source_readers.HistoryReader", ("index",)),
     "IterableSource": SourceDefinition("IterableSource", "demiflow.execution.source_readers.IteratorReader", ("index",)),
-    "queue": SourceDefinition("queue", "demiflow.execution.source_readers.QueueReader", ("claim_ref", "record_index")),
 }
 _install("demiflow.planning.dataflow_registry", source_registry=lambda: dict(_REGISTRY))
 
 
-def _queue_service_request(command, *, services):
-    return services.journal.queue(command)
 
 
-_install('demiflow.execution.native_queue.dataflow_queue', queue_service_request=_queue_service_request)
+
 
 from demiflow.execution.sources import snapshots as ds  # noqa: E402
 from demiflow.execution.sources import source_readers as sr  # noqa: E402
@@ -255,7 +226,6 @@ from demiflow.data.sources import (  # noqa: E402
     DatasourceSource, FileSource, ItemsSource, IterableSource, LanceSource,
     MaterializedSource, RangeSource, SqlSource,
 )
-from demiflow.execution.native_queue.queue_source import QueueDatasource  # noqa: E402
 from demiflow.lance.model import LanceScanSpec, LanceVectorSearchSpec  # noqa: E402
 
 assert Path(ds.__file__).resolve().is_relative_to(WORKTREE)
@@ -264,7 +234,7 @@ assert Path(sr.__file__).resolve().is_relative_to(WORKTREE)
 
 from demiflow.execution.contracts.dataflow import (
     ArtifactRef, Bounds, LoadedProgram, RuntimeServices, WorkerAssignment,
-    WorkerLease, SealedExecution, QueueReply,
+    WorkerLease, SealedExecution,
 )
 
 # --- helpers ----------------------------------------------------------------
@@ -323,19 +293,9 @@ class FakeStore:
 
 
 class FakeJournal:
-    def __init__(self, replies=()):
-        self.replies = list(replies)
-        self.commands = []
-
     def read_configuration(self):
-        return {"queue_binding": self.binding}
+        return {}
 
-    def queue(self, command):
-        self.commands.append(command)
-        if not self.replies:
-            return QueueReply(command.operation_id, "pending", None, None, None, 5)
-        status, delivery_ref, row_ref, retry = self.replies.pop(0)
-        return QueueReply(command.operation_id, status, delivery_ref, row_ref, None, retry)
 
 
 def make_assignment(action_id, bounds):
@@ -361,17 +321,24 @@ def make_services(store, plan, source_id, *, journal=None, bounds=None, action_i
         store=store, journal=journal if journal is not None else FakeJournal(),
         bounds=bounds, assignment=make_assignment(action_id, bounds),
         clock_ms=lambda: 0, check_stop=lambda: None, constants={}, programs=programs,
+        host_source_domains=("test-source-domain",),
     )
+
+
+def source_policy():
+    from demiflow.execution.contracts.dataflow import RuntimePolicy
+    return RuntimePolicy('local', 'durable', 1, 4, True, 100, 1000, 65536,
+                         60000, 'test-store', 'checkpoint')
 
 
 def make_snapshot(plan, store, *, action_id="act", bounds=None):
     return ds.snapshot_source(plan, action=SimpleNamespace(action_id=action_id),
-                              store=store, bounds=bounds or make_bounds())
+                              store=store, bounds=bounds or make_bounds(), policy=source_policy())
 
 
 def first_split(snapshot, plan, *, target_partitions=1, bounds=None):
     return ds.plan_source_splits(snapshot, plan, target_partitions=target_partitions,
-                                 bounds=bounds or make_bounds())[0]
+                                 bounds=bounds or make_bounds(), required_domain='test-source-domain')[0]
 
 
 def open_reader(snapshot, split, services, cursor=None):
@@ -474,18 +441,18 @@ def test_s002(tmp_path):
     store = FakeStore()
     snap = make_snapshot(ItemsSource(tuple(range(10))), store)
     plan = ItemsSource(tuple(range(10)))
-    splits_a = ds.plan_source_splits(snap, plan, target_partitions=3, bounds=make_bounds())
-    splits_b = ds.plan_source_splits(snap, plan, target_partitions=3, bounds=make_bounds())
+    splits_a = ds.plan_source_splits(snap, plan, target_partitions=3, bounds=make_bounds(), required_domain='test-source-domain')
+    splits_b = ds.plan_source_splits(snap, plan, target_partitions=3, bounds=make_bounds(), required_domain='test-source-domain')
     assert [s.split_id for s in splits_a] == [s.split_id for s in splits_b]  # stable recovery
     assert len(splits_a) == 3
     assert splits_a[0].start_cursor == {"index": 0}
     covered = [i for s in splits_a for i in range(s.locator["start"], s.locator["end"])]
     assert covered == list(range(10))
     with pytest.raises(DataflowError) as exc:
-        ds.plan_source_splits(snap, plan, target_partitions=0, bounds=make_bounds())
+        ds.plan_source_splits(snap, plan, target_partitions=0, bounds=make_bounds(), required_domain='test-source-domain')
     assert exc.value.code == "INVALID_CONTRACT"
     with pytest.raises(DataflowError) as exc:
-        ds.plan_source_splits(snap, plan, target_partitions=999, bounds=make_bounds(max_partitions=4))
+        ds.plan_source_splits(snap, plan, target_partitions=999, bounds=make_bounds(max_partitions=4), required_domain='test-source-domain')
     assert exc.value.code == "BUDGET_EXCEEDED"
     # manifest is bounded; an oversized file list is rejected, not stuffed whole
     paths = tuple(write_jsonl(tmp_path / f"f{i}.jsonl", ['{"x": 1}']) for i in range(40))
@@ -523,15 +490,16 @@ def test_s004(tmp_path):
     path = write_jsonl(tmp_path / "a.jsonl", ['{"x": 1}'])
     plan = FileSource("jsonl", (path,), {})
     snap = make_snapshot(plan, store)
-    ds.verify_source_snapshot(snap, store=store, bounds=make_bounds())
+    split = first_split(snap, plan)
+    ds.verify_source_snapshot(snap, split, store=store, bounds=make_bounds())
     Path(path).write_text('{"x": 2}\n', encoding="utf-8")  # same path, new content
     with pytest.raises(DataflowError) as exc:
-        ds.verify_source_snapshot(snap, store=store, bounds=make_bounds())
+        ds.verify_source_snapshot(snap, split, store=store, bounds=make_bounds())
     assert exc.value.code == "SOURCE_CHANGED"
     # empty file set is still a legal, complete source
     empty = make_snapshot(FileSource("jsonl", (), {}), store)
-    ds.verify_source_snapshot(empty, store=store, bounds=make_bounds())
     esplit = first_split(empty, FileSource("jsonl", (), {}))
+    ds.verify_source_snapshot(empty, esplit, store=store, bounds=make_bounds())
     reader = open_reader(empty, esplit, make_services(store, FileSource("jsonl", (), {}), empty.source_id))
     assert reader.next_record().status == "eoi"
     reader.close()
@@ -778,7 +746,7 @@ def test_s019(tmp_path):
     p1 = write_jsonl(tmp_path / "b.jsonl", ['{"x": 2}'])
     plan = FileSource("jsonl", (p0, p1), {})
     snap = make_snapshot(plan, store)
-    splits = ds.plan_source_splits(snap, plan, target_partitions=2, bounds=make_bounds())
+    splits = ds.plan_source_splits(snap, plan, target_partitions=2, bounds=make_bounds(), required_domain='test-source-domain')
     services = make_services(store, plan, snap.source_id)
     reader = open_reader(snap, splits[0], services)
     reader.next_record()
@@ -853,7 +821,7 @@ def test_s023(tmp_path):
     plan = LanceSource(LanceVectorSearchSpec(uri=uri, vector=(0.0, 0.0, 0.0, 0.0),
                                              vector_column="vec", top_k=3))
     snap = make_snapshot(plan, store)
-    splits = ds.plan_source_splits(snap, plan, target_partitions=4, bounds=make_bounds())
+    splits = ds.plan_source_splits(snap, plan, target_partitions=4, bounds=make_bounds(), required_domain='test-source-domain')
     assert len(splits) == 1  # global query stays a single global split
     services = make_services(store, plan, snap.source_id)
     reader = open_reader(snap, splits[0], services)
@@ -913,9 +881,9 @@ def _sql_setup(tmp_path, *, keyset):
     connection.commit()
     connection.close()
     counter = []
-    options = {"snapshot_id": "snap-1"}
-    if keyset:
-        options["keyset"] = ["k"]
+    # Ordinary SQL has no connector-proven snapshot/keyset seek. All normal
+    # cases use its original durable spool; unsupported claims are tested apart.
+    options = {}
     plan = SqlSource("SELECT k, v FROM t ORDER BY k", _sqlite_factory(path, counter), options)
     store = FakeStore()
     snap = make_snapshot(plan, store)
@@ -964,12 +932,13 @@ def test_s028(tmp_path):
 def test_s029(tmp_path):
     assert_worktree()
     store, plan, snap, split, services, counter = _sql_setup(tmp_path, keyset=True)
-    assert snap.replay == "seek"
+    assert snap.replay == "durable_spool"
     reader = open_reader(snap, split, services)
     reader.next_record()
     cursor = reader.snapshot()
-    assert cursor.offset["snapshot_id"] == "snap-1"
-    assert cursor.offset["last_key"] == 0
+    assert cursor.offset["spool"] is not None
+    assert cursor.offset["last_key"] == 1
+    assert len(cursor.pending_refs) == 1  # unacknowledged row keeps its original bytes
     reader.close()
 
 
@@ -1074,10 +1043,10 @@ def test_s036():
     def bad_factory():
         yield holder
 
-    store2, plan2, snap2, split2, services2 = _iter_setup(bad_factory)
-    bad = sr.IteratorReader(snap2, services=services2)
+    # 05 now derives the factory identity through 06 describe when the source
+    # is fixed, so the same live-handle closure is refused before any reader.
     with pytest.raises(DataflowError) as exc:
-        bad.open(split2, None)
+        _iter_setup(bad_factory)
     assert exc.value.code == "INVALID_CONTRACT"
 
 
@@ -1140,267 +1109,48 @@ def test_s040():
 
 
 # --- S041-S045 QueueReader --------------------------------------------------
-def _queue_setup(tmp_path, replies):
-    store = FakeStore()
-    qds = QueueDatasource({"backend": "sqlite", "queue_id": "q1", "path": str(tmp_path / "q.sqlite")})
-    plan = DatasourceSource(qds)
-    snap = make_snapshot(plan, store)
-    split = first_split(snap, plan)
-    journal = FakeJournal(replies)
-    services = make_services(store, plan, snap.source_id, journal=journal)
-    return store, plan, snap, split, services, journal
 
 
-def _queue_row_ref(store, row):
-    import json
-    raw = json.dumps(row).encode()
-    return store.put(iter((raw,)), max_bytes=len(raw), media_type="application/json")
 
 
-def _delivery_ref(key):
-    return ArtifactRef("d" * 64, 16, "test-store", key, "application/vnd.demiflow.delivery.v3")
 
 
-def test_s041(tmp_path):
-    assert_worktree()
-    store, plan, snap, split, services, journal = _queue_setup(tmp_path, [])
-    assert snap.kind == "queue" and snap.replay == "lease_queue" and snap.finite is False
-    reader = sr.QueueReader(snap, services=services)
-    assert reader._opened is False
-    reader.open(split, None)
-    poll = reader.next_record()  # empty open pool -> pending, never EOI
-    assert poll.status == "pending" and poll.retry_after_ms > 0
-    assert journal.commands[0].operation == "poll"
-    reader.close()
 
 
-def test_s042(tmp_path):
-    assert_worktree()
-    store, plan, snap, split, services, journal = _queue_setup(tmp_path, [])
-    reader = sr.QueueReader(snap, services=services)
-    wrong = SourceSplit(split.split_id, "other", split.locator, split.start_cursor, None, "driver")
-    with pytest.raises(DataflowError):
-        reader.open(wrong, None)
 
 
-def test_s043(tmp_path):
-    assert_worktree()
-    store = FakeStore()
-    row_ref = _queue_row_ref(store, {"x": 7})
-    delivery = _delivery_ref("claim-1")
-    replies = [("pending", None, None, 9), ("record", delivery, row_ref, 0), ("eoi", None, None, 0)]
-    qds = QueueDatasource({"backend": "sqlite", "queue_id": "q1", "path": str(tmp_path / "q.sqlite")})
-    plan = DatasourceSource(qds)
-    snap = make_snapshot(plan, store)
-    split = first_split(snap, plan)
-    journal = FakeJournal(replies)
-    services = make_services(store, plan, snap.source_id, journal=journal)
-    reader = open_reader(snap, split, services)
-    assert reader.next_record().status == "pending"
-    poll = reader.next_record()
-    assert poll.status == "record" and load_inline(poll.record, store) == {"x": 7}
-    assert reader.next_record().status == "eoi"
-    reader.close()
-    # a lost lease (unknown) must not confirm the old task
-    store2 = FakeStore()
-    qds2 = QueueDatasource({"backend": "sqlite", "queue_id": "q2", "path": str(tmp_path / "q2.sqlite")})
-    plan2 = DatasourceSource(qds2)
-    snap2 = make_snapshot(plan2, store2)
-    split2 = first_split(snap2, plan2)
-    journal2 = FakeJournal([("unknown", None, None, 0)])
-    services2 = make_services(store2, plan2, snap2.source_id, journal=journal2)
-    reader2 = open_reader(snap2, split2, services2)
-    with pytest.raises(DataflowError):
-        reader2.next_record()
-    assert reader2.snapshot().next_sequence == 0  # nothing confirmed
-    reader2.close()
 
 
-def test_s044(tmp_path):
-    assert_worktree()
-    store = FakeStore()
-    row_ref = _queue_row_ref(store, {"x": 1})
-    delivery = _delivery_ref("claim-9")
-    qds = QueueDatasource({"backend": "sqlite", "queue_id": "q1", "path": str(tmp_path / "q.sqlite")})
-    plan = DatasourceSource(qds)
-    snap = make_snapshot(plan, store)
-    split = first_split(snap, plan)
-    journal = FakeJournal([("record", delivery, row_ref, 0)])
-    services = make_services(store, plan, snap.source_id, journal=journal)
-    reader = open_reader(snap, split, services)
-    reader.next_record()
-    cursor = reader.snapshot()
-    assert cursor.offset["record_index"] == 1
-    assert cursor.lease_ref == delivery
-    assert len(cursor.pending_refs) == 1
-    assert cursor.pending_refs[0].media_type == "application/vnd.demiflow.source-pending.v3"
-    import json
-    pending = json.loads(b"".join(store.read(cursor.pending_refs[0], max_bytes=1 << 20)))
-    assert pending["sequence"] == 0
-    assert "queue_delivery_ref" in pending["document"]
-    reader.close()
-    restored = open_reader(snap, split, services, cursor=cursor)
-    replay = restored.next_record()
-    assert replay.status == "record" and replay.record.sequence == 0
-    assert load_inline(replay.record, store) == {"x": 1}
-    assert restored._delivery_ref == delivery
-    assert restored.snapshot() == cursor
-    assert len(journal.commands) == 1  # captured row is not a new native claim
-    restored.close()
 
 
-def test_s045(tmp_path):
-    assert_worktree()
-    store = FakeStore()
-    row_ref = _queue_row_ref(store, {"x": 1})
-    delivery = _delivery_ref("claim-1")
-    qds = QueueDatasource({"backend": "sqlite", "queue_id": "q1", "path": str(tmp_path / "q.sqlite")})
-    plan = DatasourceSource(qds)
-    snap = make_snapshot(plan, store)
-    split = first_split(snap, plan)
-    journal = FakeJournal([("record", delivery, row_ref, 0)])
-    services = make_services(store, plan, snap.source_id, journal=journal)
-    reader = open_reader(snap, split, services)
-    reader.next_record()
-    reader.close()
-    reader.close()
-    # close never ACKs: only poll commands were issued, no finalize
-    assert all(c.operation == "poll" for c in journal.commands)
+
+
+
+
+
+
+
+
 
 
 # --- S046-S050 HistoryReader ------------------------------------------------
-def _history_setup(rows):
-    store = FakeStore()
-    history_ds = ReadOnlyDS(rows, identity_facts={"contract": "history.test", "rows": len(rows)})
-    plan = DatasourceSource(history_ds)
-    source_id = identity(["dataflow-occurrence-v3", "act", 0])
-    snap = SourceSnapshot(source_id, "history",
-                          {"kind": "history", "declaration": history_ds.snapshot_identity()},
-                          True, "seek", None)
-    split = first_split(snap, plan)
-    services = make_services(store, plan, source_id)
-    return store, plan, snap, split, services, history_ds
 
 
-def test_s046():
-    assert_worktree()
-    store, plan, snap, split, services, history_ds = _history_setup([{"x": 1}, {"x": 2}])
-    reader = sr.HistoryReader(snap, services=services)
-    assert reader._opened is False
-    reader.open(split, None)
-    assert set(history_ds.calls) <= {"get_read_tasks", "read_fn"}  # read-only, no claim/fetch
-    assert "read_fn" not in history_ds.calls  # rows not pulled until next_record
-    reader.close()
 
 
-def test_s047():
-    assert_worktree()
-    store, plan, snap, split, services, history_ds = _history_setup([{"x": 1}])
-    reader = sr.HistoryReader(snap, services=services)
-    wrong = SourceSplit(split.split_id, "other", split.locator, split.start_cursor, None, "local")
-    with pytest.raises(DataflowError):
-        reader.open(wrong, None)
 
 
-def test_s048():
-    assert_worktree()
-    store, plan, snap, split, services, history_ds = _history_setup([{"x": 1}, {"x": 2}])
-    reader = open_reader(snap, split, services)
-    records = drain(reader)
-    assert [load_inline(r, store)["x"] for r in records] == [1, 2]
-    assert set(history_ds.calls) <= {"get_read_tasks", "read_fn"}  # no claim/fetch/ack
-    reader.close()
 
 
-def test_s049():
-    assert_worktree()
-    store, plan, snap, split, services, history_ds = _history_setup([{"x": 1}, {"x": 2}])
-    reader = open_reader(snap, split, services)
-    reader.next_record()
-    cursor = reader.snapshot()
-    assert cursor.offset == {"index": 1} and cursor.next_sequence == 1
-    reader.close()
 
 
-def test_s050():
-    assert_worktree()
-    store, plan, snap, split, services, history_ds = _history_setup([{"x": 1}])
-    reader = open_reader(snap, split, services)
-    reader.close()
-    reader.close()
-    assert set(history_ds.calls) <= {"get_read_tasks", "read_fn"}
-    with pytest.raises(DataflowError):
-        reader.next_record()
+
+
+
+
+
+
 # Integrated lanes use the one production error vocabulary.
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 from demiflow.execution.contracts.dataflow import ArtifactRef
-
-
-def test_producer_pending_replay_preserves_identity_and_cursor(tmp_path):
-    """Pending replay preserves data; it does not grant a new native lease."""
-    import json
-    from dataclasses import replace
-    store, plan, snap, split, services, journal = _queue_setup(tmp_path, [])
-    from demiflow.execution.contracts.dataflow import thaw_record_value
-    snap = replace(snap, kind="producer", immutable_identity=thaw_record_value(snap.immutable_identity))
-    descriptor = {"position": 7, "next_cursor": {"offset": 8}, "occurrence": "b" * 64}
-    delivery = _queue_row_ref(store, descriptor)
-    row_ref = _queue_row_ref(store, {"x": 9})
-    journal.replies.append(("record", delivery, row_ref, 0))
-    first = sr.ProducerReader(snap, services=services)
-    first.open(split, None)
-    record = first.next_record().record
-    cursor = first.snapshot()
-    assert record.record_id == descriptor["occurrence"]
-    assert cursor.offset["producer_position"] == 8
-    first.close()
-    # The pending artifact contains the complete source identity. Replaying it
-    # must neither re-read the producer descriptor nor request a fresh claim.
-    del store.blobs[delivery.key]
-    resumed = sr.ProducerReader(snap, services=services)
-    resumed.open(split, cursor)
-    assert resumed.next_record().record == record
-    assert resumed.snapshot() == cursor
-    assert resumed._delivery_ref == delivery
-    assert len(journal.commands) == 1
-    resumed.close()
-
-
-@pytest.mark.parametrize("kind", ["queue", "producer"])
-@pytest.mark.parametrize("following", ["pending", "eoi"])
-def test_queue_next_pull_clears_published_record_but_keeps_claim(tmp_path, kind, following):
-    """A later pull confirms publication, without granting or releasing a lease."""
-    from dataclasses import replace
-    from demiflow.execution.contracts.dataflow import thaw_record_value
-    store, plan, snap, split, services, journal = _queue_setup(tmp_path, [])
-    reader_class = sr.QueueReader
-    delivery = _delivery_ref("claim-1")
-    if kind == "producer":
-        snap = replace(snap, kind=kind, immutable_identity=thaw_record_value(snap.immutable_identity))
-        reader_class = sr.ProducerReader
-        delivery = _queue_row_ref(store, {
-            "position": 7, "next_cursor": {"offset": 8}, "occurrence": "b" * 64})
-    row_ref = _queue_row_ref(store, {"x": 9})
-    journal.replies.extend([("record", delivery, row_ref, 0), (following, None, None, 5 if following == "pending" else 0)])
-    reader = reader_class(snap, services=services)
-    reader.open(split, None)
-    assert reader.next_record().status == "record"
-    # Deliberately no snapshot between pulls: this exercises the in-memory
-    # pending Record as well as the already-serialized pending_refs path.
-    assert reader.next_record().status == following
-    cursor = reader.snapshot()
-    assert cursor.pending_refs == ()
-    assert cursor.lease_ref == delivery
-    assert cursor.next_sequence == 1 and cursor.offset["record_index"] == 1
-    if kind == "producer":
-        assert cursor.offset["producer_position"] == 8
-        assert cursor.offset["producer_cursor"] == {"offset": 8}
-    reader.close()
-    resumed = reader_class(snap, services=services)
-    resumed.open(split, cursor)
-    assert resumed.next_record().status == following
-    assert len(journal.commands) == (3 if following == "pending" else 2)
-    assert all(command.operation == "poll" for command in journal.commands)
-    assert resumed.snapshot() == cursor
-    resumed.close()

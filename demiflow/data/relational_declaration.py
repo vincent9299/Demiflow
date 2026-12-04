@@ -35,6 +35,9 @@ def compose_keyed_source(
 ) -> KeyedSource:
     reject_streaming_map_options(left.plan, 'local relational')
     if right is not None:
+        from .execution_contract import same_declaration_scope
+        if not same_declaration_scope(left.executor, right.executor):
+            raise ValueError('relational inputs require the same execution scope')
         reject_streaming_map_options(right.plan, 'local relational')
     fields = tuple(keys(on))
     rfields = tuple(keys(right_on or on))
@@ -56,12 +59,13 @@ def compose_keyed_source(
     return source
 
 
-def compose_union_sources(inputs: Sequence[PlanInput]) -> UnionSource:
+def compose_union_sources(inputs: Sequence[PlanInput], *, ordered=False) -> UnionSource:
     """Flatten only an untransformed union, preserving input order and identity."""
     flattened = []
     for item in inputs:
-        if isinstance(item.source, UnionSource) and not item.plan.operations:
+        if (type(item.source) is UnionSource and not item.plan.operations
+                and item.source.ordered == ordered):
             flattened.extend(item.source.inputs)
         else:
             flattened.append(item)
-    return UnionSource(tuple(flattened))
+    return UnionSource(tuple(flattened), ordered=ordered)

@@ -70,7 +70,7 @@ def disk_gc(fx, fault):
             collect = lambda: collect_published_orphans(action, bounds=execution._bounds)
             commits = run.journal.execution_commits(action.action_id)
             assert commits and all(item['status'] == 'acked' for item in commits)
-            fx.assert_semantics(expected, handle.take_all(), ordering='ordered')
+            fx.assert_semantics(expected, handle.take_all(max_rows=1_000_000, max_bytes=1024**3), ordering='ordered')
             before = consumed(run)
             held = collect()
             assert held['blocked'] and held['removed'] == held['bytes'] == 0
@@ -82,7 +82,7 @@ def disk_gc(fx, fault):
             assert before - after == first['bytes']
             assert not store.inspect(fixture['orphan']) and store.inspect(fixture['pinned'])
             # Both stored results and the actual commit documents survive GC.
-            fx.assert_semantics(expected, handle.take_all(), ordering='ordered')
+            fx.assert_semantics(expected, handle.take_all(max_rows=1_000_000, max_bytes=1024**3), ordering='ordered')
             assert run.journal.execution_commits(action.action_id) == commits
             before_repeat = consumed(run)
             repeated = collect()
@@ -94,7 +94,7 @@ def disk_gc(fx, fault):
             released = (not store.inspect(fixture['pinned'])
                         and consumed(run) == before_repeat - fixture['pinned'].size_bytes)
             assert released
-            fx.assert_semantics(expected, handle.take_all(), ordering='ordered')
+            fx.assert_semantics(expected, handle.take_all(max_rows=1_000_000, max_bytes=1024**3), ordering='ordered')
             assert run.journal.execution_commits(action.action_id) == commits
             return {'released': released, 'live_reader': held, 'first_collection': first,
                     'repeat_collection': repeated, 'released_owner': last,

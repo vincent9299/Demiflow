@@ -48,7 +48,7 @@ def test_model_node_observation_and_case_evidence_browser(root, server, tmp_path
             page.goto(app.origin + '/#token=' + app.token)
             page.get_by_role('button', name='运行管理', exact=True).click()
             page.get_by_role('cell', name=value['run_id'], exact=True).click()
-            page.get_by_role('button', name=re.compile(r'^prompt .*\.map_prompt_async$')).click()
+            page.get_by_role('button', name=re.compile(r'^prompt .*\.map_prompt$')).click()
             page.get_by_role('columnheader', name='关闭钩子', exact=True).wait_for()
             assert '执行完成' in page.locator('#run-detail').inner_text()
             page.screenshot(path=str(output/'foundation-model-node.png'), full_page=True)

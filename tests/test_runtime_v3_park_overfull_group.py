@@ -5,6 +5,8 @@ into disk-backed boundaries so groups can run in turn. A group that fits keeps i
 live edge: parking it as well would make its stages hand a bounded window to each
 other through checkpoints, relaunching their workers for every window.
 """
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow import data
 from demiflow.execution.action_driver.dataflow import DataflowExecution
 from demiflow.planning.dataflow_compile import lower_action
@@ -37,7 +39,7 @@ def _select(dataset):
     # Default budget, unfused stages: a reducer's full window cannot share the
     # resident budget with its consumer, while the source and map fit together.
     policy, bounds = resolve_runtime_policy({'fusion': False}, {}, provider='local')
-    graph = lower_action(request(dataset), bounds=bounds).graph
+    graph = lower_action(request(dataset), bounds=bounds, inputs=CompileInputs()).graph
     return graph, physical(graph, policy, bounds)
 
 
@@ -69,8 +71,8 @@ def test_stages_that_fit_together_run_once_instead_of_in_parked_windows(monkeypa
         launches.append(self._physical.plan_id)
         return prepare(self, *args, **kwargs)
     monkeypatch.setattr(DataflowExecution, '_prepare_launch', counted)
-    with data.local_execution(workers=2, worker_mode='thread'):
-        rows = data.range(40).map(_key).reduce_by_key('k', _count).take_all()
+    with _local_execution(workers=2, worker_mode='thread'):
+        rows = data.range(40).map(_key).reduce_by_key('k', _count).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r['k'], r['n']) for r in rows) == [(0, 10), (1, 10), (2, 10), (3, 10)]
     # One launch per stage. Parking the source and the map as well moved at
     # most a few rows per checkpointed window and relaunched both every time.

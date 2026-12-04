@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS resource_allocations (
   spec TEXT NOT NULL, effective TEXT NOT NULL, deadline_ms INTEGER NOT NULL,
   phase TEXT NOT NULL, cleanup TEXT NOT NULL, terminal INTEGER NOT NULL,
   desired INTEGER NOT NULL, observation_revision INTEGER NOT NULL,
-  observed_at_ms INTEGER NOT NULL, document TEXT NOT NULL
+  observed_at_ms INTEGER NOT NULL, document TEXT NOT NULL, request_sender TEXT
 );
 CREATE TABLE IF NOT EXISTS resource_operations (
   scope_id TEXT NOT NULL, operation_id TEXT NOT NULL, kind TEXT NOT NULL,
@@ -91,6 +91,13 @@ class RunResourceState:
     def cleanup_only(self):
         return self.cleanup_scope is not None
 
+    def resource_owner(self) -> tuple[str, int, str]:
+        """Project the original journal owner used to build resource intents."""
+        try:
+            return self.journal.resource_owner()
+        except ExecutionConflict as error:
+            raise ResourceError('FENCED', str(error)) from error
+
     def _check_cleanup_scope(self, scope_id):
         if self.cleanup_only and scope_id != self.cleanup_scope:
             raise ResourceError('FENCED', 'cleanup is restricted to its original resource scope')
@@ -111,11 +118,14 @@ class RunResourceState:
 
     @staticmethod
     def _ensure_tables(db):
-        db.executescript(_SCHEMA)
+        # This fixed DDL has no embedded semicolons. executescript() commits
+        # the caller's transaction, separating the fence check from its writes.
+        for statement in _SCHEMA.split(';'):
+            if statement.strip():
+                db.execute(statement)
 
     def _existing_cleanup_tables(self, db):
         if self.cleanup_only:
-            # executescript would commit the already-fenced transaction.
             # Recovery never creates a resource namespace or runs DDL.
             if not self._tables_exist(db):
                 raise ResourceError('INVALID_SPEC', 'original resource namespace is unavailable')
@@ -135,6 +145,21 @@ class RunResourceState:
     @staticmethod
     def _tables_exist(db):
         return db.execute("SELECT 1 FROM sqlite_master WHERE name='resource_scopes'").fetchone() is not None
+
+    @staticmethod
+    def handoff_cleanup_claims(db, *, run_id):
+        """Transfer departed-owner I/O claims inside the original fence change.
+
+        Only RunJournal's exclusive-run recovery claim calls this. No physical
+        observation, charge or admission changes: each original provider must
+        still prove absence. Reclaiming the same fence never calls this method,
+        so active claims and returned-UNCONFIRMED backoff remain intact.
+        """
+        if not RunResourceState._tables_exist(db):
+            return
+        db.execute("UPDATE resource_intents SET status='pending',claimed_epoch=NULL,claimed_until_ms=NULL "
+            "WHERE kind='ensure_absent' AND status='claimed' AND scope_id IN "
+            "(SELECT scope_id FROM resource_scopes WHERE run_id=? AND state='CLOSING')", (run_id,))
 
     def _epoch(self, db):
         column = self._document_column('document')
@@ -369,7 +394,9 @@ class RunResourceState:
                                "evidence_ref": None, "placement": None,
                                "ownership": {"scope_owned": [allocation_id], "shared": []}}
                 validate_observation(observation)
-                db.execute("INSERT INTO resource_allocations VALUES (?,?,?,?,?,?,?,?,?,1,0,?,?)",
+                db.execute("INSERT INTO resource_allocations (allocation_id,scope_id,spec_hash,spec,effective,"
+                           "deadline_ms,phase,cleanup,terminal,desired,observation_revision,observed_at_ms,document) "
+                           "VALUES (?,?,?,?,?,?,?,?,?,1,0,?,?)",
                            (allocation_id, scope_id, worker["spec_hash"], document(immutable).decode(),
                             document(worker["effective"]).decode(), deadline_ms, "REQUESTED", "NONE", 0,
                             now_ms, document(observation).decode()))
@@ -440,22 +467,74 @@ class RunResourceState:
 
     def read_allocation(self, scope_id, allocation_id):
         """Exact original-journal observation, independent of history pagination."""
-        identifier(scope_id)
-        identifier(allocation_id)
-        with self.journal._connection() as db:
-            row = db.execute("SELECT document FROM resource_allocations WHERE scope_id=? AND allocation_id=?",
-                             (scope_id, allocation_id)).fetchone()
-        return None if row is None else json.loads(row[0])
+        original = self.read_allocation_identity(scope_id, allocation_id)
+        return None if original is None else original['observation']
 
     def read_allocation_identity(self, scope_id, allocation_id):
         """Read original immutable ownership and its latest bounded observation."""
         identifier(scope_id)
         identifier(allocation_id)
+        column = self._document_column('document', bounded=True)
         with self.journal._connection() as db:
-            row = db.execute('SELECT spec_hash,document FROM resource_allocations '
+            row = db.execute(f'SELECT substr(CAST(spec_hash AS BLOB),1,65),{column} FROM resource_allocations '
                              'WHERE scope_id=? AND allocation_id=?',
                              (scope_id, allocation_id)).fetchone()
-        return None if row is None else {'spec_hash': row[0], 'observation': json.loads(row[1])}
+        if row is None:
+            return None
+        if len(row[0]) != 64 or any(char not in b'0123456789abcdef' for char in row[0]):
+            raise ResourceError('ARTIFACT_MISMATCH', 'Original allocation spec identity is invalid')
+        observation = validate_observation(self._read_document(row[1], bounded=True))
+        if observation['allocation_id'] != allocation_id:
+            raise ResourceError('ARTIFACT_MISMATCH', 'Original allocation observation differs from its recorded identity')
+        return {'spec_hash': row[0].decode('ascii'), 'observation': observation}
+
+    def read_allocation_request(self, scope_id, allocation_id):
+        """Read the original accepted request, never reconstruct it from a phase."""
+        identifier(scope_id)
+        identifier(allocation_id)
+        column = self._document_column('spec', bounded=True)
+        with self.journal._connection() as db:
+            row = db.execute(f'SELECT spec_hash,{column} FROM resource_allocations '
+                             'WHERE scope_id=? AND allocation_id=?', (scope_id, allocation_id)).fetchone()
+        if row is None:
+            return None
+        original = self._read_document(row[1], bounded=True)
+        if (type(original) is not dict or original.get('scope_id') != scope_id
+                or original.get('allocation_id') != allocation_id or original.get('spec_hash') != row[0]):
+            raise ResourceError('ARTIFACT_MISMATCH', 'Original allocation request differs from its recorded identity')
+        return original
+
+    def confirmed_work_exit(self, *, run_id, fence, allocation_id, boot_id, registered_boot, _db=None):
+        """Read the closed original scope and real exit receipt for this work allocation."""
+        scope_doc = self._document_column('s.document', bounded=True)
+        observation_doc = self._document_column('a.document', bounded=True)
+        from contextlib import nullcontext
+        with (self.journal._connection() if _db is None else nullcontext(_db)) as db:
+            if not self._tables_exist(db):
+                return False
+            row = db.execute(
+                'SELECT s.state,a.cleanup,' + scope_doc + ',' + observation_doc +
+                ' FROM resource_allocations a JOIN resource_scopes s ON s.scope_id=a.scope_id '
+                'WHERE a.allocation_id=? AND s.run_id=?', (allocation_id, run_id)).fetchone()
+        if row is None or row[:2] != ('CLOSED', 'CONFIRMED'):
+            return False
+        try:
+            original = self._read_document(row[2], bounded=True)
+            observed = self._read_document(row[3], bounded=True)
+        except (ResourceError, ValueError):
+            return False
+        if type(original) is not dict or type(observed) is not dict:
+            return False
+        evidence = observed.get('evidence_ref')
+        # Each allocation id is immutable for its original scope and never
+        # starts a different birth after physical cleanup. Some providers
+        # bind identity in their exit receipt without duplicating boot_id.
+        observed_boot = observed.get('boot_id')
+        exact_boot = registered_boot if observed_boot is None else observed_boot
+        return (original.get('authority_ref') == fence and observed.get('allocation_id') == allocation_id
+                and registered_boot in (None, boot_id) and exact_boot == boot_id
+                and type(evidence) is str and bool(evidence)
+                and not evidence.startswith('never-spawned:'))
 
     def read_cleanup_allocation(self, scope_id, allocation_id):
         """Original immutable request and charge for scoped exit verification."""

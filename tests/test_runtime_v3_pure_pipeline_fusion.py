@@ -1,4 +1,5 @@
 """Automatic pure linear co-location keeps asynchronous progress independent."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 from pathlib import Path
 import asyncio
@@ -36,11 +37,16 @@ def test_automatic_linear_fusion_preserves_all_original_admission_boundaries(cha
     graph,stages,policy,bounds=compiled(dataset=simple())
     hosts=HOSTS
     if change in ('state','effect','streaming','timer'):
+        from demiflow.execution.contracts.dataflow import thaw_json
         nodes=list(graph.nodes);node=nodes[1];kernel=node.kernel
-        if change=='state':kernel=replace(kernel,state='auto_json')
-        if change=='effect':kernel=replace(kernel,effect='journaled')
+        config = thaw_json(kernel.configuration)
+        if change=='state':
+            config['execution_contract'].update(state_ownership='semantic_owner',
+                instance_scope='shared_owner', snapshot_mode='quiescent')
+            kernel=replace(kernel,state='auto_json',configuration=config)
+        if change=='effect':kernel=replace(kernel,effect='committing',configuration=config)
         if change in ('streaming','timer'):
-            kernel=replace(kernel,configuration={**dict(kernel.configuration),
+            kernel=replace(kernel,configuration={**config,
                 ('streaming_map' if change=='streaming' else 'flush_interval'):True if change=='streaming' else .01})
         nodes[1]=replace(node,kernel=kernel);graph=replace(graph,nodes=tuple(nodes))
     if change in ('gpu','isolation','partition'):
@@ -84,9 +90,9 @@ def test_blocking_source_cannot_starve_async_or_timer_before_first_public_result
         await asyncio.sleep(.02)
         return row
     ds=data.from_iter(source)
-    if kind=='async':ds=ds.map_async(echo,concurrency=1)
-    else:ds=ds.batch_map(lambda batch:batch,max_batch=8,flush_interval=.04,concurrency=1)
-    with RunContext.start(tmp_path/'run',limits={'timeout_s':25}),data.local_execution(workers=4,worker_mode=mode):
+    if kind=='async':ds=ds.map(echo,concurrency=1)
+    else:ds=ds.map_batches(lambda batch:batch,batch_size=8,flush_interval=.04,concurrency=1, batch_format='rows')
+    with RunContext.start(tmp_path/'run',limits={'timeout_s':25}),_local_execution(workers=4,worker_mode=mode):
         cursor=ds.iter_rows()
         try:
             assert next(cursor)=={'v':1}
@@ -119,16 +125,16 @@ def test_resume_uses_original_unfused_seal_instead_of_new_automatic_layout(tmp_p
         if not image.cut.final:raise AfterOriginalAck()
         return image
     limits={'checkpoint_rows':2,'checkpoint_interval_ms':60000,'timeout_s':30}
-    with pytest.raises(AfterOriginalAck),RunContext.start(tmp_path/'run',limits=limits) as run,data.local_execution(workers=4):
+    with pytest.raises(AfterOriginalAck),RunContext.start(tmp_path/'run',limits=limits) as run,_local_execution(workers=4):
         ref=run.ref
         with monkeypatch.context() as patch:
             patch.setattr(dataflow_fusion,'fuse_single_worker_pipeline',previous_layout)
             patch.setattr(DataflowCheckpointCoordinator,'commit',interrupt)
-            simple().take_all()
+            simple().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(plans[0][1].stages)==2
-    with RunContext.resume(ref) as resumed,data.local_execution(workers=4):
+    with RunContext.resume(ref) as resumed,_local_execution(workers=4):
         before=resumed.journal.execution_commits('action-1')
-        assert simple().take_all()==[{'v':4},{'v':10},{'v':16}]
+        assert simple().take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'v':4},{'v':10},{'v':16}]
         after=resumed.journal.execution_commits('action-1')
         assert after[:len(before)]==before and all(x['status']=='acked' for x in after)
     assert plans[-1][1]==plans[0][1]

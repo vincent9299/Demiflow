@@ -91,16 +91,18 @@ class Pipeline:
             executor=getattr(dataset_executor, "NAME", type(dataset_executor).__name__),
             entrypoint=self.entrypoint,
         )
-        from ..data.execution_contract import _use_executor
+        from demiflow.execution.pipeline.local_kernel import dataset_executor_scope
 
         started = time.monotonic()
         from .context import ProgramContext
         from demiflow.execution.pipeline.run_context import execution_scope
         try:
-            with execution_scope() as run, _use_executor(dataset_executor):
+            with execution_scope() as run, dataset_executor_scope(dataset_executor):
                 dataset_executor._run_ref = run.ref
+                configured_root = getattr(getattr(run, 'execution', None), 'resource_root', None)
                 value = self.program.run(ProgramContext(
-                    dataset_executor=dataset_executor, resource_root=self.resource_root,
+                    dataset_executor=dataset_executor,
+                    resource_root=configured_root if configured_root is not None else self.resource_root,
                 ))
                 if value is not None:
                     raise TypeError("PipelineProgram.run must return None")

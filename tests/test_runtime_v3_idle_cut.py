@@ -17,8 +17,8 @@ async def _batch_rows(rows):
 
 @pytest.mark.parametrize('control', ['cut', 'receipt'])
 def test_idle_cut_control_keeps_due_batch_until_resume(tmp_path, monkeypatch, control):
-    dataset = data.from_items([{'x': 1}, {'x': 2}]).batch_map(
-        _batch_rows, max_batch=3, concurrency=1, flush_interval=10)
+    dataset = data.from_items([{'x': 1}, {'x': 2}]).map_batches(
+        _batch_rows, batch_size=3, concurrency=1, flush_interval=10, batch_format='rows')
     # Reuse the real lease/journal/worker fixture with a real batch program.
     # Only the external clock is controlled; compiler, kernels, transport,
     # snapshots, peer bytes and per-record ACKs are all original implementations.
@@ -34,14 +34,14 @@ def test_idle_cut_control_keeps_due_batch_until_resume(tmp_path, monkeypatch, co
             constants=thaw_record_value(kernel._services.constants))
         source.worker.step(max_records=1, deadline_ms=1000)
         delivery = next(e for e in harness._events(source) if e.kind == 'data')
-        batch.worker.receive(dict(thaw_record_value(delivery.payload), kind='data'))
+        harness._send(batch.worker, dict(thaw_record_value(delivery.payload), kind='data'))
         batch.worker.step(max_records=1, deadline_ms=1000)
         ack = next(e for e in harness._events(batch) if e.kind == 'ack')
-        source.worker.receive(dict(thaw_record_value(ack.payload), kind='ack'))
+        harness._send(source.worker, dict(thaw_record_value(ack.payload), kind='ack'))
         assert not source.worker._runner._credits
 
         for item in (batch, target):
-            item.worker.receive({'kind': 'pause'})
+            harness._send(item.worker, {'kind': 'pause'})
             item.worker.step(max_records=1, deadline_ms=50)
             assert any(e.kind == 'idle' for e in harness._events(item))
         assert len(kernel._batch) == 1 and runner._idle_sent
@@ -56,15 +56,15 @@ def test_idle_cut_control_keeps_due_batch_until_resume(tmp_path, monkeypatch, co
             batch.worker.request_cut(batch_cut)
             batch.worker.step(max_records=1, deadline_ms=50)
             assert any(e.kind == 'cut' for e in harness._events(batch))
-            batch.worker.receive({'kind': 'resume', 'publishing': True})
-            batch.worker.receive({'kind': 'pause'})
+            harness._send(batch.worker, {'kind': 'resume', 'publishing': True})
+            harness._send(batch.worker, {'kind': 'pause'})
             batch.worker.step(max_records=1, deadline_ms=50)
             assert any(e.kind == 'idle' for e in harness._events(batch))
         now[0] += 10001  # Deadline passes only after both original idle replies.
         if control == 'cut':
             batch.worker.request_cut(batch_cut)
         else:
-            batch.worker.receive({'kind': 'receipt', 'cut_id': batch_cut.cut_id,
+            harness._send(batch.worker, {'kind': 'receipt', 'cut_id': batch_cut.cut_id,
                                   'commit_id': identity(['original-receipt', batch_cut.cut_id])})
         batch.worker.step(max_records=1, deadline_ms=50)
         events = harness._events(batch)
@@ -87,11 +87,11 @@ def test_idle_cut_control_keeps_due_batch_until_resume(tmp_path, monkeypatch, co
         # reopen both workers, then the exact pending row crosses real peer
         # transport and releases its original credit through the consumer ACK.
         for item, cut in ((batch, batch_cut), (target, target_cut)):
-            item.worker.receive({'kind': 'receipt', 'cut_id': cut.cut_id,
+            harness._send(item.worker, {'kind': 'receipt', 'cut_id': cut.cut_id,
                                  'commit_id': identity(['final-test-receipt', cut.cut_id])})
             item.worker.step(max_records=1, deadline_ms=50)
             harness._events(item)
-            item.worker.receive({'kind': 'resume'})
+            harness._send(item.worker, {'kind': 'resume'})
         deadline = time.monotonic() + 3
         outgoing = []
         while not outgoing and time.monotonic() < deadline:
@@ -100,9 +100,9 @@ def test_idle_cut_control_keeps_due_batch_until_resume(tmp_path, monkeypatch, co
             if not outgoing:
                 time.sleep(.001)
         assert len(outgoing) == 1 and not kernel._batch
-        target.worker.receive(dict(thaw_record_value(outgoing[0].payload), kind='data'))
+        harness._send(target.worker, dict(thaw_record_value(outgoing[0].payload), kind='data'))
         target.worker.step(max_records=1, deadline_ms=50)
         ack = next(e for e in harness._events(target) if e.kind == 'ack')
-        batch.worker.receive(dict(thaw_record_value(ack.payload), kind='ack'))
+        harness._send(batch.worker, dict(thaw_record_value(ack.payload), kind='ack'))
         assert target.worker._runner._terminal_rows == 1
         assert not runner._credits

@@ -28,30 +28,30 @@ def _stream():
 
 def test_take_all_plain_single_action(monkeypatch):
     calls = _action_spy(monkeypatch)
-    assert [r["id"] for r in _plain().take_all()] == [0, 1, 2, 3, 4]
+    assert [r["id"] for r in _plain().take_all(max_rows=1_000_000, max_bytes=1024**3)] == [0, 1, 2, 3, 4]
     assert calls == ["take_all"]
 
 
 def test_take_all_streaming_single_action(monkeypatch):
     calls = _action_spy(monkeypatch)
-    assert sorted(r["id"] for r in _stream().take_all()) == [0, 1, 2, 3, 4]
+    assert sorted(r["id"] for r in _stream().take_all(max_rows=1_000_000, max_bytes=1024**3)) == [0, 1, 2, 3, 4]
     assert calls == ["take_all"]
 
 
 def test_take_all_limit_exact_single_action(monkeypatch):
     calls = _action_spy(monkeypatch)
-    assert [r["id"] for r in _plain().take_all(5)] == [0, 1, 2, 3, 4]
+    assert [r["id"] for r in _plain().take_all(max_rows=5, max_bytes=1024**3)] == [0, 1, 2, 3, 4]
     assert calls == ["take_all"]
 
 
 def test_take_all_overflow_raises(monkeypatch):
     _action_spy(monkeypatch)
     with pytest.raises(ValueError, match="more than the take_all limit"):
-        _plain().take_all(2)
+        _plain().take_all(max_rows=2, max_bytes=1024**3)
 
 
 def test_take_all_negative_rejected_before_action(monkeypatch):
     calls = _action_spy(monkeypatch)
     with pytest.raises(ValueError, match="non-negative"):
-        _plain().take_all(-1)
+        _plain().take_all(max_rows=-1, max_bytes=1024**3)
     assert calls == []

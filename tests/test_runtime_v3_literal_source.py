@@ -121,7 +121,10 @@ def test_literal_reader_uses_real_worker_credit_and_releases_buffer_on_failure(t
         runner.e=NS(_readers={'source':reader},_kernels={'held':held})
         runner.services,runner.bounds=services,bounds
         runner._condition=threading.Condition();runner._wake_generation=0
-        runner._peer=NS(_bytes=0);runner._finite_input=None
+        runner._peer=NS(_bytes=0, retained_bytes=0);runner._finite_input=None
+        runner._checkpoint_metadata_bytes=0
+        from demiflow.execution.worker.frame_workspace import FrameWorkspace
+        runner.e._frame_workspace=FrameWorkspace(bounds.max_resident_bytes, lambda _: None)
         reader._shared_frame_call=runner._frame_call
         assert reader.next_record().status=='record'
         assert reader.retained_bytes>0
@@ -230,14 +233,14 @@ def test_real_dataset_literal_original_ack_gc_and_resume(tmp_path,monkeypatch):
         with pytest.raises(InterruptedLiteral,match='original literal ACK'):
             with RunContext.start(tmp_path/'run',limits=limits) as run:
                 reference=run.ref
-                data.from_items(rows).take_all()
+                data.from_items(rows).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert boundary and first['gc']['blocked'] is None and first['gc']['removed']>=1
     assert not first['execution']._store.inspect(first['orphan'])
     assert all(first['execution']._store.inspect(ref) for ref in first['refs'])
     with pytest.raises(InterruptedLiteral,match='after final ACK'):
         with RunContext.resume(reference) as run:
             assert run.journal.execution_commit(boundary['commit_id'])==boundary['fact']
-            actual=data.from_items(rows).take_all()
+            actual=data.from_items(rows).take_all(max_rows=1_000_000, max_bytes=1024**3)
             # Keep the run unfinished after the action's original final ACK.
             # A successfully finished run correctly forbids another attempt.
             raise InterruptedLiteral('after final ACK before run completion')
@@ -248,7 +251,7 @@ def test_real_dataset_literal_original_ack_gc_and_resume(tmp_path,monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(DataflowExecution,'_prepare_launch',forbidden)
         with RunContext.resume(reference):
-            assert data.from_items(rows).take_all()==rows
+            assert data.from_items(rows).take_all(max_rows=1_000_000, max_bytes=1024**3)==rows
 
 
 def test_real_ray_literal_original_ack_gc_and_resume(tmp_path, monkeypatch):
@@ -277,7 +280,10 @@ def test_other_finished_split_pending_record_shares_original_worker_grant(tmp_pa
         held=HeldState();runner.e=NS(_readers=dict(enumerate(readers)),_kernels={'held':held})
         runner.services,runner.bounds=services,bounds
         runner._condition=threading.Condition();runner._wake_generation=0
-        runner._peer=NS(_bytes=0);runner._finite_input=None
+        runner._peer=NS(_bytes=0, retained_bytes=0);runner._finite_input=None
+        runner._checkpoint_metadata_bytes=0
+        from demiflow.execution.worker.frame_workspace import FrameWorkspace
+        runner.e._frame_workspace=FrameWorkspace(bounds.max_resident_bytes, lambda _: None)
         for reader in readers:reader._shared_frame_call=runner._frame_call
         try:
             assert readers[0].next_record().status=='record'
@@ -387,7 +393,10 @@ def test_literal_root_authentication_failure_releases_manifest_workspace(tmp_pat
         held=HeldState();runner.e=NS(_readers={'source':reader},_kernels={'held':held})
         runner.services,runner.bounds=services,bounds
         runner._condition=threading.Condition();runner._wake_generation=0
-        runner._peer=NS(_bytes=0);runner._finite_input=None
+        runner._peer=NS(_bytes=0, retained_bytes=0);runner._finite_input=None
+        runner._checkpoint_metadata_bytes=0
+        from demiflow.execution.worker.frame_workspace import FrameWorkspace
+        runner.e._frame_workspace=FrameWorkspace(bounds.max_resident_bytes, lambda _: None)
         observed=[]
         def shared(function,*args,**kwargs):
             if function is read_document and args[0]!=snapshot.manifest_ref:

@@ -86,7 +86,7 @@ for line in sys.stdin:
         if message == 'edit existing root file fixture':
             (project_root / 'execute.py').write_text('print("edited")\n')
         if message.startswith('guided fixture edit'):
-            assert ('Dataset.map_prompt_async' in instructions and 'DF-02' in instructions) or (
+            assert ('Dataset.map_prompt' in instructions and 'DF-02' in instructions) or (
                 '# DemiForge 项目开发' in instructions and 'demiflow forge check' in instructions)
             flow = project_root / 'flows' / 'guided.py'
             if message.endswith('native'):
@@ -97,7 +97,7 @@ for line in sys.stdin:
                 flow.write_text("def run():\n    return [value * 2 for value in [1, 2]]\n")
             elif message.endswith('prompt'):
                 flow.write_text("from demiflow.data import from_items\ndef run():\n"
-                    "    return from_items([{'payload': 'text'}]).map_prompt_async('enrich', "
+                    "    return from_items([{'payload': 'text'}]).map_prompt('enrich', "
                     "config='prompts/guided.yaml', inputs={'payload': 'payload'}, output='answer', "
                     "call_output='call', error_output='error', max_requests=1, "
                     "options={'trust_env':False, 'timeout_s':2, 'collect_journal_totals':False, 'max_request_bytes':1048576, 'max_response_bytes':1048576, "

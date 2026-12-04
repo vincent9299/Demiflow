@@ -19,16 +19,19 @@ HOSTS = {'workbench', 'forge', '_vendor'}
 
 SITES = {
     'resources/process_unit.py': ('unit', 1), 'resources/process_group.py': ('unit', 2),
-    'execution/hosts/datafusion.py': ('unit', 1), 'execution/hosts/isolation.py': ('unit', 1),
+    'execution/hosts/isolation.py': ('unit', 1),
+    'execution/hosts/native_preparation.py': ('unit', 1),
     'execution/hosts/isolated_pool.py': ('unit', 1),
     'execution/hosts/local.py': ('outside', 1), 'execution/hosts/python_environment.py': ('outside', 1),
     'execution/hosts/worker_bootstrap.py': ('outside', 1), 'execution/hosts/managed_devices.py': ('outside', 1),
-    'execution/hosts/processes.py': ('outside', 1), 'collect/supervisor.py': ('outside', 1),
-    'collect/fleet.py': ('outside', 1),
+    'execution/hosts/processes.py': ('outside', 1),
+    'execution/hosts/reclamation.py': ('outside', 1),
+    'execution/hosts/remote_session.py': ('outside', 1),
     'services/manage.py': ('service', 1), 'services/http.py': ('service', 1),
     'services/preparation_io.py': ('operator', 1), 'services/model_worker.py': ('operator', 1),
     'operator_llm/codex_exec.py': ('operator', 1), 'operator_llm/codex_agent.py': ('operator', 1),
-    'collect/exec_curl.py': ('operator', 1), 'collect/image_decode.py': ('operator', 1),
+    'operator_llm/cli_exec.py': ('operator', 1),
+    'collect/image_decode.py': ('operator', 1),
     'collect/image_resize.py': ('operator', 1), 'collect/native_search/runtime.py': ('operator', 1),
     'collect/pdf_text.py': ('operator', 1), 'collect/document_library.py': ('operator', 1),
 }

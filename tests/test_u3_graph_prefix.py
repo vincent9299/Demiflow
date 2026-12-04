@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from demiflow.data.native_options import NativeOptions
-from demiflow.data.plan import AsyncMapOp, CallableSpec, LogicalPlan, MapOp, MapStreamOptions
+from demiflow.data.plan import MapOp, MapStreamOptions, CallableSpec, LogicalPlan
 from demiflow.data.sources import IterableSource, RangeSource
 from demiflow.execution.executors.local import LocalDatasetExecutor
 from demiflow.execution.pipeline.run_context import RunContext
@@ -36,7 +36,7 @@ def test_literal_prefix_only_colocates_proven_safe_source_and_callbacks(tmp_path
     elif variant == 'async':
         async def callback(row):
             raise AssertionError('compile cannot invoke an async callback')
-        spec['ancestor']['plan'] = LogicalPlan((AsyncMapOp(CallableSpec.create(callback)),))
+        spec['ancestor']['plan'] = LogicalPlan((MapOp(CallableSpec.create(callback), stream_options=MapStreamOptions()),))
     elif variant == 'actor':
         class Actor:
             def __init__(self):

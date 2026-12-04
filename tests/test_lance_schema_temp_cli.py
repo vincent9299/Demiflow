@@ -1,5 +1,6 @@
 """Tests for Lance schema mismatch reporting, explicit temperature, and configurable CLI mode."""
 from __future__ import annotations
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 
 import base64
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -82,7 +83,7 @@ def test_stream_lance_schema_mismatch_preserves_value_error_not_internal_protoco
     ds = data.from_items([{'case_id': 'c1', 'author_error': {'category': 'http_error', 'detail': '400'}}])
     ds = ds.save_lance(target, schema=schema, key='case_id', stage='author', mode='append', max_batch=4, max_rows=10)
     with pytest.raises(ValueError) as exc_info:
-        ds.take_all()
+        ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not isinstance(exc_info.value, DataflowError)
     message = str(exc_info.value)
     assert 'INTERNAL_PROTOCOL' not in message
@@ -176,30 +177,30 @@ def test_map_prompt_async_explicit_temperature_and_replay_key_separation(monkeyp
         journal_path = str(tmp_path / 'calls.sqlite')
 
         # 1) Default (temperature omitted) -> no 'temperature' in HTTP payload
-        rows = data.from_items([{'text': '1+1'}]).map_prompt_async(
+        rows = data.from_items([{'text': '1+1'}]).map_prompt(
             'sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out',
             options={'sqlite_journal': {'path': journal_path}}, max_requests=4,
-        ).take_all()
+        ).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows[0]['out'] == 'ok'
         assert len(seen_payloads) == 1
         assert 'temperature' not in seen_payloads[0]
 
         # 2) Explicit temperature=0 -> distinct replay key, sends temperature=0
-        rows2 = data.from_items([{'text': '1+1'}]).map_prompt_async(
+        rows2 = data.from_items([{'text': '1+1'}]).map_prompt(
             'sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out',
             temperature=0,
             options={'sqlite_journal': {'path': journal_path}}, max_requests=4,
-        ).take_all()
+        ).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows2[0]['out'] == 'ok'
         assert len(seen_payloads) == 2
         assert seen_payloads[1]['temperature'] == 0
 
         # 3) Repeat with temperature=0 -> replays from journal (0 new HTTP calls)
-        rows3 = data.from_items([{'text': '1+1'}]).map_prompt_async(
+        rows3 = data.from_items([{'text': '1+1'}]).map_prompt(
             'sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out',
             temperature=0,
             options={'sqlite_journal': {'path': journal_path}}, max_requests=4,
-        ).take_all()
+        ).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows3[0]['out'] == 'ok'
         assert len(seen_payloads) == 2
     finally:
@@ -214,16 +215,16 @@ def test_temperature_validation_and_conflicts(tmp_path):
 
     for bad in (True, -0.1, float('nan'), float('inf'), '0'):
         with pytest.raises(ValueError, match='temperature'):
-            ds.map_prompt_async('sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out', temperature=bad)
+            ds.map_prompt('sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out', temperature=bad)
 
     with pytest.raises(ValueError, match='Conflicting temperature'):
-        ds.map_prompt_async(
+        ds.map_prompt(
             'sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out',
             temperature=0, options={'request_options': {'temperature': 1}},
         )
 
     with pytest.raises(ValueError, match='only supported for HTTP'):
-        ds.map_prompt_async(
+        ds.map_prompt(
             'sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out',
             temperature=0, options={'cli': {'command': [sys.executable, '-c', 'pass']}},
         )
@@ -289,7 +290,7 @@ print('```')
     }
 
     def pipeline():
-        return data.from_items([{'text': 'hello'}]).map_prompt_async(
+        return data.from_items([{'text': 'hello'}]).map_prompt(
             'sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out',
             call_output='call', error_output='err', options=opts, max_requests=4,
         )
@@ -299,9 +300,9 @@ print('```')
 
     limits = {'memory_bytes': 2 * 1024**3, 'max_state_bytes': 16 * 1024**2}
     with pytest.raises(_Interrupt):
-        with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(workers=4):
+        with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(workers=4):
             ref = run.ref
-            rows1 = pipeline().take_all()
+            rows1 = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert rows1[0].get('err') is None
             assert rows1[0]['out'] == 'seen:1'
             assert rows1[0]['call']['transport'] == 'cli'
@@ -310,12 +311,12 @@ print('```')
             raise _Interrupt()
 
     # Second run replays from native RunContext journal without launching CLI again
-    with RunContext.resume(ref) as run, data.local_execution(workers=4):
-        rows2 = pipeline().take_all()
+    with RunContext.resume(ref) as run, _local_execution(workers=4):
+        rows2 = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows2 == rows1
         assert counter.read_text() == '1'
         with run.journal._connection() as db:
-            assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0] == 1
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
             assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0] == 1
 
 
@@ -366,10 +367,10 @@ pathlib.Path(a.out).write_text(json.dumps({'answer': 'with-artifact'}))
         },
         'timeout_s': 30,
     }
-    rows = data.from_items([{'text': 'img-case', 'img': _PNG_1X1}]).map_prompt_async(
+    rows = data.from_items([{'text': 'img-case', 'img': _PNG_1X1}]).map_prompt(
         'sum_prompt', config=str(cfg), inputs={'text': 'text', 'img': 'img'},
         output='out', call_output='call', error_output='err', options=opts, max_requests=2,
-    ).take_all()
+    ).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows[0].get('err') is None
     assert rows[0]['out'] == 'with-artifact'
     from demiflow.objects import ObjectRef
@@ -385,20 +386,20 @@ def test_cli_nonzero_exit_and_timeout_captured_in_error_output(tmp_path):
     cfg = tmp_path / 'prompt.yaml'
     cfg.write_text(_prompt_yaml())
 
-    rows_fail = data.from_items([{'text': 'x'}]).map_prompt_async(
+    rows_fail = data.from_items([{'text': 'x'}]).map_prompt(
         'sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out',
         call_output='call', error_output='err',
         options={'cli': {'command': [fail_script]}, 'timeout_s': 10}, max_requests=2,
-    ).take_all()
+    ).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows_fail[0]['err'] is not None
     assert rows_fail[0]['err']['call']['exit_code'] == 2
     assert rows_fail[0]['err']['call']['execution_status'] == 'completed'
 
-    rows_timeout = data.from_items([{'text': 'x'}]).map_prompt_async(
+    rows_timeout = data.from_items([{'text': 'x'}]).map_prompt(
         'sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out',
         call_output='call', error_output='err',
         options={'cli': {'command': [slow_script]}, 'timeout_s': 0.3}, max_requests=2,
-    ).take_all()
+    ).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows_timeout[0]['err'] is not None
     assert rows_timeout[0]['err']['call']['execution_status'] == 'timed_out'
 
@@ -416,12 +417,12 @@ print(json.dumps({'answer': 'from-dsh'}))
     )
     cfg = tmp_path / 'prompt.yaml'
     cfg.write_text(_prompt_yaml())
-    rows = data.from_items([{'text': 'dsh-test'}]).map_prompt_async(
+    rows = data.from_items([{'text': 'dsh-test'}]).map_prompt(
         'sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out',
         call_output='call', error_output='err',
         options={'cli': {'command': [fake_dsh, '--profile', 'headless', '--extra']}, 'timeout_s': 15},
         max_requests=2,
-    ).take_all()
+    ).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows[0].get('err') is None
     assert rows[0]['out'] == 'from-dsh'
     assert rows[0]['call']['transport'] == 'cli'
@@ -436,12 +437,12 @@ pathlib.Path(out).write_text(json.dumps({'answer': 'from-codex-legacy'}))
 print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 3, 'output_tokens': 2}}))
 """,
     )
-    rows_codex = data.from_items([{'text': 'codex-test'}]).map_prompt_async(
+    rows_codex = data.from_items([{'text': 'codex-test'}]).map_prompt(
         'sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out',
         call_output='call', error_output='err',
         options={'codex_exec': {'bin': fake_codex, 'extra_args': ['--custom-flag']}, 'timeout_s': 15},
         max_requests=2,
-    ).take_all()
+    ).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows_codex[0].get('err') is None
     assert rows_codex[0]['out'] == 'from-codex-legacy'
     assert rows_codex[0]['call']['transport'] == 'codex_exec'
@@ -460,7 +461,7 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 3, 'output
         {'cli': {'command': [sys.executable], 'env_passthrough': ['bad-name']}},
     ):
         with pytest.raises(ValueError):
-            ds.map_prompt_async('sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out', options=bad_opts)
+            ds.map_prompt('sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out', options=bad_opts)
 
 
 def test_cli_managed_native_resources_and_env_passthrough(tmp_path):
@@ -473,7 +474,7 @@ def test_cli_managed_native_resources_and_env_passthrough(tmp_path):
     schema = pa.schema([('text', pa.string()), ('out', pa.string())])
 
     def entry():
-        return data.from_items([{'text': 'hello'}]).map_prompt_async(
+        return data.from_items([{'text': 'hello'}]).map_prompt(
             'sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out',
             options={
                 'cli': {

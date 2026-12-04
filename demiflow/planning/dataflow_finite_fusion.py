@@ -9,11 +9,12 @@ from dataclasses import replace
 from ..resources.contracts import ResourceProfile
 
 _FINITE = frozenset({'join', 'exclude_keys', 'SortOp', 'RandomShuffleOp'})
-_TERMINALS = frozenset({'take', 'take_all', 'take_batch', 'iter_rows', 'iter_batches',
-    'count', 'columns', 'schema', 'size_bytes', 'materialize', 'collect_summary'})
+_TERMINALS = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches',
+    'count', 'columns', 'schema', 'size_bytes', 'materialize'})
 
 
-def fuse_finite_suffix(graph, stages, *, policy, bounds, hosts):
+def fuse_finite_suffix(graph, stages, *, policy, bounds, hosts, source_domains=None):
+    from .dataflow_place import _source_hosts
     if not policy.fusion:
         return stages
     nodes = {node.occurrence_id: node for node in graph.nodes}
@@ -67,7 +68,7 @@ def fuse_finite_suffix(graph, stages, *, policy, bounds, hosts):
         if not any(cpu <= host.logical_resources.get('cpu_millis',
                        host.logical_resources.get('cpu', 0) * 1000)
                    and resident <= host.logical_resources.get('memory_bytes', 0)
-                   for host in hosts):
+                   for host in _source_hosts(hosts, selected, source_domains)):
             continue
         first = members[0]
         replacements[first.stage_id] = replace(first, occurrences=tuple(selected),

@@ -1,4 +1,7 @@
 """Real typed rows must retain their schema across the unified execution."""
+from _publication_consumer_fixtures import consume_lance
+from demiflow.lance.model import LanceWriteSpec
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 
 import lance
@@ -32,14 +35,18 @@ def test_schema_survives_worker_exchange_and_materialized_reread(tmp_path, reade
     def check(batch):
         assert batch.schema.equals(schema, check_metadata=True)
         return batch
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(batch_rows=3):
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(batch_rows=3):
         source = (data.from_arrow(table) if reader == 'arrow' else
                   data.read_lance(str(tmp_path / 'input.lance'), version=1) if reader == 'lance'
                   else data.read_parquet(str(tmp_path / 'input.parquet')))
         materialized = source.map_batches(check, batch_format='pyarrow').materialize()
-        actual = materialized.take_batch(8, batch_format='pyarrow')
+        actual = materialized.take(8, format='pyarrow')
         assert actual.equals(table, check_metadata=True)
-        assert materialized.schema().equals(table.schema, check_metadata=True)
+        # Query the original confirmed source's actual schema carrier. The SDK
+        # declaration query does not execute or scan materialized business rows.
+        typed = list(materialized._source.handle.typed_rows())
+        assert len(typed) == len(table)
+        assert all(schema.equals(table.schema, check_metadata=True) for _, schema in typed)
         batches = list(materialized.iter_batches(batch_size=3, batch_format='pyarrow'))
         assert [len(batch) for batch in batches] == [3, 3, 2]
         assert pa.concat_tables(batches).equals(table, check_metadata=True)
@@ -58,9 +65,9 @@ def test_exact_global_default_batch_and_native_write(tmp_path):
         result = batch.append_column('batch_n', pa.array([len(batch) * 2] * len(batch)))
         yield result.slice(0, 1).to_batches()[0]
         yield result.slice(1)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(batch_rows=3) as session:
-        data.read_lance(source, version=1, filter='id >= 1', limit=6, batch_size=2).map_batches(
-            callback, batch_format='pyarrow').write_lance(target, mode='create', schema=output_schema)
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(batch_rows=3) as session:
+        consume_lance(data.read_lance(source, version=1, filter='id >= 1', limit=6, batch_size=2).map_batches(
+            callback, batch_format='pyarrow'), LanceWriteSpec(target, mode='create', schema=output_schema))
         assert session.stats['status'] == 'complete'
         assert session.stats['engine'] == 'dataflow_v3'
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
@@ -70,9 +77,9 @@ def test_exact_global_default_batch_and_native_write(tmp_path):
 
 def test_projection_rename_preserves_declared_field_types(tmp_path):
     table = _table()
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
-        actual = data.from_arrow(table).select_columns(['items']).rename_columns({'items': 'nested'}).take_batch(
-            8, batch_format='pyarrow')
+    with RunContext.start(tmp_path / 'run'), _local_execution():
+        actual = data.from_arrow(table).select_columns(['items']).rename_columns({'items': 'nested'}).take(
+            8, format='pyarrow')
     assert actual.schema.field('nested').type == table.schema.field('items').type
     assert actual.to_pylist() == [{'nested': row['items']} for row in table.to_pylist()]
 

@@ -7,7 +7,9 @@ import pyarrow as pa
 from demiflow import data
 from demiflow.data.plan import CallableSpec, BoundMapOp, BoundCallable, StandardCallable
 from demiflow.data.runtime_contract import check_size, check_value, RuntimeContractError
-from demiflow.execution.pipeline.checked import CheckedExecution
+from _native_execution_fixtures import native_context
+from demiflow.execution.host.control import RunContext
+from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.pipeline.local_kernel import local_execution
 from demiflow.forge.runs.manager import DEFAULT_LIMITS
 from demiflow.lance.model import LanceWriteSpec
@@ -16,26 +18,24 @@ from demiflow.lance.write import write_lance
 
 @pytest.mark.parametrize('change', ['version', 'limit', 'output', 'extra_action'])
 def test_actual_native_plan_must_match_before_consuming_data(tmp_path, change):
-    source, target = str(tmp_path / 'absent-input.lance'), str(tmp_path / 'output.lance')
-    nodes = [
-        dict(id='s', kind='read_table', parameters=dict(uri=source, version=1, columns=None, filter=None, limit=None),
-             normalized_parameters=dict(uri=source, version=1, columns=[], projection={}, filter=None, limit=None,
-                                        batch_size=None, batch_readahead=None, fragment_readahead=None)),
-        dict(id='l', kind='limit', parameters={'limit': 1}, normalized_parameters={'limit': 1},
-             capability_fact={'kind': 'limit', 'driver': 'pull', 'native_options': False}, analysis={}),
-        dict(id='w', kind='write_table', parameters=dict(uri=target, mode='create')),
-    ]
+    import lance
+    source, target = str(tmp_path / 'input.lance'), str(tmp_path / 'output.lance')
+    lance.write_dataset(pa.table({'x': [1, 2]}), source)
+    lance.write_dataset(pa.table({'x': [3]}), source, mode='append')
+    def original():
+        return data.read_lance(source, version=1).limit(1).write(LanceWriteSpec(target, mode='create'), mode='create').run()
     events = []
-    context = CheckedExecution(nodes=nodes, edges=[dict(to='l', **{'from': 's'}, port=0), dict(to='w', **{'from': 'l'}, port=0)],
-        actions=[] if change == 'extra_action' else ['w'], operators=[], source_root=tmp_path,
-        limits=DEFAULT_LIMITS, record=lambda *event: events.append(event), check_stop=lambda: None)
-    with local_execution(workers=1, worker_mode='thread', partitions=1):
-        with pytest.raises(RuntimeContractError, match='differs|Unexpected'):
-            with context.bind_context():
-                ds = data.read_lance(source, version=2 if change == 'version' else 1)
-                ds.limit(2 if change == 'limit' else 1).write_lance(
-                    target + '-other' if change == 'output' else target, mode='create', return_receipt=True)
-    assert not events and not Path(target).exists()
+    context = native_context(original, {}, source_root=tmp_path, record=lambda *event: events.append(event))
+    if change == 'extra_action':
+        context.position = 1  # Already exhausted the exact single-action grant.
+    with pytest.raises((RuntimeContractError, DataflowError), match='differs|outside'), RunContext.start(tmp_path / 'run', limits=DEFAULT_LIMITS), local_execution(
+            worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+        with context.bind_context():
+            ds = data.read_lance(source, version=2 if change == 'version' else 1)
+            output = target + '-other' if change == 'output' else target
+            ds.limit(2 if change == 'limit' else 1).write(LanceWriteSpec(output, mode='create'), mode='create').run()
+    assert not Path(target).exists() and not Path(target + '-other').exists()
+    assert not any(event[1] == 'consumed' for event in events)
 
 
 def test_actual_fields_null_optional_keys_and_bool_are_distinct():

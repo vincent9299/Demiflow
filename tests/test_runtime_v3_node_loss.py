@@ -15,7 +15,7 @@ def test_actual_producer_owner_loss_recovers_original_ack(runtime_v3_fixture):
 
 
 @pytest.mark.parametrize('kind',['prompt','embedding','agent'])
-def test_actual_unknown_paid_actor_loss_never_reissues(runtime_v3_fixture,kind):
+def test_actual_paid_actor_loss_without_cut_preserves_cost_and_refuses_recovery(runtime_v3_fixture,kind):
     if runtime_v3_fixture.provider != 'ray_core':
         from runtime_v3_support import NotRunError
         raise NotRunError('node_loss', {'missing_environment':'real Ray Core'})
@@ -28,7 +28,7 @@ def test_actual_unknown_paid_actor_loss_never_reissues(runtime_v3_fixture,kind):
 def _guard_sample():
     """Synthetic DTOs exercise only refusal checks, never count as actor proof."""
     dead={'state':'DEAD','num_restarts':0}
-    native={'keys':['original-key'],'requests_consumed':1,'unresolved':1,'confirmed':0}
+    native={'keys':[],'requests_consumed':1,'unresolved':0,'confirmed':0}
     producer={'loss':{'borrowed_before_kill':True,'borrowed_ref':'ref',
         'ack_before_kill':{'status':'acked','final':False},'completed_cache':{'status':'lost','type':'OwnerDiedError'},
         'death':dict(dead),'after_resume_death':dict(dead),'dead_worker_cache_removed':True,
@@ -37,7 +37,8 @@ def _guard_sample():
         'original_commits_preserved':1,'output':[{'id':i} for i in range(12)],
         'resumed':[{'attempt':2,'final_status':'acked','plan_id':'plan'}]}
     models=[{'kind':kind,'initial_error':{'code':'UNKNOWN_EFFECT'},
-        'resume_error':{'type':'UncertainPromptCall','message':'automatic regeneration is forbidden'},
+        'resume_error':{'type':'DataflowError','code':'INCOMPATIBLE_HISTORY',
+                        'message':'No committed cut with journal proof; cannot recover from files alone'},
         'http':[{}],'commits':[],'attempt_before':1,'attempt_after':2,
         'fence_before':'old','fence_after':'new','before_resume':deepcopy(native),'after_resume':deepcopy(native),
         'death':{'confirmed_dead':dict(dead),'after_resume_dead':dict(dead),

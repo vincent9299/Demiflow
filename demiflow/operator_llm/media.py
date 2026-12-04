@@ -11,7 +11,6 @@ import re
 from collections.abc import Mapping
 from contextlib import contextmanager
 
-from PIL import Image
 
 from .model import ImageValue, PlaceholderKind, TextPart
 
@@ -33,6 +32,8 @@ WIRE_FORMATS = {'JPEG': ('image/jpeg', 'jpg'), 'PNG': ('image/png', 'png'),
 
 @contextmanager
 def open_picture(raw):
+    from PIL import Image
+
     try:
         with Image.open(io.BytesIO(raw)) as picture:
             yield picture
@@ -86,7 +87,9 @@ def media_limits(options):
 
 def execution_options(prompt, options, max_requests):
     options = dict(options or {})
-    allowed = {'object_store', 'image_encoding', 'limits',
+    from .response_records import response_record_policy
+    response_record_policy(options)
+    allowed = {'object_store', 'image_encoding', 'limits', 'response_records',
                'io_workers', 'prepare_workers', 'response_workers', 'collect_journal_totals',
                'keepalive_expiry_s', 'max_connections', 'max_keepalive_connections',
                'timeout_s', 'max_request_bytes', 'max_response_bytes', 'max_event_bytes', 'trust_env'}
@@ -138,6 +141,8 @@ def bounded_values(prompt, values, options):
                 if image_bytes > limits['max_request_bytes']:
                     raise ValueError('Image input exceeds request budget')
                 with open_picture(raw) as picture:
+                    from PIL import Image
+
                     pixels += picture.width * picture.height
                     if picture.width * picture.height > limits['max_pixels']:
                         raise ValueError('Image exceeds max_pixels')
@@ -342,13 +347,17 @@ def response_location(body, configuration, options):
 
 def image_decode_policy(limits, *, memory_bytes, timeout_s):
     """Original image content limits within the caller's memory/time budget."""
+    if memory_bytes < 64 * 1024**2:
+        from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+        raise RecoveryContractError('Image decoder requires at least 64 MiB within the original memory ceiling')
     return dict(max_bytes=limits['max_image_bytes'], max_pixels=limits['max_pixels'], max_frames=1,
         decode_memory_bytes=max(64*1024**2, min(512*1024**2, memory_bytes//4)),
         decode_timeout_s=min(10, timeout_s))
 
 
 def store_image(raw, options, *, store=None):
-    from demiflow.execution.contracts.dataflow import BoundImageWriter, inherits_bound_port
+    from demiflow.operator_llm.image_port import BoundImageWriter
+    from demiflow.execution.contracts.dataflow import inherits_bound_port
     if store is not None:
         if not inherits_bound_port(store, BoundImageWriter):
             raise TypeError('Image output requires a bound image writer')
@@ -357,3 +366,33 @@ def store_image(raw, options, *, store=None):
     picture = checked_image(raw, media_limits(options))
     picture.close()
     return LocalObjectStore(options['object_store']).put(raw).to_dict()
+
+
+def reusable_image_bytes(record, options):
+    """Read a self-contained optional response, or return an ordinary miss.
+
+    URI-only records cannot prove retention beyond a checkpoint. This decoder
+    performs no file/network access and no publication; the original bound
+    writer still validates and adopts the received bytes under current work.
+    """
+    import hashlib
+    body = record.get('body') if type(record) is dict else None
+    if (type(body) is not dict or set(body) != {'image_response', 'sha256', 'data'}
+            or body['image_response'] != 'demiflow.image-response.v1'
+            or type(body['sha256']) is not str or not re.fullmatch('[0-9a-f]{64}', body['sha256'])
+            or type(body['data']) is not str):
+        return None
+    limits = media_limits(options)
+    # On lookup the document and decoded content coexist in the original
+    # response workspace. A URL may have yielded more bytes on first delivery;
+    # a record that cannot fit this original workspace is simply not reusable.
+    maximum = min(limits['max_image_bytes'], limits['max_response_bytes'])
+    if len(body['data']) > 4 * ((maximum + 2) // 3):
+        return None
+    try:
+        raw = base64.b64decode(body['data'], validate=True)
+    except (ValueError, UnicodeError):
+        return None
+    if not raw or len(raw) > maximum or hashlib.sha256(raw).hexdigest() != body['sha256']:
+        return None
+    return raw

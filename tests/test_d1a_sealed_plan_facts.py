@@ -1,4 +1,5 @@
 """Published v1 carriers remain readable and immutable alongside fresh native v3 runs."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import hashlib
 import json
 import sqlite3
@@ -83,21 +84,16 @@ def test_v3_local_caller_seals_and_persists(tmp_path):
     def double(row):
         return {**row, "x": row["x"] * 2}
     with RunContext.start(root, limits=LIMITS):
-        with data.local_execution(workers=1, worker_mode="thread", partitions=1):
-            data.from_items([{"x": i} for i in range(6)]).map_async(
-                double, concurrency=1).materialize().take_all()
+        with _local_execution(workers=1, worker_mode="thread", partitions=1):
+            data.from_items([{"x": i} for i in range(6)]).map(
+                double, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert load_sealed_plan(root, "action-1", version="v3")["version"] == "v3"
 
 
-def test_v3_queue_caller_seals_and_persists(tmp_path):
+def test_v3_fetch_caller_seals_and_persists(tmp_path):
     import demiflow.data as data
     from demiflow.collect import FetchPolicy, HttpSource
-    from demiflow.execution.native_queue.queue import QueueChannel, QueueConfig
-    from demiflow.execution.native_queue.queue_sinks import QueueResultSink
-    from demiflow.objects import LocalObjectStore
-    from test_queue_v2_boundaries import seed
     from test_raw_fetch import origin_server
-    cfg = QueueConfig(backend='sqlite', queue_id='q', path=str(tmp_path / 'q.sqlite'))
     root = tmp_path / "run"
 
     class PureAnnotation:
@@ -110,20 +106,17 @@ def test_v3_queue_caller_seals_and_persists(tmp_path):
     def annotate(status):
         return 'downloaded' if status == 'ok' else 'failed'
     with origin_server() as (url, calls):
-        seed(QueueChannel(cfg), tmp_path / 'seed', url)
         with RunContext.start(root, limits=LIMITS):
-            with data.local_execution(workers=1, worker_mode="thread", partitions=1):
-                ds = data.read_queue(cfg, pool='p', max_tasks=1, max_inflight=1,
-                                     idle_timeout_s=.2).fetch(
-                    store=LocalObjectStore(root / 'objects'), concurrency=1,
+            with _local_execution(workers=1, worker_mode="thread", partitions=1):
+                ds = data.from_items([{'request':url+'/file'}]).map_fetch(concurrency=1,
                     policy=FetchPolicy(max_object_bytes=131072,
                                        http=HttpSource(allow_private=True)))
                 ds = (ds.map(PureAnnotation).drop_columns(['request', 'temporary'])
                       .rename_columns({'accepted': 'business_accepted'})
-                      .select_columns(['result', 'business_accepted', '_queue_delivery'])
+                      .select_columns(['result', 'business_accepted'])
                       .map(receipt_status, inputs={'result': 'result'}, output='status')
                       .map(annotate, inputs={'status': 'status'}, output='label'))
-                assert ds.write_datasink(QueueResultSink(cfg, pool='p')) is None
+                assert ds.take_all(max_rows=1,max_bytes=1024**2)[0]['label']=='downloaded'
     assert load_sealed_plan(root, "action-1", version="v3")["version"] == "v3"
 
 

@@ -699,16 +699,29 @@ def test_failure_drains_other_worker_before_return_or_next_admission(tmp_path, m
         else:
             time.sleep(.1)
         return original(self, fd, **kwargs)
-    before = fd_count()
+    def descriptors():
+        result = {}
+        for entry in Path('/proc/self/fd').iterdir():
+            try:
+                result[int(entry.name)] = os.readlink(entry)
+            except FileNotFoundError:  # the directory iterator's own temporary FD
+                pass
+        return result
+    before = descriptors()
     with monkeypatch.context() as patch:
         patch.setattr(run_domain._HistoryScan, 'bytes', walk)
         with control_lock(tmp_path):
+            locked = descriptors()
+            # project_io.control_lock owns the trusted directory handle and
+            # lock file together; the history workers borrow neither handle.
+            assert {value for fd, value in locked.items() if fd not in before} == {
+                str(tmp_path / '.forge'), str(tmp_path / '.forge/control.lock')}
             with pytest.raises(ForgeError):
                 run_domain.history_admission(tmp_path, reserve=0)
             assert drained.is_set()
             assert not [t for t in threading.enumerate() if t.name.startswith('forge-history')]
-            assert fd_count() == before + 1  # caller's still-held control FD
-    assert fd_count() == before
+            assert descriptors() == locked
+    assert descriptors() == before
     # Next admission starts after all prior jobs have actually exited.
     assert run_domain.history_admission(tmp_path, reserve=0) == 2
 

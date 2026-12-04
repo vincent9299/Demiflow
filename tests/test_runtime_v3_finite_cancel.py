@@ -3,6 +3,7 @@
 Only the control transport is in-process. Seals, assignments, codecs, kernels,
 artifact grants and cleanup use their original implementation.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.contracts.dataflow import stage_resident_bytes
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -56,7 +57,9 @@ def _join_worker(tmp_path):
         assignment = execution._assignment(lease, stage)
         driver.journal_service.register_worker(lease, stage.occurrences)
         file_slots_before = driver.store.open_file_slots
-        services = make_runtime_services(assignment, transport=DirectTransport(driver), cache=tmp_path/'cache')
+        host = next(host for host in execution._services.hosts if host.host_id == lease.host_id)
+        services = make_runtime_services(assignment, transport=DirectTransport(driver), cache=tmp_path/'cache',
+                                         host_source_domains=host.source_domains)
         mailbox = ControlMailbox(bounds=services.bounds, check_stop=services.check_stop)
         worker = DataflowWorkerExecutor(services=services, mailbox=mailbox)
         try:
@@ -186,7 +189,7 @@ def test_real_dataset_cancel_interrupts_finite_authentication_and_releases_worke
     monkeypatch.setattr(DataflowWorkerExecutor, 'cancel', observe_cancel)
     with pytest.raises(RecoveryContractError, match='Execution cancellation requested'):
         with RunContext.start(tmp_path/'run', limits={'timeout_s': 30}) as run, \
-                data.local_execution(workers=4, worker_mode='thread'):
+                _local_execution(workers=4, worker_mode='thread'):
             rows = [{'key': n, 'value': str(n)} for n in range(32)]
             dataset = data.from_items(rows).join(data.from_items(rows), on='key')
             with ThreadPoolExecutor(1) as pool:

@@ -1,4 +1,7 @@
 """Real stored join rows, original finite ACK/exit and native publication."""
+from _publication_consumer_fixtures import consume_lance, write_facts
+from demiflow.lance.model import LanceWriteSpec
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import asdict
 import json
 import math
@@ -23,13 +26,19 @@ class Interrupted(Exception):
 
 
 def _execution(memory):
-    return data.local_execution(workers=1, worker_mode='thread', native_resources={
+    return _local_execution(workers=1, worker_mode='thread', native_resources={
         'memory_bytes':memory, 'max_rss_bytes':2*1024**3})
 
 
 def _write(target, rows, right, *, schema=None):
-    return data.from_items(rows).join(data.from_items(right), on='k', how='left').write_lance(
-        str(target), mode='create', schema=schema, return_receipt=True)
+    return consume_lance(data.from_items(rows).join(data.from_items(right), on='k', how='left'), LanceWriteSpec(str(target), mode='create', schema=schema))
+
+
+def _completed_stages(execution):
+    if execution._durable_residency is None:
+        return execution._completed_stages
+    return {stage.stage_id for stage in execution._physical.stages
+            if set(stage.partitions) <= execution._durable_residency.completed}
 
 
 def _assert_physical_publication(execution, observations):
@@ -37,7 +46,8 @@ def _assert_physical_publication(execution, observations):
     active = {scheduler._lease_stage[a] for a in scheduler._resident_by_allocation}
     reservation = execution._scheduler._publication_reservation
     assert reservation.scoped and active <= reservation.stages
-    assert execution._completed_stages and not execution._completed_stages.intersection(active)
+    completed = _completed_stages(execution)
+    assert completed and not completed.intersection(active)
     assert scheduler._resident_used + reservation.reserved(active, publishing=True) <= execution._bounds.max_resident_bytes
     observations.append((active, scheduler._resident_used, reservation.bytes))
 
@@ -64,24 +74,36 @@ def test_original_wide_join_native_return_loss_reuses_acked_phases(tmp_path, mon
     with monkeypatch.context() as patch:
         patch.setattr(DataflowExecution,'prepare',prepared)
         patch.setattr(LanceSink,'commit',lost)
-        with pytest.raises(Interrupted,match='receipt lost'):
+        with pytest.raises(DataflowError,match='receipt lost') as lost_reply:
             with RunContext.start(tmp_path/'run', limits={'max_row_bytes':16*1024**2,
                     'max_batch_bytes':32*1024**2,'timeout_s':120}) as run, _execution(memory):
                 ref = run.ref
                 _write(target,rows,right,schema=schema)
+    assert lost_reply.value.code == 'INTERNAL_PROTOCOL'
     assert observations and lance.dataset(str(target)).version == 1
     before = run.journal.execution_commits('action-1')
-    assert before[-1]['status'] == 'prepared'
+    native_before = write_facts(run.journal)
+    assert native_before[-1]['status'] == 'prepared'
     assert sum(f['status']=='acked' for f in before) >= 3
+    launch = DataflowExecution._prepare_launch
+    def unfinished_output_only(execution, lease, stage, *, deadline_ms):
+        nodes = {node.occurrence_id: node for node in execution._graph.nodes}
+        assert all(nodes[occ].kernel.kind == 'WriteOp' or nodes[occ].kind == 'terminal'
+                   for occ in stage.occurrences), 'recovery restarted a completed source/join'
+        return launch(execution, lease, stage, deadline_ms=deadline_ms)
     def forbidden(*args, **kwargs):
-        pytest.fail('recovery restarted a completed source/join/terminal')
+        pytest.fail('recovery prepared or committed the native publication twice')
     with monkeypatch.context() as patch:
-        patch.setattr(DataflowExecution,'_prepare_launch',forbidden)
+        patch.setattr(DataflowExecution,'_prepare_launch',unfinished_output_only)
+        patch.setattr(LanceSink, 'prepare', forbidden)
+        patch.setattr(LanceSink, 'commit', forbidden)
         with RunContext.resume(ref) as resumed, _execution(memory):
             receipt = _write(target,rows,right,schema=schema)
             facts = resumed.journal.execution_commits('action-1')
-            assert facts[:-1] == before[:-1]
-            assert facts[-1]['status'] == 'acked'
+            assert facts[:len(before)] == before
+            native_after = write_facts(resumed.journal)
+            assert native_after[:-1] == native_before[:-1]
+            assert native_after[-1]['status'] == 'acked'
     assert receipt.committed_version == lance.dataset(str(target)).version == 1
     actual = lance.dataset(str(target)).to_table().to_pylist()
     assert sorted((r['k'],r['tag'] or '') for r in actual) == [(1,'a'),(1,'b'),(2,'')]
@@ -123,17 +145,19 @@ def test_join_phase_ack_keeps_payload_roots_and_resumes_or_rejects_corruption(tm
             raw = b'private-unrooted-join-phase-orphan'
             first.update(execution=execution, orphan=execution._store.put(iter((raw,)),max_bytes=len(raw),media_type='application/octet-stream'))
         return result
-    def interrupted(execution,image):
-        stages = execution._phases[execution._phase_index]
+    def interrupted(execution,image, **kwargs):
+        phase_index = (execution._durable_residency.active_index
+                       if execution._durable_residency is not None else execution._phase_index)
+        stages = execution._phases[phase_index]
         nodes = {n.occurrence_id:n for n in execution._graph.nodes}
         if any(nodes[o].kernel.kind=='join' for s in execution._physical.stages if s.stage_id in stages for o in s.occurrences):
             assert execution._action.context.journal.execution_commit(image.commit_id)['status']=='acked'
             first.update(commit=image.commit_id, facts=execution._action.context.journal.execution_commits('action-1'),
-                         completed=set(execution._completed_stages)|set(stages), plan_id=execution._physical.plan_id,
+                         completed=set(_completed_stages(execution))|set(stages), plan_id=execution._physical.plan_id,
                          payloads=_finite_payloads(execution))
             assert first['payloads']
             raise Interrupted('after original join phase ACK')
-        return retire(execution,image)
+        return retire(execution,image, **kwargs)
     limits = {'memory_bytes':64*1024**2,'max_row_bytes':16*1024**2,'max_batch_bytes':32*1024**2,'timeout_s':120}
     with monkeypatch.context() as patch:
         patch.setattr(DataflowExecution,'prepare',prepared)
@@ -158,11 +182,11 @@ def test_join_phase_ack_keeps_payload_roots_and_resumes_or_rejects_corruption(tm
         if damage == 'missing':path.unlink()
         else:path.write_bytes(b'!' + raw[1:])
     launch, launched = DataflowExecution._prepare_launch, []
-    def launching(execution,lease,stage):
+    def launching(execution,lease,stage, *, deadline_ms):
         assert execution._physical.plan_id == first['plan_id']
         assert stage.stage_id not in first['completed']
         launched.append(stage.stage_id)
-        return launch(execution,lease,stage)
+        return launch(execution, lease, stage, deadline_ms=deadline_ms)
     def resume():
         with RunContext.resume(ref) as resumed, _execution(64*1024**2):
             assert resumed.journal.execution_commits('action-1') == first['facts']
@@ -170,8 +194,9 @@ def test_join_phase_ack_keeps_payload_roots_and_resumes_or_rejects_corruption(tm
     with monkeypatch.context() as patch:
         patch.setattr(DataflowExecution,'_prepare_launch',launching)
         if damage:
-            with pytest.raises(DataflowError,match='absent|reference|digest|bytes|artifact|Artifact'):
+            with pytest.raises(DataflowError) as rejected:
                 resume()
+            assert rejected.value.code == 'CORRUPT_ARTIFACT'
             assert not target.exists()
         else:
             receipt = resume()

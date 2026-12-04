@@ -1,0 +1,152 @@
+"""Bounded ordinary output blocks owned by the original Worker business step."""
+import sys
+from time import monotonic
+
+from ..contracts.dataflow_errors import DataflowError
+from ..contracts.record_codec import admit_workspace, metadata_bytes
+from ..contracts.recovery_contract import identity
+
+
+class DeliveryBlocks:
+    def __init__(self, runner, row_limits):
+        self.runner = runner
+        self.row_limits = row_limits
+        self.pending = {}
+        self.flushing = None
+
+    def __bool__(self):
+        return bool(self.pending or self.flushing)
+
+    def owns_records(self, records):
+        values = tuple(self.pending.values()) + (() if self.flushing is None else (self.flushing,))
+        identities = {id(item[0]) for value in values for item in value['items']}
+        return all(id(record) in identities for record in records)
+
+    @property
+    def retained_bytes(self):
+        if not self:
+            return 0
+        values = tuple(self.pending.values()) + (() if self.flushing is None else (self.flushing,))
+        records = {}
+        metadata = sys.getsizeof(self.pending)
+        for value in values:
+            metadata += sys.getsizeof(value) + sys.getsizeof(value['items'])
+            metadata += metadata_bytes((value['edge'].edge_id, value['spec'].route_epoch,
+                                        value['target'], value['opened']))
+            for record, delivery, sequence, release in value['items']:
+                records[id(record)] = record
+                metadata += 80 + metadata_bytes((delivery, sequence))
+                if release is not None:
+                    metadata += sys.getsizeof(release)
+        return metadata + self.runner._peer.pending_record_bytes(tuple(records.values()))
+
+    def append(self, record, *, edge, spec, target, delivery, sequence, release):
+        runner = self.runner
+        key = edge.edge_id, target, spec.route_epoch
+        if sum(len(value['items']) for value in self.pending.values()) >= runner.bounds.max_pending_events:
+            self.flush(reason='full')
+        value = self.pending.get(key)
+        row_limit = min(spec.credit_rows, runner.bounds.max_pending_events,
+                        self.row_limits.get(edge.consumer, runner.bounds.max_pending_events))
+        logical_limit = min(spec.credit_bytes, runner.bounds.max_batch_bytes)
+        if value is not None and (len(value['items']) >= row_limit
+                or sum(item[0].encoded_bytes for item in value['items']) + record.encoded_bytes > logical_limit):
+            self.flush_key(key)
+            value = None
+        # Preadmit actual next holding on the same original FrameWorkspace.
+        # A full window seals earlier blocks; it never drops an input/result.
+        from ..contracts.record_codec import retained_record_bytes
+        size = retained_record_bytes(record, runner.bounds) + metadata_bytes((delivery, sequence)) + 1024
+        try:
+            runner._frame_call(admit_workspace, size, runner.bounds)
+        except DataflowError as exc:
+            if exc.code != 'BUDGET_EXCEEDED':
+                raise
+            self.flush(reason='full')
+            value = None
+            # No persistent shell is required for an actually single-row
+            # full-window output. Its existing publication stack owns it.
+            runner._publish_records((record,), edge=edge, spec=spec, target=target,
+                delivery=delivery, first_sequence=sequence, last_sequence=sequence,
+                output_releases=(release,))
+            return
+        if value is None:
+            value = dict(edge=edge, spec=spec, target=target, opened=monotonic(), items=[])
+            self.pending[key] = value
+        value['items'].append((record, delivery, sequence, release))
+        if (len(value['items']) >= row_limit
+                or sum(item[0].encoded_bytes for item in value['items']) >= logical_limit):
+            self.flush_key(key)
+
+    def flush(self, *, reason, edge_id=None):
+        if reason not in ('full', 'latency', 'pause', 'eoi', 'close'):
+            raise DataflowError('INVALID_CONTRACT', 'Unknown original block flush boundary')
+        now = monotonic()
+        for key in tuple(self.pending):
+            value = self.pending[key]
+            if edge_id is not None and key[0] != edge_id:
+                continue
+            if reason == 'latency' and now < value['opened'] + .01:
+                continue
+            self.flush_key(key)
+
+    def flush_key(self, key):
+        value = self.pending.pop(key)
+        self.flushing = value
+        try:
+            while value['items']:
+                items = value['items']
+                count = len(items)
+                credit = self.runner.e._channels.reader_credit(value['spec'].channel_id, value['target'])
+                admitted, payload = 0, 0
+                for record, _, _, _ in items:
+                    if admitted >= credit['rows_left'] or payload + record.encoded_bytes > credit['bytes_left']:
+                        break
+                    admitted += 1
+                    payload += record.encoded_bytes
+                # If no whole first record fits, the existing publish wait
+                # services control/consumers. Otherwise seal the actual room.
+                count = admitted or 1
+                while True:
+                    members = items[:count]
+                    delivery = (members[0][1] if count == 1 else identity([
+                        'producer-block-v1', [member[1] for member in members]]))
+                    try:
+                        self.runner._publish_records(tuple(member[0] for member in members),
+                            edge=value['edge'], spec=value['spec'], target=value['target'],
+                            delivery=delivery, first_sequence=members[0][2],
+                            last_sequence=members[-1][2],
+                            output_releases=tuple(member[3] for member in members))
+                        break
+                    except DataflowError as exc:
+                        split = exc.context.get('delivery_split_at')
+                        if exc.code != 'CAPACITY_PENDING' or type(split) is not int or not 0 < split < count:
+                            raise
+                        count = split
+                del items[:count]
+        except BaseException:
+            # A failed attempt still owns these actual unpublished results.
+            # Its normal close retires them after the business stack exits.
+            self.pending[key] = value
+            raise
+        finally:
+            self.flushing = None
+
+    def handed_off(self, callbacks):
+        """The original transport now owns these exact physical releases."""
+        if self.flushing is None:
+            return
+        identities = {id(callback) for callback in callbacks}
+        items = self.flushing['items']
+        for index, (record, delivery, sequence, release) in enumerate(items):
+            if release is not None and id(release) in identities:
+                items[index] = record, delivery, sequence, None
+
+    def close(self):
+        # Called only after the original business/direct invocation has exited.
+        releases = [item[3] for value in self.pending.values() for item in value['items']]
+        self.pending.clear()
+        self.flushing = None
+        for release in releases:
+            if release is not None:
+                release()

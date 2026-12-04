@@ -5,10 +5,12 @@ only physical lifetime and evidence; it never executes Dataset code itself.
 Unknown or failed cleanup retains CPU/memory until positively confirmed.
 """
 import os
+import time
 from pathlib import Path
 
 from .contracts import ResourceError, identifier
-from .local import LocalResourceProvider, _now_ms
+from .local import LocalResourceProvider, _now_ms, _provider_uid
+from .capacity import _check_deadline
 from .process_unit import process_identity, birth_start, _save
 
 
@@ -62,7 +64,8 @@ class ThreadResourceProvider(LocalResourceProvider):
         result['boot_id'] = record['boot_id']
         return result
 
-    def ensure_present(self, allocation_id, immutable_spec):
+    def ensure_present(self, allocation_id, immutable_spec, *, deadline):
+        _check_deadline(deadline, required=True)
         scope = immutable_spec['scope_id']
         normalized = self.describe_and_normalize(immutable_spec.get('binding', {}),
             immutable_spec.get('requirements'), immutable_spec['request'])
@@ -75,13 +78,16 @@ class ThreadResourceProvider(LocalResourceProvider):
             return self._view(old)
         effective = normalized['effective']
         try:
-            self._reserve(allocation_id, immutable_spec['spec_hash'], effective,
+            reservation = self._reserve(allocation_id, immutable_spec['spec_hash'], effective,
                           immutable_spec['request']['provision_deadline_ms'],
-                          self._path(scope, allocation_id).parent)
+                          self._path(scope, allocation_id).parent, deadline=deadline)
+            if reservation['state'] == 'BOUND':
+                raise ResourceError('OUTCOME_UNKNOWN', 'Bound allocation lacks its original thread record')
         except ResourceError as exc:
             if exc.code == 'CAPACITY_PENDING':
                 return self._capacity_pending(scope, allocation_id, effective)
             raise
+        _check_deadline(deadline)
         launch = self._control.launch_spec(allocation_id)
         identity = {**process_identity(os.getpid()), 'unit': 'thread-' + allocation_id}
         path = self._path(scope, allocation_id)
@@ -90,23 +96,52 @@ class ThreadResourceProvider(LocalResourceProvider):
                   'spec_hash': immutable_spec['spec_hash'], 'boot_id': launch['boot_id'],
                   'identity': identity, 'effective': effective, 'cleanup': 'NONE'}
         _save(path, record)
-        self.pool.bind_identity(allocation_id, identity)
-        envelope = {'allocation_id': allocation_id, 'spec_hash': immutable_spec['spec_hash'],
-                    'cpu_millis': effective['cpu_millis'], 'memory_bytes': effective['memory_bytes'],
-                    'resource_directory': str(path.parent / 'native')}
+        envelope = self._envelope(allocation_id, immutable_spec['spec_hash'], effective,
+                                  normalized.get('control_reserved'))
+        try:
+            self.pool.bind_identity(allocation_id, identity, deadline=deadline)
+            _check_deadline(deadline)
+        except BaseException:
+            # No start was attempted; preserve this positive fact even when
+            # the same deadline leaves no time to settle the ledger yet.
+            _save(path, {**record, 'cleanup': 'CONFIRMED'})
+            raise
         self._control.start(allocation_id, spec_hash=immutable_spec['spec_hash'], envelope=envelope)
         return self._view(record)
 
-    def inspect(self, scope_id, page_token):
+    def observe_unit_exit(self, scope_id, allocation_id):
+        """Read the original all-thread shutdown proof before capacity refund.
+
+        The proof is frozen by ensure_absent only after the shell and every
+        tracked thread have exited. A pending transport reader can still keep
+        the allocation charged; it does not undo that physical exit fact.
+        """
+        record = self._read(scope_id, allocation_id)
+        if record is None:
+            return None
+        return {**self._view(record), 'physical_identity': record['identity'],
+                'worker_boot_id': record['boot_id']}
+
+    def inspect(self, scope_id, page_token, *, deadline):
+        _check_deadline(deadline, required=True)
         identifier(scope_id)
         root = self.root / scope_id
-        names = sorted(p.name for p in root.iterdir() if p.is_dir()) if root.exists() else []
-        if len(names) > 4096:
-            raise ResourceError('INVALID_SPEC', 'thread unit inventory exceeds bound')
-        names = [name for name in names if page_token is None or name > page_token]
+        names = []
+        if root.is_dir():
+            with os.scandir(root) as entries:
+                for count, entry in enumerate(entries):
+                    _check_deadline(deadline)
+                    if count >= 4096:
+                        raise ResourceError('INVALID_SPEC', 'thread unit inventory exceeds bound')
+                    if entry.is_dir(follow_symlinks=False):
+                        names.append(entry.name)
+        if page_token is not None and (type(page_token) is not str or page_token not in names):
+            raise ResourceError('RESYNC_REQUIRED', 'thread inventory page token expired')
+        names = sorted(name for name in names if page_token is None or name > page_token)
         page = names[:64]
         observations = []
         for name in page:
+            _check_deadline(deadline)
             record = self._read(scope_id, name)
             observations.append(self._view(record) if record is not None else
                 self._observation(scope_id, name, 'REQUESTED', 'FRESH',
@@ -116,19 +151,31 @@ class ThreadResourceProvider(LocalResourceProvider):
                 'sampled_at_ms': _now_ms()}
 
     def ensure_absent(self, exact_identity, terminate_deadline_ms):
+        if type(terminate_deadline_ms) is not int or terminate_deadline_ms <= 0:
+            raise ResourceError('INVALID_SPEC', 'Termination needs a positive remaining duration')
+        deadline = time.monotonic() + terminate_deadline_ms / 1000
         scope, allocation = exact_identity['scope_id'], exact_identity['allocation_id']
         record = self._read(scope, allocation)
         unit = self._control.units.get(allocation)
         confirmed = False
+        reservation = self.pool.reservation_view(allocation, deadline=deadline)
         if record is None:
-            confirmed = unit is None
+            confirmed = (unit is None and exact_identity.get('boot_id') is None
+                         and exact_identity.get('provider_uid') is None
+                         and (reservation is None or reservation['state'] == 'RESERVED'
+                              and reservation['identity'] is None))
             identity = None
         else:
             identity = record['identity']
+            if (exact_identity.get('boot_id') not in (None, record['boot_id'])
+                    or exact_identity.get('provider_uid') not in (None, _provider_uid(identity))):
+                raise ResourceError('ARTIFACT_MISMATCH', 'Cleanup names another original thread birth')
             if record.get('cleanup') == 'CONFIRMED':
                 confirmed = True
             elif unit is not None:
-                confirmed = unit.shutdown(timeout_ms=terminate_deadline_ms)
+                if unit.spec_hash != record['spec_hash'] or unit.launch['boot_id'] != record['boot_id']:
+                    raise ResourceError('ARTIFACT_MISMATCH', 'Original thread unit identity changed')
+                confirmed = unit.shutdown(timeout_ms=max(0, int((deadline - time.monotonic()) * 1000)))
             elif birth_start(identity['pid']) != identity['start']:
                 confirmed = True  # The actual hosting process no longer exists.
         if confirmed:
@@ -137,9 +184,9 @@ class ThreadResourceProvider(LocalResourceProvider):
             # Freeze the real terminal proof before referencing it. Later
             # cleanup calls reuse it without timestamps or phase rewrites.
             evidence = self._evidence(scope, allocation)
-            reservation = self.pool.reservation_view(allocation)
+            reservation = self.pool.reservation_view(allocation, deadline=deadline)
             if reservation is not None and reservation['state'] != 'RELEASED':
-                self.pool.release(allocation, {'confirmed': True, 'identity': identity, 'evidence_ref': evidence})
+                self.pool.release(allocation, {'confirmed': True, 'identity': identity, 'evidence_ref': evidence}, deadline=deadline)
             self._control.retire(allocation)
         return {'allocation_id': allocation, 'cleanup': 'CONFIRMED' if confirmed else 'UNCONFIRMED',
                 'evidence_ref': evidence if confirmed else self._evidence(scope, allocation),

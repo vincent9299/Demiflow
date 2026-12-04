@@ -15,7 +15,10 @@ from pathlib import Path
 import pyarrow as pa
 import demiflow
 from demiflow import data
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution import RunContext,RunRef
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
+from demiflow.lance.model import LanceWriteSpec
 from demiflow.execution.checkpoint import commit
 root=Path(sys.argv[1]);mode=sys.argv[2]
 budget_test=sys.argv[4]=='budget'
@@ -26,13 +29,13 @@ class Reorder:
         mode=os.environ['NATIVE_BATCH_REPLAY_ORDER']
         # Deliberately reverse live completion order, including across the
         # original batch boundary. This is a test callback, not engine patching.
-        rank=('badc' if mode=='crash' else 'cdab').index(row['id'])
-        time.sleep(rank*.15)
+        rank=('bacdefghijklmnop' if mode=='crash' else 'cdefghijklmnopab').index(row['id'])
+        time.sleep(rank*.05)
         return dict(row)
 prior=json.loads((root/'ref.json').read_text()) if mode!='crash' else None
 limits={'timeout_s':45,**({'max_row_bytes':32768,'max_batch_bytes':65536} if budget_test else {})}
-context=RunContext.resume(RunRef(prior['directory'],prior['run_id'])) if prior else RunContext.start(root/'native',limits=limits)
-with context as run,data.local_execution(workers=8,worker_mode='thread'):
+context=RunContext.resume(RunRef(prior['directory'],prior['run_id'])) if prior else RunContext.start(root/'native',limits=limits,execution=ExecutionConfig(batch_rows=2))
+with context as run,_local_execution(workers=8,worker_mode='thread',batch_rows=2):
     (root/'ref.json').write_text(json.dumps({'directory':run.ref.directory,'run_id':run.ref.run_id}))
     if mode=='crash':
         def fault(name,cid):
@@ -41,12 +44,14 @@ with context as run,data.local_execution(workers=8,worker_mode='thread'):
             with run.journal._connection() as db:
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone():return
                 scope=db.execute('SELECT declaration FROM runtime_commit_scopes WHERE scope_id=?',(fact['action_id'],)).fetchone()
-            if scope and json.loads(scope[0]).get('schema')=='demiflow.stream_lance.v3':os._exit(77)
+            if scope and json.loads(scope[0]).get('schema')=='demiflow.write.v1':os._exit(77)
         commit.fault_point=fault
     schema=pa.schema([('id',pa.string()),('value',pa.int64())])
-    rows=data.from_items([{'id':key,'value':1,'padding':'x'*22000} for key in 'abcd']).map_async(Reorder,concurrency=4)
-    result=rows.save_lance(root/'stage.lance',schema=schema,key='id',stage='saved',max_batch=2,
-        flush_interval=5,output_ref='saved').take_all()
+    # Each original row fits the publication carrier proof; sixteen pending
+    # records exceed the same original 64 KiB replay window on resume.
+    rows=data.from_items([{'id':key,'value':1,'padding':'x'*5000} for key in 'abcdefghijklmnop']).map(Reorder,concurrency=16)
+    result=rows.write(LanceWriteSpec(str(root/'stage.lance'),schema=schema,mode='create'),
+        mode='create',commit_scope='batch',output_ref='saved').take_all(max_rows=128, max_bytes=256*1024)
     (root/'result.json').write_text(json.dumps(result))
 '''
 
@@ -69,14 +74,14 @@ def test_resume_after_committed_batch_keeps_it_and_saves_only_the_rest(tmp_path,
     saved = lance.dataset(str(tmp_path/'stage.lance'))
     if mode == 'resume':
         assert second.returncode == 0, second.stderr
-        assert saved.version == 2
-        # The committed batch is not rewritten; c and d may arrive in either order.
+        assert saved.version == 8
+        # The committed batch is not rewritten; remaining rows may reorder.
         rows = saved.to_table().to_pylist()
         assert rows[:2] == original
-        assert sorted(rows[2:], key=lambda r: r['id']) == [{'id': 'c', 'value': 1}, {'id': 'd', 'value': 1}]
+        assert sorted(rows[2:], key=lambda r: r['id']) == [{'id': key, 'value': 1} for key in 'cdefghijklmnop']
         result = json.loads((tmp_path/'result.json').read_text())
-        assert [r['id'] for r in result[:2]] == ['b', 'a'] and sorted(r['id'] for r in result[2:]) == ['c', 'd']
-        assert [r['saved']['version'] for r in result] == [1, 1, 2, 2]
+        assert [r['id'] for r in result[:2]] == ['b', 'a'] and sorted(r['id'] for r in result[2:]) == list('cdefghijklmnop')
+        assert [r['saved']['version'] for r in result] == [version for version in range(1,9) for _ in range(2)]
     else:
         assert second.returncode != 0, second.stderr
         assert 'BUDGET_EXCEEDED' in second.stderr and 'original batch window' in second.stderr, second.stderr

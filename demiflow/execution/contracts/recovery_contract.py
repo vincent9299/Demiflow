@@ -10,7 +10,7 @@ import math
 import re
 import types
 
-from demiflow.data.runtime_contract import RuntimeContractError
+from .control_errors import RuntimeContractError
 
 PROTOCOL_VERSION = 1
 MAX_DOCUMENT_BYTES = 1024 * 1024
@@ -18,6 +18,7 @@ MAX_RECORDS = 16384
 MAX_SINKS = 64
 MAX_STATES = 256
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+_JSON_ESCAPES = re.compile(r'["\\\x00-\x1f]')
 COMMIT_STATES = ("pending", "prepared", "data_committed", "checkpoint_committed", "acked")
 
 
@@ -35,62 +36,89 @@ def identifier(value):
     return value
 
 
-def document(value, maximum=MAX_DOCUMENT_BYTES):
-    """Validate before encoding, including depth, node count and finite floats."""
-    pending = [(value, 0)]
-    nodes = 0
-    encoded_upper = 0
-    while pending:
-        item, depth = pending.pop()
-        kind = type(item)
+def _document_size(value, maximum):
+    """Measure the original canonical JSON before allocating encoded fragments."""
+    if type(maximum) is not int or maximum <= 0:
+        raise RecoveryContractError("Execution metadata requires a positive byte budget")
+    size = nodes = 0
+
+    def add(amount):
+        nonlocal size
+        size += amount
+        if size > maximum:
+            raise RecoveryContractError("Execution metadata exceeds byte budget")
+
+    def string(item):
+        if len(item) + 2 > maximum - size:
+            raise RecoveryContractError("Execution metadata exceeds byte budget")
+        if item.isascii():
+            add(len(item) + 2)
+        else:
+            add(2)
+            for char in item:
+                code = ord(char)
+                if 0xD800 <= code <= 0xDFFF:
+                    raise RecoveryContractError("Execution metadata contains invalid Unicode")
+                add(1 if code < 128 else 2 if code < 2048 else 3 if code < 65536 else 4)
+        for match in _JSON_ESCAPES.finditer(item):
+            add(1 if match.group() in '\"\\\b\f\n\r\t' else 5)
+
+    def walk(item, depth):
+        nonlocal nodes
         nodes += 1
         if nodes > 65536 or depth > 32:
             raise RecoveryContractError("Execution metadata exceeds structural budget")
+        kind = type(item)
         if kind is dict:
             if len(item) > 16384:
                 raise RecoveryContractError("Invalid execution metadata keys")
-            encoded_upper += 2 + 4 * len(item)
-            for key in item:
+            add(2 + max(0, len(item) - 1) + len(item))
+            for key, child in item.items():
                 if type(key) is not str:
                     raise RecoveryContractError("Invalid execution metadata keys")
-                encoded_upper += 6 * len(key)
-            pending.extend((v, depth + 1) for v in item.values())
+                string(key)
+                walk(child, depth + 1)
         elif kind in (list, tuple):
             if len(item) > 16384:
                 raise RecoveryContractError("Execution metadata collection exceeds budget")
-            encoded_upper += 2 + len(item)
-            pending.extend((v, depth + 1) for v in item)
+            add(2 + max(0, len(item) - 1))
+            for child in item:
+                walk(child, depth + 1)
+        elif kind is str:
+            string(item)
+        elif kind is int:
+            if item.bit_length() > 4 * (maximum - size):
+                raise RecoveryContractError("Execution metadata integer exceeds byte budget")
+            try:
+                add(len(str(item)))
+            except ValueError as exc:
+                raise RecoveryContractError("Execution metadata integer exceeds decimal conversion budget") from exc
         elif kind is float:
             if not math.isfinite(item):
                 raise RecoveryContractError("Nonfinite execution metadata")
-            encoded_upper += 32
-        elif kind not in (str, int, bool, type(None)):
-            raise RecoveryContractError("Execution metadata must be strict JSON")
-        elif kind is str:
-            if len(item) > maximum:
-                raise RecoveryContractError("Execution metadata exceeds byte budget")
-            encoded_upper += 2 + 6 * len(item)
-        elif kind is int:
-            encoded_upper += item.bit_length() // 3 + 3
+            add(len(repr(item)))
+        elif kind is bool:
+            add(4 if item else 5)
+        elif item is None:
+            add(4)
         else:
-            encoded_upper += 5
-    if encoded_upper <= maximum:
-        # The same structural validation above has proved that the complete
-        # encoded object fits before allowing the C encoder to allocate it.
-        # Six bytes/codepoint bounds UTF-8 and every JSON escape; integer width
-        # uses log10(2) < 1/3. Ambiguous near-budget cases keep the old incremental
-        # path below, so this conservative estimate never rejects a valid input.
-        return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False,
-                          separators=(",", ":")).encode("utf-8")
-    chunks, size = [], 0
-    for part in json.JSONEncoder(sort_keys=True, ensure_ascii=False, allow_nan=False,
-                                 separators=(",", ":")).iterencode(value):
-        raw = part.encode("utf-8")
-        size += len(raw)
-        if size > maximum:
-            raise RecoveryContractError(f"Execution metadata exceeds byte budget (encoded_prefix_bytes={size}, limit_bytes={maximum})")
-        chunks.append(raw)
-    return b"".join(chunks)
+            raise RecoveryContractError("Execution metadata must be strict JSON")
+
+    try:
+        walk(value, 0)
+        return size
+    finally:
+        walk = None
+
+
+def document(value, maximum=MAX_DOCUMENT_BYTES):
+    """Encode strict canonical JSON only after its complete byte/structure check."""
+    expected = _document_size(value, maximum)
+    raw = json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False,
+                     separators=(",", ":")).encode("utf-8")
+    if len(raw) != expected:
+        raise RecoveryContractError("Execution metadata changed after byte admission")
+    return raw
 
 
 def identity(value):

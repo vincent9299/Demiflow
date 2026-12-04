@@ -1,4 +1,5 @@
 """Real worker exchange preserves NumPy data; object arrays fail closed."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import numpy as np
 import pytest
 
@@ -43,19 +44,19 @@ def test_public_numpy_batch_exchange_materialize_and_committed_replay(tmp_path):
     class Interrupted(Exception):
         pass
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run') as run, _local_execution():
             ref = run.ref
             materialized = dataset().materialize()
             try:
-                rows = materialized.take_all()
+                rows = materialized.take_all(max_rows=1_000_000, max_bytes=1024**3)
             finally:
                 materialized.release()
             commits = run.journal.execution_commits('action-1')
             raise Interrupted()
-    with RunContext.resume(ref) as run, data.local_execution():
+    with RunContext.resume(ref) as run, _local_execution():
         materialized = dataset().materialize()
         try:
-            restored = materialized.take_all()
+            restored = materialized.take_all(max_rows=1_000_000, max_bytes=1024**3)
         finally:
             materialized.release()
         assert run.journal.execution_commits('action-1') == commits

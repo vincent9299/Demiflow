@@ -3,6 +3,7 @@
 Only the scheduler's resource-provider observation boundary is simulated. The
 execution cases launch real managed workers; no replacement DTO/module graph.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -53,9 +54,10 @@ def inspection_run(directory):
 def runtime(tmp_path, *, kind='take_all'):
     with inspection_run(tmp_path/'run') as run:
         source, plan = ItemsSource(items=({'x': 1}, {'x': 2})), LogicalPlan()
-        declaration = API.declare_action_v3(source, plan, kind=kind, arguments={}, sink_declaration=None)
+        arguments = {'max_rows': 128, 'max_bytes': 1 << 20} if kind == 'take_all' else {}
+        declaration = API.declare_action_v3(source, plan, kind=kind, arguments=arguments, sink_declaration=None)
         with run.action(declaration) as action:
-            request = dto.ActionRequest(kind, source, plan, {}, None, (), 'local', action)
+            request = dto.ActionRequest(kind, source, plan, arguments, None, (), 'local', action)
             policy, bounds = resolve_runtime_policy({}, run.limits, provider='local')
             services = make_driver_services(action, policy=policy, bounds=bounds)
             execution = E.DataflowExecution(request, services=services)
@@ -68,17 +70,13 @@ def runtime(tmp_path, *, kind='take_all'):
 class ResourceObservations:
     """Provider observations only; production scheduler constructs all grants."""
     def __init__(self, *, phase='RUNNING', cleanup='CONFIRMED'):
-        class Conn:
-            def __enter__(self): return self
-            def __exit__(self, *args): pass
-            def execute(self, sql): return self
-            def fetchone(self): return (1, 'fence-1')
-        self.state = NS(journal=NS(recovery_identity=lambda: {'run_id': 'run-1'}, _connection=Conn))
+        self.state = NS(resource_owner=lambda: ('run-1', 1, 'fence-1'))
+        self.provider = NS()
         self.phase, self.cleanup = phase, cleanup
         self.allocations, self.applied = {}, []
         self.boots = {}
 
-    def prepare(self, lease, stage):
+    def prepare(self, lease, stage, *, deadline_ms):
         self.boots[lease.allocation_id] = lease.boot_id
         return lease
 
@@ -86,13 +84,34 @@ class ResourceObservations:
         self.applied.append(plan)
         for worker in plan.desired_workers:
             self.allocations[worker.allocation_id] = dict(allocation_id=worker.allocation_id,
-                phase=self.phase, boot_id=self.boots[worker.allocation_id], cleanup='PENDING')
+                phase=self.phase, boot_id=self.boots[worker.allocation_id], cleanup='PENDING',
+                effective_resources=worker.profile.to_dict()['requests'])
         for release in plan.retirements:
             self.allocations[release.allocation_id]['cleanup'] = self.cleanup
         return {'desired_revision': len(self.applied)}
 
     def reconcile_once(self, *args): pass
     def get(self, *args, **kwargs): return {'allocations': list(self.allocations.values())}
+
+
+def test_resource_authority_leaves_with_the_original_run_owner(tmp_path):
+    from demiflow.execution.hosts.run_state import RunResourceState
+    from demiflow.execution.journal.run_journal import RunJournal
+    from demiflow.resources.contracts import ResourceError
+
+    directory = tmp_path / 'run'
+    original = RunJournal(directory)
+    with pytest.raises(ResourceError) as failure:
+        RunResourceState(original).resource_owner()
+    assert failure.value.code == 'FENCED'
+    assert not original.path.exists()
+
+    with RunContext.start(directory) as run:
+        state = RunResourceState(run.journal)
+        assert state.resource_owner() == (run.ref.run_id, run.attempt, run.fence)
+    with pytest.raises(ResourceError) as failure:
+        state.resource_owner()
+    assert failure.value.code == 'FENCED'
 
 
 def make_physical(*, duplicate=False):
@@ -106,16 +125,40 @@ def make_physical(*, duplicate=False):
         (), (), (), policy, bounds, 'checkpoint', (), _ref('constants'))
 
 
+def make_sealed(physical):
+    # These tests simulate only provider observations. Even that boundary must
+    # carry the same launch-root DTO as a production scheduler.
+    return dto.SealedExecution(_ref('logical'), _ref('physical'), (), _ref('pin'),
+                               _ref('bridge'), (), physical.constants_ref)
+
+
+def make_host(physical, *, name='local', cpu_millis=8000, memory_bytes=1 << 30):
+    stores = {physical.policy.store_id, physical.constants_ref.store_id, 'store-1'}
+    stores.update(ref.store_id for stage in physical.stages for ref in stage.kernel_refs)
+    return dto.HostDescriptor(name, physical.policy.provider, 'test-runtime', tuple(sorted(stores)),
+        {'cpu_millis': cpu_millis, 'memory_bytes': memory_bytes}, ('cpu-map', 'stream'),
+        source_domains=tuple(sorted({split.required_domain for split in physical.splits})))
+
+
 def new_scheduler(**kwargs):
-    return S.DataflowScheduler(make_physical(), resources=ResourceObservations(**kwargs))
+    physical = make_physical()
+    return S.DataflowScheduler(physical, action_id='fixture', resources=ResourceObservations(**kwargs), sealed=make_sealed(physical),
+                               hosts=(make_host(physical),))
 
 
-def make_work(*, stage_id='stage-0', partition_id='p0', resident=4, op=None):
+def make_work(*, stage_id='stage-0', partition_id='p0', resident=16, op=None):
     return dto.ReadyWork(stage_id, partition_id, (), resident, op or identity(uuid.uuid4().hex))
 
 
+def make_logical_work(partition_id='p0', *, stage_id='stage-0', resident=16):
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+    work = dto.PartitionWork('demiflow.partition_work.v1', compute_whole_work_id('fixture', 0, stage_id, partition_id),
+                             stage_id, partition_id, (), ())
+    return dto.ReadyWork(work=work, resident_bytes=resident)
+
+
 def place(scheduler, work):
-    return scheduler.place(work, prepare=scheduler._resources.prepare)
+    return scheduler.place(work, prepare=scheduler._resources.prepare, deadline_ms=1000)
 
 
 def test_e001(tmp_path, monkeypatch):
@@ -155,7 +198,7 @@ def test_e003(tmp_path):
         assert execution._scheduler is not None and execution._checkpoint is not None
         assert execution.prepare() is sealed
         binding = execution._action.context.journal.source_binding(execution._action.action_id+'-dataflow-sealed')
-        assert binding and execution._acquisition is None  # pure Dataset opens no queue owner
+        assert binding and not hasattr(execution, '_acquisition')  # retired queue owner stays absent
 
 
 def test_e004(tmp_path):
@@ -188,7 +231,7 @@ def test_e005(tmp_path, monkeypatch):
 
 
 def test_e006(tmp_path):
-    with runtime(tmp_path, kind='count') as execution:
+    with runtime(tmp_path, kind='run') as execution:
         execution.prepare(); execution.start()
         with pytest.raises(DataflowError): execution.finish()  # no fabricated success before cut
         deadline = time.monotonic()+30
@@ -196,11 +239,13 @@ def test_e006(tmp_path):
             assert time.monotonic() < deadline
             execution.pump(deadline_ms=50)
         result = execution.finish()
-        assert result.complete and result.scalar == 2 and execution.finish() is result
+        assert result.complete and result.rows == 2 and result.scalar is None and execution.finish() is result
         facts = execution._action.context.journal.execution_commits(execution._action.action_id)
         assert facts and facts[-1]['status'] == 'acked'
         carrier = execution._checkpoint._artifacts.read(facts[-1]['prepared']['state']['dataflow-cut-v3'])
-        assert carrier['cut']['final']
+        from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+        image = decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=execution._bounds)
+        assert image.cut.final
 
 
 def test_e007(tmp_path, monkeypatch):
@@ -209,8 +254,8 @@ def test_e007(tmp_path, monkeypatch):
         calls = []
         for endpoint in execution._endpoints.values():
             original = endpoint.cancel
-            def cancel(reason, *, deadline_ms, native=original):
-                calls.append(reason); return native(reason, deadline_ms=deadline_ms)
+            def cancel(reason, *, deadline_ms, progress=None, native=original):
+                calls.append(reason); return native(reason, deadline_ms=deadline_ms, progress=progress)
             monkeypatch.setattr(endpoint, 'cancel', cancel)
         execution.cancel('user-stop'); execution.cancel('again')
         assert execution._cancelled and execution._state == 'cancelled'
@@ -232,9 +277,9 @@ def test_e008(tmp_path):
 def test_e009():
     scheduler = new_scheduler()
     assert scheduler.scope_id == 'df-'+identity('plan') and not scheduler.leases
-    with pytest.raises(DataflowError): S.DataflowScheduler(object(), resources=ResourceObservations())
-    with pytest.raises(DataflowError): S.DataflowScheduler(make_physical(), resources=None)
-    with pytest.raises(DataflowError): S.DataflowScheduler(make_physical(duplicate=True), resources=ResourceObservations())
+    with pytest.raises(DataflowError): S.DataflowScheduler(object(), action_id='fixture', resources=ResourceObservations())
+    with pytest.raises(DataflowError): S.DataflowScheduler(make_physical(), action_id='fixture', resources=None)
+    with pytest.raises(DataflowError): S.DataflowScheduler(make_physical(duplicate=True), action_id='fixture', resources=ResourceObservations())
 
 
 def test_e010():
@@ -249,11 +294,11 @@ def test_e010():
 def test_e011():
     scheduler = new_scheduler()
     assert scheduler.choose(now_ms=0).reason == 'idle'
-    scheduler.enqueue(make_work(resident=8))
+    scheduler.enqueue(make_work(resident=16))
     choice = scheduler.choose(now_ms=0)
     assert choice.work is not None and choice.retry_after_ms == 0 and not scheduler._ready
     scheduler._resident_used = scheduler._resident_budget
-    scheduler.enqueue(make_work(resident=1))
+    scheduler.enqueue(make_work(resident=16))
     assert scheduler.choose(now_ms=0).reason == 'resident_backpressure'
 
 
@@ -261,47 +306,58 @@ def test_e012():
     scheduler, work = new_scheduler(), make_work()
     lease = place(scheduler, work)
     assert isinstance(lease, dto.WorkerLease) and lease.allocation_id in scheduler.leases
-    assert scheduler._resident_used == scheduler._cumulative_cost == 4
+    assert scheduler._resident_used == scheduler._cumulative_cost == 16
     assert scheduler._resources.applied and scheduler.grants[lease.allocation_id]
-    with pytest.raises(DataflowError): place(scheduler, work)
+    assert not scheduler._work_assignments
+    assert place(scheduler, work) == lease
+    assert len(scheduler._resources.applied) == 1
+    with pytest.raises(DataflowError, match='changed its payload'):
+        place(scheduler, make_work(op=work.operation_id, resident=17))
     pending, item = new_scheduler(phase='PENDING'), make_work()
     for _ in range(2):
         with pytest.raises(DataflowError) as exc: place(pending, item)
         assert exc.value.code == 'CAPACITY_PENDING' and exc.value.retryable
     assert len(pending.leases) == len(pending._resources.applied) == 1
-    assert pending._resident_used == 4  # pending retains its one grant
+    assert pending._resident_used == 16  # pending retains its one grant
     with pytest.raises(DataflowError) as exc: place(new_scheduler(phase='FAILED'), make_work())
     assert exc.value.code == 'RESOURCE_INFEASIBLE'
 
 
 def test_e013():
-    scheduler, work = new_scheduler(), make_work()
-    place(scheduler, work)
-    scheduler.complete(work.operation_id, receipt_ref=_ref('receipt'))
-    scheduler.complete(work.operation_id, receipt_ref=_ref('receipt'))
-    assert scheduler._resident_used == 4  # actual process still owns its memory
-    assert scheduler._cumulative_cost == 4 and work.operation_id in scheduler._completed
+    scheduler, work = new_scheduler(), make_logical_work()
+    lease = place(scheduler, make_work())
+    epoch = scheduler.assign_work(lease, work.work)
+    scheduler.complete(work.operation_id, assignment_epoch=epoch, completion_ref=_ref('completion'))
+    scheduler.complete(work.operation_id, assignment_epoch=epoch, completion_ref=_ref('completion'))
+    assert scheduler._resident_used == 16  # actual process still owns its memory
+    assert scheduler._cumulative_cost == 16 and work.operation_id in scheduler._released_for_phase
+    with pytest.raises(DataflowError, match='changed its original evidence'):
+        scheduler.complete(work.operation_id, assignment_epoch=epoch, completion_ref=_ref('changed'))
+    with pytest.raises(DataflowError):
+        scheduler.complete(identity('unknown'), assignment_epoch=epoch, completion_ref=_ref())
+    with pytest.raises(DataflowError):
+        scheduler.complete(work.operation_id, assignment_epoch=epoch, completion_ref='not-a-ref')
+    scheduler.complete_phase(commit_id='a' * 64, completed_work_ids=(work.operation_id,))
+    assert not scheduler._released_for_phase
     scheduler.drain('stage-0', deadline_ms=100)
-    assert scheduler._resident_used == 0 and scheduler._cumulative_cost == 4
-    with pytest.raises(DataflowError): scheduler.complete(identity('unknown'), receipt_ref=_ref())
-    other = make_work()
-    place(scheduler, other)
-    with pytest.raises(DataflowError): scheduler.complete(other.operation_id, receipt_ref='not-a-ref')
+    assert scheduler._resident_used == 0 and scheduler._cumulative_cost == 16
 
 
 def test_e014():
-    scheduler, work = new_scheduler(), make_work()
-    place(scheduler, work); scheduler.complete(work.operation_id, receipt_ref=_ref())
+    scheduler = new_scheduler()
+    place(scheduler, make_work())
     scheduler.drain('stage-0', deadline_ms=100)
     assert not scheduler.leases
     with pytest.raises(DataflowError): scheduler.drain('unknown', deadline_ms=100)
-    running = new_scheduler(); place(running, make_work())
+    running = new_scheduler()
+    lease = place(running, make_work())
+    running.assign_work(lease, make_logical_work().work)
     with pytest.raises(DataflowError) as exc: running.drain('stage-0', deadline_ms=100)
     assert exc.value.code == 'DEADLINE_EXCEEDED'
-    pending, work = new_scheduler(cleanup='PENDING'), make_work()
-    place(pending, work); pending.complete(work.operation_id, receipt_ref=_ref())
+    pending = new_scheduler(cleanup='PENDING')
+    place(pending, make_work())
     with pytest.raises(DataflowError) as exc: pending.drain('stage-0', deadline_ms=100)
-    assert exc.value.code == 'DEADLINE_EXCEEDED' and pending._resident_used == 4
+    assert exc.value.code == 'DEADLINE_EXCEEDED' and pending._resident_used == 16
 
 
 def test_e015(tmp_path, monkeypatch):
@@ -313,7 +369,7 @@ def test_e015(tmp_path, monkeypatch):
         request = API.make_action_request(NS(NAME='local'), source, plan, kind='take', arguments={})
         assert request.provider == 'local' and len(calls) == 1
         monkeypatch.setattr(API, 'current_action', lambda: request.action)
-        reused = API.make_action_request(NS(NAME='local'), source, plan, kind='count', arguments={})
+        reused = API.make_action_request(NS(NAME='local'), source, plan, kind='run', arguments={})
         assert reused.action is request.action and len(calls) == 1
         ray = API.make_action_request(NS(NAME='ray'), source, plan, kind='take', arguments={})
         assert ray.provider == 'ray_core'
@@ -325,13 +381,14 @@ def test_e016(tmp_path, monkeypatch):
     def execute(request, **kwargs): calls.append(request.provider); return native(request, **kwargs)
     monkeypatch.setattr(API, 'execute_action', execute)
     with RunContext.start(tmp_path/'run'):
-        assert data.from_items([{'x':1}, {'x':2}]).count() == 2
+        assert data.from_items([{'x':1}, {'x':2}]).count().take_all(max_rows=1, max_bytes=1 << 20) == [{'count': 2}]
     assert calls == ['local']
 
 
 def test_e017():
     op = API.make_native_operation('embedding', {'model':'m'}, bindings={'port':'p'})
-    assert isinstance(op, dto.NativeOperation) and op.configuration == {'model':'m'}
+    from demiflow.data.dataflow_operation import NativeOperation
+    assert type(op) is NativeOperation and op.configuration == {'model':'m'}
     assert callable(op.factory.target)
     with pytest.raises(DataflowError): op.factory.target()  # never construct runtime on driver
     for kind, config in (('not-a-native-op', {}), ('', {}), ('embedding', {'x':float('nan')}),
@@ -370,27 +427,31 @@ def test_uncertain_worker_acceptance_preserves_original_mutation_and_reservation
     snapshots = resources.get
     calls = []
 
+    receipt = None
     def lose_first_receipt(context, plan):
+        nonlocal receipt
         calls.append((context, plan))
         if len(calls) == 1:
             if committed:
-                submit(context, plan)
+                receipt = submit(context, plan)
             raise ConnectionError('receipt unavailable')
-        return submit(context, plan)
+        # Model the ResourceManager's original operation/payload dedup receipt.
+        assert calls[0] == (context, plan)
+        if receipt is None:
+            receipt = submit(context, plan)
+        return receipt
 
     resources.apply = lose_first_receipt
     resources.get = lambda scope: dict(snapshots(scope), desired_revision=len(resources.applied))
     work = make_work()
-    if not committed:
-        with pytest.raises(DataflowError, match='acceptance remains unconfirmed'):
-            place(scheduler, work)
-        assert not scheduler.leases and scheduler._resident_used == 0
-        with pytest.raises(DataflowError, match='another worker acceptance'):
-            place(scheduler, make_work())
-        assert len(calls) == len(resources.boots) == 1
+    with pytest.raises(DataflowError, match='acceptance remains unconfirmed'):
+        place(scheduler, work)
+    assert not scheduler.leases and scheduler._resident_used == 0
+    with pytest.raises(DataflowError, match='another worker acceptance'):
+        place(scheduler, make_work())
+    assert len(calls) == len(resources.boots) == 1
     lease = place(scheduler, work)
-    if not committed:
-        assert len(calls) == 2 and calls[0] == calls[1]
+    assert len(calls) == 2 and calls[0] == calls[1]
     assert len(resources.applied) == len(resources.boots) == len(scheduler.leases) == 1
     assert resources.boots[lease.allocation_id] == lease.boot_id
     assert scheduler._resident_used == scheduler._cumulative_cost == work.resident_bytes
@@ -398,19 +459,94 @@ def test_uncertain_worker_acceptance_preserves_original_mutation_and_reservation
 
 def test_group_placement_reserves_publication_and_checks_each_host():
     physical = make_physical()
-    stage = physical.stages[0]
-    hosts = tuple(NS(host_id=name, logical_resources={'cpu_millis': 2000, 'memory_bytes': 512})
+    stage = replace(physical.stages[0], replica_target=2, replica_max=2)
+    physical = replace(physical, stages=(stage,))
+    hosts = tuple(make_host(physical, name=name, cpu_millis=2000, memory_bytes=512)
                   for name in ('one', 'two'))
-    scheduler = S.DataflowScheduler(physical, resources=ResourceObservations(), hosts=hosts,
+    scheduler = S.DataflowScheduler(physical, action_id='fixture', resources=ResourceObservations(), hosts=hosts,
                                     publication_reservation=NS(reserved=lambda stages: 128))
     work = make_work(resident=400)
     too_big = replace(stage, profile=ResourceProfile(requests={'cpu_millis': 3000, 'memory_bytes': 16}))
+    oversized = S.DataflowScheduler(replace(physical, stages=(too_big,)), action_id='fixture',
+        resources=ResourceObservations(), hosts=hosts,
+        publication_reservation=NS(reserved=lambda stages: 128))
     with pytest.raises(DataflowError, match='No verified host'):
+        oversized.place_hosts([(too_big, work)])
+    with pytest.raises(DataflowError, match='sealed stage'):
         scheduler.place_hosts([(too_big, work)])
     with pytest.raises(DataflowError, match='memory budget'):
         scheduler.place_hosts([(stage, work), (stage, make_work(resident=500))])
     assert scheduler.place_hosts([(stage, work)]) == {work.operation_id: 'one'}
     assert not scheduler._resources.applied and not scheduler.leases
+
+
+def test_two_live_leases_rotate_through_eight_sealed_work_bindings():
+    physical = make_physical()
+    partitions = tuple(f'p{i}' for i in range(8))
+    stage = replace(physical.stages[0], partitions=partitions, replica_target=2, replica_max=2)
+    physical = replace(physical, stages=(stage,), policy=replace(physical.policy, max_active_workers=2))
+    host = make_host(physical, name='machine', cpu_millis=2000, memory_bytes=512)
+    resources = ResourceObservations()
+    scheduler = S.DataflowScheduler(physical, action_id='fixture', resources=resources, hosts=(host,), sealed=make_sealed(physical))
+    works = tuple(make_logical_work(partition) for partition in partitions)
+    previous = {}
+
+    for offset in range(0, len(works), 2):
+        batch = works[offset:offset + 2]
+        hosts = scheduler.place_hosts([(stage, work) for work in batch])
+        selected = set()
+        for work in batch:
+            lease = scheduler.place(work, prepare=resources.prepare, host_id=hosts[work.operation_id],
+                                    deadline_ms=100, excluded_allocations=selected)
+            assert lease.partition_ids == partitions and lease.allocation_id not in selected
+            selected.add(lease.allocation_id)
+            saved = _ref(work.partition_id)
+            epoch = scheduler.assign_work(lease, work.work, restore_ref=saved)
+            assert scheduler.assign_work(lease, work.work, restore_ref=saved) == epoch
+            with pytest.raises(DataflowError, match='changed its payload'):
+                scheduler.assign_work(lease, work.work, restore_ref=_ref('changed'))
+            if lease.allocation_id in previous:
+                old_work, old_epoch, old_ref = previous[lease.allocation_id]
+                assert old_epoch < epoch
+                scheduler.complete(old_work, assignment_epoch=old_epoch, completion_ref=old_ref)
+                assert scheduler._allocation_by_work[work.operation_id] == lease.allocation_id
+            previous[lease.allocation_id] = (work.operation_id, epoch, saved)
+        assert len(resources.applied) == 2 and scheduler._resident_used == 32
+        for allocation_id in selected:
+            work_id, epoch, saved = previous[allocation_id]
+            scheduler.complete(work_id, assignment_epoch=epoch, completion_ref=saved)
+        scheduler.complete_phase(commit_id='a' * 64, completed_work_ids=tuple(w.operation_id for w in batch))
+
+    assert len(resources.boots) == 2 and scheduler._assignment_epoch == 8
+    with pytest.raises(DataflowError, match='admission pending'):
+        place(scheduler, make_work())  # physical-only preparation cannot borrow an idle lease
+    assert len(resources.applied) == 2 and scheduler._resident_used == scheduler._cumulative_cost == 32
+
+
+def test_unknown_retirement_replays_same_mutation_without_releasing_resident_or_work():
+    scheduler = new_scheduler()
+    resources = scheduler._resources
+    lease = place(scheduler, make_work())
+    work = make_logical_work()
+    scheduler.assign_work(lease, work.work)
+    original = resources.apply
+    calls = []
+
+    def lose_receipt(context, plan):
+        calls.append((context, plan))
+        if len(calls) == 1:
+            original(context, plan)
+            raise ConnectionError('fixture lost the retirement acknowledgement')
+        return {'desired_revision': len(resources.applied)}
+
+    resources.apply = lose_receipt
+    with pytest.raises(DataflowError, match='retirement remains unconfirmed'):
+        scheduler.retire_worker(lease, deadline_ms=100)
+    assert scheduler._resident_used == 16 and scheduler._allocation_by_work[work.operation_id] == lease.allocation_id
+    scheduler.retire_worker(lease, deadline_ms=50)
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert not scheduler.leases and not scheduler._allocation_by_work and scheduler._resident_used == 0
+    assert work.operation_id not in scheduler._released_for_phase
 
 
 @pytest.mark.parametrize('failure', ['before_accept', 'after_accept', 'second_activate'])
@@ -431,8 +567,8 @@ def test_partial_group_launch_retires_original_workers(tmp_path, monkeypatch, fa
     original_prepare = E.DataflowExecution._prepare_launch
     original_activate = E.DataflowExecution._activate
 
-    def prepare(execution, lease, stage):
-        staged = original_prepare(execution, lease, stage)
+    def prepare(execution, lease, stage, *, deadline_ms):
+        staged = original_prepare(execution, lease, stage, deadline_ms=deadline_ms)
         starts.append((execution, staged))
         return staged
 
@@ -444,18 +580,18 @@ def test_partial_group_launch_retires_original_workers(tmp_path, monkeypatch, fa
             raise KeyboardInterrupt('second worker interrupted')
         return original_apply(resources, context, plan)
 
-    def activate(execution, lease, stage):
+    def activate(execution, lease, stage, *, deadline_ms):
         if failure == 'second_activate' and activated:
             raise KeyboardInterrupt('second worker interrupted')
         activated.append(lease.allocation_id)
-        return original_activate(execution, lease, stage)
+        return original_activate(execution, lease, stage, deadline_ms=deadline_ms)
 
     monkeypatch.setattr(E.DataflowExecution, '_prepare_launch', prepare)
     monkeypatch.setattr(E.DataflowExecution, '_activate', activate)
     monkeypatch.setattr(ResourceManager, 'apply', apply)
     with pytest.raises(KeyboardInterrupt, match='second worker'):
-        with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=2):
-            data.from_items([{'n': n} for n in range(8)]).map(lambda row: {'n': row['n'] + 1}).take_all()
+        with RunContext.start(tmp_path/'run') as run, _local_execution(workers=2):
+            data.from_items([{'n': n} for n in range(8)]).map(lambda row: {'n': row['n'] + 1}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(starts) == 2
     assert activated == ([starts[0][1].allocation_id] if failure == 'second_activate' else [])
     execution = starts[0][0]
@@ -468,3 +604,11 @@ def test_partial_group_launch_retires_original_workers(tmp_path, monkeypatch, fa
         rows = dict(db.execute("SELECT allocation_id,cleanup FROM resource_allocations"))
     assert rows == {lease.allocation_id: 'CONFIRMED' for _, lease in
                     (starts[:1] if failure == 'before_accept' else starts)}
+
+
+def test_scheduler_refuses_undersized_instance_before_any_provider_mutation():
+    scheduler = new_scheduler()
+    for admit in (scheduler.enqueue, lambda work: place(scheduler, work)):
+        with pytest.raises(DataflowError, match='understates'):
+            admit(make_work(resident=15))
+    assert not scheduler._ready and not scheduler._resources.applied and not scheduler._resources.boots

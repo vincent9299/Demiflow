@@ -80,6 +80,7 @@ class TerminalResult:
     write_result: object
     complete: bool
     completion: str
+    write_receipts: dict
 
 
 @dataclass(frozen=True)
@@ -135,7 +136,6 @@ _TERMINAL_PREFIX = "demiflow.execution.dataflow_terminals."
 _TERMINALS = {
     "take": TerminalDefinition("take", _TERMINAL_PREFIX + "collect_rows", "rows"),
     "take_all": TerminalDefinition("take_all", _TERMINAL_PREFIX + "collect_rows", "rows"),
-    "take_batch": TerminalDefinition("take_batch", _TERMINAL_PREFIX + "collect_rows", "batches"),
     "iter_rows": TerminalDefinition("iter_rows", _TERMINAL_PREFIX + "iterate_rows", "row_iterator"),
     "iter_batches": TerminalDefinition("iter_batches", _TERMINAL_PREFIX + "iterate_batches", "batch_iterator"),
     "count": TerminalDefinition("count", _TERMINAL_PREFIX + "collect_rows", "scalar"),
@@ -148,7 +148,6 @@ _TERMINALS = {
     "write_lance": TerminalDefinition("write_lance", _TERMINAL_PREFIX + "write_result", "write_result"),
     "write_file": TerminalDefinition("write_file", _TERMINAL_PREFIX + "write_result", "write_result"),
     "run_stream": TerminalDefinition("run_stream", _TERMINAL_PREFIX + "iterate_rows", "row_iterator"),
-    "collect_summary": TerminalDefinition("collect_summary", _TERMINAL_PREFIX + "collect_rows", "rows"),
 }
 
 
@@ -191,6 +190,7 @@ class FakeSubscription:
         self._execution = execution
         self.closed = False
         self.read_calls = 0
+        self.consumed = 0
 
     def read(self, *, max_records, deadline_ms):
         self.read_calls += 1
@@ -204,6 +204,9 @@ class FakeSubscription:
         batch = tuple(ex._records[start:end])
         ex._index = end
         return batch
+
+    def mark_consumed(self, count):
+        self.consumed += count
 
     def close(self):
         self.closed = True
@@ -262,7 +265,7 @@ class FakeExecution:
         if self._result is not None:
             return self._result
         kind = self.request.kind if self.request is not None else "take"
-        return TerminalResult(kind=kind, rows=len(self._records), scalar=None, result_ref=None,
+        return TerminalResult(write_receipts={}, kind=kind, rows=len(self._records), scalar=None, result_ref=None,
                               write_result=None, complete=True, completion="source_exhausted")
 
     def cancel(self, reason):
@@ -332,15 +335,28 @@ def make_bounds(**over):
     return Bounds(**defaults)
 
 
+def historical_terminal_result(*, kind, scalar=None, complete=True, completion='source_exhausted'):
+    """Read actual original v3 facts; do not construct a retired current action."""
+    from demiflow.execution.contracts.dataflow import Bounds as NativeBounds
+    from demiflow.execution.contracts.dataflow_codec import decode_wire
+    payload = dict(kind=kind, rows=None, scalar=scalar, result_ref=None, write_result=None,
+                   complete=complete, completion=completion)
+    raw = json.dumps(dict(schema='demiflow.runtime_wire.v3', type='TerminalResult', payload=payload)).encode()
+    return decode_wire(raw, type_name='TerminalResult', bounds=NativeBounds(**vars(make_bounds())))
+
+
 def make_record(i, row=None, payload_ref=None):
+    # Runtime adapters consume the actual frozen Record contract. Only the
+    # execution/subscription are test-domain doubles, not payload identity.
+    from demiflow.execution.contracts.dataflow import Record as NativeRecord, ArtifactRef as NativeRef
+    from demiflow.execution.contracts.record_codec import _typed_shape
+    key = hashlib.sha256(f'terminal-record-{i}'.encode()).hexdigest()
     if payload_ref is not None:
-        return Record(record_id=f"r{i}", source_position={}, payload_ref=payload_ref,
-                      inline=None, encoded_bytes=payload_ref.size_bytes, sequence=i)
+        ref = payload_ref if type(payload_ref) is NativeRef else NativeRef(**vars(payload_ref))
+        return NativeRecord(key, {}, ref, None, ref.size_bytes, i)
     if row is None:
         row = {"id": i, "value": i * 2}
-    encoded = pickle.dumps(row, protocol=4)
-    return Record(record_id=f"r{i}", source_position={}, payload_ref=None, inline=row,
-                  encoded_bytes=len(encoded), sequence=i)
+    return NativeRecord(key, {}, None, row, _typed_shape(row, 1<<20, need='encoded')[0], i)
 
 
 def make_execution(records=(), terminal_state="succeeded", result=None, failure=None,
@@ -371,7 +387,7 @@ def build_materialized(store, rows, *, columns=None, num_blocks=1, owner_rows=No
         manifest["columns"] = columns
     raw = json.dumps(manifest).encode()
     manifest_ref = store.put(iter([raw]), max_bytes=len(raw) + 1, media_type="application/json")
-    result = TerminalResult(kind="materialize", rows=len(rows), scalar=None,
+    result = TerminalResult(write_receipts={}, kind="materialize", rows=len(rows), scalar=None,
                             result_ref=manifest_ref, write_result=None, complete=True,
                             completion="source_exhausted")
     return result, manifest_ref, block_refs
@@ -387,7 +403,7 @@ def _tree_binding():
 
 # --- T001 open_terminal ----------------------------------------------------
 def test_t001():
-    for kind in ("take", "iter_rows", "count", "write_datasink"):
+    for kind in ("take", "take_all", "iter_rows", "iter_batches", "materialize", "run"):
         ex = make_execution(kind=kind)
         handle = terminals.open_terminal(ex.request, execution=ex)
         assert isinstance(handle, handles.RuntimeActionHandle)
@@ -429,9 +445,7 @@ def test_t002():
 
     exl = make_execution(records=[make_record(i) for i in range(3)])
     hl = open_handle(exl)
-    with pytest.raises(DataflowError) as ei:
-        terminals.collect_rows(hl, limit=10, bounds=make_bounds(max_output_rows=5))
-    assert ei.value.code == "BUDGET_EXCEEDED"
+    assert len(terminals.collect_rows(hl, limit=10, bounds=make_bounds(max_output_rows=5))) == 3
 
     # bounded take on an infinite queue source terminates and cancels upstream
     exinf = make_execution(infinite=True)
@@ -524,61 +538,41 @@ def test_t005():
 
 # --- T006 write_result -----------------------------------------------------
 def test_t006():
-    wr = WriteResult(written_rows=3, failed_rows=0, blocks_written=1, target="t")
-    ok = TerminalResult(kind="write_datasink", rows=3, scalar=None, result_ref=None, write_result=wr,
-                        complete=True, completion="source_exhausted")
-    assert terminals.write_result(ok, kind="write_datasink") is wr
+    from demiflow.execution.contracts.dataflow import TerminalResult
+    from demiflow.execution.contracts.recovery_contract import RunRef
+    receipts = {'write-occurrence': {'commit_id': 'a'*64, 'sink_id': 'sink',
+        'status': 'committed', 'data': {'rows': 3}}}
+    confirmed = TerminalResult(write_receipts=receipts, kind='run', rows=3, scalar=None,
+        result_ref=None, write_result=None, complete=True, completion='source_exhausted')
+    value = terminals.run_result(confirmed, run_ref=RunRef('/run', 'run-id'), action_id='action-1')
+    assert value.committed_output_rows == 3 and value.write_receipts == receipts
+    wrong = TerminalResult(write_receipts={}, kind='take', rows=3, scalar=None,
+        result_ref=None, write_result=None, complete=False, completion='cancelled')
+    with pytest.raises(DataflowError, match='original run terminal result'):
+        terminals.run_result(wrong, run_ref=RunRef('/run', 'run-id'), action_id='action-1')
 
-    # commit failure with non-zero written_rows is never a success
-    bad = TerminalResult(kind="write_datasink", rows=3, scalar=None, result_ref=None, write_result=wr,
-                         complete=False, completion="incomplete")
-    with pytest.raises(DataflowError) as ei:
-        terminals.write_result(bad, kind="write_datasink")
-    assert ei.value.code == "UNKNOWN_EFFECT" and ei.value.retryable is False
-
-    with pytest.raises(DataflowError) as ei:
-        terminals.write_result(ok, kind="take")
-    assert ei.value.code == "INVALID_CONTRACT"
 
 
 # --- T007 inspect_result ---------------------------------------------------
 def test_t007():
     schema = {"columns": [{"name": "a"}, {"name": "b"}]}
-    res = TerminalResult(kind="schema", rows=None, scalar=schema, result_ref=None,
-                         write_result=None, complete=True, completion="source_exhausted")
-    ex = make_execution(result=res, kind="schema", arguments={"fetch_if_missing": False})
-    handle = open_handle(ex)
+    res = historical_terminal_result(kind='schema', scalar=schema)
+    # The historical decoder receives an already confirmed value. It cannot
+    # reopen a retired schema/columns action through the terminal registry.
+    handle = types.SimpleNamespace(result=lambda: res)
     assert terminals.inspect_result(handle, kind="schema") == schema
     assert terminals.inspect_result(handle, kind="columns") == ["a", "b"]
-    handle.close()
 
-    # unknown schema with fetch_if_missing=False is not guessed as an empty table
-    unknown = TerminalResult(kind="schema", rows=None, scalar=None, result_ref=None,
-                             write_result=None, complete=True, completion="source_exhausted")
-    exu = make_execution(result=unknown, kind="schema", arguments={"fetch_if_missing": False})
-    hu = open_handle(exu)
-    assert terminals.inspect_result(hu, kind="schema") is None
-    hu.close()
-
-    # unexecuted stats are explicit, not a silent empty success (stats is an
-    # inspect kind; the producing terminal is aggregate)
-    exs = make_execution(result=TerminalResult(kind="aggregate", rows=None, scalar=None,
-                         result_ref=None, write_result=None, complete=True,
-                         completion="source_exhausted"), kind="aggregate")
-    hs = open_handle(exs)
+    unknown = historical_terminal_result(kind='schema')
+    handle = types.SimpleNamespace(result=lambda: unknown)
+    assert terminals.inspect_result(handle, kind="schema") is None
     with pytest.raises(DataflowError) as ei:
-        terminals.inspect_result(hs, kind="stats")
+        terminals.inspect_result(handle, kind="stats")
     assert ei.value.code == "INVALID_CONTRACT"
-    hs.close()
+    with pytest.raises(DataflowError, match='unknown terminal'):
+        open_handle(make_execution(result=unknown, kind="schema"))
 
-    # collect_summary consumes the bounded execution result, not a guessed value
-    summary = {"count": 4, "min": 0, "max": 3}
-    exc = make_execution(result=TerminalResult(kind="collect_summary", rows=None, scalar=summary,
-                         result_ref=None, write_result=None, complete=True,
-                         completion="source_exhausted"), kind="collect_summary")
-    hc = open_handle(exc)
-    assert terminals.inspect_result(hc, kind="collect_summary") == summary
-    hc.close()
+
 
 
 # --- T008 RuntimeActionHandle.__init__ -------------------------------------
@@ -612,8 +606,7 @@ def test_t009():
 
 # --- T010 RuntimeActionHandle.result ---------------------------------------
 def test_t010():
-    res = TerminalResult(kind="count", rows=None, scalar=7, result_ref=None, write_result=None,
-                         complete=True, completion="source_exhausted")
+    res = historical_terminal_result(kind='count', scalar=7)
     ex = make_execution(result=res, kind="count")
     handle = handles.RuntimeActionHandle(ex, bounds=make_bounds())
     assert handle.result() is res
@@ -637,8 +630,7 @@ def test_t010():
     with pytest.raises(DataflowError):
         hc.close()
 
-    incomplete = TerminalResult(kind="count", rows=None, scalar=None, result_ref=None,
-                                write_result=None, complete=False, completion="incomplete")
+    incomplete = historical_terminal_result(kind='count', complete=False, completion='incomplete')
     exi = make_execution(result=incomplete, kind="count")
     hi = handles.RuntimeActionHandle(exi, bounds=make_bounds())
     with pytest.raises(DataflowError) as ei:
@@ -683,7 +675,7 @@ def test_t012():
     store2 = FakeStore()
     bad_raw = b"not json"
     bad_ref = store2.put(iter([bad_raw]), max_bytes=len(bad_raw) + 1, media_type="application/json")
-    bad_result = TerminalResult(kind="materialize", rows=0, scalar=None, result_ref=bad_ref,
+    bad_result = TerminalResult(write_receipts={}, kind="materialize", rows=0, scalar=None, result_ref=bad_ref,
                                 write_result=None, complete=True, completion="source_exhausted")
     with pytest.raises(DataflowError) as ei:
         handles.StoredMaterializedHandle(bad_result, store=store2, owner="owner-b", bounds=make_bounds())

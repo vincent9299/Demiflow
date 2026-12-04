@@ -1,4 +1,5 @@
 """Real HTTP, object reads and journals; deterministic fixture vectors, no GPU."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 import base64
 from dataclasses import replace
@@ -105,12 +106,12 @@ def test_batch_indices_normalization_replay_and_plan(server, tmp_path):
     from demiflow.data.plan import EmbeddingMapOp
     ds = node(server, tmp_path, concurrency=2, queue_depth=1)
     assert isinstance(ds._plan.operations[-1], EmbeddingMapOp)
-    first = ds.take_all()
+    first = ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(first) == 5 and len(server['bodies']) == 3
     assert all(row['embedding'][0] == pytest.approx(.6) for row in first if row['call']['index'] == 0)
     assert all(sum(v*v for v in row['embedding']) == pytest.approx(1) for row in first)
     assert all(row['error'] is None and not row['call']['reused'] for row in first)
-    again = ds.take_all()
+    again = ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(server['bodies']) == 3 and all(row['call']['reused'] for row in again)
 
 
@@ -122,14 +123,14 @@ def test_images_fallback_sha_decode_and_text_share_chat_protocol(server, tmp_pat
     rows = [{'image': [{'uri': (tmp_path / 'missing.png').as_uri(), 'sha256': sha},
                        {'uri': image.as_uri(), 'sha256': sha}]},
             {'image': {'uri': image.as_uri(), 'sha256': 'a' * 64}}]
-    output = node(server, tmp_path, rows, model=model, inputs={'image': 'image'}).take_all()
+    output = node(server, tmp_path, rows, model=model, inputs={'image': 'image'}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sum(row['error'] is not None for row in output) == 1
     good = next(row for row in output if row['error'] is None)
     assert good['call']['image_uri'] == image.as_uri()
     content = server['bodies'][0]['messages'][0][0]['content'][0]
     with Image.open(io.BytesIO(base64.b64decode(content['image_url']['url'].split(',')[1]))) as actual:
         assert actual.getpixel((0, 0)) == (42, 0, 0)
-    node(server, tmp_path, [{'text': 'red object'}], model=model).take_all()
+    node(server, tmp_path, [{'text': 'red object'}], model=model).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert server['bodies'][-1]['messages'] == [[{'role': 'user', 'content': [{'type': 'text', 'text': 'red object'}]}]]
     with sqlite3.connect(tmp_path / 'calls.sqlite') as db:
         requests = ' '.join(row[0] for row in db.execute('SELECT request_json FROM calls'))
@@ -150,7 +151,7 @@ def test_invalid_response_is_durable_and_never_published(server, tmp_path, fault
     ds = node(server, tmp_path, [{'text': 'a'}, {'text': 'b'}])
     for _ in range(2):
         with pytest.raises(EmbeddingProtocolError):
-            ds.take_all()
+            ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(server['bodies']) == 1
 
 
@@ -158,9 +159,9 @@ def test_http_error_is_durable_and_requires_explicit_recovery(server, tmp_path):
     import httpx
     server['status'] = 503
     ds = node(server, tmp_path, [{'text': 'a'}])
-    with pytest.raises(httpx.HTTPStatusError): ds.take_all()
+    with pytest.raises(httpx.HTTPStatusError): ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     server['status'] = 200
-    with pytest.raises(httpx.HTTPStatusError): ds.take_all()
+    with pytest.raises(httpx.HTTPStatusError): ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(server['bodies']) == 1
     with sqlite3.connect(tmp_path / 'calls.sqlite') as db:
         key = db.execute('SELECT request_key FROM calls').fetchone()[0]
@@ -170,11 +171,13 @@ def test_http_error_is_durable_and_requires_explicit_recovery(server, tmp_path):
                                    reason='explicit retry', operation_id='test-retry')
     finally:
         journal.close()
-    assert len(ds.take_all()) == 1 and len(server['bodies']) == 2
+    assert len(ds.take_all(max_rows=1_000_000, max_bytes=1024**3)) == 1 and len(server['bodies']) == 2
 
 
 def test_adaptive_gate_bounds_fresh_requests_and_excludes_replay(server, tmp_path, monkeypatch):
     from demiflow.embeddings.runtime import EmbeddingActor
+    from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
+    from demiflow.execution.contracts.request_shares import RequestPolicyDeclaration, RequestResourceDeclaration
 
     server['delay'] = .06
     policy = dict(initial_concurrency=1, max_concurrency=3,
@@ -189,15 +192,23 @@ def test_adaptive_gate_bounds_fresh_requests_and_excludes_replay(server, tmp_pat
     monkeypatch.setattr(EmbeddingActor, 'astart', observe_start)
     # Bind the Dataset while entering the provider, then observe the actual
     # worker-owned gates. Existing Datasets retain their original executor.
-    with data.local_execution(worker_mode='thread'):
+    base = server['model'].base_url
+    execution = ExecutionConfig(worker_mode='thread', workers=1, partitions=1,
+        request_policies={'adaptive': RequestPolicyDeclaration(egresses=('direct',),
+            services=('replica',), adaptive=policy)},
+        request_resources={
+            'direct': RequestResourceDeclaration('egress', 'direct', egress_identity_kind='entry'),
+            'replica': RequestResourceDeclaration('replica', 'fixture', endpoint=base),
+            'target': RequestResourceDeclaration('target', 'fixture', origins=(base.removesuffix('/v1'),))})
+    with RunContext.start(tmp_path / 'run', execution=execution, limits={'max_requests': 9}):
         ds = node(server, tmp_path, [{'text': str(i)} for i in range(9)],
-                  batch_size=1, concurrency=3, queue_depth=1, request_policy=policy)
-        ds.take_all()
+                  batch_size=1, concurrency=3, queue_depth=1, request_policy='adaptive')
+        ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(started_gates) == 1
         gate = started_gates[0]
         assert 1 < server['peak'] <= 3 and gate.capacity == 3 and gate.admitted == 9
         assert gate.fresh_responses == 9 and len(server['bodies']) == 9
-        ds.take_all()
+        ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(started_gates) == 2 and started_gates[1] is not gate
         gate = started_gates[1]
         assert gate.admitted == 0 and gate.fresh_responses == 0
@@ -211,24 +222,24 @@ def test_caller_owned_adaptive_gate_is_not_silently_replaced(server, tmp_path):
     ds = node(server, tmp_path, [{'text': 'never sent'}], concurrency=3,
               request_gate=gate)
     with pytest.raises(DataflowError, match='declared policy'):
-        ds.take_all()
+        ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert server['bodies'] == [] and gate.admitted == 0
     assert not (tmp_path / 'calls.sqlite').exists()
 
 
 def test_duplicate_concurrent_batches_singleflight(server, tmp_path):
     server['delay'] = .05
-    result = node(server, tmp_path, [{'text': 'same'}] * 6, batch_size=1, concurrency=3).take_all()
+    result = node(server, tmp_path, [{'text': 'same'}] * 6, batch_size=1, concurrency=3).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(result) == 6 and len(server['bodies']) == 1
 
 
 def test_readonly_miss_and_empty_inputs_never_dispatch(server, tmp_path):
-    node(server, tmp_path, [{'text': 'stored'}]).take_all()
+    node(server, tmp_path, [{'text': 'stored'}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     ds = data.from_items([{'text': 'absent'}]).map_embeddings(model=server['model'],
         inputs={'text': 'text'}, options={'sqlite_journal': {'path': str(tmp_path / 'calls.sqlite'), 'read_only': True}})
-    with pytest.raises(LookupError, match='read-only'): ds.take_all()
-    assert node(server, tmp_path, []).take_all() == []
-    result = node(server, tmp_path, [{'text': ''}]).take_all()
+    with pytest.raises(LookupError, match='read-only'): ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
+    assert node(server, tmp_path, []).take_all(max_rows=1_000_000, max_bytes=1024**3) == []
+    result = node(server, tmp_path, [{'text': ''}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result[0]['embedding'] is None and result[0]['error']
     assert len(server['bodies']) == 1
 
@@ -236,11 +247,11 @@ def test_readonly_miss_and_empty_inputs_never_dispatch(server, tmp_path):
 def test_cached_requests_need_no_credentials_and_missing_key_is_not_reserved(server, tmp_path, monkeypatch):
     model = replace(server['model'], api_key_env='TEST_EMBEDDING_KEY')
     monkeypatch.setenv('TEST_EMBEDDING_KEY', 'fixture-key')
-    node(server, tmp_path, [{'text': 'stored'}], model=model).take_all()
+    node(server, tmp_path, [{'text': 'stored'}], model=model).take_all(max_rows=1_000_000, max_bytes=1024**3)
     monkeypatch.delenv('TEST_EMBEDDING_KEY')
-    assert node(server, tmp_path, [{'text': 'stored'}], model=model).take_all()[0]['call']['reused']
+    assert node(server, tmp_path, [{'text': 'stored'}], model=model).take_all(max_rows=1_000_000, max_bytes=1024**3)[0]['call']['reused']
     with pytest.raises(ValueError, match='API key'):
-        node(server, tmp_path, [{'text': 'fresh'}], model=model).take_all()
+        node(server, tmp_path, [{'text': 'fresh'}], model=model).take_all(max_rows=1_000_000, max_bytes=1024**3)
     with sqlite3.connect(tmp_path / 'calls.sqlite') as db:
         assert db.execute('SELECT count(*) FROM calls').fetchone()[0] == 1
 
@@ -249,13 +260,13 @@ def test_service_cleanup_and_cached_only_no_start(server, tmp_path, monkeypatch,
     from runtime_v3_managed_http_scenarios import managed_fixture, assert_reaped
     fixture = managed_fixture(tmp_path, monkeypatch, request=request)
     ds = node(fixture, tmp_path, [{'text': 'a'}], service=fixture['service'])
-    first = ds.take_all()
+    first = ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(first) == 1 and not first[0]['call']['reused']
     assert_reaped(fixture)
     # A miss would now fail to launch. The replay must use the original cache
     # without even opening the service command or acquiring its port.
     fixture['script'].unlink()
-    replay = ds.take_all()
+    replay = ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert replay[0]['call']['reused'] and replay[0]['embedding'] == first[0]['embedding']
     assert_reaped(fixture)
 
@@ -264,10 +275,10 @@ def test_real_managed_process_is_reaped_and_replay_does_not_spawn(tmp_path, monk
     from runtime_v3_managed_http_scenarios import managed_fixture, assert_reaped
     fixture = managed_fixture(tmp_path, monkeypatch, request=request)
     ds = node(fixture, tmp_path, [{'text': 'a'}], service=fixture['service'])
-    assert len(ds.take_all()) == 1
+    assert len(ds.take_all(max_rows=1_000_000, max_bytes=1024**3)) == 1
     rows = assert_reaped(fixture)
     assert any(row['event'] == 'terminate' for row in rows)
-    assert ds.take_all()[0]['call']['reused']
+    assert ds.take_all(max_rows=1_000_000, max_bytes=1024**3)[0]['call']['reused']
     assert_reaped(fixture)
 
 
@@ -289,9 +300,9 @@ def test_budget_and_blocking_io_stay_bounded(server, tmp_path, monkeypatch):
             with lock: state['active'] -= 1
     monkeypatch.setattr(runtime, 'prepare', slow_prepare)
     with pytest.raises(PromptBudgetExceededError):
-        with data.local_execution(worker_mode='thread'):
+        with _local_execution(worker_mode='thread'):
             ds = node(server, tmp_path, batch_size=1, concurrency=4, max_requests=2)
-            ds.take_all()
+            ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(server['bodies']) <= 2 and 0 < state['peak'] <= 2
     assert state['threads']
     assert all(name.startswith('demiflow-embeddings') for name in state['threads'])
@@ -316,7 +327,7 @@ def test_cooperative_stop_drains_only_admitted_calls(server, tmp_path, monkeypat
     server['on_request'] = stop_after_two
     ds = node(server, tmp_path, batch_size=1, concurrency=2, queue_depth=1, prefetch_batches=prefetch)
     with pytest.raises(ServiceStopped, match='operator_stop_file'):
-        ds.run_stream(stop_file=stop)
+        ds.run(stop_file=stop)
     assert len(server['bodies']) == 2
     with sqlite3.connect(tmp_path / 'calls.sqlite') as db:
         assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0] == 2
@@ -348,11 +359,10 @@ def test_original_transport_preserves_bytes_and_normalized_pixels(tmp_path, form
         **({'icc_profile': profile} if profile else {}))
     raw = image.read_bytes()
     ref = dict(uri=image.as_uri(), sha256=hashlib.sha256(raw).hexdigest())
-    timings = {}
-    optimized, _ = image_content(ref, runtime_options(None), transport='original_if_compatible', timings=timings)
+    optimized, _ = image_content(ref, runtime_options(None), transport='original_if_compatible')
     legacy, _ = image_content(ref, runtime_options(None))
     direct = base64.b64decode(optimized['image_url']['url'].split(',')[1])
-    assert direct == raw and timings['original_images'] == 1
+    assert direct == raw
     with Image.open(io.BytesIO(direct)) as a, Image.open(io.BytesIO(
             base64.b64decode(legacy['image_url']['url'].split(',')[1]))) as b:
         assert a.size == b.size and a.convert('RGB').tobytes() == b.tobytes()
@@ -376,11 +386,9 @@ def test_original_transport_falls_back_without_changing_pixels(tmp_path, kind):
     pic.close()
     raw = image.read_bytes()
     ref = dict(uri=image.as_uri(), sha256=hashlib.sha256(raw).hexdigest())
-    timings = {}
     optimized, _ = image_content(ref, runtime_options({'png_compress_level': 1}),
-                                 transport='original_if_compatible', timings=timings)
+                                 transport='original_if_compatible')
     legacy, _ = image_content(ref, runtime_options(None))
-    assert timings['png_images'] == 1
     with Image.open(io.BytesIO(base64.b64decode(optimized['image_url']['url'].split(',')[1]))) as a, \
          Image.open(io.BytesIO(base64.b64decode(legacy['image_url']['url'].split(',')[1]))) as b:
         assert a.mode == 'RGB' and a.size == b.size and a.tobytes() == b.tobytes()
@@ -411,16 +419,14 @@ def test_png_fallback_omits_oversized_profile_without_changing_rgb(tmp_path):
     Image.new('CMYK', (31, 17), (12, 65, 103, 17)).save(path,
         icc_profile=b'x' * (PngImagePlugin.MAX_TEXT_CHUNK + 1))
     raw = path.read_bytes()
-    timings = {}
     content, _ = image_content({'uri': path.as_uri(), 'sha256': hashlib.sha256(raw).hexdigest()},
-        runtime_options(None), transport='original_if_compatible', timings=timings)
+        runtime_options(None), transport='original_if_compatible')
     with Image.open(path) as original, Image.open(io.BytesIO(
             base64.b64decode(content['image_url']['url'].split(',')[1]))) as normalized:
         normalized.load()
         assert normalized.mode == 'RGB'
         assert normalized.tobytes() == ImageOps.exif_transpose(original).convert('RGB').tobytes()
         assert 'icc_profile' not in normalized.info
-    assert timings['oversized_png_profiles_omitted'] == 1
 
 
 def test_monochrome_transparency_fallback_is_valid_rgb(tmp_path):
@@ -447,17 +453,15 @@ def test_invalid_exif_preserves_stored_pixels_and_does_not_pass_bad_metadata(tmp
     Image.new('RGB', (31, 17), (81, 36, 199)).save(path,
         exif=b'Exif\x00\x00not-tiff-at-all', **({'dpi': dpi} if dpi else {}))
     raw = path.read_bytes()
-    timings = {}
     content, _ = image_content({'uri': path.as_uri(), 'sha256': hashlib.sha256(raw).hexdigest()},
-        runtime_options(None), transport='original_if_compatible', timings=timings)
+        runtime_options(None), transport='original_if_compatible')
     with Image.open(path) as original, Image.open(io.BytesIO(
             base64.b64decode(content['image_url']['url'].split(',')[1]))) as normalized:
         assert normalized.tobytes() == original.convert('RGB').tobytes()
         assert not normalized.getexif()
-    assert timings['invalid_exif_omitted'] == 1
 
 
-def test_prefetch_overlaps_cpu_http_and_profiles_without_exceeding_request_limit(server, tmp_path, monkeypatch):
+def test_prefetch_overlaps_cpu_http_without_diagnostic_report_or_exceeding_request_limit(server, tmp_path, monkeypatch):
     from demiflow.embeddings import runtime
     original = runtime.prepare
     http_started, second_prepared = threading.Event(), threading.Event()
@@ -485,17 +489,15 @@ def test_prefetch_overlaps_cpu_http_and_profiles_without_exceeding_request_limit
     profile = tmp_path / 'profile.json'
     # Bind creation as well as execution to this actual thread worker so the
     # preparation and HTTP observers see the same in-memory events.
-    with data.local_execution(worker_mode='thread'):
+    with _local_execution(worker_mode='thread'):
         ds = data.from_items([{'text': 'first'}, {'text': 'second'}, {'text': 'third'}]).map_embeddings(
             model=server['model'], inputs={'text': 'text'}, batch_size=1, concurrency=1,
             prefetch_batches=1, call_output='call', options={'prepare_workers': 1, 'io_workers': 1,
-                'profile_path': str(profile), 'sqlite_journal': {'path': str(tmp_path / 'calls.sqlite')}})
-        rows = ds.take_all()
+                'sqlite_journal': {'path': str(tmp_path / 'calls.sqlite')}})
+        rows = ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert overlaps == [True] and server['peak'] == 1 and len(rows) == 3
-    assert all(row['call']['timings']['prepare_s'] >= 0 for row in rows)
-    report = json.loads(profile.read_text())
-    assert report['profiled_batches'] == 3 and report['call_records'] == 3
-    assert report['phases']['journal_s']['total'] > 0
+    assert all('timings' not in row['call'] for row in rows)
+    assert not profile.exists()
     # The action closed every actor that ran, and closing released its pools.
     assert closed and all(closed)
 
@@ -523,13 +525,13 @@ def test_single_serialization_keeps_exact_http_bytes_and_journal_key(server, for
     assert request.request_key == RequestRecord(request).request_key
 
 
-def test_profile_write_failure_still_closes_owned_resources(server, tmp_path):
-    path = tmp_path / 'directory'; path.mkdir()
-    ds = data.from_items([{'text': 'a'}]).map_embeddings(model=server['model'], inputs={'text': 'text'},
-        options={'profile_path': str(path)})
-    with pytest.raises(ExceptionGroup): ds.materialize()
-    actor = ds._stages[-1]
-    assert actor._pool is actor._prepare_pool is actor._response_pool is actor._client is None and not actor._started
+def test_retired_profile_path_rejects_at_declaration_before_requests_or_files(server, tmp_path):
+    path = tmp_path / 'profile.json'
+    before = len(server['bodies'])
+    with pytest.raises(ValueError, match='profile_path.*RunContext.*diagnostics'):
+        data.from_items([{'text': 'a'}]).map_embeddings(model=server['model'], inputs={'text': 'text'},
+            options={'profile_path': str(path)})
+    assert not path.exists() and len(server['bodies']) == before
 
 
 @pytest.mark.asyncio
@@ -565,7 +567,7 @@ def test_byte_packing_large_singleton_errors_and_exact_replay(server, tmp_path):
     def plan(concurrency):
         return data.from_items(rows).map_embeddings(model=server['model'], inputs={'text':'text'},
             batch_size=7, concurrency=concurrency, call_output='call', error_output='error', options=options)
-    first = plan(1).take_all()
+    first = plan(1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(r['id'] for r in first) == list(range(7))
     assert sum(r['error'] is not None for r in first) == 2
     assert [len(b['input']) for b in server['bodies']] == [2, 1, 2]
@@ -577,7 +579,7 @@ def test_byte_packing_large_singleton_errors_and_exact_replay(server, tmp_path):
             assert row['call']['response_ref'].get('attempt', 1) == 1
     # Replay the same batching declaration. Changing worker count changes which
     # inputs share a request and therefore cannot promise the same cache hits.
-    second = plan(1).take_all()
+    second = plan(1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(server['bodies']) == 3
     assert all(r['call']['reused'] for r in second if not r['error'])
     assert {r['id']:r['embedding'] for r in second} == {r['id']:r['embedding'] for r in first}
@@ -597,10 +599,10 @@ def test_byte_packing_decodes_each_image_once_and_preserves_pixels(server, tmp_p
         Image.effect_noise((size,size),100).convert('RGB').save(path)
         rows.append({'id':i, 'image':{'uri':path.as_uri(),'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}})
     model=replace(server['model'], input_format='chat', image_transport='original_if_compatible')
-    with data.local_execution(worker_mode='thread'):
+    with _local_execution(worker_mode='thread'):
         result=data.from_items(rows).map_embeddings(model=model, inputs={'image':'image'},
             batch_size=5, call_output='call', error_output='error',
-            options={'batch_request_bytes':8000,'max_request_bytes':128*1024}).materialize().take_all()
+            options={'batch_request_bytes':8000,'max_request_bytes':128*1024}).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(result)==len(seen)==5 and all(r['error'] is None for r in result)
     payloads=[base64.b64decode(m[0]['content'][0]['image_url']['url'].split(',')[1])
               for b in server['bodies'] for m in b['messages']]
@@ -637,7 +639,7 @@ def test_split_failure_replays_committed_groups_without_dispatching_tail(server,
             'sqlite_journal':{'path':str(tmp_path/'split_failure.sqlite')}})
     for _ in range(2):
         with pytest.raises(EmbeddingProtocolError):
-            ds.take_all()
+            ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(server['bodies']) == 2
     with sqlite3.connect(tmp_path/'split_failure.sqlite') as db:
         assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0] == 2
@@ -660,7 +662,7 @@ def test_fast_image_serialization_preserves_exact_canonical_request(tmp_path, tr
     assert request.request_key==request_key(dict(request))
 
 
-def test_history_audit_can_be_skipped_without_losing_action_metrics(server, tmp_path, monkeypatch):
+def test_history_audit_is_not_needed_for_explicit_call_output_or_result_reuse(server, tmp_path, monkeypatch):
     from demiflow.operator_llm import call_ref
     def forbidden(path):
         raise AssertionError('Must not scan historical response bodies at action drain')
@@ -668,12 +670,10 @@ def test_history_audit_can_be_skipped_without_losing_action_metrics(server, tmp_
     ds=data.from_items([{'text':'one'},{'text':'two'}]).map_embeddings(
         model=server['model'],inputs={'text':'text'},batch_size=1,call_output='call',
         options={'collect_journal_totals':False,'sqlite_journal':{'path':str(tmp_path/'history.sqlite')}})
-    for reused in [0,2]:
-        stats=ds.run_stream();metrics=stats.metrics
-        model=next(iter(metrics['models'].values()))
-        assert model['call_records']==2 and model['reused']==reused
-        assert metrics['native_journal_totals']=={}
-        assert metrics['native_journal_totals_skipped'][0]['reason']=='collect_journal_totals=False'
+    for reused in (False, True):
+        rows = ds.take_all(max_rows=2, max_bytes=65536)
+        assert len(rows) == 2 and all(row['embedding'] for row in rows)
+        assert all(row['call']['reused'] is reused for row in rows)
     assert len(server['bodies'])==2
 
 
@@ -686,7 +686,7 @@ def test_compressible_images_pack_by_decoded_pixels_not_encoded_bytes(server, tm
     ds=data.from_items(rows).map_embeddings(model=model,inputs={'image':'image'},batch_size=4,
         call_output='call',error_output='error',options={'batch_request_bytes':32*1024,
         'batch_decode_pixels':9000,'max_decode_pixels':20000})
-    out=ds.materialize().take_all()
+    out=ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [len(b['messages']) for b in server['bodies']]==[2,1,1]
     assert sorted(r['id'] for r in out)==[0,1,2,3] and all(r['error'] is None for r in out)
     assert [r['call']['image_pixels'] for r in out]==[4096,4096,16384,4096]

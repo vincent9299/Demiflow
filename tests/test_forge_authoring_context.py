@@ -240,24 +240,24 @@ def test_sdk_topic_dynamically_discovers_flow_apis_and_expands_project_used_symb
     empty_proj.mkdir()
     empty_ctx = build_context(empty_proj, topic='sdk', reference=reference)
     data_syms = empty_ctx['sdk']['symbol_index']['demiflow.data']
-    assert 'ModelSelection.predict' in data_syms
+    assert 'Dataset.map_batches' in data_syms
     assert 'FitRef.select' in data_syms
+    assert 'read_queue' not in data_syms and 'ModelSelection.predict' not in data_syms
     assert not any(s.startswith('MaterializedDataset.') for s in data_syms)
 
     summaries = {row['id']: row for row in empty_ctx['sdk'].get('flow_api_summaries', ())}
     for expected in (
         'demiflow.data:Dataset.fit',
         'demiflow.data:TrainingRecipe',
-        'demiflow.data:ModelSelection.predict',
+        'demiflow.data:Dataset.map_batches',
         'demiflow.data:Dataset.map_embeddings',
-        'demiflow.data:read_queue',
     ):
         assert expected in summaries
         assert summaries[expected]['summary']
     assert not any('MaterializedDataset.' in sid for sid in summaries)
     empty_text = render_context(empty_ctx)
     assert '其余实时发现的原生流程 API 速览' in empty_text
-    assert 'demiflow.data:ModelSelection.predict' in empty_text
+    assert 'demiflow.data:Dataset.map_batches' in empty_text
     # Table-of-contents summary must precede long full API bodies so head-N reads see all native flow APIs.
     assert empty_text.index('其余实时发现的原生流程 API 速览') < empty_text.index('## 当前版本 DemiFlow 原生 API')
 
@@ -270,13 +270,13 @@ def test_sdk_topic_dynamically_discovers_flow_apis_and_expands_project_used_symb
         'def run(ds):\n'
         '    recipe = data.TrainingRecipe\n'
         '    pred = data.PredictorSpec\n'
-        '    return ds.fit(recipe=recipe).select(steps=(1,)).predict(on=ds)\n',
+        '    return ds.map_batches(ds.fit(recipe=recipe).select(steps=(1,)))\n',
         encoding='utf-8',
     )
     (proj / 'flows/embed.py').write_text(
-        'from demiflow.data import read_queue\n'
+        'from demiflow.data import read_lance\n'
         'def run():\n'
-        '    return read_queue().map_embeddings()\n',
+        '    return read_lance().map_embeddings()\n',
         encoding='utf-8',
     )
     (proj / 'flows/secret.py').write_text(
@@ -290,8 +290,8 @@ def test_sdk_topic_dynamically_discovers_flow_apis_and_expands_project_used_symb
         'demiflow.data:PredictorSpec',
         'demiflow.data:Dataset.fit',
         'demiflow.data:FitRef.select',
-        'demiflow.data:ModelSelection.predict',
-        'demiflow.data:read_queue',
+        'demiflow.data:Dataset.map_batches',
+        'demiflow.data:read_lance',
         'demiflow.data:Dataset.map_embeddings',
     ):
         assert expected in expanded
@@ -345,24 +345,24 @@ def test_multi_symbol_and_related_callback_contracts_reflection(tmp_path, refere
     from typing import Protocol
 
     # 1. Multi-symbol select_apis and build_context (comma-separated, list, unqualified names).
-    rows_csv = select_apis(reference, api='Dataset.fit, ModelSelection.predict')
-    assert [r['id'] for r in rows_csv] == ['demiflow.data:Dataset.fit', 'demiflow.data:ModelSelection.predict']
+    rows_csv = select_apis(reference, api='Dataset.fit, Dataset.map_batches')
+    assert [r['id'] for r in rows_csv] == ['demiflow.data:Dataset.fit', 'demiflow.data:Dataset.map_batches']
 
     rows_list = select_apis(
         reference,
-        apis=['Dataset.reduce_by_key', 'Dataset.map_prompt_async'],
+        apis=['Dataset.reduce_by_key', 'Dataset.map_prompt'],
         maximum=28 * 1024,
     )
-    assert [r['id'] for r in rows_list] == ['demiflow.data:Dataset.reduce_by_key', 'demiflow.data:Dataset.map_prompt_async']
+    assert [r['id'] for r in rows_list] == ['demiflow.data:Dataset.reduce_by_key', 'demiflow.data:Dataset.map_prompt']
 
     ctx_multi = build_context(
         tmp_path,
-        apis=['Dataset.fit', 'ModelSelection.predict'],
+        apis=['Dataset.fit', 'Dataset.map_batches'],
         reference=reference,
     )
     assert [r['id'] for r in ctx_multi['sdk']['apis']] == [
         'demiflow.data:Dataset.fit',
-        'demiflow.data:ModelSelection.predict',
+        'demiflow.data:Dataset.map_batches',
     ]
     multi_md = render_context(ctx_multi)
     assert '关联公开契约：' in multi_md
@@ -377,9 +377,9 @@ def test_multi_symbol_and_related_callback_contracts_reflection(tmp_path, refere
     for query, expected_contract in (
         ('Dataset.fit', 'demiflow.data:TrainingRecipe'),
         ('demiflow.data:Dataset.fit', 'demiflow.data:PredictorSpec'),
-        ('ModelSelection.predict', 'demiflow.data:PredictorSpec'),
+        ('Dataset.map_batches', 'demiflow.data:PredictorSpec'),
         ('Dataset.reduce_by_key', 'callable_port:reducer'),
-        ('Dataset.map_prompt_async', 'demiflow.operator_llm:PromptPack'),
+        ('Dataset.map_prompt', 'demiflow.operator_llm:PromptPack'),
     ):
         single = select_apis(reference, api=query)
         assert len(single) == 1

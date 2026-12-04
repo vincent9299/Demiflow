@@ -32,7 +32,7 @@ import sqlite3
 import stat
 import time
 
-from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES, RecoveryContractError
+from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES, RecoveryContractError, identifier
 from demiflow.execution.contracts.recovery_contract import document as _checked_document
 from demiflow.execution.journal.run_journal import OBSERVATION_COUNT, _node_document, _node_key
 
@@ -51,6 +51,23 @@ _SUMMARY_FIELDS = ('state', 'rows_input', 'rows_output', 'calls', 'errors', 'ela
                    'timing_scope')
 _SUMMARY_SCOPE = ('plan_id', 'dag_id', 'plan_revision', 'occurrence_id')
 _PAGE_SCOPE = ('plan_id', 'dag_id', 'plan_revision')
+
+# Preparation may create these original schemas before it has executable work.
+# Every nonempty execution/ownership table prevents reclaiming that directory.
+_PREPARATION_EMPTY_TABLES = frozenset({
+    'stages', 'activities', 'resets', 'completion', 'action_events', 'node_observations',
+    'runtime_identity', 'runtime_owner', 'runtime_actions', 'runtime_effects',
+    'runtime_dataflow_recovery', 'runtime_dataflow_staging', 'runtime_dataflow_objects',
+    'runtime_dataflow_gc_protocol', 'runtime_dataflow_gc', 'runtime_dataflow_settlements',
+    'runtime_artifacts', 'runtime_object_roots', 'runtime_sources', 'runtime_commits',
+    'runtime_receipts', 'runtime_budgets', 'runtime_reservations', 'artifact_owner',
+    'runtime_artifact_closures', 'runtime_artifact_closure_members', 'runtime_artifact_scopes',
+    'runtime_artifact_scope_producers', 'runtime_artifact_scope_members',
+    'runtime_artifact_scope_roots', 'forge_action_reservations', 'control_events',
+})
+_PREPARATION_TABLES = _PREPARATION_EMPTY_TABLES | {
+    'manifest', 'execution_state', 'attempts', 'runtime_summary',
+    'runtime_storage', 'runtime_reservation_count'}
 
 
 # A control document is stored as TEXT. Casting to BLOB makes substr count bytes, so the
@@ -85,6 +102,11 @@ def _check_attempt(attempt):
         raise RunReadError('Invalid attempt', code='invalid_request')
 
 
+def _check_integer(value, minimum, maximum, name):
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise RunReadError('Invalid ' + name, code='invalid_request')
+
+
 def open_journal(directory, *, timeout=1.0, max_bytes=JOURNAL_BYTES, cached_statements=None):
     """Open ``<directory>/run.sqlite`` read-only under the host read policy.
 
@@ -113,7 +135,7 @@ def open_journal(directory, *, timeout=1.0, max_bytes=JOURNAL_BYTES, cached_stat
 
 
 @contextmanager
-def read_run(directory, *, timeout=1.0, deadline=None, transaction=True):
+def read_run(directory, *, timeout=1.0, deadline=None, transaction=True, cached_statements=None):
     """One short read transaction over a journal, as a :class:`RunReader`.
 
     ``deadline`` (``time.monotonic()`` value) interrupts a long statement.
@@ -125,7 +147,7 @@ def read_run(directory, *, timeout=1.0, deadline=None, transaction=True):
         identity = path.stat(follow_symlinks=False)
     except OSError as exc:
         raise RunReadError('Run journal unavailable') from exc
-    with closing(open_journal(directory, timeout=timeout)) as db:
+    with closing(open_journal(directory, timeout=timeout, cached_statements=cached_statements)) as db:
         opened = path.stat(follow_symlinks=False)
         if (opened.st_dev, opened.st_ino) != (identity.st_dev, identity.st_ino):
             raise RunReadError('Run journal identity changed while opening')
@@ -158,7 +180,10 @@ def read_run_call_evidence(directory, run_id, reference, *, deadline=None):
     with read_run(root, deadline=cutoff if deadline is None else min(deadline, cutoff)) as reader:
         if reader.manifest_identity()['run_id'] != run_id:
             raise RunReadError('Evidence belongs to a different run', code='invalid_request')
-        return ref.stored_document(reader.db, max_bytes=1024**2)
+        from .request_history import HistoryPosition
+        from .request_history_read import read_attempt_component
+        return json.loads(read_attempt_component(reader.db,
+            HistoryPosition(ref.journal_path, ref.request_id, ref.attempt), ref.kind, max_bytes=1024**2))
 
 
 def fit_table_prefix(attempt, action_id):
@@ -175,6 +200,14 @@ class RunReader:
 
     def __init__(self, db):
         self.db = db
+
+    def iter_execution_commits(self, action_id, *, through_sequence=None):
+        """One decoded original commit at a time in this caller-owned snapshot."""
+        from contextlib import nullcontext
+        from .commit_pages import iter_execution_commits
+        return iter_execution_commits(action_id, through_sequence=through_sequence,
+            connection=lambda: nullcontext(self.db),
+            read_commit=lambda commit_id: _ReadonlyJournal._commit(self.db, commit_id), error=RunReadError)
 
     def fit_routes(self):
         """Original producer routes for an authorized stopped-run control operation."""
@@ -362,6 +395,7 @@ class RunReader:
 
     # -- shape -------------------------------------------------------------
     def tables(self, limit=33):
+        _check_integer(limit, 1, len(_PREPARATION_TABLES) + 1, 'table limit')
         return {row[0] for row in self.db.execute(
             "SELECT name FROM sqlite_master WHERE type='table' LIMIT ?", (limit,))}
 
@@ -400,17 +434,22 @@ class RunReader:
         if not size or size[0] > _MANIFEST_BYTES:
             raise RunReadError('Run manifest exceeds native budget', code='resource_limit')
         row = self.db.execute(
-            "SELECT json_extract(document,'$.root'),json_extract(document,'$.run_id'),"
+            "SELECT json_type(document,'$.root'),substr(CAST(json_extract(document,'$.root') AS BLOB),1,4097),"
+            "json_type(document,'$.run_id'),substr(CAST(json_extract(document,'$.run_id') AS BLOB),1,65),"
             "json_type(document,'$.digest'),substr(CAST(json_extract(document,'$.digest') AS BLOB),1,65),"
             "json_type(document,'$.format'),substr(CAST(json_extract(document,'$.format') AS BLOB),1,65) "
             'FROM manifest LIMIT 1').fetchone()
 
-        def text(kind, raw):
-            if kind != 'text' or not isinstance(raw, bytes) or len(raw) > 64:
+        def text(kind, raw, maximum=64):
+            if kind != 'text' or not isinstance(raw, bytes) or len(raw) > maximum:
                 return None
             return raw.decode('utf-8', 'replace')
 
-        return dict(root=row[0], run_id=row[1], digest=text(row[2], row[3]), format=text(row[4], row[5]))
+        root, run_id = text(row[0], row[1], 4096), text(row[2], row[3])
+        if ((root is None and row[0] not in (None, 'null'))
+                or (run_id is None and row[2] not in (None, 'null'))):
+            raise RunReadError('Invalid or oversized run identity')
+        return dict(root=root, run_id=run_id, digest=text(row[4], row[5]), format=text(row[6], row[7]))
 
     def state(self, attempt=None):
         """``(state document, current attempt)``; a historical attempt reads ``attempts``."""
@@ -504,9 +543,12 @@ class RunReader:
 
     @staticmethod
     def _selection(attempt, node_id, action_id):
+        _check_integer(attempt, 1, 32, 'attempt')
         clauses, values = ['attempt=?'], [attempt]
         for key, value in (('node_id', node_id), ('action_id', action_id)):
             if value is not None:
+                if type(value) is not str or not 1 <= len(value) <= 64:
+                    raise RunReadError('Invalid ' + key, code='invalid_request')
                 clauses.append(key + '=?')
                 values.append(value)
         return clauses, values
@@ -532,7 +574,14 @@ class RunReader:
         Ask for one more than a page holds to learn whether more rows exist.
         """
         clauses, values = self._selection(attempt, node_id, action_id)
+        _check_integer(limit, 1, OBSERVATION_COUNT + 1, 'observation limit')
         if after is not None:
+            if type(after) not in (tuple, list) or len(after) != 3:
+                raise RunReadError('Invalid observation position', code='invalid_request')
+            try:
+                _node_key(*after)
+            except ValueError as exc:
+                raise RunReadError('Invalid observation position', code='invalid_request') from exc
             clauses.append('(action_id,node_id,occurrence)>(?,?,?)')
             values.extend(after)
         sql = ('SELECT action_id,node_id,occurrence,sequence,length(CAST(document AS BLOB)),'
@@ -540,6 +589,7 @@ class RunReader:
                ' AND '.join(clauses) + ' ORDER BY action_id,node_id,occurrence LIMIT ?')
         values.append(limit)
         for action, node, occurrence, sequence, length, raw in self.db.execute(sql, values):
+            _node_key(action, node, occurrence)
             if raw is None or length > _OBSERVATION_RECORD_BYTES:
                 raise RunReadError('Observation exceeds native record budget', code='resource_limit')
             document = json.loads(raw)
@@ -550,6 +600,8 @@ class RunReader:
 
     def observation_summaries(self, attempt, limit=65):
         """Scalar projection of observations, non-terminal first; no full documents."""
+        _check_integer(attempt, 1, 32, 'attempt')
+        _check_integer(limit, 1, 65, 'summary limit')
         query = 'SELECT action_id,node_id,occurrence,' + ','.join(
             "json_extract(document,'$." + key + "')" for key in _SUMMARY_FIELDS + _SUMMARY_SCOPE)
         query += ' FROM node_observations WHERE attempt=? ORDER BY terminal,action_id,node_id,occurrence LIMIT ?'
@@ -578,13 +630,16 @@ class RunReader:
                  ','.join('?' * len(_OUTPUT_KINDS)) + ') ORDER BY attempt DESC,sequence DESC LIMIT 256')
         candidates = {}
         for found, kind, status, reference in self.db.execute(query, (attempt, action_id, *_OUTPUT_KINDS)):
-            candidates.setdefault(found, {})[kind] = (status, reference)
+            facts = candidates.setdefault(found, {})
+            if kind in facts:
+                raise RunReadError('Ambiguous action history')
+            facts[kind] = (status, reference)
         return candidates
 
     def _modern_events(self):
         return 'attempt' in {row[1] for row in self.db.execute('PRAGMA table_info(action_events)')}
 
-    def _events(self, *, attempt=None, action_id=None, kinds=None, through=False):
+    def _events(self, *, attempt=None, action_id=None, action_ids=None, kinds=None, through=False):
         clauses, args = [], []
         modern = self._modern_events()
         if modern and attempt is not None:
@@ -592,6 +647,9 @@ class RunReader:
             args.append(attempt)
         if action_id is not None:
             clauses.append('action_id=?'); args.append(action_id)
+        if action_ids is not None:
+            clauses.append('action_id IN (' + ','.join('?' for _ in action_ids) + ')')
+            args.extend(action_ids)
         if kinds:
             clauses.append('kind IN (' + ','.join('?' for _ in kinds) + ')'); args.extend(kinds)
         where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
@@ -621,11 +679,11 @@ class RunReader:
             candidates.setdefault(event['attempt'], {})[event['kind']] = event['value']
         current = candidates.get(selected_attempt, {})
         selected, retained = current, None
-        if not any(k in current for k in ('receipt', 'recovered', 'stage_commit', 'stage_recovered')):
+        if not any(k in current for k in ('receipt', 'recovered', 'stage_commit', 'stage_recovered')) and not (current.get('result') or {}).get('write_fact'):
             for a in sorted(candidates, reverse=True):
                 old = candidates[a]
                 receipt = old.get('recovered') or old.get('receipt')
-                if a < selected_attempt and (old.get('stage_recovered') or old.get('stage_commit') or receipt and receipt.get('status') == 'committed'):
+                if a < selected_attempt and (old.get('stage_recovered') or old.get('stage_commit') or receipt and receipt.get('status') == 'committed' or (old.get('result') or {}).get('write_fact')):
                     selected, retained = old, a
                     break
         return current, selected, retained
@@ -665,6 +723,65 @@ class RunReader:
         result = selected.get('recovered_result') or selected.get('result')
         if result is not None and (type(result) is not dict or type(result.get('ref')) is not dict):
             raise RunReadError('Invalid recorded result reference')
+        if result is not None and result.get('write_fact') is not None:
+            pointer = result['write_fact']
+            if type(pointer) is not dict or set(pointer) != {'parent_action_id', 'occurrence_id', 'scope_id', 'commit_id', 'ordinal'}:
+                raise RunReadError('Invalid original graph-write result pointer')
+            from demiflow.execution.contracts.recovery_contract import identifier
+            try:
+                for field in ('parent_action_id', 'occurrence_id', 'scope_id', 'commit_id'):
+                    identifier(pointer[field])
+            except RecoveryContractError as exc:
+                raise RunReadError('Invalid original graph-write result identity') from exc
+            if type(pointer['ordinal']) is not int or not 0 <= pointer['ordinal'] < 2**63:
+                raise RunReadError('Invalid original graph-write result ordinal')
+            occurrence = pointer['occurrence_id']
+            if occurrence != action_id:
+                # A v3 report permission is not a compiled occurrence. Only
+                # the original, immutable target grant may bind those names;
+                # never infer this from a URI, a result pointer or existence.
+                binding = self.db.execute('SELECT substr(CAST(document AS BLOB),1,?) '
+                    'FROM runtime_sources WHERE action_id=?',
+                    (MAX_DOCUMENT_BYTES + 1, pointer['parent_action_id'] + '-write-target-grants')).fetchone()
+                if binding is None or len(binding[0]) > MAX_DOCUMENT_BYTES:
+                    raise RunReadError('Graph-write report permission has no original target grant')
+                grants = _bounded_object(binding[0])
+                grant = grants.get(occurrence) if type(grants) is dict else None
+                output = grant.get('output') if type(grant) is dict else None
+                if (type(output) is not dict or output.get('permission_ref') != action_id
+                        or output.get('occurrence_id') != occurrence or output.get('node_id') != occurrence
+                        or output.get('parent_action_id') != pointer['parent_action_id']):
+                    raise RunReadError('Graph-write report permission differs from its original occurrence')
+            fact = _ReadonlyJournal._commit(self.db, pointer['commit_id'])
+            row = self.db.execute('SELECT parent_action_id,substr(CAST(declaration AS BLOB),1,65537) '
+                'FROM runtime_commit_scopes WHERE scope_id=?', (pointer['scope_id'],)).fetchone()
+            if row is None or row[0] != pointer['parent_action_id'] or len(row[1]) > 65536:
+                raise RunReadError('Graph-write result differs from its original parent')
+            scope = _bounded_object(row[1])
+            if (fact is None or fact['status'] != 'acked' or fact['action_id'] != pointer['scope_id']
+                    or scope is None or scope.get('schema') != 'demiflow.write.v1'
+                    or scope.get('node_id') != occurrence or type(scope.get('request')) is not dict
+                    or type(scope['request'].get('ordinal')) is not int
+                    or scope['request']['ordinal'] != pointer['ordinal']):
+                raise RunReadError('Graph-write result has no matching original ACK')
+            sinks = fact['intent'].get('sinks')
+            prepared = fact['prepared']
+            if (type(sinks) is not list or len(sinks) != 1 or type(sinks[0]) is not str
+                    or set(fact['receipts']) != set(sinks) or type(prepared) is not dict
+                    or type(prepared.get('sinks')) is not dict or set(prepared['sinks']) != set(sinks)):
+                raise RunReadError('Graph-write ACK lacks its original single sink preparation and receipt')
+            original = fact['receipts'][sinks[0]]
+            if (original.get('commit_id') != pointer['commit_id'] or original.get('sink_id') != sinks[0]
+                    or original.get('status') != 'committed'):
+                raise RunReadError('Graph-write receipt differs from its original ACK identity')
+            # Only 12 interprets native target/receipt grammars. These bounds
+            # are the readonly metadata ceiling, never a new execution quota.
+            from dataclasses import replace
+            from demiflow.execution.seal.sealed_plans import sealed_read_bounds
+            from demiflow.execution.outputs.write_history import write_history_summary
+            summary = write_history_summary(declaration=scope, receipt=original,
+                bounds=replace(sealed_read_bounds(), max_state_bytes=MAX_DOCUMENT_BYTES))
+            evidence = dict(kind='graph_write', attempt=retained or selected_attempt, **pointer, **summary)
         current_state = self.document('execution_state', _STATE_BYTES) or {}
         value = dict(action_id=action_id, attempt=selected_attempt, current_attempt=current_attempt,
                      revision=current_state.get('revision', 0), action_sequence=self.action_sequence(selected_attempt),
@@ -693,13 +810,13 @@ class RunReader:
         manifest = self.document('manifest', _MANIFEST_BYTES)
         state, current = self.state(attempt)
         selected = state.get('attempt', 1)
-        events = [] if detail == 'identity' else self._events(attempt=selected)
-        if action_ids is not None:
-            events = [e for e in events if e['action_id'] in action_ids]
+        events = [] if detail == 'identity' else self._events(attempt=selected, action_ids=action_ids)
         actions = {}
         for event in events:
             actions.setdefault(event['action_id'], {})[event['kind']] = event['value']
         completion, observations = None, []
+        observation_diagnostics = dict(availability='disabled', scope='selected_attempt',
+                                       attempt=selected, reason='not_requested')
         modern = self._modern_events()
         scope, args = (' WHERE attempt=?', (selected,)) if modern else ('', ())
         if detail == 'full':
@@ -709,12 +826,32 @@ class RunReader:
                     if len(row[0]) > MAX_DOCUMENT_BYTES:
                         raise RunReadError('Completion exceeds budget', code='resource_limit')
                     completion = _bounded_object(row[0], _object=False)
-            if self.has_table('node_observations'):
-                count, size = self.db.execute('SELECT count(*),coalesce(sum(length(CAST(document AS BLOB))),0) FROM node_observations' + scope, args).fetchone()
-                if count > OBSERVATION_COUNT or size > 8 * 1024**2:
-                    raise RunReadError('Node observation store exceeds budget', code='resource_limit')
-                observations = [dict(action_id=a, node_id=n, occurrence=o, **_bounded_object(raw.encode()))
-                                for a, n, o, raw in self.db.execute('SELECT action_id,node_id,occurrence,document FROM node_observations' + scope + ' ORDER BY action_id,node_id,occurrence', args)]
+            observation_diagnostics.update(availability='unavailable', reason='not_recorded')
+            try:
+                if self.has_table('node_observations'):
+                    node_scope, node_args = scope, args
+                    if action_ids is not None:
+                        node_scope += (' AND ' if scope else ' WHERE ') + 'action_id IN (' + ','.join('?' for _ in action_ids) + ')'
+                        node_args += tuple(action_ids)
+                    count, size = self.db.execute('SELECT count(*),coalesce(sum(length(CAST(document AS BLOB))),0) FROM node_observations' + node_scope, node_args).fetchone()
+                    if count > OBSERVATION_COUNT or size > 8 * 1024**2:
+                        raise RunReadError('Node observation store exceeds budget', code='resource_limit')
+                    for a, n, o, raw in self.db.execute('SELECT action_id,node_id,occurrence,' + _TEXT_BYTES +
+                            ' FROM node_observations' + node_scope + ' ORDER BY action_id,node_id,occurrence',
+                            (_OBSERVATION_RECORD_BYTES + 1, *node_args)):
+                        _node_key(a, n, o)
+                        if type(raw) is not bytes or len(raw) > _OBSERVATION_RECORD_BYTES:
+                            raise RunReadError('Node observation exceeds record budget')
+                        value = _bounded_object(raw)
+                        _node_document(value)
+                        observations.append(dict(value, action_id=a, node_id=n, occurrence=o))
+                    observation_diagnostics.update(availability='available' if observations else 'unavailable',
+                                                   reason=None if observations else 'not_recorded')
+            except (sqlite3.Error, ValueError, TypeError, RecoveryContractError):
+                # This annex is never an execution or recovery authority. A
+                # damaged optional row cannot hide the original reliable facts.
+                observations = []
+                observation_diagnostics.update(availability='unavailable', reason='invalid_history')
         outputs = {}
         if detail != 'identity':
             for spec in (manifest or {}).get('outputs', {}).values():
@@ -722,14 +859,128 @@ class RunReader:
                 if action_ids is None or aid in action_ids:
                     outputs[aid] = self.output_projection(selected, aid, diagnostics=True)
         return dict(manifest=manifest, state=state, completion=completion, observations=observations,
+                    observation_diagnostics=observation_diagnostics,
                     events=[{k:v for k,v in e.items() if k != 'attempt'} for e in events],
                     actions=actions, current_attempt=current, revision=(self.document('execution_state', _STATE_BYTES) or {}).get('revision', 0),
                     output_projections=outputs)
 
+    def native_report_facts(self, *, selected_attempt, current_attempt, detail, action_ids):
+        """Bounded original native facts in this transaction, never reconstructed history.
+
+        Native action and budget tables hold the latest run-wide state, not one
+        row per attempt. Historical reports must not relabel them as old facts.
+        At most 64 actions / 4 MiB and 256 budget entries are exposed; callers
+        can select particular action IDs when a report is truncated.
+        """
+        facts = dict(identity=None, availability='unavailable', scope='run_cumulative',
+                     actions=None, budgets=None, effects=None, truncated=False,
+                     next_action_after=None, next_effect_after=None,
+                     request_outcomes=dict(availability='unavailable', sent=None, completed=None, unknown=None,
+                         reason='ordinary_request_outcomes_not_recorded'))
+        if not self.has_table('runtime_identity'):
+            return facts
+        row = self.db.execute('SELECT ' + _TEXT_BYTES + ' FROM runtime_identity LIMIT 1',
+                              (MAX_DOCUMENT_BYTES + 1,)).fetchone()
+        if not row:
+            return facts
+        if type(row[0]) is not bytes or len(row[0]) > MAX_DOCUMENT_BYTES:
+            raise RunReadError('Native identity exceeds report budget', code='resource_limit')
+        original = _bounded_object(row[0])
+        facts['identity'] = {key: original.get(key) for key in ('run_id', 'format', 'stream_protocol', 'entry_identity')}
+        if detail == 'identity':
+            facts['availability'] = 'identity_only'
+            return facts
+        if selected_attempt != current_attempt:
+            facts['reason'] = 'historical_native_snapshot_not_recorded'
+            return facts
+        actions, size = {}, 0
+        if self.has_table('runtime_actions'):
+            fields = ('declaration', 'snapshot', 'result') if detail == 'full' else ('result',)
+            columns = ','.join('CASE WHEN typeof(' + name + ")='text' THEN substr(CAST(" + name +
+                               ' AS BLOB),1,1048577) WHEN ' + name + " IS NULL THEN NULL ELSE X'00' END" for name in fields)
+            where, args = '', ()
+            if action_ids is not None:
+                where = ' WHERE action_id IN (' + ','.join('?' for _ in action_ids) + ')'
+                args = tuple(action_ids)
+            rows = self.db.execute('SELECT action_id,' + columns + ' FROM runtime_actions' + where +
+                                   ' ORDER BY action_id LIMIT 65', args)
+            for aid, *raws in rows:
+                if type(aid) is not str or not 1 <= len(aid) <= 64:
+                    raise RunReadError('Invalid native action identity')
+                if any(raw is not None and len(raw) > MAX_DOCUMENT_BYTES for raw in raws):
+                    raise RunReadError('Native action exceeds report budget', code='resource_limit')
+                row_size = sum(len(raw) for raw in raws if raw is not None)
+                if len(actions) == 64 or size + row_size > 4 * 1024**2:
+                    facts['truncated'] = True
+                    facts['next_action_after'] = next(reversed(actions), None)
+                    break
+                actions[aid] = {key: _bounded_object(raw, _object=key == 'declaration')
+                                for key, raw in zip(fields, raws)}
+                size += row_size
+        budgets = None
+        if self.has_table('runtime_budgets'):
+            budgets = {}
+            for raw_name, consumed, ceiling in self.db.execute(
+                    "SELECT CASE WHEN typeof(name)='text' THEN substr(CAST(name AS BLOB),1,129) END,"
+                    'consumed,ceiling FROM runtime_budgets ORDER BY name LIMIT 257'):
+                # Use the writer's original identity contract. Preserve the SQL
+                # storage class before truncation, and retain one excess byte
+                # so hostile long names cannot turn into valid prefixes.
+                if type(raw_name) is not bytes:
+                    raise RunReadError('Invalid original native budget')
+                try:
+                    name = identifier(raw_name.decode('ascii'))
+                except (UnicodeDecodeError, RecoveryContractError):
+                    raise RunReadError('Invalid original native budget') from None
+                if (any(type(v) is not int or not 0 <= v < 2**63 for v in (consumed, ceiling))
+                        or consumed > ceiling):
+                    raise RunReadError('Invalid original native budget')
+                if len(budgets) == 256:
+                    facts['truncated'] = True
+                    break
+                budgets[name] = dict(consumed=consumed, ceiling=ceiling)
+        effects = None
+        if self.has_table('runtime_effects'):
+            effects, effect_bytes = [], 0
+            where, args = '', ()
+            if action_ids is not None:
+                where = ' WHERE action_id IN (' + ','.join('?' for _ in action_ids) + ')'
+                args = tuple(action_ids)
+            for action, effect, raw in self.db.execute('SELECT action_id,effect_id,' + _TEXT_BYTES +
+                    ' FROM runtime_effects' + where + ' ORDER BY action_id,effect_id LIMIT 65',
+                    (MAX_DOCUMENT_BYTES + 1, *args)):
+                try:
+                    identifier(action)
+                    identifier(effect)
+                except RecoveryContractError as exc:
+                    raise RunReadError('Invalid original effect identity') from exc
+                if type(raw) is not bytes or len(raw) > MAX_DOCUMENT_BYTES:
+                    raise RunReadError('Native effect exceeds report budget', code='resource_limit')
+                if len(effects) == 64 or effect_bytes + len(raw) > MAX_DOCUMENT_BYTES:
+                    facts['truncated'] = True
+                    facts['next_effect_after'] = ((effects[-1]['action_id'], effects[-1]['effect_id'])
+                                                  if effects else None)
+                    break
+                value = _bounded_object(raw)
+                if value.get('state') not in {'reserved', 'sent', 'confirmed', 'unknown', 'unsent'}:
+                    raise RunReadError('Invalid original effect state')
+                # Preserve actual authority facts without interpreting a
+                # training dispatch or a generic effect as an HTTP outcome.
+                # Bodies and optional response records are not report inputs.
+                fields = ('kind', 'state', 'actor_id', 'request_digest', 'result_ref', 'receipt_ref', 'sends')
+                effects.append(dict(action_id=action, effect_id=effect,
+                                    **{key: value[key] for key in fields if key in value}))
+                effect_bytes += len(raw)
+        facts.update(availability='partial' if facts['truncated'] else 'available',
+                     actions=actions, budgets=budgets, effects=effects)
+        return facts
+
     def preparation_evidence(self):
         """Conservative evidence only; directory ownership remains the host's."""
-        if len(self.tables()) > 32:
-            raise RunReadError('Preparation journal shape exceeds budget')
+        allowed = _PREPARATION_TABLES
+        tables = self.tables(limit=len(allowed) + 1)
+        if tables - allowed:
+            raise RunReadError('Preparation contains unknown journal tables')
         state = self.document('execution_state', _STATE_BYTES)
         empty = dict(prepare_request_id=None, run_id=None, root=None)
         if state is not None:
@@ -740,8 +991,27 @@ class RunReader:
         manifest = self.document('manifest', _MANIFEST_BYTES)
         if manifest is not None:
             empty = {key: manifest.get(key) for key in empty}
-        if any(self.has_rows(t) for t in ('action_events', 'completion', 'stages', 'activities')):
+        if any(self.db.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone() is not None
+               for table in sorted(tables & _PREPARATION_EMPTY_TABLES)):
             raise RunReadError('Preparation contains execution facts')
+        if 'attempts' in tables:
+            rows = self.db.execute(
+                'SELECT attempt, substr(CAST(document AS BLOB),1,?) FROM attempts LIMIT 2',
+                (_STATE_BYTES + 1,)).fetchall()
+            if rows and (len(rows) != 1 or rows[0][0] != 1 or len(rows[0][1]) > _STATE_BYTES
+                         or json.loads(rows[0][1]) != {'status': None, 'revision': 0, 'attempt': 1}):
+                raise RunReadError('Preparation contains an existing attempt')
+        for table, initial in (('runtime_storage', (1, 0, 0, 0)),
+                               ('runtime_reservation_count', (1, 0))):
+            if table in tables:
+                rows = self.db.execute(f'SELECT * FROM "{table}" LIMIT 2').fetchall()
+                if rows and [tuple(row) for row in rows] != [initial]:
+                    raise RunReadError('Preparation contains retained usage')
+        summary = self.runtime_summary()
+        if summary is not None and (manifest is None or summary != {key: manifest.get(key) for key in (
+                'run_id', 'root', 'entry', 'digest', 'report_digest', 'parameter_path',
+                'outputs', 'limits', 'created_at')}):
+            raise RunReadError('Preparation summary differs from its manifest')
         return dict(status='never_started', manifest_present=manifest is not None, **empty)
 
     def native_maintenance_state(self):
@@ -766,9 +1036,15 @@ class RunReader:
 
     def control_events(self, attempt, *, after=0, limit=100):
         """``(sequence, raw JSON text)`` in order; the host applies its page byte budget."""
-        return self.db.execute(
-            'SELECT sequence,substr(document,1,122881) FROM control_events WHERE attempt=? AND sequence>? ORDER BY sequence LIMIT ?',
-            (attempt, after, limit))
+        _check_integer(attempt, 1, 32, 'attempt')
+        _check_integer(after, 0, 2**63 - 1, 'control position')
+        _check_integer(limit, 1, 100, 'control limit')
+        for sequence, raw in self.db.execute(
+                'SELECT sequence,' + _TEXT_BYTES + ' FROM control_events WHERE attempt=? AND sequence>? ORDER BY sequence LIMIT ?',
+                (122881, attempt, after, limit)):
+            if type(raw) is not bytes or len(raw) > 122880:
+                raise RunReadError('Control event exceeds byte budget', code='resource_limit')
+            yield sequence, raw.decode('utf-8')
 
 
 def _bounded_object(raw, *, characters=None, _object=True):
@@ -978,6 +1254,13 @@ class _ReadonlyJournal:
             _checked_native_roots(dict(identity=binding, object_roots=records))
         return records
 
+    def recovery_state_refs(self, action_id, commit_id):
+        """Read exact original native state references after proved retirement."""
+        from demiflow.execution.journal.recovery_generations import state_refs
+        with self._connection() as db:
+            db.execute('BEGIN')
+            return state_refs(db, action_id, commit_id)
+
     def recovery_identity(self):
         return self._one('runtime_identity')
 
@@ -1016,11 +1299,20 @@ class _ReadonlyJournal:
         with self._connection() as db:
             return self._commit(db, commit_id)
 
-    def latest_execution_commit(self, action_id, *, confirmed=False):
+    def iter_execution_commits(self, action_id, *, through_sequence=None):
+        """Share indexed paging without acquiring a writer or retaining a connection."""
+        from .commit_pages import iter_execution_commits
+        return iter_execution_commits(action_id, through_sequence=through_sequence,
+            connection=self._connection, read_commit=self.execution_commit, error=RunReadError)
+
+    def latest_execution_commit(self, action_id, *, include_pending: bool = True):
+        """Excluding pending still admits prepared, unconfirmed original facts."""
+        if type(include_pending) is not bool:
+            raise RunReadError('Invalid include_pending', code='invalid_request')
         with self._connection() as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commits'").fetchone():
                 return None
-            row = db.execute('SELECT commit_id FROM runtime_commits WHERE action_id=?' + (" AND status!='pending'" if confirmed else '') + ' ORDER BY sequence DESC LIMIT 1', (action_id,)).fetchone()
+            row = db.execute('SELECT commit_id FROM runtime_commits WHERE action_id=?' + (" AND status!='pending'" if not include_pending else '') + ' ORDER BY sequence DESC LIMIT 1', (action_id,)).fetchone()
             return self._commit(db, row[0]) if row else None
 
     def execution_commits(self, action_id):
@@ -1123,8 +1415,11 @@ class _StorageObservation:
                 self._identity = info.st_dev, info.st_ino
             self._check()
             self.change_token = self._token()
-        except BaseException:
-            self.close()
+        except BaseException as original:
+            try:
+                self.close()
+            except BaseException as cleanup:
+                original.add_note('Storage cleanup also failed: ' + str(cleanup))
             raise
 
     def _watch(self, fd, name):
@@ -1242,13 +1537,22 @@ class _StorageObservation:
 
     def close(self):
         import os
-        if self._main_fd is not None:
-            os.close(self._main_fd); self._main_fd = None
-        if self._watch_fd is not None:
-            os.close(self._watch_fd); self._watch_fd = None
-        for fd in reversed(self._fds):
-            os.close(fd)
+        owned = (self._main_fd, self._watch_fd, *reversed(self._fds))
+        self._main_fd = self._watch_fd = self._directory_fd = None
         self._fds = []
+        failure = None
+        for fd in owned:
+            if fd is None:
+                continue
+            try:
+                os.close(fd)
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
+                else:
+                    failure.add_note('Storage cleanup also failed: ' + str(exc))
+        if failure is not None:
+            raise failure
 
 
 def _checked_native_roots(value):
@@ -1281,7 +1585,13 @@ def observe_storage(directory=None, *, directory_fd=None, deadline=None):
             raise
         else:
             observation._check()
-    finally:
+    except BaseException as original:
+        try:
+            observation.close()
+        except BaseException as cleanup:
+            original.add_note('Storage cleanup also failed: ' + str(cleanup))
+        raise
+    else:
         observation.close()
 
 
@@ -1311,11 +1621,16 @@ def _latest_stream_lance_scope(journal, parent, node):
     with journal._connection() as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone():
             return None
-        return db.execute(
-            "SELECT scope_id,substr(declaration,1,65537) FROM runtime_commit_scopes WHERE parent_action_id=? "
+        row = db.execute(
+            "SELECT scope_id,substr(CAST(declaration AS BLOB),1,65537) FROM runtime_commit_scopes WHERE parent_action_id=? "
             "AND json_extract(declaration,'$.node_id')=? AND json_extract(declaration,'$.schema')=? "
             "ORDER BY CAST(json_extract(declaration,'$.request.ordinal') AS INTEGER) DESC,scope_id DESC LIMIT 1",
             (parent, node, _STREAM_LANCE_SCHEMA)).fetchone()
+        if row is None:
+            return None
+        if type(row[1]) is not bytes or len(row[1]) > 65536:
+            raise RunReadError('Native stream scope exceeds byte budget', code='resource_limit')
+        return row[0], row[1].decode('utf-8')
 
 def action_recovery_facts(directory, action_id, *, attempt=None, deadline=None):
     """Journal-only recovery eligibility; never proof that a target is absent."""
@@ -1438,74 +1753,212 @@ def require_gc_resource_cleanup(journal):
                 raise UnprovenGC('Original resource cleanup is not confirmed for every allocation')
 
 
-def gc_root_documents(journal, *, max_document_bytes):
-    """Read one bounded original root row per connection, before decoding it."""
-    from demiflow.execution.contracts.errors import UnprovenGC
-    columns = {'runtime_actions': ('declaration','snapshot','result'),
-        'runtime_sources': ('document',), 'runtime_commits': ('intent','prepared'),
-        'runtime_receipts': ('document',), 'runtime_effects': ('document',),
-        'runtime_commit_scopes': ('declaration',),
-        'calls': ('request_json','response_json','error_json')}
-    for table, fields in columns.items():
-        after = 0
-        with journal._connection() as db:
-            existing = {row[1] for row in db.execute('PRAGMA table_info(' + table + ')')}
-        if not existing:
-            continue
-        if not set(fields) <= existing:
-            raise UnprovenGC('Unrecognized journal root schema: ' + table)
-        while True:
-            with journal._connection() as db:
-                sizes = db.execute('SELECT rowid,' + ','.join('length(CAST('+f+' AS BLOB))' for f in fields) +
-                    ' FROM ' + table + ' WHERE rowid>? ORDER BY rowid LIMIT 1', (after,)).fetchone()
-                if sizes is None:
-                    break
-                if any(size is not None and size > max_document_bytes for size in sizes[1:]):
-                    raise UnprovenGC('Journal root exceeds collector decode bound')
-                rows = db.execute('SELECT rowid,' + ','.join(fields) + ' FROM ' + table +
-                    ' WHERE rowid=?', (sizes[0],)).fetchall()
-            if not rows:
-                break
-            for row in rows:
-                after = row[0]
-                for raw in row[1:]:
-                    if raw is not None:
-                        yield raw
+def gc_root_documents(journal, *, max_document_bytes, bounds):
+    """Yield only original declared material/state roots with an explicit role."""
+    from .gc_roots import documents
+    yield from documents(journal, max_document_bytes=max_document_bytes, bounds=bounds)
 
 
 def gc_owner_publications(journal, *, maximum):
-    """Read the original typed publication proofs of bounded live owners."""
-    from demiflow.execution.contracts.errors import UnprovenGC
-    with journal._connection() as db:
-        owners = db.execute('SELECT DISTINCT store_id,digest,key FROM artifact_owner LIMIT ?',
-                            (maximum + 1,)).fetchall()
-    if len(owners) > maximum:
-        raise UnprovenGC('Owner roots exceed trace budget')
-    for store, digest, key in owners:
-        after, found = '', False
-        while True:
-            with journal._connection() as db:
-                rows = db.execute('SELECT s.reservation_id,s.publication FROM runtime_dataflow_staging s '
-                    'JOIN runtime_dataflow_settlements d ON s.reservation_id=d.reservation_id '
-                    'WHERE d.store_id=? AND d.digest=? AND s.publication IS NOT NULL '
-                    'AND s.reservation_id>? ORDER BY s.reservation_id LIMIT 16', (store,digest,after)).fetchall()
-            if not rows:
-                break
-            for after, raw in rows:
-                found = True
-                yield raw
-        if not found or key != digest:
-            raise UnprovenGC('Owner lacks original typed publication proof')
+    """Project original holds without promoting evidence into material authority."""
+    from .gc_roots import owners
+    yield from owners(journal, maximum=maximum)
+
 
 
 def has_unowned_staging_reservation(journal):
-    """Whether an old staging reservation lacks both publication owners."""
+    """Exclude only zero balances and authenticated pure plan reservations.
+
+    Open cuts, unknown writer purposes and historical unowned charges still
+    prevent collection. A next-cut plan is free space, never an artifact root.
+    """
+    from demiflow.execution.contracts.recovery_contract import identity
     with journal._connection() as db:
-        return db.execute("SELECT 1 FROM runtime_reservations r LEFT JOIN runtime_dataflow_settlements s ON s.reservation_id=r.reservation_id LEFT JOIN runtime_dataflow_staging t ON t.reservation_id=r.reservation_id WHERE r.name='artifact_staging_bytes' AND s.reservation_id IS NULL AND t.reservation_id IS NULL LIMIT 1").fetchone()
+        run = json.loads(db.execute('SELECT document FROM runtime_identity').fetchone()[0])
+        maximum = run['limits']['max_artifacts']
+        columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_sources)')}
+        if 'checkpoint_plan_key' not in columns:
+            return db.execute("SELECT 1 FROM runtime_reservations r "
+                "LEFT JOIN runtime_dataflow_settlements s ON s.reservation_id=r.reservation_id "
+                "LEFT JOIN runtime_dataflow_staging t ON t.reservation_id=r.reservation_id "
+                "WHERE r.name='artifact_staging_bytes' AND r.amount>0 "
+                "AND s.reservation_id IS NULL AND t.reservation_id IS NULL LIMIT 1").fetchone() is not None
+        count, size = db.execute('SELECT count(*),COALESCE(sum(length(CAST(document AS BLOB))),0) '
+                                'FROM runtime_sources WHERE action_id=checkpoint_plan_key').fetchone()
+        if count > maximum or size > run['limits']['max_control_bytes']:
+            return True
+        rows = db.execute("SELECT r.reservation_id,r.amount,p.document FROM runtime_reservations r "
+            "LEFT JOIN runtime_dataflow_settlements s ON s.reservation_id=r.reservation_id "
+            "LEFT JOIN runtime_dataflow_staging t ON t.reservation_id=r.reservation_id "
+            "LEFT JOIN runtime_sources p ON p.action_id=r.reservation_id AND p.action_id=p.checkpoint_plan_key "
+            "WHERE r.name='artifact_staging_bytes' AND r.amount>0 AND s.reservation_id IS NULL "
+            "AND t.reservation_id IS NULL LIMIT ?", (maximum + 1,)).fetchall()
+        if len(rows) > maximum:
+            return True
+        for key, amount, raw in rows:
+            if raw is None or len(raw.encode()) > run['limits']['max_control_bytes']:
+                return True
+            plan = json.loads(raw)
+            if (set(plan) != {'schema', 'action_id', 'physical_digest', 'reserved_bytes'}
+                    or plan['schema'] != 'demiflow.checkpoint_plan.v1'
+                    or type(plan['reserved_bytes']) is not int or not 0 < amount <= plan['reserved_bytes']
+                    or key != identity(['checkpoint-plan-reservation-v1', run['run_id'], plan['action_id'], plan['physical_digest']])):
+                return True
+            sealed = db.execute('SELECT document FROM runtime_sources WHERE action_id=?',
+                                (plan['action_id'] + '-dataflow-sealed',)).fetchone()
+            if sealed is None or json.loads(sealed[0]).get('physical_digest') != plan['physical_digest']:
+                return True
+        return False
 
 
-def gc_object_page(journal, *, after):
-    """Read the next original bounded object-ledger page in key order."""
+def gc_object_page(journal, *, after, mode='run_exclusive', action_id=None):
+    """Read at most 64 candidates; only the original claim transaction authorizes GC."""
+    from demiflow.execution.journal.chunk_gc import OBJECT_FIELDS
+    from demiflow.execution.contracts.recovery_contract import identifier
+    if mode not in ('run_exclusive', 'chunk_object'):
+        raise ValueError('Unsupported GC object page mode')
+    if mode == 'chunk_object' and action_id is None:
+        raise ValueError('Chunk candidates require their original action')
+    if action_id is not None:
+        identifier(action_id)
     with journal._connection() as db:
-        return db.execute('SELECT store_id,digest,bytes,charge_id FROM runtime_dataflow_objects '
-            'WHERE (store_id,digest)>(?,?) ORDER BY store_id,digest LIMIT 64', after).fetchall()
+        if mode == 'run_exclusive':
+            rows = db.execute("SELECT store_id,digest,bytes,charge_id,'run_exclusive',NULL,NULL "
+                'FROM runtime_dataflow_objects WHERE (store_id,digest)>(?,?) '
+                'ORDER BY store_id,digest LIMIT 64', after).fetchall()
+        else:
+            rows = db.execute("SELECT o.store_id,o.digest,o.bytes,o.charge_id,'chunk_object',s.scope_id,s.revision "
+                'FROM runtime_dataflow_objects o JOIN runtime_artifact_scope_members m '
+                'ON m.store_id=o.store_id AND m.digest=o.digest AND m.charge_id=o.charge_id '
+                'JOIN runtime_artifact_scopes s ON s.scope_id=m.scope_id '
+                "WHERE s.action_id=? AND s.status IN ('closed','settled') AND s.unused_bytes=0 "
+                'AND (o.store_id,o.digest)>(?,?) '
+                "AND NOT EXISTS (SELECT 1 FROM runtime_artifact_scope_producers p WHERE p.scope_id=s.scope_id AND p.status!='retired') "
+                'AND NOT EXISTS (SELECT 1 FROM artifact_owner a WHERE a.store_id=o.store_id AND a.digest=o.digest) '
+                'AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_staging t LEFT JOIN runtime_dataflow_settlements d '
+                'USING(reservation_id) WHERE t.allocation_scope_id=s.scope_id AND d.reservation_id IS NULL) '
+                "AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_gc g WHERE g.store_id=o.store_id AND g.digest=o.digest AND g.status!='done') "
+                'GROUP BY o.store_id,o.digest ORDER BY o.store_id,o.digest LIMIT 64', (action_id, *after)).fetchall()
+    return [dict(zip(OBJECT_FIELDS, row)) for row in rows]
+
+
+def gc_recovery_roots(journal, *, max_document_bytes):
+    """Yield bounded original roles; evidence never implies transitive ownership."""
+    from demiflow.execution.journal.recovery_generations import current, state_refs, _roles
+    from demiflow.execution.contracts.errors import UnprovenGC
+    after = ''
+    with journal._connection() as db:
+        columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_actions)')}
+    if 'recovery_commit_id' not in columns:
+        return
+    while True:
+        with journal._connection() as db:
+            db.execute('BEGIN')
+            row = db.execute('SELECT action_id FROM runtime_actions WHERE action_id>? '
+                             'AND recovery_commit_id IS NOT NULL ORDER BY action_id LIMIT 1', (after,)).fetchone()
+            if row is None:
+                return
+            after = row[0]
+            generation = current(db, after)
+            values = _roles(db, after, generation['confirmed_commit_id'], 16384)
+            # Read only current state and independently protected original
+            # files, using the existing protection index. Do not rescan every
+            # historical generation or its retired carrier.
+            commits = [(generation['confirmed_commit_id'],)]
+            maximum = db.execute("SELECT json_extract(document,'$.limits.max_artifacts') FROM runtime_identity").fetchone()[0]
+            protected = db.execute('SELECT DISTINCT c.commit_id FROM runtime_artifacts a '
+                'JOIN runtime_commits c ON c.commit_id=a.reference_commit_id '
+                'WHERE a.protected=1 AND c.action_id=? AND c.recovery_generation_revision IS NOT NULL '
+                'AND c.commit_id<>? LIMIT ?', (after, generation['confirmed_commit_id'], maximum + 1)).fetchall()
+            if len(protected) > maximum:
+                raise UnprovenGC('Independent state roots exceed the original artifact bound')
+            commits.extend(protected)
+            for (commit_id,) in commits:
+                values.extend(dict(role='state', reference=ref) for ref in state_refs(db, after, commit_id))
+            if len(json.dumps(values).encode()) > max_document_bytes:
+                raise UnprovenGC('Recovery root projection exceeds the original control bound')
+        yield from values
+
+
+def read_confirmed_write_material(run_ref, reference, *, max_bytes, memory_admission, deadline=None):
+    """Authenticate one exact original graph-write ACK for a read-only material.
+
+    ``run_ref`` explicitly selects the producer run. ``reference`` is the
+    closed per-selected-row descriptor; it supplies no authority by itself.
+    Reads use original primary keys and bounded single documents, not history
+    scans. The caller checks each actual decode peak against its current grant.
+    No writer, recovery attempt, domain factory or publication is constructed.
+    """
+    from demiflow.execution.contracts.recovery_contract import RunRef, identifier
+    from demiflow.execution.contracts.write_material import MATERIAL_SCHEMA, material_reference
+    from demiflow.execution.contracts.record_codec import metadata_bytes, raw_workspace
+    if (type(run_ref) is not RunRef or type(max_bytes) is not int or not 0 < max_bytes <= MAX_DOCUMENT_BYTES
+            or not callable(memory_admission)):
+        raise RunReadError('Invalid original material read contract', code='invalid_request')
+    identifier(run_ref.run_id)
+    ref = material_reference(reference, row=True)
+    if reference['run_id'] != run_ref.run_id:
+        raise RunReadError('Material belongs to a different producer run', code='invalid_request')
+    expected = {key: value for key, value in reference.items() if key != 'index'}
+    expected['schema'] = MATERIAL_SCHEMA
+    # The original reader uses a 2 MiB page cache. Disable statement caching;
+    # its one connection/query frame and the bounded reference metadata remain
+    # charged alongside each raw/decode workspace in the caller's same grant.
+    retained = 2 * 1024**2 + 65536 + 2 * metadata_bytes(reference)
+    memory_admission(retained)
+    with read_run(run_ref.directory, deadline=deadline, cached_statements=0) as reader:
+        def one(sql, args=()):
+            # SQLite's returned BLOB and Python bytes can coexist. This check
+            # precedes execute/fetch; actual decode admission follows below.
+            memory_admission(retained + 2 * (max_bytes + 1))
+            row = reader.db.execute(sql, (max_bytes + 1, *args)).fetchone()
+            if row is None or type(row[0]) is not bytes or len(row[0]) > max_bytes:
+                raise RunReadError('Original material confirmation is absent or exceeds its byte bound')
+            raw = row[0]
+            memory_admission(retained + raw_workspace(raw, typed=False))
+            return _bounded_object(raw)
+        configuration = one('SELECT ' + _TEXT_BYTES + ' FROM runtime_identity WHERE singleton=1')
+        if configuration.get('run_id') != run_ref.run_id:
+            raise RunReadError('Producer journal differs from the original RunRef')
+        del configuration
+        scope = reference['action_id']
+        committed = reader.db.execute('SELECT action_id,status FROM runtime_commits WHERE commit_id=?',
+                                      (reference['origin'],)).fetchone()
+        if committed != (scope, 'acked'):
+            raise RunReadError('Material has no original scope ACK')
+        declaration = one('SELECT substr(CAST(declaration AS BLOB),1,?) FROM runtime_commit_scopes WHERE scope_id=?',
+                          (scope,))
+        if (declaration.get('schema') != 'demiflow.write.v1' or declaration.get('sink_id') != reference['sink_id']
+                or declaration.get('node_id') != reference['sink_id'] or declaration.get('no_effect') is not None
+                or declaration.get('request', {}).get('scope') != 'batch'):
+            raise RunReadError('Material does not belong to an original publishing WriteOp scope')
+        batch = declaration.get('batch')
+        if type(batch) is not dict or batch.get('finish') is not False:
+            raise RunReadError('Material has no original selected batch')
+        rows, members = batch.get('rows'), batch.get('selected')
+        if (type(rows) is not int or not 0 < rows <= 65536
+                or members is not None and type(members) is not list):
+            raise RunReadError('Material has invalid original selected members')
+        previous = -1
+        for index in members or ():
+            if type(index) is not int or not previous < index < rows:
+                raise RunReadError('Material has invalid original selected members')
+            previous = index
+        selected = rows if members is None else len(members)
+        if selected != reference['rows']:
+            raise RunReadError('Material differs from original selected members')
+        request_key = declaration['request_key']
+        del declaration, batch, members
+        receipt = one('SELECT ' + _TEXT_BYTES + ' FROM runtime_receipts WHERE commit_id=? AND sink_id=?',
+                      (reference['origin'], reference['sink_id']))
+        data = receipt.get('data')
+        native = data.get('native') if type(data) is dict else None
+        if (set(receipt) != {'commit_id', 'sink_id', 'status', 'data'}
+                or receipt['commit_id'] != reference['origin'] or receipt['sink_id'] != reference['sink_id']
+                or receipt['status'] != 'committed' or type(native) is not dict
+                or set(native) != {'commit_id', 'sink_id', 'status', 'data'}
+                or native['commit_id'] != receipt['commit_id'] or native['sink_id'] != receipt['sink_id']
+                or native['status'] != 'committed' or native['data'] != expected
+                or receipt['data'].get('request_key') != request_key or receipt['data'].get('no_effect') is not None):
+            raise RunReadError('Material differs from its exact original confirmed receipt')
+    return ref

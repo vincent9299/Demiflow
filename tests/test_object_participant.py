@@ -22,6 +22,7 @@ from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.objects import LocalObjectStore, ObjectRef
+from demiflow.lance.model import LanceWriteSpec
 from demiflow.operator_llm.parser import parse_prompt_pack
 import lance
 import pytest
@@ -207,12 +208,13 @@ def test_changed_shared_code_keeps_json_and_native_lance_budget_consistent(tmp_p
     with RunContext.start(tmp_path/'run',limits={'max_output_bytes':1024**2,
             'memory_bytes':160*1024**2,'max_row_bytes':65536,'max_batch_bytes':262144}) as run:
         sink,fact,rows=commit_fixture(run)
-        result=data.from_items([{'instruction':'x'}]).map_prompt_async('answer',
+        result=data.from_items([{'instruction':'x'}]).map_prompt('answer',
             config=parse_prompt_pack(json.dumps(json_definition(fixture_http['base']))),
             inputs={'instruction':'instruction'},output='answer',call_output='call',error_output='error',
             max_requests=1,options={'trust_env':False,'timeout_s':2,
                 'max_request_bytes':8192,'max_response_bytes':8192,'max_event_bytes':8192}).materialize()
-        result.select_columns(['answer']).write_lance(str(tmp_path/'json.lance'),mode='create')
+        result.select_columns(['answer']).write(
+            LanceWriteSpec(str(tmp_path/'json.lance'), mode='create'), mode='create').run()
         values=budgets(run.directory)
         assert values['output_bytes']==values['object_bytes']+values['row_bytes']
     assert lance.dataset(str(tmp_path/'json.lance')).to_table().to_pylist()==[{'answer':'ok'}]

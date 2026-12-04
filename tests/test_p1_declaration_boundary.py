@@ -25,7 +25,7 @@ from demiflow.data.execution_contract import InputSpec
 from demiflow.data.plan import LogicalPlan
 from demiflow.data.sources import ItemsSource, KeyedSource, PlanInput, UnionSource
 from demiflow.planning.dataflow_declaration import validate_native_operation, validate_relational_inputs
-assert validate_native_operation('fetch', {'uri': 'synthetic'}, bindings={}) is None
+assert validate_native_operation('map_search_web', {'uri': 'synthetic'}, bindings={}) is None
 left = PlanInput(ItemsSource([{'id': 1}]), LogicalPlan(), None)
 right = PlanInput(ItemsSource([{'id': 1}]), LogicalPlan(), None)
 source = KeyedSource('join', left, ('id',), right, ('id',))
@@ -86,16 +86,16 @@ INVALID_DECLARATIONS = [
     ('', {}, {}, 'DataflowError', 'INVALID_CONTRACT', 'native operation kind must be a non-empty str'),
     ('x' * 129, {}, {}, 'ValueError', None, 'native operation kind must be a non-empty bounded string'),
     ('x' * 129, [], {}, 'DataflowError', 'INVALID_CONTRACT', 'configuration must be a mapping'),
-    ('fetch', [], {}, 'DataflowError', 'INVALID_CONTRACT', 'configuration must be a mapping'),
-    ('fetch', {}, [], 'DataflowError', 'INVALID_CONTRACT', 'bindings must be a mapping'),
-    ('fetch', {'value': object()}, {}, 'DataflowError', 'INVALID_CONTRACT', 'configuration must be bounded Json'),
-    ('fetch', {'value': float('nan')}, {}, 'DataflowError', 'INVALID_CONTRACT', 'configuration must be bounded Json'),
-    ('fetch', {'value': 'x' * (1024 * 1024)}, {}, 'DataflowError', 'BUDGET_EXCEEDED', 'configuration exceeds declaration budget'),
-    ('fetch', {'value': (1, 2)}, {}, 'ValueError', None, 'native operation declaration must be strict Json, got tuple'),
-    ('fetch', {}, {'value': (1, 2)}, 'ValueError', None, 'native operation declaration must be strict Json, got tuple'),
-    ('fetch', {True: 1}, {}, 'ValueError', None, 'native operation declaration keys must be strings'),
-    ('fetch', _depth_limit(), {}, 'ValueError', None, 'native operation declaration exceeds depth budget'),
-    ('fetch', {'value': [None] * 65536}, {}, 'ValueError', None, 'native operation declaration exceeds node budget'),
+    ('map_search_web', [], {}, 'DataflowError', 'INVALID_CONTRACT', 'configuration must be a mapping'),
+    ('map_search_web', {}, [], 'DataflowError', 'INVALID_CONTRACT', 'bindings must be a mapping'),
+    ('map_search_web', {'value': object()}, {}, 'DataflowError', 'INVALID_CONTRACT', 'configuration must be bounded Json'),
+    ('map_search_web', {'value': float('nan')}, {}, 'DataflowError', 'INVALID_CONTRACT', 'configuration must be bounded Json'),
+    ('map_search_web', {'value': 'x' * (1024 * 1024)}, {}, 'DataflowError', 'BUDGET_EXCEEDED', 'configuration exceeds declaration budget'),
+    ('map_search_web', {'value': (1, 2)}, {}, 'ValueError', None, 'native operation declaration must be strict Json, got tuple'),
+    ('map_search_web', {}, {'value': (1, 2)}, 'ValueError', None, 'native operation declaration must be strict Json, got tuple'),
+    ('map_search_web', {True: 1}, {}, 'ValueError', None, 'native operation declaration keys must be strings'),
+    ('map_search_web', _depth_limit(), {}, 'ValueError', None, 'native operation declaration exceeds depth budget'),
+    ('map_search_web', {'value': [None] * 65536}, {}, 'ValueError', None, 'native operation declaration exceeds node budget'),
     ('unknown-kind', {'value': (1, 2)}, {}, 'ValueError', None, 'native operation declaration must be strict Json, got tuple'),
     ('unknown-kind', {}, {}, 'DataflowError', 'UNSUPPORTED_CAPABILITY', 'unknown native operation: unknown-kind'),
 ]
@@ -117,8 +117,8 @@ def test_preflight_and_real_factory_preserve_full_errors_and_order(
 
 
 @pytest.mark.parametrize('kind', [
-    'embeddings', 'fetch', 'enqueue', 'ack_queue', 'lookup', 'prepend',
-    'read_object', 'admit', 'cache', 'run_stream', 'MapOp', 'prompt',
+    'embeddings', 'map_search_web', 'lookup', 'MapBatchesOp',
+    'admit', 'cache', 'WriteOp', 'MapOp', 'prompt',
 ])
 def test_preflight_returns_none_and_real_factory_keeps_its_original_target(kind):
     from demiflow.data.dataflow_operation import NativeOperation
@@ -147,3 +147,37 @@ def test_relational_preflight_retains_original_port_multiplicity_refusal():
     assert validate_relational_inputs(source, expected_inputs=1) is None
     with pytest.raises(DataflowError, match='relational input port multiplicity was not preserved'):
         validate_relational_inputs(source, expected_inputs=2)
+
+
+@pytest.mark.parametrize('kind', ['fetch', 'raw_fetch', 'enqueue', 'queue_produce', 'ack_queue',
+                                 'queue_ack', 'save_lance', 'search_web','prepend','run_stream', 'read_object', 'read_local_object'])
+def test_retired_domain_names_reject_at_the_same_pure_preflight(kind):
+    from demiflow.planning.dataflow_declaration import validate_native_operation
+    from demiflow.execution.executors.dataflow_api import make_native_operation
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    for function in (validate_native_operation, make_native_operation):
+        with pytest.raises(DataflowError) as raised:
+            function(kind, {}, bindings={})
+        assert raised.value.code == 'UNSUPPORTED_CAPABILITY'
+
+
+def test_local_content_fetch_keeps_passive_common_factory_and_explicit_root(tmp_path, monkeypatch):
+    from demiflow import data
+    from demiflow.collect import FetchPolicy, LocalSource
+    from demiflow.collect.fetch_declaration import FetchFactory, FetchDeclaration
+    from demiflow.data.plan import MapOp
+    source = tmp_path / 'not-opened'
+    def forbidden(*args, **kwargs):
+        raise AssertionError('declaration constructed a business factory')
+    monkeypatch.setattr(FetchFactory, '__new__', forbidden)
+    declared = data.range(1).map_fetch(request='ref', output='fetched',
+        policy=FetchPolicy(local=LocalSource(str(source))), layout='bytes', max_bytes=4096)
+    operation, = declared._plan.operations
+    assert type(operation) is MapOp
+    assert operation.callable.target is FetchFactory
+    specification, = operation.callable.constructor_args
+    assert type(specification) is FetchDeclaration
+    assert specification.request_field == 'ref' and specification.output == 'fetched'
+    assert specification.policy.local.root == str(source)
+    assert specification.layout == 'bytes' and specification.max_bytes == 4096
+    assert not source.exists()

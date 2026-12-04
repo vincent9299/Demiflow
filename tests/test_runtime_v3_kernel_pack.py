@@ -1,4 +1,5 @@
 """Packed physical carriers preserve original images, authority and recovery."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 import hashlib
 import json
@@ -20,23 +21,40 @@ from test_runtime_v3_published_gc import collect, put
 
 def kernels(store, bounds, *, states=('none', 'none', 'none')):
     svc = services(store=store, bounds=bounds, programs={'fn': program(lambda row: {'v': row['v'] + 1})})
+    from demiflow import data
+    from demiflow.planning.dataflow_compile import lower_action
+    from test_dataflow_compile_inputs import _request, BOUNDS
+    from demiflow.execution.contracts.dataflow import thaw_json
+    sealed = next(node.kernel for node in lower_action(_request(data.range(2).map(lambda row: row)),
+                  bounds=BOUNDS).graph.nodes if node.kind == 'transform')
     result = {}
     for index, state in enumerate(states):
-        kernel = OperatorKernel(spec('MapOp', {'program': 'fn', 'occurrence_id': 'occ-' + str(index)},
-            inputs=[InputPort('input', 'incremental')], state=state), services=svc, partition_id='p0')
+        config = {'program': 'fn', 'occurrence_id': 'occ-' + str(index)}
+        if state == 'none':
+            config = {**thaw_json(sealed.configuration), **config}
+            declaration = replace(sealed, configuration=config)
+        else:
+            declaration = spec('MapOp', config, inputs=[InputPort('main', 'incremental')], state=state)
+        kernel = OperatorKernel(declaration, services=svc, partition_id='p0')
         kernel.start()
         for sequence in range(index + 1):
-            list(kernel.push('input', rec({'v': sequence}, sequence=sequence)))
+            list(kernel.push('main', rec({'v': sequence}, sequence=sequence)))
         result[(kernel._occurrence, 'p0')] = kernel
     return result
+
+
+def save_images(original, *, store, bounds):
+    return snapshot_kernel_images({key[0]: kernel.snapshot() for key, kernel in original.items()},
+                                  store=store, bounds=bounds, partition_id='p0')
 
 
 def test_original_images_restore_own_cursors_and_old_single_image_remains_readable(tmp_path):
     with store_fixture(tmp_path) as (_, store, port):
         original = kernels(store, port._bounds)
         expected = {key: kernel._snapshot_bytes() for key, kernel in original.items()}
-        old = next(iter(original.values())).snapshot()
-        packed = snapshot_kernel_images(original, store=store, bounds=port._bounds)
+        raw = next(iter(original.values())).snapshot()
+        old = store.put(iter((raw,)), max_bytes=len(raw), media_type=IMAGE_MEDIA_TYPE)
+        packed = save_images(original, store=store, bounds=port._bounds)
         assert len(set(packed.values())) == 1
         assert next(iter(packed.values())).media_type == PACK_MEDIA
         restored = kernels(store, port._bounds)
@@ -58,13 +76,13 @@ def test_original_images_restore_own_cursors_and_old_single_image_remains_readab
 def test_mixed_stateful_images_and_small_workspace_keep_original_path(tmp_path):
     with store_fixture(tmp_path) as (_, store, port):
         original = kernels(store, port._bounds, states=('none', 'none', 'auto_json'))
-        refs = snapshot_kernel_images(original, store=store, bounds=port._bounds)
+        refs = save_images(original, store=store, bounds=port._bounds)
         assert refs['occ-0'] == refs['occ-1']
         assert refs['occ-2'].media_type == IMAGE_MEDIA_TYPE
         for key, kernel in original.items():
             kernel.restore(refs[key[0]])
         small = replace(port._bounds, max_state_bytes=32768)
-        refs = snapshot_kernel_images(original, store=store, bounds=small)
+        refs = save_images(original, store=store, bounds=small)
         assert all(ref.media_type == IMAGE_MEDIA_TYPE for ref in refs.values())
 
 
@@ -72,7 +90,7 @@ def test_large_global_budget_does_not_borrow_a_small_assigned_input_window(tmp_p
     with store_fixture(tmp_path) as (_, store, port):
         original = kernels(store, port._bounds)
         small = replace(port._bounds, max_batch_bytes=16384)
-        refs = snapshot_kernel_images(original, store=store, bounds=small)
+        refs = save_images(original, store=store, bounds=small)
         assert all(ref.media_type == IMAGE_MEDIA_TYPE for ref in refs.values())
 
 
@@ -85,7 +103,7 @@ def test_header_overhead_cannot_expand_original_spill_quota(tmp_path, occupied):
         if occupied:
             put(store, b'x' * occupied)
         original = kernels(store, port._bounds)
-        refs = snapshot_kernel_images(original, store=store, bounds=port._bounds)
+        refs = save_images(original, store=store, bounds=port._bounds)
         assert all(ref.media_type == IMAGE_MEDIA_TYPE for ref in refs.values())
         assert consumed(run) <= required + 64 + occupied
 
@@ -102,7 +120,7 @@ def test_unknown_packed_settlement_never_falls_back_or_refunds(tmp_path, monkeyp
         with monkeypatch.context() as patch:
             patch.setattr(port, 'artifact', lose_reply)
             with pytest.raises(RuntimeError, match='reply unknown'):
-                snapshot_kernel_images(original, store=store, bounds=port._bounds)
+                save_images(original, store=store, bounds=port._bounds)
         assert len(pending) == 1 and pending[0].ref.media_type == PACK_MEDIA
         assert consumed(run) == pending[0].ref.size_bytes
         assert store.inspect(pending[0].ref)
@@ -111,19 +129,20 @@ def test_unknown_packed_settlement_never_falls_back_or_refunds(tmp_path, monkeyp
         assert consumed(run) == pending[0].ref.size_bytes
 
 
-def test_changed_image_during_pack_is_rejected_without_publication(tmp_path, monkeypatch):
+def test_fixed_images_save_after_live_kernels_advance_without_reentering_them(tmp_path, monkeypatch):
     with store_fixture(tmp_path) as (run, store, port):
         original = kernels(store, port._bounds)
-        kernel = next(iter(original.values()))
-        encode, called = kernel._snapshot_bytes, []
-        def changed():
-            called.append(True)
-            return encode() + (b' ' if len(called) > 1 else b'')
-        monkeypatch.setattr(kernel, '_snapshot_bytes', changed)
-        with pytest.raises(DataflowError, match='changed during checkpoint'):
-            snapshot_kernel_images(original, store=store, bounds=port._bounds)
-        assert consumed(run) == 0
+        images = {key[0]: kernel.snapshot() for key, kernel in original.items()}
         assert not list((store.root / store.store_id / 'objects').iterdir())
+        for kernel in original.values():
+            list(kernel.push('main', rec({'v': 99})))
+            kernel.close()
+            monkeypatch.setattr(kernel, '_snapshot_bytes', lambda: pytest.fail('live kernel reentered'))
+        refs = snapshot_kernel_images(images, store=store, bounds=port._bounds, partition_id='p0')
+        assert len(set(refs.values())) == 1
+        for occurrence, image in images.items():
+            assert read_kernel_image(store, refs[occurrence], port._bounds,
+                occurrence=occurrence, partition='p0') == image
 
 
 def test_header_cannot_route_another_original_image_to_requested_occurrence(tmp_path):
@@ -248,14 +267,14 @@ def test_real_dataset_restores_committed_pack_or_old_images_then_continues_packi
     limits = {'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000,
               'memory_bytes': 256 * 1024**2, 'max_state_bytes': 2 * 1024**2}
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(workers=2):
+        with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(workers=2):
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', stop)
-                flow().take_all()
-    with RunContext.resume(reference) as run, data.local_execution(workers=2):
+                flow().take_all(max_rows=1_000_000, max_bytes=1024**3)
+    with RunContext.resume(reference) as run, _local_execution(workers=2):
         before = run.journal.execution_commits('action-1')
-        assert flow().take_all() == [{'v': (i + 1) * 2} for i in range(12)]
+        assert flow().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'v': (i + 1) * 2} for i in range(12)]
         after = run.journal.execution_commits('action-1')
         assert after[:len(before)] == before
         assert committed[0] in {item['commit_id'] for item in after}

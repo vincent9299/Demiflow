@@ -65,8 +65,10 @@ def test_old_and_pending_native_state_roots_keep_nested_record_payload_schema_an
                           'document':_encode_record_document(record,max_bytes=4096).decode()})+'\n').encode()
         leaf = put(store,raw,FINITE_RECORDS_MEDIA)
         forest = SegmentForest(store,port._bounds);forest.append(leaf,rows=1);manifest=forest.seal()
-        seal = put(store,{'schema':'demiflow.seal.v3','producers':[{'manifest_ref':asdict(manifest)}]},
-                   'application/vnd.demiflow.seal.v3')
+        from demiflow.execution.contracts.dataflow import ProducerCompletion
+        from demiflow.execution.exchange.dataflow_channels import seal_scope
+        seal = seal_scope('original-seal',
+            (ProducerCompletion('producer', 1, 'succeeded', 0, manifest),), store=store)
         image = put(store,state_codec.dumps({'ports':{'input':{'borrowed':[{'position':0,'input':{
             'seal_ref':seal,'manifest_ref':manifest}}]}},'batch':[record]},max_bytes=65536),
             'application/x-demiflow-kernel-image-v3')
@@ -75,17 +77,22 @@ def test_old_and_pending_native_state_roots_keep_nested_record_payload_schema_an
         from demiflow.execution.outputs.sinks import _DataflowArtifactSink
         sink=_DataflowArtifactSink(sink_id='test',store=store,action=port._action,
                                    bounds=port._bounds,configuration={})
-        old = CommitCoordinator(port._action).commit(1,outputs={'test':(sink,{
-            'schema':'demiflow.dataflow_sink_combined.v3','sink_id':'test','partitions':[],
-            'total_rows':0,'total_bytes':0})},position=SourcePosition('fixture',0),
-            states={'dataflow-cut-v3':{'contributions':[{'operator_states':{'node':asdict(image)}}]}})
+        from output_v4_fixtures import whole_work, write_rows, combine
+        work = whole_work(port._action.action_id)
+        output = write_rows([], action_id=port._action.action_id, sink_id='test', work=work,
+                            store=store, bounds=port._bounds)
+        publication_manifest = combine([output], [work], sink_id='test', store=store, bounds=port._bounds)
+        native_state = json.loads(state_codec.dumps({'operator_states': {'node': image}}, max_bytes=65536))
+        old = CommitCoordinator(port._action).commit(1, outputs={'test': (sink, publication_manifest)},
+            position=SourcePosition('fixture', 0),
+            states={'original-kernel-state': native_state})
         assert old['status']=='acked'
-        native = StateArtifacts(run).put('pending-state',{'contributions':[{'operator_states':{'node':asdict(image)}}]})
+        native = StateArtifacts(run).put('pending-state', native_state)
         run.journal.begin_commit(run.fence,port._action.action_id,2,
-            {'position':SourcePosition('fixture',0).to_dict(),'states':{'dataflow-cut-v3':native},'sinks':[]})
+            {'position':SourcePosition('fixture',0).to_dict(),'states':{'original-kernel-state':native},'sinks':[]})
         garbage = put(store,b'never-referenced')
         result=collect(store,port)
-        assert result['blocked'] is None and result['bytes'] == garbage.size_bytes
+        assert result['blocked'] is None and result['bytes'] == garbage.size_bytes + output.size_bytes
         assert not store.inspect(garbage)
         for ref in (payload,schema,leaf,manifest,seal,image):
             assert store.inspect(ref)
@@ -100,7 +107,7 @@ def test_unknown_or_owned_roots_never_become_a_deletion_proof(tmp_path,case):
         if case=='owner':
             store.retain(protected,owner='old-history-owner')
         else:
-            run.journal.bind_source(run.fence,'original-root',{'ref':asdict(protected)})
+            store.retain(protected, owner='original-root')
         if case=='missing_root':
             store._object_path(protected).unlink()  # Corruption in this test's private /tmp namespace.
         before=consumed(run)
@@ -200,6 +207,11 @@ def test_stop_flag_does_not_prove_journal_thread_exit():
     thread=threading.Thread(target=gate.wait);thread.start()
     service=object.__new__(DriverJournalService)
     service._closed=True;service._workers=[thread]
+    service._lock=threading.RLock()
+    service._control_inline_executing=0
+    service._request_budget_workspace=None
+    service._request_budget_declarations={}
+    service._request_budget_hold=None
     try:assert not service.physically_stopped()
     finally:gate.set();thread.join(5)
     assert service.physically_stopped()
@@ -257,13 +269,13 @@ def test_real_dataset_cleanup_keeps_acked_result_readable_and_reclaims_unrooted_
     with RunContext.start(tmp_path/'run') as run:
         handle=data.from_items([{'i':i} for i in range(12)]).map(lambda row:{'i':row['i']*2}).materialize()
         expected=[{'i':i*2} for i in range(12)]
-        assert handle.take_all()==expected
+        assert handle.take_all(max_rows=1_000_000, max_bytes=1024**3)==expected
         execution,result=observed[-1]
         assert result is not None and result['blocked'] is None and result['removed']>0
         assert not execution._store.inspect(execution._test_orphan)
         assert run.journal.execution_commits('action-1')[-1]['status']=='acked'
         # An independent result reread uses stored historical blocks after GC.
-        assert handle.take_all()==expected
+        assert handle.take_all(max_rows=1_000_000, max_bytes=1024**3)==expected
         handle.release()
 
 
@@ -292,7 +304,7 @@ def test_default_metadata_budget_traces_more_than_32_live_roots(tmp_path):
     with store_fixture(tmp_path) as (run,store,port):
         refs=[put(store,('history-'+str(i)).encode()) for i in range(48)]
         for i,ref in enumerate(refs):
-            run.journal.bind_source(run.fence,'historical-root-'+str(i),{'ref':asdict(ref)})
+            store.retain(ref, owner='historical-root-'+str(i))
         garbage=put(store,b'unreferenced')
         result=collect(store,port)
         assert result=={'removed':1,'bytes':garbage.size_bytes,'blocked':None}
@@ -300,31 +312,29 @@ def test_default_metadata_budget_traces_more_than_32_live_roots(tmp_path):
         assert consumed(run)==sum(ref.size_bytes for ref in refs)
 
 
-def test_native_journal_thread_keeps_lease_until_original_run_close(tmp_path):
-    from test_runtime_v3_native_rpc_replay import interrupted_run, service, event
-    from demiflow.execution.storage.gc import defer_run_gc
-    with interrupted_run(tmp_path/'run') as run, service(run) as (authority,store,lease):
-        reply=authority.dispatch(event(run,store))
-        assert reply.status=='ok' and reply.payload['value'] is True
-        native=run._native_prompt_journal
-        assert native._batch_thread is not None and native._batch_thread.is_alive()
-        orphan=put(store,b'after-model-unreferenced')
+def test_original_store_owner_keeps_lease_without_default_request_writer(tmp_path):
+    from test_native_request_budget import _command, _declarations
+    from test_release_work_authority import _bound_worker
+    with _bound_worker(tmp_path/'run', configure=_declarations) as (root, authority, _, _, client, store):
+        assert client.native_request(_command(authority)).value is True
+        orphan = put(root, b'after-model-unreferenced')
+        assert collect_published_orphans(authority._action, bounds=authority._bounds)['blocked']
+        assert authority._journal.budget_consumed('requests') == 1
+        with authority._journal._connection() as db:
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
         store.close()
-        assert collect_published_orphans(authority._action,bounds=authority._bounds)['blocked']
-        defer_run_gc(run,authority._bounds)
-        assert run._published_gc_pending is authority._bounds
-    assert native._batch_thread is None
-    assert native._dataflow_object_lease is None
-    assert run._published_gc_result['blocked'] is None
-    assert run._published_gc_result['removed']>0 and not store.inspect(orphan)
-    with run.journal._connection() as db:
-        assert db.execute('SELECT count(*) FROM calls').fetchone()[0]==1
+        authority.close(deadline_ms=1000)
+        root.close()
+        assert authority.physically_stopped()
+        result = collect_published_orphans(authority._action, bounds=authority._bounds)
+        assert result['blocked'] is None and result['removed'] >= 1
+        assert not root.inspect(orphan)
 
 
 def test_json_container_amplification_is_rejected_before_decode(tmp_path):
     with store_fixture(tmp_path) as (run,store,port):
         ref=put(store,{'schema':'demiflow.worker-frontier.v3','many':[[] for _ in range(300)]},'application/json')
-        run.journal.bind_source(run.fence,'large-container-root',{'ref':asdict(ref)})
+        store.retain(ref, owner='large-container-root')
         garbage=put(store,b'keep-on-incomplete-scan')
         store.close()
         bounds=replace(port._bounds,max_resident_bytes=128*1024)

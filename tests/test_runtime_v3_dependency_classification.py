@@ -1,4 +1,5 @@
 """Installed symlink libraries remain environment-owned; business code stays pinned."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import asdict
 import importlib
 import importlib.util
@@ -319,8 +320,8 @@ def test_process_worker_runs_a_row_function_with_a_lazy_absolute_import(lazy_abs
     names, entry, _ = lazy_absolute_graph
     if preloaded:
         importlib.import_module(names['helper'])    # the driver uses the helper too
-    with RunContext.start(tmp_path / 'run'), data.local_execution(workers=1, worker_mode='process'):
-        rows = data.from_items([{'x': 1}, {'x': 2}]).map(entry.transform).take_all()
+    with RunContext.start(tmp_path / 'run'), _local_execution(workers=1, worker_mode='process'):
+        rows = data.from_items([{'x': 1}, {'x': 2}]).map(entry.transform).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(row['x'] for row in rows) == [10, 20] and {row['tag'] for row in rows} == {'v1'}
 
 
@@ -333,6 +334,7 @@ def test_resume_after_driver_script_import_edit(tmp_path, worker):
 from pathlib import Path
 import sys
 from demiflow import data
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.pipeline.run_context import RunContext, RunRef
 from demiflow.execution.journal.run_journal import RunJournal
 
@@ -349,8 +351,8 @@ if sys.argv[1] == 'start':
     context = RunContext.start(path, limits={'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000})
 else:
     context = RunContext.resume(RunRef(str(path), RunJournal(path).recovery_identity()['run_id']))
-with context, data.local_execution(workers=1, worker_mode=sys.argv[2]):
-    rows = data.from_items([{'n': n} for n in range(10)]).map(transform).take_all()
+with context, _local_execution(workers=1, worker_mode=sys.argv[2]):
+    rows = data.from_items([{'n': n} for n in range(10)]).map(transform).take_all(max_rows=128, max_bytes=65536)
 print(sorted(row['value'] for row in rows))
 """)
     env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]), PYTHONDONTWRITEBYTECODE='1',

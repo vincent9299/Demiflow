@@ -25,6 +25,7 @@ never mixed rows. The by-value factories use nested classes/functions so they cr
 the worker BY VALUE; the captured business module crosses BY NAME (re-imported from
 PYTHONPATH). No paid model, no network. Tests write only under pytest tmp_path.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import functools
 import importlib
 import os
@@ -165,13 +166,13 @@ def _assert_capture_resume_code_pin(tmp_path, monkeypatch, form, owner_factory):
         owner = owner_factory(transform, trace)
         root = case / "run"
         def pipeline():
-            return (data.from_items(rows_in).map_async(owner, concurrency=1)
-                    .map_async(hook, concurrency=1))
+            return (data.from_items(rows_in).map(owner, concurrency=1)
+                    .map(hook, concurrency=1))
         with pytest.raises(DataflowError, match="UNKNOWN_EFFECT"):
             with RunContext.start(root, limits=LIMITS) as run:
                 reference = run.ref
-                with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                    pipeline().materialize().take_all()
+                with _local_execution(workers=1, worker_mode="process", partitions=1):
+                    pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert_worker_killed(marker, root)
         assert_released(root)
         return root, reference, pipeline, trace
@@ -183,8 +184,8 @@ def _assert_capture_resume_code_pin(tmp_path, monkeypatch, form, owner_factory):
         pre = [f for f in run.journal.execution_commits(materialize_action_id(run))
                if f["status"] == "acked"]
         assert pre
-        with data.local_execution(workers=1, worker_mode="process", partitions=1):
-            rows = control_pipeline().materialize().take_all()
+        with _local_execution(workers=1, worker_mode="process", partitions=1):
+            rows = control_pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{"input": i, "value": i + 1} for i in range(8)]
         after = {f["commit_id"]: f for f in run.journal.execution_commits(materialize_action_id(run))}
         assert all(after[f["commit_id"]]["receipts"] == f["receipts"] for f in pre)
@@ -197,8 +198,8 @@ def _assert_capture_resume_code_pin(tmp_path, monkeypatch, form, owner_factory):
     importlib.reload(sys.modules[helper])
     with pytest.raises((RecoveryContractError, DataflowError), match="code") as excinfo:
         with RunContext.resume(reference):
-            with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                pipeline().materialize().take_all()
+            with _local_execution(workers=1, worker_mode="process", partitions=1):
+                pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     if isinstance(excinfo.value, DataflowError):
         assert excinfo.value.code == "INVALID_CONTRACT"
         assert "Loaded program code differs from the sealed pin" in str(excinfo.value)
@@ -267,9 +268,9 @@ def test_g2_closure_clean_run_succeeds(tmp_path, monkeypatch, form):
     rows_in = [{"x": i} for i in range(8)]
     root = tmp_path / "run"
     with RunContext.start(root, limits=LIMITS):
-        with data.local_execution(workers=1, worker_mode="thread", partitions=1):
-            rows = (data.from_items(rows_in).map_async(transform, concurrency=1)
-                    .materialize().take_all())
+        with _local_execution(workers=1, worker_mode="thread", partitions=1):
+            rows = (data.from_items(rows_in).map(transform, concurrency=1)
+                    .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert {r["input"]: r["value"] for r in rows} == {i: i + 1 for i in range(8)}
 
 
@@ -393,28 +394,26 @@ def test_g6_value_budget_refuses(tmp_path, monkeypatch):
 # --- G4 queue: a capturing closure is eligible, seals the helper end-to-end on a
 #     managed worker through queue_chain's shared stage_plan_artifact seam ---
 
-def test_g4_queue_closure_end_to_end_seals_helper(tmp_path, monkeypatch):
-    from test_mvp2_queue_unified import _config, _make_builder, _seed_tasks
+def test_g4_fetch_closure_end_to_end_seals_helper(tmp_path, monkeypatch):
     from runtime_v3_owned_crash import process_records
     from test_raw_fetch import origin_server
-    from demiflow.execution.native_queue.queue_sinks import QueueResultSink
+    from demiflow.collect import FetchPolicy,HttpSource
 
     helper_mod, paths, helper = _helper_graph(tmp_path, monkeypatch, "f7bg4")
 
     def label_fn(row):
         helper_mod.delta()    # captured + used; discarded so the sink schema is unchanged
-        return {**row, 'label': 'downloaded' if row['status'] == 'ok' else 'failed'}
+        return {**row, 'label': 'downloaded' if row['result']['status'] == 'ok' else 'failed'}
 
-    cfg = _config(tmp_path, 'g4')
     root = tmp_path / 'run'
-    build = _make_builder(1, label_fn=label_fn)
     with origin_server() as (url, calls):
-        channel, _ = _seed_tasks(cfg, tmp_path / 'seed', url, 1)
         with RunContext.start(root, limits=LIMITS) as run:
-            with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                build(cfg, root, url).write_datasink(QueueResultSink(cfg, pool='p'))
+            with _local_execution(workers=1, worker_mode="process", partitions=1):
+                rows=(data.from_items([{'request':url+'/file'}]).map_fetch(concurrency=1,
+                    policy=FetchPolicy(max_object_bytes=131072,http=HttpSource(allow_private=True)))
+                    .map(label_fn).take_all(max_rows=1,max_bytes=1024**2))
+                assert rows[0]['label']=='downloaded' and calls['/file']==1
             _assert_sealed_helper(run, helper, paths[helper])
-    assert channel.state('p')['counts'] == {'done_ok': 1}
     records = process_records(root)
     assert records and all(record['identity']['pid'] != os.getpid() for _, record in records.values())
 
@@ -444,7 +443,7 @@ def _assert_sealed_helper(run, helper, source):
 
 # --- G4 queue: edit the captured helper -> the shared resume seam refuses ---
 
-def test_g4_queue_seam_edit_refuses(sealed, tmp_path, monkeypatch):
+def test_g4_callback_seam_edit_refuses(sealed, tmp_path, monkeypatch):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from runtime_v3_program_probe import worker_loader
     helper_mod, paths, helper = _helper_graph(tmp_path, monkeypatch, "f7bg4n")
@@ -476,7 +475,7 @@ def test_g4_ray_worker_uses_sealed_captured_dependency(tmp_path, monkeypatch):
     try:
         with RunContext.start(tmp_path / 'run', limits=LIMITS) as run:
             dataset = Dataset(ItemsSource(({'x': 7},)), _map_plan(transform), RayDatasetExecutor())
-            assert dataset.take_all() == [{'input': 7, 'value': 8}]
+            assert dataset.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'input': 7, 'value': 8}]
             _assert_sealed_helper(run, helper, paths[helper])
     finally:
         ray.shutdown()

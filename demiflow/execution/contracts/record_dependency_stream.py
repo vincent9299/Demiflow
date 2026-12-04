@@ -1,0 +1,315 @@
+"""Streaming projection of original Record JSON envelopes, not business values.
+
+Only the bounded envelope fields survive. The original record JSON grammar,
+including its non-finite business numbers, and string escapes pass validation;
+no payload string/tree or native value is built.
+"""
+import codecs
+import json
+import re
+
+from .dataflow_errors import DataflowError
+
+_SPECIAL = re.compile(rb'["\\\x00-\x1f]')
+_SIMPLE = {34:b'"', 92:b'\\', 47:b'/', 98:b'\b', 102:b'\f', 110:b'\n', 114:b'\r', 116:b'\t'}
+_HEX = frozenset(b'0123456789abcdefABCDEF')
+
+
+def _bad(message):
+    raise DataflowError('CORRUPT_ARTIFACT', message)
+
+
+def _budget(message):
+    raise DataflowError('BUDGET_EXCEEDED', message)
+
+
+class _Reader:
+    def __init__(self, chunks, *, maximum, resident, depth, line=None, reserve=4096):
+        self.source = iter(chunks)
+        self.maximum, self.resident, self.depth, self.line = maximum, resident, depth, line
+        self.reserve = reserve
+        self.chunk, self.offset = b'', 0
+        self.total = self.position = self.start = self.tokens = 0
+        self.capture = None
+        self.capture_limit = 0
+        self.ended = False
+
+    def peek(self):
+        while self.offset == len(self.chunk):
+            if self.ended:
+                return None
+            self.chunk, self.offset = b'', 0
+            try:
+                chunk = next(self.source)
+            except StopIteration:
+                self.ended = True
+                return None
+            if type(chunk) is not bytes or self.total + len(chunk) > self.maximum:
+                _budget('record stream exceeds byte ceiling')
+            # Source owns its chunk; count that live carrier before any copy.
+            if len(chunk)*4 + self.reserve > self.resident:
+                _budget('record dependency chunk exceeds workspace')
+            self.total += len(chunk)
+            self.chunk, self.offset = chunk, 0
+        return self.chunk[self.offset]
+
+    def take(self, count=1):
+        if self.peek() is None:
+            _bad('record stream has an incomplete trailing frame')
+        count = min(count, len(self.chunk)-self.offset)
+        if self.line is not None and self.position + count - self.start > self.line:
+            _budget('record stream frame exceeds line bound')
+        if self.capture is not None and len(self.capture)+count > self.capture_limit:
+            _budget('record dependency metadata exceeds workspace')
+        part = self.chunk[self.offset:self.offset+count]
+        self.offset += count
+        self.position += count
+        if self.capture is not None:
+            self.capture.extend(part)
+        return part
+
+    def require(self, expected):
+        if self.peek() != expected:
+            _bad('invalid record dependency JSON punctuation')
+        if expected in (34, 58, 44, 123, 91):
+            self.tokens += 1
+            if self.tokens > 262144:
+                _budget('record frame structure exceeds codec workspace bound')
+        self.take()
+
+    def whitespace(self):
+        allowed = b' \t\r' if self.line is not None else b' \t\r\n'
+        while self.peek() is not None and self.peek() in allowed:
+            self.take()
+
+    def close(self):
+        self.chunk, self.offset = b'', 0
+        close = getattr(self.source, 'close', None)
+        if close is not None:
+            close()
+
+
+def _string(reader):
+    """Unescape one JSON string in bounded UTF-8 chunks, including split escapes."""
+    reader.require(34)
+    decoder = codecs.getincrementaldecoder('utf-8')('strict')
+    try:
+        while True:
+            if reader.peek() is None:
+                _bad('record stream has an incomplete trailing frame')
+            match = _SPECIAL.search(reader.chunk, reader.offset)
+            end = match.start() if match else len(reader.chunk)
+            if end > reader.offset:
+                part = reader.take(min(4096, end-reader.offset))
+                text = decoder.decode(part, final=False)
+                if text:
+                    yield text.encode('utf-8')
+                continue
+            byte = reader.take()[0]
+            tail = decoder.decode(b'', final=True)
+            if tail:
+                yield tail.encode('utf-8')
+            decoder.reset()
+            if byte == 34:
+                return
+            if byte != 92:
+                _bad('invalid control character in record JSON string')
+            escape = reader.take()[0]
+            if escape in _SIMPLE:
+                yield _SIMPLE[escape]
+                continue
+            if escape != 117:
+                _bad('invalid record JSON escape')
+            digits = b''.join(reader.take() for _ in range(4))
+            if any(n not in _HEX for n in digits):
+                _bad('invalid record JSON unicode escape')
+            point = int(digits, 16)
+            if 0xD800 <= point <= 0xDBFF:
+                reader.require(92)
+                reader.require(117)
+                low = b''.join(reader.take() for _ in range(4))
+                if any(n not in _HEX for n in low):
+                    _bad('invalid record JSON surrogate pair')
+                second = int(low, 16)
+                if not 0xDC00 <= second <= 0xDFFF:
+                    _bad('invalid record JSON surrogate pair')
+                point = 0x10000 + ((point-0xD800)<<10) + second-0xDC00
+            if 0xDC00 <= point <= 0xDFFF:
+                _bad('invalid record JSON surrogate pair')
+            yield chr(point).encode('utf-8')
+    except UnicodeError as exc:
+        raise DataflowError('CORRUPT_ARTIFACT', 'invalid record JSON UTF-8') from exc
+
+
+def _key(reader, maximum):
+    value = bytearray()
+    for part in _string(reader):
+        if len(value)+len(part) > maximum:
+            _budget('record dependency field exceeds workspace')
+        value.extend(part)
+    return value.decode('utf-8')
+
+
+def _skip(reader, depth=0):
+    """Validate one record JSON value, returning only whether it was null."""
+    reader.whitespace()
+    byte = reader.peek()
+    if byte == 34:
+        for _ in _string(reader):
+            pass
+        return False
+    if byte in (123, 91):
+        if depth >= reader.depth:
+            _budget('record frame exceeds codec depth bound')
+        reader.require(byte)
+        close = 125 if byte == 123 else 93
+        reader.whitespace()
+        if reader.peek() == close:
+            reader.take()
+            return False
+        while True:
+            if byte == 123:
+                for _ in _string(reader):
+                    pass
+                reader.whitespace()
+                reader.require(58)
+            _skip(reader, depth+1)
+            reader.whitespace()
+            if reader.peek() == close:
+                reader.take()
+                return False
+            reader.require(44)
+            reader.whitespace()
+    # The original record encoder uses allow_nan=True. These exact tokens are
+    # business leaves, not control JSON; projected metadata is still checked
+    # by its original closed decoder after this streaming grammar pass.
+    for literal in (b'null', b'true', b'false', b'NaN', b'Infinity'):
+        if byte == literal[0]:
+            for expected in literal:
+                reader.require(expected)
+            return literal == b'null'
+    if byte == 45:
+        reader.take()
+        byte = reader.peek()
+        if byte == 73:
+            for expected in b'Infinity':
+                reader.require(expected)
+            return False
+    if byte == 48:
+        reader.take()
+    elif byte is not None and 49 <= byte <= 57:
+        while reader.peek() is not None and 48 <= reader.peek() <= 57:
+            reader.take()
+    else:
+        _bad('invalid record dependency JSON value')
+    if reader.peek() == 46:
+        reader.take()
+        if reader.peek() is None or not 48 <= reader.peek() <= 57:
+            _bad('invalid record JSON number')
+        while reader.peek() is not None and 48 <= reader.peek() <= 57:
+            reader.take()
+    if reader.peek() in (69, 101):
+        reader.take()
+        if reader.peek() in (43, 45):
+            reader.take()
+        if reader.peek() is None or not 48 <= reader.peek() <= 57:
+            _bad('invalid record JSON exponent')
+        while reader.peek() is not None and 48 <= reader.peek() <= 57:
+            reader.take()
+    return False
+
+
+def _object(reader, *, allowed, metadata_limit, special):
+    reader.whitespace()
+    reader.require(123)
+    fields, used = {}, 0
+    reader.whitespace()
+    if reader.peek() == 125:
+        reader.take()
+        return fields
+    while True:
+        key = _key(reader, metadata_limit)
+        if key in fields or key not in allowed:
+            _bad('invalid record frame fields or duplicate dependency field')
+        reader.whitespace()
+        reader.require(58)
+        reader.whitespace()
+        if key in special:
+            value = special[key](reader)
+        else:
+            capture = bytearray()
+            reader.capture, reader.capture_limit = capture, metadata_limit-used
+            try:
+                _skip(reader, 1)
+            finally:
+                reader.capture = None
+            value = bytes(capture)
+        fields[key] = value
+        # The inner document has its own original metadata ceiling. Its
+        # already-bounded projection coexists under reserve, not under the
+        # independent outer routing/provenance JSON size ceiling.
+        used += (0 if key == 'document' and key in special else len(value)) + len(key) + 8
+        if used > metadata_limit:
+            _budget('record dependency metadata exceeds workspace')
+        reader.whitespace()
+        if reader.peek() == 125:
+            reader.take()
+            return fields
+        reader.require(44)
+        reader.whitespace()
+
+
+def _document(reader, *, maximum, resident, depth, metadata_limit):
+    inner = _Reader(_string(reader), maximum=maximum, resident=resident, depth=depth,
+                    reserve=4*metadata_limit+8192)
+    try:
+        fields = _object(inner, allowed={'v','sp','eb','p','r','s','bp','mr'},
+            metadata_limit=metadata_limit,
+            special={'p': lambda source: b'null' if _skip(source, 1) else b'true'})
+        inner.whitespace()
+        if inner.peek() is not None:
+            _bad('record document has trailing JSON')
+        return b'{' + b','.join(json.dumps(k).encode()+b':'+v for k,v in fields.items()) + b'}'
+    finally:
+        inner.close()
+
+
+def project_frames(chunks, bounds, *, maximum_bytes, maximum_rows, resident, maximum_line, allow_target, decode):
+    """Project bounded envelope JSON while exhausting every original frame byte."""
+    # This is a physical raw-JSON workspace, not the original logical control
+    # ceiling. Escaping, whitespace and parser bookkeeping can exceed compact
+    # metadata size; decode applies both original independent control ceilings.
+    metadata_limit = max(0, (resident-8192)//8)
+    if metadata_limit < 128:
+        _budget('record dependency metadata has no workspace')
+    reader = _Reader(chunks, maximum=maximum_bytes, resident=resident,
+                     depth=min(64, bounds.max_depth), line=maximum_line, reserve=4*metadata_limit+8192)
+    count = 0
+    try:
+        while reader.peek() is not None:
+            if count >= maximum_rows:
+                _budget('record stream exceeds row ceiling')
+            reader.start, reader.tokens = reader.position, 0
+            from .record_codec import document_limit
+            fields = _object(reader, allowed={'document','record_id','sequence','target'} if allow_target
+                             else {'document','record_id','sequence'}, metadata_limit=metadata_limit,
+                special={'document': lambda source: _document(source, maximum=document_limit(bounds),
+                    resident=resident, depth=reader.depth, metadata_limit=metadata_limit)})
+            reader.whitespace()
+            if reader.peek() != 10:
+                _bad('record stream has an incomplete trailing frame')
+            reader.take()
+            if not {'document','record_id','sequence'} <= fields.keys():
+                _bad('invalid record frame fields')
+            raw = fields.pop('document')
+            metadata = b'{' + b','.join(json.dumps(k).encode()+b':'+v for k,v in fields.items()) + b'}'
+            count += 1
+            result = decode(raw, metadata, len(reader.chunk) + 2*metadata_limit + 4096)
+            # A suspended dependency iterator owns only its input chunk and
+            # returned facts. Drop both projected JSON copies before the caller
+            # follows a legacy reference or traverses another material.
+            del raw, metadata, fields
+            yield result
+            del result
+    finally:
+        reader.close()

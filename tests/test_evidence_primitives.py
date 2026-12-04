@@ -1,4 +1,5 @@
 """Generic contract tests; no external website or provider calls."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 import gzip
 from pathlib import Path
@@ -9,7 +10,9 @@ import pytest
 from demiflow.collect.documents import store_document,read_document,DocumentError
 from demiflow.collect.web import WebClient
 from demiflow.services.request_limits import RequestGate, ServiceStopped
-from demiflow.execution.native_queue.stream_lance import StreamLanceWriter
+from demiflow import data
+from demiflow.lance.model import LanceWriteSpec
+from demiflow.execution.pipeline.run_context import RunContext
 
 
 class Bytes(httpx.AsyncByteStream):
@@ -37,22 +40,26 @@ def test_document_structure_and_immutable_integrity(tmp_path):
     with pytest.raises(DocumentError,match='sha256'):read_document(ref)
 
 
-def test_stream_writer_flush_replay_and_duplicate_keys(tmp_path):
-    schema=pa.schema([('id',pa.string()),('value',pa.int64())])
-    writer=StreamLanceWriter(tmp_path/'rows.lance',schema,key='id');writer.initialize()
-    # Drive the primitive directly. A stateful writer method handed to batch_map runs
-    # from a sealed copy, so this writer object would never see its batches; dataset
-    # pipelines publish through save_lance instead.
+def test_ordinary_batch_writer_preserves_fixed_versions_and_explicit_merge_keys(tmp_path):
+    schema=pa.schema([('id',pa.string()),('value',pa.int64())]);uri=str(tmp_path/'rows.lance')
     rows=[{'id':str(i),'value':i} for i in range(5)]
-    for start in range(0,len(rows),2):
-        asyncio.run(writer(rows[start:start+2]))
-    old=writer.reference();assert lance.dataset(**old).count_rows()==5
-    assert writer.version==4  # empty snapshot + 2 + 2 + tail 1
-    replay=StreamLanceWriter(tmp_path/'rows.lance',schema,key='id');replay.initialize()
-    asyncio.run(replay([{'id':'0','value':9}]))
-    assert lance.dataset(**old).count_rows()==5
-    assert lance.dataset(**replay.reference()).count_rows()==1
-    with pytest.raises(ValueError,match='unique'):asyncio.run(replay([{'id':'0','value':9}]))
+    with RunContext.start(tmp_path/'run'),_local_execution(batch_rows=2):
+        result=data.from_items(rows).write(LanceWriteSpec(uri,schema=schema,mode='create'),mode='create',commit_scope='batch').run()
+    receipt,=result.write_receipts.values();old=dict(receipt['data']['reference'])
+    assert old=={'uri':uri,'version':3} and lance.dataset(**old).to_table().to_pylist()==rows
+    # Overwrite is a new declared write; its original version stays readable.
+    with RunContext.start(tmp_path/'overwrite'):
+        data.from_items([{'id':'0','value':9}]).write(
+            LanceWriteSpec(uri,schema=schema,mode='overwrite',expected_version=3),mode='overwrite').run()
+    assert lance.dataset(**old).count_rows()==5 and lance.dataset(uri).to_table().to_pylist()==[{'id':'0','value':9}]
+    # Merge owns key uniqueness explicitly. Ordinary append never silently deduplicates.
+    with pytest.raises(ValueError,match='unique|duplicate'):
+        # Merge's real preparation process reserves 288 MiB beside the worker.
+        with RunContext.start(tmp_path/'bad-merge',limits={'memory_bytes':1024**3,
+                'max_row_bytes':65536,'max_batch_bytes':1024**2}):
+            data.from_items([{'id':'0','value':9}]*2).write(LanceWriteSpec(uri,schema=schema,
+                mode='merge',on=['id'],expected_version=4,when_not_matched='error'),mode='merge').run()
+    assert lance.dataset(uri).version==4
 
 
 def test_gate_limits_and_service_stop():
@@ -92,18 +99,30 @@ def test_explicit_role_counting_scales_with_system_content():
 
 
 
-def test_unknown_stream_append_is_reconciled_before_delivery(tmp_path,monkeypatch):
-    import demiflow.execution.native_queue.stream_lance as module
+def test_unknown_write_is_reconciled_before_delivery(tmp_path,monkeypatch):
+    from demiflow.execution.checkpoint import commit
+    uri=str(tmp_path/'out.lance');seen=tmp_path/'delivered'
     schema=pa.schema([('id',pa.string()),('v',pa.int64())])
-    writer=StreamLanceWriter(tmp_path/'out.lance',schema,key='id');writer.initialize()
-    native=module.write_lance
-    def commit_then_fail(spec,batches):
-        native(spec,batches)
-        raise OSError('receipt lost after successful commit')
-    monkeypatch.setattr(module,'write_lance',commit_then_fail)
-    delivered=asyncio.run(writer([{'id':'a','v':1}]))
-    assert delivered==[{'id':'a','v':1}]
-    assert lance.dataset(**writer.reference()).count_rows()==1
+    def after(row):
+        seen.write_text(row['id']);return row
+    def execute():
+        return data.from_items([{'id':'a','v':1}]).write(
+            LanceWriteSpec(uri,schema=schema,mode='create'),mode='create').map(after).take_all(max_rows=1,max_bytes=65536)
+    def fault(name,commit_id):
+        if name!='after_sink_commit_before_receipt':return
+        fact=run.journal.execution_commit(commit_id)
+        if 'lance' in fact['prepared']['sinks']:
+            raise OSError('receipt lost after successful commit')
+    with pytest.raises(OSError,match='receipt lost'):
+        with RunContext.start(tmp_path/'run') as run:
+            ref=run.ref
+            with monkeypatch.context() as patch:
+                patch.setattr(commit,'fault_point',fault)
+                execute()
+    assert not seen.exists() and lance.dataset(uri).version==1
+    with RunContext.resume(ref):
+        assert execute()==[{'id':'a','v':1}]
+    assert seen.read_text()=='a' and lance.dataset(uri).version==1
 
 
 def test_request_gate_host_pacing_is_not_hidden_concurrency():

@@ -1,4 +1,5 @@
 """Finite result iteration participates in the same cuts and bounded channels."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import os
 from dataclasses import replace
@@ -75,17 +76,17 @@ def test_finite_join_output_checkpoint_restores_exact_prefix_and_multiplicity(tm
         patch.setattr(DataflowCheckpointCoordinator,'commit',commit)
         with pytest.raises(Interrupted,match='finite output ACK'):
             with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':64,
-                    'checkpoint_interval_ms':60000,'timeout_s':60}) as run,data.local_execution(workers=4):
+                    'checkpoint_interval_ms':60000,'timeout_s':60}) as run,_local_execution(workers=4):
                 run_ref=run.ref
-                pipeline(100,10).take_all()
+                pipeline(100,10).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert 0 < boundary['emitted'] < 1000
-    def launch(execution, lease, stage):
+    def launch(execution, lease, stage, *, deadline_ms):
         resumed_stages.append(stage.stage_id)
-        return original_launch(execution, lease, stage)
+        return original_launch(execution, lease, stage, deadline_ms=deadline_ms)
     with monkeypatch.context() as patch:
         patch.setattr(DataflowExecution, '_prepare_launch', launch)
-        with RunContext.resume(run_ref) as run,data.local_execution(workers=4):
-            rows=pipeline(100,10).take_all()
+        with RunContext.resume(run_ref) as run,_local_execution(workers=4):
+            rows=pipeline(100,10).take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert sorted((r['i'],r['j']) for r in rows)==[(i,j) for i in range(100) for j in range(10)]
             assert len(rows)==1000
             assert any(f['commit_id']==boundary['commit_id'] and f['status']=='acked'
@@ -112,8 +113,8 @@ def test_finite_join_memory_transport_does_not_accumulate_per_row_history(tmp_pa
     # exercise this memory-channel counterexample. Inputs/64-event cap stay.
     with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':512,
             'max_row_bytes':64*1024,'max_batch_bytes':256*1024,
-            'checkpoint_interval_ms':60000,'timeout_s':60}) as run,data.local_execution(workers=4):
-        rows=pipeline(16,16).take_all()
+            'checkpoint_interval_ms':60000,'timeout_s':60}) as run,_local_execution(workers=4):
+        rows=pipeline(16,16).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted((r['i'],r['j']) for r in rows)==[(i,j) for i in range(16) for j in range(16)]
         assert len(rows)==256
         frontiers=[]
@@ -162,8 +163,8 @@ def test_duplicate_memory_delivery_is_rejected_before_second_business_call(tmp_p
         # Tighten only the payload windows to require the intended real memory
         # delivery within the original total budget; never mutate a sealed plan.
         with RunContext.start(tmp_path/'run',limits={'max_row_bytes':64*1024,
-                'max_batch_bytes':256*1024}),data.local_execution(workers=5,worker_mode='thread'):
-            pipeline(1,1).map(observe).take_all()
+                'max_batch_bytes':256*1024}),_local_execution(workers=5,worker_mode='thread'):
+            pipeline(1,1).map(observe).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(injected)==1
     assert events(path)==[{'event':'call','pid':os.getpid(),'i':0,'j':0}]
 
@@ -181,7 +182,8 @@ def test_finite_cursor_component_rejects_invalid_recovery_and_keeps_exact_suffix
     for i in range(4):list(kernel.push('input',rec({'i':i},sequence=i)))
     finishing=iter(kernel.finish('input'))
     assert rows_of([next(finishing)])==[{'i':0}]
-    ref=kernel.snapshot()
+    raw=kernel.snapshot()
+    ref=svc.store.put(iter((raw,)),max_bytes=len(raw),media_type=IMAGE_MEDIA_TYPE)
     image=state_codec.loads(b''.join(svc.store.read(ref,max_bytes=ref.size_bytes)),max_bytes=svc.bounds.max_state_bytes)
     assert image['finish_cursor']=={'port':'input','emitted':1}
     finishing.close()

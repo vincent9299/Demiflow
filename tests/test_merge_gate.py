@@ -99,7 +99,10 @@ def test_a_glob_contributes_every_matching_file_once(tmp_path):
 
 def test_the_frozen_files_of_this_tree_are_the_recorded_ones():
     assert merge_gate.frozen_differences(ROOT) == []
-    assert len(merge_gate.FROZEN) == 7
+    assert set(merge_gate.FROZEN) == {
+        'demiflow/execution/contracts/exchange.py', 'demiflow/planning/dag.py',
+        'demiflow/resources/contracts.py'}
+    assert {'tests/test_native_queue_retirement.py', 'tests/test_retired_domain_contracts.py'} <= set(merge_gate.GUARDS)
 
 
 def test_the_real_guard_roster_includes_the_entire_cold_import_file():
@@ -217,3 +220,8 @@ def test_staged_tree_binds_the_index_and_rejects_unstaged_inputs(tmp_path):
     subprocess.run(['git', 'add', 'candidate.py'], cwd=root, check=True)
     (root / 'untracked.py').write_text('value = 3\n')
     assert merge_gate.staged_tree(root) is None
+
+
+def test_original_search_sender_state_and_observation_contracts_are_mandatory():
+    assert {'tests/test_search_request_shares.py', 'tests/test_search_predicate_state.py',
+            'tests/test_search_ordinary_kernel.py', 'tests/test_operator_metrics.py'} <= set(merge_gate.GUARDS)

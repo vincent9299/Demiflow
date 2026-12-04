@@ -1,6 +1,9 @@
 """Checkpoint row policy counts a logical frontier, independently of graph depth."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from types import SimpleNamespace as NS
+from collections import deque
 import time
+import threading
 
 import pytest
 
@@ -10,20 +13,38 @@ from demiflow.execution.action_driver.dataflow import DataflowExecution
 from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
 from demiflow.execution.contracts import state_codec
 from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution.contracts.dataflow import ArtifactRef, RuntimePolicy, TransferBlock
+from demiflow.execution.contracts.recovery_contract import identity
 
 
 def acknowledge_rows(driver, edge, count):
-    spec = NS(edge_id=edge, producer_partitions=('p',), consumer_partitions=('c',), mode='memory')
-    receiver = NS(send_business=lambda command: None)
-    for index in range(count):
-        payload = dict(delivery_id=str(index), edge_id=edge, producer_partition='p', target_partition='c')
-        driver._exchange.route(payload, spec, None, {'c': receiver}, parking=False, bounds=driver._bounds)
-        driver._exchange.acknowledge(str(index), receiver)
+    edge_id = identity(edge)
+    spec = NS(edge_id=edge_id, route_epoch=0, producer_partitions=('p',),
+              consumer_partitions=('c',), mode='durable_incremental')
+    receiver = NS(send_business=lambda command: None,
+                  logical_worker_identity=(('consumer', 'boot'), (identity('consumer-work'), 1)))
+    producer = NS(send_business=lambda command: None,
+                  logical_worker_identity=(('producer', 'boot'), (identity('producer-work'), 1)))
+    start = driver._exchange.snapshot_acks()[1].get(edge_id, 0)
+    for index in range(start, start + count):
+        key = identity([edge, index])
+        ref = ArtifactRef(key, 1, 'trigger-store', key, 'application/octet-stream')
+        block = TransferBlock('demiflow.transfer_block.v1', key, 1, 1, ref, None)
+        payload = dict(delivery_id=key, edge_id=edge_id, producer_partition='p', target_partition='c',
+                       route_epoch=0, block=block, first_route_sequence=index, last_route_sequence=index)
+        driver._exchange.route(payload, spec, producer, {'c': receiver}, parking=False, bounds=driver._bounds)
+        driver._exchange.acknowledge(key, receiver, work_id=identity('consumer-work'), assignment_epoch=1,
+            producer_partition='p', consumed_rows=1, admitted=True, released=True)
 
 
 def execution(metrics, *, previous=None, source_rows=0, threshold=10):
     """Scheduling component: actual pump/request/cut methods, no worker I/O."""
     driver = object.__new__(DataflowExecution)
+    driver._terminal = driver._storage_pause_round = None
+    driver._chunk_domains = {}
+    driver._phase_work_assignments = {'work': ('worker', 'boot', 1)}
+    driver._pending_completions = {}
+    driver._works = {'work': NS(source_split_ids=())}
     driver._node_metrics = {key: {'rows_input': 0, 'rows_output': value}
                             for key, value in metrics.items()}
     driver._graph = NS(sources=('source',))
@@ -47,15 +68,28 @@ def execution(metrics, *, previous=None, source_rows=0, threshold=10):
     # As RunContext.start(limits=...) records them: every given limit is declared.
     driver._action = NS(context=NS(limits=limits, explicit_limits=frozenset(limits)))
     driver._checkpoint_at = time.monotonic()
-    driver._policy = NS(checkpoint_rows=threshold, checkpoint_interval_ms=60000, provider='thread')
+    driver._policy = RuntimePolicy('local', 'durable', 1, 1, True, threshold,
+        60000, 1024, 1000, 'trigger-store', 'checkpoint')
+    driver._checkpoint = object.__new__(DataflowCheckpointCoordinator)
+    driver._checkpoint._physical = NS(policy=driver._policy)
+    driver._physical = driver._checkpoint._physical
+    driver._checkpoint._lock = threading.RLock()
+    driver._checkpoint._pending = {}
     driver._bounds = NS(max_pending_events=16)
     driver._closed, driver._started = False, True
     driver._state, driver._confirmed_rows = 'running', 0
     driver._check_stop = driver._renew_workers = lambda: None
     driver._services = NS(journal_service=NS(poll_replies=lambda **kwargs: []))
+    driver._polled_events = deque()
+    # No Worker exists in this policy component. Transport readiness and actual
+    # capture are tested by their own suites and the real SDK trigger tests.
+    driver._poll_control = lambda deadline: (0, ())
+    driver._pending_events = 0
+    driver._local_checkpoint_ready = lambda: False
     driver.sent = []
     driver._endpoints = {'worker': NS(poll=lambda **kwargs: [],
-        send_business=driver.sent.append, _assignment=NS(source_splits=()))}
+        send_business=driver.sent.append, _assignment=NS(source_splits=()),
+        _work_binding=('work', 1), _boot_id='boot')}
     driver._done, driver._idle = set(), set()
     driver._stopping, driver._checkpoint_requested = False, False
     driver._checkpoint_deferred = set()
@@ -135,7 +169,7 @@ def test_original_source_ack_and_timer_triggers_remain(trigger):
                                      ('source', 'p1'): {'rows_output': 6}})
     elif trigger == 'delivery_acks':
         acknowledge_rows(driver, 'logical-edge', 10)
-        assert driver._exchange.snapshot_acks() == (10, {'logical-edge': 10})
+        assert driver._exchange.snapshot_acks() == (10, {identity('logical-edge'): 10})
         assert driver._exchange.can_cut()
     else:
         driver._checkpoint_at -= 61
@@ -143,38 +177,49 @@ def test_original_source_ack_and_timer_triggers_remain(trigger):
     assert driver._checkpoint_requested
 
 
-def test_only_successful_commit_ack_advances_all_frontiers():
-    driver = execution({('source', 'p0'): 8, ('join', 'p0'): 9},
-                       previous={'join': 2}, source_rows=3)
-    acknowledge_rows(driver, 'edge', 4)
-    driver._cut = NS(cut_id='cut', participants=('participant',), final=False)
-    driver._contributions = {'participant': object()}
-    driver._acquisition = None
-    driver._sinks = {}
-    driver._phase_index, driver._phases = 0, [('phase',)]
-    old_time = driver._checkpoint_at
+def test_only_successful_commit_ack_advances_all_frontiers(tmp_path, monkeypatch):
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    executions, confirmed = [], []
+    original_init = DataflowExecution.__init__
+    original_commit = DataflowCheckpointCoordinator.commit
+    original_finish = DataflowExecution._finish_publication
 
-    def fail(*args, **kwargs):
+    def construct(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        executions.append(self)
+
+    def fail(self, *args, **kwargs):
         raise RuntimeError('no commit ACK')
 
-    driver._checkpoint = NS(commit=fail)
-    DataflowExecution._advance_cut(driver)
-    driver._publication_thread.join(2)
+    def finish(self, image):
+        result = original_finish(self, image)
+        confirmed.append((image.commit_id, self._checkpoint_progress()))
+        return result
+
+    def consume():
+        return data.range(16).select_columns(['id']).take_all(max_rows=32, max_bytes=65536)
+
+    monkeypatch.setattr(DataflowExecution, '__init__', construct)
+    monkeypatch.setattr(DataflowExecution, '_finish_publication', finish)
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'commit', fail)
+    config = ExecutionConfig(worker_mode='thread', workers=1)
     with pytest.raises(RuntimeError, match='no commit ACK'):
-        driver._poll_publication()
-    assert (driver._last_checkpoint_rows, driver._last_checkpoint_outputs) == (3, {'join': 2})
-    assert driver._exchange.snapshot_acks()[0] == 4 and driver._checkpoint_at == old_time
-    assert driver.sent == []
-    image = NS(commit_id='acked-commit')
-    driver._checkpoint.commit = lambda *args, **kwargs: image
-    DataflowExecution._advance_cut(driver)
-    driver._publication_thread.join(2)
-    driver._poll_publication()
-    assert (driver._last_checkpoint_rows, driver._last_checkpoint_outputs) == (8, {'join': 9})
-    assert driver._exchange.snapshot_acks()[0] == 0 and driver._checkpoint_progress() == 0
-    assert driver.sent == [{'kind': 'receipt', 'cut_id': 'cut', 'commit_id': 'acked-commit'},
-                           {'kind': 'resume', 'publishing': False, 'observation_rows': 0,
-                            'source_credit': {'rows': 0, 'bytes': 0}}]
+        with RunContext.start(tmp_path / 'run', execution=config,
+                limits={'timeout_s': 30, 'max_row_bytes': 4096, 'checkpoint_rows': 2}) as run:
+            reference = run.ref
+            consume()
+    assert not confirmed
+    assert executions[0]._last_checkpoint_rows == 0
+    assert executions[0]._last_checkpoint_outputs == {}
+    assert not any(fact['status'] == 'acked' for fact in run.journal.execution_commits('action-1'))
+
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'commit', original_commit)
+    # A seal without a first commit is not recovery authority. A new run
+    # demonstrates the success side without manufacturing an original ACK.
+    with RunContext.start(tmp_path / 'confirmed', execution=config,
+            limits={'timeout_s': 30, 'max_row_bytes': 4096, 'checkpoint_rows': 2}):
+        assert consume() == [{'id': index} for index in range(16)]
+    assert confirmed and all(progress == 0 for _, progress in confirmed)
 
 
 def test_finite_join_after_source_eoi_naturally_checkpoints_and_resumes(tmp_path, monkeypatch):
@@ -191,7 +236,10 @@ def test_finite_join_after_source_eoi_naturally_checkpoints_and_resumes(tmp_path
         delta = max((rows - driver._last_checkpoint_outputs.get(occ, 0)
                      for occ, rows in outputs.items()), default=0)
         if sources == driver._last_checkpoint_rows and delta >= driver._policy.checkpoint_rows:
-            observed.append({'outputs': delta, 'acks': driver._exchange.snapshot_acks()[0],
+            _, edge_acks = driver._exchange.snapshot_acks()
+            finite_acks = sum(edge_acks.get(edge.edge_id, 0) for edge in driver._physical.exchanges
+                              if edge.mode == 'finite_sealed')
+            observed.append({'outputs': delta, 'finite_acks': finite_acks,
                              'source_eoi': driver._checkpoint.sources_exhausted()})
         return original_request(driver)
 
@@ -227,14 +275,14 @@ def test_finite_join_after_source_eoi_naturally_checkpoints_and_resumes(tmp_path
         patch.setattr(DataflowCheckpointCoordinator, 'commit', committed)
         with pytest.raises(Interrupted, match='naturally triggered finite output ACK'):
             with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 64,
-                    'checkpoint_interval_ms': 60000, 'timeout_s': 60}) as run, data.local_execution(workers=4):
+                    'checkpoint_interval_ms': 60000, 'timeout_s': 60}) as run, _local_execution(workers=4):
                 run_ref = run.ref
-                pipeline().count()
+                pipeline().count().take_all(max_rows=1, max_bytes=4096)
     assert 0 < boundary['emitted'] < 1000
     # The two finite-source handoffs may have real ACKs. They are below the
     # unchanged row threshold and cannot be the cause of this output-driven cut.
-    assert observed and any(item['acks'] < 64 and item['source_eoi'] for item in observed)
-    with RunContext.resume(run_ref) as run, data.local_execution(workers=4):
-        assert pipeline().count() == 1000
+    assert observed and any(item['finite_acks'] < 64 and item['source_eoi'] for item in observed)
+    with RunContext.resume(run_ref) as run, _local_execution(workers=4):
+        assert pipeline().count().take_all(max_rows=1, max_bytes=4096) == [{'count': 1000}]
         assert any(fact['commit_id'] == boundary['commit_id'] and fact['status'] == 'acked'
                    for fact in run.journal.execution_commits('action-1'))

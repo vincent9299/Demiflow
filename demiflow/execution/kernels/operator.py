@@ -4,7 +4,7 @@ OperatorKernel owns the resolved compute instance, per-input-port fronts, bounde
 batch/spool buffers, the output confirmation cursor and the lifecycle. It never
 executes in ``__init__``; ``start`` constructs the instance once, ``push``/``finish``
 delegate to the unique compute function for the kind, ``snapshot``/``restore``
-persist a recovery image (never a live DataFusion session or instance object), and
+capture/restore a recovery image (never a live DataFusion session or instance object), and
 ``close`` releases every owner idempotently while preserving the business error.
 
 Finite-complete ports spool records to bounded durable segments so external
@@ -17,6 +17,7 @@ from demiflow.execution.contracts.dataflow import stage_resident_bytes
 
 import asyncio
 import pickle
+import time
 from demiflow.execution.contracts import state_codec
 from demiflow.execution.kernels.async_instance import AsyncInstance
 from demiflow.execution.kernels.block_partition import preserve_block
@@ -26,9 +27,11 @@ from typing import Any
 from demiflow.execution.contracts.dataflow import (
     AggregateState,
     ArtifactRef,
+    CONTROL_INT_MAX,
     KernelSpec,
     Record,
     RuntimeServices,
+    thaw_json,
 )
 from demiflow.execution.contracts.dataflow_kinds import kinds_with, record_call_kinds
 
@@ -37,7 +40,9 @@ from demiflow.execution.contracts.record_codec import input_row_bytes as _input_
 from demiflow.execution.contracts.record_codec import canonical_record_json as _canonical, record_identity as _hash_id
 
 IMAGE_VERSION = "demiflow-kernel-image-v3"
+PURE_IMAGE_VERSION = 'demiflow-kernel-image-pure-drained-v1'
 IMAGE_MEDIA_TYPE = "application/x-demiflow-kernel-image-v3"
+_PURE_IMAGE_BOUND = 8192  # Closed identity fields plus at most seven int63 counters.
 _SPOOL_OWNER = "kernel-spool"
 # Kinds whose kernel constructs and owns a callable instance, and those among
 # them whose instance is called with a batch (roles of the kind table).
@@ -46,10 +51,202 @@ _BATCH_INSTANCE_KINDS = kinds_with("batch_instance")
 _RECORD_CALL_KINDS = record_call_kinds()
 
 
+def _next_control_count(value, label):
+    if type(value) is not int or not 0 <= value <= CONTROL_INT_MAX:
+        raise _err('CORRUPT_ARTIFACT', 'Invalid engine counter', counter=label)
+    if value == CONTROL_INT_MAX:
+        raise _err('BUDGET_EXCEEDED', 'Engine counter exceeds int63', counter=label)
+    return value + 1
+
+
+def _pure_image_spec(spec):
+    """Sealed ownership/batch facts for kernels without semantic port state."""
+    facts, config = spec.configuration.get('execution_contract'), spec.configuration
+    return (spec.kind != 'union' and spec.state == 'none' and spec.effect == 'pure' and isinstance(facts, Mapping)
+        and facts.get('state_ownership') == 'none' and facts.get('snapshot_mode') == 'none'
+        and facts.get('batch_membership') == 'row' and facts.get('instance_scope') == 'work'
+        and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental'
+        and (config.get('concurrency') is None or type(config.get('concurrency')) is int and config['concurrency'] == 1)
+        and config.get('callable_scope') != 'worker')
+
+
+def pure_fixed_batch_image(spec):
+    """Original untimed business batch, with no semantic state hook or replay reorder."""
+    facts, config = spec.configuration.get('execution_contract'), spec.configuration
+    return (spec.kind == 'MapBatchesOp' and spec.state == 'none' and spec.effect == 'pure'
+        and isinstance(facts, Mapping) and facts.get('state_ownership') == 'none'
+        and facts.get('snapshot_mode') == 'none' and facts.get('batch_membership') == 'fixed'
+        and facts.get('instance_scope') == 'work'
+        and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental'
+        and type(config.get('batch_size')) is int and config['batch_size'] > 0
+        and (config.get('concurrency') is None or type(config.get('concurrency')) is int and config['concurrency'] == 1)
+        and not config.get('flush_interval')
+        and config.get('callable_scope') != 'worker' and not config.get('task_batch_rows'))
+
+
+def _fixed_batch_image_template():
+    maximum, text = 2**63 - 1, '\U0010ffff' * 256
+    # This is the existing general v3 image, including all partial Records
+    # only. No payload, function or live kernel
+    # is encoded by this passive query. Empty batch framing is counted here;
+    # each Record fragment and its separator is added below.
+    image = dict(schema_version=IMAGE_VERSION, kind=text, occurrence_id=text,
+        partition_id=text, config_digest='f' * 64, state=None, ports={}, batch=[],
+        batch_ordinal=maximum, batch_remaining_ms=None, groups={}, group_base={},
+        timer_deadline=None, output_cursor=maximum, call_ordinal=maximum,
+        worker_states=None, worker_calls=None, call_slots=[0], inflight_calls=[], aggregate_state=None)
+    return image
+
+
+def _pending_image_template(spec):
+    from demiflow.execution.operator_bindings.checkpoint import pending_image_capability
+    fact = pending_image_capability(spec)
+    if fact is None:
+        return None
+    image = _fixed_batch_image_template()
+    count = fact['concurrent_calls']
+    image['call_slots'] = list(range(count))
+    image['inflight_calls'] = [dict(slot=slot, scope='f' * 64, ordinal=2**63 - 1, emitted=2**63 - 1,
+                                  input=()) for slot in range(count)]
+    image['batch_remaining_ms'] = 2**63 - 1
+    return image, fact['input_rows'] * (count + 1)
+
+
+def kernel_image_bound(spec: KernelSpec, *, bounds, buffered_record_bytes=None) -> int:
+    """The actual format limit, without constructing or inspecting a callable."""
+    pending = _pending_image_template(spec)
+    if pending is not None and buffered_record_bytes is not None:
+        image, members = pending
+        return len(state_codec.dumps(image, max_bytes=bounds.max_control_bytes)) + members * (buffered_record_bytes + 1)
+    if spec.kind == 'union':
+        image = _fixed_batch_image_template()
+        image['ports'] = {port.name: dict(refs=[], pending=[], eoi=False, count=0, bytes=0)
+                          for port in spec.inputs}
+        return len(state_codec.dumps(image, max_bytes=bounds.max_control_bytes))
+    if _pure_image_spec(spec):
+        return min(_PURE_IMAGE_BOUND, bounds.max_state_bytes)
+    if buffered_record_bytes is not None and pure_fixed_batch_image(spec):
+        if type(buffered_record_bytes) is not int or buffered_record_bytes <= 0:
+            raise _err('INVALID_CONTRACT', 'Batch image needs its complete original Record fragment bound')
+        image = _fixed_batch_image_template()
+        fixed = len(state_codec.dumps(image, max_bytes=262144))
+        # Do not clip a complete partial-batch proof to the state budget. The
+        # original planner must then decline optional capture if it cannot fit.
+        return fixed + spec.configuration['batch_size'] * (buffered_record_bytes + 1)
+    return bounds.max_state_bytes
+
+
+def kernel_capture_workspace_bound(spec, *, bounds, buffered_record_bytes, buffered_record_memory_bytes):
+    """Original partial-batch v3 encoding peak, including the complete input owners."""
+    pending = _pending_image_template(spec)
+    if pending is not None:
+        image, members = pending
+        return state_codec.embedded_records_workspace_bound(image, max_bytes=bounds.max_control_bytes,
+            record_count=members, record_bytes=buffered_record_bytes,
+            record_memory_bytes=buffered_record_memory_bytes)
+    if not pure_fixed_batch_image(spec):
+        return 0
+    return state_codec.embedded_records_workspace_bound(_fixed_batch_image_template(),
+        max_bytes=262144, record_count=spec.configuration['batch_size'],
+        record_bytes=buffered_record_bytes, record_memory_bytes=buffered_record_memory_bytes)
+
+
 def _segment_rows(services: RuntimeServices) -> int:
     # A maximum-sized row is not a prediction of each row's actual size.
     # The port independently admits encoded bytes before growing the segment.
     return 8192
+
+
+def finite_spool_windows(spec: KernelSpec, *, bounds, memory_bytes: int):
+    """Partition one original working grant across finite inputs and execution.
+
+    ``memory_bytes`` excludes the existing task-load and resident-instance
+    owners. Each actual finite port receives ``port_bytes``; the two recovery
+    ports retain separate reservations because their hook is discovered at
+    instance startup. Codec and native state/output execution use the remaining
+    named windows. The result allocates no resource and authorizes no spill.
+    """
+    from types import MappingProxyType
+    from demiflow.execution.contracts.dataflow import Bounds
+    if (type(spec) is not KernelSpec or type(bounds) is not Bounds
+            or type(memory_bytes) is not int or not 0 < memory_bytes <= CONTROL_INT_MAX):
+        raise _err('INVALID_CONTRACT', 'Finite spool needs its original positive working grant')
+    if len(spec.inputs) > bounds.max_nodes:
+        raise _err('BUDGET_EXCEEDED', 'Finite spool port membership exceeds its original bound')
+    ports = sum(port.requirement == 'finite_complete' or spec.kind == 'union' for port in spec.inputs)
+    available = min(memory_bytes, bounds.max_resident_bytes)
+    codec = min(bounds.max_batch_bytes, available // 4)
+    retained = (available - codec) // 2
+    execution = available - codec - retained
+    per_port = retained // (ports + 2)
+    if min(codec, execution, per_port) <= 0:
+        raise _err('RESOURCE_INFEASIBLE', 'Finite input, codec and execution cannot fit the original grant')
+    return MappingProxyType(dict(port_bytes=per_port, recovery_input_bytes=per_port,
+        recovery_output_bytes=per_port, codec_bytes=codec, execution_bytes=execution))
+
+
+def finite_spool_record_bound(*, bounds, policy, payload_bytes: int, block_partition=False) -> int:
+    """Complete original state-codec fragment for the proved closed grammar.
+
+    Only the caller's hard payload proof may narrow this passive calculation.
+    The input has its original source metadata and no external/native material;
+    arbitrary callbacks and hints cannot establish these facts. This is neither
+    a runtime byte cap nor the different record_frames representation.
+    """
+    import json
+    from demiflow.execution.contracts.dataflow import Bounds, RuntimePolicy
+    from demiflow.execution.contracts.recovery_contract import document
+    from demiflow.execution.worker.checkpoint_budget import _closed_record_metadata
+    if (type(bounds) is not Bounds or type(policy) is not RuntimePolicy
+            or type(payload_bytes) is not int or not 0 < payload_bytes <= bounds.max_row_bytes
+            or type(block_partition) is not bool):
+        raise _err('INVALID_CONTRACT', 'Finite record proof requires original closed metadata and a hard payload bound')
+    metadata = _closed_record_metadata(policy=policy, block_partition=block_partition)
+    document_bytes = payload_bytes + len(document(metadata, bounds.max_control_bytes))
+    prefix = json.dumps(['record', 'f' * 64, CONTROL_INT_MAX],
+                        separators=(',', ':'), ensure_ascii=False).encode()[:-1] + b',"'
+    # record_fragment embeds one valid UTF-8 document; only quotes/backslashes
+    # gain a byte. Keep the original list envelope as its max_bytes check does.
+    return (len(prefix) + 2 * document_bytes + 2
+            + len(state_codec.RECORD_LIST_PREFIX) + len(state_codec.RECORD_LIST_SUFFIX))
+
+
+def finite_spool_input_bound(*, rows: int, record_bytes: int, material_bytes: int,
+                            segment_rows: int, bounds) -> int:
+    """Passive complete-input proof for original plain, no-material Records.
+
+    The caller proves the closed source grammar and supplies a complete
+    retained_record_bytes upper bound in material_bytes, including its shell
+    and metadata, and the original complete codec bound in record_bytes.
+    Neither a payload bound nor a row-count hint supplies that proof. Native
+    blocks, borrowed refs and arbitrary callbacks are outside this first proof.
+    Byte boundaries can seal every row even before segment_rows is reached.
+    """
+    from demiflow.execution.contracts.dataflow import Bounds
+    if (type(bounds) is not Bounds or type(rows) is not int or not 0 <= rows <= CONTROL_INT_MAX
+            or any(type(value) is not int or not 0 < value <= CONTROL_INT_MAX
+                   for value in (record_bytes, material_bytes, segment_rows))
+            or record_bytes > bounds.max_batch_bytes):
+        raise _err('INVALID_CONTRACT', 'Finite input needs complete original row and material proofs')
+    result = 1536 + rows * (material_bytes + 16 + 64)
+    if result > CONTROL_INT_MAX:
+        raise _err('BUDGET_EXCEEDED', 'Finite input holding exceeds int63')
+    return result
+
+
+class _FiniteWindowServices:
+    """Narrow one original working grant without copying its service owners."""
+    __slots__ = ('_original', 'bounds', 'sealed_bounds', 'measured_workspace')
+
+    def __init__(self, original, maximum):
+        from dataclasses import replace
+        self._original = original
+        self.bounds = replace(original.bounds, max_resident_bytes=maximum)
+        self.sealed_bounds = getattr(original, 'sealed_bounds', None) or original.bounds
+        self.measured_workspace = True
+
+    def __getattr__(self, name):
+        return getattr(self._original, name)
 
 
 def _resolve_instance(spec: KernelSpec, services: RuntimeServices, *, declaration=None) -> Any:
@@ -64,11 +261,18 @@ def _resolve_instance(spec: KernelSpec, services: RuntimeServices, *, declaratio
     from demiflow.data.plan import CallableSpec
     declaration = program.value if declaration is None else declaration
     if isinstance(declaration, CallableSpec):
+        from demiflow.execution.operator_bindings.dataflow_model_factory import instantiate_operator_adapter
+        native = instantiate_operator_adapter(declaration, spec, shared=bool(spec.configuration.get('shared_actor')))
+        if native is not None:
+            return native
         if spec.kind == "BoundMapOp":
             from demiflow.data.plan import BoundMapOp, MapStreamOptions
             op = BoundMapOp(callable=declaration, inputs=dict(spec.configuration["inputs"]),
                             output=spec.configuration.get("output"),
-                            outputs=spec.configuration.get("outputs"), stream_options=MapStreamOptions())
+                            outputs=spec.configuration.get("outputs"), stream_options=MapStreamOptions(
+                                row_result=spec.configuration.get('row_result'),
+                                execution=spec.configuration.get('execution', 'inline'),
+                            ))
             return _FieldCallable(op, shared=bool(spec.configuration.get('shared_actor')))
         instance = declaration.target if spec.configuration.get('shared_actor') else declaration.instantiate()
         if declaration.call_args or declaration.call_kwargs:
@@ -140,25 +344,158 @@ def _close_instance(instance: Any) -> None:
         close()
 
 
-class _SpoolPort:
-    """Bounded durable segment spool for one finite-complete input port."""
+class _SpoolHolding:
+    """Incremental local Record ownership; native parents survive every alias.
 
-    def __init__(self, name: str, services: RuntimeServices, segment_rows: int) -> None:
+    The interval index contains only the original BufferBlock's cached, proven
+    complete native spans. It never walks business bodies or grants transport
+    release. Repeated rows update their block count in constant time.
+    """
+    def __init__(self, bounds):
+        self.bounds = bounds
+        self.rows = self.row_bytes = self.block_bytes = self.backing_bytes = 0
+        self.blocks = {}
+        self.spans = []
+
+    @property
+    def size(self):
+        # Include the bounded index, list/tuple row pointers and descriptor
+        # shells. These conservative metadata charges do not hide body copies.
+        return (1024 + self.row_bytes + self.block_bytes + self.backing_bytes
+                + 16 * self.rows + 768 * len(self.blocks) + 256 * len(self.spans))
+
+    @staticmethod
+    def _change_span(spans, start, stop, change):
+        from bisect import bisect_left
+        if start == stop:
+            return spans, 0
+        left = bisect_left(spans, (start,))
+        if left and spans[left - 1][1] > start:
+            left -= 1
+        right, cursor, changed, delta = left, start, [], 0
+        while right < len(spans) and spans[right][0] < stop:
+            low, high, count = spans[right]
+            if low < start:
+                changed.append((low, start, count))
+            if cursor < low:
+                if change < 0:
+                    raise _err('INVALID_CONTRACT', 'Native spool ownership lost its original span')
+                changed.append((cursor, low, change))
+                delta += low - cursor
+            begin, end = max(start, low), min(stop, high)
+            if count + change:
+                changed.append((begin, end, count + change))
+            else:
+                delta -= end - begin
+            cursor = end
+            if high > stop:
+                changed.append((stop, high, count))
+            right += 1
+        if cursor < stop:
+            if change < 0:
+                raise _err('INVALID_CONTRACT', 'Native spool ownership lost its original span')
+            changed.append((cursor, stop, change))
+            delta += stop - cursor
+        return spans[:left] + changed + spans[right:], delta
+
+    def prepare(self, record, *, remove=False):
+        from demiflow.execution.contracts.buffer_layout import BufferRowRef, buffer_block_resident_charge
+        from demiflow.execution.contracts.record_codec import retained_record_bytes, metadata_bytes, record_body_facts
+        if type(record) is not Record:
+            raise _err('INVALID_CONTRACT', 'Finite input requires an original Record')
+        # Finalize the bounded immutable size facts once before indexing this
+        # holder. Later codec reads must not grow a cached integer behind it.
+        record_body_facts(record, self.bounds, need='all')
+        change = -1 if remove else 1
+        amount = retained_record_bytes(record, self.bounds)
+        key, block, base, spans, backing = None, None, 0, self.spans, 0
+        if type(record.inline) is BufferRowRef:
+            value, block = record.inline, record.inline.block
+            key = id(block), id(block.owner)
+            charge = buffer_block_resident_charge(block)
+            amount -= charge + block._layout_resident_bytes
+            if value.field_map is not None:
+                amount += metadata_bytes(value.field_map)
+            original = self.blocks.get(key)
+            if remove and original is None:
+                raise _err('INVALID_CONTRACT', 'Finite input lost its original backing owner')
+            if original is None or remove and original[1] == 1:
+                # Old validated blocks without a cached parent proof remain
+                # fully charged; no address-based exemption is guessed.
+                incoming = getattr(block, '_retained_spans', ()) if charge else ()
+                parent_bytes = sum(high - low for low, high in incoming)
+                if parent_bytes > charge:
+                    raise _err('INVALID_CONTRACT', 'Finite backing proof exceeds its original charge')
+                base = change * (charge - parent_bytes + block._layout_resident_bytes)
+                for low, high in incoming:
+                    spans, added = self._change_span(spans, low, high, change)
+                    backing += added
+                if len(spans) > self.bounds.max_nodes or len(self.blocks) + (original is None) > self.bounds.max_nodes:
+                    raise _err('BUDGET_EXCEEDED', 'Finite backing index exceeds its original structural bound')
+        block_count = len(self.blocks)
+        if key is not None:
+            original = self.blocks.get(key)
+            block_count += 1 if original is None else -int(remove and original[1] == 1)
+        size = (1024 + self.row_bytes + change * amount + self.block_bytes + base
+                + self.backing_bytes + backing + 16 * (self.rows + change)
+                + 768 * block_count + 256 * len(spans))
+        return size, (change, amount, key, block, base, spans, backing)
+
+    def commit(self, update):
+        change, amount, key, block, base, spans, backing = update
+        self.rows += change
+        self.row_bytes += change * amount
+        self.block_bytes += base
+        self.backing_bytes += backing
+        self.spans = spans
+        if key is not None:
+            original = self.blocks.get(key)
+            count = change + (0 if original is None else original[1])
+            if count:
+                self.blocks[key] = block, count
+            else:
+                del self.blocks[key]
+
+
+class _SpoolPort:
+    """Original Record segments, with persistence only under explicit permission."""
+
+    def __init__(self, name: str, services: RuntimeServices, segment_rows: int, *,
+                 memory_bytes: int, allow_spill: bool) -> None:
+        if (type(memory_bytes) is not int or not 0 < memory_bytes < services.bounds.max_resident_bytes
+                or type(segment_rows) is not int or not 0 < segment_rows <= CONTROL_INT_MAX
+                or type(allow_spill) is not bool):
+            raise _err('INVALID_CONTRACT', 'Finite spool requires explicit bounded memory and spill permission')
         self.name = name
         self._services = services
         self._segment_rows = segment_rows
-        self._refs: list[ArtifactRef] = []
+        self._memory_bytes, self._allow_spill = memory_bytes, allow_spill
+        self._codec_bytes = services.bounds.max_resident_bytes - memory_bytes
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        # The next authenticated store receipt coexists with its original
+        # memory segment before takeover. Reserve its closed maximum shape;
+        # this is metadata in P, never permission to acquire storage.
+        self._spill_ref_bytes = (metadata_bytes(ArtifactRef('f' * 64, CONTROL_INT_MAX,
+            's' * 128, '\U0010ffff' * 1024, RECORD_MEDIA_TYPE)) if allow_spill else 0)
+        self._holding = _SpoolHolding(services.bounds)
+        self._refs: list[ArtifactRef | tuple[Record, ...]] = []
+        self._ref_metadata_bytes = 0
         self._borrowed = []
         self._borrowed_proofs = {}
-        self._pending: list[bytes] = []
-        self._empty_bytes = len(state_codec.dumps([], max_bytes=services.bounds.max_batch_bytes))
-        self._pending_bytes = self._empty_bytes
-        # Retained records coexist with their encoded segment during a flush.
-        self._segment_bytes = min(services.bounds.max_batch_bytes,
-            min(services.bounds.max_resident_bytes, services.bounds.max_batch_bytes + services.bounds.max_row_bytes) // 2)
+        self._borrowed_metadata_bytes = 0
+        self._pending: list[Record] = []
+        self._pending_bytes = 0
+        self._segment_bytes = min(services.bounds.max_batch_bytes, max(1, self._codec_bytes // 8))
         self._eoi = False
         self._count = 0
         self._bytes = 0
+        if self.retained_resident_bytes + self._spill_ref_bytes > memory_bytes:
+            raise _err('RESOURCE_INFEASIBLE', 'Finite spool descriptors exceed their original memory window')
+
+    @property
+    def retained_resident_bytes(self):
+        return (self._holding.size + self._ref_metadata_bytes + self._borrowed_metadata_bytes
+                + 512 + 64 * len(self._refs))
 
     @property
     def eoi(self) -> bool:
@@ -169,21 +506,38 @@ class _SpoolPort:
         return self._count
 
     def limit_order_segments(self, maximum):
-        self._order_write_window = maximum
-        self._pending_workspace = 4096
-        self._segment_bytes = min(self._segment_bytes, max(1, (maximum - 4096) // 2))
+        if type(maximum) is not int or maximum <= 0:
+            raise _err('INVALID_CONTRACT', 'Ordering spool needs a positive original workspace')
+        self._order_write_window = min(maximum, self._codec_bytes)
+        self._segment_bytes = min(self._segment_bytes, max(1, self._order_write_window // 8))
 
-    def bounded_order_records(self, services, input_bytes, metadata_limit):
+    def bounded_order_records(self, services, input_bytes, metadata_limit, *, ordered_members=False):
         from copy import copy
         from demiflow.execution.kernels.ordering import OrderingServices
-        from demiflow.execution.contracts.record_codec import metadata_bytes
-
-        held = metadata_bytes((self._refs, self._borrowed, self._pending, self._borrowed_proofs))
+        # Existing segments, borrowed descriptors and native parents remain
+        # charged to this port's original P. The algorithm's E reader owns
+        # only its new view/iterator and any ordering copy, then its actual
+        # decoded bodies. Charging P again here can make a valid split fail.
+        if (type(input_bytes) is not int or not 0 < input_bytes <= CONTROL_INT_MAX
+                or type(metadata_limit) is not int or not 0 < metadata_limit <= CONTROL_INT_MAX
+                or type(ordered_members) is not bool):
+            raise _err('INVALID_CONTRACT', 'Ordering reader needs its original bounded subwindows')
+        held = 512
+        members = ()
+        if ordered_members and self._borrowed:
+            edge = self._borrowed[0]['input']['edge_id']
+            members = next(channel.producer_partitions for channel in services.assignment.inputs
+                           if channel.edge_id == edge)
+            held += 512 + 128 * (len(members) + len(self._borrowed))
         if held > metadata_limit or held >= input_bytes:
             raise _err('BUDGET_EXCEEDED', 'ordering input descriptors exceed their reader subwindow')
         scoped = copy(self)
         scoped._services = OrderingServices(services, input_bytes)
         scoped._order_input_window = input_bytes - held
+        if members:
+            ordinals = {part: index for index, part in enumerate(members)}
+            scoped._borrowed = sorted(self._borrowed, key=lambda item:
+                (item['position'], ordinals[item['input']['producer']]))
 
         def call(function, *args, _frame_retained=0, **kwargs):
             return function(*args, resident_bytes=stage_resident_bytes(getattr(scoped._services, 'assignment', None)), retained=held + _frame_retained, **kwargs)
@@ -194,44 +548,78 @@ class _SpoolPort:
     def push(self, record: Record) -> None:
         if self._eoi:
             raise _err("INVALID_CONTRACT", "push after port EOI", port=self.name)
-        if _input_row_bytes(record) > self._services.bounds.max_row_bytes:
+        if type(record) is not Record:
+            raise _err('INVALID_CONTRACT', 'Finite spool requires an original Record')
+        next_count = _next_control_count(self._count, 'finite input rows')
+        row_bytes = _input_row_bytes(record)
+        if row_bytes > self._services.bounds.max_row_bytes:
             raise _err("BUDGET_EXCEEDED", "input spool row exceeds max_row_bytes", port=self.name)
-        measured = self._services if getattr(self._services, 'measured_workspace', False) else None
-        raw = state_codec.record_fragment(record, max_bytes=self._services.bounds.max_batch_bytes,
-                                          bounds=None if measured is None else measured.bounds,
-                                          resident_bytes=stage_resident_bytes(getattr(measured, 'assignment', None)), retained=self._pending_bytes)
-        contribution = len(raw)
-        workspace = 0
-        if getattr(self, '_order_write_window', None) is not None:
-            workspace = state_codec.spool_fragment_workspace(raw, self._order_write_window)
-            if self._pending and self._pending_workspace + workspace > self._order_write_window:
-                self._flush()
-        projected = self._pending_bytes + contribution + bool(self._pending)
-        if self._pending and (projected > self._segment_bytes or len(self._pending) >= self._segment_rows):
+        # A closed size projection only chooses segment boundaries. It does
+        # not encode, freeze, copy or authorize the incoming business body.
+        from demiflow.execution.contracts.record_codec import _json_shape, _record_metadata
+        projected_wire = 512 + 6 * (row_bytes + _json_shape(_record_metadata(record),
+            self._services.bounds.max_control_bytes)[0])
+        if self._pending and self._pending_bytes + projected_wire > self._segment_bytes:
             self._flush()
-        self._pending_bytes += contribution + bool(self._pending)
-        self._pending.append(raw)
-        if workspace:
-            self._pending_workspace += workspace
-        self._count += 1
-        if len(self._pending) >= self._segment_rows or self._pending_bytes >= self._segment_bytes:
+        held, update = self._holding.prepare(record)
+        overhead = self.retained_resident_bytes - self._holding.size
+        # Include a future tuple/list segment descriptor before takeover.
+        if held + overhead + 64 + self._spill_ref_bytes > self._memory_bytes and self._allow_spill:
+            self._flush(persist=True)
+            held, update = self._holding.prepare(record)
+            overhead = self.retained_resident_bytes - self._holding.size
+        if held + overhead + 64 + self._spill_ref_bytes > self._memory_bytes:
+            raise _err('BUDGET_EXCEEDED', 'Finite input exceeds its original memory window', port=self.name)
+        self._pending.append(record)
+        self._holding.commit(update)
+        self._count = next_count
+        self._pending_bytes += projected_wire
+        if len(self._pending) >= self._segment_rows:
             self._flush()
 
-    def _flush(self) -> None:
-        if not self._pending:
+    def _flush(self, *, persist: bool = False) -> None:
+        if type(persist) is not bool or persist and not self._allow_spill:
+            raise _err('INVALID_CONTRACT', 'Finite input has no original spill permission')
+        if self._pending:
+            self._refs.append(tuple(self._pending))
+            self._pending = []
+            self._pending_bytes = 0
+        if not persist:
             return
-        if self._bytes + self._pending_bytes > self._services.bounds.max_spill_bytes:
-            raise _err("BUDGET_EXCEEDED", "input spool exceeds max_spill_bytes", port=self.name)
-        # Keep the original list encoding, but stream already admitted fragments
-        # into the store. No second payload encoding or full-batch copy exists.
-        ref = self._services.store.put(state_codec.record_list_chunks(self._pending),
-            max_bytes=self._pending_bytes, media_type=RECORD_MEDIA_TYPE)
-        self._refs.append(ref)
-        self._bytes += self._pending_bytes
-        self._pending = []
-        self._pending_bytes = self._empty_bytes
-        if getattr(self, '_order_write_window', None) is not None:
-            self._pending_workspace = 4096
+        from demiflow.execution.contracts.record_codec import retained_record_bytes, metadata_bytes
+        for index, segment in enumerate(self._refs):
+            if type(segment) is ArtifactRef:
+                continue
+            _check_stop(self._services)
+            fragments, size = [], len(state_codec.RECORD_LIST_PREFIX) + len(state_codec.RECORD_LIST_SUFFIX)
+            for record in segment:
+                raw = state_codec.record_fragment(record, max_bytes=self._services.bounds.max_batch_bytes,
+                    bounds=self._services.bounds, resident_bytes=self._services.bounds.max_resident_bytes,
+                    retained=max(0, self.retained_resident_bytes - retained_record_bytes(record, self._services.bounds))
+                        + size + 64 * len(fragments))
+                size += len(raw) + bool(fragments)
+                if size > self._services.bounds.max_batch_bytes or size + 64 * len(fragments) > self._codec_bytes:
+                    raise _err('BUDGET_EXCEEDED', 'Finite spool segment exceeds its original codec window')
+                fragments.append(raw)
+            if self._bytes + size > min(CONTROL_INT_MAX, self._services.bounds.max_spill_bytes):
+                raise _err('BUDGET_EXCEEDED', 'input spool exceeds max_spill_bytes', port=self.name)
+            if self.retained_resident_bytes + self._spill_ref_bytes > self._memory_bytes:
+                raise _err('BUDGET_EXCEEDED', 'Finite spool has no room for the original storage receipt')
+            # Check the bounded read peak before publishing a segment which
+            # this original port could never decode on replay.
+            if 2 * size + 128 * len(fragments) > self._codec_bytes:
+                raise _err('BUDGET_EXCEEDED', 'Finite spool conversion exceeds its original codec window')
+            raw = b''.join(state_codec.record_list_chunks(fragments))
+            state_codec.admit_spool_image(raw, self._codec_bytes - size - 64 * len(fragments))
+            del raw
+            ref = self._services.store.put(state_codec.record_list_chunks(fragments),
+                max_bytes=size, media_type=RECORD_MEDIA_TYPE)
+            self._refs[index] = ref
+            self._bytes += size
+            self._ref_metadata_bytes += metadata_bytes(ref)
+            for record in segment:
+                _, update = self._holding.prepare(record, remove=True)
+                self._holding.commit(update)
 
     def finish(self) -> None:
         self._flush()
@@ -247,28 +635,64 @@ class _SpoolPort:
         if any((item['input']['edge_id'], item['input']['producer'], item['input']['target']) ==
                (entry['edge_id'], entry['producer'], entry['target']) for item in self._borrowed):
             raise _err('CORRUPT_ARTIFACT', 'duplicate borrowed input member')
-        self._flush()  # Preserve any historical/local owned prefix before a ref.
-        candidate = {'position':len(self._refs),'input':dict(entry)}
+        if self._count + entry['rows'] > CONTROL_INT_MAX:
+            raise _err('BUDGET_EXCEEDED', 'Finite borrowed row count exceeds int63')
+        candidate = {'position':len(self._refs) + bool(self._pending),'input':dict(entry)}
         state_codec.dumps(self._borrowed + [candidate], max_bytes=self._services.bounds.max_state_bytes)
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        added = metadata_bytes(candidate) + 128
+        if self.retained_resident_bytes + added + 64 > self._memory_bytes:
+            raise _err('BUDGET_EXCEEDED', 'Finite borrowed descriptors exceed their original window')
+        self._flush()  # Seal only; preserve the local memory prefix without I/O.
         self._borrowed.append(candidate)
+        self._borrowed_metadata_bytes += added
         from demiflow.execution.worker.finite_input import _ValidatedFiniteEntry
         if type(entry) is _ValidatedFiniteEntry:
-            self._borrowed_proofs[len(self._borrowed)-1] = entry
+            proof_bytes = metadata_bytes(entry) + 128
+            if self.retained_resident_bytes + proof_bytes <= self._memory_bytes:
+                self._borrowed_proofs[len(self._borrowed)-1] = entry
+                self._borrowed_metadata_bytes += proof_bytes
         if not self._projection_metadata_fits():
-            self._borrowed_proofs.clear()
+            self._clear_borrowed_proofs()
         self._count += entry['rows']
+
+    def whole_seal(self):
+        if not self._eoi or self._pending or self._refs or not self._borrowed:
+            raise _err('INVALID_CONTRACT', 'Whole write requires a completed finite exchange')
+        distinct = {item['input']['seal_ref'] for item in self._borrowed}
+        if len(distinct) != 1:
+            raise _err('FENCED', 'Whole write input spans different finite seals')
+        return next(iter(distinct))
 
     def records(self) -> Iterator[Record]:
         return _SpoolRecords(self)
 
     def _projection_metadata_fits(self):
         raw = state_codec.dumps(self._borrowed, max_bytes=self._services.bounds.max_state_bytes)
-        return 3 * len(raw) <= self._services.bounds.max_state_bytes
+        return (3 * len(raw) <= self._services.bounds.max_state_bytes
+                and self.retained_resident_bytes <= self._memory_bytes)
+
+    def _clear_borrowed_proofs(self):
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        self._borrowed_proofs.clear()
+        self._borrowed_metadata_bytes = metadata_bytes(self._borrowed)
+
+    def _retain_borrowed_proof(self, index, proof):
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        if self._borrowed_proofs.get(index) is proof:
+            return True
+        previous = self._borrowed_proofs.get(index)
+        added = metadata_bytes(proof) + 128 - (0 if previous is None else metadata_bytes(previous) + 128)
+        if self.retained_resident_bytes + added > self._memory_bytes:
+            return False
+        self._borrowed_proofs[index] = proof
+        self._borrowed_metadata_bytes += added
+        return True
 
     def _join_records(self, fields):
         from demiflow.execution.worker.finite_input import validate_finite_members, validate_borrowed_entry, _validated_entry
         if not self._projection_metadata_fits():
-            self._borrowed_proofs.clear()
+            self._clear_borrowed_proofs()
             yield from self._records()
             return
         # Restored mappings carry no live capability. Revalidate each complete
@@ -283,13 +707,16 @@ class _SpoolPort:
             verified = validate_finite_members(self._services, entry['seal_ref'], spec, target=entry['target'])
             from demiflow.execution.worker.finite_input import _ValidatedFiniteEntry
             if any(type(fresh) is not _ValidatedFiniteEntry for fresh in verified):
-                self._borrowed_proofs.clear()
+                self._clear_borrowed_proofs()
                 yield from self._records()
                 return
             for other, candidate in enumerate(self._borrowed):
                 for fresh in verified:
                     if dict(fresh) == candidate['input']:
-                        self._borrowed_proofs[other] = fresh
+                        if not self._retain_borrowed_proof(other, fresh):
+                            self._clear_borrowed_proofs()
+                            yield from self._records()
+                            return
             _validated_entry(self._services, entry, self._borrowed_proofs.get(index))
         yield from self._records(join_keys=fields)
 
@@ -313,98 +740,164 @@ class _SpoolPort:
                 pending = next(borrowed, None)
             if index < len(self._refs):
                 ref = self._refs[index]
-                window = getattr(self, '_order_input_window', None)
+                if type(ref) is tuple:
+                    yield from ref
+                    continue
+                window = min(getattr(self, '_order_input_window', self._codec_bytes), self._codec_bytes)
                 options = {}
                 if window is not None:
                     if 2 * ref.size_bytes + 4096 > window:
                         raise _err('BUDGET_EXCEEDED', 'shuffle input segment exceeds its reader subwindow')
-                    options['chunk_bytes'] = min(4096, max(1, window // 32))
+                    options['chunk_bytes'] = min(4096, self._services.bounds.max_row_bytes, max(1, window // 32))
                 data = b"".join(self._services.store.read(ref, max_bytes=ref.size_bytes, **options))
                 if window is not None:
                     state_codec.admit_spool_image(data, window)
-                yield from state_codec.loads(data, max_bytes=self._services.bounds.max_batch_bytes)
-        for fragment in self._pending:
+                records = state_codec.loads(data, max_bytes=self._services.bounds.max_batch_bytes)
+                if type(records) is not list or any(type(record) is not Record for record in records):
+                    raise _err('CORRUPT_ARTIFACT', 'Finite spool artifact is not an original Record segment')
+                yield from records
+                del records, data
+        for record in self._pending:
             _check_stop(self._services)
-            raw = b''.join(state_codec.record_list_chunks((fragment,)))
-            if getattr(self, '_order_input_window', None) is not None:
-                state_codec.admit_spool_image(raw, self._order_input_window)
-            yield from state_codec.loads(raw, max_bytes=self._services.bounds.max_batch_bytes)
+            yield record
 
     def release(self) -> None:
+        errors, remaining = [], []
         for ref in self._refs:
-            self._services.store.release(ref, owner=_SPOOL_OWNER)
-        self._refs = []
+            if type(ref) is tuple:
+                continue
+            try:
+                self._services.store.release(ref, owner=_SPOOL_OWNER)
+            except BaseException as exc:
+                remaining.append(ref)
+                errors.append(exc)
+        self._refs = remaining
         # A borrower never releases or deletes the producer's immutable refs.
         self._borrowed = []
         self._borrowed_proofs = {}
         self._pending = []
-        self._pending_bytes = self._empty_bytes
+        self._pending_bytes = 0
+        self._holding = _SpoolHolding(self._services.bounds)
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        self._ref_metadata_bytes = sum(metadata_bytes(ref) for ref in remaining)
+        self._borrowed_metadata_bytes = 0
+        self._bytes = sum(ref.size_bytes for ref in remaining)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise BaseExceptionGroup('spool cleanup failed', errors)
+
+    def _stable_image(self, image):
+        from demiflow.execution.contracts.record_codec import admit_workspace, raw_workspace
+        maximum = self._services.bounds.max_state_bytes
+        window = self._services.bounds.max_resident_bytes
+        state_codec.measure(image, max_bytes=maximum, workspace_bytes=window)
+        raw = state_codec.dumps(image, max_bytes=maximum,
+            admit=lambda amount: admit_workspace(self.retained_resident_bytes + amount,
+                self._services.bounds, resident_bytes=window))
+        admit_workspace(self.retained_resident_bytes + len(raw) + raw_workspace(raw, typed=False),
+            self._services.bounds, resident_bytes=window)
+        return state_codec.loads(raw, max_bytes=maximum)
 
     def snapshot(self) -> dict[str, Any]:
-        # Persist each bounded pending segment, keeping the recovery image a
-        # small set of original artifact references even with multiple ports.
-        self._flush()
-        return {
+        # The codec creates an independent data-only image. No live peer,
+        # mutable body, store write or change to this port crosses capture.
+        image = {
             "refs": list(self._refs), "pending": list(self._pending),
             "eoi": self._eoi, "count": self._count, "bytes": self._bytes,
-            **({'borrowed':[{'position':x['position'],'input':dict(x['input'])}
-                            for x in self._borrowed]} if self._borrowed else {}),
+            **({'borrowed': [{'position': item['position'], 'input': dict(item['input'])}
+                            for item in self._borrowed]} if self._borrowed else {}),
         }
+        return self._stable_image(image)
 
     def restore(self, snap: Mapping[str, Any]) -> None:
-        self._refs = list(snap["refs"])
+        fields = {'refs', 'pending', 'eoi', 'count', 'bytes'}
+        if (type(snap) is not dict or set(snap) not in (fields, fields | {'borrowed'})
+                or type(snap['refs']) is not list or type(snap['pending']) is not list
+                or type(snap['eoi']) is not bool
+                or any(type(snap[key]) is not int or not 0 <= snap[key] <= CONTROL_INT_MAX
+                       for key in ('count', 'bytes'))):
+            raise _err('CORRUPT_ARTIFACT', 'Invalid original finite spool image')
+        if self._refs or self._pending or self._borrowed or self._count:
+            raise _err('INVALID_CONTRACT', 'Finite restore requires an empty original port')
+        if (len(snap['pending']) > self._segment_rows or snap['eoi'] and snap['pending']
+                or len(snap['refs']) > self._memory_bytes // 64):
+            raise _err('CORRUPT_ARTIFACT', 'Invalid finite segment membership')
+        from demiflow.execution.contracts.buffer_layout import BufferRowRef
+        def records(segment):
+            if type(segment) not in (tuple, list) or len(segment) > self._segment_rows:
+                raise _err('CORRUPT_ARTIFACT', 'Invalid finite memory segment')
+            for record in segment:
+                if type(record) is not Record or type(record.inline) is BufferRowRef:
+                    raise _err('CORRUPT_ARTIFACT', 'Finite image contains a live or invalid Record owner')
+                if _input_row_bytes(record) > self._services.bounds.max_row_bytes:
+                    raise _err('BUDGET_EXCEEDED', 'restored spool row exceeds max_row_bytes')
+            return segment
+        records(snap['pending'])
+        for segment in snap['refs']:
+            if type(segment) is ArtifactRef:
+                if (segment.store_id != self._services.store.store_id or segment.media_type != RECORD_MEDIA_TYPE
+                        or segment.size_bytes > self._services.bounds.max_batch_bytes):
+                    raise _err('CORRUPT_ARTIFACT', 'Finite image reference differs from its original store or codec')
+            elif type(segment) is not tuple or not records(segment):
+                raise _err('CORRUPT_ARTIFACT', 'Invalid finite image segment')
         borrowed = snap.get('borrowed', [])
         if type(borrowed) is not list or len(borrowed) > self._services.bounds.max_partitions:
             raise _err('CORRUPT_ARTIFACT', 'invalid borrowed input membership')
         from demiflow.execution.worker.finite_input import validate_borrowed_entry
-        previous = 0
-        members = set()
+        previous, members = 0, set()
         for item in borrowed:
-            if (type(item) is not dict or set(item) != {'position','input'}
+            if (type(item) is not dict or set(item) != {'position', 'input'}
                     or type(item['position']) is not int
-                    or not previous <= item['position'] <= len(self._refs)):
+                    or not previous <= item['position'] <= len(snap['refs'])):
                 raise _err('CORRUPT_ARTIFACT', 'borrowed input order differs from owned prefix')
             validate_borrowed_entry(self._services, item['input'])
             entry = item['input']
-            member = (entry['edge_id'], entry['producer'], entry['target'])
+            member = entry['edge_id'], entry['producer'], entry['target']
             if member in members:
                 raise _err('CORRUPT_ARTIFACT', 'duplicate borrowed input member')
             members.add(member)
             previous = item['position']
-        state_codec.dumps(borrowed, max_bytes=self._services.bounds.max_state_bytes)
-        self._borrowed = list(borrowed)
-        self._borrowed_proofs = {}
-        pending = list(snap["pending"])
-        # Old images may contain in-memory pending records. Retain that format
-        # and derive byte admission from the actual restored data, never a new
-        # claimed counter or a row-size estimate.
-        if len(pending) > self._segment_rows:
-            raise _err("BUDGET_EXCEEDED", "restored spool exceeds segment row bound")
-        if any(_input_row_bytes(record) > self._services.bounds.max_row_bytes for record in pending):
-            raise _err("BUDGET_EXCEEDED", "restored spool row exceeds max_row_bytes")
-        self._pending = []
-        self._pending_bytes = self._empty_bytes
-        measured = self._services if getattr(self._services, 'measured_workspace', False) else None
-        for record in pending:
-            raw = state_codec.record_fragment(record, max_bytes=self._services.bounds.max_batch_bytes,
-                                              bounds=None if measured is None else measured.bounds,
-                                          resident_bytes=stage_resident_bytes(getattr(measured, 'assignment', None)), retained=self._pending_bytes)
-            self._pending_bytes += len(raw) + bool(self._pending)
-            self._pending.append(raw)
-        if getattr(self, '_order_write_window', None) is not None:
-            self._pending_workspace = 4096 + sum(state_codec.spool_fragment_workspace(raw,
-                self._order_write_window) for raw in self._pending)
-            if self._pending_workspace > self._order_write_window:
-                raise _err('BUDGET_EXCEEDED', 'restored shuffle pending rows exceed their reader subwindow')
-        if self._pending_bytes > self._services.bounds.max_batch_bytes:
-            raise _err('BUDGET_EXCEEDED', 'restored spool exceeds batch byte bound')
-        self._eoi = bool(snap["eoi"])
-        if (type(snap['count']) is not int or type(snap['bytes']) is not int
-                or snap['count'] < sum(item['input']['rows'] for item in borrowed)
-                or snap['bytes'] < 0):
-            raise _err('CORRUPT_ARTIFACT', 'invalid restored spool row or byte count')
-        self._count = snap['count']
-        self._bytes = snap['bytes']
+        # All validation and admission happens on an unpublished candidate.
+        # A failed artifact read, count proof or copy leaves this port empty.
+        image = self._stable_image(snap)
+        candidate = _SpoolPort(self.name, self._services, self._segment_rows,
+                              memory_bytes=self._memory_bytes, allow_spill=self._allow_spill)
+        candidate._refs = image['refs']
+        candidate._borrowed = image.get('borrowed', [])
+        candidate._pending = image['pending']
+        from demiflow.execution.contracts.record_codec import metadata_bytes, _json_shape, _record_metadata
+        candidate._borrowed_metadata_bytes = metadata_bytes(candidate._borrowed)
+        count, size = sum(item['input']['rows'] for item in borrowed), 0
+        for segment in (*candidate._refs, candidate._pending):
+            if type(segment) is ArtifactRef:
+                candidate._ref_metadata_bytes += metadata_bytes(segment)
+                data = b''.join(self._services.store.read(segment, max_bytes=segment.size_bytes,
+                    chunk_bytes=min(4096, self._codec_bytes)))
+                state_codec.admit_spool_image(data, self._codec_bytes)
+                decoded = state_codec.loads(data, max_bytes=self._services.bounds.max_batch_bytes)
+                records(decoded)
+                count += len(decoded)
+                size += segment.size_bytes
+                del data, decoded
+                continue
+            count += len(segment)
+            for record in segment:
+                held, update = candidate._holding.prepare(record)
+                if held + candidate.retained_resident_bytes - candidate._holding.size > self._memory_bytes:
+                    raise _err('BUDGET_EXCEEDED', 'Restored finite input exceeds its original memory window')
+                candidate._holding.commit(update)
+        if count != snap['count'] or size != snap['bytes'] or size > self._services.bounds.max_spill_bytes:
+            raise _err('CORRUPT_ARTIFACT', 'Finite spool image row or byte count differs from its actual segments')
+        if candidate.retained_resident_bytes > self._memory_bytes:
+            raise _err('BUDGET_EXCEEDED', 'Restored finite descriptors exceed their original window')
+        candidate._pending_bytes = sum(512 + 6 * (_input_row_bytes(record)
+            + _json_shape(_record_metadata(record), self._services.bounds.max_control_bytes)[0])
+            for record in candidate._pending)
+        for name in ('_refs', '_pending', '_pending_bytes', '_holding', '_borrowed',
+                     '_borrowed_proofs', '_borrowed_metadata_bytes', '_ref_metadata_bytes'):
+            setattr(self, name, getattr(candidate, name))
+        self._eoi, self._count, self._bytes = snap['eoi'], count, size
 
 
 class _SpoolRecords:
@@ -459,18 +952,81 @@ def _exceeds_record_batch(records, services):
     return False
 
 
+class OperatorInstancePool:
+    """Retain detachable operators under one original physical Worker owner."""
+
+    def __init__(self):
+        self._owned = {}
+        self._idle = set()
+
+    def borrow(self, key):
+        if key not in self._idle:
+            if key in self._owned:
+                raise _err('FENCED', 'Resident operator slot still owns an earlier work')
+            return None
+        self._idle.remove(key)
+        return self._owned[key]
+
+    def own(self, key, instance):
+        if key in self._owned:
+            raise _err('FENCED', 'Resident operator slot already has an owner')
+        self._owned[key] = instance
+
+    def park(self, key, instance):
+        if self._owned.get(key) is not instance or key in self._idle:
+            raise _err('FENCED', 'Resident operator slot has no current owner')
+        self._idle.add(key)
+
+    def close_instance(self, key, instance, *, deadline=None):
+        if self._owned.get(key) is not instance:
+            raise _err('FENCED', 'Resident operator close has the wrong owner')
+        self._idle.discard(key)
+        instance.close(deadline=deadline)
+        del self._owned[key]
+
+    def close(self, *, deadline=None):
+        """Physically close all retained owners after the Worker stops admitting work."""
+        errors = []
+        for key, instance in tuple(self._owned.items()):
+            try:
+                self.close_instance(key, instance, deadline=deadline)
+            except BaseException as exc:
+                errors.append(exc)
+        if errors:
+            raise BaseExceptionGroup('resident operator cleanup failed', errors)
+
+
 class OperatorKernel:
     """K016: the only concrete Kernel; construction performs no execution."""
 
     def __init__(self, spec: KernelSpec, *, services: RuntimeServices, partition_id: str,
-                 finite_services: RuntimeServices | None = None) -> None:
+                 finite_services: RuntimeServices | None = None,
+                 instance_pool: OperatorInstancePool | None = None) -> None:
         if spec.kind not in KERNEL_KINDS:
             raise _err("INVALID_CONTRACT", "unknown kernel kind", kind=spec.kind)
         self._spec = spec
+        from demiflow.execution.operator_bindings.work import resolve_operator_adapter
+        self._adapter = resolve_operator_adapter(spec)
+        self._instance_pool = instance_pool
+        self._resident_slots = {}
         from demiflow.execution.journal.dataflow_operator_observations import CallbackObservations
-        self.observations = CallbackObservations()
+        self.observations = CallbackObservations(diagnostics=getattr(services, 'diagnostics', None),
+            occurrence=_occurrence(spec), assignment_epoch=getattr(services, 'assignment_epoch', None))
         self._services = services
         self._finite_services = services if finite_services is None else finite_services
+        working = spec.profile.requests.get('memory_bytes')
+        costs = tuple(spec.configuration.get(name, 0) for name in ('task_load_bytes', 'instance_resident_bytes'))
+        if (type(working) is not int or not 0 < working <= CONTROL_INT_MAX
+                or any(type(value) is not int or not 0 <= value <= CONTROL_INT_MAX for value in costs)
+                or sum(costs) >= working):
+            raise _err('INVALID_CONTRACT', 'Finite execution requires its original positive working grant')
+        self._finite_windows = finite_spool_windows(spec, bounds=services.bounds, memory_bytes=working-sum(costs))
+        self._spool_services = _FiniteWindowServices(self._finite_services,
+            self._finite_windows['port_bytes'] + self._finite_windows['codec_bytes'])
+        self._recovery_services = _FiniteWindowServices(services,
+            self._finite_windows['recovery_input_bytes'] + self._finite_windows['codec_bytes'])
+        if any(port.requirement == 'finite_complete' or spec.kind == 'union' for port in spec.inputs):
+            self._finite_services = _FiniteWindowServices(self._finite_services, self._finite_windows['execution_bytes'])
         from demiflow.execution.storage.record_schema import RecordSchemas
         self._schemas = RecordSchemas(services)
         self._partition_id = partition_id
@@ -483,13 +1039,15 @@ class OperatorKernel:
         self._reducer_retained_bytes = 0
         self._order_retained_bytes = 0
         self._closed = False
+        self._closing = False
         self._restored = False
         self._image: dict[str, Any] | None = None
         self._segment_rows = _segment_rows(services)
         self._ports: dict[str, _SpoolPort] = {
-            port.name: _SpoolPort(port.name, self._finite_services, self._segment_rows)
+            port.name: _SpoolPort(port.name, self._spool_services, self._segment_rows,
+                                 memory_bytes=self._finite_windows['port_bytes'], allow_spill=False)
             for port in spec.inputs
-            if port.requirement == "finite_complete" or spec.kind in ("union", "StreamPrependOp")
+            if port.requirement == "finite_complete" or spec.kind == "union"
         }
         if spec.kind == 'RandomShuffleOp' and 'shuffle_order_version' in spec.configuration:
             from demiflow.execution.kernels.shuffle_order import shuffle_windows
@@ -504,17 +1062,28 @@ class OperatorKernel:
             input_bytes, metadata_bytes, _ = sort_windows(self._finite_services)
             for port in self._ports.values():
                 port.limit_order_segments(input_bytes - metadata_bytes)
+        elif spec.kind == 'AggregateOp':
+            from demiflow.execution.kernels.aggregate import aggregate_window
+            input_bytes, _ = aggregate_window(spec, self._finite_services)
+            for port in self._ports.values():
+                port.limit_order_segments(input_bytes)
         self._port_order = tuple(port.name for port in spec.inputs)
         self._batch: list[Record] = []
+        self._batch_retained_bytes = 0
+        self._track_batch_retained = (pure_fixed_batch_image(spec)
+                                      or getattr(services, 'measured_workspace', False))
         self._batch_deadline = None
         self._batch_ordinal = 0
         self._batch_membership = None
+        self._fixed_write_batch = spec.configuration.get('completion_barrier') == 'ordered_fixed_write'
         self._max_batch = int(spec.configuration.get("batch_size") or spec.configuration.get("max_batch") or spec.configuration.get("default_batch_size") or 256)
         self._groups: dict[str, list[dict[str, Any]]] = {}
         self._group_base: dict[str, dict[str, Any]] = {}
+        self._group_materials: dict[str, list[tuple[ArtifactRef, ...]]] = {}
         self._timer_deadline: int | None = None
         self._group_bytes = {}
         self._group_buffer_bytes = 0
+        self._group_retained_bytes = 0
         self._emitted = 0
         self._skip = 0
         self._finish_cursor = None
@@ -531,6 +1100,11 @@ class OperatorKernel:
             raise _err('INVALID_CONTRACT', 'invalid logical callback task policy')
         self._task_frontier = 0
         self._task_ordinal = None
+        # A private task can retire its semantic owner while the invocation
+        # cursor still belongs to this occurrence. The live instance remains
+        # authoritative when present; this field carries its cursor across the
+        # owner-free boundary and repeated checkpoints there.
+        self._task_call_ordinal = 0
         self._task_group = spec.configuration.get('task_group', self._occurrence)
         self._task_origin = spec.configuration.get('task_origin', True)
         if type(self._task_origin) is not bool:
@@ -571,13 +1145,13 @@ class OperatorKernel:
 
     # -- K017 start ---------------------------------------------------------
     def start(self) -> None:
-        if self._closed:
+        if self._closed or self._closing:
             raise _err("INVALID_CONTRACT", "cannot start a closed kernel")
         if self._started:
             return
         self._validate_profile()
         try:
-            if self._spec.kind in _INSTANCE_KINDS:
+            if self._spec.kind in _INSTANCE_KINDS or self._spec.configuration.get('write_selection'):
                 count = self._concurrency if self._worker_scope else 1
                 self._instances = [None] * count
                 key = self._spec.configuration.get('program')
@@ -587,7 +1161,7 @@ class OperatorKernel:
                 self._program = program
                 from demiflow.data.plan import CallableSpec
                 factory = (program is not None and isinstance(program.value, CallableSpec)
-                           and program.value.is_class)
+                           and program.value.is_class and self._shared_actor is None)
                 # Existing instances own lifecycle even for empty input. Class
                 # declarations acquire resources only for an invoked/restored slot.
                 if self._task_rows:
@@ -607,16 +1181,22 @@ class OperatorKernel:
                 if not factory and not (self._task_rows and self._image is not None):
                     for slot in range(count):
                         self._create_instance(slot)
-                if self._concurrency > 1:
+                execution_slots = (getattr(self._services, 'execution_slots', None)
+                                   if self._spec.configuration.get('control_declaration_id') is not None else None)
+                if self._spec.configuration.get('control_declaration_id') is not None and execution_slots is None:
+                    raise _err('INVALID_CONTRACT', 'Controlled callback has no original execution-slot owner')
+                from demiflow.execution.operator_bindings.checkpoint import pending_image_capability
+                pending = pending_image_capability(self._spec)
+                # A single live call still needs the original bounded queue
+                # when its sealed adapter permits fixing pending input. Calling
+                # it directly would block the business thread that captures it.
+                if (self._concurrency > 1 or execution_slots is not None
+                        or pending is not None and pending['snapshot_pending']):
                     from demiflow.execution.kernels.concurrent_calls import ConcurrentCalls
                     byte_limit = None
                     minimum = self._spec.configuration.get('codec_min_bytes')
                     credit = self._spec.configuration.get('call_input_min_bytes')
                     reserve = self._spec.configuration.get('call_output_min_bytes')
-                    if credit is None and self._spec.kind == 'AsyncMapOp' and minimum is not None:
-                        # Sealed before the credit was declared: only async map
-                        # had a one-row input credit inside its minimum.
-                        credit = self._services.bounds.max_row_bytes
                     if reserve is not None and credit is None:
                         raise _err('INVALID_CONTRACT', 'call output reserve has no sealed input credit')
                     if credit is not None:
@@ -628,17 +1208,97 @@ class OperatorKernel:
                         byte_limit = credit + (reserve or 0) + grant - minimum
                     self._calls = ConcurrentCalls(self._concurrency, check_stop=self._services.check_stop,
                                                   byte_limit=byte_limit, output_reserve=reserve or 0,
-                                                  clock=self.observations.busy)
+                                                  execution_slots=execution_slots,
+                                                  occurrence_id=self._occurrence,
+                                                  ordered=self._spec.configuration.get('ordered_output', False),
+                                                  snapshot_pending=bool((pending or {}).get('snapshot_pending')))
             from demiflow.execution.contracts.dataflow_kinds import NATIVE_BATCH_KINDS as KINDS
             from demiflow.execution.kernels.batch_membership import NativeBatchMembership
-            if self._spec.kind in KINDS:
+            if self._spec.kind in KINDS or self._fixed_write_batch:
+                facts = self._spec.configuration.get('execution_contract')
+                if facts is not None and facts['batch_membership'] != 'fixed':
+                    raise _err('INVALID_CONTRACT', 'Original native batch requires its sealed fixed membership')
                 self._batch_membership = NativeBatchMembership(self._services,self._occurrence,self._partition_id)
             if self._image is not None:
                 self._apply_image(self._image)
             self._started = True
-        except BaseException:
-            self._cleanup_on_failure()
+        except BaseException as error:
+            try:
+                self._cleanup_on_failure()
+            except BaseException as cleanup:
+                error.add_note(f'Original kernel cleanup remains pending: {cleanup!r}')
+                raise error from cleanup
             raise
+
+    def _mark_recovery_restriction(self, reason):
+        self.recovery_restriction = reason
+        self._services.journal.restrict_recovery(self._occurrence)
+
+    def _operator_state_binding(self, slot):
+        from demiflow.execution.operator_bindings.work import OperatorStateBinding
+        from demiflow.execution.kernels.task_scope import snapshot_resident_function, restore_resident_function
+        from demiflow.execution.kernels.operator_state import snapshot_auto_state, restore_auto_state
+
+        assignment = self._services.assignment
+        owner = self._shared_actor.binding['state_owner'] if self._shared_actor is not None else self._occurrence
+        return OperatorStateBinding(
+            identity_parts=(assignment.run_id, assignment.action_id, owner, self._partition_id,
+                            slot if self._worker_scope else 0,
+                            (self._task_ordinal or 0) if self._task_rows and self._shared_actor is None else None),
+            parallelism=1 if self._worker_scope else self._concurrency,
+            mark_restriction=self._mark_recovery_restriction,
+            snapshot_function=snapshot_resident_function, restore_function=restore_resident_function,
+            snapshot_instance=snapshot_auto_state, restore_instance=restore_auto_state,
+        )
+
+    def _resident_key(self, slot, declaration):
+        capabilities = self._spec.configuration.get('execution_contract', {})
+        if capabilities.get('instance_scope') != 'instance':
+            return None
+        if self._shared_actor is not None or self._task_rows or self._adapter.admits is None:
+            raise _err('INVALID_CONTRACT', 'Resident operator has no independently detachable owner')
+        if not self._adapter.admits(declaration):
+            raise _err('FENCED', 'Resident operator differs from the trusted passive factory')
+        work = self._services.work
+        if self._instance_pool is None or work is None:
+            return None
+        assignment = self._services.assignment
+        lease = assignment.lease
+        if work.partition_id != self._partition_id:
+            raise _err('FENCED', 'Resident operator partition differs from its work view')
+        binding = self._spec.configuration['binding_adapter']
+        # plan_id encloses the spec/profile. The physical lease and program
+        # digest distinguish grant, boot and verified owner of the stage slot.
+        return (assignment.run_id, assignment.action_id, assignment.attempt, assignment.fence,
+                assignment.plan_id, assignment.plan_revision, lease.allocation_id, lease.boot_id,
+                lease.grant_ref, lease.stage_id, self._occurrence, self._program.digest,
+                binding['adapter_id'], binding['version'], slot)
+
+    def _install_instance(self, slot, instance):
+        instance.native_scope = (self._occurrence, self._partition_id) + ((slot,) if self._worker_scope else ())
+        if self._task_rows and self._shared_actor is None and not self._worker_scope:
+            instance.native_call_ordinal = self._task_call_ordinal
+        self._instances[slot] = instance
+        if slot == 0:
+            self._instance = instance
+
+    def _detach_slot(self, instance, *, deadline):
+        from functools import partial
+        from demiflow.execution.operator_bindings.work import detach_work
+        if isinstance(instance, AsyncInstance):
+            instance.detach_work(partial(detach_work, adapter=self._adapter), deadline=deadline)
+
+    def _close_slot(self, slot, instance, *, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + self._services.bounds.timeout_ms / 1000
+        self._detach_slot(instance, deadline=deadline)
+        key = self._resident_slots.get(slot)
+        if key is not None:
+            self._instance_pool.close_instance(key, instance, deadline=deadline)
+        elif isinstance(instance, AsyncInstance):
+            instance.close(deadline=deadline)
+        else:
+            _close_instance(instance)
 
     def _create_instance(self, slot):
         from dataclasses import replace
@@ -667,63 +1327,74 @@ class OperatorKernel:
                 max_bytes=self._services.bounds.max_state_bytes,
                 call_args=declaration.call_args, call_kwargs=declaration.call_kwargs, occurrence=self._occurrence)
             declaration = replace(declaration, target=target, call_args=args, call_kwargs=kwargs)
-        instance = _resolve_instance(self._spec, self._services, declaration=declaration)
-        if self._spec.kind in {'prompt', 'embedding', 'agent', 'fetch', 'document'}:
-            from demiflow.execution.operator_bindings.dataflow_models import bind_model_services
-            instance = bind_model_services(instance, self._spec, services=self._services)
-        from demiflow.execution.native_queue.dataflow_acquisition_call import AcquisitionCall
-        from demiflow.execution.native_queue.dataflow_acquisition_call import ProducerCall
-        from demiflow.execution.operator_bindings.dataflow_search import NativeSearchCall
-        # A real native writer declaration already imported its canonical
-        # class while the sealed program was loaded. Merely recognizing an
-        # ordinary callable must not initialize Lance and its driver stack.
-        # Inspect only the known module table, never user class attributes.
-        import sys
-        stream_lance = sys.modules.get('demiflow.execution.native_queue.dataflow_stream_lance')
-        stream_lance_type = (vars(stream_lance).get('StreamLanceCall')
-                             if stream_lance is not None else None)
-        if any(type(instance) is native for native in
-               (AcquisitionCall, ProducerCall, NativeSearchCall, stream_lance_type)):
-            instance.bind(self._services, self._occurrence)
-        from demiflow.data.result_cache import CacheCall
-        if isinstance(instance, CacheCall):
-            restriction = instance.validate_runtime_state(1 if self._worker_scope else self._concurrency)
-            if restriction is not None:
-                self.recovery_restriction = restriction
-                self._services.journal.restrict_recovery(self._occurrence)
-            state_owner = (self._shared_actor.binding['state_owner']
-                           if self._shared_actor is not None else self._occurrence)
-            from demiflow.execution.kernels.task_scope import snapshot_resident_function, restore_resident_function
-            from demiflow.execution.kernels.operator_state import snapshot_auto_state, restore_auto_state
-            instance.bind_checkpoint_cache(_hash_id(['cache-state-owner-v1',
-                self._services.assignment.run_id, self._services.assignment.action_id,
-                state_owner, self._partition_id, slot if self._worker_scope else 0,
-                (self._task_ordinal or 0) if self._task_rows and self._shared_actor is None else None]),
-                snapshot_function=snapshot_resident_function, restore_function=restore_resident_function,
-                snapshot_instance=snapshot_auto_state, restore_instance=restore_auto_state)
-            from demiflow.execution.operator_bindings.dataflow_models import bind_cached_model_services
-            bind_cached_model_services(instance.fn, services=self._services, node_id=self._occurrence)
-        import inspect
+        from demiflow.execution.operator_bindings.work import bind_tasks, bind_work, bind_explicit_resources
+
+        key = self._resident_key(slot, declaration)
+
+        def bind(target, *, rebind=False):
+            return bind_work(target, self._spec, occurrence=self._occurrence, services=self._services,
+                             state_binding=lambda: self._operator_state_binding(slot),
+                             adapter=self._adapter, rebind=rebind)
+
+        borrowed = None if key is None else self._instance_pool.borrow(key)
+        if borrowed is not None:
+            self._resident_slots[slot] = key
+            self._install_instance(slot, borrowed)
+            deadline = time.monotonic() + self._services.bounds.timeout_ms / 1000
+            borrowed.rebind_work(self._services, lambda target: bind(target, rebind=True), deadline=deadline)
+            return
+
+        # Only the original explicit argument graph is rebound. The business
+        # factory sees these values; its target and semantic owner are unchanged.
+        declaration, resources = bind_explicit_resources(declaration, spec=self._spec,
+            services=self._services, occurrence=self._occurrence)
+        lifecycle = None  # Lifecycle control stays in AsyncInstance, not diagnostics.
+        # A unified row map may return an awaitable dynamically even when its
+        # synchronous entry runs in the original bounded thread pool. Resolve
+        # that value on this instance's existing loop under the same call hold.
+        await_calls = (self._spec.configuration.get('row_result') == 'mapping'
+                       if self._spec.kind in {'MapOp', 'BoundMapOp'} else
+                       self._spec.configuration.get('execution') != 'thread')
+        partial = None
+        def retain_partial(instance):
+            instance._adapter_detached = True
+            self._install_instance(slot, instance)
+        if self._shared_actor is None:
+            # Retain a real lifecycle owner before resource wiring, the user
+            # factory or work binding can fail. Until a target exists there is
+            # no semantic adapter to detach and no user close hook to call.
+            partial = AsyncInstance(object(), self._services, lifecycle=lifecycle,
+                timeout=self._spec.configuration.get('hard_timeout'),
+                await_calls=await_calls, resident=key is not None)
+            retain_partial(partial)
+            if resources is not None:
+                partial.bind_resources(resources)
+        else:
+            partial = self._shared_actor.acquire(self._occurrence, object(), self._services,
+                lifecycle=lifecycle, timeout=self._spec.configuration.get('hard_timeout'),
+                await_calls=await_calls, resources=resources, retain=retain_partial)
+        target = _resolve_instance(self._spec, self._services, declaration=declaration)
+        partial.target = target
+        if self._shared_actor is None:
+            partial.owner = self._state_owner(target)
+        partial._adapter_detached = False
+        instance = bind(target)
         owner = self._state_owner(instance)
-        lifecycle = (None if inspect.isroutine(owner) or inspect.isclass(owner)
-                     else self.observations.lifecycle)
         if self._shared_actor is not None:
+            state_adapter = self._shared_actor.state_adapter
+            if state_adapter is not None:
+                owner = state_adapter.bind(self._occurrence, owner, services=self._services,
+                    state_binding=self._operator_state_binding(slot))
             if owner is not self._shared_actor.owner:
                 raise _err('CORRUPT_ARTIFACT', 'Shared actor call resolved to a different owner')
-            instance = self._shared_actor.acquire(self._occurrence, instance, self._services,
-                lifecycle=lifecycle, timeout=self._spec.configuration.get('hard_timeout'),
-                await_calls=self._spec.kind not in {'MapOp', 'BoundMapOp'}
-                    and self._spec.configuration.get('execution') != 'thread')
-        else:
-            instance = AsyncInstance(instance, self._services,
-                                     owner=owner, lifecycle=lifecycle,
-                                     timeout=self._spec.configuration.get('hard_timeout'),
-                                     await_calls=self._spec.kind not in {'MapOp', 'BoundMapOp'}
-                    and self._spec.configuration.get('execution') != 'thread')
-        instance.native_scope = (self._occurrence, self._partition_id) + ((slot,) if self._worker_scope else ())
-        self._instances[slot] = instance
-        if slot == 0:
-            self._instance = instance
+        partial.target, partial.owner = instance, owner
+        instance = partial
+        self._install_instance(slot, instance)
+        if key is not None:
+            self._instance_pool.own(key, instance)
+            self._resident_slots[slot] = key
+        task_owner = instance if self._shared_actor is None else self._shared_actor.base
+        bind_tasks(instance.target, create_task=task_owner.create_service_task)
         # Field-bound calls already validate at their original keyword boundary.
         # Other checked contracts belong to this call, not the actor state owner.
         if self._spec.kind != 'BoundMapOp':
@@ -767,41 +1438,57 @@ class OperatorKernel:
 
     def _call_scope(self, slot):
         instance = self._slot_instance(slot)
-        result = _hash_id(['dataflow-call-v3', *instance.native_scope, instance.native_call_ordinal])
-        instance.native_call_ordinal += 1
-        return result
+        ordinal = instance.native_call_ordinal
+        following = _next_control_count(ordinal, 'call ordinal')
+        result = _hash_id(['dataflow-call-v3', *instance.native_scope, ordinal])
+        instance.native_call_ordinal = following
+        return result, ordinal
 
     @property
     def pending_calls(self):
         return self._calls is not None and self._calls.pending
 
     @property
-    def call_concurrency(self):
-        """Attempt-local concurrency facts of the call slots; None without concurrent calls."""
-        return self._calls.concurrency() if self._calls is not None else None
+    def physical_calls_pending(self):
+        """Real admitted callbacks still own resources, excluding unstarted restore inputs."""
+        return self._calls is not None and bool(self._calls.jobs)
+
+    @property
+    def business_call_activity(self):
+        """Concurrent actual execution, or None for a serial caller to observe.
+
+        False does not prove physical exit: jobs can still hold input, output,
+        or permits while waiting for delivery or child cleanup.
+        """
+        return None if self._calls is None else self._calls.business_active
 
     @property
     def can_snapshot_pending(self):
-        # The native journal owns request effects for these row-local actors.
-        # Arbitrary mutable UDFs/agents still drain before a state snapshot.
-        if self._spec.state == 'adapter' or self._spec.kind not in {'prompt', 'embedding'} or not self._instances:
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.operator_bindings.state import snapshot_ready
+        from demiflow.execution.operator_bindings.checkpoint import pending_image_capability
+        fact = pending_image_capability(self._spec)
+        # A state-free semantic owner does not prove that an arbitrary live
+        # callback has a complete, bounded invocation image.
+        if not self._instances or fact is None or not fact['snapshot_pending']:
             return False
-        for instance in self._instances:
-            if instance is None:
-                continue
-            owner = self._state_owner(instance)
-            recovery = getattr(owner, '_native_recovery', None)
-            if recovery is None:
-                recovery = getattr(getattr(owner, '_runtime', None), 'native_recovery', None)
-            if recovery is None or not recovery.row_local:
-                return False
-        return True
+        try:
+            return all(snapshot_ready(None if instance is None else self._state_owner(instance),
+                                      spec=self._spec, pending=True) for instance in self._instances)
+        except DataflowError as error:
+            if error.code != 'UNSUPPORTED_CAPABILITY':
+                raise
+            # The semantic provider cannot snapshot this owner. Keep running
+            # until its actual call exits; do not turn that into replay proof.
+            if self.recovery_restriction is None:
+                self._mark_recovery_restriction(str(error))
+            return False
 
     @property
     def cooperative_finish(self):
         from demiflow.execution.kernels.recovery_rows import hook_owner
         return (self._recovery_rows is not None or hook_owner(self) is not None
-                or bool(self._ports) and self._spec.kind != 'StreamPrependOp')
+                or bool(self._ports) and self._spec.kind != 'union')
 
     @property
     def recovery_waits_for_live_drain(self):
@@ -826,22 +1513,48 @@ class OperatorKernel:
                 instance.check_lifecycle()
         return not self.pending_calls or self.can_snapshot_pending
 
-    def poll(self):
+    @property
+    def needs_batch_poll(self):
+        """Passive admission hint for a changed batch or its actual timer.
+
+        An unchanged partial batch was already checked for fixed membership.
+        Repeatedly reserving and undoing its no-op poll would wake the runner
+        forever and starve the control and saver work it is waiting for.
+        """
+        if (not self._batch or self._calls is not None
+                and (self._calls._deferred_restore is not None or not self._calls.slots)):
+            return False
+        return ((self._batch_membership is not None
+                 and getattr(self, '_batch_scan', None) != (id(self._batch), self._batch_ordinal, len(self._batch)))
+                or self._batch_deadline is not None and self._services.clock_ms() >= self._batch_deadline)
+
+    def poll(self, *, allow_batch=True):
         for instance in self._instances:
             if instance is not None:
                 instance.check_lifecycle()
-        if self._batch_membership is not None and self._batch:
-            yield from self._drain_replay_batches()
+        if self._calls is not None:
+            yield from self._emit(self._calls.poll(max_records=1))
+            if self._calls._deferred_restore is not None or not self._calls.slots:
+                # A restored call waits for the original output-occupancy
+                # control before activation. A timer must not occupy this
+                # business thread waiting for its slot: that would also block
+                # the control which admits it. Live full queues likewise drain
+                # through ordinary polling before another timed batch starts.
+                return
+        ordinal = self._batch_ordinal
+        if allow_batch and self._batch_membership is not None and self._batch:
+            yield from self._drain_replay_batches(max_batches=1)
+        if not allow_batch or self._batch_ordinal != ordinal:
+            return
         if self._batch and self._batch_deadline is not None and self._services.clock_ms() >= self._batch_deadline:
             expected = self._batch_membership.expected(self._batch_ordinal) if self._batch_membership else None
             if expected is None:
-                batch, self._batch = tuple(self._batch), []
+                batch = tuple(self._batch)
+                self._replace_batch(())
                 self._batch_deadline = None
                 yield from self._invoke_batch(batch)
         if self._spec.kind in _STREAM_GROUP_KINDS:
             yield from self._emit(self._flush_expired_groups())
-        if self._calls is not None:
-            yield from self._emit(self._calls.poll(max_records=1))
 
     def _validate_profile(self) -> None:
         profile = self._spec.profile
@@ -854,35 +1567,9 @@ class OperatorKernel:
             raise _err("RESOURCE_INFEASIBLE", "gpu role requires a gpu resource request")
 
     def _cleanup_on_failure(self) -> None:
-        # Startup restoration may already have launched native invocations.
-        # Their threads must finish before partial actor startup is unwound.
-        for instance in self._instances:
-            if instance is not None:
-                instance.request_stop()
-        if self._calls is not None:
-            try:
-                self._calls.close(timeout=min(30, self._services.bounds.timeout_ms / 1000))
-            except BaseException:
-                return  # Provider cleanup owns a worker that failed to drain.
-        for instance in self._instances:
-            if instance is None:
-                continue
-            try:
-                _close_instance(instance)
-            except BaseException:
-                pass
-        self._instances.clear()
-        self._instance = None
-        if self._recovery_rows is not None:
-            try:
-                self._recovery_rows.close()
-            except BaseException:
-                pass
-        for port in self._ports.values():
-            try:
-                port.release()
-            except BaseException:
-                pass
+        # The ordinary close path also owns partial startup. In particular a
+        # failed drain must leave its original instances/inputs reachable.
+        self.close(cancel=True)
 
     @property
     def spec(self):
@@ -915,7 +1602,7 @@ class OperatorKernel:
             check_stop=self._finite_services.check_stop)
 
     def accepts_finite_reference(self, port):
-        return (self._spec.kind != 'StreamPrependOp' and port in self._ports
+        return (self._spec.kind != 'union' and port in self._ports
                 and any(p.name == port and p.requirement == 'finite_complete' for p in self._spec.inputs))
 
     def adopt_finite_reference(self, port, entry):
@@ -925,29 +1612,29 @@ class OperatorKernel:
             raise _err('INVALID_CONTRACT', 'input port cannot borrow finite producer records')
         self._ports[port].adopt(entry)
 
+    def input_ready(self, port):
+        """Whether this original port may enter its next business callback.
+
+        Ordered union advances only on actual preceding port EOI. The Worker
+        retains future rows under the existing exchange/gap ownership.
+        """
+        if self._calls is not None and self._calls._deferred_restore is not None:
+            return False
+        if self._spec.kind != 'union' or not self._spec.configuration.get('ordered', False):
+            return True
+        return next((name for name in self._port_order if not self._ports[name].eoi), None) == port
+
     # -- K018 push ----------------------------------------------------------
     def push(self, port: str, record: Record) -> Iterator[Record]:
         self._require_started()
         _check_stop(self._services)
         kind = self._spec.kind
-        if kind == 'StreamPrependOp':
-            if port == 'prefix':
-                if self._ports[port].count >= self._spec.configuration['max_rows']:
-                    raise _err('BUDGET_EXCEEDED', 'prepend exceeds max_rows')
-                if record.encoded_bytes > self._spec.configuration['max_row_bytes']:
-                    raise _err('BUDGET_EXCEEDED', 'prepend exceeds max_row_bytes')
-                self._ports[port].push(record)
-                return
-            if port != 'main':
-                raise _err('INVALID_CONTRACT', 'prepend has only prefix and main inputs')
-            if not self._ports['prefix'].eoi:
-                # Shared source branches must progress to the prefix's EOI.
-                # Persist in the existing bounded port before returning an ACK;
-                # its original snapshot restores this exact un-emitted prefix.
-                self._ports['main'].push(record)
-                self._ports['main']._flush()
-                return
-            yield from self._emit(iter((record,)))
+        if kind == 'union':
+            if port not in self._ports or not self.input_ready(port) or self._ports[port].eoi:
+                raise _err('INVALID_CONTRACT', 'Union input crossed its original port admission')
+            from demiflow.execution.kernels.relational import union_inputs
+            yield from self._emit(preserve_block(
+                union_inputs((iter((record,)),), spec=self._spec, services=self._services), None))
             return
         if port in self._ports:
             self._ports[port].push(record)
@@ -956,17 +1643,24 @@ class OperatorKernel:
             return
         if kind in _RECORD_CALL_KINDS:
             if self._task_rows:
+                if self._calls is not None:
+                    # The old serial task path rotated its owner only after the
+                    # previous callback ended. A controlled one-slot queue must
+                    # preserve that boundary before advancing task provenance.
+                    yield from self._emit(self._calls.drain())
                 record = self._task_record(record)
             if self._calls is None:
                 yield from self._emit(preserve_block(invoke_unary(self._spec, record,
                     instance=self._slot_instance(0) if kind in _INSTANCE_KINDS else self._instance,
-                    services=self._services, schemas=self._schemas, observe=self.observations.observe,
+                    services=self._services, schemas=self._schemas, observe=self.observations.callback(),
                     state_bytes=self._task_state_bytes if self._measured_task else None), record.block_partition))
             else:
                 yield from self._emit(self._calls.submit(lambda slot: preserve_block(invoke_unary(self._spec, record,
                     instance=self._slot_instance(slot), services=self._services, schemas=self._schemas,
-                    observe=self.observations.observe), record.block_partition), scope=self._call_scope, input=record))
-        elif kind in _BATCH_INSTANCE_KINDS:
+                    observe=self.observations.callback(),
+                    state_bytes=self._task_state_bytes if self._measured_task else None),
+                    record.block_partition), scope=self._call_scope, input=record))
+        elif kind in _BATCH_INSTANCE_KINDS or self._fixed_write_batch:
             yield from self._push_batch(record)
         elif kind in _STREAM_GROUP_KINDS:
             yield from self._emit(self._push_stream_group(record))
@@ -981,6 +1675,7 @@ class OperatorKernel:
         # survivors or multiply the task count by the number of emitted rows.
         from demiflow.execution.contracts.dataflow import clone_record
         from demiflow.execution.contracts.dataflow_codec import _thaw_json
+        following = _next_control_count(self._task_frontier, 'task frontier')
         if self._task_origin:
             ordinal = self._task_frontier // self._task_rows
             record = clone_record(record, source_position={**_thaw_json(record.source_position),
@@ -988,22 +1683,37 @@ class OperatorKernel:
         else:
             position = record.source_position.get('dataflow_task')
             ordinal = position.get('ordinal') if isinstance(position, Mapping) else None
-            if not isinstance(position, Mapping) or set(position) != {'group', 'ordinal'} or position.get('group') != self._task_group or type(ordinal) is not int or ordinal < 0:
+            if not isinstance(position, Mapping) or set(position) != {'group', 'ordinal'} or position.get('group') != self._task_group or type(ordinal) is not int or not 0 <= ordinal <= CONTROL_INT_MAX:
                 raise _err('INVALID_CONTRACT', 'logical task provenance is absent or invalid')
         if self._task_ordinal is not None and ordinal < self._task_ordinal:
             raise _err('INVALID_CONTRACT', 'logical callback tasks arrived out of order')
         if self._task_ordinal is not None and ordinal != self._task_ordinal and self._shared_actor is None:
-            _close_instance(self._instance)
+            if isinstance(self._instance, AsyncInstance):
+                self._task_call_ordinal = self._instance.native_call_ordinal
+            self._close_slot(0, self._instance)
             self._instances[0] = self._instance = None
         self._task_ordinal = ordinal
-        self._task_frontier += 1
+        self._task_frontier = following
         return record
+
+    def _append_batch(self, record):
+        from demiflow.execution.contracts.record_codec import retained_record_bytes
+        size = retained_record_bytes(record, self._services.bounds) if self._track_batch_retained else 0
+        self._batch.append(record)
+        self._batch_retained_bytes += size
+
+    def _replace_batch(self, records):
+        from demiflow.execution.contracts.record_codec import retained_record_bytes
+        batch = list(records)
+        size = (sum(retained_record_bytes(record, self._services.bounds) for record in batch)
+                if self._track_batch_retained else 0)
+        self._batch, self._batch_retained_bytes = batch, size
 
     def _push_batch(self, record: Record) -> Iterator[Record]:
         bounds = self._services.bounds
         if getattr(self._services, 'measured_workspace', False):
             from demiflow.execution.contracts.record_codec import admit_workspace, retained_record_bytes
-            held = sum(retained_record_bytes(item, bounds) for item in self._batch)
+            held = self._batch_retained_bytes
             admit_workspace(held + retained_record_bytes(record, bounds), bounds, resident_bytes=stage_resident_bytes(getattr(self._services, 'assignment', None)))
         if self._batch_membership is not None and self._batch:
             yield from self._drain_replay_batches()
@@ -1019,14 +1729,15 @@ class OperatorKernel:
             if not self._batch:
                 interval = self._spec.configuration.get('flush_interval')
                 self._batch_deadline = (self._services.clock_ms() + max(1, int(float(interval)*1000))) if interval else None
-            self._batch.append(record)
+            self._append_batch(record)
             yield from self._drain_replay_batches()
             return
         if self._batch and (self._batch[0].schema_ref != record.schema_ref
                             or self._batch[0].block_partition != record.block_partition):
             if expected is not None:
                 raise _err('INCOMPATIBLE_HISTORY', 'Native replay batch schema or block changed')
-            batch, self._batch = tuple(self._batch), []
+            batch = tuple(self._batch)
+            self._replace_batch(())
             self._batch_deadline = None
             yield from self._invoke_batch(batch)
             expected = self._batch_membership.expected(self._batch_ordinal) if self._batch_membership else None
@@ -1040,14 +1751,16 @@ class OperatorKernel:
         if not self._batch:
             interval=self._spec.configuration.get('flush_interval')
             self._batch_deadline=(self._services.clock_ms()+max(1,int(float(interval)*1000))) if interval else None
-        self._batch.append(record)
+        self._append_batch(record)
         if len(self._batch) >= (len(expected) if expected is not None else self._max_batch):
-            batch, self._batch = tuple(self._batch), []
+            batch = tuple(self._batch)
+            self._replace_batch(())
             self._batch_deadline = None
             yield from self._invoke_batch(batch)
 
-    def _drain_replay_batches(self):
+    def _drain_replay_batches(self, *, max_batches=None):
         from demiflow.execution.kernels.batch_membership import select_replay_batch
+        emitted_batches = 0
         while self._batch:
             scan = (id(self._batch), self._batch_ordinal, len(self._batch))
             if getattr(self, '_batch_scan', None) == scan:
@@ -1064,31 +1777,40 @@ class OperatorKernel:
                 if count < self._max_batch and count == len(self._batch):
                     self._batch_scan = scan
                     return  # Fresh partial batch keeps its original timer.
-                batch, self._batch = tuple(self._batch[:count]), self._batch[count:]
+                batch = tuple(self._batch[:count])
+                self._replace_batch(self._batch[count:])
             else:
                 selected = select_replay_batch(self._batch, expected, self._services.bounds)
                 if selected is None:
                     self._batch_scan = scan
                     return
-                batch, self._batch = selected
+                batch, remaining = selected
+                self._replace_batch(remaining)
             if not self._batch:
                 self._batch_deadline = None
             # Leave every not-yet-emitted row in the original snapshot field,
             # including across a yield/checkpoint between completed batches.
             yield from self._invoke_batch(batch)
+            emitted_batches += 1
+            if max_batches is not None and emitted_batches >= max_batches:
+                return
 
     def _invoke_batch(self, batch):
+        ordinal = self._batch_ordinal
+        following = _next_control_count(ordinal, 'batch ordinal')
         if self._batch_membership is not None:
-            self._batch_membership.bind(self._batch_ordinal,batch)
-        self._batch_ordinal += 1
+            self._batch_membership.bind(ordinal,batch)
+        self._batch_ordinal = following
         if self._calls is None:
             yield from self._emit(preserve_block(invoke_batch(self._spec, batch,
-                instance=self._slot_instance(0), services=self._services, schemas=self._schemas,
-                observe=self.observations.observe, observe_dead=self.observations.dead_batch), batch[0].block_partition))
+                instance=(None if self._fixed_write_batch and not self._spec.configuration.get('write_selection')
+                          else self._slot_instance(0)),
+                services=self._services, schemas=self._schemas, ordinal=ordinal,
+                observe=self.observations.callback(len(batch))), batch[0].block_partition))
         else:
             yield from self._emit(self._calls.submit(lambda slot: preserve_block(invoke_batch(self._spec, batch,
-                instance=self._slot_instance(slot), services=self._services, schemas=self._schemas,
-                observe=self.observations.observe, observe_dead=self.observations.dead_batch), batch[0].block_partition), scope=self._call_scope, input=batch))
+                instance=self._slot_instance(slot), services=self._services, schemas=self._schemas, ordinal=ordinal,
+                observe=self.observations.callback(len(batch))), batch[0].block_partition), scope=self._call_scope, input=batch))
 
     def _group_limits(self):
         # Retained groups occupy the original batch/state grants; one emitted
@@ -1099,10 +1821,14 @@ class OperatorKernel:
         chunk=min(int(_cfg(self._spec,'chunk_bytes')),buffer)
         return chunk,buffer
 
-    def _group_row_bytes(self,row):
+    def _group_row_bytes(self, row, materials=()):
         from demiflow.operators.grouping import row_size
-        chunk,_=self._group_limits()
-        return row_size(row,chunk)
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        chunk, _ = self._group_limits()
+        size = row_size(row, chunk) + metadata_bytes(materials)
+        if size > chunk:
+            raise ValueError('Streaming group row and materials exceed chunk_bytes')
+        return size
 
     def _push_stream_group(self, record: Record) -> Iterator[Record]:
         from demiflow.operators.relational import group_key as _group_key
@@ -1111,16 +1837,22 @@ class OperatorKernel:
         max_batch=int(self._spec.configuration.get('max_batch',self._max_batch))
         row=dict(_materialize_row(record, store=self._services.store, bounds=self._services.bounds, assignment=getattr(self._services, 'assignment', None)))
         key=_group_key(row,on)
-        size=self._group_row_bytes(row)
+        size=self._group_row_bytes(row, record.material_refs)
         chunk,buffer=self._group_limits()
         from demiflow.operators.grouping import group_evictions, append_group
         for evicted in group_evictions(key, size, groups=self._groups, sizes=self._group_bytes,
                 chunk_bytes=chunk, buffer_bytes=buffer, buffered_bytes=lambda: self._group_buffer_bytes,
                 max_groups=int(_cfg(self._spec, 'max_groups'))):
             yield from self._emit_group(evicted, last=False)
+        from demiflow.execution.kernels.materials import collect_material_dependencies
+        # Admit the eventual output's complete dependency set before keeping
+        # another member. Each original per-row set travels in the same image.
+        collect_material_dependencies((*self._group_materials.get(key, ()), record.material_refs))
         added, full = append_group(row, key, size, groups=self._groups, sizes=self._group_bytes,
             bases=self._group_base, on=on, max_batch=max_batch)
+        self._group_materials.setdefault(key, []).append(record.material_refs)
         self._group_buffer_bytes += added
+        self._group_retained_bytes = None
         self._reset_timer()
         if full:
             yield from self._emit_group(key, last=False)
@@ -1147,16 +1879,35 @@ class OperatorKernel:
         from demiflow.execution.kernels.dataflow import _output_record, _OutputBudget
 
         from demiflow.operators.grouping import pop_group
-        row, released = pop_group(key, groups=self._groups, sizes=self._group_bytes,
-            bases=self._group_base, output=self._spec.configuration.get("output", "items"))
+        from demiflow.execution.kernels.materials import collect_material_dependencies
+        work = getattr(self._services, 'work', None)
+        if work is None or work.partition_id != self._partition_id:
+            raise _err('FENCED', 'Group output requires its original logical work partition')
+        if type(last) is not bool or key not in self._groups:
+            raise _err('INVALID_CONTRACT', 'Group output requires an existing owned group')
+        _next_control_count(self._emitted, 'group output cursor')
+        materials = collect_material_dependencies(self._group_materials.get(key, ()))
+        # The algorithm sees only this original group's bounded descriptors.
+        # Keep the live maps intact until output construction and admission
+        # both succeed; a failed encoding must not erase pending input/state.
+        row, released = pop_group(key, groups={key: self._groups[key]},
+            sizes={key: self._group_bytes[key]}, bases={key: self._group_base[key]},
+            output=self._spec.configuration.get("output", "items"))
+        if row is None or type(released) is not int or not 0 <= released <= self._group_buffer_bytes:
+            raise _err('CORRUPT_ARTIFACT', 'Group output has invalid retained membership or bytes')
+        record_id = _hash_id(["dataflow-record-v3", 'logical-work-v1', work.work_id,
+                             self._occurrence, self._partition_id, "stream-group", key, self._emitted])
+        out = _output_record(record_id, {"group_key": key}, row, self._emitted, self._services,
+                             material_refs=materials)
+        _OutputBudget(self._spec, self._services, streaming=True).charge(out)
+        self._groups.pop(key)
+        self._group_base.pop(key)
+        self._group_bytes.pop(key)
+        self._group_materials.pop(key, None)
         self._group_buffer_bytes -= released
+        self._group_retained_bytes = None
         if not self._groups:
             self._timer_deadline = None
-        if row is None:
-            return
-        record_id = _hash_id(["dataflow-record-v3", self._occurrence, "stream-group", self._emitted])
-        out = _output_record(record_id, {"group_key": key}, row, self._emitted, self._services)
-        _OutputBudget(self._spec, self._services, streaming=True).charge(out)
         yield out
 
     # -- K019 finish --------------------------------------------------------
@@ -1173,16 +1924,10 @@ class OperatorKernel:
         self._require_started()
         _check_stop(self._services)
         kind = self._spec.kind
-        if kind == 'StreamPrependOp':
-            if port == 'prefix':
-                if self._ports[port].eoi:
-                    return
-                self._ports[port].finish()
-                yield from self._emit(self._ports[port].records())
-                yield from self._emit(self._ports['main'].records())
-                self._ports['main'].release()
-            elif port == 'main':
-                self._ports['main'].finish()
+        if kind == 'union':
+            if port not in self._ports:
+                raise _err('INVALID_CONTRACT', 'Union finish names an unknown input port')
+            self._ports[port].finish()
             return
         if port in self._ports:
             self._ports[port].finish()
@@ -1197,14 +1942,14 @@ class OperatorKernel:
                 raise _err('INCOMPATIBLE_HISTORY', 'finite replay ended before the committed output frontier')
             self._finish_cursor = None
             return
-        if kind in _BATCH_INSTANCE_KINDS:
+        if kind in _BATCH_INSTANCE_KINDS or self._fixed_write_batch:
             if self._batch_membership is not None:
                 yield from self._drain_replay_batches()
                 if self._batch_membership.expected(self._batch_ordinal) is not None:
                     raise _err('INCOMPATIBLE_HISTORY', 'Native replay ended before original batch membership was complete')
             if self._batch:
                 batch = tuple(self._batch)
-                self._batch = []
+                self._replace_batch(())
                 self._batch_deadline = None
                 yield from self._invoke_batch(batch)
         elif kind in _STREAM_GROUP_KINDS:
@@ -1218,11 +1963,11 @@ class OperatorKernel:
             # and finishes the node only after pending_calls becomes false.
             outputs = self._calls.finish() if wait_for_calls else self._calls.poll(max_records=1)
             yield from self._emit(outputs)
-        if kind == 'SaveLanceOp':
-            # Empty native output still publishes its declared empty table at
-            # real EOI; this creates only the passive driver RPC proxy.
-            instance = self._slot_instance(0)
-            instance.finish(instance.native_call_ordinal)
+        if self._fixed_write_batch:
+            if self._adapter.finish is None:
+                raise _err('INVALID_CONTRACT', 'Sealed completion barrier has no finish adapter')
+            yield from self._emit(self._adapter.finish(self._spec, services=self._services,
+                mode='fixed_batch', ordinal=self._batch_ordinal))
 
     @property
     def retained_resident_bytes(self) -> int:
@@ -1231,8 +1976,23 @@ class OperatorKernel:
         Reducer initial/current state and live merge/next-group windows are
         measured under the original grant. This is not a budget authority or
         checkpoint field; the frame codec adds it to its own output allocation.
+        Private pending Records are immutable; their sum changes only with the
+        batch. Private groups are measured once per mutation, preserving exact
+        alias accounting. Arbitrary task state remains measured on every read.
         """
-        return (self._reducer_retained_bytes + self._order_retained_bytes
+        batch_bytes = self._batch_retained_bytes if pure_fixed_batch_image(self._spec) else 0
+        group_bytes = 0
+        if self._groups:
+            if self._group_retained_bytes is None:
+                from demiflow.execution.contracts.record_codec import metadata_bytes
+                self._group_retained_bytes = metadata_bytes((self._groups, self._group_materials,
+                                                            self._group_base, self._group_bytes))
+            group_bytes = self._group_retained_bytes
+        finite_bytes = sum(port.retained_resident_bytes for port in self._ports.values())
+        if self._recovery_rows is not None:
+            finite_bytes += (self._recovery_rows.inputs.retained_resident_bytes
+                             + self._recovery_rows.outputs.retained_resident_bytes)
+        return (finite_bytes + self._reducer_retained_bytes + self._order_retained_bytes + batch_bytes + group_bytes
                 + (self._task_state_bytes() if self._measured_task else 0))
 
     def retain_reducer_peers(self, size: int) -> None:
@@ -1269,11 +2029,6 @@ class OperatorKernel:
             from demiflow.execution.kernels.relational import emit_groups
 
             yield from self._emit(emit_groups(self._ports[self._port_order[0]].records(), spec=self._spec, services=services))
-        elif kind == "union":
-            from demiflow.execution.kernels.relational import union_inputs
-
-            inputs = tuple(self._ports[name].records() for name in self._port_order)
-            yield from self._emit(preserve_block(union_inputs(inputs, spec=self._spec, services=services), None))
         elif kind in _ORDERING_KINDS:
             from demiflow.execution.kernels.ordering import build_sort_runs, merge_sort_runs
             from demiflow.execution.kernels.block_partition import partition_records
@@ -1298,7 +2053,7 @@ class OperatorKernel:
             elif kind != 'RepartitionOp' or self._spec.configuration.get('keys'):
                 sort_spec = self._spec
                 if kind == 'RepartitionOp':
-                    sort_spec = replace(sort_spec, configuration={**dict(sort_spec.configuration),
+                    sort_spec = replace(sort_spec, configuration={**thaw_json(sort_spec.configuration),
                         'keys': list(sort_spec.configuration.get('keys') or ()),
                         'num_blocks': block_count(sort_spec.configuration, rows=port.count, max_partitions=self._services.bounds.max_partitions)})
                 if kind == 'SortOp' and sort_spec.configuration.get('wide_body_refs'):
@@ -1328,25 +2083,39 @@ class OperatorKernel:
                         records.close()
                     finally:
                         order_iterator.close()
-        elif kind in _AGGREGATE_KINDS:
-            from demiflow.execution.kernels.aggregate import accumulate_partial
-
-            records = self._ports[self._port_order[0]].records()
-            self.aggregate_state = accumulate_partial(records, spec=self._spec, services=services)
+        elif self._adapter.finish is not None:
+            port = self._ports[self._port_order[0]]
+            instance = self._slot_instance(0) if self._spec.configuration.get('write_selection') else None
+            yield from self._emit(self._adapter.finish(self._spec, services=services,
+                mode='whole', ordinal=0, finite_input=port, instance=instance,
+                cursor=self._finish_cursor, schemas=self._schemas, retain=self._retain_finish_ref))
+        elif kind == 'AggregateOp':
+            from demiflow.execution.kernels.aggregate import finish_aggregate
+            yield from self._emit(iter((finish_aggregate(self._ports['main'], spec=self._spec, services=services),)))
         else:
             raise _err("INVALID_CONTRACT", "kind has no finite-complete finish", kind=kind)
+
+    def _retain_finish_ref(self, ref):
+        if ref not in self._spool_owner_refs:
+            self._services.store.retain(ref, owner=_SPOOL_OWNER)
+            self._spool_owner_refs.append(ref)
 
     def _emit(self, records: Iterator[Record]) -> Iterator[Record]:
         if self._recovery_buffering:
             yield from records
             return
         for record in records:
+            if type(self._skip) is not int or not 0 <= self._skip <= CONTROL_INT_MAX:
+                raise _err('CORRUPT_ARTIFACT', 'Invalid output replay cursor')
             if self._skip > 0:
                 self._skip -= 1
                 continue
-            self._emitted += 1
+            following = _next_control_count(self._emitted, 'output cursor')
+            finish_next = (None if self._finish_cursor is None else
+                           _next_control_count(self._finish_cursor['emitted'], 'finite output cursor'))
+            self._emitted = following
             if self._finish_cursor is not None:
-                self._finish_cursor['emitted'] += 1
+                self._finish_cursor['emitted'] = finish_next
             self.observations.hold_output(record.encoded_bytes)
             try:
                 yield record
@@ -1354,42 +2123,61 @@ class OperatorKernel:
                 self.observations.release_output()
 
     # -- K020 snapshot ------------------------------------------------------
-    def snapshot(self) -> ArtifactRef | None:
-        raw = self._snapshot_bytes()
-        return self._services.store.put(iter([raw]), max_bytes=len(raw), media_type=IMAGE_MEDIA_TYPE)
+    def snapshot(self, *, capture_bytes=None, capture_workspace=None, capture_admit=None) -> bytes:
+        """Fix semantic state at the caller's safe point; perform no storage I/O.
 
-    def _pack_snapshot_ready(self):
-        """Only fixed pure metadata can be encoded twice without user hooks."""
-        if (self._spec.kind not in {'MapOp', 'FlatMapOp', 'BoundMapOp', 'FilterOp', 'AddColumnOp'}
-                or self._spec.state != 'none' or self._spec.effect != 'pure'
-                or self._ports or self._batch or self._groups or self._group_base
-                or self._calls is not None or self._worker_scope or self._finish_cursor is not None
-                or self.aggregate_state is not None or self._recovery_rows is not None
-                or isinstance(self._instance, AsyncInstance) and self._instance.loop is not None
-                or self._batch_deadline is not None or self._timer_deadline is not None):
-            return False
-        # These platform counters and bounded miss labels give the encoder a
-        # conservative fixed workspace. Decline packing before constructing an
-        # image if its metadata lies outside that envelope; ordinary snapshot
-        # still applies its original contract.
-        observed = self.observations.snapshot()
-        counts = [self._emitted, self._batch_ordinal, self._task_rows or 0,
-                  self._task_frontier, self._task_ordinal or 0,
-                  self._instance.native_call_ordinal if isinstance(self._instance, AsyncInstance) else 0]
-        counts.extend(observed[k] for k in ('count', 'total_ns', 'min_ns', 'max_ns'))
-        counts.extend(observed['miss'].values())
-        return (type(self._occurrence) is str and 1 <= len(self._occurrence) <= 64
-                and type(self._partition_id) is str and 1 <= len(self._partition_id) <= 128
-                and all(type(n) is int and 0 <= n < 2**64 for n in counts)
-                and len(observed['miss']) <= 33
-                and all(type(k) is str and len(k) <= 128 for k in observed['miss']))
+        The Worker owns the returned immutable bytes. Persistence may outlive
+        this work and must never invoke the live kernel a second time.
+        """
+        return self._snapshot_bytes(capture_bytes=capture_bytes, capture_workspace=capture_workspace, capture_admit=capture_admit)
 
-    def _snapshot_bytes(self):
+    def _snapshot_bytes(self, *, capture_bytes=None, capture_workspace=None, capture_admit=None):
         self._require_started()
         if not self.checkpoint_ready:
             raise _err('INVALID_CONTRACT', 'Checkpoint requires drained non-native invocations')
+        if _pure_image_spec(self._spec):
+            calls = self._calls
+            if (calls is not None and (calls.pending or list(calls.slots) != [0]
+                    or not calls.execution_slots.callbacks_idle(self._occurrence))):
+                raise _err('CAPACITY_PENDING', 'Pure image awaits actual controlled callback and child exit')
+            if (self._ports or self._batch or self._groups or self._group_base
+                    or self._worker_scope or self._shared_actor is not None or self._finish_cursor is not None
+                    or self.aggregate_state is not None or self._recovery_rows is not None
+                    or self._batch_deadline is not None or self._timer_deadline is not None):
+                raise _err('CAPACITY_PENDING', 'Pure image requires its actual drained state')
+            image = {'schema_version': PURE_IMAGE_VERSION, 'kind': self._spec.kind,
+                'occurrence_id': self._occurrence, 'partition_id': self._partition_id,
+                'config_digest': _hash_id([_canonical(self._spec.configuration)]),
+                'output_cursor': self._emitted, 'batch_ordinal': self._batch_ordinal,
+                'call_ordinal': self._instance.native_call_ordinal if isinstance(self._instance, AsyncInstance) else self._task_call_ordinal}
+            counts = [image['output_cursor'], image['batch_ordinal'], image['call_ordinal']]
+            if self._task_rows:
+                image['task'] = {'batch_rows': self._task_rows, 'input_frontier': self._task_frontier,
+                                 'ordinal': self._task_ordinal, 'origin': self._task_origin}
+                counts.extend((self._task_rows, self._task_frontier))
+                if self._task_ordinal is not None:
+                    counts.append(self._task_ordinal)
+            if (any(type(count) is not int or not 0 <= count < 2**63 for count in counts)
+                    or any(type(image[name]) is not str or len(image[name]) > 256
+                           for name in ('kind', 'occurrence_id', 'partition_id'))):
+                raise _err('BUDGET_EXCEEDED', 'Pure image exceeds its fixed identity/counter format')
+            return state_codec.dumps(image, max_bytes=kernel_image_bound(self._spec, bounds=self._services.bounds),
+                                     occurrence=self._occurrence)
         if self._measured_task:
             self._task_state_bytes(copy=True)
+        if capture_bytes is not None:
+            # The fixed tuple/list/dict descriptors are new allocations even
+            # though their Record bodies stay under the original call owners.
+            # Reject excessive topology before constructing that snapshot.
+            calls = self._calls
+            deferred = (() if calls is None or calls._deferred_restore is None
+                        else calls._deferred_restore[0])
+            descriptors = (len(self._batch) + len(self._groups) + len(self._group_base)
+                + sum(len(group) for group in self._groups.values())
+                + len(self._instances) + len(self._ports)
+                + (0 if calls is None else len(calls.jobs)) + len(deferred))
+            if 1024 * (descriptors + 1) > capture_workspace:
+                raise _err('CAPACITY_PENDING', 'Original snapshot topology exceeds its encoding subwindow')
         worker_states = [self._snapshot_state(instance) if instance is not None else None for instance in self._instances] if self._worker_scope else None
         completed_task = bool(self._shared_actor is None and self._task_rows and self._task_origin and self._task_frontier and self._task_frontier % self._task_rows == 0)
         image = {
@@ -1408,7 +2196,7 @@ class OperatorKernel:
             "group_base": {key: dict(value) for key, value in self._group_base.items()},
             "timer_deadline": self._timer_deadline,
             "output_cursor": self._emitted,
-            "call_ordinal": self._instance.native_call_ordinal if isinstance(self._instance, AsyncInstance) else 0,
+            "call_ordinal": self._instance.native_call_ordinal if isinstance(self._instance, AsyncInstance) else self._task_call_ordinal,
             "worker_states": worker_states,
             "worker_calls": [instance.native_call_ordinal if instance is not None else 0 for instance in self._instances] if self._worker_scope else None,
             "call_slots": list(self._calls.slots) if self._calls is not None else None,
@@ -1423,22 +2211,33 @@ class OperatorKernel:
         if self._finish_cursor is not None:
             image['finish_cursor'] = dict(self._finish_cursor)
         if self._spec.kind in _STREAM_GROUP_KINDS:
+            image['group_materials'] = {key: list(value) for key, value in self._group_materials.items()}
             image['group_remaining_ms']=(max(0,self._timer_deadline-self._services.clock_ms())
                 if self._timer_deadline is not None else None)
             image['timer_deadline']=None  # Process monotonic time is not portable history.
         if self._task_rows:
             image['task'] = {'batch_rows': self._task_rows, 'input_frontier': self._task_frontier,
                              'ordinal': self._task_ordinal, 'origin': self._task_origin}
-        observed = self.observations.snapshot()
-        if observed['count']:
-            image['callback_observations'] = observed
         admit = None
         if self._measured_task:
             from demiflow.execution.contracts.record_codec import metadata_bytes
             retained = self._task_state_bytes() + metadata_bytes(image)
             def admit(workspace):
                 self._admit_task_workspace(retained + workspace)
-        return state_codec.dumps(image, max_bytes=self._services.bounds.max_state_bytes,
+        if capture_bytes is not None:
+            try:
+                state_codec.measure(image, max_bytes=capture_bytes, workspace_bytes=capture_workspace)
+            except Exception as exc:
+                if getattr(exc, 'code', None) == 'BUDGET_EXCEEDED':
+                    raise _err('CAPACITY_PENDING', 'Original stable image exceeds its reserved capture subwindow') from exc
+                raise
+            def admit(size):
+                if size > capture_workspace:
+                    raise _err('CAPACITY_PENDING', 'Original stable image exceeds its reserved encoding subwindow')
+                if capture_admit is not None:
+                    capture_admit(size)
+        return state_codec.dumps(image, max_bytes=min(self._services.bounds.max_state_bytes,
+            capture_bytes if capture_bytes is not None else kernel_image_bound(self._spec, bounds=self._services.bounds)),
                                  occurrence=self._occurrence, admit=admit)
 
     def _state_owner(self, instance=None, *, retain_partial=False):
@@ -1473,38 +2272,17 @@ class OperatorKernel:
     def _snapshot_state(self, instance=None) -> Any:
         if self._shared_actor is not None and self._occurrence != self._shared_actor.binding['state_owner']:
             return {'mode': 'shared_owner', 'owner': self._shared_actor.binding['state_owner']}
+        if self._shared_actor is not None and self._shared_actor.state_adapter is not None:
+            return self._shared_actor.base.resolve(self._shared_actor.state_adapter.snapshot())
         instance = instance if instance is not None else self._instance
         if instance is None or self._spec.state == "none":
             return None
         owner = self._state_owner(instance)
-        from demiflow.execution.compiler_support.operator_policy import classify_operator_state
-        from demiflow.execution.kernels.operator_state import snapshot_auto_state
-        policy = classify_operator_state(owner, phase="instance")
-        snapshot = getattr(owner, "__demiflow_snapshot__", None)
-        if snapshot is not None:
-            return {"mode": "adapter", "value": instance.resolve(snapshot())}
-        if policy.mode == "function":
-            from demiflow.execution.kernels.task_scope import snapshot_resident_function
-            target, args, kwargs = self._function_slots(instance)
-            state = snapshot_resident_function(target, call_args=args, call_kwargs=kwargs,
-                                               max_bytes=self._services.bounds.max_state_bytes, occurrence=self._occurrence)
-            if state['mode'] == 'nonrecoverable':
-                self._services.journal.restrict_recovery(self._occurrence)
-            return state
-        if policy.mode == "hooks":
-            from demiflow.data.result_cache import CacheCall
-            if isinstance(owner, CacheCall):
-                restriction = owner.validate_runtime_state()
-                if restriction is not None:
-                    self.recovery_restriction = restriction
-                    self._services.journal.restrict_recovery(self._occurrence)
-            return {"mode": "hooks", "value": instance.resolve(owner.snapshot_state())}
-        if policy.mode == "auto_json":
-            return {"mode": "plain_json", "value": snapshot_auto_state(
-                owner, max_bytes=self._services.bounds.max_state_bytes, occurrence=self._occurrence)}
-        # Runtime resources are allowed during the current attempt; the image
-        # explicitly forbids restoring a lost cross-row state. No fields vanish.
-        return {"mode": "nonrecoverable", "reason": policy.reason or "state adapter missing"}
+        from demiflow.execution.operator_bindings.state import freeze_state
+        return freeze_state(owner, max_bytes=self._services.bounds.max_state_bytes,
+            occurrence=self._occurrence, resolve=instance.resolve,
+            function_slots=lambda: self._function_slots(instance),
+            mark_restriction=self._mark_recovery_restriction)
 
     # -- K021 restore -------------------------------------------------------
     def restore(self, ref: ArtifactRef | None) -> None:
@@ -1528,6 +2306,18 @@ class OperatorKernel:
             self._admit_task_workspace(self._task_state_bytes() + raw_workspace(data))
         image = state_codec.loads(data, max_bytes=limit, occurrence=self._occurrence)
         del data
+        if image.get('schema_version') == PURE_IMAGE_VERSION:
+            expected = {'schema_version', 'kind', 'occurrence_id', 'partition_id', 'config_digest',
+                        'output_cursor', 'batch_ordinal', 'call_ordinal'} | ({'task'} if self._task_rows else set())
+            if (not _pure_image_spec(self._spec) or set(image) != expected
+                    or any(type(image[name]) is not int or not 0 <= image[name] < 2**63
+                           for name in ('output_cursor', 'batch_ordinal', 'call_ordinal'))):
+                raise _err('INCOMPATIBLE_HISTORY', 'Pure image differs from its sealed drained format')
+            image = {**image, 'schema_version': IMAGE_VERSION, 'state': None, 'ports': {},
+                     'batch': [], 'batch_remaining_ms': None, 'groups': {}, 'group_base': {},
+                     'timer_deadline': None, 'worker_states': None, 'worker_calls': None,
+                     'call_slots': [0] if self._spec.configuration.get('control_declaration_id') is not None else None,
+                     'inflight_calls': [], 'aggregate_state': None}
         if image.get("schema_version") != IMAGE_VERSION:
             raise _err("INCOMPATIBLE_HISTORY", "kernel image schema mismatch")
         if image.get("kind") != self._spec.kind or image.get("occurrence_id") != self._occurrence:
@@ -1546,12 +2336,20 @@ class OperatorKernel:
         return 0 if self._image is None else metadata_bytes(self._image)
 
     def _apply_image(self, image: Mapping[str, Any]) -> None:
+        # Validate original call positions before constructing/restoring an
+        # owner. A digest cannot reconstruct a missing invocation ordinal.
+        pending = image.get('inflight_calls', ())
+        if any(isinstance(item, Mapping) and 'ordinal' not in item for item in pending):
+            raise _err('INCOMPATIBLE_HISTORY', 'Pending calls lack their original invocation ordinal')
+        call_ordinal = image.get('call_ordinal', 0)
+        if type(call_ordinal) is not int or not 0 <= call_ordinal < 2**63:
+            raise _err('CORRUPT_ARTIFACT', 'Invalid native invocation cursor')
+        if image.get("aggregate_state") is not None:
+            raise _err("INCOMPATIBLE_HISTORY", "Retired partial aggregate state cannot resume computation")
         if 'recovery_rows' in image:
             from demiflow.execution.kernels.recovery_rows import RecoveryRows
             self._recovery_rows = RecoveryRows(self)
             self._recovery_rows.restore(image['recovery_rows'])
-        if 'callback_observations' in image:
-            self.observations.restore(image['callback_observations'])
         if self._task_rows:
             task = image.get('task')
             if not isinstance(task, Mapping) or set(task) != {'batch_rows', 'input_frontier', 'ordinal', 'origin'}:
@@ -1566,10 +2364,18 @@ class OperatorKernel:
                 raise _err('CORRUPT_ARTIFACT', 'invalid logical task frontier')
             self._task_frontier = frontier
             self._task_ordinal = ordinal
+            if self._shared_actor is None and not self._worker_scope:
+                self._task_call_ordinal = call_ordinal
+        if self._spec.kind == 'union':
+            if (set(image['ports']) != set(self._ports) or any(
+                    set(value) != {'refs', 'pending', 'eoi', 'count', 'bytes'}
+                    or value['refs'] or value['pending'] or value['count'] or value['bytes']
+                    or type(value['eoi']) is not bool for value in image['ports'].values())):
+                raise _err('INCOMPATIBLE_HISTORY', 'Union image differs from its original empty port state')
         for name, snap in image["ports"].items():
             if name in self._ports:
                 self._ports[name].restore(snap)
-        self._batch = list(image["batch"])
+        self._replace_batch(image["batch"])
         self._batch_scan = None
         if (len(self._batch) > self._max_batch + self._services.bounds.max_pending_events
                 or _exceeds_record_batch(self._batch, self._services)):
@@ -1586,6 +2392,7 @@ class OperatorKernel:
             raise _err('CORRUPT_ARTIFACT','Invalid relative batch timer')
         self._batch_deadline=(self._services.clock_ms()+remaining) if remaining is not None else None
         self._groups = {key: list(value) for key, value in image["groups"].items()}
+        self._group_retained_bytes = None
         self._group_base = {key: dict(value) for key, value in image["group_base"].items()}
         self._timer_deadline = image["timer_deadline"]
         if self._spec.kind in _STREAM_GROUP_KINDS:
@@ -1598,40 +2405,53 @@ class OperatorKernel:
             if set(self._groups)!=set(self._group_base):
                 raise _err('CORRUPT_ARTIFACT','Stream group base differs from pending groups')
             self._timer_deadline=self._services.clock_ms()+remaining if remaining is not None else None
-            self._group_bytes={key:sum(self._group_row_bytes(row) for row in rows) for key,rows in self._groups.items()}
+            from demiflow.execution.kernels.materials import collect_material_dependencies
+            material_groups = image.get('group_materials')
+            if material_groups is None and self._groups:
+                raise _err('INCOMPATIBLE_HISTORY', 'Pending stream groups lack original material dependency evidence')
+            material_groups = {} if material_groups is None else material_groups
+            if (type(material_groups) is not dict or set(material_groups) != set(self._groups)
+                    or any(type(members) is not list or len(members) != len(self._groups[key])
+                           for key, members in material_groups.items())):
+                raise _err('CORRUPT_ARTIFACT', 'Stream group materials differ from original members')
+            for members in material_groups.values():
+                collect_material_dependencies(members)
+            self._group_materials = {key: list(members) for key, members in material_groups.items()}
+            self._group_bytes = {key: sum(self._group_row_bytes(row, refs)
+                for row, refs in zip(rows, self._group_materials[key])) for key, rows in self._groups.items()}
             self._group_buffer_bytes=sum(self._group_bytes.values())
             chunk,buffer=self._group_limits()
             if (self._group_buffer_bytes>buffer or any(v>chunk for v in self._group_bytes.values())
                     or len(self._groups)>int(_cfg(self._spec,'max_groups'))):
                 raise _err('CORRUPT_ARTIFACT','Recovered stream groups exceed original buffer grants')
         self._emitted = int(image["output_cursor"])
-        if not self._worker_scope and (image["state"] is not None or image.get('call_ordinal', 0)):
+        completed_task = (self._task_rows and self._task_origin and self._shared_actor is None
+                          and self._task_frontier > 0 and self._task_frontier % self._task_rows == 0
+                          and image['state'] is None and not pending and not self._batch and not self._groups)
+        if not self._worker_scope and not completed_task and (image["state"] is not None or call_ordinal):
             self._slot_instance(0)
         if isinstance(self._instance, AsyncInstance):
-            ordinal = image.get('call_ordinal', 0)
-            if type(ordinal) is not int or ordinal < 0:
-                raise _err('CORRUPT_ARTIFACT', 'Invalid native invocation cursor')
-            self._instance.native_call_ordinal = ordinal
+            self._instance.native_call_ordinal = call_ordinal
         self._skip = 0  # incremental inputs resume after the committed prefix
         self._finish_cursor = None
         cursor = image.get('finish_cursor')
         if cursor is not None:
             if (not self.finish_replayable or type(cursor) is not dict
-                    or set(cursor) != {'port', 'emitted'} or cursor['port'] not in self._ports
+                    or not {'port', 'emitted'} <= set(cursor) or cursor['port'] not in self._ports
                     or type(cursor['emitted']) is not int or not 0 <= cursor['emitted'] <= self._emitted
+                    or cursor['emitted'] >= 2**63
                     or not all(port.eoi for port in self._ports.values())):
                 raise _err('INCOMPATIBLE_HISTORY', 'invalid finite output recovery frontier')
+            if self._adapter.restore_finish is not None:
+                self._adapter.restore_finish(self._spec, services=self._services,
+                    finite_input=self._ports[cursor['port']], cursor=cursor, retain=self._retain_finish_ref)
+            elif set(cursor) != {'port', 'emitted'}:
+                raise _err('INCOMPATIBLE_HISTORY', 'Unknown finite output recovery fields')
             self._finish_cursor = dict(cursor)
             self._skip = cursor['emitted']
-        self.aggregate_state = image["aggregate_state"]
-        if (self._spec.kind == 'prompt' and image["state"] is None
-                and (self._emitted or image.get('call_ordinal') or image.get('inflight_calls'))):
-            owner = self._state_owner(self._instance)
-            recovery = getattr(getattr(owner, '_runtime', None), 'native_recovery', None)
-            if any(callable(getattr(predicate, 'snapshot_state', None))
-                   for predicate in getattr(recovery, 'semantic_owners', ())):
-                raise _err('INCOMPATIBLE_HISTORY',
-                           'Original checkpoint lacks prompt predicate state. Start a new run.')
+        from demiflow.execution.operator_bindings.state import validate_state_image
+        validate_state_image(self._state_owner(self._instance), image['state'], spec=self._spec,
+            progressed=bool(self._emitted or image.get('call_ordinal') or image.get('inflight_calls')))
         if not self._worker_scope:
             self._restore_state(image["state"])
         if self._worker_scope:
@@ -1653,11 +2473,11 @@ class OperatorKernel:
             def compute(slot, input):
                 instance = self._slot_instance(slot)
                 invoke = invoke_batch if type(input) is tuple else invoke_unary
-                options = {'observe': self.observations.observe}
-                if type(input) is tuple:
-                    options['observe_dead'] = self.observations.dead_batch
+                options = {'observe': self.observations.callback(len(input) if type(input) is tuple else 1)}
                 return invoke(self._spec, input, instance=instance, services=self._services, schemas=self._schemas, **options)
-            self._calls.restore(inflight, slots=image.get('call_slots'), compute=compute)
+            from demiflow.execution.operator_bindings.checkpoint import pending_image_capability
+            self._calls.restore(inflight, slots=image.get('call_slots'), compute=compute,
+                                defer=pending_image_capability(self._spec) is not None)
         elif inflight:
             raise _err('INCOMPATIBLE_HISTORY', 'Pending calls have no invocation slots')
         self._image = None
@@ -1666,6 +2486,9 @@ class OperatorKernel:
         if self._shared_actor is not None and not self._shared_actor.restoring(self._occurrence, state):
             return
         if state is None:
+            return
+        if self._shared_actor is not None and self._shared_actor.state_adapter is not None:
+            self._shared_actor.base.resolve(self._shared_actor.state_adapter.restore(state))
             return
         mode = state["mode"]
         instance = instance if instance is not None else self._instance
@@ -1677,25 +2500,10 @@ class OperatorKernel:
             fields = state['value']['fields'] if mode == 'plain_json' else state['value']
             self._admit_task_workspace(self._restore_workspace_bytes() + self._task_state_bytes()
                                        + json_copy_workspace(fields))
-        if mode == "plain_json":
-            from demiflow.execution.kernels.operator_state import restore_auto_state
-            restore_auto_state(owner, state["value"], max_bytes=self._services.bounds.max_state_bytes, occurrence=self._occurrence)
-        elif mode == 'function_slots_v1':
-            from demiflow.execution.kernels.task_scope import restore_resident_function
-            target, args, kwargs = self._function_slots(instance)
-            restore_resident_function(target, state, call_args=args, call_kwargs=kwargs,
-                                      max_bytes=self._services.bounds.max_state_bytes, occurrence=self._occurrence)
-        elif mode == 'task_function' and self._task_rows:
-            from demiflow.execution.kernels.task_scope import restore_function
-            restore_function(owner, state, max_bytes=self._services.bounds.max_state_bytes, occurrence=self._occurrence)
-        elif mode in ("adapter", "hooks", "auto_json"):
-            name = "restore_state" if mode == "hooks" else "__demiflow_restore__"
-            restore = getattr(owner, name, None)
-            if restore is None:
-                raise _err("INCOMPATIBLE_HISTORY", "actor restore adapter is absent")
-            instance.resolve(restore(state["value"]))
-        else:
-            raise _err("INCOMPATIBLE_HISTORY", "unknown actor state image mode")
+        from demiflow.execution.operator_bindings.state import restore_state
+        restore_state(owner, state, max_bytes=self._services.bounds.max_state_bytes,
+            occurrence=self._occurrence, resolve=instance.resolve,
+            function_slots=lambda: self._function_slots(instance), task_rows=self._task_rows)
 
     def request_stop(self, reason=None):
         for instance in self._instances:
@@ -1703,44 +2511,46 @@ class OperatorKernel:
                 instance.request_stop(reason)
 
     # -- K022 close ---------------------------------------------------------
-    def close(self) -> None:
-        self._reducer_retained_bytes = 0
-        self._order_retained_bytes = 0
+    def close(self, *, cancel=True, deadline=None) -> None:
         if self._closed:
             return
-        for instance in self._instances:
-            if instance is not None:
+        self._closing = True
+        if deadline is None:
+            deadline = time.monotonic() + self._services.bounds.timeout_ms / 1000
+        can_park = not cancel and self._started and not self.pending_calls
+        for slot, instance in enumerate(self._instances):
+            if instance is not None and (not can_park or slot not in self._resident_slots):
                 instance.request_stop()
         if self._calls is not None:
-            self._calls.close(timeout=min(30, self._services.bounds.timeout_ms / 1000))
-        self._closed = True
+            # A live synchronous callback can still use its actor and input.
+            # A timeout keeps all of those owners for the original retry.
+            self._calls.close(timeout=max(0, min(30, deadline - time.monotonic())))
         errors = []
-        for instance in self._instances:
+        detached = []
+        for slot, instance in enumerate(self._instances):
             if instance is None:
                 continue
             try:
-                _close_instance(instance)
+                if can_park and slot in self._resident_slots and not instance._stopping.is_set():
+                    self._detach_slot(instance, deadline=deadline)
+                    instance.check_lifecycle()
+                    detached.append((slot, self._resident_slots[slot], instance))
+                else:
+                    self._close_slot(slot, instance, deadline=deadline)
+                    self._instances[slot] = None
+                    if slot == 0:
+                        self._instance = None
             except BaseException as exc:
+                instance.request_stop()
                 errors.append(exc)
-        from demiflow.execution.operator_bindings.dataflow_models import worker_prompt_usage
-        try:
-            # Calls have drained even if an actor's resource cleanup failed.
-            # Preserve actual request outcomes before discarding their owners;
-            # a close error must neither erase usage nor manufacture success.
-            worker_prompt_usage(self, final=True)
-        except BaseException as exc:
-            errors.append(exc)
-        if not errors:
-            from demiflow.execution.operator_bindings.dataflow_models import worker_model_observations
-            try:
-                worker_model_observations(self, final=True)
-            except BaseException as exc:
-                errors.append(exc)
-        self._instances.clear()
-        self._instance = None
+        if errors:
+            # Failed detach/close has not proved that work resources are dead.
+            # Do not drop input/material roots or park another work over them.
+            self._raise_cleanup(errors)
         if self._recovery_rows is not None:
             try:
                 self._recovery_rows.close()
+                self._recovery_rows = None
             except BaseException as exc:
                 errors.append(exc)
         for port in self._ports.values():
@@ -1748,19 +2558,50 @@ class OperatorKernel:
                 port.release()
             except BaseException as exc:
                 errors.append(exc)
+        remaining_refs = []
         for ref in self._spool_owner_refs:
             try:
                 self._services.store.release(ref, owner=_SPOOL_OWNER)
             except BaseException as exc:
+                remaining_refs.append(ref)
                 errors.append(exc)
-        self._spool_owner_refs = []
+        self._spool_owner_refs = remaining_refs
+        if errors:
+            self._raise_cleanup(errors)
+        for slot, key, instance in detached:
+            try:
+                self._instance_pool.park(key, instance)
+                self._instances[slot] = None
+            except BaseException as exc:
+                errors.append(exc)
+        if errors:
+            self._raise_cleanup(errors)
+        self._instances.clear()
+        self._instance = None
+        # Only actual exit discharges this kernel's original retained roots.
+        self._batch.clear()
+        self._batch_retained_bytes = 0
+        self._groups.clear()
+        self._group_retained_bytes = 0
+        self._group_materials.clear()
+        self._group_base.clear()
+        self._group_bytes.clear()
+        self._group_buffer_bytes = 0
+        self._reducer_retained_bytes = 0
+        self._order_retained_bytes = 0
+        self._timer_deadline = None
+        self._batch_deadline = None
+        self._image = None
+        self._closed = True
+
+    @staticmethod
+    def _raise_cleanup(errors):
         if len(errors) == 1:
             raise errors[0]
-        if errors:
-            raise BaseExceptionGroup("operator cleanup failed", errors)
+        raise BaseExceptionGroup('operator cleanup failed', errors)
 
     def _require_started(self) -> None:
-        if self._closed:
+        if self._closed or self._closing:
             raise _err("INVALID_CONTRACT", "kernel is closed")
         if not self._started:
             raise _err("INVALID_CONTRACT", "kernel must start before use")

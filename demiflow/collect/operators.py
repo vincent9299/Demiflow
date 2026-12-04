@@ -5,40 +5,25 @@ from .session import bounded
 
 class SearchWeb(WebOperatorLifecycle):
     concurrency = 1
-    # Old sealed declarations predate the process-local effects binding.
     _effects = None
     node_id = None
 
-    def __init__(self, requests, output, session, when, max_candidates, request_concurrency,
-                 checkpoint=None, checkpoint_operator='search_web', checkpoint_lease_s=300.0):
-        if checkpoint is not None or checkpoint_operator != 'search_web' or checkpoint_lease_s != 300.0:
-            from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-            raise RecoveryContractError('Explicit search checkpoint orchestration is retired')
-        if not 1 <= max_candidates <= 500 or not 1 <= request_concurrency <= 4:
+    def __init__(self, requests, output, session, when, max_candidates, query_concurrency,
+                 *, request_policy_ref=None):
+        if not 1 <= max_candidates <= 500 or not 1 <= query_concurrency <= 4:
             raise ValueError('Native search requires <=500 candidates and <=4 concurrent requests')
         self.requests, self.output, self.session, self.when = requests, output, session, when
-        self.max_candidates, self.request_concurrency = max_candidates, request_concurrency
+        self.max_candidates, self.query_concurrency = max_candidates, query_concurrency
+        self.request_policy_ref = request_policy_ref
         self.resources = (session,)
 
     def recovery_identity(self):
         from .search_contract import session_declaration
         from demiflow.execution.seal.program_identity import describe
-        return dict(contract='demiflow.collect.search_web.v1', requests=self.requests, output=self.output,
-                    max_candidates=self.max_candidates, request_concurrency=self.request_concurrency,
-                    when=describe(self.when), session=session_declaration(self.session))
-
-    def bind_execution(self, run, node_id):
-        # Legacy stream restoration binds the node after starting its WebSession.
-        self.node_id = node_id
-        if self._effects is not None:
-            self._effects.bind_node(run, node_id)
-
-    def snapshot_state(self):
-        return {}
-
-    def restore_state(self, state):
-        if state != {}:
-            raise ValueError('Search progress belongs to native response facts')
+        return dict(contract='demiflow.collect.search_web.v2', requests=self.requests, output=self.output,
+                    max_candidates=self.max_candidates, query_concurrency=self.query_concurrency,
+                    when=describe(self.when), session=session_declaration(self.session),
+                    request_policy_ref=self.request_policy_ref)
 
     @property
     def started(self):
@@ -46,13 +31,13 @@ class SearchWeb(WebOperatorLifecycle):
 
     def bind_search_effects(self, effects):
         self._effects = effects
-        self.session._native_execution_admission = self._effects.admit_http
+        self.session._native_execution_control = self._effects
         self.session._native_control_bytes = self._effects.control_bytes
         self.session._native_max_hosts = 64
 
     async def astart(self):
         if self._effects is None:
-            raise RuntimeError('Search has no native action')
+            raise RuntimeError('Search requires its bound ordinary worker adapter')
         await super().astart()
 
     async def aclose(self):
@@ -62,7 +47,7 @@ class SearchWeb(WebOperatorLifecycle):
             if self._effects is not None:
                 await self._effects.close()
                 self._effects = None
-            self.session._native_execution_admission = None
+            self.session._native_execution_control = None
             self.session._native_control_bytes = None
             self.session._native_max_hosts = None
 
@@ -91,9 +76,18 @@ class SearchWeb(WebOperatorLifecycle):
             if (type(value) is not dict or type(value.get('query')) is not str
                     or not 1 <= len(value['query']) <= 4096):
                 raise RecoveryContractError('Search requires bounded query records')
-        if self.when is not None and not self.when(row):
-            return row
-        results = await bounded(values, self._search, self.request_concurrency, return_exceptions=True)
+        if self.when is not None:
+            import inspect
+            selected = self.when(row)
+            if inspect.isawaitable(selected):
+                if inspect.iscoroutine(selected):
+                    selected.close()
+                raise TypeError('Search when must return a boolean synchronously')
+            if type(selected) is not bool:
+                raise TypeError('Search when must return a boolean synchronously')
+            if not selected:
+                return row
+        results = await bounded(values, self._search, self.query_concurrency, return_exceptions=True)
         for result in results:
             if isinstance(result, BaseException):
                 raise result

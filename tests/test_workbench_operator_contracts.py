@@ -36,7 +36,7 @@ def run():
     joined = (left.filter(predicate)
         .join(images, **options)
         .join(concepts, on='concept_id'))
-    return joined.union(joined).take_all()
+    return joined.union(joined).take_all(max_rows=128, max_bytes=65536)
 '''
     captured,details,module=compile_code(tmp_path,text)
     assert len(details)==8
@@ -52,7 +52,7 @@ def run():
         assert params['other']['value']['type']=='Dataset'
         assert 'max_rows' not in params and 'output' not in params # keyed implementation defaults aren't join API arguments
     assert calls[-1]['metadata']['api']=='Dataset.take_all'
-    assert calls[-1]['text']=='.take_all()'
+    assert calls[-1]['text']=='.take_all(max_rows=128, max_bytes=65536)'
     assert not any('unused' in d['text'] for d in calls)
     # Observing calls has no influence on graph/semantic identity.
     again=capture_pipeline(module.run,{})
@@ -69,7 +69,7 @@ def branch(ds, name): return ds.select_columns([name]).map(unknown)
 def run():
     base = data.from_arrow(pa.table({'a': [1], 'b': ['x']}))
     first = branch(base, 'a'); second = branch(base, 'b')
-    return first.union(second).take_all()
+    return first.union(second).take_all(max_rows=128, max_bytes=65536)
 ''')
     nodes=captured.compiled.graph.nodes
     assert len([n for n in nodes if n.kind=='source'])==1
@@ -136,7 +136,7 @@ def fn(row): raise AssertionError('not a data execution')
 def fold(state, row): raise AssertionError('not a data execution')
 def run():
     rows = data.from_arrow(pa.table({'id': [1], 'value': [2]}))
-    return rows.OPERATION.take_all()
+    return rows.OPERATION.take_all(max_rows=128, max_bytes=65536)
 """.replace('OPERATION',operation))
     nodes=captured.compiled.graph.nodes
     assert len(nodes)==3
@@ -153,11 +153,11 @@ def test_parenthesized_unicode_chain_keeps_exact_link_and_context(tmp_path):
 def fn(row): raise AssertionError('never execute')
 def run():
     return ((data.from_items([{'文本': '中文'}]).map(fn, label='中文'))
-        .filter(fn)).take_all()
+        .filter(fn)).take_all(max_rows=128, max_bytes=65536)
 ''')
     filters=[n for n in captured.compiled.graph.nodes if n.kernel.kind=='FilterOp']
     detail=details[filters[0].occurrence_id]['callsite']
     assert detail['text']=='.filter(fn)'
     assert "label='中文'" in detail['metadata']['context']
     terminal=details[captured.compiled.graph.terminals[0]]['callsite']
-    assert terminal['text']=='.take_all()'
+    assert terminal['text']=='.take_all(max_rows=128, max_bytes=65536)'

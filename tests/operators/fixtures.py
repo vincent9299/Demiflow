@@ -7,13 +7,27 @@ entered = threading.Event()
 release = threading.Event()
 
 
+def _record(value):
+    calls.append(value)
+    import os, json
+    path = os.environ.get('DEMIFLOW_TEST_OPERATOR_LIFECYCLE')
+    if path:
+        raw = (json.dumps(value)+'\n').encode()
+        assert len(raw) <= 32768
+        fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, raw)
+        finally:
+            os.close(fd)
+
+
 async def scale(value, *, multiplier):
-    calls.append(('scale', value, multiplier))
+    _record(('scale', value, multiplier))
     return [value * multiplier]
 
 
 async def pictures(query, *, source):
-    calls.append(('pictures', query, source))
+    _record(('pictures', query, source))
     return {'candidates': [{'uri': source['uri'], 'sha': source['sha256'], '_distance': .25}]
             * (2 if query == 'pair' else 1)}
 
@@ -21,7 +35,7 @@ async def pictures(query, *, source):
 def blocking(value):
     entered.set()
     assert release.wait(3)
-    calls.append(('finished', value))
+    _record(('finished', value))
     return value
 
 
@@ -30,17 +44,17 @@ class Counter:
         self.value = start
         self.fail_start = fail_start
         self.active = False
-        calls.append(('construct', id(self)))
+        _record(('construct', id(self)))
 
     async def astart(self):
-        calls.append(('start', id(self)))
+        _record(('start', id(self)))
         if self.fail_start:
             raise OSError('fixture startup failed')
         self.active = True
 
     async def __call__(self, value):
         assert self.active
-        calls.append(('invoke', id(self), value))
+        _record(('invoke', id(self), value))
         if value == -1:
             raise OSError('fixture execution failed')
         if value == -2:
@@ -50,11 +64,11 @@ class Counter:
         return self.value
 
     async def astop(self):
-        calls.append(('stop', id(self)))
+        _record(('stop', id(self)))
         self.active = False
 
     async def aclose(self):
-        calls.append(('close', id(self)))
+        _record(('close', id(self)))
         self.active = False
 
 

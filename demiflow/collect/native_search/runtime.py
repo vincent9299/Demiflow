@@ -30,45 +30,80 @@ class Worker:
         self.process = None
         self.context = None
         self.directory = None
+        self.execution_session = self.execution_process = self.execution_birth = None
+        self.http_sequence = 0
+        self._close_task = None
+        self._closing_descendants = []
+        self._close_observation_error = None
 
     async def close(self):
-        proc, self.process = self.process, None
-        directory, self.directory = self.directory, None
-        self.context = None
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_owned())
+        task, cancelled = self._close_task, None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = error
+            except BaseException:
+                break
         try:
-            if proc is not None:
-                if proc.returncode is None:
-                    # Browser children may start their own process groups.
-                    # Only descendants of this exact owned worker are stopped.
-                    import psutil
-                    try:
-                        descendants = psutil.Process(proc.pid).children(recursive=True)
-                    except psutil.NoSuchProcess:
-                        descendants = []
-                    for child in reversed(descendants):
-                        try:
-                            child.kill()
-                        except psutil.NoSuchProcess:
-                            pass
-                    # SIGKILL is asynchronous; do not report cleanup complete
-                    # while an owned detached browser is still exiting.
-                    if descendants:
-                        await asyncio.to_thread(psutil.wait_procs, descendants, timeout=5)
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                waiter = asyncio.create_task(proc.wait())
-                try:
-                    await asyncio.shield(waiter)
-                except asyncio.CancelledError:
-                    await waiter
-                    raise
+            task.result()
         finally:
-            if directory is not None:
-                from .browser import drop_browser_tmp_alias
-                drop_browser_tmp_alias(directory.name)
-                directory.cleanup()
+            if self._close_task is task:
+                self._close_task = None
+        if cancelled is not None:
+            raise cancelled
+
+    async def _close_owned(self):
+        import psutil
+        proc = self.process
+        failures = []
+        if proc is not None:
+            if proc.returncode is None:
+                # Keep original Process identities across an unconfirmed close;
+                # reparenting after the root exits must not lose its descendants.
+                try:
+                    found = psutil.Process(proc.pid).children(recursive=True)
+                except psutil.NoSuchProcess:
+                    found = []
+                except psutil.Error as error:
+                    found = []
+                    self._close_observation_error = error
+                self._closing_descendants = list(dict.fromkeys((*self._closing_descendants, *found)))
+            for child in reversed(self._closing_descendants):
+                try:
+                    child.kill()
+                except psutil.NoSuchProcess:
+                    pass
+                except psutil.Error as error:
+                    failures.append(error)
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError as error:
+                    failures.append(error)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except TimeoutError as error:
+                failures.append(error)
+        if self._closing_descendants:
+            _, alive = await asyncio.to_thread(psutil.wait_procs, self._closing_descendants, timeout=5)
+            self._closing_descendants = alive
+            if alive:
+                failures.append(WorkerError('worker_descendants_exit_unconfirmed'))
+        if self._close_observation_error is not None:
+            failures.append(self._close_observation_error)
+        if failures:
+            raise BaseExceptionGroup('Search worker cleanup is unconfirmed', failures)
+        if self.directory is not None:
+            from .browser import drop_browser_tmp_alias
+            drop_browser_tmp_alias(self.directory.name)
+            self.directory.cleanup()
+        self.process = self.directory = self.context = None
+        self.execution_session = self.execution_process = self.execution_birth = None
 
     async def send(self, message):
         self.process.stdin.write(json.dumps(message, ensure_ascii=False).encode() + b'\n')
@@ -99,27 +134,53 @@ class Worker:
         # In an installed wheel this is its site-packages; editable development
         # uses this checkout. Never infer a business tree or external environment.
         env['PYTHONPATH'] = str(Path(__file__).resolve().parents[3])
+        from demiflow.resources.process_observation import held_unit
+        unit_fds = held_unit()
         self.directory = tempfile.TemporaryDirectory(prefix='demiflow-search-worker-')
         self.process = await asyncio.create_subprocess_exec(
             sys.executable, '-m', 'demiflow.collect.native_search.worker',
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL, env=env, start_new_session=True,
+            pass_fds=unit_fds,
             limit=config.max_bytes * 16 + 1024 * 1024)
         self.context = context
+        if self.owner.execution_control is not None:
+            from demiflow.resources.process_unit import process_identity
+            self.execution_process = self.process
+            self.execution_birth = process_identity(self.process.pid)
+            self.execution_session = os.urandom(32).hex()
+            self.http_sequence = 0
         self.owner.metrics['worker_starts'] += 1
         try:
             async with asyncio.timeout(config.startup_timeout_s):
-                await self.send({**self.owner.worker_config(context), 'worker_directory': self.directory.name})
+                config_message = {**self.owner.worker_config(context), 'worker_directory': self.directory.name}
+                if self.execution_session is not None:
+                    config_message.update(execution_session=self.execution_session,
+                        execution_policy=self.owner.execution_control.child_policy())
+                await self.send(config_message)
                 message = await self.read()
                 if message.get('event') != 'ready':
                     raise WorkerError('worker_not_ready')
+                if self.execution_session is not None:
+                    self._check_execution_child(message, ready=True)
         except BaseException:
             await self.close()
             raise
 
+    def _check_execution_child(self, message, *, ready=False):
+        from demiflow.resources.process_observation import process_birth_alive
+        if (self.process is not self.execution_process or self.process.returncode is not None
+                or not process_birth_alive(self.execution_birth)
+                or message.get('session') != self.execution_session
+                or ready and message.get('pid') != self.process.pid
+                or not ready and (type(message.get('attempt')) is not int
+                                  or message['attempt'] != self.http_sequence)):
+            raise WorkerError('unbound_execution_child')
+
     async def call(self, context, message):
         await self.start(context)
         stack = None
+        execution_attempt = None
         observed_http = []
         http_started = None
         try:
@@ -133,6 +194,9 @@ class Worker:
                     if event == 'http_open':
                         if stack is not None:
                             raise WorkerError('nested_http_admission')
+                        if self.execution_session is not None:
+                            self.http_sequence += 1
+                            self._check_execution_child(result)
                         stack = AsyncExitStack()
                         host_gate = self.owner.host_gate(result['host'])
                         # Acquire host first so paced hosts don't consume global capacity.
@@ -140,15 +204,27 @@ class Worker:
                         await stack.enter_async_context(self.owner.http_gate.enter())
                         if self.owner.execution_admission is not None:
                             await self.owner.execution_admission()
+                        if self.owner.execution_control is not None:
+                            execution_attempt = await self.owner.execution_control.open_http(result)
                         self.owner.metrics['http_requests'] += 1
                         http_started = time.monotonic()
                         observed_http.append({'host': result['host'], 'method': result['method'],
                                               'http_status': None, 'bytes': None, 'elapsed_s': 0.0})
-                        await self.send({'event': 'http_grant'})
+                        grant = {'event': 'http_grant'}
+                        if self.execution_session is not None:
+                            self._check_execution_child(result)
+                            grant.update(session=self.execution_session, attempt=self.http_sequence,
+                                         route=execution_attempt.route_grant)
+                        await self.send(grant)
                     elif event == 'http_close':
                         if stack is None:
                             raise WorkerError('unbalanced_http_admission')
+                        if self.execution_session is not None:
+                            self._check_execution_child(result)
                         observed_http[-1] = result['receipt']
+                        if execution_attempt is not None:
+                            await self.owner.execution_control.finish_http(execution_attempt, result['receipt'])
+                            execution_attempt = None
                         http_started = None
                         await stack.aclose()
                         stack = None
@@ -163,6 +239,8 @@ class Worker:
                 observed_http[-1]['elapsed_s'] = time.monotonic() - http_started
             exc.native_http_receipts = observed_http
             await self.close()
+            if execution_attempt is not None:
+                self.owner.execution_control.unknown_http(execution_attempt)
             raise
         finally:
             if stack is not None:
@@ -171,9 +249,11 @@ class Worker:
 
 class NativeSearchSession:
     """Run-owned native backend; normally constructed by WebSession(search=...)."""
-    def __init__(self, *, cache_path, config: SearchConfig, execution_admission=None, control_bytes=None, max_hosts=None):
+    def __init__(self, *, cache_path, config: SearchConfig, execution_admission=None,
+                 execution_control=None, control_bytes=None, max_hosts=None):
         self.config = copy.deepcopy(config)
         self.execution_admission,self.control_bytes,self.max_hosts=execution_admission,control_bytes,max_hosts
+        self.execution_control = execution_control
         self.sources = self.config.source_configs()
         self.path = Path(cache_path)
         self.lock_dir = Path(str(self.path) + '.locks')
@@ -190,6 +270,7 @@ class NativeSearchSession:
         self.inflight = {}
         self.active_calls = set()
         self.closed = False
+        self._session_close_task = None
         self.initialized = False
         self._initialize_lock = asyncio.Lock()
         from ..proxy import ProxyPool
@@ -227,7 +308,14 @@ class NativeSearchSession:
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            await task
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except BaseException:
+                    break
+            task.result()
             raise
 
     def _initialize(self):
@@ -245,10 +333,15 @@ class NativeSearchSession:
         for name, network in self.resolved_networks.items():
             if not isinstance(network, dict):
                 raise ValueError('Search network must be an outgoing configuration: ' + name)
-        secret_identity = hmac.new(bytes.fromhex(salt), json.dumps([
-            self.resolved_sources, self.resolved_proxy, self.resolved_networks], sort_keys=True).encode(), hashlib.sha256).hexdigest()
+        cache_identity = [self.resolved_sources, self.resolved_proxy, self.resolved_networks]
+        controlled_identity = self.execution_control.cache_identity() if self.execution_control is not None else None
+        if controlled_identity is not None:
+            cache_identity.append(controlled_identity)
+        secret_identity = hmac.new(bytes.fromhex(salt), json.dumps(
+            cache_identity, sort_keys=True).encode(), hashlib.sha256).hexdigest()
         self.profile = digest([runtime_id(), self.config.snapshot(), secret_identity])
-        self.redactions = []
+        self.redactions = (list(self.execution_control.secret_values())
+                           if self.execution_control is not None else [])
         def find(declaration, actual):
             from .config import Secret
             if isinstance(declaration, Secret):
@@ -575,10 +668,37 @@ class NativeSearchSession:
 
     async def aclose(self):
         self.closed = True
+        if self._session_close_task is None:
+            self._session_close_task = asyncio.create_task(self._close_session(asyncio.current_task()))
+        task, cancelled = self._session_close_task, None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = error
+            except BaseException:
+                break
+        try:
+            task.result()
+        except BaseException:
+            if self._session_close_task is task:
+                self._session_close_task = None
+            raise
+        if cancelled is not None:
+            raise cancelled
+
+    async def _close_session(self, caller):
         tasks = {e['task'] for e in self.inflight.values()} | self.active_calls
         tasks.discard(asyncio.current_task())
+        tasks.discard(caller)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await asyncio.gather(*(w.close() for w in self.workers))
-        await self.proxy_pool.aclose()
+        results = await asyncio.gather(*(w.close() for w in self.workers), return_exceptions=True)
+        errors = [error for error in results if isinstance(error, BaseException)]
+        try:
+            await self.proxy_pool.aclose()
+        except BaseException as error:
+            errors.append(error)
+        if errors:
+            raise BaseExceptionGroup('Search session cleanup failed', errors)

@@ -220,7 +220,7 @@ def test_http_image_identity_replay_and_no_binary_copy(server, tmp_path, monkeyp
     for limit in (1, 0):
         rows = prompt(DataAPI().from_items([{'item': encoded}]), pack=pack,
                       options={'sqlite_journal': {'path': str(path)}}, max_requests=limit,
-                      call_output='call').materialize().take_all()
+                      call_output='call').materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows[0]['answer'] == 'ok'
         assert rows[0]['call']['reused'] is (limit == 0)
     assert len(server['requests']) == 1
@@ -292,14 +292,14 @@ def test_real_http_legacy_replay_keeps_identity_and_makes_zero_new_calls(server,
     from demiflow.data.api import DataAPI
     from demiflow.operator_llm.call_ref import read_call
     before=prompt(DataAPI().from_items([{'item':1}]),options={'sqlite_journal':{'path':str(tmp_path/'initial.sqlite')}},
-                  call_output='call').materialize().take_all()[0]
+                  call_output='call').materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)[0]
     request=read_call(before['call']['request_ref'])
     response=read_call(before['call']['response_ref'])
     key=request_key(request)
     source=legacy_snapshot(tmp_path,'old.lance',[('request',key,request),('response',key,response)])
     journal=SQLitePromptJournal(tmp_path/'new.sqlite');journal.import_lance(**source);journal.close()
     after=prompt(DataAPI().from_items([{'item':1}]),options={'sqlite_journal':{'path':str(tmp_path/'new.sqlite')}},
-                 call_output='call',max_requests=0).materialize().take_all()[0]
+                 call_output='call',max_requests=0).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)[0]
     assert after['answer']==before['answer']
     assert after['call']['reused'] and len(server['requests'])==1
     assert read_call(after['call']['response_ref'])==response

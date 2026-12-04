@@ -55,6 +55,8 @@ class _SearxOwner:
                     'env':{'PYTHONPATH':spec.runtime_directory,'SEARXNG_SETTINGS_PATH':str(settings)},
                     'startup_timeout_s':60})
             self.owner=declaration.bind()
+            from .contracts import bind_service_tasks
+            bind_service_tasks(self.owner, create_task=getattr(self, '_create_service_task', None))
         await self.owner.ensure_ready()
     def request_slot(self): return self.owner.request_slot()
     async def aclose(self):

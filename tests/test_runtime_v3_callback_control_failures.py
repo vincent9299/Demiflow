@@ -38,7 +38,7 @@ async def fail_control(row):
 def test_real_async_business_catch_cannot_ack_control_failure(tmp_path, kind, expected):
     with pytest.raises(Exception) as failure:
         with RunContext.start(tmp_path/'run'):
-            data.from_items([{'kind': kind}]).map_async(fail_control, catch=(Exception,)).materialize()
+            data.from_items([{'kind': kind}]).map(fail_control, catch=(Exception,)).materialize()
     assert type(failure.value).__name__ == expected
     journal = RunJournal(tmp_path/'run')
     assert journal.execution_action('action-1')['result'] is None
@@ -47,8 +47,8 @@ def test_real_async_business_catch_cannot_ack_control_failure(tmp_path, kind, ex
 
 def test_real_async_business_miss_is_still_a_dropped_row(tmp_path):
     with RunContext.start(tmp_path/'run'):
-        assert data.from_items([{'kind': 'business'}]).map_async(
-            fail_control, catch=(ValueError,)).materialize().take_all() == []
+        assert data.from_items([{'kind': 'business'}]).map(
+            fail_control, catch=(ValueError,)).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == []
 
 
 async def fail_batch_control(rows):
@@ -63,8 +63,8 @@ async def fail_batch_control(rows):
 def test_real_batch_business_catch_cannot_ack_control_failure(tmp_path, kind, expected):
     with pytest.raises(Exception) as failure:
         with RunContext.start(tmp_path/'run'):
-            data.from_items([{'kind': kind}]).batch_map(
-                fail_batch_control, max_batch=1, catch=(Exception,)).materialize()
+            data.from_items([{'kind': kind}]).map_batches(
+                fail_batch_control, batch_size=1, catch=(Exception,), batch_format='rows').materialize()
     assert type(failure.value).__name__ == expected
     journal = RunJournal(tmp_path/'run')
     assert journal.execution_action('action-1')['result'] is None

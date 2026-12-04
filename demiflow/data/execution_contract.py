@@ -5,10 +5,12 @@ Only the selected executor interprets them and owns an action's lifetime.
 """
 from __future__ import annotations
 
+from ..execution.contracts.dataflow import TAKE_FORMATS, validate_take, validate_take_all
+
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Literal, Mapping, Protocol, TYPE_CHECKING, Iterator, TypeAlias, overload
+from typing import Any, Callable, Iterable, Literal, Protocol, TYPE_CHECKING, Iterator, TypeAlias, overload
 
 if TYPE_CHECKING:
     from .aggregate import AggregateFnV2
@@ -17,7 +19,7 @@ if TYPE_CHECKING:
     from .plan import LogicalPlan
     from .sources import SourcePlan
     from ..lance.model import LanceWriteSpec, LanceWriteReceipt
-    from ..execution.contracts.dataflow import MaterializedHandle
+    from ..execution.contracts.dataflow import MaterializedHandle, RunResult
     from demiflow.execution.journal.stream import StreamStats
     from .stats import ExecutionMetadata
 
@@ -36,47 +38,27 @@ class _DatasetAction:
 
 
 @dataclass(frozen=True)
-class Count(_DatasetAction):
-    pass
-
-
-@dataclass(frozen=True)
 class Materialize(_DatasetAction):
     pass
 
 
 @dataclass(frozen=True)
 class Take(_DatasetAction):
+    """Consume up to limit rows in the requested format; rows is the default."""
     limit: int
+    format: str = "rows"
+
+    def __post_init__(self):
+        validate_take(self.limit, self.format)
 
 
 @dataclass(frozen=True)
 class TakeAll(_DatasetAction):
-    limit: int | None
-    original_limit: int | None
-
-
-@dataclass(frozen=True)
-class TakeBatch(_DatasetAction):
-    batch_size: int
-    batch_format: str | None
-
-
-@dataclass(frozen=True)
-class RequireColumns(_DatasetAction):
-    columns: list[str]
-    exact: bool
-
-
-@dataclass(frozen=True)
-class CollectSummary(_DatasetAction):
     max_rows: int
     max_bytes: int
 
-
-@dataclass(frozen=True)
-class Aggregate(_DatasetAction):
-    aggregates: tuple[AggregateFnV2, ...]
+    def __post_init__(self):
+        validate_take_all(self.max_rows, self.max_bytes)
 
 
 @dataclass(frozen=True)
@@ -92,96 +74,76 @@ class IterBatches(_DatasetAction):
     normalized_format: str
     drop_last: bool
 
-
-@dataclass(frozen=True)
-class Schema(_DatasetAction):
-    fetch_if_missing: bool
-
-
-@dataclass(frozen=True)
-class Columns(_DatasetAction):
-    fetch_if_missing: bool
+    def __post_init__(self):
+        if type(self.prefetch_batches) is not int or self.prefetch_batches < 0:
+            raise ValueError('iter_batches prefetch_batches must be a nonnegative integer')
+        if self.batch_size is not None and (type(self.batch_size) is not int or self.batch_size <= 0):
+            raise ValueError('iter_batches batch_size must be a positive integer or None')
+        if type(self.drop_last) is not bool:
+            raise TypeError('iter_batches drop_last must be a bool')
 
 
 @dataclass(frozen=True)
-class SizeBytes(_DatasetAction):
-    pass
+class Run(_DatasetAction):
+    """Consume the declared Dataset once, returning its confirmed RunResult.
 
-
-@dataclass(frozen=True)
-class WriteDatasink(_DatasetAction):
-    sink: Datasink
-    native_options: NativeOptions | None
-
-
-@dataclass(frozen=True)
-class WriteLance(_DatasetAction):
-    spec: LanceWriteSpec
-    native_options: NativeOptions | None
-
-
-@dataclass(frozen=True)
-class WriteFile(_DatasetAction):
-    format: Literal['parquet', 'json', 'csv']
-    path: str
-    options: Mapping[str, Any]
-    native_options: NativeOptions | None
-
-
-@dataclass(frozen=True)
-class RunStream(_DatasetAction):
+    Progress/drain callbacks and cancellation remain driver-local. Batch sizing
+    belongs to ExecutionConfig and is not an override on this request.
+    """
     on_progress: Callable[..., Any] | None
     on_drain: Callable[..., Any] | None
     log_every: int
     cancellation: Any
     stall_timeout: float | None
     stop_file: Any
-    source_batch_size: int | None
+
+    def __post_init__(self):
+        import math
+        if type(self.log_every) is not int or self.log_every < 0:
+            raise ValueError("log_every must be a nonnegative integer")
+        if self.stall_timeout is not None:
+            try:
+                valid = (type(self.stall_timeout) in (int, float)
+                         and math.isfinite(self.stall_timeout) and self.stall_timeout > 0)
+            except OverflowError:
+                valid = False
+            if not valid:
+                raise ValueError("stall_timeout must be finite and positive")
+        for hook in (self.on_progress, self.on_drain):
+            if hook is not None and not callable(hook):
+                raise TypeError("run callbacks must be callable")
 
 
-ActionSpec = (
-    Count | Materialize | Take | TakeAll | TakeBatch | RequireColumns |
-    CollectSummary | Aggregate | IterRows | IterBatches | Schema | Columns |
-    SizeBytes | WriteDatasink | WriteLance | WriteFile | RunStream
-)
+ActionSpec = Materialize | Take | TakeAll | IterRows | IterBatches | Run
 
 
 # Native schema, batch and aggregate values retain their backend-defined types.
 # The overloads retain precise returns for actions with a common value contract.
-ActionResult: TypeAlias = "int | list[object] | list[dict[str, Any]] | Iterator[object] | MaterializedHandle | LanceWriteReceipt | StreamStats | object | None"
+ActionResult: TypeAlias = "list[object] | Iterator[object] | MaterializedHandle | RunResult | object"
 
 
 class ExecutionPort(Protocol):
     """Only the host capabilities actually consumed by SDK assembly."""
+    @property
+    def declaration_scope(self) -> object:
+        """Passive composition identity owned by the original host/run binding."""
+        ...
     @overload
-    def execute(self, request: Count | SizeBytes) -> int: ...
+    def execute(self, request: Run) -> RunResult: ...
     @overload
-    def execute(self, request: Take | TakeAll) -> list[object]: ...
-    @overload
-    def execute(self, request: CollectSummary) -> list[dict[str, Any]]: ...
-    @overload
-    def execute(self, request: RequireColumns | WriteDatasink | WriteFile) -> None: ...
-    @overload
-    def execute(self, request: Columns) -> list[str] | None: ...
+    def execute(self, request: TakeAll) -> list[object]: ...
     @overload
     def execute(self, request: Materialize) -> MaterializedHandle: ...
     @overload
     def execute(self, request: IterRows | IterBatches) -> Iterator[object]: ...
     @overload
-    def execute(self, request: WriteLance) -> LanceWriteReceipt: ...
-    @overload
-    def execute(self, request: RunStream) -> StreamStats: ...
-    @overload
-    def execute(self, request: TakeBatch | Schema | Aggregate) -> Any: ...
+    def execute(self, request: Take) -> Any: ...
     def execute(self, request: ActionSpec) -> ActionResult: ...
     def prepare_input(self, request: InputSpec) -> MaterializedHandle: ...
-    def schema(self, source: SourcePlan, plan: LogicalPlan, *, fetch_if_missing: bool = True) -> Any: ...
-    def columns(self, source: SourcePlan, plan: LogicalPlan, *, fetch_if_missing: bool) -> list[str] | None: ...
+    def schema(self, source: SourcePlan, plan: LogicalPlan) -> Any | None: ...
     def stats(self, source: SourcePlan, plan: LogicalPlan) -> str: ...
     def execution_metadata(self, source: SourcePlan, plan: LogicalPlan) -> ExecutionMetadata | None: ...
-    def operator_llm_usage(self) -> dict[str, int]: ...
     def close(self) -> None: ...
-
 
 
 class PlanView(Protocol):
@@ -189,14 +151,8 @@ class PlanView(Protocol):
     _source: SourcePlan
     _plan: LogicalPlan
 
-    def replace_plan(self, source: SourcePlan, plan: LogicalPlan) -> PlanView: ...
+    def _replace_plan(self, source: SourcePlan, plan: LogicalPlan) -> PlanView: ...
 
-
-@dataclass(frozen=True)
-class CheckpointReadBinding:
-    source: SourcePlan
-    plan: LogicalPlan
-    reference: Mapping[str, str | int] | None
 
 # One context slot shared by SDK assembly and Pipeline drivers. No default host
 # is constructed here: selection remains the existing public assembly's job.
@@ -210,6 +166,14 @@ def _use_executor(executor: ExecutionPort):
         yield
     finally:
         _current_executor.reset(token)
+
+
+def same_declaration_scope(left, right) -> bool:
+    """Compare original port identities without selecting or starting a host."""
+    if left is right:
+        return True
+    scope = getattr(left, 'declaration_scope', None)
+    return scope is not None and scope == getattr(right, 'declaration_scope', None)
 
 
 def normalize_batch_format(value: str | None) -> str:

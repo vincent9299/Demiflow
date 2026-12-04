@@ -1,24 +1,15 @@
-"""Worker-side lifecycle command executor (U2/S3).
+"""K3 lifecycle for the common sealed dataflow Worker.
 
-Consumes the frozen E2 contracts (K3 worker messages, K1 manifest, envelope
-fencing) without redefining them. The driver owns a WorkerProtocolModel per
-worker for receipts/idempotency/fence; this runtime performs the actual side
-effects: K1 recheck, read-only state restore, granted-fence authority attach at
-Activate, the business-input gate, and drain/cancel. Sealed dataflow workers
-run the v3 assignment. Standalone K3 workers only hold their granted authority.
+Physical activation verifies the delivered grant but grants no business work.
+The original executor owns work activation through authenticated RuntimeServices;
+this host never opens a driver RunJournal or restores legacy worker authority.
 """
 
-from contextlib import contextmanager
-from demiflow.errors import ExecutionConflict
-from demiflow.execution.contracts.envelope import validate_grant
-from demiflow.execution.pipeline.run_context import current_run, run_scope, action_scope, persisting_effect_scope, is_persisting_effect, active_limits
-from demiflow.execution.journal.run_journal import RunJournal
-from demiflow.execution.contracts.recovery_contract import RunRef
 
 import json
 import threading
 from typing import Mapping
-from demiflow.execution.contracts.dataflow import WorkerEvent, EffectCommand, EffectReply, ArtifactCommand, ArtifactReply, QueueCommand, QueueReply, NativeJournalCommand, NativeJournalReply
+from demiflow.execution.contracts.dataflow import WorkerEvent, EffectCommand, EffectReply, ArtifactCommand, ArtifactReply, NativeJournalCommand, NativeJournalReply
 from demiflow.execution.contracts.recovery_contract import identifier, identity
 from demiflow.execution.contracts.dataflow_codec import decode_artifact_reference as _ref_from_json, encode_artifact_reference as _ref_to_json
 
@@ -32,19 +23,10 @@ import time
 import uuid
 from pathlib import Path
 
-from ..contracts.artifact import verify_manifest
 from demiflow.execution.contracts.envelope import WORKER_PROTOCOL_VERSION, check_boot, check_controller_epoch, check_grant, require_capabilities
 from demiflow.execution.worker.control_receipts import OperationReceipts
 from ..contracts.errors import ProtocolError
 from ..contracts.worker import apply_assignment, next_worker_state, validate_message
-from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-
-
-class _ReadContext:
-    """Read-only directory/limits view for state restore before Activate."""
-
-    def __init__(self, directory, limits):
-        self.directory, self.limits = directory, limits
 
 
 def _decode_v3_ref(value, *, type_name, media_type, store, bounds):
@@ -89,13 +71,28 @@ def _decode_v3_assignment(config):
     return decode_wire(raw, type_name="WorkerAssignment", bounds=bounds)
 
 
-def _build_v3_executor(config, *, control):
+def _build_v3_executor(config, *, control, peer_bind_host, retain_executor=None):
     """Assemble the unified v3 executor from a sealed launch payload (H027/B001/B002)."""
     from .dataflow_execution import DataflowWorkerExecutor
     assignment = _decode_v3_assignment(config)
     transport = config.get("transport")
     if transport is None:
         transport = control
+    from demiflow.execution.storage.lease import validate_reclamation_binding
+    if 'reclamation_binding' not in config:
+        raise DataflowError('INVALID_CONTRACT', 'Worker launch lacks its original reclamation binding')
+    shared_store = getattr(transport, 'store', None)
+    store_id = config.get('store_id')
+    binding = validate_reclamation_binding(config['reclamation_binding'], store_id=store_id)
+    if (shared_store is None or shared_store.store_id != store_id
+            or shared_store.reclamation_binding != binding):
+        raise DataflowError('FENCED', 'Worker launch changed its authenticated store reclamation binding')
+    if config.get('host_id') != assignment.lease.host_id:
+        raise DataflowError('FENCED', 'Worker launch source domains belong to another host')
+    domains = config.get('source_domains')
+    if type(domains) is not list:
+        raise DataflowError('INVALID_CONTRACT', 'Worker launch requires explicit source domains')
+    domains = _validate_host_source_domains(tuple(domains), bounds=assignment.bounds)
     cache_value = config.get("cache")
     owned_cache = None
     if cache_value is None:
@@ -106,7 +103,8 @@ def _build_v3_executor(config, *, control):
     # run-local parent. No worker removes another worker's files.
     owned_cache = Path(owned_cache) if owned_cache is not None else cache / assignment.lease.allocation_id
     try:
-        services = make_runtime_services(assignment, transport=transport, cache=cache)
+        services = make_runtime_services(assignment, transport=transport, cache=cache,
+                                         peer_bind_host=peer_bind_host, host_source_domains=domains)
     except BaseException:
         import shutil
         shutil.rmtree(owned_cache, ignore_errors=True)
@@ -117,18 +115,29 @@ def _build_v3_executor(config, *, control):
         mailbox = ControlMailbox(bounds=services.bounds, check_stop=services.check_stop)
     executor = DataflowWorkerExecutor(services=services, mailbox=mailbox)
     executor._owned_services_cache = Path(owned_cache) if owned_cache is not None else None
+    if retain_executor is not None:
+        retain_executor(executor)
     executor.load(assignment)
     return executor
 
 
 def validate_worker_launch(launch_spec):
     """Reject the retired business worker before allocating a host or opening its journal."""
-    if "execution" in launch_spec:
-        raise ProtocolError("INVALID_SPEC", "pre-v3 worker execution has been retired")
+    if not isinstance(launch_spec, dict):
+        raise ProtocolError("INVALID_SPEC", "worker launch must be a mapping")
+    if "execution" in launch_spec or "dataflow_v3" not in launch_spec:
+        raise ProtocolError("UNSUPPORTED_CAPABILITY", "pre-v3 worker execution has been retired")
+    if type(launch_spec["dataflow_v3"]) is not dict or not launch_spec["dataflow_v3"]:
+        raise ProtocolError("INVALID_SPEC", "worker launch requires a sealed dataflow payload")
+    config = launch_spec['dataflow_v3']
+    if 'reclamation_binding' not in config or type(config.get('store_id')) is not str:
+        raise ProtocolError('INVALID_SPEC', 'worker launch requires its original store reclamation binding')
+    from demiflow.execution.storage.lease import validate_reclamation_binding
+    validate_reclamation_binding(config['reclamation_binding'], store_id=config['store_id'])
 
 
 class WorkerRuntime:
-    def __init__(self, launch_spec, *, control=None, manifest_loader=None):
+    def __init__(self, launch_spec, *, control=None, peer_bind_host="127.0.0.1"):
         validate_worker_launch(launch_spec)
         self.directory = Path(launch_spec["directory"]).absolute()
         self.run_id = launch_spec["run_id"]
@@ -142,37 +151,26 @@ class WorkerRuntime:
         self.receipts = OperationReceipts()
         self.plan_revision = 0
         self.assignment = None
-        self.authority = None
         self._control = control
-        self._manifest_loader = manifest_loader
-        self._restored = {}
+        self._peer_bind_host = peer_bind_host
         self._admit_open = False
         self._draining = False
         self._v3_config = launch_spec.get("dataflow_v3")
-        self._v3 = self._v3_config is not None
         self._v3_executor = None
-        if self._v3:
-            # v3 workers never open the driver RunJournal database; limits and
-            # the code pin come from the sealed launch payload and are mandatory
-            # (no silent empty default — finite-resource premise I08 / code-pin).
-            from ..contracts.dataflow_errors import DataflowError
-            config = self._v3_config or {}
-            limits = config.get("limits")
-            if type(limits) is not dict or not limits:
-                raise DataflowError("INVALID_CONTRACT", "v3 launch payload missing limits")
-            self._limits = dict(limits)
-            digest = launch_spec.get("artifact_digest_observed") or config.get("code_pin")
-            if not digest:
-                raise DataflowError("CODE_MISMATCH", "v3 launch payload missing code pin observation")
-            self._artifact_digest_observed = digest
-        else:
-            from demiflow.execution.journal.run_journal import RunJournal
-            config = RunJournal(self.directory).recovery_identity()
-            if config is None or config["run_id"] != self.run_id:
-                raise RecoveryContractError("Worker launch run identity differs")
-            self._limits = config["limits"]
-            self._artifact_digest_observed = launch_spec.get(
-                "artifact_digest_observed", config["platform_revision"])
+        self._v3_load_failed = False
+        # v3 workers never open the driver RunJournal database; limits and
+        # the code pin come from the sealed launch payload and are mandatory
+        # (no silent empty default — finite-resource premise I08 / code-pin).
+        from ..contracts.dataflow_errors import DataflowError
+        config = self._v3_config or {}
+        limits = config.get("limits")
+        if type(limits) is not dict or not limits:
+            raise DataflowError("INVALID_CONTRACT", "v3 launch payload missing limits")
+        self._limits = dict(limits)
+        digest = launch_spec.get("artifact_digest_observed") or config.get("code_pin")
+        if not digest:
+            raise DataflowError("CODE_MISMATCH", "v3 launch payload missing code pin observation")
+        self._artifact_digest_observed = digest
 
     # ---- worker->driver events (K3 envelopes; driver model validates) ----
     def _envelope(self, kind, payload):
@@ -235,12 +233,10 @@ class WorkerRuntime:
         if kind == "Assign":
             self.plan_revision = apply_assignment(self.plan_revision, payload["assignment"])
             self.assignment = payload["assignment"]
-            if self._v3:
-                self._v3_ensure_executor().run()
+            self._v3_ensure_executor().start_work_service()
             return {"kind": "Assigned", "plan_revision": self.plan_revision}
         if kind == "CheckpointRequest":
-            if self._v3:
-                self._v3_ensure_executor().request_cut(payload["cut"])
+            self._v3_ensure_executor().request_cut(payload["cut"])
             return {"kind": "CheckpointAck", "state_refs": [], "inflight_desc": [],
                     "channel_cuts": []}
         if kind in ("Quiesce", "Drain"):
@@ -256,51 +252,37 @@ class WorkerRuntime:
         raise ProtocolError("INVALID_SPEC", "unhandled worker command: " + str(kind))
 
     def _v3_ensure_executor(self):
+        if getattr(self, '_v3_load_failed', False):
+            raise DataflowError('FENCED', 'Original executor load failed; physical cleanup is required')
         if self._v3_executor is None:
-            self._v3_executor = _build_v3_executor(self._v3_config or {}, control=self._control)
+            def retain(executor):
+                # Publish the actual owner before any fallible load/cleanup.
+                # Later host close must still reach a partly loaded instance.
+                self._v3_executor = executor
+            try:
+                self._v3_executor = _build_v3_executor(self._v3_config or {}, control=self._control,
+                    peer_bind_host=self._peer_bind_host, retain_executor=retain)
+            except BaseException:
+                self._v3_load_failed = True
+                raise
         return self._v3_executor
 
     def _verify(self, ref):
-        if self._v3:
-            from ..contracts.dataflow_errors import DataflowError
-            assignment = _decode_v3_assignment(self._v3_config)
-            if ref.get("sha256") != assignment.sealed.code_pin_ref.digest:
-                raise DataflowError("CODE_MISMATCH", "Control manifest differs from sealed assignment")
-            # Loads and hashes the original sealed refs, and verifies the installed
-            # platform and user programs. This path never opens RunJournal.
-            self._v3_ensure_executor()
-            return
-        # Fail-closed for v2 and v3 alike: VerifyArtifactAndCapabilities runs
-        # before Assign/load, so nothing has been verified yet at this point.
-        if self._manifest_loader is None:
-            raise ProtocolError("INVALID_SPEC", "manifest loader is not wired")
-        verify_manifest(self._manifest_loader(ref), ref)
+        from ..contracts.dataflow_errors import DataflowError
+        assignment = _decode_v3_assignment(self._v3_config)
+        pin = assignment.sealed.code_pin_ref.digest
+        if ref.get("sha256") != pin or ref.get("manifest_id") != pin:
+            raise DataflowError("CODE_MISMATCH", "Control manifest differs from sealed assignment")
+        # Load and hash original sealed refs and installed programs, without a DB.
+        self._v3_ensure_executor()
 
     def _restore(self, state_refs):
-        if self._v3:
-            config = self._v3_config or {}
-            from ..contracts.dataflow_errors import DataflowError
-            if len(set(config) & {'recovery_image', 'recovery_image_wire', 'recovery_image_ref'}) > 1:
-                raise DataflowError('INVALID_CONTRACT', 'worker recovery needs exactly one image carrier')
-            executor = self._v3_ensure_executor()
-            image = config.get("recovery_image")
-            if "recovery_image_ref" in config:
-                image = _decode_v3_ref(config['recovery_image_ref'], type_name='RecoveryImage',
-                    media_type='application/x-demiflow-recovery-image-v3',
-                    store=executor._services.store, bounds=executor._services.bounds)
-            elif config.get("recovery_image_wire") is not None:
-                from ..contracts.dataflow_codec import decode_wire
-                image = decode_wire(config["recovery_image_wire"].encode(),
-                    type_name="RecoveryImage", bounds=executor._services.bounds)
-            executor.restore(image)
-            return [ref["sha256"] for ref in state_refs]
-        from demiflow.execution.storage.state_artifacts import StateArtifacts
-        artifacts = StateArtifacts(_ReadContext(self.directory, self._limits))
-        checksums = []
-        for ref in state_refs:
-            self._restored[ref["state_id"]] = artifacts.read(ref)
-            checksums.append(ref["sha256"])
-        return checksums
+        config = self._v3_config
+        from ..contracts.dataflow_errors import DataflowError
+        if state_refs or set(config) & {'recovery_image', 'recovery_image_wire', 'recovery_image_ref'}:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Physical restore cannot open business recovery material')
+        self._v3_ensure_executor().restore()
+        return []
 
     def _activate(self, payload, now_ms):
         if self.grant is None:
@@ -309,20 +291,7 @@ class WorkerRuntime:
             raise ProtocolError("GRANT_REVOKED", "activation grant_ref differs from delivered grant")
         check_grant(self.grant, controller_epoch=self.controller_epoch,
                     allocation_id=self.allocation_id, boot_id=self.boot_id, now_ms=now_ms)
-        if self._v3:
-            # v3 attaches no RunJournal authority; the executor starts against
-            # the granted fence through its worker journal port only.
-            executor = self._v3_ensure_executor()
-            executor.start()
-            return
-        # Attaching verifies journal runtime_owner==(attempt, granted fence); a
-        # driver restart that replaced the fence fails here (ExecutionConflict).
-        # Bind only after a successful enter so a rejected attach leaves no
-        # dangling authority and cannot poison a later activation.
-
-        authority = WorkerAuthority(self.directory, self.grant)
-        authority.__enter__()
-        self.authority = authority
+        # Physical activation never opens readers or starts user code.
 
     def _drain(self, payload):
         self._admit_open = False
@@ -334,10 +303,7 @@ class WorkerRuntime:
     def _cancel(self, payload):
         self._admit_open = False
         if self._v3_executor is not None:
-            self._v3_executor.cancel(payload.get("reason", "cancel"),
-                                     deadline_ms=int(payload.get("deadline_ms", 1000)))
-        elif self.authority is not None:
-            self.authority.cancel_local()
+            self._v3_executor.cancel(payload['reason'], deadline_ms=payload['deadline_ms'])
         # In-flight converges under the existing cancel_grace; unconfirmed
         # effects are never declared successful.
 
@@ -350,18 +316,23 @@ class WorkerRuntime:
 
     def close(self):
         self._admit_open = False
-        if self._v3:
-            if self._v3_executor is not None:
-                self._v3_executor.close()
-                self._v3_executor = None
-            return
-        if self.authority is not None:
-            self.authority.__exit__(None, None, None)
-            self.authority = None
-
+        if self._v3_executor is not None:
+            self._v3_executor.close()
+            self._v3_executor = None
 
     def activate_assignment(self, assignment: "WorkerAssignment") -> None:
         from demiflow.execution.contracts.worker import make_worker_control_assignment
+        deadline = time.monotonic() + assignment.bounds.timeout_ms / 1000
+        def remaining_ms():
+            remaining = int((deadline - time.monotonic()) * 1000)
+            if remaining <= 0:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Physical activation exceeded its original deadline')
+            return remaining
+        def command(kind, payload):
+            remaining_ms()
+            result = self._local_command(kind, payload, int(time.time() * 1000))
+            remaining_ms()
+            return result
         grant = self.grant
         if grant is None:
             raise DataflowError("INVALID_CONTRACT", "worker has no delivered grant")
@@ -372,16 +343,17 @@ class WorkerRuntime:
             v3_config["assignment"] = assignment
         control = make_worker_control_assignment(
             assignment, grant=grant, manifest_ref=manifest_ref,
-            ready_deadline_ms=int(assignment.bounds.timeout_ms) + 60000)
-        now_ms = int(time.time() * 1000)
-        self._local_command("VerifyArtifactAndCapabilities",
-                      {"artifact_manifest_ref": manifest_ref, "required_capabilities": []}, now_ms)
-        self._local_command("Restore", {"assignment_ref": assignment.action_id,
-                                  "restore_point": control["restore_point"], "state_refs": []}, now_ms)
-        self._local_command("Activate", {"grant_ref": grant["grant_id"],
+            ready_deadline_ms=remaining_ms())
+        command("VerifyArtifactAndCapabilities",
+                      {"artifact_manifest_ref": manifest_ref, "required_capabilities": []})
+        command("Restore", {"assignment_ref": assignment.action_id,
+                                  "restore_point": control["restore_point"], "state_refs": []})
+        command("Activate", {"grant_ref": grant["grant_id"],
                                    "controller_epoch": assignment.attempt,
-                                   "operation_id": uuid.uuid4().hex}, now_ms)
-        self._local_command("Assign", {"assignment": control}, now_ms)
+                                   "operation_id": uuid.uuid4().hex})
+        control = make_worker_control_assignment(assignment, grant=grant, manifest_ref=manifest_ref,
+                                                  ready_deadline_ms=remaining_ms())
+        command("Assign", {"assignment": control})
 
     def _local_command(self, kind: str, payload: dict, now_ms: int) -> dict:
         envelope = {
@@ -411,8 +383,11 @@ class WorkerRuntime:
     def _final_observations(self, message, executor):
         if message.get('kind') not in ('Drain', 'Quiesce', 'Cancel'):
             return {}
-        events = getattr(executor, '_final_progress', ())
-        return {'final_progress': list(events)} if events else {}
+        result = {}
+        acknowledgements = getattr(executor, '_final_transport_acks', ())
+        if acknowledgements:
+            result['final_transport_acks'] = list(acknowledgements)
+        return result
 
     def deliver_receipt(self, receipt: dict) -> None:
         if receipt.get("boot_id") not in (None, self.boot_id):
@@ -420,14 +395,22 @@ class WorkerRuntime:
         executor = self._v3_executor
         if executor is None:
             raise DataflowError("FENCED", "worker executor is not assigned")
-        commit_id = receipt.get("commit_id")
-        cut_id = receipt.get("cut_id")
-        if type(commit_id) is not str or type(cut_id) is not str:
-            raise DataflowError("INVALID_CONTRACT", "commit receipt needs commit_id and cut_id")
-        executor.accept_receipt(commit_id, cut_id=cut_id)
+        executor.receive(dict(receipt, kind='receipt'))
 
     def receive(self, command):
-        self._v3_ensure_executor().receive(command)
+        cleanup = command.get('kind') in {
+            'ack', 'receipt', 'work_completion_accepted', 'source_chunk_accepted',
+            'source_chunk_consumed', 'share_reclaim', 'retire_transport_peer',
+            'finish_transport_probe', 'checkpoint_storage_resume', 'checkpoint_frontier',
+        }
+        if (self.assignment is None
+                or self.state != 'ACTIVATED' and not (self.state == 'DRAINING' and cleanup)):
+            raise DataflowError("FENCED", "business command before physical assignment")
+        if self.state == 'DRAINING' and self._v3_executor is None:
+            raise DataflowError('FENCED', 'Cleanup requires its original physical executor')
+        if command.get('kind') == 'assign_work':
+            self.admit_business_input(now_ms=int(time.time() * 1000))
+        return self._v3_ensure_executor().receive(command)
 
     def request_cut(self, request):
         if self._v3_executor is None:
@@ -450,9 +433,22 @@ class WorkerRuntime:
     def handle_socket_command(self, message, *, bounds, send):
         from demiflow.execution.contracts.dataflow_codec import decode_wire
         executor = getattr(self, '_v3_executor', None)
+        response_to = message.get('operation_id')
         try:
             if message.get("type") == "dataflow_command":
-                self._v3_ensure_executor().receive(message["command"])
+                command = message["command"]
+                transport_binding = command.get('kind') == 'bind_transport'
+                transport_probe = command.get('kind') in ('prepare_transport_probe',
+                    'check_transport_probe', 'finish_transport_probe', 'retire_transport_peer')
+                if transport_binding or transport_probe:
+                    # This receipt confirms installation, not queue admission.
+                    # The original inner operation owns both success and error.
+                    response_to = command.get('operation_id')
+                value = self.receive(command)
+                if transport_binding:
+                    send({'response_to': response_to, 'transport_bound': True})
+                elif transport_probe:
+                    send({'response_to': response_to, 'transport_probe': value})
                 return False
             if message.get("type") == "cut_request":
                 request = decode_wire(message["wire"].encode(), type_name="CutRequest", bounds=bounds)
@@ -470,10 +466,10 @@ class WorkerRuntime:
                 return True
         except (ProtocolError, DataflowError) as exc:
             error = exc.to_dict() if isinstance(exc, ProtocolError) else {"code": exc.code, "message": str(exc)}
-            send({"response_to": message.get("operation_id"), "error": error, **self._final_observations(message, executor)})
+            send({"response_to": response_to, "error": error, **self._final_observations(message, executor)})
         except BaseException as exc:
             from demiflow.execution.contracts.dataflow_failures import failure_payload
-            send({"response_to": message.get("operation_id"), "error": failure_payload(exc, builtin_base=True),
+            send({"response_to": response_to, "error": failure_payload(exc, builtin_base=True),
                   **self._final_observations(message, executor)})
         return False
 
@@ -496,13 +492,27 @@ def _bind_prediction_program(program, binding, configuration):
     return replace(program, value=bind(program.value),
                    load_private=load_private if program.load_private is not None else None)
 
+def _validate_host_source_domains(domains, *, bounds):
+    from demiflow.execution.contracts.dataflow import _ident
+    if type(domains) is not tuple or len(domains) > bounds.max_nodes:
+        raise DataflowError('INVALID_CONTRACT', 'Worker source domains require a bounded tuple')
+    for domain in domains:
+        _ident(domain, 'worker host source domain')
+    if domains != tuple(sorted(set(domains))):
+        raise DataflowError('INVALID_CONTRACT', 'Worker source domains must be unique and sorted')
+    return domains
+
+
 def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTransport",
-                          cache: Path) -> RuntimeServices:
+                          cache: Path, host_source_domains: tuple[str, ...],
+                          peer_bind_host: str = "127.0.0.1") -> RuntimeServices:
     if not isinstance(assignment, WorkerAssignment):
         raise DataflowError("INVALID_CONTRACT", "assignment must be a WorkerAssignment")
     bounds = assignment.bounds
+    host_source_domains = _validate_host_source_domains(host_source_domains, bounds=bounds)
     cache = Path(cache) / assignment.lease.allocation_id
-    journal = WorkerJournalClient(transport=transport, lease=assignment.lease, bounds=bounds)
+    journal = WorkerJournalClient(transport=transport, lease=assignment.lease, bounds=bounds,
+                                  action_id=assignment.action_id)
     journal.check_grant()
     shared_store = transport.store
     if shared_store is None:
@@ -510,9 +520,13 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
     store_id = assignment.sealed.code_pin_ref.store_id
     if store_id != shared_store.store_id:
         raise DataflowError("INVALID_CONTRACT", "assignment artifacts belong to another store domain")
-    store = RunArtifactStore(root=shared_store.root, store_id=store_id, journal=journal, bounds=bounds)
+    store = RunArtifactStore(root=shared_store.root, store_id=store_id, journal=journal, bounds=bounds,
+                             reclamation_binding=shared_store.reclamation_binding)
+    diagnostics = None
     try:
         programs = load_worker_programs(assignment, store=store, bounds=bounds, cache=cache)
+        journal.bind_request_policy_refs(getattr(programs, 'request_policy_refs', {}))
+        request_control = journal.bind_request_control(assignment)
         for occurrence, (binding, configuration) in programs.prediction_bindings.items():
             programs[occurrence] = _bind_prediction_program(programs[occurrence], binding, configuration)
         constants = read_execution_constants(assignment.sealed.constants_ref, store=store, bounds=bounds)
@@ -526,14 +540,28 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
             guard.check()
             transport.check_stop()
             journal.check_lease()
-        from demiflow.execution.contracts.relational_region import needs_native_offsets
-        query_region_offsets = None
-        if any(needs_native_offsets(stage) for stage in assignment.stages):
-            from demiflow.execution.hosts.datafusion import query_region_offsets
+        diagnostics = None
+        if assignment.diagnostics:
+            from .diagnostics import make_worker_diagnostics
+            try:
+                diagnostics = make_worker_diagnostics(assignment, getattr(programs, 'diagnostic_plan', None))
+            except Exception:
+                pass  # Only optional allocation; original grant/program checks ran above.
+            if hasattr(programs, 'diagnostic_plan'):
+                del programs.diagnostic_plan
+        # Runtime kernel/frame allocations lend the diagnostic capacity. The
+        # protocol Bounds remain the original assignment's credit contract;
+        # narrowing them here would change saved channel credit on resume.
         return RuntimeServices(store=store, journal=journal, bounds=bounds, assignment=assignment,
                                clock_ms=lambda: int(time.time() * 1000), check_stop=check_stop,
-                               constants=constants, programs=programs, query_region_offsets=query_region_offsets)
+                               constants=constants, programs=programs,
+                               host_source_domains=host_source_domains,
+                               peer_bind_host=peer_bind_host, diagnostics=diagnostics,
+                               request_bindings=assignment.request_bindings,
+                               request_control=request_control)
     except BaseException as failure:
+        if diagnostics is not None:
+            diagnostics.buffer.close()
         try:
             store.close()
         except BaseException as cleanup:
@@ -545,15 +573,103 @@ class WorkerJournalClient:
     """Bounded typed worker journal port; never opens the driver database (H005-H010,
     H037, H057, H070)."""
 
-    def __init__(self, *, transport, lease: "WorkerLease", bounds: "Bounds"):
+    def __init__(self, *, transport, lease: "WorkerLease", bounds: "Bounds", action_id=None,
+                 work_binding=None, owner=None):
+        self._root = self if owner is None else owner
+        self._work_binding = work_binding
+        self._work_closed = False
+        if owner is not None:
+            import re
+
+            if (owner._root is not owner or owner._action_id != action_id or action_id is None
+                    or owner._transport is not transport or owner._bounds is not bounds
+                    or (lease.allocation_id, lease.boot_id) != (owner._lease.allocation_id, owner._lease.boot_id)
+                    or type(work_binding) is not tuple or len(work_binding) != 2
+                    or type(work_binding[0]) is not str or re.fullmatch('[0-9a-f]{64}', work_binding[0]) is None
+                    or type(work_binding[1]) is not int or not 0 < work_binding[1] < 2**63):
+                raise DataflowError('INVALID_CONTRACT', 'Journal work view must belong to the original Worker owner')
+            self._bounds = bounds
+            return
+        if work_binding is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Physical Worker journal cannot carry work authority')
+        if action_id is not None:
+            identifier(action_id)
+        self._action_id = action_id
         self._transport = transport
-        self._lease = lease
+        self._physical_lease = lease
         self._bounds = bounds
-        self._pending: dict[str, float] = {}
+        self._pending = {}
+        self._capture_pending = set()
         self._lock = threading.Lock()
         self._grant_doc = None
+        self._sealed_request_policy_refs = None
+        self._request_share_receiver = None
+        self._request_share_wakeup = None
+        self._latest_share_request = 0
+        self._latest_share_work = None
+        self._seen_share_wakeup = 0
+        self._sender_control_setup = threading.Lock()
+        self._sender_control = None
+        self._sender_bindings = None
+        self._sender_run_id = None
+        self._sender_control_building = False
+        self._sender_control_bound = False
+        self._sender_control_failure = None
+        self._active_work = None
+
+    @property
+    def _lease(self):
+        return self._root._physical_lease
+
+    @property
+    def _request_policy_refs(self):
+        return self._root._sealed_request_policy_refs
+
+    @property
+    def active_work_id(self):
+        return self._work_binding[0] if self._work_binding is not None else None
+
+    def bind_work(self, work, *, assignment_epoch):
+        from demiflow.execution.contracts.dataflow import PartitionWork
+
+        if (self._root is not self or self._action_id is None or type(work) is not PartitionWork
+                or type(assignment_epoch) is not int or not 0 < assignment_epoch < 2**63
+                or work.stage_id != self._lease.stage_id
+                or work.partition_id not in self._lease.partition_ids):
+            raise DataflowError('FENCED', 'Journal work exceeds its physical lease')
+        binding = (work.work_id, assignment_epoch)
+        with self._lock:
+            if self._active_work not in (None, binding):
+                raise DataflowError('FENCED', 'Journal work cannot change before original requests drain')
+            if any(owner in (None, binding) for owner, _ in self._pending.values()):
+                raise DataflowError('FENCED', 'Program-loading journal requests have not drained')
+            view = WorkerJournalClient(transport=self._transport, lease=self._lease, bounds=self._bounds,
+                                       action_id=self._action_id, work_binding=binding, owner=self)
+            self._active_work = binding
+            return view
+
+    def close_work(self):
+        """Retire business admission; registered capture RPCs keep their real owner.
+
+        The shared pending table and its physical bound remain occupied until
+        each actual call returns. The old view may only use its original
+        registered capture purpose after this business authority has closed.
+        """
+        root = self._root
+        with root._lock:
+            if self._work_closed:
+                return
+            if self._work_binding is None or self._work_binding != root._active_work:
+                raise DataflowError('FENCED', 'Journal close differs from the original work')
+            if any(binding == self._work_binding and operation not in root._capture_pending
+                   for operation, (binding, _) in root._pending.items()):
+                raise DataflowError('CAPACITY_PENDING', 'Original work journal RPCs have not drained')
+            root._active_work = None
+            self._work_closed = True
 
     def _grant(self):
+        if self._root is not self:
+            return self._root._grant()
         if self._grant_doc is None:
             store = getattr(self._transport, "store", None)
             if store is None:
@@ -564,27 +680,74 @@ class WorkerJournalClient:
 
     def _event(self, kind: str, operation_id: str, payload) -> WorkerEvent:
         grant = self._grant()
-        return WorkerEvent(schema="demiflow.dataflow_event.v3", kind=kind, operation_id=operation_id,
+        work_id, epoch = self._work_binding or (None, None)
+        if self._work_binding is not None:
+            from demiflow.execution.contracts.dataflow_codec import worker_rpc_id
+            from demiflow.execution.contracts.dataflow_kinds import REQUEST_SHARE_EVENTS, EXECUTION_SHARE_EVENTS
+
+            if kind not in REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS:
+                if payload.get('operation_id', operation_id) != operation_id:
+                    raise DataflowError('INVALID_CONTRACT', 'Worker journal inner operation differs from its payload')
+                payload = {**payload, 'operation_id': operation_id}
+            operation_id = worker_rpc_id(run_id=grant['run_id'], action_id=self._root._action_id,
+                attempt=grant['attempt'], fence=grant['fence'], allocation_id=self._lease.allocation_id,
+                boot_id=self._lease.boot_id, work_id=work_id, assignment_epoch=epoch, kind=kind, payload=payload)
+        return WorkerEvent(schema="demiflow.dataflow_event.v4" if work_id else "demiflow.dataflow_event.v3",
+                           kind=kind, operation_id=operation_id,
                            run_id=grant["run_id"], attempt=grant["attempt"], fence=grant["fence"],
                            allocation_id=self._lease.allocation_id, boot_id=self._lease.boot_id,
                            plan_revision=grant.get("plan_revision", 0), scope_id=grant["scope_id"],
                            controller_epoch=grant.get("controller_epoch", 0),
-                           payload_ref=None, payload=payload)
+                           payload_ref=None, payload=payload, work_id=work_id, assignment_epoch=epoch)
 
     def _request(self, kind: str, operation_id: str, payload):
         identifier(operation_id)
+        capture = kind == 'artifact' and (payload.get('checkpoint_id') is not None
+                                              or payload.get('checkpoint_capture_id') is not None)
+        if capture:
+            from demiflow.execution.contracts.dataflow_codec import decode_artifact_command
+            decoded = decode_artifact_command(payload, work_wire=True)
+            # Only the registered capture purpose survives logical work release.
+            # A legacy cut id alone is still ordinary work-scoped traffic.
+            capture = (decoded.checkpoint_id is not None and decoded.checkpoint_capture_id is not None)
+        root = self._root
+        event = self._event(kind, operation_id, payload)
+        wire_id = event.operation_id
         deadline_ms = self._bounds.timeout_ms
-        with self._lock:
-            if len(self._pending) >= self._bounds.max_pending_events:
+        with root._lock:
+            if self._work_closed and not capture and kind not in {'request_share_return', 'execution_share_return'}:
+                raise DataflowError('FENCED', 'Worker journal work view has closed')
+            if root._action_id is not None:
+                from demiflow.execution.contracts.dataflow_kinds import (
+                    PROGRAM_SCRATCH_CLEANUP_KINDS, PROGRAM_SCRATCH_WRITE_KINDS,
+                )
+
+                program_scratch = (kind == 'artifact' and payload.get('kind') in
+                                   PROGRAM_SCRATCH_WRITE_KINDS | PROGRAM_SCRATCH_CLEANUP_KINDS)
+                if (self._work_binding is None and not program_scratch
+                        and kind != 'check_grant'):
+                    raise DataflowError('FENCED', 'Worker journal business needs an original work view')
+                if (self._work_binding is not None and self._work_binding != root._active_work and not capture
+                        and kind not in {'request_share_return', 'execution_share_return'}):
+                    raise DataflowError('FENCED', 'Worker journal work view is no longer active')
+            if wire_id in root._pending:
+                raise DataflowError('INVALID_CONTRACT', 'Worker journal operation is already pending')
+            if len(root._pending) >= self._bounds.max_pending_events:
                 raise DataflowError("BUDGET_EXCEEDED", "worker journal pending table is full")
-            self._pending[operation_id] = time.monotonic() + deadline_ms / 1000.0
+            pending = (self._work_binding, time.monotonic() + deadline_ms / 1000.0)
+            root._pending[wire_id] = pending
+            if capture:
+                root._capture_pending.add(wire_id)
         try:
-            reply = self._transport.request(self._event(kind, operation_id, payload), deadline_ms=deadline_ms)
+            reply = root._transport.request(event, deadline_ms=deadline_ms)
+            with root._lock:
+                if root._pending.get(wire_id) is not pending or reply.operation_id != wire_id:
+                    raise DataflowError("INVALID_CONTRACT", "reply operation_id does not match the request")
         finally:
-            with self._lock:
-                self._pending.pop(operation_id, None)
-        if reply.operation_id != operation_id:
-            raise DataflowError("INVALID_CONTRACT", "reply operation_id does not match the request")
+            with root._lock:
+                if root._pending.get(wire_id) is pending:
+                    del root._pending[wire_id]
+                    root._capture_pending.discard(wire_id)
         if reply.status == "error":
             if reply.payload:
                 from demiflow.execution.contracts.dataflow_failures import restore_failure
@@ -593,6 +756,8 @@ class WorkerJournalClient:
         if reply.status != "ok":
             raise DataflowError("UNKNOWN_EFFECT", "journal command did not complete")
         from demiflow.execution.contracts.dataflow import thaw_record_value
+        if kind in {'execution_share_return', 'execution_demand'} and reply.payload is None:
+            return None
         return thaw_record_value(reply.payload) if reply.payload is not None else {}
 
     def effect(self, command: EffectCommand) -> EffectReply:
@@ -610,22 +775,27 @@ class WorkerJournalClient:
     def artifact(self, command: ArtifactCommand) -> ArtifactReply:
         payload = {"operation_id": command.operation_id, "kind": command.kind,
                    "ref": _ref_to_json(command.ref), "owner": command.owner, "size_bytes": command.size_bytes}
+        if self._work_binding is not None:
+            from demiflow.execution.contracts.dataflow import thaw_json
+
+            payload.update(allocation_scope_id=command.allocation_scope_id,
+                           scope_proposal=thaw_json(command.scope_proposal),
+                           transfer_operation_id=command.transfer_operation_id, checkpoint_id=command.checkpoint_id,
+                           checkpoint_capture_id=command.checkpoint_capture_id)
         value = self._request("artifact", command.operation_id, payload)
+        if command.kind == 'release_closure' and (
+                value.keys() != {'operation_id', 'present', 'charged_bytes'}
+                or value['operation_id'] != command.operation_id):
+            raise DataflowError('UNKNOWN_EFFECT', 'Artifact closure release does not match its original operation')
         return ArtifactReply(operation_id=value["operation_id"], present=value.get("present"),
                              charged_bytes=value.get("charged_bytes", 0))
 
-    def queue(self, command: QueueCommand) -> QueueReply:
-        from dataclasses import asdict
-        payload = {"operation_id": command.operation_id, "operation": command.operation,
-                   "binding": asdict(command.binding), "record_id": command.record_id,
-                   "delivery_ref": _ref_to_json(command.delivery_ref), "row_ref": _ref_to_json(command.row_ref),
-                   "node_id": command.node_id}
-        value = self._request("queue", command.operation_id, payload)
-        return QueueReply(operation_id=value["operation_id"], status=value["status"],
-                          delivery_ref=_ref_from_json(value.get("delivery_ref")),
-                          row_ref=_ref_from_json(value.get("row_ref")),
-                          native_fact_ref=_ref_from_json(value.get("native_fact_ref")),
-                          retry_after_ms=value.get("retry_after_ms", 0))
+    def program_scratch_identity(self):
+        """Project the original physical birth for a KernelScratch lease."""
+        if self._root is not self or self._action_id is None:
+            return None
+        grant = self._grant()
+        return (grant["run_id"], self._action_id, self._lease.allocation_id, self._lease.boot_id)
 
     def native_request(self, command: NativeJournalCommand) -> NativeJournalReply:
         from demiflow.execution.contracts.dataflow_codec import _thaw_json
@@ -637,6 +807,195 @@ class WorkerJournalClient:
         return NativeJournalReply(operation_id=value["operation_id"], value=_thaw_json(value.get("value")),
                                   value_ref=_ref_from_json(value.get("value_ref")))
 
+    def bind_request_policy_refs(self, policies):
+        """Install only the owned requests named by the verified sealed graph."""
+        if not policies:
+            return
+        if self._root is not self:
+            raise DataflowError('FENCED', 'Only the physical journal can bind sealed request policies')
+        with self._lock:
+            if self._request_policy_refs is not None:
+                raise DataflowError('FENCED', 'Worker request policy binding cannot be replaced')
+            from demiflow.execution.contracts.request_shares import request_policy_ref_set
+            self._sealed_request_policy_refs = {occ: request_policy_ref_set(refs)
+                                               for occ, refs in policies.items()}
+            self._request_share_control = threading.Lock()
+
+    def execution_control(self, kind, command, *, occurrence_id=None):
+        """Send one physical execution-control operation from its original work view."""
+        from demiflow.execution.contracts.execution_shares import (
+            encode_execution_share_payload, decode_execution_share_reply,
+        )
+        from demiflow.execution.contracts.dataflow_kinds import EXECUTION_SHARE_EVENTS
+        if kind not in EXECUTION_SHARE_EVENTS:
+            raise DataflowError('INVALID_CONTRACT', 'Unknown execution control operation')
+        payload = {'occurrence_id': occurrence_id,
+                   'command': encode_execution_share_payload(command, bounds=self._bounds)}
+        sequence = getattr(command, 'operation_id', None) or str(command.revision)
+        reply = self._request(kind, sequence, payload)
+        if kind == 'execution_share_request':
+            return decode_execution_share_reply(reply, bounds=self._bounds)
+        if reply is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Execution control expects an empty success: '
+                + kind + ' returned ' + type(reply).__name__ + ' '
+                + repr(tuple(reply)[:8] if isinstance(reply, Mapping) else None))
+        return None
+
+    def request_share_sender(self):
+        """Project the original physical sender from an authorized work view."""
+        if self._work_binding is None:
+            self._check_sender_binding()
+        # A retired work may still return its original grant after the real
+        # transport closes. Identity projection grants no new request access.
+        return self._physical_request_sender()
+
+    def _check_sender_binding(self):
+        root = self._root
+        # Constructing the passive physical sender installs only its identity
+        # and notification callbacks. Acquiring or returning a share still
+        # uses the original, separately authenticated work access callbacks.
+        if self is root and root._sender_control_building and root._sender_bindings is not None:
+            return
+        if (self._work_binding is None or self._work_binding != root._active_work
+                or self._work_closed):
+            raise DataflowError('FENCED', 'Worker request sender needs its original work view')
+
+    def _physical_request_sender(self):
+        from demiflow.execution.contracts.request_shares import worker_request_sender_id
+
+        if self._request_policy_refs is None:
+            raise DataflowError('FENCED', 'Worker has no sealed request policy')
+        grant = self._grant()
+        sender = worker_request_sender_id(run_id=grant['run_id'], quota_epoch=grant['attempt'],
+                                           scope_id=grant['scope_id'], allocation_id=self._lease.allocation_id,
+                                           boot_id=self._lease.boot_id)
+        return sender, grant['attempt']
+
+    def bind_request_share_receiver(self, receiver):
+        """The original sender installs one nonblocking stop-notification handler."""
+        self.request_share_sender()
+        if not callable(receiver):
+            raise DataflowError('INVALID_CONTRACT', 'Worker request share receiver must be callable')
+        root = self._root
+        with root._lock:
+            self._check_sender_binding()
+            if root._request_share_receiver is not None:
+                raise DataflowError('FENCED', 'Worker request share receiver cannot be replaced')
+            root._request_share_receiver = receiver
+
+    def bind_request_share_wakeup(self, receiver):
+        """Install the sender's nonblocking signal for a waiting control operation."""
+        self.request_share_sender()
+        if not callable(receiver):
+            raise DataflowError('INVALID_CONTRACT', 'Worker request share wakeup receiver must be callable')
+        root = self._root
+        with root._lock:
+            self._check_sender_binding()
+            if root._request_share_wakeup is not None:
+                raise DataflowError('FENCED', 'Worker request share wakeup receiver cannot be replaced')
+            root._request_share_wakeup = receiver
+
+    def _request_share(self, kind, command, *, occurrence_id=None):
+        from demiflow.execution.contracts.request_shares import (
+            encode_worker_request_share, request_operation_sequence,
+        )
+
+        root = self._root
+        sender, epoch = self.request_share_sender()
+        if root._request_share_receiver is None or (command.sender_id, command.quota_epoch) != (sender, epoch):
+            raise DataflowError('FENCED', 'Request share command has no original sender receiver')
+        payload = encode_worker_request_share(command, occurrence_id=occurrence_id, bounds=self._bounds)
+        if not root._request_share_control.acquire(blocking=False):
+            raise DataflowError('BUDGET_EXCEEDED', 'Worker request sender already has a pending control')
+        try:
+            if kind == 'request_share_request':
+                sequence = request_operation_sequence(command.operation_id)
+                with root._lock:
+                    if self._work_binding != root._active_work:
+                        raise DataflowError('FENCED', 'Request share acquisition needs the current Worker work')
+                    if sequence > root._latest_share_request:
+                        root._latest_share_request = sequence
+                        root._latest_share_work = self._work_binding
+            response = self._request(kind, command.operation_id, payload)
+        finally:
+            root._request_share_control.release()
+        if not isinstance(response, Mapping) or response.keys() != {'result'}:
+            raise DataflowError('INVALID_CONTRACT', 'Worker request share reply has an unexpected shape')
+        return response['result']
+
+    def request_quota_shares(self, occurrence_id, command):
+        from demiflow.execution.contracts.request_shares import RequestShareRequest, decode_request_share_reply
+
+        if type(command) is not RequestShareRequest:
+            raise DataflowError('INVALID_CONTRACT', 'Expected a Worker request share request')
+        self.check_request_share_work(occurrence_id, command.identity.policy_ref)
+        reply = self._request_share('request_share_request', command, occurrence_id=occurrence_id)
+        result = decode_request_share_reply(reply, bounds=self._bounds)
+        holder = (self._lease.allocation_id, self._lease.boot_id)
+        if type(result) is tuple and any((grant.sender_id, grant.quota_epoch, grant.holder)
+                != (command.sender_id, command.quota_epoch, holder) for grant in result):
+            raise DataflowError('FENCED', 'Worker received request shares from another sender or epoch')
+        return result
+
+    def check_request_share_work(self, occurrence_id, policy_ref):
+        """Check the current local work before starting an actual transport."""
+        root = self._root
+        with root._lock:
+            if self._work_binding is None or self._work_binding != root._active_work:
+                raise DataflowError('FENCED', 'Request share acquisition needs the current Worker work')
+            if self._request_policy_refs is None or policy_ref not in self._request_policy_refs.get(occurrence_id, ()):
+                raise DataflowError('FENCED', 'Worker request policy differs from its sealed occurrence')
+            self.check_lease()
+
+    def return_quota_shares(self, command):
+        from demiflow.execution.contracts.request_shares import RequestShareReturn
+
+        if type(command) is not RequestShareReturn:
+            raise DataflowError('INVALID_CONTRACT', 'Expected a Worker request share return')
+        if self._request_share('request_share_return', command) is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Worker request share return carried an unexpected result')
+
+    def _verify_request_share_notice(self, message, quota_epoch):
+        grant = self._grant()
+        sender, epoch = self._physical_request_sender()
+        if (message['sender_id'] != sender or quota_epoch != epoch
+                or any(message[name] != grant[name] for name in ('run_id', 'fence', 'scope_id'))
+                or (message['allocation_id'], message['boot_id']) != (self._lease.allocation_id, self._lease.boot_id)):
+            raise DataflowError('FENCED', 'Worker request share notice differs from its original allocation or scope')
+
+    def receive_request_share_reclaim(self, message):
+        from demiflow.execution.contracts.request_shares import decode_worker_request_share_reclaim
+
+        reclaim = decode_worker_request_share_reclaim(message, bounds=self._bounds)
+        self._verify_request_share_notice(message, reclaim.quota_epoch)
+        with self._root._lock:
+            receiver = self._root._request_share_receiver
+        if receiver is None:
+            raise DataflowError('FENCED', 'Worker request share reclaim has no original sender receiver')
+        receiver(reclaim)
+
+    def receive_request_share_wakeup(self, message):
+        from demiflow.execution.contracts.request_shares import (
+            decode_worker_request_share_wakeup, request_operation_sequence,
+        )
+
+        wakeup = decode_worker_request_share_wakeup(message, bounds=self._bounds)
+        self._verify_request_share_notice(message, wakeup.quota_epoch)
+        sequence = request_operation_sequence(wakeup.operation_id)
+        root = self._root
+        work = (message['work_id'], message['assignment_epoch'])
+        with root._lock:
+            if work != root._latest_share_work or work != root._active_work:
+                return
+            if sequence > root._latest_share_request:
+                raise DataflowError('FENCED', 'Worker request share wakeup has no original request')
+            if sequence < root._latest_share_request or sequence <= root._seen_share_wakeup:
+                return
+            root._seen_share_wakeup = sequence
+            receiver = root._request_share_wakeup
+        if receiver is not None:
+            receiver(wakeup.operation_id)
+
     def read_action(self, action_id: str) -> Mapping[str, object]:
         identifier(action_id)
         return self._request("read_action", identity(["read-action-v3", action_id]), {"action_id": action_id})
@@ -646,8 +1005,56 @@ class WorkerJournalClient:
         self._request('restrict_recovery', identity(['restrict-recovery-v3',
             self._lease.boot_id, occurrence_id]), {'occurrence_id': occurrence_id})
 
-    def read_configuration(self) -> Mapping[str, object]:
-        return self._request("read_configuration", identity(["read-configuration-v3", self._lease.boot_id]), {})
+    def bind_request_control(self, assignment):
+        """Install the original v10 stage bindings and one passive physical sender.
+
+        This cold binding does not acquire quotas or authorize a business call.
+        Every request retains its current work's original access callbacks.
+        Historical assignments carry no inferred replacement configuration.
+        """
+        from demiflow.services.sender_requests import SenderRequestControl
+
+        if (self._root is not self or type(assignment) is not WorkerAssignment
+                or assignment.lease != self._lease or assignment.bounds != self._bounds
+                or assignment.action_id != self._action_id or self._active_work is not None):
+            raise DataflowError('FENCED', 'Request bindings differ from the original physical assignment')
+        if assignment.schema != 'demiflow.dataflow_assignment.v10':
+            return None
+        bindings = assignment.request_bindings
+        refs = {ref for values in (self._request_policy_refs or {}).values() for ref in values}
+        if set(bindings.policies) != refs:
+            raise DataflowError('FENCED', 'Request bindings differ from the verified stage policy closure')
+        with self._sender_control_setup:
+            if self._sender_control_bound:
+                if bindings != self._sender_bindings or assignment.run_id != self._sender_run_id:
+                    raise DataflowError('FENCED', 'Physical request bindings cannot be replaced')
+                if self._sender_control_failure is not None:
+                    raise DataflowError('FENCED', 'Original request sender construction failed') from self._sender_control_failure
+                return self._sender_control
+            self._sender_bindings, self._sender_run_id = bindings, assignment.run_id
+            self._sender_control_bound = True
+            has_quota = (any(policy.quotas for policy in bindings.policies.values())
+                         or any(resource.limit is not None for resource in bindings.resources.values()))
+            if has_quota:
+                self._sender_control_building = True
+                try:
+                    self._sender_control = SenderRequestControl(self, assignment.run_id, bindings, self._bounds)
+                except BaseException as exc:
+                    self._sender_control_failure = exc
+                    raise
+                finally:
+                    self._sender_control_building = False
+            return self._sender_control
+
+    def sender_request_control(self):
+        """Return the same sealed physical sender to the current work only."""
+        root = self._root
+        with root._lock:
+            self._check_sender_binding()
+        with root._sender_control_setup:
+            if not root._sender_control_bound or root._sender_control_failure is not None:
+                raise DataflowError('FENCED', 'Worker has no original assignment request bindings')
+            return root._sender_control
 
     def check_grant(self) -> None:
         self.check_lease()
@@ -672,195 +1079,4 @@ class WorkerJournalClient:
                 or lease.expires_at_ms <= int(time.time() * 1000) or type(expiry) is not int
                 or expiry <= lease.expires_at_ms):
             raise DataflowError('FENCED', 'Stale, foreign or expired lease renewal')
-        self._lease = replace(lease, expires_at_ms=expiry)
-
-
-class WorkerAuthority:
-    """The fenced subset of RunContext a worker may use; lifecycle stays driver-only."""
-
-    def __init__(self, directory, grant, *, check_stop=None):
-        validate_grant(grant)
-        self._grant = dict(grant)
-        raw = Path(directory).absolute()
-        if any(p.is_symlink() for p in (raw, *raw.parents)):
-            raise RecoveryContractError("Run directory contains a symlink")
-        self.directory = raw
-        self.fence = grant["fence"]
-        self.attempt = grant["attempt"]
-        self.scope_id = grant["scope_id"]
-        self.allocation_id = grant["allocation_id"]
-        self.boot_id = grant["boot_id"]
-        self.controller_epoch = grant["controller_epoch"]
-        self.check_stop_callback = check_stop
-        self.journal = RunJournal(self.directory, attempt=self.attempt)
-        self._object_resource_lock = threading.RLock()
-        self._quarantined_workers = []
-        self._local_cancel = False
-        self._draining = False
-        self.active = False
-        self.position = 0
-        self._connections = None
-        self._run_scope = None
-
-    def _verify_owner(self):
-        from demiflow.execution.journal.run_reader import read_runtime_owner
-        row = read_runtime_owner(self.journal)
-        if row is None or tuple(row) != (self.attempt, self.fence):
-            raise ExecutionConflict("Worker grant is not the current execution owner")
-
-    def __enter__(self):
-        if current_run() is not None:
-            raise RecoveryContractError("A worker cannot nest an independent run context")
-        configuration = self.journal.recovery_identity()
-        if configuration is None:
-            raise RecoveryContractError("Worker run has no unified recovery contract")
-        if configuration["run_id"] != self._grant["run_id"]:
-            raise RecoveryContractError("Worker grant run identity differs")
-        self._verify_owner()
-        self.ref = RunRef(str(self.directory), configuration["run_id"])
-        self._limits = configuration["limits"]
-        self.explicit_limits = frozenset(configuration.get("limits_explicit", ()))
-        self.deadline = configuration["started_at"] + self._limits["timeout_s"]
-        self.started = time.monotonic()
-        self._connections = self.journal.connection_scope()
-        self._connections.__enter__()
-        self.active = True
-        self._run_scope = run_scope(self)
-        self._run_scope.__enter__()
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        self.active = False
-        try:
-            native_journal = getattr(self, "_native_prompt_journal", None)
-            if native_journal is not None:
-                native_journal.close()
-        finally:
-            try:
-                if self._connections is not None:
-                    self._connections.__exit__(exc_type, exc, tb)
-            finally:
-                if self._run_scope is not None:
-                    self._run_scope.__exit__(exc_type, exc, tb)
-        return False
-
-    @property
-    def limits(self):
-        return active_limits(self, self._limits)
-
-    @limits.setter
-    def limits(self, value):
-        self._limits = value
-
-    def cancel_local(self):
-        self._local_cancel = True
-
-    def check_stop(self):
-        if not self.active:
-            raise RecoveryContractError("Execution context is closed")
-        if self._local_cancel:
-            raise RecoveryContractError("Worker cancellation requested")
-        if int(time.time() * 1000) >= self._grant["expires_at_ms"]:
-            raise RecoveryContractError("Worker grant expired")
-        if time.time() > self.deadline or time.monotonic() - self.started > self._limits["timeout_s"]:
-            raise RecoveryContractError("Execution time budget exhausted")
-        if is_persisting_effect(self):
-            return
-        if self._draining:
-            raise RecoveryContractError("Execution is draining an isolated native writer")
-        if self.check_stop_callback is not None:
-            self.check_stop_callback()
-        self._verify_owner()
-        state = self.journal.execution_status()
-        if state["status"] in {"stopping", "cancelled"}:
-            raise RecoveryContractError("Execution cancellation requested")
-
-    @contextmanager
-    def persist_admitted_effect(self):
-        with persisting_effect_scope(self):
-            yield
-
-    @contextmanager
-    def action_scope(self, action_id):
-        """Bind the driver's pre-bound child action read-only; never bind a new one."""
-        record = self.journal.execution_action(action_id)
-        if record is None:
-            raise RecoveryContractError("Worker action was not bound by the driver")
-        action = WorkerAction(self, action_id, record["declaration"])
-        action.replaying = record["result"] is not None
-        with action_scope(action):
-            yield action
-
-    def quarantine_worker(self, worker):
-        if worker not in self._quarantined_workers:
-            self._quarantined_workers.append(worker)
-
-    def allocate_artifact(self, path, *, commit_id=None, size=0, atomic=True):
-        self.journal.allocate_artifact(self.fence,
-            self.journal.artifact_name(path), commit_id=commit_id, size=size, atomic=atomic)
-
-    def reserve_artifact_bytes(self, path, size, *, atomic=False):
-        self.journal.resize_artifact(self.fence, self.journal.artifact_name(path), size, atomic=atomic)
-
-    def release_temporaries(self, paths):
-        names = []
-        for path in paths:
-            name = self.journal.artifact_name(path)
-            names.extend((name, name + ".staging"))
-        self.journal.release_temporaries(self.fence, names)
-
-    @contextmanager
-    def temporary_artifacts(self):
-        paths = []
-        def allocate(path):
-            if len(paths) >= 64:
-                raise RecoveryContractError("Temporary producer allocation count exceeds budget")
-            self.allocate_artifact(path, atomic=False)
-            paths.append(path)
-        try:
-            yield allocate
-        finally:
-            self.release_temporaries(paths)
-
-    def object_namespace(self, logical_root):
-        from demiflow.execution.storage.object_resources import bind_namespace
-        with self._object_resource_lock:
-            return bind_namespace(self, logical_root)
-
-    def publication_guard(self):
-        return self.journal.publication_guard(self.fence)
-
-    def reserve(self, name, amount=1, *, reservation_id=None, ceiling=None):
-        import uuid
-        self.check_stop()
-        ceiling = self.limits["max_requests"] if ceiling is None else ceiling
-        return self.journal.reserve_budget(self.fence, name,
-            reservation_id or uuid.uuid4().hex, amount, ceiling)
-
-    def reserve_output(self, component, amount, *, reservation_id=None, admitted=False):
-        import uuid
-        self.check_stop()
-        if component not in {"row_bytes", "object_bytes"}:
-            raise RecoveryContractError("Unknown native output component")
-        limit = self.limits["max_output_bytes"]
-        charges = {component: (amount, limit), "output_bytes": (amount, limit)}
-        if not admitted:
-            charges["output_admission_bytes"] = (amount, limit)
-        return self.journal.reserve_budgets(self.fence, reservation_id or uuid.uuid4().hex, charges)
-
-class WorkerAction:
-    """Read-only proxy of the driver-bound child action; completion stays driver-only."""
-
-    def __init__(self, authority, action_id, declaration):
-        self.context = authority
-        self.action_id = action_id
-        self.declaration = declaration
-        self.semantic_id = identity(declaration)
-        self.replaying = False
-        self.object_sinks = {}
-        self.native_image_effects = False
-        self._image_replay_checked = False
-
-    @property
-    def record(self):
-        return self.context.journal.execution_action(self.action_id)
+        self._root._physical_lease = replace(lease, expires_at_ms=expiry)

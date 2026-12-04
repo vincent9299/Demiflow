@@ -16,7 +16,7 @@ result = (
          concurrency=4, queue_depth=2, execution="thread", label="prepare")
     .materialize()
 )
-print(sorted(row["value"] for row in result.take_all()))
+print(sorted(row["value"] for row in result.take_all(max_rows=1000, max_bytes=8 * 1024**2)))
 # [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22]
 ```
 
@@ -45,7 +45,7 @@ Choosing `execution`:
 | Method | Behaviour |
 | --- | --- |
 | `run_stream()` | Runs the whole chain and returns a statistics object; result rows are not kept |
-| `materialize()` | Runs and pins the result, ready for `take_all()`, `count()` or relational operations |
+| `materialize()` | Runs and pins the result, ready for bounded `take_all`, aggregation, or relational operations |
 | `take` / `iter_rows` / `write_lance` and others | Run directly and deliver or write the result |
 
 Relational operations such as `join`, `reduce_by_key` and `union` cannot follow a node with concurrency parameters directly; call `materialize()` first.

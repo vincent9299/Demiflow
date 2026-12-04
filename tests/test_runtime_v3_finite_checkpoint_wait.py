@@ -1,4 +1,5 @@
 """A finite user fold owns business time, never a fabricated recovery cursor."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from collections import deque
 from contextlib import nullcontext
 from dataclasses import replace
@@ -30,14 +31,27 @@ def _driver(monkeypatch, *, peers=1):
     driver._idle = set()
     driver._endpoints = {}
     leases = {}
+    driver._works = {}
+    driver._phase_work_assignments = {}
+    from demiflow.execution.hosts.endpoints import _EndpointBase
     for index in range(peers):
         key = 'worker-' + str(index)
         leases[key] = NS(boot_id='boot-' + str(index), partition_ids=('p0',))
-        driver._endpoints[key] = NS(_activity_generation=1,
-            _assignment=NS(stages=(NS(occurrences=('fold',)),), source_splits=()))
+        work_id = format(index + 1, '064x')
+        endpoint = object.__new__(_EndpointBase)
+        endpoint._allocation_id, endpoint._boot_id = key, leases[key].boot_id
+        endpoint._activity_generation = 1
+        endpoint._work_binding = (work_id, 1)
+        endpoint._last_released_work = None
+        endpoint._assignment = NS(run_id='run', attempt=1, fence='fence', plan_revision=0,
+            stages=(NS(occurrences=('fold',)),), source_splits=())
+        driver._endpoints[key] = endpoint
+        driver._works[work_id] = NS(partition_id='p0', source_split_ids=())
+        driver._phase_work_assignments[work_id] = (key, leases[key].boot_id, 1)
     driver._scheduler = NS(leases=leases, scope_id='scope')
     driver._graph = NS(nodes=(NS(occurrence_id='fold', kernel=NS(kind='reduce',
-        inputs=(NS(requirement='finite_complete'),))),))
+        inputs=(NS(requirement='finite_complete'),),
+        configuration={'execution_contract': {'business_wait': 'finite_finish'}})),))
     driver._physical = NS(plan_revision=0)
     driver._action = NS(context=NS(attempt=1, fence='fence', ref=NS(run_id='run'),
         limits={'checkpoint_timeout_s': 60}))
@@ -45,13 +59,14 @@ def _driver(monkeypatch, *, peers=1):
 
 
 def _wait(driver, *, generation=1, sequence=1, occurrence='fold', worker='worker-0',
-          partition='p0', boot=None):
+          partition='p0', boot=None, work_id=None, epoch=1):
     from demiflow.execution.contracts.dataflow import WorkerEvent
-    event = WorkerEvent(schema='demiflow.dataflow_event.v3', kind='checkpoint_wait',
+    event = WorkerEvent(schema='demiflow.dataflow_event.v4', kind='checkpoint_wait',
         operation_id='1' * 64, run_id='run', attempt=1, fence='fence',
         allocation_id=worker, boot_id=boot or driver._scheduler.leases[worker].boot_id,
         plan_revision=0, scope_id='scope', controller_epoch=1,
         payload_ref=None,
+        work_id=work_id or driver._endpoints[worker]._work_binding[0], assignment_epoch=epoch,
         payload={'activity_generation': generation, 'sequence': sequence,
                  'partition_id': partition, 'occurrence_id': occurrence})
     driver._update_checkpoint_wait_clock()
@@ -109,7 +124,7 @@ def test_finite_business_never_extends_original_run_deadline(monkeypatch):
     driver._terminal_stop_deadline = None
     driver._began_at = 0.0
     driver._bounds = NS(timeout_ms=120000)
-    driver._checkpoint_finite_wait['worker-0'] = (1, 'boot-0')
+    driver._checkpoint_finite_wait['worker-0'] = (1, 'boot-0', driver._endpoints['worker-0']._work_binding)
     driver._update_checkpoint_wait_clock()
     clock[0] = 119
     driver._check_stop()
@@ -118,14 +133,16 @@ def test_finite_business_never_extends_original_run_deadline(monkeypatch):
         driver._check_stop()
 
 
-@pytest.mark.parametrize('damage', ['boot', 'partition', 'occurrence', 'kind', 'port', 'generation'])
+@pytest.mark.parametrize('damage', ['boot', 'partition', 'occurrence', 'capability', 'port', 'generation', 'work', 'epoch'])
 def test_wait_evidence_is_bound_to_real_sealed_worker(monkeypatch, damage):
     driver, _ = _driver(monkeypatch)
     kwargs = {}
+    if damage == 'work': kwargs['work_id'] = 'f' * 64
+    if damage == 'epoch': kwargs['epoch'] = 2
     if damage == 'boot': kwargs['boot'] = 'different-boot'
     if damage == 'partition': kwargs['partition'] = 'different-partition'
     if damage == 'occurrence': kwargs['occurrence'] = 'undeclared'
-    if damage == 'kind': driver._graph.nodes[0].kernel.kind = 'MapOp'
+    if damage == 'capability': driver._graph.nodes[0].kernel.configuration = {}
     if damage == 'port': driver._graph.nodes[0].kernel.inputs[0].requirement = 'incremental'
     if damage == 'generation': kwargs['generation'] = 2
     with pytest.raises(DataflowError) as error:
@@ -163,6 +180,7 @@ def _runner():
     runner = object.__new__(WorkerGraphRunner)
     runner._condition = threading.Condition()
     runner._checkpoint_finishes = set()
+    runner._checkpoint_business_calls = set()
     runner._checkpoint_wait_requested = False
     runner._checkpoint_wait_signature = None
     runner._checkpoint_wait_sequence = 0
@@ -185,7 +203,9 @@ def test_actual_finite_iterator_reports_pause_before_or_during_finish(pause_firs
         entered.set()
         assert release.wait(3)
         yield 'result'
-    kernel = NS(_spec=NS(kind='reduce'), finish_replayable=False, finish=finish)
+    kernel = NS(_spec=NS(kind='reduce', inputs=(NS(requirement='finite_complete'),),
+        configuration={'execution_contract': {'business_wait': 'finite_finish'}}),
+        finish_replayable=False, finish=finish)
     iterator = runner._finite_finish_iterator('fold', kernel, 'left')
     if pause_first: runner.receive({'kind': 'pause', 'activity_generation': 1})
     received, errors = [], []
@@ -208,7 +228,7 @@ def test_actual_finite_iterator_reports_pause_before_or_during_finish(pause_firs
         worker.join(3)
     assert not worker.is_alive() and not errors and received == ['result']
     assert runner.notices[-1][1]['occurrence_id'] is None
-    assert [payload['sequence'] for _, payload in runner.notices] == [1, 2, 3]
+    assert [payload['sequence'] for _, payload in runner.notices] == [1, 2, 3, 4, 5]
 
 
 def test_busy_event_uses_original_bounded_wire_and_activation_queue(monkeypatch):
@@ -223,6 +243,7 @@ def test_busy_event_uses_original_bounded_wire_and_activation_queue(monkeypatch)
     endpoint = object.__new__(_EndpointBase)
     endpoint._assignment = event
     endpoint._allocation_id, endpoint._boot_id = event.allocation_id, event.boot_id
+    endpoint._work_binding = (event.work_id, event.assignment_epoch)
     endpoint._events = deque()
     endpoint._services = NS(bounds=budget)
     endpoint._early_event(event)
@@ -235,7 +256,9 @@ def test_failed_fold_keeps_original_error_when_wait_cleanup_send_fails():
     def finish(port, **kwargs):
         raise failure
         yield
-    kernel = NS(_spec=NS(kind='reduce'), finish_replayable=False, finish=finish)
+    kernel = NS(_spec=NS(kind='reduce', inputs=(NS(requirement='finite_complete'),),
+        configuration={'execution_contract': {'business_wait': 'finite_finish'}}),
+        finish_replayable=False, finish=finish)
     runner.receive({'kind': 'pause', 'activity_generation': 1})
     send = runner._send
     def notify(kind, payload):
@@ -279,9 +302,9 @@ def _real_long_finite_fold(tmp_path, monkeypatch, workers, record_property, *, p
                 'sum': (acc or {}).get('sum', 0) + row['v']}
     limits = {'timeout_s': 60, 'checkpoint_timeout_s': 1,
               'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000}
-    execution_context = data.local_execution(workers=workers) if provider == 'local' else nullcontext()
+    execution_context = _local_execution(workers=workers) if provider == 'local' else nullcontext()
     with RunContext.start(tmp_path/'run', limits=limits) as run, execution_context:
-        actual = data.from_items([{'k': 0, 'v': i} for i in range(8)]).reduce_by_key('k', fold).take_all()
+        actual = data.from_items([{'k': 0, 'v': i} for i in range(8)]).reduce_by_key('k', fold).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert actual == [{'k': 0, 'count': 8, 'sum': 28}]
         assert run.limits['checkpoint_timeout_s'] == 1 and run.limits['timeout_s'] == 60
     assert requested and notices and any(x['occurrence_id'] is not None for x in notices)

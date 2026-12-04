@@ -1,4 +1,5 @@
 """A004 · Dataset.count keeps its single action boundary; streaming counts via borrowed delivery."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow import data
 from demiflow.execution.pipeline.run_context import RunContext
 
@@ -54,14 +55,14 @@ def test_count_materialized_reads_no_rows_and_loads_no_program(monkeypatch):
             reads.append(ref)
             return _real(self, ref, *args, **kwargs)
         monkeypatch.setattr(RunArtifactStore, name, spy)
-    with data.local_execution(workers=2, worker_mode="thread"):
+    with _local_execution(workers=2, worker_mode="thread"):
         mat = _plain().materialize()
         calls = _action_spy(monkeypatch)
         reads.clear()
         assert mat.count() == 6
         counted = list(reads)
         reads.clear()
-        assert len(mat.take_all()) == 6
+        assert len(mat.take_all(max_rows=1_000_000, max_bytes=1024**3)) == 6
         taken = list(reads)
     blocks = {ref.digest for ref in taken if ref.media_type == RECORDS_MEDIA}
     assert blocks

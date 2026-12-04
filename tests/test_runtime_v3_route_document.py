@@ -1,4 +1,5 @@
 """One validated payload encoding per routed cross-worker record."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.contracts import record_codec
 from dataclasses import replace
 
@@ -88,13 +89,8 @@ def test_bad_metadata_payload_counts_and_route_contracts_are_not_bypassed(fault)
     with pytest.raises(type(old.value)) as new:
         channels._route_record_document(record,spec=spec,state=new_state,bounds=bounds())
     if isinstance(old.value,DataflowError):assert old.value.code==new.value.code
-    # The joint admission rejects malformed encoded_bytes before allocating a
-    # routing ordinal. The old split helper advanced before checking payload.
-    if fault in ('low_size','high_size'):
-        assert new_state.values()=={'route':0}
-        assert old_state.values()=={'route':1}
-    else:
-        assert new_state.values()==old_state.values()
+    # Both original entry points now validate before consuming their one ordinal.
+    assert new_state.values() == old_state.values() == {'route': 0}
 
 
 def test_external_payload_keeps_original_reference_channel_window_and_document_bytes():
@@ -137,14 +133,15 @@ def test_real_worker_uses_validated_document_without_changing_results_or_ack(tmp
     def observe(runner,record,**kwargs):
         if kwargs.get('spec') is not None:
             raw=kwargs.get('validated_raw')
-            assert type(raw) is bytes
-            assert raw==record_codec._encode_record_document(record,max_bytes=runner.bounds.max_row_bytes)
+            # Native routing validates immutable shape without an eager whole-row encoding.
+            assert raw is None
+            assert record_codec._typed_shape(record.inline, runner.bounds.max_row_bytes)[0] == record.encoded_bytes
             seen.append(kwargs['spec'].mode)
         return publish(runner,record,**kwargs)
     monkeypatch.setattr(WorkerGraphRunner,'_publish',observe)
     async def transform(row):return {**row,'out':row['n']*2}
-    with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=4,worker_mode='thread'):
-        result=data.from_items([{'n':i} for i in [3,1,2]]).sort('n').map_async(transform,concurrency=1).take_all()
+    with RunContext.start(tmp_path/'run') as run,_local_execution(workers=4,worker_mode='thread'):
+        result=data.from_items([{'n':i} for i in [3,1,2]]).sort('n').map(transform,concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert result==[{'n':i,'out':2*i} for i in [1,2,3]]
         assert seen and 'finite_sealed' in seen
         assert run.journal.execution_commits('action-1')[-1]['status']=='acked'
@@ -160,3 +157,24 @@ def test_all_routes_validate_parent_metadata_before_encoding_or_ordinal(routing,
     with pytest.raises(DataflowError,match='parent_record_id'):
         channels._route_record_document(record,spec=spec_for(routing),state=ledger,bounds=bounds())
     assert calls==[] and ledger.values()=={'route':0}
+
+
+@pytest.mark.parametrize('entry', ['public', 'document'])
+def test_failed_route_preserves_bound_ordinal_and_rejects_other_epoch(entry):
+    spec = spec_for('target')
+    ledger = state(19)
+    def route(record, spec=spec, ledger=ledger):
+        if entry == 'public':
+            return channels.route_record(record, spec=spec, state=ledger)
+        return channels._route_record_document(record, spec=spec, state=ledger, bounds=bounds())
+    with pytest.raises(DataflowError, match='not a reader'):
+        route(row_record({'target': 'outside'}))
+    assert ledger.values() == {'route': 19}
+    with pytest.raises(DataflowError, match='route_epoch'):
+        route(row_record({'target': 'r0'}), ledger=RoutingCounters(values={'route': 19}, route_epoch=1))
+    with pytest.raises(DataflowError, match='not bound'):
+        route(row_record({'target': 'r0'}), ledger=RoutingCounters(values={}, route_epoch=0))
+    with pytest.raises(DataflowError, match='chunk domain'):
+        route(row_record({'target': 'r0'}), spec=replace(spec, chunk_domain_id='a' * 64))
+    actual = route(row_record({'target': 'r0'}))
+    assert ledger.values() == {'route': 20}

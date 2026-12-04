@@ -2,30 +2,314 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 from collections.abc import Mapping
 from demiflow.data.datasink import Datasink, WriteContext
-from demiflow.execution.contracts.dataflow import FIXED_SCAN_BATCHES, ArtifactRef, DriverServices, KernelSpec, Record, RuntimeServices, stage_resident_bytes
+from demiflow.execution.contracts.dataflow import ArtifactRef, DriverServices, KernelSpec
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, UnresolvedCommit, document, identifier, identity
 from demiflow.execution.storage.state_artifacts import atomic_bytes
-from demiflow.execution.contracts.record_codec import encode_record as _encode_record
-from demiflow.execution.storage.reading import read_sink_json as _read_json
-from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields as _artifact_json, decode_sink_reference as _artifact_from_json, sink_non_mapping_values as _manifest_non_mapping_values
-from demiflow.execution.contracts.dataflow_codec import RECORDS_MEDIA, MANIFEST_MEDIA, PUBLICATION_MEDIA, _MANIFEST_SCHEMA, _COMBINED_SCHEMA, _PUBLICATION_SCHEMA
+from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields as _artifact_json, decode_sink_reference as _artifact_from_json
+from demiflow.execution.contracts.dataflow_codec import _COMBINED_SCHEMA, _PUBLICATION_SCHEMA
 _DURABLE_METHODS = ("prepare", "commit", "inspect", "abort")
 
 
-def _require_durable(sink) -> None:
-    """A legacy write callback is never proof of a recoverable four-method sink."""
-    if not isinstance(sink, Datasink):
-        raise DataflowError("INVALID_CONTRACT",
-                            "Sink declaration is not a native Datasink; a write callback cannot commit durably")
-    for method in _DURABLE_METHODS:
-        impl = getattr(type(sink), method, None)
-        if not callable(impl) or impl is getattr(Datasink, method):
-            raise DataflowError("INVALID_CONTRACT",
-                                "Sink lacks native durable " + method + "; legacy write is not recoverable")
+def describe_sink_program(target, *, describe_code):
+    """Project the existing seal identity without constructing a target adapter.
+
+    Module 12 owns target declarations; 06 supplies its unchanged class code-pin
+    encoder. A custom target's original recovery_identity is its passive user
+    declaration, not a capability grant or a request to start the target.
+    """
+    from demiflow.lance.model import LanceWriteSpec
+
+    if isinstance(target, LanceWriteSpec):
+        return {"sink": "demiflow.lance.spec", "declaration": target.to_dict()}
+    if not isinstance(target, Datasink):
+        raise DataflowError('INVALID_CONTRACT', 'Terminal sink program is not a Datasink')
+    try:
+        declaration = target.recovery_identity()
+    except NotImplementedError as exc:
+        raise DataflowError('INVALID_CONTRACT',
+                            'Sink program lacks a durable recovery identity') from exc
+    return {"sink": describe_code(type(target)), "declaration": declaration}
+
+
+def _custom_kind(sink):
+    """Class methods are passive facts; user booleans cannot grant capabilities."""
+    kind = type(sink)
+    if Datasink not in type.__getattribute__(kind, '__mro__'):
+        raise DataflowError('INVALID_CONTRACT', 'Custom write target must be a Datasink')
+    implemented = []
+    for method in (*_DURABLE_METHODS, 'write', 'recovery_identity'):
+        impl = inspect.getattr_static(kind, method, None)
+        if type(impl) in (staticmethod, classmethod):
+            impl = impl.__func__
+        implemented.append(callable(impl) and impl is not getattr(Datasink, method))
+    if not implemented[-1]:
+        raise DataflowError('INVALID_CONTRACT', 'Custom write requires an immutable target identity')
+    if all(implemented[:4]):
+        return 'durable'
+    if any(implemented[:4]) or not implemented[4]:
+        raise DataflowError('INVALID_CONTRACT', 'Custom write must implement write or all four commit methods')
+    return 'callback'
+
+
+class _CallbackSink(Datasink):
+    """A borrowed input scope, with no invented durable publication query."""
+    def __init__(self, target, action, *, sink_id='datasink'):
+        self.target, self.action, self.sink_id = target, action, sink_id
+        self._blocks = None
+        self._prepared = None
+
+    def prepare(self, blocks, context):
+        if self._blocks is not None:
+            raise RecoveryContractError('Callback already holds an original input scope')
+        prepared = dict(schema='demiflow.callback-write.v1', run_id=context.run_id,
+            action_id=context.action_id, commit_id=context.commit_id, sink_id=self.sink_id,
+            target=self.target.recovery_identity(), scope=self.action.declaration)
+        document(prepared, self.action.context.limits['max_state_bytes'])
+        self._blocks, self._prepared = blocks, prepared
+        return prepared
+
+    def commit(self, prepared, context):
+        from dataclasses import asdict
+        from demiflow.data.datasink import WriteResult, validate_write_result
+
+        if (self._blocks is None or prepared != self._prepared
+                or prepared['commit_id'] != context.commit_id):
+            raise UnresolvedCommit('Callback has no borrowed original input for first dispatch')
+        blocks, self._blocks = self._blocks, None
+        try:
+            result = self.target.write(blocks, context)
+            if not isinstance(result, WriteResult):
+                raise RecoveryContractError('Datasink.write must return WriteResult')
+            validate_write_result(result)
+            if result.failed_rows:
+                raise UnresolvedCommit('Datasink.write reported unsuccessful rows')
+            receipt = dict(commit_id=context.commit_id, sink_id=self.sink_id,
+                           status='committed', data=asdict(result))
+            document(receipt, self.action.context.limits['max_state_bytes'])
+            return receipt
+        finally:
+            import sys
+            failing = sys.exc_info()[0] is not None
+            close = getattr(blocks, 'close', None)
+            if close is not None:
+                try:
+                    close()
+                except BaseException:
+                    if not failing:
+                        raise
+
+    def inspect(self, prepared, context):
+        raise UnresolvedCommit('Write callback cannot query an uncertain external publication')
+
+    def inspect_recorded(self, prepared, context, receipt):
+        expected = dict(schema='demiflow.callback-write.v1', run_id=context.run_id,
+            action_id=context.action_id, commit_id=context.commit_id, sink_id=self.sink_id,
+            target=self.target.recovery_identity(), scope=self.action.declaration)
+        if prepared != expected:
+            raise RecoveryContractError('Recorded callback differs from its original prepared declaration')
+        return receipt
+
+    def abort(self, prepared, context):
+        # No private staging was created. An unknown external effect is never undone.
+        return None
+
+
+def publication_has_no_lookup(sink, prepared):
+    """Trusted adapter fact used by 13, never a user-provided capability flag."""
+    from .target_residency import OwnedTarget
+    if type(sink) is OwnedTarget:
+        return publication_has_no_lookup(sink.native, prepared)
+    from .object_sink import ObjectRowsSink, is_object_write_preparation
+    if type(sink) is ObjectRowsSink and is_object_write_preparation(prepared):
+        body = sink.write_preparation(prepared)
+        return publication_has_no_lookup(sink.rows, body['rows'])
+    from demiflow.collect.document_publication import DocumentPublicationSink
+    from .material_batches import MaterialBatchSink
+    from .lance_sink import _BatchSink
+    if type(sink) is _BatchSink and sink._material is not None:
+        return publication_has_no_lookup(sink._material, prepared)
+    return (type(sink) in (_CallbackSink, DocumentPublicationSink)
+            or type(sink) is MaterialBatchSink and sink.native is not None)
+
+
+def publication_absence_is_verified(sink, prepared):
+    """Only platform adapters can turn an absent lookup into a repeat grant.
+
+    A custom four-method implementation may prove a positive receipt, but its
+    declaration alone cannot prove that a missing receipt means no effect.
+    """
+    from .target_residency import OwnedTarget
+    if type(sink) is OwnedTarget:
+        return publication_absence_is_verified(sink.native, prepared)
+    from .object_sink import ObjectRowsSink, is_object_write_preparation, ObjectSink
+    if type(sink) is ObjectRowsSink and is_object_write_preparation(prepared):
+        body = sink.write_preparation(prepared)
+        return publication_absence_is_verified(sink.rows, body['rows'])
+    from .block_sink import BlockSink
+    from .file_sink import FileSink
+    from .lance_sink import LanceSink, _BatchSink
+    if type(sink) is _BatchSink and sink._material is not None:
+        return publication_absence_is_verified(sink._material, prepared)
+    from .write_projection import NoEffectSink
+    from .training_publication import ModelManifestSink
+    return type(sink) in (BlockSink, FileSink, LanceSink, _BatchSink, ObjectSink,
+                          NoEffectSink, ModelManifestSink, _DataflowArtifactSink)
+
+
+def inspect_recorded_publication(sink, prepared, context, receipt):
+    """Keep independently verifiable local material beside a recorded callback receipt."""
+    from .target_residency import OwnedTarget
+    if type(sink) is OwnedTarget:
+        result = inspect_recorded_publication(sink.native, prepared, context, receipt)
+        sink.check()
+        return result
+    from .object_sink import ObjectRowsSink, is_object_write_preparation
+    if type(sink) is ObjectRowsSink and is_object_write_preparation(prepared):
+        return sink.inspect_recorded(prepared, context, receipt)
+    from demiflow.collect.document_publication import DocumentPublicationSink
+    from .material_batches import MaterialBatchSink
+    from .lance_sink import _BatchSink
+    if type(sink) in (DocumentPublicationSink, MaterialBatchSink, _BatchSink):
+        return sink.inspect_recorded(prepared, context, receipt)
+    if type(sink) is _CallbackSink:
+        return sink.inspect_recorded(prepared, context, receipt)
+    return receipt
+
+
+
+
+def check_write_declaration(target, *, mode, on, when_not_matched):
+    """Check passive public options against the original target declaration."""
+    from demiflow.lance.model import LanceWriteSpec
+    describe_target(target, mode=mode)
+    if mode == 'merge':
+        if type(target) is not LanceWriteSpec or tuple(on) != target.on or when_not_matched != target.when_not_matched:
+            raise DataflowError('INVALID_CONTRACT', 'Write matching options differ from the sealed target')
+    elif on or when_not_matched not in (None, 'error'):
+        raise DataflowError('INVALID_CONTRACT', 'Matching options require merge')
+
+
+def describe_target(target, *, mode: str, commit_scope: str | None = None) -> Mapping:
+    """Read platform capabilities and the target's passive publication scope."""
+    from demiflow.execution.outputs.file_sink import FileSink, FileWriteTarget
+    from demiflow.execution.outputs.lance_sink import LanceSink
+    from demiflow.lance.model import LanceWriteSpec
+    from demiflow.collect.document_library_target import DocumentLibraryTarget
+
+    if type(mode) is not str or mode not in {'create', 'append', 'overwrite', 'merge'}:
+        raise DataflowError('INVALID_CONTRACT', 'Write mode must be create, append, overwrite or merge')
+    if type(target) is LanceSink:
+        target = target.spec
+    lookup, prepared, output_ref, reference_kind = 'none', False, False, None
+    extra = {}
+    if type(target) is DocumentLibraryTarget:
+        modes, declared = ('append',), 'batch'
+        prepared, output_ref, reference_kind = True, True, 'material'
+        extra['fixed_input_batch_rows'] = target.batch_rows
+    elif type(target) is LanceWriteSpec:
+        modes, declared = ('create', 'append', 'overwrite', 'merge'), target.commit_scope
+        if mode != target.mode:
+            raise DataflowError('INVALID_CONTRACT', 'Write mode differs from its sealed Lance declaration')
+        lookup, prepared, output_ref = ('limited' if mode == 'merge' else 'supported'), True, True
+        reference_kind = 'lance'
+    elif type(target) in (FileWriteTarget, FileSink):
+        modes, declared, lookup, prepared = ('create', 'overwrite'), 'whole', 'supported', True
+    else:
+        custom = _custom_kind(target)
+        modes, declared = ('append',), 'whole'
+        lookup = 'limited' if custom == 'durable' else 'none'
+    if mode not in modes or (commit_scope is not None and commit_scope != declared):
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Write mode or scope differs from its target capability',
+                            context={'mode': mode, 'commit_scope': commit_scope})
+    return dict(modes=modes, scopes=(declared,), commit_scope=declared, selection=True,
+                commit_lookup=lookup, durable_prepare=prepared, output_ref=output_ref,
+                reference_kind=reference_kind, controlled_attempts=False, **extra)
+
+
+
+def _check_target_options(target, options):
+    capabilities = describe_target(target, mode=options['mode'], commit_scope=options['commit_scope'])
+    if "on" in options or "when_not_matched" in options:
+        check_write_declaration(target, mode=options["mode"], on=options.get("on", ()),
+                                when_not_matched=options.get("when_not_matched", "error"))
+    if options.get('request_policy') is not None and not capabilities['controlled_attempts']:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Write target cannot control its actual request attempts')
+
+
+def resolve_native_target(action, target_identity, *, write_options, exact_merge_source=False,
+                          schema_merge_disk_bytes=None, material_store=None, material_bounds=None,
+                          selected_rows=None, material_sink_id=None):
+    """Bind a checked declaration to its existing publication implementation."""
+    from demiflow.execution.outputs.file_sink import FileSink, FileWriteTarget
+    from demiflow.execution.outputs.lance_sink import LanceSink
+    from demiflow.lance.model import LanceWriteSpec
+
+    if isinstance(target_identity, Mapping):
+        if target_identity.get('type') == 'demiflow.lance.model.LanceWriteSpec':
+            from .lance_sink import spec_from_identity
+            target_identity = spec_from_identity(target_identity)
+        elif set(target_identity) == {'format', 'path', 'options'}:
+            target_identity = FileWriteTarget.from_arguments(target_identity)
+        else:
+            raise DataflowError('INVALID_CONTRACT', 'Unknown sealed write target declaration')
+    checked_options = write_options
+    if type(target_identity) is LanceWriteSpec and target_identity.mode != write_options['mode']:
+        # Only an original subsequent batch may lower create/overwrite to
+        # append. Its actual predecessor ACK supplies the exact fixed version.
+        from .write_operator import WRITE_SCHEMA
+        from demiflow.execution.seal.program_identity import describe
+        declaration = action.declaration
+        previous = declaration.get('previous_scope')
+        if (declaration.get('schema') != WRITE_SCHEMA or declaration.get('target') != describe(target_identity)
+                or declaration.get('write_options') != write_options
+                or write_options['commit_scope'] != 'batch' or target_identity.commit_scope != 'batch'
+                or write_options['mode'] not in {'create', 'overwrite'} or target_identity.mode != 'append'
+                or type(previous) not in (tuple, list) or len(previous) != 2):
+            raise DataflowError('FENCED', 'Effective batch mode has no original ordered scope')
+        fact = action.context.journal.latest_execution_commit(previous[0])
+        if fact is None or fact['status'] != 'acked' or fact['commit_id'] != previous[1]:
+            raise DataflowError('FENCED', 'Effective batch mode lost its original predecessor ACK')
+        receipt = fact['receipts'][declaration['sink_id']]['data']
+        native, reference = receipt.get('native'), receipt.get('reference')
+        if native is not None:
+            from demiflow.lance.model import LanceWriteReceipt
+            parsed = LanceWriteReceipt.from_dict(native['data'])
+            uri, version = parsed.uri, parsed.committed_version
+        elif reference is not None:
+            uri, version = reference['uri'], reference['version']
+        else:
+            raise DataflowError('FENCED', 'Effective batch mode has no confirmed target version')
+        if (uri, version) != (target_identity.uri, target_identity.expected_version):
+            raise DataflowError('FENCED', 'Effective batch target differs from its original predecessor')
+        checked_options = {**write_options, 'mode': 'append'}
+    _check_target_options(target_identity, checked_options)
+    from demiflow.collect.document_library_target import DocumentLibraryTarget
+    if type(target_identity) is DocumentLibraryTarget:
+        if material_store is None or material_bounds is None or material_sink_id is None:
+            raise DataflowError('INVALID_CONTRACT', 'Material target requires its original fixed publication services')
+        from demiflow.collect.document_publication import DocumentPublicationSink
+        return DocumentPublicationSink(target_identity, action, material_store, material_bounds,
+                                       sink_id=material_sink_id, rows=selected_rows)
+    if type(target_identity) is LanceWriteSpec:
+        return LanceSink(action, target_identity, exact_merge_source=exact_merge_source,
+                         schema_merge_disk_bytes=schema_merge_disk_bytes)
+    if type(target_identity) is FileWriteTarget:
+        return FileSink(action, target_identity, mode=write_options['mode'])
+    if _custom_kind(target_identity) == 'callback':
+        return _CallbackSink(target_identity, action, sink_id=custom_sink_id(target_identity))
+    return target_identity
+
+
+def custom_sink_id(target):
+    sink_id = inspect.getattr_static(target, 'sink_id', 'datasink')
+    identifier(sink_id)
+    return sink_id
+
 
 def make_sink_adapter(spec: KernelSpec, *, services: DriverServices) -> Datasink:
     if not isinstance(spec, KernelSpec):
@@ -35,9 +319,12 @@ def make_sink_adapter(spec: KernelSpec, *, services: DriverServices) -> Datasink
         raise DataflowError("INVALID_CONTRACT", "Sink kernel configuration must be a mapping")
     candidate = config.get("sink", config.get("datasink"))
     if candidate is not None:
+        _check_target_options(candidate, dict(mode="append", commit_scope="whole",
+            request_policy=config.get("request_policy")))
         # A real native/custom Datasink keeps its own recover/commit capability.
-        _require_durable(candidate)
-        return candidate
+        return (candidate if _custom_kind(candidate) == 'durable'
+                else _CallbackSink(candidate, services.action,
+                                   sink_id=config.get('sink_id') or spec.kind))
     sink_id = config.get("sink_id") or spec.kind
     if type(sink_id) is not str:
         raise DataflowError("INVALID_CONTRACT", "Sink id must be a string")
@@ -54,7 +341,7 @@ def make_sink_adapter(spec: KernelSpec, *, services: DriverServices) -> Datasink
                                  configuration=pure)
 
 class _DataflowArtifactSink(Datasink):
-    """The default v3 durable terminal sink: confirmed output is a store artifact.
+    """The current durable terminal sink: confirmed v4 output is a store artifact.
 
     Publication state uses the native run-directory receipt marker pattern (a
     deterministic ``commit_id`` file), so inspect can distinguish prepared from
@@ -72,14 +359,37 @@ class _DataflowArtifactSink(Datasink):
         self._root = action.context.directory / "materializations" / "dataflow-sinks" / sink_id
 
     def recovery_identity(self):
-        return {"format": _PUBLICATION_SCHEMA, "sink_id": self._sink_id,
+        from .manifests import PUBLICATION_SCHEMA
+        return {"format": PUBLICATION_SCHEMA, "sink_id": self._sink_id,
                 "configuration": self._configuration}
+
+    def with_checkpoint_store(self, store):
+        """Borrow the same sink identity and caches with this cut's driver storage view."""
+        from copy import copy
+        context = store.checkpoint_context()
+        if context['action_id'] != self._action.action_id:
+            raise DataflowError('FENCED', 'Sink publication store belongs to another action')
+        view = copy(self)
+        view._store = store
+        view._checkpoint = context
+        return view
 
     def _marker(self, context: WriteContext):
         return self._root / ".receipts" / (identifier(context.commit_id) + ".json")
 
     def _publication_bytes(self, manifest, context):
-        return document({"schema": _PUBLICATION_SCHEMA, "sink_id": self._sink_id,
+        from .manifests import COMBINED_SCHEMA, PUBLICATION_SCHEMA, validate_combined_manifest
+        if type(manifest) is dict and manifest.get('schema') == COMBINED_SCHEMA:
+            validate_combined_manifest(manifest, action_id=context.action_id, sink_id=self._sink_id,
+                                       bounds=self._bounds, kind='cumulative')
+            schema = PUBLICATION_SCHEMA
+        elif type(manifest) is dict and manifest.get('schema') == _COMBINED_SCHEMA:
+            # Only inspection reconstructs an already recorded v3 digest.
+            # Current prepare rejects this input before creating any artifact.
+            schema = _PUBLICATION_SCHEMA
+        else:
+            raise DataflowError('INVALID_CONTRACT', 'Unknown sink publication manifest')
+        return document({"schema": schema, "sink_id": self._sink_id,
                          "commit_id": context.commit_id, "manifest": manifest},
                         self._bounds.max_control_bytes)
 
@@ -99,27 +409,31 @@ class _DataflowArtifactSink(Datasink):
         return True
 
     def prepare(self, blocks, context: WriteContext):
-        if type(blocks) is not dict or blocks.get("schema") != _COMBINED_SCHEMA:
-            raise DataflowError("INVALID_CONTRACT", "Sink prepare requires a combined manifest")
+        from .manifests import COMBINED_SCHEMA, PUBLICATION_MEDIA as V4_PUBLICATION_MEDIA
+        if type(blocks) is not dict or blocks.get("schema") != COMBINED_SCHEMA:
+            raise DataflowError("INVALID_CONTRACT", "Current sink prepare requires a v4 combined manifest")
         if blocks.get("sink_id") != self._sink_id:
             raise DataflowError("INVALID_CONTRACT", "Combined manifest sink id differs")
         raw = self._publication_bytes(blocks, context)
-        pub_ref = self._store.put(iter([raw]), max_bytes=self._bounds.max_control_bytes,
-                                  media_type=PUBLICATION_MEDIA)
-        witness = self._store.object_signature(pub_ref)
-        for partition in blocks["partitions"]:
-            data_ref = _artifact_from_json(partition["data_ref"])
-            from demiflow.execution.storage.segments import segment_refs
-            for ref in segment_refs(self._store, data_ref, self._bounds):
-                # Authenticate the entire prefix before publication, including
-                # old leaves. The traversal reads and authenticates each index.
-                if not self._leaf_present(ref, witness):
-                    raise DataflowError('UNKNOWN_EFFECT', 'Cannot pin an absent artifact')
-        self._store.retain(pub_ref, owner=context.commit_id)
-        self._action.context.allocate_artifact(self._marker(context), commit_id=context.commit_id)
-        return {"ref": _artifact_json(pub_ref), "sink_id": self._sink_id,
+        pub_ref = self._store.put(iter([raw]), max_bytes=len(raw),
+                                  media_type=V4_PUBLICATION_MEDIA)
+        # The original driver store transfers this exact typed membership to
+        # the commit owner. A root pin alone cannot prove complete adoption.
+        reply = self._store.retain_closure(pub_ref, owner=context.commit_id)
+        if reply.present is not True or reply.charged_bytes != 0:
+            raise DataflowError('UNKNOWN_EFFECT', 'Publication material closure is not fully held')
+        prepared = {"ref": _artifact_json(pub_ref), "sink_id": self._sink_id,
                 "rows": blocks["total_rows"], "bytes": blocks["total_bytes"],
                 "manifest": blocks}
+        checkpoint = getattr(self, '_checkpoint', None)
+        if checkpoint is None:
+            self._action.context.allocate_artifact(self._marker(context), commit_id=context.commit_id)
+        else:
+            run = self._action.context
+            path = str(self._marker(context).relative_to(run.directory))
+            run.journal.allocate_artifact(run.fence, path, commit_id=context.commit_id,
+                size=len(document(self._expected_receipt(prepared, context))), checkpoint=checkpoint)
+        return prepared
 
     def _expected_receipt(self, prepared, context):
         # Native validate_receipt requires exactly {commit_id, sink_id, status, data}.
@@ -138,11 +452,17 @@ class _DataflowArtifactSink(Datasink):
         try:
             if any(p.is_symlink() for p in (marker, *marker.parents)):
                 raise UnresolvedCommit("Sink receipt path contains a symlink")
-            raw = marker.read_bytes()
+            # A receipt is one control document. Read at most that bound plus
+            # one byte, so a damaged oversized marker is never loaded whole.
+            limit = self._bounds.max_control_bytes
+            with marker.open('rb') as stream:
+                raw = stream.read(limit + 1)
         except FileNotFoundError:
             return None
         except OSError as exc:
             raise UnresolvedCommit("Sink receipt is inaccessible") from exc
+        if len(raw) > limit:
+            raise UnresolvedCommit("Sink receipt is corrupt")
         try:
             value = json.loads(raw)
         except ValueError as exc:
@@ -156,7 +476,26 @@ class _DataflowArtifactSink(Datasink):
         if existing is not None:
             return existing
         receipt = self._expected_receipt(prepared, context)
-        atomic_bytes(self._marker(context), document(receipt))
+        raw = document(receipt, self._bounds.max_control_bytes)
+        marker = self._marker(context)
+        run = self._action.context
+        staging = marker.with_name(marker.name + '.staging')
+        checkpoint = getattr(self, '_checkpoint', None)
+        if checkpoint is None:
+            # The final file and its atomic staging file are both charged to
+            # the run's storage before either byte is written; prepare's
+            # zero-byte ownership record is not that registration. The same
+            # owner's allocation is idempotent, so a recovery whose staging
+            # record was already released registers it again with real bytes.
+            run.allocate_artifact(marker, commit_id=context.commit_id, size=len(raw))
+        # A checkpoint cut reserved these exact immutable bytes at prepare.
+        atomic_bytes(marker, raw)
+        if checkpoint is not None:
+            run.release_temporaries([staging])
+        else:
+            # The rename is confirmed: only the vanished staging file's bytes
+            # are settled; a failed write above keeps both reservations.
+            run.reserve_artifact_bytes(staging, 0)
         return receipt
 
     def abort(self, prepared, context: WriteContext):
@@ -165,140 +504,155 @@ class _DataflowArtifactSink(Datasink):
         if self.inspect(prepared, context) is not None:
             return  # never undo committed data
         pub_ref = _artifact_from_json(prepared["ref"])
-        self._store.release(pub_ref, owner=context.commit_id)
-        for partition in prepared.get("manifest", {}).get("partitions", ()):
-            from demiflow.execution.storage.segments import tree_refs
-            for ref in tree_refs(self._store, _artifact_from_json(partition["data_ref"]), self._bounds):
-                self._store.release(ref, owner=context.commit_id)
+        reply = self._store.release_closure(pub_ref, owner=context.commit_id)
+        if reply.present is not None or reply.charged_bytes != 0:
+            raise DataflowError('UNKNOWN_EFFECT', 'Publication material release is not confirmed')
 
-def _partition_id(spec: KernelSpec, services: RuntimeServices) -> str:
-    lease = services.assignment.lease
-    configured = spec.configuration.get("partition_id")
-    if configured is not None:
-        if configured not in lease.partition_ids:
-            raise DataflowError("FENCED", "Sink partition is not in the worker lease")
-        return configured
-    if len(lease.partition_ids) == 1:
-        return lease.partition_ids[0]
-    raise DataflowError("INVALID_CONTRACT", "Sink partition id is ambiguous for this lease")
+def chunk_terminal_supported(graph):
+    """Prove that the existing consumer can accept ordered chunk row output.
 
-def prepare_sink_partition(records, *, spec: KernelSpec, services: RuntimeServices) -> ArtifactRef:
-    if not isinstance(spec, KernelSpec):
-        raise DataflowError("INVALID_CONTRACT", "prepare_sink_partition requires a KernelSpec")
-    bounds = services.bounds
-    store = services.store
-    partition_id = _partition_id(spec, services)
-    sink_id = spec.configuration.get("sink_id") or spec.kind
-    identifier(sink_id)
-    rows, total, columns = 0, 0, None
-    non_mapping_values = False
-    chunks = []
-    for record in records:
-        services.check_stop()
-        if not isinstance(record, Record):
-            raise DataflowError("INVALID_CONTRACT", "Sink staging requires Record values")
-        encoded = _encode_record(record, bounds, resident_bytes=stage_resident_bytes(getattr(services, 'assignment', None)), retained=total + 64 * len(chunks))
-        rows += 1
-        total += len(encoded) + 1
-        if rows > bounds.max_output_rows:
-            raise DataflowError("BUDGET_EXCEEDED", "Sink partition row count exceeds budget")
-        if total > bounds.max_batch_bytes:
-            raise DataflowError("BUDGET_EXCEEDED", "Sink partition byte count exceeds budget")
-        if record.inline is not None and not isinstance(record.inline, Mapping):
-            non_mapping_values = True
-            columns = None
-        elif not non_mapping_values and columns is None and isinstance(record.inline, Mapping):
-            columns = sorted(record.inline)
-        chunks.append(encoded + b"\n")
-    data_ref = store.put(iter(chunks), max_bytes=bounds.max_batch_bytes, media_type=RECORDS_MEDIA)
-    manifest = {"schema": _MANIFEST_SCHEMA, "sink_id": sink_id, "partition_id": partition_id,
-                "rows": rows, "bytes": total, "columns": columns,
-                "data_ref": _artifact_json(data_ref)}
-    if non_mapping_values:
-        manifest['non_mapping_values'] = True
-    raw = document(manifest, bounds.max_control_bytes)
-    return store.put(iter([raw]), max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
+    Whole-result aggregators and native target finalizers are domain boundaries.
+    This passive statement does not enable chunk execution or publish a result.
+    """
+    terminals = [node for node in graph.nodes if node.kind == 'terminal']
+    return (not graph.jobs and len(terminals) == 1
+            and terminals[0].kernel.kind in {'take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'})
 
-def combine_prepared_sinks(refs, *, sink_id: str, store, bounds):
-    identifier(sink_id)
-    if len(refs) > bounds.max_partitions:
-        raise DataflowError("BUDGET_EXCEEDED", "Prepared sink partition count exceeds budget")
-    partitions, seen = {}, set()
-    total_rows, total_bytes, columns = 0, 0, None
-    from demiflow.execution.storage.record_schema import RecordSchemas
-    schemas = RecordSchemas(store=store, bounds=bounds)
-    schema_ref, declared_schema = None, None
-    non_mapping_values = column_drift = schema_drift = False
-    for ref in refs:
-        manifest = _read_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
-        if type(manifest) is not dict or manifest.get("schema") != _MANIFEST_SCHEMA:
-            raise DataflowError("CORRUPT_ARTIFACT", "Invalid prepared sink manifest")
-        if manifest.get("sink_id") != sink_id:
-            raise DataflowError("INVALID_CONTRACT", "Prepared manifest belongs to a different sink")
-        non_mapping_values |= _manifest_non_mapping_values(manifest)
-        partition_id = manifest["partition_id"]
-        if partition_id in seen:
-            raise DataflowError("INVALID_CONTRACT",
-                                "Duplicate prepared partition; two workers submitted one partition")
-        seen.add(partition_id)
-        if manifest.get('schema_ref') is not None:
-            current_ref = _artifact_from_json(manifest['schema_ref'])
-            current = schemas.read(current_ref)
-            if declared_schema is not None and not declared_schema.equals(current, check_metadata=True):
-                schema_drift = True
-            schema_ref, declared_schema = current_ref, current
-        manifest_columns = manifest["columns"]
-        if manifest_columns is not None:
-            if columns is None:
-                columns = manifest_columns
-            elif manifest_columns != columns:
-                column_drift = True
-        entries = manifest.get('partitions', [manifest])
-        if not isinstance(entries, list) or len(entries) + len(partitions) > bounds.max_partitions:
-            raise DataflowError('BUDGET_EXCEEDED', 'logical sink partition count exceeds bound')
-        if sum(p['rows'] for p in entries) != manifest['rows'] or sum(p['bytes'] for p in entries) != manifest['bytes']:
-            raise DataflowError('CORRUPT_ARTIFACT', 'logical sink partition totals disagree')
-        for part in entries:
-            pid = part['partition_id']
-            if pid in partitions:
-                raise DataflowError('INVALID_CONTRACT', 'duplicate logical sink partition')
-            _artifact_from_json(part['data_ref'])
-            entry = {'partition_id': pid, 'rows': part['rows'], 'bytes': part['bytes'],
-                     'data_ref': part['data_ref'], 'scalar': manifest.get('scalar')}
-            if 'block_partition' in part:
-                from demiflow.execution.contracts.dataflow import BlockPartition
-                tag = BlockPartition(**part['block_partition'])
-                if tag.count > bounds.max_partitions:
-                    raise DataflowError('BUDGET_EXCEEDED', 'logical partition count exceeds bound')
-                entry['block_partition'] = dict(part['block_partition'])
-            partitions[pid] = entry
-        total_rows += manifest["rows"]
-        total_bytes += manifest["bytes"]
-    if non_mapping_values:
-        columns = schema_ref = None
-    elif schema_drift:
-        raise DataflowError('SOURCE_CHANGED', 'Prepared partition Arrow schema drifted')
-    elif column_drift:
-        raise DataflowError('SOURCE_CHANGED', 'Prepared partition schema drifted')
-    def order(part):
-        tag = part.get('block_partition')
-        return (tag['occurrence_id'], tag['index']) if tag else (part['partition_id'], -1)
-    combined = {"schema": _COMBINED_SCHEMA, "sink_id": sink_id,
-                "partitions": sorted(partitions.values(), key=order),
-                "total_rows": total_rows, "total_bytes": total_bytes, "columns": columns}
-    if schema_ref is not None:
-        combined['schema_ref'] = _artifact_json(schema_ref)
-    document(combined, bounds.max_control_bytes)
-    return combined
+
+def publication_storage_bound(graph, stages, *, bounds):
+    """Bound new publication bytes from one immutable terminal capture.
+
+    Original output bodies remain under their existing owners. Native targets
+    own additional preparation and cannot obtain a guessed allowance here.
+    One ordinary terminal partition has one writer even when upstream work is
+    placed elsewhere. Upstream channel/gap space belongs to its own owners.
+    """
+    from demiflow.execution.storage.block_capture import (
+        forest_seal_storage_bound, record_tail_storage_bound,
+    )
+    from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
+    if graph.jobs:
+        return None
+    terminals = [node for node in graph.nodes if node.kind == 'terminal']
+    ordinary = {'take', 'take_all', 'iter_rows', 'iter_batches', 'count', 'aggregate',
+                'schema', 'columns', 'size_bytes', 'materialize', 'run_stream', 'run'}
+    # Publication serializes the same bounded Record/material-reference
+    # grammar for every upstream adapter. External bodies keep their original
+    # material owner; 09 separately requires a complete upstream shape proof.
+    if len(terminals) != 1 or terminals[0].kernel.kind not in ordinary:
+        return None
+    owners = [stage for stage in stages if terminals[0].occurrence_id in stage.occurrences]
+    if len(owners) != 1:
+        return None
+    # These readers create no BlockPartition tag and these adapters preserve
+    # that fact. Project only this forest-cardinality fact into 14's query;
+    # runtime Bounds and business partition budgets are unchanged.
+    from dataclasses import replace
+    from demiflow.execution.contracts.dataflow_kinds import kinds_with
+    preserving = kinds_with('keeps_layout')
+    def keeps_one_forest(node):
+        if node.kind == 'source':
+            return node.kernel.kind in {'range', 'items'}
+        if node.kernel.kind == 'RepartitionOp':
+            config = node.kernel.configuration
+            return config.get('num_blocks') == 1 and config.get('target_num_rows_per_block') is None
+        return node.kind == 'terminal' or (node.kernel.kind in preserving
+                                          and node.kernel.kind != 'RandomShuffleOp')
+    single_forest = all(keeps_one_forest(node) for node in graph.nodes)
+    forest_bounds = replace(bounds, max_partitions=1) if single_forest else bounds
+    # One frozen TerminalBlocks writer's bounded current tail and forest index,
+    # one partition manifest, one publication
+    # envelope, one existing native receipt with its atomic temporary. Schema
+    # bytes use RecordSchemas' original bounded encoding if newly encountered.
+    writers = len(owners[0].partitions)
+    return (writers * (record_tail_storage_bound(bounds=bounds)
+                      + forest_seal_storage_bound(bounds=forest_bounds) + bounds.max_control_bytes
+                      + min(65536, bounds.max_control_bytes, bounds.max_batch_bytes))
+            + bounds.max_control_bytes + 2 * MAX_DOCUMENT_BYTES)
+
+
+def completion_business_minimum(*, bounds):
+    """Ordinary writer start, independent of a registered checkpoint P.
+
+    Worker completion and natural EOI use the original store.put path, whose
+    first staging request is min(max_bytes, 65536). This is a liveness minimum,
+    not a promise that an arbitrarily long retained result fits the run.
+    """
+    return min(bounds.max_spill_bytes, 65536)
+
+
+class PublicationWindow:
+    """What one publication generator holds right now, inside its one grant.
+
+    The consumer of the yielded blocks (a file encoder) admits its own
+    conversion and encoding workspace here, so reader, converted batch and
+    encoder share the original publication bound instead of each checking a
+    full one. This is a view of the generator's existing accounting: it owns
+    no budget, reserves nothing and releases nothing.
+    """
+    __slots__ = ('bounds', 'schema', 'output', 'output_bytes', '_held')
+
+    def __init__(self, bounds):
+        self.bounds = bounds
+        self.schema = None
+        self.output, self.output_bytes = None, 0
+        self._held = lambda: 0
+
+    def held_bytes(self, block=None):
+        """Generator holding plus a consumer block that is not its yielded one."""
+        held = self._held() + self.output_bytes
+        if block is not None and block is not self.output:
+            # A projected, filtered or padded block is the consumer's own
+            # additional owner; the yielded original is still alive too.
+            held += block.get_total_buffer_size()
+        return held
+
+    def admit(self, amount, *, block=None):
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        admit_workspace(amount, self.bounds, retained=self.held_bytes(block))
+
+
+class PublicationBlocks:
+    """The bounded block iterator together with its live holding window."""
+    __slots__ = ('publication_window', '_blocks')
+
+    def __init__(self, blocks, window):
+        self._blocks, self.publication_window = blocks, window
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._blocks)
+
+    def close(self):
+        self._blocks.close()
+
 
 def publication_blocks(manifest, *, store, bounds, batch_rows, publication_workspace,
-                       publication_metadata, declared_schema=None, fixed_scan_batches=False):
-    """Read an ACKed or pending row publication inside its admitted memory envelope."""
+                       publication_metadata, declared_schema=None, fixed_scan_batches=False, finite=False,
+                       split_conversion_batches=False):
+    """Read an ACKed or pending row publication inside its admitted memory envelope.
+
+    The returned iterator carries ``publication_window``: the generator's actual
+    retained bytes while a block is out, for a consumer that converts further.
+    """
+    window = PublicationWindow(bounds)
+    return PublicationBlocks(_publication_blocks(window, manifest, store=store, bounds=bounds,
+        batch_rows=batch_rows, publication_workspace=publication_workspace,
+        publication_metadata=publication_metadata, declared_schema=declared_schema,
+        fixed_scan_batches=fixed_scan_batches, finite=finite,
+        split_conversion_batches=split_conversion_batches), window)
+
+
+def _publication_blocks(window, manifest, *, store, bounds, batch_rows, publication_workspace,
+                        publication_metadata, declared_schema, fixed_scan_batches, finite,
+                        split_conversion_batches):
     import contextlib
     import itertools
     import pyarrow as pa
     from demiflow.execution.contracts.record_codec import _decode_payload
-    from demiflow.execution.contracts.record_codec import decode_frame, decode_document, line_limit, read_chunk_bytes, admit_workspace, metadata_bytes, raw_workspace, _typed_shape, _json_shape
+    from demiflow.execution.contracts.record_codec import decode_frame, decode_document, line_limit, read_chunk_bytes, admit_workspace, metadata_bytes, raw_workspace, retained_record_bytes
     from demiflow.execution.storage.streams import frame_stream, read_document
     from demiflow.execution.contracts.dataflow import thaw_record_value
     from demiflow.execution.storage.record_schema import RecordSchemas
@@ -307,12 +661,22 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
     from demiflow.data.runtime_contract import check_size
     schemas = RecordSchemas(store=store, bounds=bounds)
     arrow = ArrowBatchCache(store, bounds)
+    from .manifests import COMBINED_SCHEMA
+    output_schema = (schemas.read(_artifact_from_json(manifest['schema_ref']))
+        if manifest.get('schema') == COMBINED_SCHEMA and manifest.get('schema_ref') is not None else None)
     pending = stream = None
     batch, size = [], 0
     batch_resident = check_size(batch, bounds.max_resident_bytes)
     schema_ref, schema = None, None
     control_bytes = metadata_bytes(manifest) if publication_workspace else 0
-    index_bytes = held_record_bytes = schema_bytes = last_output_bytes = 0
+    index_bytes = held_record_bytes = schema_bytes = last_output_bytes = scan_bytes = 0
+    # A known output structure survives an input with no rows at all.
+    window.schema = output_schema if output_schema is not None else declared_schema
+
+    def offer(output, owned):
+        # ``owned`` is what this block adds beyond held(): a converted table is
+        # a new allocation, a slice of the cached parent or scanned leaf is not.
+        window.output, window.output_bytes = output, owned
 
     def cached_bytes():
         if arrow.batch is None:
@@ -322,6 +686,9 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
     def held():
         return (control_bytes + index_bytes + batch_resident + held_record_bytes
                 + cached_bytes() + schema_bytes + last_output_bytes)
+
+    window._held = lambda: (held() + scan_bytes
+                            + (stream.buffered_bytes if stream is not None else 0))
 
     def call(function, *args, _frame_retained=0, **kwargs):
         retained = held() if publication_workspace else size
@@ -335,31 +702,63 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
         nonlocal index_bytes
         index_bytes = value
 
-    def table():
+    def tables():
+        from sys import getsizeof
         from demiflow.execution.contracts.record_codec import admit_batch_conversion
-        from demiflow.execution.outputs.batch_conversion import native_arrow_table, native_writer_workspace
-        writer_window = []
-        reserved = (held() - batch_resident + stream.buffered_bytes + (0 if publication_metadata else 65536)
-                    if publication_workspace else 0)
-        admit_batch_conversion(batch, 'pyarrow', schema=schema, bounds=bounds,
-            reserved_bytes=reserved, resident_workspace=bool(publication_workspace),
-            writer_copies=2 if publication_workspace else 0,
-            writer_metadata=publication_metadata,
-            observe_writer_workspace=writer_window.append if publication_metadata else None)
-        result = native_arrow_table(batch, schema)
-        if publication_workspace:
-            if size > bounds.max_batch_bytes or result.nbytes > bounds.max_batch_bytes:
-                raise DataflowError('BUDGET_EXCEEDED', 'native sink payload exceeds max_batch_bytes')
-            overhead = writer_window[0] if publication_metadata else 65536
-            if publication_metadata and native_writer_workspace(result.schema, bounds) > overhead:
-                raise DataflowError('BUDGET_EXCEEDED', 'native writer schema exceeds its constructor admission')
-            call(admit_workspace, 3 * result.get_total_buffer_size() + overhead,
-                 bounds, _frame_retained=stream.buffered_bytes)
-        elif size + result.nbytes > bounds.max_batch_bytes:
-            raise DataflowError('BUDGET_EXCEEDED', 'native sink conversion coexistence exceeds max_batch_bytes')
-        return result
+        from demiflow.execution.outputs.batch_conversion import native_arrow_table, native_writer_workspace, validate_native_rows
+        if split_conversion_batches:
+            validate_native_rows(batch, schema)
+        start = 0
+        while start < len(batch):
+            count = len(batch) - start
+            while True:
+                # A slice copies only pointers; all original rows remain held.
+                partial = start != 0 or count != len(batch)
+                if partial:
+                    call(admit_workspace, getsizeof([]) + count * 8, bounds,
+                         _frame_retained=stream.buffered_bytes)
+                values = batch[start:start + count] if partial else batch
+                other_rows = (batch_resident - check_size(values, bounds.max_resident_bytes)
+                              + getsizeof(values) if partial else 0)
+                reserved = (held() - batch_resident + other_rows + stream.buffered_bytes
+                            + (0 if publication_metadata else 65536) if publication_workspace else 0)
+                writer_window = []
+                options = dict(schema=schema, bounds=bounds, reserved_bytes=reserved,
+                    resident_workspace=bool(publication_workspace),
+                    writer_copies=2 if publication_workspace else 0,
+                    writer_metadata=publication_metadata,
+                    observe_writer_workspace=writer_window.append if publication_metadata else None)
+                try:
+                    admit_batch_conversion(values, 'pyarrow', **options)
+                except DataflowError as exc:
+                    if not split_conversion_batches or exc.code != 'BUDGET_EXCEEDED' or count == 1:
+                        raise
+                    del values
+                    count = max(1, count // 2)
+                    continue
+                break
+            result = native_arrow_table(values, schema)
+            if publication_workspace:
+                if size > bounds.max_batch_bytes or result.nbytes > bounds.max_batch_bytes:
+                    raise DataflowError('BUDGET_EXCEEDED', 'native sink payload exceeds max_batch_bytes')
+                overhead = writer_window[0] if publication_metadata else 65536
+                if publication_metadata and native_writer_workspace(result.schema, bounds) > overhead:
+                    raise DataflowError('BUDGET_EXCEEDED', 'native writer schema exceeds its constructor admission')
+                # Input rows, prior returned array, current array and two writer
+                # copies all remain charged before the writer sees this block.
+                call(admit_workspace, 3 * result.get_total_buffer_size() + overhead,
+                     bounds, _frame_retained=stream.buffered_bytes)
+            elif size + result.nbytes > bounds.max_batch_bytes:
+                raise DataflowError('BUDGET_EXCEEDED', 'native sink conversion coexistence exceeds max_batch_bytes')
+            yield result
+            start += count
+            del result, values
 
     def arrow_table(value):
+        if output_schema is not None:
+            from .output_schema import project_batch
+            value = project_batch(value, output_schema, bounds,
+                retained=held() + (stream.buffered_bytes if stream is not None else 0))
         if publication_workspace:
             # The cache already owns the retained parent. Writer copies
             # and the caller's previous yielded batch share this grant.
@@ -392,6 +791,7 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                                     or not 0 < leaf.size_bytes <= bounds.max_batch_bytes):
                                 raise DataflowError('INVALID_CONTRACT', 'invalid native terminal segment')
                             call(admit_workspace, 4 * leaf.size_bytes + 65536, bounds)
+                            scan_bytes = 4 * leaf.size_bytes + 65536
                             raw = b''.join(store.read(leaf, max_bytes=leaf.size_bytes))
                             buffer = pa.py_buffer(raw)
                             _uncompressed_ipc(buffer, bounds)
@@ -399,17 +799,25 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                             with pa.ipc.open_stream(buffer, options=options) as scanner:
                                 value = scanner.read_next_batch()
                             value.validate(full=True)
-                            if (value.num_rows != count or expected is None
-                                    or not value.schema.equals(expected, check_metadata=True)):
+                            if value.num_rows != count or expected is None:
+                                raise DataflowError('INVALID_CONTRACT', 'native segment differs from row count or schema')
+                            if output_schema is not None:
+                                from .output_schema import project_batch
+                                value = project_batch(value, output_schema, bounds,
+                                    retained=held() + 4 * leaf.size_bytes + 65536)
+                            elif not value.schema.equals(expected, check_metadata=True):
                                 raise DataflowError('INVALID_CONTRACT', 'native segment differs from row count or schema')
                             for start in range(0, count, batch_rows):
                                 output = pa.Table.from_batches([value.slice(start, batch_rows)])
+                                offer(output, 0)
                                 yield output
+                                offer(None, 0)
                                 last_output_bytes = output.get_total_buffer_size()
                                 del output
                             rows += count
                             total += leaf.size_bytes
                             del raw, buffer, value
+                            scan_bytes = 0
                         if rows != partition['rows'] or total != partition['bytes']:
                             raise DataflowError('INVALID_CONTRACT', 'native terminal segment totals changed')
                         continue
@@ -424,23 +832,25 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                     line = stream.readline(line_limit(bounds))
                     if not line:
                         break
-                    raw, item = call(decode_frame, line, bounds,
+                    raw, item = call(decode_frame, line, bounds, finite=finite,
                                      _frame_retained=stream.buffered_bytes)
                     del line
                     record = call(decode_document, raw, record_id=item['record_id'],
                         sequence=item['sequence'], bounds=bounds,
                         _frame_retained=stream.buffered_bytes)
                     del raw, item
-                    held_record_bytes = (_typed_shape(record.inline, bounds.max_row_bytes)[1]
-                        if record.inline is not None else 0)
-                    held_record_bytes += (_json_shape(record.source_position, bounds.max_control_bytes)[1]
-                        + metadata_bytes((record.payload_ref, record.schema_ref, record.record_id)) + 256)
+                    # The next row remains alive while the previous window is
+                    # converted. Count its original typed dependencies and
+                    # native owner through the shared Record accounting too.
+                    held_record_bytes = retained_record_bytes(record, bounds)
                     if is_arrow_record(record):
                         if batch:
-                            output = table()
-                            yield output
-                            last_output_bytes = output.get_total_buffer_size()
-                            del output
+                            for output in tables():
+                                offer(output, output.get_total_buffer_size())
+                                yield output
+                                offer(None, 0)
+                                last_output_bytes = output.get_total_buffer_size()
+                                del output
                             batch, size = [], 0
                             batch_resident = check_size(batch, bounds.max_resident_bytes)
                         # Derived rows may share a source offset (expansion) or cross
@@ -451,7 +861,9 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                                 or pending[3] >= batch_rows
                                 or pending[5] + record.encoded_bytes > bounds.max_batch_bytes // 2):
                             output = arrow_table(pa.Table.from_batches([pending[1].slice(pending[2], pending[3])]))
+                            offer(output, output.get_total_buffer_size() if output_schema is not None else 0)
                             yield output
+                            offer(None, 0)
                             last_output_bytes = output.get_total_buffer_size()
                             del output
                             pending = None
@@ -474,7 +886,9 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                         continue
                     if pending is not None:
                         output = arrow_table(pa.Table.from_batches([pending[1].slice(pending[2], pending[3])]))
+                        offer(output, output.get_total_buffer_size() if output_schema is not None else 0)
                         yield output
+                        offer(None, 0)
                         last_output_bytes = output.get_total_buffer_size()
                         del output
                         pending = None
@@ -484,10 +898,12 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                     # immutable owner included in held_record_bytes.
                     if batch and (record.schema_ref != schema_ref or len(batch) >= batch_rows
                             or size + record.encoded_bytes > bounds.max_batch_bytes // 2):
-                        output = table()
-                        yield output
-                        last_output_bytes = output.get_total_buffer_size()
-                        del output
+                        for output in tables():
+                            offer(output, output.get_total_buffer_size())
+                            yield output
+                            offer(None, 0)
+                            last_output_bytes = output.get_total_buffer_size()
+                            del output
                         batch, size = [], 0
                         batch_resident = check_size(batch, bounds.max_resident_bytes)
                     if record.inline is None:
@@ -508,6 +924,10 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                              _frame_retained=stream.buffered_bytes)
                         schema_bytes = 8 * schema_ref.size_bytes + 512
                     schema = schemas.read(schema_ref)
+                    if output_schema is not None:
+                        from .output_schema import project_row
+                        row = project_row(row, schema, output_schema, bounds)
+                        schema = output_schema
                     declared = declared_schema
                     if schema is None and declared is not None:
                         extra = set(row) - set(declared.names)
@@ -525,93 +945,48 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
             finally:
                 stream.close()
         if batch:
-            yield table()
+            for output in tables():
+                offer(output, output.get_total_buffer_size())
+                yield output
+                offer(None, 0)
+                last_output_bytes = output.get_total_buffer_size()
+                del output
         if pending is not None:
-            yield arrow_table(pa.Table.from_batches([pending[1].slice(pending[2], pending[3])]))
+            output = arrow_table(pa.Table.from_batches([pending[1].slice(pending[2], pending[3])]))
+            offer(output, output.get_total_buffer_size() if output_schema is not None else 0)
+            yield output
+            offer(None, 0)
+            del output
     finally:
+        offer(None, 0)
         arrow.close()
 
-class NativeTerminalSink(_DataflowArtifactSink):
-    """Bind a published result manifest and a native destination to one commit.
 
-    Staging streams bounded Arrow batches from worker-produced data. Native
-    prepare/inspect/commit/abort retain all destination CAS and recovery rules.
-    """
-    def __init__(self, *, native, batch_rows=256, native_limits=None, admit_publication=None, **kwargs):
-        super().__init__(**kwargs)
-        self.native = native
-        self._batch_rows = batch_rows
-        self._native_limits = dict(native_limits or {})
-        self._admit_publication = admit_publication
-        from demiflow.execution.scheduler.dataflow_publication_budget import workspace_bytes, phased
-        self._publication_workspace = workspace_bytes(self._configuration)
-        self._publication_metadata = phased(self._configuration)
-        if self._publication_workspace:
-            from dataclasses import replace
-            self._bounds = replace(self._bounds,
-                max_resident_bytes=min(self._bounds.max_resident_bytes, self._publication_workspace))
 
-    def _native_scope(self):
-        from demiflow.execution.pipeline.run_context import payload_scope
-        limits = dict(self._native_limits, memory_bytes=self._bounds.max_resident_bytes,
-                      max_row_bytes=self._bounds.max_row_bytes,
-                      max_batch_bytes=self._bounds.max_batch_bytes, batch_rows=self._batch_rows)
-        return payload_scope(self._action.context, None, owner_limits=limits)
 
-    def prepare(self, manifest, context):
-        result = super().prepare(manifest, context)
-        # An intermediate cut commits the durable result prefix, while the
-        # external destination publishes exactly once when all inputs finish.
-        with self._native_scope():
-            if manifest.get('final', True) and self._admit_publication is not None:
-                self._admit_publication()
-            result['native'] = None
-            if manifest.get('final', True):
-                blocks = self._batches(manifest)
-                if self._has_staged_batches(manifest):
-                    result['native'] = self.native.prepare_publication(blocks, context, result['ref'])
-                else:
-                    result['native'] = self.native.prepare(blocks, context)
-        return result
-
-    def _has_staged_batches(self, manifest):
-        if (self._sink_id != 'write_lance' or self._configuration.get('input_carrier') != FIXED_SCAN_BATCHES
-                or self.native.spec.schema is not None or not manifest['total_rows']
-                or len(manifest['partitions']) != 1):
-            return False
-        from demiflow.execution.storage.segments import ARROW_STREAM_MEDIA, segment_refs
-        root = _artifact_from_json(manifest['partitions'][0]['data_ref'])
-        entries = segment_refs(self._store, root, self._bounds)
-        try:
-            leaf = next(entries, None)
-            return leaf is not None and leaf.media_type == ARROW_STREAM_MEDIA
-        finally:
-            entries.close()
-
-    def _batches(self, manifest):
-        return publication_blocks(manifest, store=self._store, bounds=self._bounds,
-            batch_rows=self._batch_rows, publication_workspace=self._publication_workspace,
-            publication_metadata=self._publication_metadata,
-            fixed_scan_batches=self._configuration.get('input_carrier') == FIXED_SCAN_BATCHES,
-            declared_schema=getattr(getattr(self.native, "spec", None), "schema", None))
+class _HistoricalNativePublication:
+    """Inspect original terminal material and its native receipt without write methods."""
+    def __init__(self, native, artifact):
+        self.native, self.artifact = native, artifact
+        self.sink_id = artifact._sink_id
 
     def inspect(self, prepared, context):
-        artifact = super().inspect(prepared, context)
+        artifact = self.artifact.inspect(prepared, context)
         if prepared['native'] is None:
             return artifact
         if 'publication' in prepared['native']:
             from demiflow.execution.storage.segments import segment_refs
             if (prepared['native']['publication'] != prepared['ref']
                     or prepared['native']['rows'] != prepared['manifest']['total_rows']
-                    or hashlib.sha256(self._publication_bytes(prepared['manifest'], context)).hexdigest()
+                    or hashlib.sha256(self.artifact._publication_bytes(prepared['manifest'], context)).hexdigest()
                         != prepared['ref']['digest']):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Native merge input differs from the sealed publication')
-            witness = self._store.object_signature(_artifact_from_json(prepared['ref']))
+            witness = self.artifact._store.object_signature(_artifact_from_json(prepared['ref']))
             for part in prepared['manifest']['partitions']:
                 # Traversal authenticates each index; leaves use the same
                 # inode proof as prepare, including a cold checksum on reopen.
-                for ref in segment_refs(self._store, _artifact_from_json(part['data_ref']), self._bounds):
-                    if not self._leaf_present(ref, witness):
+                for ref in segment_refs(self.artifact._store, _artifact_from_json(part['data_ref']), self.artifact._bounds):
+                    if not self.artifact._leaf_present(ref, witness):
                         raise DataflowError('CORRUPT_ARTIFACT', 'Native merge input segment disappeared')
         native = self.native.inspect(prepared['native'], context)
         if native is None and artifact is not None:
@@ -623,119 +998,14 @@ class NativeTerminalSink(_DataflowArtifactSink):
             return None
         return {**artifact, 'data': {**artifact['data'], 'native_receipt': native}}
 
-    def commit(self, prepared, context):
-        if prepared['native'] is None:
-            return super().commit(prepared, context)
-        native = self.native.inspect(prepared['native'], context)
-        if native is None:
-            with self._native_scope():
-                if 'publication' in prepared['native']:
-                    native = self.native.commit(prepared['native'], context,
-                        blocks=self._batches(prepared['manifest']), batch_rows=self._batch_rows)
-                else:
-                    native = self.native.commit(prepared['native'], context)
-        artifact = super().commit(prepared, context)
-        return {**artifact, 'data': {**artifact['data'], 'native_receipt': native}}
-
-    def abort(self, prepared, context):
-        if prepared['native'] is not None:
-            self.native.abort(prepared['native'], context)
-        super().abort(prepared, context)
-
-def make_native_terminal_sink(spec, *, request, services, publication_reserved_bytes=None, admit_publication=None):
-    from demiflow.execution.scheduler.dataflow_publication_budget import workspace_bytes
-    workspace = workspace_bytes(spec.configuration)
-    if workspace:
-        control = max(1, min(services.bounds.max_control_bytes, services.bounds.max_resident_bytes // 8))
-        if (type(publication_reserved_bytes) is not int
-                or workspace + control > publication_reserved_bytes
-                or publication_reserved_bytes > services.bounds.max_resident_bytes):
-            raise DataflowError('INVALID_CONTRACT', 'native publication workspace lacks sealed residency reservation')
-    if request.kind == 'write_lance':
-        from demiflow.execution.outputs.lance_sink import LanceSink
-        from demiflow.lance.model import LanceWriteSpec
-        declaration = next((p.value for p in request.programs if p.name == 'write_lance'), None)
-        if not isinstance(declaration, LanceWriteSpec):
-            raise DataflowError('INVALID_CONTRACT', 'write_lance requires its sealed LanceWriteSpec')
-        if declaration.expected_version is not None and not services.action.replaying:
-            from demiflow.lance.storage import inspect_lance
-            from demiflow.errors import LanceWriteConflict
-            current = inspect_lance(declaration.uri, None, declaration.storage_options)
-            if current.resolved_version != declaration.expected_version:
-                raise LanceWriteConflict('Lance CAS baseline changed before source execution')
-        # Historical final ACKs are inspected at their original committed
-        # version. A later destination head must not reject that replay.
-        # Native prepare and commit still enforce the actual publication CAS.
-        from demiflow.data.sources import LanceSource
-        from demiflow.lance.model import LanceScanSpec
-        # The sealed request identifies an exact scan; its already staged
-        # output supplies the count. Never rescan source data during commit.
-        # Unknown/transformed/filtered streams retain the existing auto mode.
-        exact_merge_source = (type(request.source) is LanceSource
-            and isinstance(request.source.query, LanceScanSpec)
-            and not request.source.query.filter and not request.source.query.projection
-            and not request.plan.operations)
-        native = LanceSink(services.action, declaration, exact_merge_source=exact_merge_source)
-        if declaration.mode == 'create':
-            from demiflow.lance.storage import inspect_lance
-            from demiflow.errors import LanceResourceNotFound, LanceWriteConflict
-            action = services.action
-            # Before any model call, retain the same absent-target admission
-            # fact used by workbench recovery. Actual prepare still checks CAS.
-            if not action.replaying:
-                try:
-                    inspect_lance(declaration.uri, None, declaration.storage_options)
-                except LanceResourceNotFound:
-                    from demiflow.execution.outputs.lance_sink import create_target_absent_binding
-                    view = action.context.journal.execution_view(detail='summary', action_ids=[action.action_id])
-                    intent = next((e['value'] for e in view['events'] if e['kind'] == 'intent'), None)
-                    if intent is None and action.record['declaration']['kind'] == 'write_table':
-                        from demiflow.execution.contracts.recovery_contract import identity
-                        intent = {'kind': 'write_table', 'spec': declaration.to_dict(),
-                                  'request_hash': declaration.content_hash,
-                                  'operation_id': identity([action.context.ref.run_id, action.action_id, 1])}
-                        action.context.journal.action_event(action.action_id, 'intent', intent)
-                    binding = create_target_absent_binding(action.context.ref.run_id,
-                        action.action_id, action.record['declaration'], intent)
-                    if binding is not None:
-                        action.context.journal.bind_source(action.context.fence,
-                            action.action_id + '-create-target-absent', binding)
-                else:
-                    raise LanceWriteConflict('Create target already exists')
-    elif request.kind == 'write_file':
-        from demiflow.execution.outputs.file_sink import FileSink
-        native = FileSink(services.action, request.arguments)
-    elif request.kind == 'write_datasink':
-        native = request.sink
-        from demiflow.execution.native_queue.queue_sinks import QueueResultSink
-        if isinstance(native, QueueResultSink):
-            # Each task is already atomically settled by the original queue
-            # authority before the terminal can publish it. This cut only owns
-            # the Dataset result manifest; never submit those tasks twice.
-            return _DataflowArtifactSink(sink_id=request.kind, store=services.store,
-                action=services.action, bounds=services.bounds, configuration=dict(spec.configuration))
-        _require_durable(native)
-    else:
-        raise DataflowError('INVALID_CONTRACT', 'unknown native terminal adapter')
-    batch_rows = min(256, (services.policy.native_limits or {}).get("batch_rows", 256),
-                     services.action.context.limits['batch_rows'])
-    if spec.configuration.get('input_carrier') == FIXED_SCAN_BATCHES:
-        requested = request.source.query.batch_size or batch_rows
-        batch_rows = min(requested, (services.policy.native_limits or {}).get('batch_rows', requested))
-        if 'batch_rows' in services.action.context.explicit_limits:
-            batch_rows = min(batch_rows, services.action.context.limits['batch_rows'])
-    return NativeTerminalSink(native=native, batch_rows=batch_rows, native_limits=services.policy.native_limits,
-        admit_publication=admit_publication,
-        sink_id=request.kind, store=services.store,
-        action=services.action, bounds=services.bounds, configuration=dict(spec.configuration))
-
 
 def inspect_native_publication(native_action, prepared, *, store, bounds, make_context):
     """Inspect the original terminal target and composite receipt without selecting history."""
     from demiflow.execution.outputs.lance_sink import LanceSink, spec_from_identity
     native = LanceSink(native_action, spec_from_identity(native_action.declaration['sink']))
-    sink = NativeTerminalSink(native=native, sink_id='write_lance', store=store,
+    artifact = _DataflowArtifactSink(sink_id='write_lance', store=store,
         action=native_action, bounds=bounds, configuration={})
+    sink = _HistoricalNativePublication(native, artifact)
     composite = type(prepared) is dict and {'objects', 'rows'} <= set(prepared)
     if composite:
         from demiflow.execution.outputs.object_sink import ObjectRowsSink

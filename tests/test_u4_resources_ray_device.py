@@ -14,7 +14,7 @@ import pytest
 ray = pytest.importorskip("ray")
 
 from demiflow.execution.pipeline.run_context import RunContext
-from demiflow.execution.hosts.ray_worker_host import RayControlConnector
+from _ray_resource_shell import ResourceShellConnector
 from demiflow.resources.contracts import (
     RESOURCE_PROTOCOL_VERSION, ResourceError, ResourceProfile, WorkerLaunchSpec, WorkerRequest,
 )
@@ -41,11 +41,8 @@ def _devices(tmp_path):
 
 
 def _launch_spec(run, scope_id, allocation_id, boot_id):
-    return {
-        "directory": str(run.directory), "run_id": run.ref.run_id, "scope_id": scope_id,
-        "allocation_id": allocation_id, "boot_id": boot_id, "controller_epoch": run.attempt,
-        "capabilities": ["cpu-map"], "grant": None,
-    }
+    # This fixture only tests physical placement/exit, never business execution.
+    return {"boot_id": boot_id}
 
 
 def _request(allocation_id, *, device_type="gpu", device_memory_bytes=4 * GIB):
@@ -81,7 +78,7 @@ def _wait_gpu_available(expected, timeout=15.0):
 
 def test_ray_logical_gpu_actor_placement_and_ledger_lifecycle(tmp_path, ray_cluster):
     devices = _devices(tmp_path)
-    connector = RayControlConnector()
+    connector = ResourceShellConnector()
     provider = RayResourceProvider(connector, provision_timeout_s=15, device_pool=devices)
     scope_id, allocation_id, boot_id = uuid.uuid4().hex, uuid.uuid4().hex, uuid.uuid4().hex
     with RunContext.start(tmp_path / "run") as run:
@@ -106,7 +103,7 @@ def test_ray_logical_gpu_actor_placement_and_ledger_lifecycle(tmp_path, ray_clus
 
 def test_ray_device_pending_creates_no_actor_and_stays_retryable(tmp_path, ray_cluster):
     devices = _devices(tmp_path)
-    connector = RayControlConnector()
+    connector = ResourceShellConnector()
     provider = RayResourceProvider(connector, provision_timeout_s=3, device_pool=devices)
     scope_id, allocation_id = uuid.uuid4().hex, uuid.uuid4().hex
     # Both logical devices are held exclusively by existing reservations.
@@ -141,7 +138,7 @@ def test_ray_device_pending_creates_no_actor_and_stays_retryable(tmp_path, ray_c
 
 def test_ray_non_gpu_accelerator_type_rejected(tmp_path, ray_cluster):
     devices = _devices(tmp_path)
-    provider = RayResourceProvider(RayControlConnector(), device_pool=devices)
+    provider = RayResourceProvider(ResourceShellConnector(), device_pool=devices)
     with pytest.raises(ResourceError) as exc:
         provider.describe_and_normalize(None, None, _request("alloc-a", device_type="npu"))
     assert exc.value.code == "UNSUPPORTED_CAPABILITY"
@@ -150,7 +147,7 @@ def test_ray_non_gpu_accelerator_type_rejected(tmp_path, ray_cluster):
 
 
 def test_ray_provider_without_ledger_keeps_exact_rejections(ray_cluster):
-    provider = RayResourceProvider(RayControlConnector())
+    provider = RayResourceProvider(ResourceShellConnector())
     with pytest.raises(ResourceError) as exc:
         provider.describe_and_normalize(None, None, _request("alloc-a"))
     assert exc.value.code == "UNSUPPORTED_CAPABILITY"

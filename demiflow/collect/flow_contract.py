@@ -26,6 +26,14 @@ def _base(arguments, source):
 def normalize_object(arguments):
     a = _base(arguments, 'reference')
     _integer(a, 'max_bytes', 1, 128 * 1024**2)
+    location = local_object_location(a['root'], a['relocations'], a['layout'])
+    a.update(location)
+    return a
+
+
+def local_object_location(root, relocations, layout):
+    """Validate explicit local roots and layout without opening a path."""
+    a = dict(root=root, relocations=relocations, layout=layout)
     if a['layout'] not in {'path', 'sha256_prefix2'}:
         raise ValueError('Unknown local object path layout')
     if type(a['relocations']) not in (list, tuple) or len(a['relocations']) > 16:
@@ -172,4 +180,10 @@ def collect_facts(actor):
         kind, reservation = 'parse_wikitext', a['concurrency'] * (256 * a['max_chars'] + 2 * a['max_bytes'])
     else:
         raise TypeError('No native collect actor contract')
-    return {'native': {'contract': 'demiflow.collect.' + kind + '.v1', 'arguments': dict(a)}, 'reserved_bytes': reservation}
+    native = {'contract': 'demiflow.collect.' + kind + '.v1', 'arguments': dict(a)}
+    if type(actor) is ReadLocalObject and actor.store is not None:
+        from ..objects import local_content_declaration
+        declaration = local_content_declaration(actor.store, a)
+        native['external_content_stores'] = [dict(declaration,
+            store_identity=dict(declaration['store_identity']))]
+    return {'native': native, 'reserved_bytes': reservation}

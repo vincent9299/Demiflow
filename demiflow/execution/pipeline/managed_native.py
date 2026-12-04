@@ -1,8 +1,8 @@
 """Host admission for a native Dataset flow, using the original run and driver.
 
-The contract covers one compiled terminal and its entire upstream graph. It is
-neither a Python analyser nor a second executor. Extra actions are rejected;
-no receipt is fabricated to discover branches after an execution boundary.
+The first graph is compiled exactly. Later consumers require the original closed
+permission sequence and are compiled and sealed by the same native owners. No
+receipt is fabricated to discover branches after an execution boundary.
 """
 
 import inspect
@@ -12,11 +12,12 @@ from dataclasses import replace
 import json
 from pathlib import Path
 
-from demiflow.execution.pipeline.checked import CheckedExecution, CheckedAction, _equal
+from demiflow.execution.pipeline.checked import _ExecutionObservations, _Consumption, _equal
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 
 from demiflow.execution.contracts.pipeline import NATIVE_SUBMISSION_FORMAT as FORMAT
+from demiflow.execution.contracts.pipeline import NATIVE_SEQUENCE_SUBMISSION_FORMAT, validate_action_permissions
 
 
 def capture_managed_pipeline(entry, arguments, *, limits, explicit_limits=None, inherited_native_resources=None, on_compiled=None):
@@ -38,46 +39,51 @@ def capture_managed_pipeline(entry, arguments, *, limits, explicit_limits=None, 
 
 
 
-def submission_contract(request, compiled, *, bounds):
-    """Derive write grants from actual native declarations before any execution."""
+def submission_contract(request, compiled, *, bounds, provider):
+    """Project a runtime or passive declaration using its caller's provider.
+
+    Runtime callers pass the original admitted host's provider; passive
+    inspection passes its compile policy. Neither projection grants execution.
+    """
+    from demiflow.execution.contracts.dataflow import ActionRequest
+    from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction
+    if type(request) is ActionRequest:
+        action_id = request.action.action_id
+    elif type(request) is CompileAction:
+        action_id = request.action_id
+    else:
+        raise DataflowError('INVALID_CONTRACT',
+                            'Native submission requires an ActionRequest or CompileAction')
+    return _submission_graph_contract(action_id, request.kind, compiled.graph,
+                                      bounds=bounds, provider=provider)
+
+
+def _submission_graph_contract(action_id, kind, graph, *, bounds, provider):
+    """Project the same graph facts for capture, runtime and sealed validation."""
     from demiflow.execution.contracts.dataflow_codec import encode_wire
-    from demiflow.lance.schema import schema_identity
-    from demiflow.lance.model import LanceWriteSpec
-    from demiflow.execution.native_queue.dataflow_stream_lance import StreamLanceFactory
-    import pyarrow as pa
-    if request.provider != 'local' or request.kind != 'write_lance':
+    from demiflow.execution.outputs.target_grants import graph_write_target
+    if provider != 'local' or kind not in {
+            'take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'}:
         raise DataflowError('UNSUPPORTED_CAPABILITY',
-                            'Managed native submission currently requires a Local write_lance terminal')
-    spec = next((p.value for p in request.programs if p.name == 'write_lance'), None)
-    if not isinstance(spec, LanceWriteSpec) or spec.mode != 'create' or spec.schema is None:
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Managed native terminal requires create and an explicit schema')
-    if spec.storage_options:
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Managed native output requires a local target')
-    graph = compiled.graph
-    terminal = graph.terminals[0]
-    outputs = [dict(node_id=request.action.action_id, occurrence_id=terminal,
-                    uri=spec.uri, mode='create', expected_version=None,
-                    schema_identity=schema_identity(spec.schema), write_spec=spec.to_dict())]
-    for declaration in compiled.declarations:
-        factory = declaration.callable_spec
-        if factory is None or factory.target is not StreamLanceFactory:
-            continue
-        config = factory.constructor_args[0]
-        if config['mode'] not in {'append', 'overwrite'}:
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Unsupported managed stage write mode')
-        schema = pa.ipc.read_schema(pa.BufferReader(bytes.fromhex(config['schema'])))
-        outputs.append(dict(node_id=declaration.occurrence_id,
-            occurrence_id=declaration.occurrence_id, uri=config['uri'], mode='create',
-            expected_version=None, writer_mode=config['mode'], stage=config['stage'],
-            schema_identity=schema_identity(schema), max_index_bytes=config['max_index_bytes']))
+                            'Managed native submission requires an ordinary Local consumer')
+    outputs = [graph_write_target(node, action_id)
+               for node in graph.nodes if node.kernel.kind == 'WriteOp']
     if len(outputs) > 32 or len({o['uri'] for o in outputs}) != len(outputs):
         raise DataflowError('INVALID_CONTRACT', 'Managed native outputs must be unique and bounded to 32')
-    for output in outputs:
-        path = Path(output['uri'])
-        if not path.is_absolute() or str(path.resolve()) != output['uri']:
-            raise DataflowError('INVALID_CONTRACT', 'Managed native output must be a canonical local path')
-    object_roots, credentials = set(), set()
+    # A file's atomic publication stages in the original run-owned namespace
+    # on that target filesystem. Seal this root before any worker starts so
+    # host scratch accounting can include the exact owned namespace.
+    object_roots = {str(Path(output['uri']).parent) for output in outputs
+                    if output['target_kind'] == 'file'}
+    credentials = set()
+    read_roots = set()
+    from demiflow.execution.contracts.filesystem_access import local_read_roots
     for node in graph.nodes:
+        paths = node.kernel.configuration.get('local_read_roots')
+        if paths is not None:
+            read_roots.update(local_read_roots(paths))
+            if len(read_roots) > 32:
+                raise DataflowError('INVALID_CONTRACT', 'Managed native read roots exceed 32')
         if node.kernel.kind not in {'prompt', 'agent', 'embedding'}:
             continue
         config = node.kernel.configuration
@@ -106,49 +112,116 @@ def submission_contract(request, compiled, *, bounds):
     # Full wire equality includes configuration, bounds, resources, ports and
     # code identities. dag_id alone is never the admission comparison.
     wire = encode_wire(graph, type_name='DataflowGraph', bounds=bounds).decode()
-    return dict(format=FORMAT, action_id=request.action.action_id, kind=request.kind,
+    return dict(format=FORMAT, action_id=action_id, kind=kind,
                 graph=json.loads(wire), outputs=outputs, object_roots=sorted(object_roots),
-                credential_names=sorted(credentials))
+                credential_names=sorted(credentials),
+                **({'local_read_roots': sorted(read_roots)} if read_roots else {}))
 
 
-class NativeExecution(CheckedExecution):
+def validate_native_submission(contract, *, limits):
+    """Admit only a complete current first graph and its original closed facts."""
+    from demiflow.execution.contracts.pipeline import NATIVE_CONSUMPTION_KINDS
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    if (type(contract) is not dict or contract.get('format') not in {FORMAT, NATIVE_SEQUENCE_SUBMISSION_FORMAT}
+            or contract.get('action_id') != 'action-1' or contract.get('kind') not in NATIVE_CONSUMPTION_KINDS):
+        raise ValueError('Historical or unknown managed execution contract is read-only; prepare a new native run')
+    _, bounds = resolve_runtime_policy({}, limits, provider='local')
+    try:
+        graph = decode_wire_document(contract.get('graph'), type_name='DataflowGraph', bounds=bounds)
+    except DataflowError as exc:
+        raise ValueError(str(exc)) from exc
+    terminal = next((node for node in graph.nodes if node.occurrence_id == graph.terminals[0]), None)
+    if terminal is None or terminal.kernel.kind != contract['kind']:
+        raise ValueError('Managed consumption differs from its sealed terminal')
+    if graph.action_id != 'action-1':
+        raise ValueError('Managed first graph belongs to another action')
+    try:
+        actual = _submission_graph_contract('action-1', contract['kind'], graph,
+                                            bounds=bounds, provider='local')
+    except DataflowError as exc:
+        raise ValueError(str(exc)) from exc
+    expected = dict(contract)
+    if contract['format'] == NATIVE_SEQUENCE_SUBMISSION_FORMAT:
+        permissions = validate_action_permissions(expected.pop('permissions'))
+        if permissions['actions'][0]['kind'] != contract['kind']:
+            raise ValueError('Managed first permission differs from its original consumption')
+        expected['format'] = FORMAT
+    _equal(actual, expected, 'sealed native submission facts')
+    return None
+
+
+class _NativeCheckedAction(_Consumption):
+    def value(self, value):
+        # Native result ownership and byte bounds are enforced by the original
+        # consumer. Product telemetry does not copy its entire row collection.
+        rows = len(value) if isinstance(value, list) else None
+        self.owner.record(self.identity, 'consumed', {'rows': rows})
+        self.owner.progress((self.identity, self.identity, 0), calls=1,
+                            **({} if rows is None else {'rows_output': rows}))
+        self.completed = True
+        if self.owner.sequence is not None:
+            self.owner.values[self.owner.permission['declaration_ref']] = value
+
+    def materialized(self, handle):
+        super().materialized(handle)
+        if self.owner.sequence is not None:
+            self.owner.handles[id(handle)] = self.owner.permission['declaration_ref']
+
+    def ran(self, result):
+        super().ran(result)
+        if self.owner.sequence is not None:
+            from demiflow.execution.pipeline.run_context import current_run
+            from demiflow.execution.outputs.target_grants import completed_write_values
+            self.owner.values[self.owner.permission['declaration_ref']] = {
+                'write_receipts': completed_write_values(current_run().journal, result)}
+
+
+class NativeExecution(_ExecutionObservations):
     """Attach native admission to the existing checked observation/receipt sink."""
     def __init__(self, *, contract, **kwargs):
-        if contract.get('format') != FORMAT:
-            raise ValueError('Unknown managed native contract')
+        validate_native_submission(contract, limits=kwargs['limits'])
         self.contract = contract
-        self.guard_count = 0
+        self.sequence = (validate_action_permissions(contract['permissions'])
+                         if contract['format'] == NATIVE_SEQUENCE_SUBMISSION_FORMAT else None)
+        self.permission = None
+        self.declarations = ({row['id']: row for row in self.sequence['declarations']}
+                             if self.sequence is not None else {})
         super().__init__(**kwargs)
+        if self.sequence is not None:
+            self.actions = [row['action_id'] for row in self.sequence['actions']]
 
     @contextmanager
     def action(self, kind, source, plan, spec, arguments=None):
         self.check_stop()
         if kind == 'from_items':
             # Literal construction is not an action, reservation or execution.
-            yield CheckedAction(None, None, source, plan)
+            yield _Consumption(None, None, source, plan)
             return
-        if kind == 'require' and source is None and plan is None:
-            # Business prerequisites/result assertions use the original native
-            # action journal, without consuming the compiled Dataset action ID.
-            self.guard_count += 1
-            if self.guard_count > 32:
-                raise DataflowError('INVALID_CONTRACT', 'Native prerequisite count exceeds 32')
-            yield CheckedAction(None, 'guard-' + str(self.guard_count), None, None)
-            return
-        if self.active is not None or self.position != 0 or kind != 'write_table':
+        if (self.active is not None or self.position >= len(self.actions)
+                or self.sequence is None and (self.position != 0 or kind != self.contract['kind'])):
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Flow reached an action outside its sealed native submission')
-        action_id = self.contract['action_id']
-        output = self.contract['outputs'][0]
-        _equal(spec.to_dict() if spec else None, output['write_spec'], 'native terminal')
+        if self.sequence is not None:
+            from .sequence_admission import check_callsite, consumer_arguments, check_logical_declarations
+            permission = self.sequence['actions'][self.position]
+            _equal(kind, permission['kind'], 'sequential consumption kind')
+            declaration = self.declarations[permission['declaration_ref']]
+            check_callsite(declaration, self.source_root)
+            _equal(arguments or {}, consumer_arguments(kind, declaration['arguments']),
+                   permission['action_id'] + '.arguments')
+            check_logical_declarations(source, plan, permission, self.declarations, self.values, self.handles,
+                                       source_root=self.source_root, instances=self.instances)
+            self.permission = permission
+        action_id = self.actions[self.position]
         from demiflow.execution.pipeline.run_context import current_run
         self.active = self.matching_action = action_id
         self.operation_id = identity([current_run().ref.run_id, action_id, 1])
         self.observations.clear()
-        for node in self.nodes:
+        self.occurrences.clear()
+        for node in (self.nodes if self.sequence is None else (action_id,)):
             self._match(node)
-        self.record(action_id, 'intent', dict(kind=kind, spec=spec.to_dict(),
-            request_hash=spec.content_hash, operation_id=self.operation_id))
-        value = CheckedAction(self, action_id, source, plan)
+        self.record(action_id, 'intent', dict(kind=kind, operation_id=self.operation_id))
+        value = _NativeCheckedAction(self, action_id, source, plan)
         try:
             yield value
             if not value.completed:
@@ -161,26 +234,60 @@ class NativeExecution(CheckedExecution):
             raise
         finally:
             self.active = self.operation_id = None
+            self.permission = None
 
     def admit_compiled(self, request, compiled, *, bounds):
-        actual = submission_contract(request, compiled, bounds=bounds)
-        _equal(actual, self.contract, 'full native compiled submission')
+        actual = submission_contract(request, compiled, bounds=bounds,
+                                     provider=request.worker_host_ref.provider)
+        from demiflow.execution.outputs.target_grants import bind_write_grants, prepare_write_target
+        permission_refs = None
+        if self.sequence is None:
+            _equal(actual, self.contract, 'full native compiled submission')
+            targets = self.targets
+        else:
+            from .sequence_admission import consumer_arguments, check_sources, target_permissions
+            if self.permission is None or request.action.action_id != self.permission['action_id']:
+                raise DataflowError('FENCED', 'Compilation is outside the admitted consumption')
+            declaration = self.declarations[self.permission['declaration_ref']]
+            _equal(dict(request.arguments), consumer_arguments(request.kind, declaration['arguments'], compiled=True),
+                   request.action.action_id + '.compiled_arguments')
+            if self.position == 0:
+                expected = {key: value for key, value in self.contract.items() if key != 'permissions'}
+                expected['format'] = FORMAT
+                _equal(actual, expected, 'first full native compiled submission')
+            check_sources(compiled, self.permission, self.declarations, self.values, self.handles)
+            expected_outputs = target_permissions(self.permission, self.declarations)
+            if len(actual['outputs']) != len(expected_outputs):
+                raise DataflowError('FENCED', 'Compiled write count differs from its passive permission')
+            targets, permission_refs = {}, {}
+            for output, expected in zip(actual['outputs'], expected_outputs):
+                fields = {key: value for key, value in expected.items() if key != 'permission_ref'}
+                _equal({key: output.get(key) for key in fields}, fields, 'sequential native target')
+                ref = expected['permission_ref']
+                prepared = (self.targets.get(output['uri']) if self.targets is not None
+                            else prepare_write_target(expected))
+                if prepared is None:
+                    raise DataflowError('FENCED', 'Sequential target has no prepared host permission')
+                _equal(prepared['output'], expected, 'prepared sequential native target')
+                permission_refs[output['occurrence_id']] = ref
+                targets[output['uri']] = dict(output={**output, 'permission_ref': ref}, baseline=prepared['baseline'])
+            # Actual occurrence capacity is admitted in the same original
+            # journal before source snapshots, worker dispatch or publication.
+            request.action.context.journal.reserve_actions([row['occurrence_id'] for row in actual['outputs']])
+        bind_write_grants(request.action, actual['outputs'], targets, permission_refs=permission_refs)
         terminal = compiled.graph.terminals[0]
         bindings = tuple(dict(occurrence_id=node.occurrence_id,
-            report_node_id=request.action.action_id if node.occurrence_id == terminal else node.occurrence_id,
+            report_node_id=request.action.action_id if node.occurrence_id == terminal else
+                (permission_refs or {}).get(node.occurrence_id, node.occurrence_id),
             report_occurrence=0, logical_node_id=node.semantic_id, mode='execute')
             for node in (*compiled.graph.nodes, *compiled.graph.jobs))
+        if self.sequence is not None:
+            for binding in bindings:
+                key = (request.action.action_id, binding['report_node_id'], 0)
+                if key not in self.observations:
+                    self._match(binding['report_node_id'])
         return replace(compiled, report_bindings=bindings)
 
-    def native_save_policy(self, execution, node, writer):
-        from demiflow.execution.journal.dataflow_stage_facts import stage_binding
-        _, binding = stage_binding(execution._action.context.journal,
-            execution._action.context.directory, execution._action.action_id, node, self.report_digest)
-        declared = next((o for o in self.contract['outputs'] if o['node_id'] == binding['report_node_id']), None)
-        if (declared is None or declared['uri'] != writer.uri or declared.get('stage') != writer.stage
-                or declared.get('writer_mode') != writer.mode):
-            raise DataflowError('INVALID_CONTRACT', 'Native stage differs from admitted output')
-        return dict(mode='create', expected_version=None)
 
 
 def capture_pipeline(entry, arguments, *, on_compiled=None, limits=None, explicit_limits=None, _submission=False) -> "CapturedAction":

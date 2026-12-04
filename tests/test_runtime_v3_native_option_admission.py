@@ -1,4 +1,5 @@
 """Retired Ray Data pool options cannot silently select a different execution."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from pathlib import Path
 
 import pytest
@@ -58,20 +59,20 @@ def test_public_pool_rejected_before_business_and_allocation(
     marker = tmp_path / 'business-called'
     activated = []
     original = DataflowExecution._activate
-    def observe(execution, lease, stage):
+    def observe(execution, lease, stage, *, deadline_ms):
         activated.append(lease.allocation_id)
-        return original(execution, lease, stage)
+        return original(execution, lease, stage, deadline_ms=deadline_ms)
     monkeypatch.setattr(DataflowExecution, '_activate', observe)
     with pytest.raises(ValueError, match='Ray Data compute/worker ranges'):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run') as run, _local_execution():
             source = data.from_items([{'item': 'a'}])
             mapped = getattr(source, method)(_record, fn_kwargs={'marker': str(marker)},
                 backend_options={'ray': {'compute': compute}})
-            result = mapped.map_prompt_async('enrich', config=parse_prompt_pack(PACK),
+            result = mapped.map_prompt('enrich', config=parse_prompt_pack(PACK),
                 inputs={'payload': 'item'}, output='answer', concurrency=1,
                 max_requests=1,
                 request_policy={'initial_concurrency': 1, 'max_concurrency': 1})
-            result.take_all()
+            result.take_all(max_rows=1_000_000, max_bytes=1024**3)
     with run.journal._connection() as db:
         commits = db.execute('SELECT count(*) FROM runtime_commits').fetchone()[0]
     assert not marker.exists()
@@ -83,17 +84,17 @@ def test_public_resource_only_request_reaches_original_grant(tmp_path, monkeypat
     marker = tmp_path / 'business-called'
     allocations = []
     original = DataflowExecution._activate
-    def observe(execution, lease, stage):
-        result = original(execution, lease, stage)
+    def observe(execution, lease, stage, *, deadline_ms):
+        result = original(execution, lease, stage, deadline_ms=deadline_ms)
         actual = execution._scheduler._observation(lease.allocation_id)
         allocations.append((dict(stage.profile.requests), actual['effective_resources']))
         return result
     monkeypatch.setattr(DataflowExecution, '_activate', observe)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
         result = getattr(data.from_items([{'item': 'a'}]), method)(_record,
             fn_kwargs={'marker': str(marker)},
             backend_options={'ray': {'worker_resources': {'cpu': 2}}})
-        assert result.take_all() == [{'item': 'a'}]
+        assert result.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'item': 'a'}]
         assert marker.read_text() == 'call\n'
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     requested = [(p, a) for p, a in allocations if p['cpu_millis'] >= 2000]

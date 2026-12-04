@@ -31,13 +31,19 @@ def test_keyed_source_retains_exact_plan_inputs_without_sort_or_normalizing_rows
 
 
 @pytest.mark.parametrize('kind', [PlanInput, KeyedSource, UnionSource])
-def test_relational_declarations_use_their_actual_pickle_names_and_code_pins(kind):
+def test_relational_declarations_use_their_actual_pickle_names_and_code_pins(kind, tmp_path):
     from demiflow.execution.seal.program_identity import describe
     from demiflow.execution.seal.program_pickle import load_payload
     from demiflow.execution.contracts.recovery_contract import code_record, identity
 
     assert kind.__module__ == 'demiflow.data.sources'
-    assert load_payload([pickle.dumps(kind)]) is kind
+    from test_runtime_v3_artifact_accounting import store_fixture
+    def verified(raw):
+        with store_fixture(tmp_path/kind.__name__/str(len(raw))) as (_, store, _):
+            ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/octet-stream')
+            return load_payload(store.read(ref, max_bytes=ref.size_bytes),
+                store=store, payload_ref=ref, bounds=store._bounds)
+    assert verified(pickle.dumps(kind)) is kind
     assert describe(kind)['module'] == kind.__module__
     for method in (kind.__init__, kind.__repr__):
         assert describe(method)['module'] == method.__module__
@@ -45,7 +51,7 @@ def test_relational_declarations_use_their_actual_pickle_names_and_code_pins(kin
     # Deleted owners do not silently resolve to a new definition.
     old_reference = f'cdemiflow.execution.local_kernel\n{kind.__name__}\n.'.encode('ascii')
     with pytest.raises(DataflowError, match='Program payload failed to load'):
-        load_payload([old_reference])
+        verified(old_reference)
 
 
 def test_relational_instance_seal_retains_tags_and_fields():
@@ -112,8 +118,10 @@ def test_union_flattens_only_empty_plan_and_does_not_add_eager_budget_validation
     assert result.inputs[2].plan is transformed.plan
 
 
-def test_sdk_assembly_keeps_host_and_original_union_executor_defaults():
-    left_host, right_host = object(), object()
+def test_sdk_assembly_keeps_each_host_and_same_union_declaration_scope():
+    from types import SimpleNamespace
+    scope = ('unbound','declaration')
+    left_host, right_host = SimpleNamespace(declaration_scope=scope), SimpleNamespace(declaration_scope=scope)
     left_input, right_input = _input(left_host), _input(right_host)
     left = Dataset(left_input.source, left_input.plan, left_host)
     right = Dataset(right_input.source, right_input.plan, right_host)
@@ -126,7 +134,7 @@ def test_sdk_assembly_keeps_host_and_original_union_executor_defaults():
     flattened = union.union(left)
     assert flattened._executor is left_host
     assert tuple(item.source for item in flattened._source.inputs) == (left._source, right._source, left._source)
-    assert all(item.executor is None for item in flattened._source.inputs)
+    assert tuple(item.executor for item in flattened._source.inputs) == (left_host,right_host,left_host)
 
 
 def test_exclude_keys_preserves_lance_source_and_projects_only_right_keys():
@@ -149,7 +157,8 @@ def test_replace_plan_returns_original_dataset_type_with_executor_and_stages():
     host, stage = object(), object()
     original = MaterializedDataset(_input().source, LogicalPlan(), host, (stage,))
     source, plan = _input().source, LogicalPlan((LimitOp(1),))
-    replacement = original.replace_plan(source, plan)
+    assert not hasattr(original, "replace_plan")
+    replacement = original._replace_plan(source, plan)
     assert type(replacement) is Dataset
     assert replacement._source is source and replacement._plan is plan
     assert replacement._executor is host and replacement._stages == (stage,)

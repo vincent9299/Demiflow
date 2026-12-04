@@ -45,12 +45,13 @@ def test_prompt_dispatch_is_derived_from_each_use_of_the_domain_predicate(monkey
     original_source = inventory.source
     def without_prompt_check(relative):
         text = original_source(relative)
-        if relative in (inventory.NATIVE_DECLARATION, inventory.PLAN_FACTS):
+        if relative in (inventory.NATIVE_DECLARATION, inventory.OPERATOR_FACTS):
             return text.replace('is_native_prompt_actor(', 'unrelated_check(')
         return text
 
-    owners = ('execution.native_model_declaration', 'execution.plan_facts')
+    owners = ('execution.native_model_declaration', 'execution.operator_bindings.passive_facts')
     before = inventory.class_dispatch()
+    assert before['execution.plan_facts'] == set(), '06 delegates operator facts to their 10 owner'
     assert all('PromptActor' in before[owner] for owner in owners)
     monkeypatch.setattr(inventory, 'source', without_prompt_check)
     after = inventory.class_dispatch()
@@ -60,6 +61,25 @@ def test_prompt_dispatch_is_derived_from_each_use_of_the_domain_predicate(monkey
 def test_recorded_runtime_decisions_still_match_their_use_sites():
     assert inventory.missing_predicate_snippets() == [], (
         'A runtime use site changed. Revisit the decision recorded in compile_contract_inventory.PREDICATES.')
+
+
+def test_sealable_predicate_matches_the_actual_passive_program_gate():
+    from types import SimpleNamespace
+    from demiflow.execution.seal.plan import _builtin_node
+
+    for kind, predicates in PREDICATES.items():
+        kernel = SimpleNamespace(kind=kind, configuration={})
+        node = SimpleNamespace(kind='transform', kernel=kernel)
+        assert _builtin_node(node) == predicates['sealable_without_program_as_transform'], kind
+        # A registered kind never makes an explicitly declared program optional.
+        for marker in ('program', 'reducer_program', 'predict_step'):
+            kernel.configuration = {marker: 'declared'}
+            assert not _builtin_node(node), (kind, marker)
+    node = SimpleNamespace(kind='transform', kernel=SimpleNamespace(kind='WriteOp',
+                           configuration={'target_kind': 'datasink'}))
+    assert not _builtin_node(node)
+    node.kernel.configuration = {'write_selection': True}
+    assert not _builtin_node(node)
 
 
 def test_every_registered_operator_declares_traits_and_ports():
@@ -76,33 +96,31 @@ def test_registry_and_runtime_disagree_only_in_these_known_ways():
     # same features through typed operations instead (see the entries test).
     assert DIFFERENCES['registered_operators_not_admitted_by_runtime'] == {
         'PredictOp',  # lowered to one model-bound MapBatchesOp per selected step
-        'decode_document', 'deduplicate', 'encode_image', 'group_batches', 'lance_lookup',
-        'pack_prompt_inputs', 'parse_wikitext', 'queue_ack', 'queue_produce', 'raw_fetch',
-        'read_documents', 'read_local_object', 'register_documents', 'register_documents_batch',
-        'save_lance', 'search_vectors', 'search_web', 'stream_prepend'}
-    # Kernel kinds that only a model lowering produces; no registry carries them.
-    assert DIFFERENCES['runtime_kinds_not_registered_anywhere'] == {'document', 'fetch'}
-    # Relational kernels are registered as sources, the aggregate kernel as a terminal.
+        'deduplicate', 'group_batches', 'lance_lookup',
+        'search_vectors', 'map_search_web'}
+    # Historical read-only kinds remain in runtime, but no new registry entry emits them.
+    assert DIFFERENCES['runtime_kinds_not_registered_anywhere'] == {'fetch'}
+    # Relational kernels are sources; new aggregates are ordinary AggregateOp nodes.
     assert DIFFERENCES['runtime_kinds_registered_as_sources'] == {'exclude_keys', 'groups', 'join', 'reduce', 'union'}
-    assert DIFFERENCES['runtime_kinds_registered_as_terminals'] == {'aggregate'}
+    assert DIFFERENCES['runtime_kinds_registered_as_terminals'] == set()
     # The runtime sets are not a partition: these kinds are batch-shaped and service-bound.
     assert DIFFERENCES['runtime_kinds_in_several_sets'] == {
-        'EmbeddingMapOp': ['batch', 'model'], 'RegisterDocumentsBatchOp': ['batch', 'model'],
-        'SaveLanceOp': ['batch', 'model']}
+        'EmbeddingMapOp': ['batch', 'model']}
     # Same name, different meaning: global input ordering (compiler) vs. the ordering kernel (runtime).
     assert DIFFERENCES['ordering_kinds_runtime_minus_compiler'] == {'RepartitionOp'}
 
 
 def test_each_admitted_kind_is_pushed_in_at_most_one_way():
     admitted = [kind for kind, row in PREDICATES.items() if row['admitted']]
-    assert len(admitted) == 40
+    assert len(admitted) == 31
+    assert not set(admitted) & {'AsyncMapOp', 'BatchMapOp', 'AddColumnOp', 'aggregate'}
     for kind in admitted:
         row = PREDICATES[kind]
         assert row['row_call'] + row['batch_call'] + row['stream_group'] <= 1, kind
     # Finite-only kernels never take an incremental row or batch call.
     assert sorted(kind for kind in admitted if not (
         PREDICATES[kind]['row_call'] or PREDICATES[kind]['batch_call'] or PREDICATES[kind]['stream_group'])) == [
-        'RandomShuffleOp', 'RandomizeBlockOrderOp', 'RepartitionOp', 'SortOp', 'aggregate',
+        'AggregateOp', 'RandomShuffleOp', 'RandomizeBlockOrderOp', 'RepartitionOp', 'SortOp', 'WriteOp',
         'exclude_keys', 'groups', 'join', 'reduce', 'union']
     # A batch call always has an instance; task scope only applies to row calls.
     assert all(PREDICATES[kind]['needs_instance'] for kind in admitted if PREDICATES[kind]['batch_call'])
@@ -119,7 +137,7 @@ def test_sdk_native_entries_only_preflight_their_declaration():
     # discards it; the plan carries a typed operation. Using the result would be
     # a new entry path with its own capability, not a refactor.
     assert ENTRIES['preflight_result_used'] == []
-    assert len(ENTRIES['preflight_result_discarded']) == 23
+    assert len(ENTRIES['preflight_result_discarded']) == 9
     registered = set(TABLES['registry.operators'])
     for method, name in ENTRIES['preflight_result_discarded']:
         assert ENTRIES['aliases'].get(name, name) in registered or name in ENTRIES['names_exempt_from_registry'], (
@@ -141,11 +159,10 @@ def test_compilation_reads_nothing_from_its_surroundings():
 
 
 def test_one_function_resolves_the_compiler_inputs():
-    """Executor defaults and report bindings are read in one module and handed over explicitly."""
+    """The compiler reads only the driver-local inputs and binds the report once."""
     reads = inventory.implicit_inputs((inventory.INPUT_RESOLVER,))
     assert sorted({item.split(': ', 1)[0] for item in reads}) == [
-        'execution/compiler_support/dataflow_compile_inputs.py::compile_inputs',       # the action's executor, the report context
-        'execution/compiler_support/dataflow_compile_inputs.py::executor_defaults',    # the three executor attributes
+        'execution/compiler_support/dataflow_compile_inputs.py::compile_inputs',  # the report context
     ]
     compiler = inventory.source(inventory.COMPILER)
     assert compiler.count('compile_inputs(request)') == 1             # resolved once, at the capture entry

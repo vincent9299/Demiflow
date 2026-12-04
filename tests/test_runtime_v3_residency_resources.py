@@ -95,7 +95,13 @@ def test_unknown_exit_still_charges_and_blocks_replacement(local_env, lifecycle_
     assert pool.snapshot()['charged']['cpu_millis'] == 1
     with pytest.raises(ResourceError, match='active scope allocation count'):
         manager.apply(context(run, 'replacement', 2), plan_payload('scope-1', ['next'], sleep_argv(30), cpu=1, mem=1024))
-    reconcile(manager, run)
+    # A returned unknown observation retries under the original bounded backoff.
+    # Keep polling that same intent, rather than assuming one immediate tick.
+    from test_u2_resources_local import wait_until
+    def exited():
+        reconcile(manager, run)
+        return state.read_allocation('scope-1', 'old')['cleanup'] == 'CONFIRMED'
+    assert wait_until(exited)
     assert state.read_allocation('scope-1', 'old')['cleanup'] == 'CONFIRMED'
     lifecycle_authority._pending_payloads['pending'] = SimpleNamespace(allocation_id='old', boot_id=lease.boot_id)
     with pytest.raises(DataflowError, match='unfinished journal RPCs'):
@@ -114,6 +120,8 @@ def test_worker_control_ids_change_on_boot_business_route_identity_does_not():
     from demiflow.execution.contracts.record_codec import _encode_payload
     def worker(boot, attempt):
         e = object.__new__(DataflowWorkerExecutor)
+        import threading
+        e._control_lock = threading.RLock()
         e._event_sequence = 0
         e.assignment = SimpleNamespace(action_id='action', attempt=attempt,
             lease=SimpleNamespace(allocation_id='allocation-' + boot, boot_id=boot))

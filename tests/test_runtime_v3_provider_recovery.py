@@ -75,7 +75,7 @@ def test_nonfinal_provider_change_rejected_but_original_provider_can_resume(
                 ref = run.ref
                 with monkeypatch.context() as patch:
                     patch.setattr(DataflowExecution, '_retire_phase', stop_after_real_ack)
-                    dataset().take_all()
+                    dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(cut_ids) == 1
         launches = []
         def forbidden_launch(execution):
@@ -88,7 +88,7 @@ def test_nonfinal_provider_change_rejected_but_original_provider_can_resume(
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_launch_phase', forbidden_launch)
                 with pytest.raises(DataflowError) as caught:
-                    dataset().take_all()
+                    dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert caught.value.code == 'INCOMPATIBLE_HISTORY'
             assert 'provider' in str(caught.value).lower()
             assert not launches
@@ -98,7 +98,7 @@ def test_nonfinal_provider_change_rejected_but_original_provider_can_resume(
             # run must remain interrupted rather than be marked successful.
             raise Interrupted()
         with executor(origin), RunContext.resume(ref) as resumed:
-            assert dataset().take_all() == EXPECTED
+            assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3) == EXPECTED
             after, same_seal, final = facts(resumed)
             assert after[:len(before)] == before
             assert same_seal == seal
@@ -116,7 +116,7 @@ def test_ray_completed_result_reads_without_ray_but_requires_original_ack_proof(
     with private_ray(), pytest.raises(Interrupted):
         with RunContext.start(tmp_path/'run', limits=LIMITS) as run:
             ref = run.ref
-            assert dataset().take_all() == EXPECTED
+            assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3) == EXPECTED
             before, seal, image = facts(run)
             assert image['cut']['final'] and before[-1]['status'] == 'acked'
             raise Interrupted()
@@ -140,9 +140,9 @@ def test_ray_completed_result_reads_without_ray_but_requires_original_ack_proof(
     with pytest.raises(Interrupted), executor('local'), RunContext.resume(ref) as resumed:
         if damage_final_proof:
             with pytest.raises(RecoveryContractError, match='checksum'):
-                dataset().take_all()
+                dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
         else:
-            assert dataset().take_all() == EXPECTED
+            assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3) == EXPECTED
         assert resumed.journal.execution_commits('action-1') == before
         assert resumed.journal.source_binding('action-1-dataflow-sealed') == seal
         raise Interrupted()

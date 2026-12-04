@@ -1,6 +1,6 @@
 # Relational operations: join, group, sort
 
-A Dataset offers operations across rows: joins, grouping, sorting, deduplication. They are written like every other Dataset method and are lazy; nothing runs until a terminal action such as `take_all()`, `count()` or `write_lance()`. When the data does not fit in memory the platform spills to disk; there is no engine to choose.
+A Dataset offers operations across rows: joins, grouping, sorting, deduplication. They are written like every other Dataset method and are lazy; nothing runs until a terminal action such as `take_all(max_rows=..., max_bytes=...)`, `take()` or `write_lance()`. When the data does not fit in memory the platform spills to disk; there is no engine to choose.
 
 ## Joining: `join`
 
@@ -10,7 +10,7 @@ from demiflow import data
 users = data.from_items([{"uid": 1, "name": "Ann"}, {"uid": 2, "name": "Bo"}, {"uid": 3, "name": "Cy"}])
 orders = data.from_items([{"uid": 1, "amount": 30}, {"uid": 1, "amount": 12}, {"uid": 3, "amount": 7}])
 
-users.join(orders, on="uid").take_all()
+users.join(orders, on="uid").take_all(max_rows=1000, max_bytes=8 * 1024**2)
 # [{'uid': 1, 'name': 'Ann', 'amount': 30}, {'uid': 1, 'name': 'Ann', 'amount': 12},
 #  {'uid': 3, 'name': 'Cy', 'amount': 7}]
 ```
@@ -23,7 +23,7 @@ users.join(orders, on="uid").take_all()
 | `anti` | Left rows that have no match |
 
 ```python
-users.join(orders, on="uid", how="anti").take_all()
+users.join(orders, on="uid", how="anti").take_all(max_rows=1000, max_bytes=8 * 1024**2)
 # [{'uid': 2, 'name': 'Bo'}]
 ```
 
@@ -42,7 +42,7 @@ totals = orders.reduce_by_key(
     "uid",
     lambda state, row: {"uid": row["uid"], "total": (state or {}).get("total", 0) + row["amount"]},
 )
-totals.take_all()
+totals.take_all(max_rows=1000, max_bytes=8 * 1024**2)
 # [{'uid': 1, 'total': 42}, {'uid': 3, 'total': 7}]
 ```
 
@@ -56,7 +56,7 @@ totals.take_all()
 Collects the rows of each key into lists of at most `max_rows`, which suits "send each group to a model together":
 
 ```python
-orders.group_batches("uid", max_rows=10, output="items").take_all()
+orders.group_batches("uid", max_rows=10, output="items").take_all(max_rows=1000, max_bytes=8 * 1024**2)
 # [{'uid': 1, 'items': [{'uid': 1, 'amount': 30}, {'uid': 1, 'amount': 12}], 'group_index': 0, 'group_last': True},
 #  {'uid': 3, 'items': [{'uid': 3, 'amount': 7}], 'group_index': 0, 'group_last': True}]
 ```
@@ -122,8 +122,11 @@ scored.join(labels, on="id")
 The platform puts memory, thread and temporary disk limits on every relational query and scales them with the container; when a limit is exceeded the query fails with an error instead of quietly switching algorithms. To tighten the budget:
 
 ```python
-with data.local_execution(native_resources={"memory_bytes": 2 * 1024**3, "threads": 2}):
-    result = users.join(orders, on="uid").take_all()
+from demiflow.execution import ExecutionConfig, RunContext
+
+with RunContext.start(execution=ExecutionConfig(
+        memory_bytes=128 * 1024**2, native_resources={"threads": 2})):
+    result = users.join(orders, on="uid").take_all(max_rows=1000, max_bytes=8 * 1024**2)
 ```
 
 Settable items: `memory_bytes`, `max_rss_bytes`, `max_scratch_bytes`, `max_row_bytes`, `threads`, `partitions`, `batch_rows`, `timeout_s`, `admission_timeout_s`. They can only be lowered, never raised above the platform defaults.
@@ -135,9 +138,9 @@ Limits to be aware of:
 
 ### When memory cannot hold maximum-size rows
 
-The platform first sizes `join` and `reduce_by_key` as if every row were as large as the row limit `max_row_bytes`: about one batch plus 6 rows for a join, and about 12 rows plus two copies of the state limit `max_state_bytes` for a reduce. When `local_execution(memory_bytes=...)` is too small for that:
+The platform first sizes `join` and `reduce_by_key` as if every row were as large as the row limit `max_row_bytes`: about one batch plus 6 rows for a join, and about 12 rows plus two copies of the state limit `max_state_bytes` for a reduce. When `RunContext.start(execution=ExecutionConfig(memory_bytes=...))` is too small for that:
 
 - If the row and batch limits (and, for a reduce, the state limit) are defaults, the join and reduce run by actual size: they first get one batch plus one row, the remaining memory is given back to them as far as it goes, and each row and group state is counted by its actual bytes. Ordinary rows run as usual; a row or group state that does not fit the memory the step received fails during the run with `BUDGET_EXCEEDED`, naming the memory it received and what maximum-size rows would need.
-- Such a plan logs a warning when it starts, naming the step, the memory it received and roughly the largest row it is sure to hold. `stats['measured_memory']` of `local_execution` and `stats.metrics['measured_memory']` of `run_stream()` carry the same facts.
+- Such a plan logs a warning when it starts, naming the step, the memory it received and roughly the largest row it is sure to hold. The explicit run configuration and sealed plan retain the resource limits; `run.report()` reads existing evidence and never creates additional capacity.
 - If these limits are set explicitly in the run limits (`RunContext.start(limits=...)`), the platform still checks maximum-size rows and refuses the plan before it starts, without calling any of your functions. To know before spending anything that a run will finish, set `max_row_bytes` and `max_batch_bytes` (plus `max_state_bytes` for a reduce) explicitly.
 - Plans that fit maximum-size rows are not affected.

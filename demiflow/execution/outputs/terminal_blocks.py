@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict
+import json
+import sys
 from demiflow.execution.contracts.dataflow import BlockPartition, stage_resident_bytes
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.storage.segments import RecordBlocks, block_chunks
@@ -39,14 +41,35 @@ def declared_blocks(graph, terminal, bounds):
             return None
     return None
 
+
+def _manifest_stack_bytes(stack):
+    return (sys.getsizeof(stack) + 32 * (len(stack) // 3)
+        + sum(sys.getsizeof(stack[i]) for i in range(1, len(stack), 3)
+              if stack[i] is not None))
+
+
+def _manifest_atom(value):
+    # Closed JSON leaves: no encoder instance, recursive generator or copied
+    # subtree survives between tokens. Finite floats were validated above.
+    if type(value) is str:
+        return json.encoder.encode_basestring(value).encode('utf-8')
+    if value is None:
+        return b'null'
+    if type(value) is bool:
+        return b'true' if value else b'false'
+    return str(value).encode('ascii')
+
 class TerminalBlocks(RecordBlocks):
     """Final-result block layout and receipt descriptors over one physical store."""
     def __init__(self, services, partition_id, *, declaration=None, partitioned=True, budget=None,
-                 frame_call=None, coalesce_allowed=None):
+                 frame_call=None, coalesce_allowed=None, reconcile_tail=False):
+        work = getattr(services, 'work', None)
+        if work is not None and partition_id != work.partition_id:
+            raise DataflowError('FENCED', 'Terminal blocks differ from their original work partition')
         super().__init__(getattr(services, 'store', None), services.bounds, partition_id,
             assignment=getattr(services, 'assignment', None), check_stop=getattr(services, 'check_stop', None),
             partitioned=partitioned, budget=budget, frame_call=frame_call,
-            coalesce_allowed=coalesce_allowed)
+            coalesce_allowed=coalesce_allowed, reconcile_tail=reconcile_tail, metadata_accounted=False)
         if declaration is not None and partitioned:
             self._layouts.add(declaration)
             occurrence, count = declaration
@@ -110,10 +133,8 @@ class TerminalBlocks(RecordBlocks):
         if self._workspace_limit is None:
             raw = document(manifest, self.bounds.max_control_bytes)
             return len(raw), iter((raw,))
-        import json
         from demiflow.execution.contracts.record_codec import _json_shape, _string_size
-        count = [0]
-        size, _ = _json_shape(manifest, self.bounds.max_control_bytes, count=count)
+        size, _ = _json_shape(manifest, self.bounds.max_control_bytes)
         def token_size(value):
             if isinstance(value, Mapping):
                 return max((max(_string_size(k), token_size(v)) for k, v in value.items()), default=2)
@@ -125,30 +146,76 @@ class TerminalBlocks(RecordBlocks):
                     from demiflow.execution.contracts.recovery_contract import RecoveryContractError
                     raise RecoveryContractError('Nonfinite execution metadata')
             return _json_shape(value, self.bounds.max_control_bytes)[0]
-        # No complete output string/list of chunks is constructed. Charge the
-        # JSON iterator's sorted-key/recursion state, current Unicode fragment,
-        # UTF-8 fragment and the writer's previous fragment before advancing.
-        workspace = 8 * token_size(manifest) + 64 * count[0] + 1024
-        self._check_workspace(workspace)
+        # One iterative encoder holds only the open path and its sorted key
+        # lists. A recursive JSONEncoder retains a generator at every level;
+        # charging every manifest node also outlives already encoded siblings.
+        # Unicode token (at most four bytes/code point), encoded token and
+        # the writer's previous bytes coexist; three object shells fit128.
+        token_workspace = 6 * token_size(manifest) + 128
+        token_size = None  # Drop the recursive measuring closure before encoding.
+        encoder_bytes = 0
         def chunks():
-            encoder = json.JSONEncoder(sort_keys=True, ensure_ascii=False, allow_nan=False,
-                                       separators=(',', ':')).iterencode(manifest)
-            total = 0
+            stack, pending, ready, total = [], manifest, True, 0
             try:
-                while True:
-                    self._check_workspace(workspace)
-                    try:
-                        part = next(encoder)
-                    except StopIteration:
-                        break
-                    raw = part.encode('utf-8')
+                while ready or stack:
+                    self._check_workspace(encoder_bytes + token_workspace + _manifest_stack_bytes(stack))
+                    if ready:
+                        value, pending, ready = pending, None, False
+                        if isinstance(value, Mapping):
+                            # Bound sorting plus the expanded flat stack before
+                            # constructing either, using only closed key count.
+                            self._check_workspace(encoder_bytes + token_workspace
+                                + _manifest_stack_bytes(stack) + 192 + 16 * len(value))
+                            keys = sorted(value)
+                            stack.extend((value, keys, 0))
+                            raw = b'{'
+                            value = keys = None
+                        elif type(value) in (list, tuple):
+                            self._check_workspace(encoder_bytes + token_workspace
+                                + _manifest_stack_bytes(stack) + 192)
+                            stack.extend((value, None, 0))
+                            raw = b'['
+                            value = None
+                        else:
+                            raw = _manifest_atom(value)
+                            value = None
+                    else:
+                        value, keys, index = stack[-3:]
+                        if index == len(value):
+                            raw = b'}' if keys is not None else b']'
+                            del stack[-3:]
+                            value = keys = None
+                        else:
+                            stack[-1] = index + 1
+                            if index:
+                                total += 1
+                                yield b','
+                            if keys is not None:
+                                key = keys[index]
+                                raw = _manifest_atom(key)
+                                total += len(raw)
+                                yield raw
+                                del raw
+                                total += 1
+                                yield b':'
+                                pending = value[key]
+                                key = None
+                            else:
+                                pending = value[index]
+                            ready = True
+                            value = keys = None
+                            continue
                     total += len(raw)
                     if total > size:
                         raise DataflowError('INVALID_CONTRACT', 'terminal manifest changed while encoding')
                     yield raw
-                    del part, raw
+                    del raw
                 if total != size:
                     raise DataflowError('INVALID_CONTRACT', 'terminal manifest differs from measured size')
             finally:
-                encoder.close()
-        return size, chunks()
+                stack.clear()
+        iterator = chunks()
+        encoder_bytes = (sys.getsizeof(iterator) + sys.getsizeof(chunks.__closure__)
+            + sum(sys.getsizeof(cell) for cell in chunks.__closure__))
+        self._check_workspace(encoder_bytes + token_workspace + 64)
+        return size, iterator

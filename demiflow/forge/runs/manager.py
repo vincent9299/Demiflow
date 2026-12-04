@@ -40,7 +40,7 @@ from demiflow.errors import ExecutionConflict
 
 FORMAT = 'demiflow_forge_run_manifest_v5'
 PREVIOUS_FORMAT = 'demiflow_forge_run_manifest_v4'
-LEGACY_EXECUTABLE_FORMAT = 'demiflow_forge_run_manifest_v3'
+HISTORICAL_FORMAT = 'demiflow_forge_run_manifest_v3'
 ACTIVE = {'starting', 'running', 'stopping'}
 TERMINAL = {'succeeded', 'failed', 'cancelled', 'interrupted'}
 _CURRENT_ATTEMPT = object()
@@ -311,8 +311,8 @@ def prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None,
     from functools import partial
     args = dict(params=params, outputs=outputs, new_outputs=new_outputs, limits=limits, inputs=inputs,
                 overrides=overrides, output_prefix=output_prefix, telemetry=telemetry)
-    from demiflow.forge.runs.native_resources import trusted_deployment, capacity_domain, trusted_process_environment
-    args['capacity_domain'] = capacity_domain()
+    from demiflow.forge.runs.native_resources import trusted_deployment, trusted_capacity, trusted_process_environment
+    args.update(trusted_capacity())
     args.update(trusted_process_environment(workspace=root))
     if os.environ.get('DEMIFLOW_TRAINING_DEPLOYMENT'):
         args['training_location'] = os.environ['DEMIFLOW_TRAINING_DEPLOYMENT']
@@ -328,9 +328,13 @@ def prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None,
 
 
 def _fact_actions(report, outputs):
-    # Checkpoint sink commits/results use the save_lance node identity, which
-    # is distinct from its enclosing run_stream action. Reserve both upfront.
-    return list(dict.fromkeys([*report['actions'],*(o['action_id'] for o in outputs.values())]))
+    # Reserve original consumers and report publication slots once. A v3
+    # permission is bound to its actual WriteOp occurrence at native admission.
+    contract = report.get('native_contract') or {}
+    permissions = contract.get('permissions')
+    actions = ([row['action_id'] for row in permissions['actions']]
+               if permissions is not None else report['actions'])
+    return list(dict.fromkeys([*actions,*(o['action_id'] for o in outputs.values())]))
 
 
 _OUTPUT_PREFIX_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}(?:/[A-Za-z0-9_-]{1,64}){0,3}$')
@@ -347,7 +351,7 @@ def _validate_output_prefix(prefix):
 def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None, inputs=None,
              overrides=None, output_prefix=None,
              reserved_run_id=None, prepare_request_id=None, telemetry=True, authority=None, native_deployment=None,
-             capacity_domain=None, environment_names=None, executable_dirs=None, source_modules=None, training_location=None):
+             capacity_domain=None, capacity_scratch_bytes=None, environment_names=None, executable_dirs=None, source_modules=None, training_location=None):
     operation_budget.check()
     if type(telemetry) is not bool:
         raise ForgeError('telemetry must be boolean',code='invalid_request')
@@ -362,7 +366,6 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
     requested_limits = limits
     limits, parameter_path = admit_inputs(root, workspace, entry, params, limits)
     explicit_limits = sorted(set(requested_limits or ()) | set(workspace.get('budgets') or ()))
-    payload_defaults = {'max_row_bytes', 'max_batch_bytes'} - set(explicit_limits)
     if type(new_outputs) is not bool:
         raise ForgeError('new_outputs must be boolean')
     original = ws.read_control(parameter_path) if parameter_path else copy.deepcopy(params)
@@ -417,6 +420,8 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
                 if not isinstance(item, str) or not item or item != item.strip() or len(item) > 128:
                     raise ForgeError('Output metadata requires normalized text of at most 128 characters')
             mode, expected_version = value.get('mode', 'create'), value.get('expected_version')
+            if mode == 'checkpoint':
+                raise ForgeError('Explicit checkpoint output ownership is retired')
             if 'uri' in value and 'location_id' not in value:
                 if new_outputs and mode in {'create', 'checkpoint'}:
                     base_prefix = f'data/{output_prefix}/' if output_prefix else 'data/'
@@ -466,125 +471,25 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
 
     visit(eff_args)
     from demiflow.forge.runs import native_submission
-    native_flow = not output_specs
-    if native_flow:
-        report, output_specs = native_submission.prepare(root, entry, parameters=effective, limits=limits,
-                                                         metadata=metadata, explicit_limits=explicit_limits, source_modules=source_modules,
-                                                         dependencies=dependencies, inspector_op=authority.inspector_operation)
-        ledgers, budgets, credentials = [], {}, set(report['native_contract']['credential_names'])
-        observation_instances = report['observation_instances']
-    else:
-        if not output_specs or len(output_specs) > 32 or set(metadata) - set(output_specs):
-            raise ForgeError('Run requires 1..32 declared outputs with matching metadata')
-        shared = None
-        if dependencies is not None:
-            from demiflow.forge.runtime.env import SharedSources
-            shared = SharedSources(root, source_modules or {}, dependencies=dependencies).binding()
-        report = ws.inspect_flow(root, entry, params=effective, save=True, table_resolver=_table_resolver(),
-                                  shared_sources=shared, dependencies=dependencies)
-        if report.get('status') != 'checked':
-            raise ForgeError('Flow is not checked: ' + json.dumps(report.get('diagnostics', []), ensure_ascii=False)[:4096])
-        if not 1 <= len(report['actions']) <= 32:
-            raise ForgeError('Run action budget exceeded')
-        from demiflow.execution.host.inspection import VERSION as capability_version
-        from demiflow.execution.host.inspection import stream_residency
-        by_id = {node['id']: node for node in report['nodes']}
-        parents = {identity: [] for identity in by_id}
-        for edge in sorted(report['edges'], key=lambda value: value['port']):
-            parents[edge['to']].append(edge['from'])
-        for node in report['nodes']:
-            capability = node.get('capability', {})
-            if capability.get('version') != capability_version or not capability.get('supported') or capability.get('backend') != 'local':
-                raise ForgeError('Run requires current supported local native capabilities')
-            if node['kind'] == 'write_table' and node['parameters']['mode'] not in {'create', 'overwrite'}:
-                raise ForgeError('This action requires create or fixed-baseline overwrite')
-            if node['role'] in {'action', 'bridge'} and capability['driver'] == 'stream':
-                facts = []
-                current = parents[node['id']][0]
-                while by_id[current]['role'] == 'transform' and by_id[current]['kind'] not in {'join', 'union'}:
-                    upstream = by_id[current]
-                    facts.append({**upstream['capability_fact'],
-                                  'native': upstream['analysis'].get('native', {}),
-                                  'arguments': upstream['analysis'].get('stream_arguments', upstream['normalized_parameters']),
-                                  'reserved_bytes': upstream['analysis'].get('reserved_bytes', 0)})
-                    current = parents[current][0]
-                try:
-                    if payload_defaults:
-                        from demiflow.execution.host.control import stream_limits
-                        # Seal the admitted defaults into the original manifest; every
-                        # reader, checked call and physical worker receives these caps.
-                        limits = stream_limits(facts, limits, adjustable_fields=payload_defaults)
-                    else:
-                        stream_residency(facts, limits)
-                except ValueError as exc:
-                    raise ForgeError(str(exc)) from exc
-        for operator in report['operators']:
-            if set(operator['hooks']) - {'astart', 'astop', 'aclose'}:
-                raise ForgeError('Actor resource lifecycle must use the native astart/astop/aclose protocol')
-        ledgers = [r for r in report['binding'].get('resources', {}).values() if r['kind'] == 'ledger']
-        checkpoint_bytes = sum(n['parameters']['max_bytes'] for n in report['nodes'] if n['kind'] == 'open_checkpoint')
-        if sum(r['max_bytes'] for r in ledgers) + checkpoint_bytes > limits['max_evidence_bytes']:
-            raise ForgeError('Persistent evidence reservation exceeds run budget')
-        if sum(n['parameters']['max_index_bytes'] for n in report['nodes'] if n['kind'] == 'save_lance') > limits['max_scratch_bytes']:
-            raise ForgeError('Stream key index reservation exceeds scratch budget')
-        budgets, credentials = {}, set()
-        distributions = {d['name'] for d in platform['environment']['dependencies'] if d['status'] == 'installed'}
-        for node in report['nodes']:
-            missing = set(node['analysis'].get('required_distributions', ())) - distributions
-            if missing:
-                raise ForgeError('Native dependencies are outside the platform snapshot; bind the corresponding extras: ' + ', '.join(sorted(missing)))
-            drain = node['analysis'].get('drain_timeout_s', 0)
-            if drain and limits['cancel_grace_s'] < drain + 2:
-                raise ForgeError('Declared native drain exceeds cancel_grace_s')
-            budget = node['analysis'].get('request_budget')
-            if budget:
-                key = budget.get('path', node['id'])
-                if key in budgets and budgets[key] != budget:
-                    raise ForgeError('Shared durable request ledger has conflicting budgets')
-                budgets[key] = budget if 'path' in budget else {**budget, 'node': node['id']}
-            credentials.update(r['name'] for r in node['analysis'].get('resources', []) if r['kind'] == 'credential' and r['name'])
-        if len(credentials) > 16:
-            raise ForgeError('Credential name budget exceeded')
-        depths = {}
-        for node in report['nodes']:
-            depths[node['id']] = 1 + max((depths[parent] for parent in parents[node['id']]), default=0)
-        if max(depths.values(), default=0) > 128:
-            raise ForgeError('Run native plan depth exceeds 128')
-        from demiflow.execution.host.inspection import execution_instances
-        from demiflow.execution.host.inspection import OBSERVATION_COUNT
-        try:
-            observation_instances = execution_instances(report['nodes'], report['edges'], report['actions'],
-                    maximum=OBSERVATION_COUNT, value_edges=report.get('value_edges', ()))
-        except ValueError as exc:
-            raise ForgeError(str(exc)) from exc
-        actual_outputs = {n['parameters']['uri']: n['id'] for n in report['nodes'] if n['kind'] in {'write_table', 'save_lance'}}
-        if set(actual_outputs) != {o['uri'] for o in output_specs.values()}:
-            raise ForgeError('Every declared output must have one checked write action')
-        for output in output_specs.values():
-            output['action_id'] = actual_outputs[output['uri']]
-            sink = by_id[output['action_id']]
-            if sink['kind'] == 'save_lance' and output['mode'] != 'checkpoint':
-                output.update(publication='native_stage_v3', stage=sink['parameters']['stage'],
-                              schema_identity=sink['normalized_parameters']['schema']['identity'])
-            if output['mode'] == 'checkpoint':
-                sink = by_id[output['action_id']]
-                owners = [n for n in report['nodes'] if n['kind'] == 'open_checkpoint'
-                          and any(o['uri'] == output['uri'] for o in n['normalized_parameters']['outputs'].values())]
-                if sink['kind'] != 'save_lance' or len(owners) != 1:
-                    raise ForgeError('Stage output requires a unique checkpoint-owned sink')
-                output.update(stage=sink['parameters']['stage'], checkpoint_node=owners[0]['id'],
-                              schema_identity=sink['normalized_parameters']['schema']['identity'])
-        if sum(t['row_count'] for t in report['binding']['tables'].values()) > limits['max_input_rows']:
-            raise ForgeError('Input row admission budget exceeded')
+    # Output parameters declare permissions and presentation, not an execution
+    # backend. All new flows are captured by the same ordinary WriteOp compiler.
+    report, output_specs = native_submission.prepare(root, entry, parameters=effective, limits=limits,
+        metadata=metadata, declared_outputs=output_specs, explicit_limits=explicit_limits,
+        source_modules=source_modules, dependencies=dependencies,
+        inspector_op=authority.inspector_operation)
+    ledgers, budgets, credentials = [], {}, set(report['credential_names'])
+    observation_instances = report['observation_instances']
     from demiflow.forge.runs.domain import MANAGEMENT_RESERVE, SEALED_BYTES
     from demiflow.forge.runs import native_resources
     from demiflow.execution.host.control import training_deployment_reference
+    from .sequence_permissions import training_topologies
     training_deployment = None
-    if any(node.get('kind') == 'fit' for node in report['nodes']):
+    if training_topologies(report):
         if not training_location:
             raise ForgeError('Training run requires its project deployment')
         training_deployment = training_deployment_reference(training_location, project_root=root)
     capacity_domain = native_resources.capacity_domain(capacity_domain)
+    capacity_scratch_bytes = native_resources.capacity_scratch_bytes(capacity_scratch_bytes)
     native_execution = native_resources.select(report, native_deployment, workspace=root,
                                                 training_deployment=training_deployment)
     if native_execution and native_execution['resource_root'] != capacity_domain:
@@ -645,14 +550,16 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
                 _copy_checked(source,target/relative,digest,maximum)
             declaration = platform_declaration(platform_root, platform['limits'])
             ws.write_control(target / 'inspection.json', report, create=True)
+            execution = _execution_seal(report)
+            ws.write_control(target / 'execution-seal.json', execution, create=True)
             ws.write_control(target / 'effective-params.json', effective, create=True)
             if change_scope is not None:
                 ws.write_control(target / 'change-baseline.json', ws.scope_baseline(root, workspace), create=True)
             manifest = dict(format=FORMAT, run_id=run_id, root=str(root), entry=entry,
-                runtime_contract='demiflow_forge_runtime_v1', native_submission=native_flow, prepare_request_id=prepare_request_id, telemetry_enabled=telemetry,
+                runtime_contract='demiflow_forge_runtime_v1', native_submission=True, prepare_request_id=prepare_request_id, telemetry_enabled=telemetry,
                 change_scope=change_scope,
                 journal_version=2,
-                created_at=time.time(), report_digest=report['digest'], original_parameters=original,
+                created_at=time.time(), report_digest=report['digest'], execution_digest=execution['digest'], original_parameters=original,
                 parameter_path=str(parameter_path.relative_to(root)) if parameter_path else None,
                 outputs=output_specs, limits=limits, limits_explicit=explicit_limits, workspace=workspace, capacity_domain=capacity_domain, executable_dirs=executable_dirs,
                 observation_instances=observation_instances,
@@ -660,6 +567,8 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
                 object_locations=object_locations(report=report),
                 platform=dict(digest=platform['digests']['snapshot'], origin=str(platform_root),
                     declaration=declaration, environment=platform['environment'], files=platform['platform']['files'], limits=platform['limits']))
+            if capacity_scratch_bytes is not None:
+                manifest['capacity_scratch_bytes'] = capacity_scratch_bytes
             if dependencies is not None:
                 manifest['project_dependencies'] = {
                     'digest': dependencies['digest'],
@@ -682,18 +591,13 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
                 )
                 if current_dependencies is None or current_dependencies['digest'] != dependencies['digest']:
                     raise ForgeError('Project dependencies changed during preparation', code='conflict')
-            if native_flow:
-                native_submission.verify_basis(root, manifest, report)
-            else:
-                verify_run_basis(root, manifest)
-                native_submission.verify_shared_sources(report['binding'])
+            native_submission.verify_basis(root, manifest, report)
             durable_tree(target)
             with authority.guard(root, 'run_submit'):
                 _verify_dependency_commit(root, manifest, authority)
                 run = RunJournal(target)
                 run.initialize(manifest, attempts=True)
                 run = RunJournal(target, attempt=1)
-                run.reserve_nodes([(item['action_id'], item['node_id'], item['occurrence']) for item in observation_instances])
                 run.reserve_actions(_fact_actions(report,output_specs))
                 run.transition({None}, 'prepared', prepared_at=time.time())
                 run.record_usage(elapsed_ms=0, output_bytes=0, complete=True)
@@ -718,7 +622,7 @@ def _load(root, run_id, *, detail='full', action_ids=None, attempt=None, deadlin
     except RunReadError as exc:
         raise ForgeError(str(exc), code=exc.code or 'operation_rejected') from exc
     m = value['manifest']
-    if not m or m.get('format') not in {FORMAT, PREVIOUS_FORMAT, LEGACY_EXECUTABLE_FORMAT, 'demiflow_forge_run_manifest_v1', 'demiflow_forge_run_manifest_v2'} or m.get('run_id') != run_id or m.get('root') != str(Path(root).absolute()):
+    if not m or m.get('format') not in {FORMAT, PREVIOUS_FORMAT, HISTORICAL_FORMAT, 'demiflow_forge_run_manifest_v1', 'demiflow_forge_run_manifest_v2'} or m.get('run_id') != run_id or m.get('root') != str(Path(root).absolute()):
         raise ForgeError('Invalid or relocated run manifest')
     if content_digest({k: v for k, v in m.items() if k != 'digest'}) != m['digest']:
         raise ForgeError('Run manifest digest differs')
@@ -729,6 +633,44 @@ def _report(target, manifest):
     value = ws.read_control(target / 'inspection.json', 8 * 1024**2)
     if value.get('digest') != manifest['report_digest'] or content_digest({k: v for k, v in value.items() if k != 'digest'}) != value['digest']:
         raise ForgeError('Run inspection digest differs')
+    return value
+
+
+def _execution_seal(report):
+    """Freeze only original execution evidence, separately from presentation.
+
+    Keep the original report identity used by publication receipts. The new
+    digest authenticates the same permissions and source binding; it neither
+    compiles another graph nor grants anything absent from the checked seal.
+    """
+    if report.get('format') != 'demiflow_forge_native_inspection_v1':
+        raise ForgeError('Historical execution records are read-only; prepare a new native run', code='conflict')
+    value = dict(format='demiflow_forge_execution_seal_v1', report_digest=report['digest'],
+                 **{key: copy.deepcopy(report[key]) for key in ('binding', 'native_contract', 'actions')})
+    value['digest'] = content_digest(value)
+    bounded_json(value, 8 * 1024**2)
+    return value
+
+
+def _execution_facts(target, manifest):
+    """Read required immutable facts without opening optional inspection data."""
+    if 'execution_digest' not in manifest:
+        # Historical runs may have only the original combined seal. Read it
+        # unchanged when intact; never rebuild missing permissions from current
+        # source, a newly compiled graph or display metadata.
+        try:
+            return _execution_seal(_report(target, manifest))
+        except (ForgeError, OSError, KeyError, TypeError, ValueError) as exc:
+            raise ForgeError('Original execution evidence is unavailable; confirmed outputs remain readable. '
+                             'Start a new run to continue computing.', code='conflict') from exc
+    value = ws.read_control(target / 'execution-seal.json', 8 * 1024**2)
+    if (type(value) is not dict
+            or set(value) != {'format', 'report_digest', 'binding', 'native_contract', 'actions', 'digest'}
+            or value['format'] != 'demiflow_forge_execution_seal_v1'
+            or value['report_digest'] != manifest['report_digest']
+            or value['digest'] != manifest['execution_digest']
+            or content_digest({key: item for key, item in value.items() if key != 'digest'}) != value['digest']):
+        raise ForgeError('Run execution seal digest or identity differs', code='conflict')
     return value
 
 
@@ -753,6 +695,7 @@ def show(root, run_id, *, include_report=False, attempt=None, compact=False):
 
 def _describe(run_id, value):
     m, state = value['manifest'], value['state']
+    actions = {key: dict(facts) for key, facts in value['actions'].items()}
     outputs = []
     for name, spec in m['outputs'].items():
         facts = value['output_projections'][spec['action_id']]
@@ -760,6 +703,23 @@ def _describe(run_id, value):
         if status == 'unknown' and state['status'] in ACTIVE and not facts['failed']:
             status = 'writing'
         result = facts['result']
+        if spec.get('publication') in {'graph_write_v1', 'graph_write_permission_v1'} and (result is None
+                or facts['retained_from_attempt'] is not None and state['status'] in ACTIVE):
+            verified = _verified_output(directory(m['root'], run_id), m, spec,
+                attempt=state.get('attempt'), deadline=operation_budget.current_deadline())
+            if verified is not None:
+                result = _graph_result(spec, verified)
+                status = 'committed'
+            else:
+                from demiflow.execution.host.inspection import verify_graph_write_no_effect
+                if verify_graph_write_no_effect(directory(m['root'], run_id), spec,
+                        report_digest=m['report_digest'], attempt=state.get('attempt'),
+                        deadline=operation_budget.current_deadline(), metadata_reader=_output_metadata):
+                    status = 'no_effect'
+        if spec.get('publication') in {'graph_write_v1', 'graph_write_permission_v1'} and result is not None:
+            # The same original verified ACK supplies both views. A stopped
+            # attempt must not change when resume later registers this pointer.
+            actions.setdefault(spec['action_id'], {})['result'] = result
         outputs.append(dict(name=name, **spec, status=status,
             receipt=facts.get('receipt'), commit=facts.get('commit'),
             retained_from_attempt=facts['retained_from_attempt'], result=result,
@@ -767,10 +727,12 @@ def _describe(run_id, value):
     result = dict(run_id=run_id, digest=m['digest'], status=state['status'], state=state,
         attempt=state.get('attempt'),
         entry=m['entry'], created_at=m['created_at'], parameter_path=m['parameter_path'],
-        outputs=outputs, actions=value['actions'], limits=m['limits'], report_digest=m['report_digest'])
+        outputs=outputs, actions=actions, limits=m['limits'], report_digest=m['report_digest'])
     result['observations'] = [dict(item, run_id=run_id,
                                   completeness='incomplete' if state['status'] in TERMINAL and item['state'] in {'pending', 'running'} else 'recorded')
                               for item in value.get('observations', [])]
+    if 'observation_diagnostics' in value:
+        result['observation_diagnostics'] = value['observation_diagnostics']
     if state['status'] in ACTIVE:
         result['supervisor_alive'] = process_matches(state.get('supervisor'))
     return result
@@ -816,12 +778,25 @@ def process_matches(identity):
     return bool(identity and process_identity(identity['pid']) == identity)
 
 
+def _require_native_execution(manifest, report):
+    """Execution admission is distinct from the original read-only history path."""
+    if (manifest.get('format') != FORMAT or manifest.get('native_submission') is not True
+            or manifest.get('runtime_contract') != 'demiflow_forge_runtime_v1'
+            or report.get('format') != 'demiflow_forge_execution_seal_v1'):
+        raise ForgeError('Historical execution records are read-only; prepare a new native run', code='conflict')
+    from demiflow.execution.host.inspection import validate_native_submission
+    try:
+        validate_native_submission(report.get('native_contract'), limits=manifest['limits'])
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ForgeError('Native submission seal is invalid: ' + str(exc), code='conflict') from exc
+
+
 def verify_seal(target, manifest, *, environment=True):
-    report = _report(target, manifest)
-    from demiflow.forge.runs.native_resources import verify
+    report = _execution_facts(target, manifest)
+    from demiflow.forge.runs.native_resources import verify, validate_capacity
+    validate_capacity(manifest)
     verify(target, manifest.get('native_execution'))
-    if manifest.get('format') not in {FORMAT, PREVIOUS_FORMAT, LEGACY_EXECUTABLE_FORMAT} or report.get('format') not in {'demiflow_forge_flow_inspection_v3', 'demiflow_forge_native_inspection_v1'}:
-        raise ForgeError('Historical execution records are read-only; prepare a newly inspected run')
+    _require_native_execution(manifest, report)
     if manifest['format'] in {FORMAT, PREVIOUS_FORMAT}:
         if 'change_scope' not in manifest:
             raise ForgeError('Run has no change scope binding')
@@ -906,8 +881,7 @@ def start(root, run_id, *, expected, expected_attempt=_CURRENT_ATTEMPT, authorit
         other = _lease_owner(root, lease)
         if other is not None and other != run_id and _load(root, other, detail='identity')[1]['state']['status'] in ACTIVE:
             raise ForgeError('Another run is active or needs explicit reconciliation')
-        if value['manifest']['format'] != FORMAT:
-            raise ForgeError('Older prepared seals have no managed runtime contract; prepare a new run')
+        _require_native_execution(value['manifest'], _execution_facts(target, value['manifest']))
         attempt = value['state'].get('attempt')
         run = RunJournal(target, attempt=attempt)
         from demiflow.forge import index
@@ -1129,14 +1103,8 @@ def _check_basis(root, target, m, *, phase='preflight', authority=None):
             actual_cmp = actual_env
         if actual_cmp != expected_env:
             raise ForgeError('Sealed project Python environment changed', code='conflict')
-    if m.get('native_submission'):
-        from demiflow.forge.runs.native_submission import verify_basis
-        verify_basis(root, m, _report(target, m), sealed_packages=historical_modules)
-    else:
-        verify_run_basis(root, m)
-        if dependencies is not None:
-            from demiflow.forge.runs.native_submission import verify_shared_sources
-            verify_shared_sources(_report(target, m)['binding'], sealed_packages=historical_modules)
+    from demiflow.forge.runs.native_submission import verify_basis
+    verify_basis(root, m, _execution_facts(target, m), sealed_packages=historical_modules)
 
 
 def _output_metadata(uri, version):
@@ -1148,6 +1116,11 @@ def _output_metadata(uri, version):
 def _verified_output(target, manifest, output, *, attempt, recover=False,
                      require_current_head=False, deadline=None):
     from demiflow.execution.host.inspection import verify_write_receipt, verify_published_output
+    if output.get('publication') in {'graph_write_v1', 'graph_write_permission_v1'}:
+        from demiflow.execution.host.inspection import verify_graph_write_output
+        return verify_graph_write_output(target, output, report_digest=manifest['report_digest'],
+            attempt=attempt, recover=recover, require_current_head=require_current_head,
+            deadline=deadline, metadata_reader=_output_metadata)
     options = dict(expected_uri=output['uri'], attempt=attempt, recover=recover,
                    require_current_head=require_current_head, deadline=deadline,
                    metadata_reader=_output_metadata)
@@ -1156,7 +1129,7 @@ def _verified_output(target, manifest, output, *, attempt, recover=False,
             expected_schema_identity=output['schema_identity'],
             expected_checkpoint_node=output.get('checkpoint_node'),
             publication=output.get('publication'), report_digest=manifest['report_digest'],
-            parents=list(_report(target, manifest)['actions']) if recover else None, **options)
+            parents=list(_execution_facts(target, manifest)['actions']) if recover else None, **options)
     return verify_write_receipt(target, output['action_id'], **options)
 
 
@@ -1171,6 +1144,14 @@ def validate_output_targets(value, *, deadline=None):
     for output in details['outputs']:
         operation_budget.check(deadline)
         ws.no_symlinks(Path(output['uri']))
+        if output.get('publication') in {'graph_write_v1', 'graph_write_permission_v1'}:
+            from demiflow.execution.host.inspection import admit_graph_write_target, prepare_write_target
+            if not admit_graph_write_target(target, output, report_digest=manifest['report_digest'],
+                    attempt=value['state'].get('attempt'), deadline=deadline, metadata_reader=_output_metadata):
+                grant = _execution_facts(target, manifest)['binding']['targets'][output['uri']]
+                if prepare_write_target(grant['output']) != grant:
+                    raise ForgeError('Write target changed since host preparation')
+            continue
         if output.get('publication') == 'native_stage_v3':
             from .native_stages import admit_prepared
             owned = admit_prepared(target, RunJournal(target), manifest, output)
@@ -1213,7 +1194,9 @@ def resume(root, run_id, *, expected, expected_attempt, authority=None):
     # Original-contract admission with a concrete reason before any business start.
     # History is read-only: this never rewrites source nor creates a replacement
     # successful run; per-action compatibility is enforced by the recovery path.
-    binding = RunJournal(directory(root, run_id)).recovery_identity()
+    target, value = _load(root, run_id)
+    _require_native_execution(value['manifest'], _execution_facts(target, value['manifest']))
+    binding = RunJournal(target).recovery_identity()
     if binding is None:
         raise ForgeError('该运行没有统一恢复契约，不能恢复历史；请新建运行。', code='conflict')
     RunContext.validate_recovery_identity(binding)
@@ -1237,8 +1220,7 @@ def _resume(root, run_id, *, expected, expected_attempt, authority=None):
             raise ForgeError('Run binding or execution attempt changed', code='conflict')
         if state['status'] not in {'cancelled', 'interrupted'} and not (state['status'] == 'failed' and state.get('recoverable') is True):
             raise ForgeError('Only stopped interruptions or identified technical failures can resume')
-        if manifest['format'] != FORMAT:
-            raise ForgeError('Older seals cannot acquire the managed runtime contract; prepare a new run')
+        _require_native_execution(manifest, _execution_facts(target, manifest))
         if not execution_stopped(target, state):
             raise ForgeError('Owned execution unit has not stopped')
         if any(process_matches(state.get(name)) for name in ('supervisor', 'worker')):
@@ -1249,7 +1231,7 @@ def _resume(root, run_id, *, expected, expected_attempt, authority=None):
             raise ForgeError('Explicitly reconcile pending cleanup before resuming', code='conflict')
         remaining_limits(manifest['limits'], state)
         from demiflow.execution.host.inspection import action_recovery_facts
-        for action_id in _fact_actions(_report(target, manifest), manifest['outputs']):
+        for action_id in _fact_actions(_execution_facts(target, manifest), manifest['outputs']):
             facts = action_recovery_facts(target, action_id, attempt=expected_attempt,
                                           deadline=operation_budget.current_deadline())
             if facts['recovery_restricted']:
@@ -1287,13 +1269,11 @@ def _resume(root, run_id, *, expected, expected_attempt, authority=None):
             marker = index.begin(root, 'run', run_id)
             interrupted = False
             try:
-                report = _report(target, manifest)
+                report = _execution_facts(target, manifest)
                 operation_budget.check(deadline)
                 with authority.guard(root, 'run_submit'):
                     control.begin_attempt(expected_attempt=expected_attempt,
                         expected_revision=value['state']['revision'],
-                        nodes=[(item['action_id'], item['node_id'], item['occurrence'])
-                               for item in manifest['observation_instances']],
                         actions=_fact_actions(report, manifest['outputs']))
             except BaseException as exc:
                 interrupted = not isinstance(exc, Exception)
@@ -1401,6 +1381,8 @@ def result_table(root, run_id, name, *, attempt=None):
     item = next((o for o in _describe(run_id, value)['outputs'] if o['name'] == name), None)
     if item is None or item['result'] is None:
         raise ForgeError('This output has no verified fixed table reference')
+    if item['result']['ref'].get('format') == 'demiflow.file_result.v1':
+        raise ForgeError('This output is a verified file, not a Lance table')
     from demiflow.lance.refs import DatasetRef
     ref = DatasetRef.from_dict(item['result']['ref'])
     verified = _verified_output(target, value['manifest'], item,
@@ -1433,6 +1415,13 @@ def run_artifacts(root, run_id, *, attempt=None):
     for item in described['outputs']:
         if item.get('status') != 'committed' or item.get('result') is None:
             continue
+        if item['result']['ref'].get('format') == 'demiflow.file_result.v1':
+            verified = _verified_output(target, value['manifest'], item, attempt=selected_attempt,
+                deadline=operation_budget.current_deadline())
+            if verified is None or verified['reference'] != item['result']['ref']:
+                raise ForgeError('File output differs from its verified native publication')
+            outputs[item['name']] = dict(verified['reference'])
+            continue
         _, ref, uri = result_table(root, run_id, item['name'], attempt=selected_attempt)
         outputs[item['name']] = {
             'uri': str(uri),
@@ -1464,6 +1453,17 @@ def run_artifacts(root, run_id, *, attempt=None):
     }
 
 
+def _graph_result(output, verified):
+    if verified['kind'] == 'file':
+        ref = verified['reference']
+    else:
+        from demiflow.lance.refs import DatasetRef
+        ref = DatasetRef(output['dataset_id'], output['relative_uri'], verified['version'],
+            output['schema_name'], output['schema_version'], verified['schema_hash'],
+            verified['row_count'], store_id=output['location_id']).to_dict()
+    return dict(ref=ref, location_id=output['location_id'], write_fact=verified['write_fact'])
+
+
 def register_results(root, run_id, *, recover=False, attempt=None, maintenance_deadline=None):
     from demiflow.lance.refs import DatasetRef
     from demiflow.execution.host.inspection import action_recovery_facts
@@ -1479,6 +1479,15 @@ def register_results(root, run_id, *, recover=False, attempt=None, maintenance_d
     for name, output in value['manifest']['outputs'].items():
         projection = value['output_projections'][output['action_id']]
         evidence = projection['evidence']
+        if output.get('publication') in {'graph_write_v1', 'graph_write_permission_v1'}:
+            try:
+                verified = _verified_output(target, value['manifest'], output,
+                    attempt=selected, recover=recover, deadline=deadline)
+                if verified is not None:
+                    run.action_event(output['action_id'], 'result', _graph_result(output, verified))
+            except Exception as exc:
+                errors.append(name + ': ' + str(exc)[:512])
+            continue
         if projection['result'] and (output.get('mode') != 'checkpoint'
                 and output.get('publication') != 'native_stage_v3' or evidence is not None
                 and projection['result_ref']['lance_version'] == evidence['version']):
@@ -1620,7 +1629,7 @@ def compare(root, left, right):
 
 def source(root, run_id, path):
     target, value = _load(root, run_id,detail='identity')
-    report = _report(target, value['manifest'])
+    report = _execution_facts(target, value['manifest'])
     expected = report['binding']['sources'].get(path)
     if expected is None:
         resource = report['binding'].get('resources', {}).get(path, {})
@@ -1766,19 +1775,6 @@ def rebuild_index(root, *, max_entries=None, timeout_s=300):
         finally:
             run_entries.close()
             report_entries.close()
-
-
-def verify_run_basis(root, manifest):
-    from demiflow.forge import audit
-    root, project, _ = ws.load_workspace(root)
-    if manifest['format'] == 'demiflow_forge_run_manifest_v3' and project['format'] == ws.FORMAT_V3:
-        raise ForgeError('Workspace audit contract changed; prepare a new run', code='conflict')
-    audit.require_scope(ws.check_change_scope(root), expected_scope=manifest.get('change_scope'))
-    report = ws.report_status(root, manifest['report_digest'], table_resolver=_table_resolver(), platform_check=False)
-    if report['status'] != 'checked' or not report['verification']['complete']:
-        raise ForgeError('Prepared basis is stale: ' + ', '.join(report.get('changes', [])), code='conflict')
-    if manifest['parameter_path'] and ws.read_control(ws.relative_path(root, manifest['parameter_path'])) != manifest['original_parameters']:
-        raise ForgeError('Prepared parameters changed', code='conflict')
 
 
 def run_change_hints(root, index_info):

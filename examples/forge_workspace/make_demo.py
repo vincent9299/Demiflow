@@ -5,6 +5,7 @@ Run with the same installed environment as the Forge CLI:
 """
 
 from demiflow.forge.project import initialize_project
+from demiflow.forge.platform import SDK_MODULES
 from pathlib import Path
 import json
 import shutil
@@ -19,7 +20,8 @@ def create(root):
     from demiflow.workbench import project_operations as project_ops
 
     root = Path(root).absolute()
-    initialize_project(root, name="question-experiments")
+    initialize_project(root, name="question-experiments",
+                       modules=tuple(dict.fromkeys((*SDK_MODULES, "demiflow.lance"))))
     for directory in ('flows', 'operators', 'tables', 'data'):
         (root / directory).mkdir()
     _, control = workspace.load_workspace_control(root)

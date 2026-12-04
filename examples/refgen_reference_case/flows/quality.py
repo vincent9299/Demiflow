@@ -1,4 +1,5 @@
 """独立质量审核；复用相同算子与 Prompt，不调用另一条流程。"""
+from demiflow.collect import FetchPolicy, LocalSource
 from pathlib import Path
 import pyarrow as pa
 from demiflow import data
@@ -21,10 +22,11 @@ def run(*, sources: dict, object_root: str, output_root: str, max_images: int = 
     models = runtime['models']
     name, pack = prompt_configuration('quality', models)
     images = data.read_lance(**sources['images'], columns=['image_id', 'image'], batch_size=1)
-    reviewed = (images.read_object(reference='image', output='pixels', root=str(objects), max_bytes=65536,
-                                   error_output='read_error', label='读取待审核图片')
+    reviewed = (images.map_fetch(request='image', output='__local_fetch', policy=FetchPolicy(local=LocalSource(str(objects))),
+            layout='bytes', concurrency=1, max_bytes=65536, label='读取待审核图片')
+        .map(op.fetched_body, fn_kwargs={'output': 'pixels', 'error_output': 'read_error'})
         .map(op.quality_input, label='准备质量审核输入')
-        .map_prompt_async(name, config=pack, inputs={'payload':'payload', 'images':'images'},
+        .map_prompt(name, config=pack, inputs={'payload':'payload', 'images':'images'},
             output='quality_answer', call_output='quality_call', error_output='quality_error', when=op.has_images,
             max_requests=max_images, concurrency=1, queue_depth=1,
             options={'trust_env':False, 'timeout_s':15, 'max_request_bytes':524288,

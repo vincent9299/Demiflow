@@ -1,4 +1,5 @@
-"""Ordinary callback tasks are logical batches, independent of physical placement."""
+"""Stage-owned public maps and explicit compiled task boundaries stay distinct."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import time
 
 import pytest
@@ -6,6 +7,22 @@ import pytest
 from demiflow import data
 from demiflow.execution.pipeline.run_context import RunContext
 from _worker_event_fixtures import emit, events
+
+
+def task_map(dataset, callback, **options):
+    """Declare the existing serial task kernel, without public map's stage policy."""
+    from demiflow.data.dataset import Dataset
+    from demiflow.data.plan import CallableSpec, MapOp
+    operation = MapOp(CallableSpec.create(callback, **options))
+    return Dataset(dataset._source, dataset._plan.append(operation), dataset._executor, dataset._stages)
+
+
+def checkpoint_ref(kernel, services):
+    """The component fixture performs the Worker's bytes-to-artifact handoff."""
+    from demiflow.execution.kernels.operator import IMAGE_MEDIA_TYPE
+    raw = kernel.snapshot()
+    assert type(raw) is bytes
+    return services.store.put((raw,), max_bytes=services.bounds.max_state_bytes, media_type=IMAGE_MEDIA_TYPE)
 
 
 class Number:
@@ -35,15 +52,23 @@ def closure(path=None):
 
 
 @pytest.mark.parametrize('form', ['class', 'closure', 'method'])
-def test_public_task_batch_rebuilds_every_callable_shape(tmp_path, form):
+@pytest.mark.parametrize('scope', ['stage', 'task'])
+def test_public_stage_and_explicit_task_have_distinct_state_boundaries(tmp_path, form, scope):
     path = str(tmp_path / 'calls')
     callback = {'class': Number, 'closure': closure(path), 'method': Number(path).__call__}[form]
     # Initial driver instance construction is not a worker invocation.
     before = len(events(path))
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(workers=2, batch_rows=3):
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(workers=2, batch_rows=3):
         options = {'fn_constructor_args': [path]} if form == 'class' else {}
-        actual = data.from_items([{'i': i} for i in range(7)]).map(callback, **options).take_all()
-        assert [row['within_task'] for row in actual] == [1, 2, 3, 1, 2, 3, 1]
+        source = data.from_items([{'i': i} for i in range(7)])
+        mapped = source.map(callback, **options) if scope == 'stage' else task_map(source, callback, **options)
+        actual = mapped.take_all(max_rows=1_000_000, max_bytes=1024**3)
+        expected = list(range(1, 8)) if scope == 'stage' else [1, 2, 3, 1, 2, 3, 1]
+        assert [row['within_task'] for row in actual] == expected
+        from demiflow.execution.seal.sealed_plans import load_execution_plan
+        graph = load_execution_plan(run.ref.directory, 'action-1')['graph']
+        policy = next(node.kernel.configuration for node in graph.nodes if node.kernel.kind == 'MapOp')
+        assert (policy.get('task_batch_rows') == 3) if scope == 'task' else 'task_batch_rows' not in policy
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     observed = events(path)[before:]
     assert [item['row'] for item in observed if item['event'] == 'call'] == list(range(7))
@@ -60,30 +85,48 @@ def test_public_task_batch_rebuilds_every_callable_shape(tmp_path, form):
                 assert active
                 owners[item['pid']] = False
             else:
-                assert active and item['count'] == item['row'] % 3 + 1
+                assert active and item['count'] == expected[item['row']]
         assert not any(owners.values())
         assert sum(item['event'] == 'construct' for item in observed) == sum(
-            item['event'] == 'close' for item in observed) >= 3
+            item['event'] == 'close' for item in observed) >= (3 if scope == 'task' else 1)
     if form == 'method':
         assert callback.__self__.count == 0
 
 
 @pytest.mark.parametrize('scope', ['stage', 'worker'])
 def test_explicit_streaming_scope_does_not_become_task_scope(scope):
-    with data.local_execution(batch_rows=3):
+    with _local_execution(batch_rows=3):
         result = data.from_items([{'i': i} for i in range(7)]).map(Number,
-            execution='thread', callable_scope=scope, concurrency=1).take_all()
+            execution='thread', callable_scope=scope, concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [row['within_task'] for row in result] == list(range(1, 8))
 
 
 @pytest.mark.parametrize('form', ['class', 'closure', 'method'])
 @pytest.mark.parametrize('prefix', [2, 3])
-def test_original_kernel_image_restores_partial_task_or_next_boundary(form, prefix):
+def test_original_kernel_image_restores_partial_task_or_next_boundary(monkeypatch, form, prefix):
     # A store-boundary component test: real DTO/kernel/state codec, no fake
     # worker/journal claim. The public driver recovery is tested separately.
     from test_runtime_v3_k import services, spec, program, InputPort, rec, rows_of
     from demiflow.data.plan import CallableSpec
     from demiflow.execution.kernels.operator import OperatorKernel
+    from demiflow.execution.kernels import operator
+    from demiflow.execution.operator_bindings import work
+    from demiflow.execution.contracts import state_codec
+    lifecycle, ordinals = [], []
+    original_resolve, original_start = operator._resolve_instance, operator._run_astart
+    original_bind = work.bind_invocation
+    def resolve(*args, **kwargs):
+        lifecycle.append('construct')
+        return original_resolve(*args, **kwargs)
+    def start(instance):
+        lifecycle.append('start')
+        return original_start(instance)
+    def bind(*args, **kwargs):
+        ordinals.append(kwargs['ordinal'])
+        return original_bind(*args, **kwargs)
+    monkeypatch.setattr(operator, '_resolve_instance', resolve)
+    monkeypatch.setattr(operator, '_run_astart', start)
+    monkeypatch.setattr(work, 'bind_invocation', bind)
     callback = {'class': Number, 'closure': closure(), 'method': Number().__call__}[form]
     svc = services(programs={'fn': program(CallableSpec.create(callback))})
     policy = spec('MapOp', {'program': 'fn', 'task_batch_rows': 3},
@@ -93,17 +136,60 @@ def test_original_kernel_image_restores_partial_task_or_next_boundary(form, pref
     result = []
     for i in range(prefix):
         result.extend(rows_of(first.push('input', rec({'i': i}, sequence=i))))
-    image = first.snapshot()
+    image = checkpoint_ref(first, svc)
     first.close()
+    lifecycle.clear()
     second = OperatorKernel(policy, services=svc, partition_id='p0')
     second.restore(image)
     second.start()
     if prefix == 3:
         assert second._instance is None
+        assert lifecycle == []
+        # A second cut before new input must preserve the original invocation
+        # cursor without constructing the already completed task's owner.
+        image = checkpoint_ref(second, svc)
+        state = state_codec.loads(b''.join(svc.store.read(image, max_bytes=image.size_bytes)),
+                                  max_bytes=svc.bounds.max_state_bytes)
+        assert state['state'] is None and state['call_ordinal'] == prefix
+        second.close()
+        second = OperatorKernel(policy, services=svc, partition_id='p0')
+        second.restore(image)
+        second.start()
+        assert second._instance is None and lifecycle == []
+    else:
+        assert lifecycle == ['construct', 'start']
     for i in range(prefix, 7):
         result.extend(rows_of(second.push('input', rec({'i': i}, sequence=i))))
     second.close()
     assert [row['within_task'] for row in result] == [1, 2, 3, 1, 2, 3, 1]
+    assert ordinals == list(range(7))
+
+
+@pytest.mark.parametrize('cursor', [-1, True, '3'])
+def test_completed_task_validates_original_cursor_without_constructing_owner(monkeypatch, cursor):
+    from test_runtime_v3_k import services, spec, program, InputPort, rec
+    from demiflow.data.plan import CallableSpec
+    from demiflow.execution.kernels.operator import OperatorKernel, IMAGE_MEDIA_TYPE
+    from demiflow.execution.contracts import state_codec
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    svc = services(programs={'fn': program(CallableSpec.create(Number))})
+    policy = spec('MapOp', {'program': 'fn', 'task_batch_rows': 3},
+                  inputs=[InputPort('input', 'incremental')], state='adapter')
+    first = OperatorKernel(policy, services=svc, partition_id='p0')
+    first.start()
+    for i in range(3):
+        list(first.push('input', rec({'i': i}, sequence=i)))
+    image = state_codec.loads(first.snapshot(), max_bytes=svc.bounds.max_state_bytes)
+    first.close()
+    image['call_ordinal'] = cursor
+    raw = state_codec.dumps(image, max_bytes=svc.bounds.max_state_bytes)
+    ref = svc.store.put((raw,), max_bytes=svc.bounds.max_state_bytes, media_type=IMAGE_MEDIA_TYPE)
+    second = OperatorKernel(policy, services=svc, partition_id='p0')
+    monkeypatch.setattr(second, '_create_instance', lambda *a, **k: pytest.fail('invalid cursor constructed owner'))
+    with pytest.raises(DataflowError, match='invocation cursor'):
+        second.restore(ref)
+        second.start()
+    second.close()
 
 
 def test_task_state_rejects_aliases_mutable_globals_and_invalid_frontier():
@@ -127,7 +213,7 @@ def test_task_state_rejects_aliases_mutable_globals_and_invalid_frontier():
         inputs=[InputPort('input', 'incremental')], state='auto_json')
     before = OperatorKernel(policy, services=svc, partition_id='p0')
     before.start()
-    ref = before.snapshot()
+    ref = checkpoint_ref(before, svc)
     raw = b''.join(svc.store.read(ref, max_bytes=ref.size_bytes))
     image = state_codec.loads(raw, max_bytes=svc.bounds.max_state_bytes)
     before.close()
@@ -141,16 +227,16 @@ def test_task_state_rejects_aliases_mutable_globals_and_invalid_frontier():
 
 
 def test_filtered_and_expanded_chains_keep_original_task_boundaries():
-    with data.local_execution(batch_rows=3):
+    with _local_execution(batch_rows=3):
         source = data.from_items([{'i': i} for i in range(7)])
-        filtered = source.filter(lambda row: row['i'] % 2 == 0).select_columns(['i']).map(Number)
-        assert [row['within_task'] for row in filtered.take_all()] == [1, 2, 1, 1]
-        expanded = source.flat_map(lambda row: [row, row]).rename_columns({'i': 'value'}).map(
-            lambda row: {'i': row['value']}).map(Number)
-        assert [row['within_task'] for row in expanded.take_all()] == [1,2,3,4,5,6,1,2,3,4,5,6,1,2]
+        filtered = task_map(source.filter(lambda row: row['i'] % 2 == 0).select_columns(['i']), Number)
+        assert [row['within_task'] for row in filtered.take_all(max_rows=1_000_000, max_bytes=1024**3)] == [1, 2, 1, 1]
+        expanded = task_map(task_map(source.flat_map(lambda row: [row, row]).rename_columns({'i': 'value'}),
+            lambda row: {'i': row['value']}), Number)
+        assert [row['within_task'] for row in expanded.take_all(max_rows=1_000_000, max_bytes=1024**3)] == [1,2,3,4,5,6,1,2,3,4,5,6,1,2]
         # Limit deliberately ends the old task group and creates a new batch.
-        limited = source.filter(lambda row: row['i'] % 2 == 0).limit(4).map(Number)
-        assert [row['within_task'] for row in limited.take_all()] == [1, 2, 3, 1]
+        limited = task_map(source.filter(lambda row: row['i'] % 2 == 0).limit(4), Number)
+        assert [row['within_task'] for row in limited.take_all(max_rows=1_000_000, max_bytes=1024**3)] == [1, 2, 3, 1]
 
 
 @pytest.mark.parametrize('form', ['class', 'closure'])
@@ -176,7 +262,7 @@ def test_actual_driver_resume_preserves_partial_task_and_committed_prefix(tmp_pa
         callback = SlowNumber
         options = {'fn_constructor_args': [path]}
     def build():
-        return data.from_items([{'i': i} for i in range(23)]).map(callback, **options)
+        return task_map(data.from_items([{'i': i} for i in range(23)]), callback, **options)
     original = DataflowCheckpointCoordinator.commit
     cut = {}
     def interrupt(coordinator, cut_id, *, sinks, **forwarded):
@@ -198,9 +284,9 @@ def test_actual_driver_resume_preserves_partial_task_and_committed_prefix(tmp_pa
         patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupt)
         with pytest.raises(Interrupted, match='native ACK'):
             with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 1,
-                    'checkpoint_interval_ms': 1, 'checkpoint_unconfirmed_rows': 2}) as run, data.local_execution(workers=4, batch_rows=5):
+                    'checkpoint_interval_ms': 1, 'checkpoint_unconfirmed_rows': 2}) as run, _local_execution(workers=4, batch_rows=5):
                 ref = run.ref
-                build().take_all()
+                build().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert 0 < cut['frontier'] < 23
     before = events(path)
     committed_calls = [event for event in before if event['event'] == 'call' and event['row'] < cut['frontier']]
@@ -211,18 +297,18 @@ def test_actual_driver_resume_preserves_partial_task_and_committed_prefix(tmp_pa
     commits_before = journal.execution_commits('action-1')
     started = time.monotonic()
     with pytest.raises(DataflowError, match='ready cohort exceeds admitted host or resident capacity') as rejected:
-        with RunContext.resume(ref), data.local_execution(workers=2, batch_rows=999):
+        with RunContext.resume(ref), _local_execution(workers=2, batch_rows=999):
             # This seal has a 3-worker memory cohort. A tighter live envelope
             # cannot silently replace its exchanges or start a partial cohort.
-            build().take_all()
+            build().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rejected.value.code == 'RESOURCE_INFEASIBLE'
     assert time.monotonic() - started < 30
     assert events(path) == before
     assert journal.execution_commits('action-1') == commits_before
-    with RunContext.resume(ref) as resumed, data.local_execution(workers=4, batch_rows=999):
+    with RunContext.resume(ref) as resumed, _local_execution(workers=4, batch_rows=999):
         # Feasible resources still use the original sealed batch size, never
         # today's executor default or a replay of the committed task prefix.
-        rows = build().take_all()
+        rows = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['within_task'] for row in rows] == [i % 5 + 1 for i in range(23)]
         assert any(fact['commit_id'] == cut['commit'] for fact in resumed.journal.execution_commits('action-1'))
     after = [event for event in events(path) if event['event'] == 'call' and event['row'] < cut['frontier']]
@@ -330,7 +416,7 @@ def test_private_task_reopens_original_whole_function_image(monkeypatch):
         # Exercise the original writer's image shape through the real reader.
         monkeypatch.setattr(first, '_snapshot_state', lambda instance=None: snapshot_function(
             first._state_owner(instance), max_bytes=svc.bounds.max_state_bytes))
-        ref = first.snapshot()
+        ref = checkpoint_ref(first, svc)
     finally:
         first.close()
     second = OperatorKernel(policy, services=svc, partition_id='p0')
@@ -355,7 +441,7 @@ def test_task_checkpoint_reports_measured_bytes_and_owner():
     try:
         kernel.start()
         list(kernel.push('input', rec({'i': 0})))
-        valid = kernel.snapshot()
+        valid = checkpoint_ref(kernel, svc)
         limit = valid.size_bytes - 1
         svc.bounds = replace(svc.bounds, max_state_bytes=limit)
         for operation in (kernel.snapshot, lambda: kernel.restore(valid)):
@@ -396,7 +482,7 @@ def test_adaptive_task_checkpoint_restores_real_state_with_small_worker_grant(fo
     first = OperatorKernel(policy, services=svc, partition_id='p0')
     first.start()
     assert rows_of(first.push('input', rec({'i': 0})))[0]['count'] == 1
-    image = first.snapshot()
+    image = checkpoint_ref(first, svc)
     first.close()
     second = OperatorKernel(policy, services=svc, partition_id='p0')
     second.restore(image)

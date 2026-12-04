@@ -10,7 +10,7 @@ granted fence (worker) and the CommitCoordinator (driver).
 
 from dataclasses import asdict
 from demiflow.execution.storage.segments import RecordBlocks
-from demiflow.execution.contracts.dataflow import ArtifactRef
+from demiflow.execution.contracts.dataflow import ArtifactRef, ExchangeSpec
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.storage.artifact_manifest import entries
 from ..contracts.exchange import (
@@ -68,21 +68,29 @@ def refs_descriptor(refs, *, rows, reader_domain):
 
 def finite_buffer(buffers, spec, *, store, bounds, assignment, check_stop, partition,
                   frame_call, coalesce_allowed):
+    if (not isinstance(spec, ExchangeSpec) or spec.mode != 'finite_sealed'
+            or spec.chunk_domain_id is not None or not spec.scope_id or spec.storage_bytes <= 0
+            or partition not in spec.producer_partitions):
+        raise DataflowError('INVALID_CONTRACT', 'finite buffer requires an original finite producer')
     if spec.channel_id not in buffers:
         if (len(buffers) + 2) * 2 >= bounds.max_open_files:
             raise DataflowError('BUDGET_EXCEEDED', 'finite spool exceeds open file budget')
         buffers[spec.channel_id] = RecordBlocks(store, bounds, partition,
             assignment=assignment, check_stop=check_stop, partitioned=False,
-            frame_call=frame_call, coalesce_allowed=coalesce_allowed)
+            frame_call=frame_call, coalesce_allowed=coalesce_allowed, metadata_accounted=False)
     return buffers[spec.channel_id]
 
 
 def seal_finite_blocks(stream):
     keys = stream.prepare_blocks()
+    if len(keys) != 1:
+        raise DataflowError('INVALID_CONTRACT', 'finite producer must seal exactly one unpartitioned block')
     out = []
     with stream.hold_metadata(keys), stream.hold_metadata(out):
         for key in keys:
             tag, ref, rows, size = stream.seal_block(key)
+            if tag is not None or type(rows) is not int or rows < 0 or type(size) is not int or size < 0:
+                raise DataflowError('INVALID_CONTRACT', 'finite block has a partition tag or invalid counters')
             # Preserve the original bounded descriptor and its identity bytes.
             out.append({'partition_id': stream.partition_id, 'rows': rows,
                         'bytes': size, 'data_ref': asdict(ref)})

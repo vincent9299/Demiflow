@@ -4,49 +4,11 @@ No business registration, coercion, payload logging or alternate callable API.
 The checks travel with CallableSpec to the worker that actually invokes it.
 """
 import inspect
-import sys
 import types
 
 
-class RuntimeContractError(TypeError):
-    pass
-
-
-def check_size(value, maximum=8 * 1024**2):
-    remaining = maximum
-    count = 0
-
-    def visit(item, depth):
-        nonlocal remaining, count
-        count += 1
-        if depth > 16 or count > 100000:
-            raise RuntimeContractError('Value nesting/item budget exceeded')
-        remaining -= sys.getsizeof(item)
-        if remaining < 0:
-            raise RuntimeContractError(f'Value byte budget exceeded (visited_python_bytes={maximum - remaining})')
-        if type(item) is dict:
-            for key, child in item.items():
-                visit(key, depth + 1)
-                visit(child, depth + 1)
-        elif type(item) in (list, tuple, set, frozenset):
-            for child in item:
-                visit(child, depth + 1)
-        elif item is not None and type(item) not in (str, bytes, int, float, bool):
-            from ..execution.contracts.scalar_values import scalar_node
-            try:
-                node = scalar_node(item, max_bytes=maximum)
-            except OverflowError as exc:
-                raise RuntimeContractError('Value byte budget exceeded') from exc
-            except ValueError as exc:
-                raise RuntimeContractError('Unsupported runtime value type: ' + str(exc)) from exc
-            if node is None:
-                raise RuntimeContractError('Unsupported runtime value type: ' + type(item).__name__)
-            # Account for timezone names/Decimal coefficients as well as their
-            # native scalar storage before the input deep copy is admitted.
-            visit(node, depth + 1)
-
-    visit(value, 0)
-    return maximum - remaining
+from demiflow.execution.contracts.control_errors import RuntimeContractError
+from demiflow.execution.contracts.scalar_values import check_size
 
 
 def check_value(value, expected, label, depth=0):

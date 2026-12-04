@@ -1,4 +1,6 @@
 """Automatic physical selection with real Lance data, unchanged Dataset API."""
+from _publication_consumer_fixtures import consume_lance
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import lance
 import pyarrow as pa
 import pytest
@@ -45,9 +47,7 @@ def test_dataset_merge_strategy_and_values(tmp_path, monkeypatch, scope, policy,
 
     monkeypatch.setattr(mutation, '_merge_write_mode', capture)
     options = {'limit': 1} if scope == 'limited' else {'filter': 'id < 2'} if scope == 'filtered' else {}
-    receipt = data.read_lance(source, version=source_ds.version, **options).write_lance(
-        target, mode='merge', on='id', update_columns=changes.schema.names[1:],
-        when_not_matched=policy, expected_version=old.version, return_receipt=True)
+    receipt = consume_lance(data.read_lance(source, version=source_ds.version, **options), LanceWriteSpec(target, mode='merge', on='id', update_columns=changes.schema.names[1:], when_not_matched=policy, expected_version=old.version))
     assert modes and all(mode == expected for mode in modes)
     changed_n = 1 if scope == 'limited' else 2 if scope == 'filtered' else 4 if scope == 'sparse' else 6
     current = lance.dataset(target)
@@ -66,7 +66,7 @@ def test_sparse_column_merge_invalid_patch_is_atomic(tmp_path, bad_ids):
     old = lance.write_dataset(pa.table({'id': range(10), 'value': ['old'] * 10, 'keep': range(10)}), target)
     lance.write_dataset(pa.table({'id': bad_ids, 'value': ['new'] * 3}), source)
     with pytest.raises(InvalidLanceRequest):
-        data.read_lance(source, version=1).write_lance(target, mode='merge', on='id', update_columns=['value'])
+        consume_lance(data.read_lance(source, version=1), LanceWriteSpec(target, mode='merge', on='id', update_columns=['value']))
     assert lance.dataset(target).version == old.version
     assert lance.dataset(target).to_table().equals(old.to_table())
 
@@ -88,7 +88,7 @@ def test_composite_keys_nested_values_and_nulls(tmp_path):
     patch = original.select(['id', 'lang', 'value']).slice(0, 2).set_column(
         2, 'value', pa.array([None, [{'v': 'updated'}]], type=original.schema.field('value').type))
     lance.write_dataset(patch, source)
-    data.read_lance(source, version=1).write_lance(target, mode='merge', on=['id', 'lang'], update_columns=['value'])
+    consume_lance(data.read_lance(source, version=1), LanceWriteSpec(target, mode='merge', on=['id', 'lang'], update_columns=['value']))
     actual = lance.dataset(target).to_table().sort_by([('id', 'ascending'), ('lang', 'ascending')])
     assert actual['value'].to_pylist() == [None, [{'v': 'updated'}], [{'v': 'c'}]]
     assert actual['keep'].equals(original['keep'])
@@ -112,7 +112,7 @@ def test_isolated_prepare_commit_race_is_rejected(tmp_path, monkeypatch):
 
     monkeypatch.setattr(mutation, '_prepare_merge', race)
     with pytest.raises(LanceWriteConflict):
-        data.read_lance(source, version=1).write_lance(target, mode='merge', on='id', update_columns=['value'])
+        consume_lance(data.read_lance(source, version=1), LanceWriteSpec(target, mode='merge', on='id', update_columns=['value']))
     result = lance.dataset(target)
     assert prepared_versions == [old.version]
     assert result.version == old.version + 1
@@ -137,8 +137,8 @@ def test_isolated_prepare_guard_cannot_commit(tmp_path, monkeypatch):
     # actual v3 host RSS safeguard under the same sealed native policy.
     with pytest.raises(DataflowError, match='sampled RSS exceeds max_rss_bytes') as exc:
         with RunContext.start(tmp_path / 'run') as run:
-            with data.local_execution(native_resources={'max_rss_bytes': 1024 * 1024}):
-                data.read_lance(source, version=1).write_lance(target, mode='merge', on='id', update_columns=['value'])
+            with _local_execution(native_resources={'max_rss_bytes': 1024 * 1024}):
+                consume_lance(data.read_lance(source, version=1), LanceWriteSpec(target, mode='merge', on='id', update_columns=['value']))
     assert exc.value.code == 'BUDGET_EXCEEDED'
     assert run.journal.execution_commits('action-1') == []
     assert commits == []
@@ -148,20 +148,24 @@ def test_isolated_prepare_guard_cannot_commit(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('duplicate', [False, True])
 def test_key_spill_full_merge_and_late_duplicate(tmp_path, duplicate):
-    # Exceed the real 100k in-memory prefix. A duplicate at the very end must
-    # still find a key first seen before the disk transition and block commit.
+    # The exact native merge validates all 100010 keys, with a late duplicate.
+    # Small Dataset cases above prove GraphWrite calls this same implementation;
+    # here keep the full algorithm workload independent of per-row scheduling.
     target, source = str(tmp_path / 'target.lance'), str(tmp_path / 'patch.lance')
     n = 100_010
     old = lance.write_dataset(pa.table({'id': range(n), 'value': ['old'] * n, 'keep': range(n)}), target)
     ids = [*range(n), 0] if duplicate else range(n)
     lance.write_dataset(pa.table({'id': ids, 'value': ['new'] * len(ids)}), source)
-    patch = data.read_lance(source, version=1, batch_size=8192)
+    from demiflow.lance.write import write_lance
+    def publish():
+        return write_lance(LanceWriteSpec(target, mode='merge', on='id', update_columns=['value']),
+                           lance.dataset(source, version=1).scanner(batch_size=8192).to_batches())
     if duplicate:
         with pytest.raises(InvalidLanceRequest, match='unique'):
-            patch.write_lance(target, mode='merge', on='id', update_columns=['value'])
+            publish()
         assert lance.dataset(target).version == old.version
     else:
-        receipt = patch.write_lance(target, mode='merge', on='id', update_columns=['value'], return_receipt=True)
+        receipt = publish()
         assert receipt.merge_stats['updated_rows'] == n
         current = lance.dataset(target).to_table().sort_by('id')
         assert current['value'].to_pylist() == ['new'] * n
@@ -170,30 +174,29 @@ def test_key_spill_full_merge_and_late_duplicate(tmp_path, duplicate):
 
 def test_disk_keys_preserve_composite_binary_identity_and_cleanup(tmp_path, monkeypatch):
     import demiflow.lance.mutate as mutation
-    monkeypatch.setattr(mutation, '_KEY_MEMORY_ROWS', 1)
-    keys = mutation._UniqueMergeKeys()
+    keys = mutation._UniqueMergeKeys(max_cache_bytes=8192, max_disk_bytes=65536)
     try:
         keys.check(pa.table({'a': [b'a', b'ab'], 'b': [b'bc', b'c']}), ['a', 'b'])
-        directory = keys.directory.name
+        path = keys.path
         with pytest.raises(InvalidLanceRequest, match='unique'):
             keys.check(pa.table({'a': [b'a'], 'b': [b'bc']}), ['a', 'b'])
     finally:
         keys.close()
     from pathlib import Path
-    assert not Path(directory).exists()
+    assert not Path(path).exists()
 
 
 def test_large_reservation_excludes_other_native_jobs(tmp_path, monkeypatch):
-    import demiflow.execution.hosts.datafusion as native
-    monkeypatch.setattr(native, '_cgroup_memory', lambda: None)
-    monkeypatch.setattr(native, '_cpu_capacity', lambda: 4)
-    options = native.DataFusionOptions(memory_bytes=16 * 1024**2, max_rss_bytes=64 * 1024**2,
-                                      threads=1, admission_timeout_s=0.1)
-    with native.DataFusionSession(resource_directory=tmp_path, options=options, max_concurrent=2) as session:
-        with session._admit(slots_required=2) as (_, locks):
-            assert len(locks) == 2
-            with pytest.raises(TimeoutError, match='admission'):
-                with session._admit():
-                    pytest.fail('A second job entered the reserved capacity')
-        with session._admit():
-            pass  # Both locks are released when the larger job leaves.
+    from types import SimpleNamespace
+    from demiflow.execution.hosts.bounded_process import ProcessSlots
+    options = SimpleNamespace(max_rss_bytes=64 * 1024**2, cgroup_headroom_bytes=16 * 1024**2,
+                              threads=1, admission_timeout_s=0.1)
+    slots = ProcessSlots(tmp_path, options, max_concurrent=2, memory=lambda: None, cpu=lambda: 4)
+    slots.initialize()
+    with slots.admit(slots_required=2) as (_, locks):
+        assert len(locks) == 2
+        with pytest.raises(TimeoutError, match='admission'):
+            with slots.admit():
+                pytest.fail('A second job entered the reserved capacity')
+    with slots.admit():
+        pass  # Both locks are released when the larger job leaves.

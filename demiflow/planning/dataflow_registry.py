@@ -38,9 +38,6 @@ _SOURCES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("materialized", _READERS + "ItemsReader", ("index",)),
     ("iterable", _READERS + "IteratorReader", ("segment", "record")),
     ("datasource", _READERS + "TaskReader", ("segment", "record")),
-    ("queue", _READERS + "QueueReader", ("claim_ref", "record_index")),
-    ("producer", _READERS + "ProducerReader", ("producer_position", "producer_cursor")),
-    ("queue_history", _READERS + "HistoryReader", ("claim_ref", "record_index")),
     ("join", _RELATIONAL + "join_partitions", ()),
     ("exclude_keys", _RELATIONAL + "join_partitions", ()),
     ("reduce", _RELATIONAL + "reduce_partition", ()),
@@ -53,20 +50,10 @@ _SOURCES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 _TERMINALS_TABLE: tuple[tuple[str, str, str], ...] = (
     ("take", _TERMINALS + "collect_rows", "rows"),
     ("take_all", _TERMINALS + "collect_rows", "rows"),
-    ("take_batch", _TERMINALS + "collect_rows", "batches"),
     ("iter_rows", _TERMINALS + "iterate_rows", "row_iterator"),
     ("iter_batches", _TERMINALS + "iterate_batches", "batch_iterator"),
-    ("count", _TERMINALS + "collect_rows", "scalar"),
-    ("aggregate", _TERMINALS + "collect_rows", "scalar"),
-    ("schema", _TERMINALS + "inspect_result", "schema"),
-    ("columns", _TERMINALS + "inspect_result", "columns"),
-    ("size_bytes", _TERMINALS + "inspect_result", "scalar"),
     ("materialize", _TERMINALS + "materialized_handle", "materialized"),
-    ("write_datasink", _TERMINALS + "write_result", "write_result"),
-    ("write_lance", _TERMINALS + "write_result", "write_result"),
-    ("write_file", _TERMINALS + "write_result", "write_result"),
-    ("run_stream", _TERMINALS + "iterate_rows", "row_iterator"),
-    ("collect_summary", _TERMINALS + "collect_rows", "rows"),
+    ("run", _TERMINALS + "run_result", "run_result"),
 )
 
 

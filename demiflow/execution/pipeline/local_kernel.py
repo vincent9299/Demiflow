@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from demiflow.planning.dataflow_policy import DEFAULT_LIMITS
 
 
 @dataclass(frozen=True)
@@ -17,7 +18,7 @@ class LocalKernelOptions:
     workers: int = 4
     worker_mode: str = "process"
     partitions: int = 16
-    batch_rows: int = 8192
+    batch_rows: int = DEFAULT_LIMITS['batch_rows']
     memory_bytes: int = 256 * 1024 * 1024
     temp_directory: str | None = None
     native_resources: Any = None
@@ -56,9 +57,25 @@ class LocalExecutionSession:
         return copy.deepcopy(self._executor._local_kernel_stats)
 
 
+def current_dataset_executor():
+    from demiflow.data.execution_contract import _current_executor
+
+    return _current_executor.get()
+
+
+def dataset_executor_scope(executor):
+    from demiflow.data.execution_contract import _use_executor
+
+    from demiflow.execution.pipeline.run_context import current_run
+    run = current_run()
+    if run is not None:
+        executor.bind_declaration_scope(run.ref, execution_binding=run.execution_binding)
+    return _use_executor(executor)
+
+
 @contextmanager
 def local_execution(*, workers=4, worker_mode=None, partitions=None,
-                    batch_rows=8192, memory_bytes=256 * 1024 * 1024,
+                    batch_rows=None, memory_bytes=256 * 1024 * 1024,
                     temp_directory=None, native_resources=None, inherited_native_resources=None,
                     planning=None, resource_root=None,
                     diagnostics_root=None, block_size=256):
@@ -69,6 +86,8 @@ def local_execution(*, workers=4, worker_mode=None, partitions=None,
     notebook functions; thread mode is for I/O or code releasing the GIL. Row
     order and within-key fold order are preserved. No retry of arbitrary UDFs.
     Actions must run inside this context; it closes all owned worker resources.
+    An omitted batch_rows uses the current run's admitted limit, or the
+    platform run default before an implicit run is created.
     planning optionally supplies the same validated platform planning policy as
     a Pipeline driver. Explicit worker limits remain bounded by that policy;
     omitting planning retains the platform defaults, including 32 workers.
@@ -85,17 +104,21 @@ def local_execution(*, workers=4, worker_mode=None, partitions=None,
     its working files in the run's own storage and never reads, creates or cleans
     anything in that directory.
     """
-    from demiflow.data.execution_contract import _current_executor, _use_executor
     from demiflow.execution.executors.local import LocalDatasetExecutor
     from demiflow.planning.policy import parse_platform_planning_policy
     planning_policy = parse_platform_planning_policy(planning)
     if type(block_size) is not int or block_size < 1:
         raise ValueError("local_execution block_size must be a positive integer")
-    if _current_executor.get() is not None:
+    if current_dataset_executor() is not None:
         raise ValueError("local_execution cannot replace a bound Pipeline or nested executor")
     if native_resources is not None and inherited_native_resources is not None:
         raise ValueError("Choose declared or inherited native resources for this executor")
     inherited = inherited_native_resources is not None
+    if batch_rows is None:
+        from demiflow.execution.pipeline.run_context import current_run
+        from demiflow.planning.dataflow_policy import execution_limits
+        run = current_run()
+        batch_rows = (run.limits if run is not None else execution_limits())['batch_rows']
     options = LocalKernelOptions(workers, "process" if worker_mode is None else worker_mode,
                                  workers * 4 if partitions is None else partitions,
                                  batch_rows, memory_bytes, temp_directory,
@@ -110,8 +133,11 @@ def local_execution(*, workers=4, worker_mode=None, partitions=None,
                                     block_size=block_size,
                                     planning_policy=planning_policy)
     from demiflow.execution.pipeline.run_context import execution_scope
+    from demiflow.data.execution_contract import _use_executor
     try:
-        with execution_scope() as run, _use_executor(executor):
+        # Select the original adapter first. The run borrows its canonical
+        # configuration and binding, retaining that borrow through real drain.
+        with _use_executor(executor), execution_scope() as run:
             executor._run_ref = run.ref
             yield LocalExecutionSession(executor)
     finally:

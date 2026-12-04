@@ -26,14 +26,17 @@ def parse_demiflow_config(
         raise TypeError("demiflow config must be a mapping")
     if set(value) != {"schema_version", "execution", "planning", "connections"}:
         raise ValueError("demiflow config fields are incomplete or unsupported")
-    if value.get("schema_version") != "demiflow_config_v5":
-        raise ValueError("demiflow config requires schema_version: demiflow_config_v5")
+    version = value.get('schema_version')
+    if version not in {'demiflow_config_v5', 'demiflow_config_v6'}:
+        raise ValueError('Unsupported trusted Demiflow configuration version')
+    from demiflow.execution.contracts.recovery_contract import document
+    document(dict(value), 1024 * 1024)
     raw = value.get("execution")
-    if not isinstance(raw, Mapping) or set(raw) != {
-        "runtime_wheel", "platform_requirements", "platform_preflight_imports",
-        "platform_wheels",
-        "candidate_wheelhouse", "local_environment_cache", "dependency_setup_timeout_seconds",
-    }:
+    execution_fields = {"runtime_wheel", "platform_requirements", "platform_preflight_imports",
+        "platform_wheels", "candidate_wheelhouse", "local_environment_cache", "dependency_setup_timeout_seconds"}
+    if version == 'demiflow_config_v6':
+        execution_fields.add('job_defaults')
+    if not isinstance(raw, Mapping) or set(raw) != execution_fields:
         raise ValueError("demiflow execution config fields are incomplete or unsupported")
     owner = Path(component_path).resolve()
     wheel = _safe_path(owner, raw["runtime_wheel"], must_exist=True)
@@ -55,11 +58,28 @@ def parse_demiflow_config(
         platform_wheel_packages=platform_wheel_packages,
     )
     connections=value.get("connections")
-    if not isinstance(connections,Mapping) or set(connections)!={"ray_job"}:
-        raise ValueError("demiflow connections requires only ray_job")
+    expected_connections = {'ray_job', 'worker_hosts'} if version == 'demiflow_config_v6' else {'ray_job'}
+    if not isinstance(connections, Mapping) or set(connections) != expected_connections:
+        raise ValueError('Invalid trusted connection configuration fields')
     ray_job=connections["ray_job"]
     if not isinstance(ray_job,Mapping) or set(ray_job)!={"enabled"} or not isinstance(ray_job["enabled"],bool):
         raise ValueError("demiflow connections.ray_job requires boolean enabled")
+    worker_deployments, default_worker_host_ref, job_defaults = (), None, None
+    if version == 'demiflow_config_v6':
+        from demiflow.execution.hosts.pipeline_deployment import PipelineWorkerDeployment
+        from demiflow.execution.pipeline.execution_config import ExecutionConfig
+        hosts = connections['worker_hosts']
+        if (type(hosts) is not dict or set(hosts) != {'default', 'deployments'}
+                or type(hosts['deployments']) is not list or len(hosts['deployments']) > 32):
+            raise ValueError('Invalid trusted Worker host configuration')
+        document(hosts, 256 * 1024)
+        worker_deployments = tuple(PipelineWorkerDeployment.from_dict(row) for row in hosts['deployments'])
+        default_worker_host_ref = hosts['default']
+        if (len({item.reference for item in worker_deployments}) != len(worker_deployments)
+                or default_worker_host_ref is not None and
+                   default_worker_host_ref not in {item.reference for item in worker_deployments}):
+            raise ValueError('Unknown or repeated trusted Worker host reference')
+        job_defaults = ExecutionConfig.from_deployment_value(raw['job_defaults'])
     return PipelineExecutionEnvironment(
         runtime=identity,
         runtime_wheel=wheel,
@@ -70,6 +90,8 @@ def parse_demiflow_config(
         ray_job_enabled=ray_job["enabled"],
         candidate_wheelhouse=candidate_wheelhouse,
         platform_wheel_directory=platform_wheel_directory,
+        worker_deployments=worker_deployments, default_worker_host_ref=default_worker_host_ref,
+        execution=job_defaults,
     )
 
 
@@ -88,8 +110,8 @@ def inspect_runtime_artifacts(
     if wheel.suffix != ".whl":
         raise ValueError("runtime_wheel must be a regular .whl file")
     distribution, version, build, tags = parse_wheel_filename(wheel.name)
-    if canonicalize_name(distribution) != "demiurge":
-        raise ValueError("runtime_wheel distribution must be demiurge")
+    if canonicalize_name(distribution) != "demiflow":
+        raise ValueError("runtime_wheel distribution must be demiflow")
     if build:
         raise ValueError("configured runtime_wheel cannot contain a build tag")
     if not set(tags).intersection(sys_tags()):
@@ -97,8 +119,8 @@ def inspect_runtime_artifacts(
     with zipfile.ZipFile(wheel) as archive:
         names = set(archive.namelist())
         required = {
-            "demiurge/demiflow/execution/driver.py",
-            "demiurge/demiflow/execution/contracts.py",
+            "demiflow/execution/pipeline/driver.py",
+            "demiflow/execution/contracts/pipeline.py",
         }
         if not required <= names:
             raise ValueError("runtime_wheel does not contain the Demiflow Driver contract")
@@ -106,16 +128,16 @@ def inspect_runtime_artifacts(
         if len(metadata_names) != 1:
             raise ValueError("runtime_wheel requires exactly one METADATA file")
         metadata = Parser().parsestr(archive.read(metadata_names[0]).decode("utf-8"))
-        if canonicalize_name(metadata.get("Name", "")) != "demiurge":
+        if canonicalize_name(metadata.get("Name", "")) != "demiflow":
             raise ValueError("runtime_wheel METADATA name mismatch")
         if metadata.get("Version") != str(version):
             raise ValueError("runtime_wheel METADATA version mismatch")
-        contracts = archive.read("demiurge/demiflow/execution/contracts.py").decode("utf-8")
-        driver = archive.read("demiurge/demiflow/execution/driver.py").decode("utf-8")
+        contracts = archive.read("demiflow/execution/contracts/pipeline.py").decode("utf-8")
+        driver = archive.read("demiflow/execution/pipeline/driver.py").decode("utf-8")
         if _string_assignment(contracts, "PIPELINE_RUNTIME_ABI") != PIPELINE_RUNTIME_ABI:
             raise ValueError("runtime_wheel Pipeline ABI mismatch")
         driver_schema = _driver_schema(driver)
-        if driver_schema != "demiflow_pipeline_driver_v9":
+        if driver_schema != "demiflow_pipeline_driver_v10":
             raise ValueError("runtime_wheel Driver request schema mismatch")
         requirements = read_platform_requirements(requirements_path)
         platform_wheels = resolve_platform_wheels(
@@ -134,7 +156,7 @@ def inspect_runtime_artifacts(
                 + ", ".join(missing)
             )
         return PlatformRuntimeIdentity(
-            distribution="demiurge",
+            distribution="demiflow",
             version=str(version),
             wheel_filename=wheel.name,
             wheel_sha256=hashlib.sha256(wheel.read_bytes()).hexdigest(),
@@ -228,8 +250,7 @@ def _string_assignment(source: str, name: str) -> str:
 
 
 def _driver_schema(source: str) -> str:
-    values = set(re.findall(r'demiflow_pipeline_driver_v\d+', source))
-    return next(iter(values)) if len(values) == 1 else ""
+    return _string_assignment(source, 'DRIVER_REQUEST_SCHEMA')
 
 
 __all__ = ["inspect_runtime_artifacts", "parse_demiflow_config"]

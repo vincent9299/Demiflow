@@ -22,13 +22,14 @@ def unit(monkeypatch):
     worker._resource_envelope = None
     worker._runtime = SimpleNamespace(allocation_id='owned')
     worker._cancel_event = threading.Event()
-    worker._mailbox = SimpleNamespace(close=lambda: None)
+    worker._mailbox = SimpleNamespace(close=lambda: None, cancel_pending=lambda: None)
     worker._control_outbox = deque()
     called = []
     worker._handle = lambda message: called.append(inherited_envelope()) or {}
     monkeypatch.setitem(sys.modules, 'ray', SimpleNamespace(get_runtime_context=lambda:
         SimpleNamespace(get_assigned_resources=lambda: {'CPU': 2., 'memory': 1048576.})))
-    envelope = {'allocation_id':'owned', 'spec_hash':'a'*64, 'cpu_millis':2000,
+    envelope = {'schema': 'demiflow.allocation_envelope.v2', 'scratch_bytes': 0,
+                'control_reserved': None, 'allocation_id':'owned', 'spec_hash':'a'*64, 'cpu_millis':2000,
                 'memory_bytes':1048576, 'resource_directory':worker._resource_directory}
     return worker, envelope, called
 

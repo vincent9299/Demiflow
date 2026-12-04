@@ -7,6 +7,7 @@ originally exercised. Carrier doubles are unit evidence, not Local/Ray or
 end-to-end acceptance evidence.
 """
 from __future__ import annotations
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 
 import os
 import subprocess
@@ -42,7 +43,6 @@ from demiflow.planning.dataflow_compile import (  # noqa: E402
     bind_occurrences,
     capture_graph,
     compile_kernel_spec,
-    expand_operation_inputs,
     expand_relational_inputs,
     lower_action,
     validate_graph,
@@ -280,7 +280,7 @@ def test_g006():
     def unread_source():
         raise AssertionError("take(0) must never invoke the source")
         yield {"x": 1}
-    with data.local_execution(worker_mode="thread"):
+    with _local_execution(worker_mode="thread"):
         assert data.from_iter(unread_source).take(0) == []
 
     schema = lower_action(_req(ItemsSource(items=({"x": 1},)), LogicalPlan(), kind="schema",
@@ -346,27 +346,20 @@ def test_g009():
 
 
 # ---------------------------------------------------------------------------
-# G010 expand_operation_inputs
+# G010 ordered relation inputs
 # ---------------------------------------------------------------------------
 def test_g010():
     _bind()
     prefix = ItemsSource(items=({"p": 1},))
-    dataset = type("Dataset", (), {"_source": prefix, "_plan": LogicalPlan()})()
-    op = ops.StreamPrependOp(callable=CallableSpec.create(_fn), source_dataset=dataset,
-                             max_rows=7, max_row_bytes=1024)
-    bindings = expand_operation_inputs(op, path=(), bounds=Bounds())
-    assert tuple(b.port for b in bindings) == ("prefix",)
-    assert bindings[0].source is prefix  # prefix is a real port, not a nested worker action
-    assert op.max_rows == 7 and op.max_row_bytes == 1024  # limits preserved, not truncated
-
-    shared = UnionSource(inputs=(PlanInput(prefix, LogicalPlan((op,)),),
-                                 PlanInput(prefix, LogicalPlan((op,)),)))
-    g = _capture(shared, LogicalPlan())
-    assert len([n for n in g.nodes if n.kind == "source"]) == 1  # shared prefix reused once
-
-    _expect_error("BUDGET_EXCEEDED",
-                  lambda: expand_operation_inputs(op, path=tuple(str(i) for i in range(70)),
-                                                  bounds=Bounds(max_depth=64)))
+    source = UnionSource(inputs=(PlanInput(prefix, LogicalPlan()),
+                                 PlanInput(prefix, LogicalPlan())), ordered=True)
+    bindings = expand_relational_inputs(source, path=(), bounds=Bounds())
+    assert tuple(b.port for b in bindings) == ('0', '1')
+    assert all(b.source is prefix for b in bindings)
+    graph = _capture(source, LogicalPlan())
+    assert len([n for n in graph.nodes if n.kind == 'source']) == 1
+    _expect_error('BUDGET_EXCEEDED', lambda: expand_relational_inputs(source,
+        path=tuple(str(i) for i in range(70)), bounds=Bounds(max_depth=64)))
 
 
 # ---------------------------------------------------------------------------
@@ -396,10 +389,10 @@ def test_g011():
     with pytest.raises(ValueError):
         execution_instances(nodes, edges, actions)  # 1025 enumeration budget preserved
 
-    native = NativeOperation(kind="raw_fetch", configuration={"url": "u", "nested": {"a": [1, 2]}},
+    native = NativeOperation(kind="prompt", configuration={"url": "u", "nested": {"a": [1, 2]}},
                              bindings={"out": "o"}, factory=CallableSpec.create(_fn))
     facts = operation_facts(native)
-    assert facts["kind"] == "raw_fetch"
+    assert facts["kind"] == "prompt"
     assert facts["native"] is True
     assert facts["arguments"]["configuration"] == {"url": "u", "nested": {"a": [1, 2]}}
     assert type(facts["arguments"]["configuration"]["nested"]) is dict  # deep-thawed, not proxy

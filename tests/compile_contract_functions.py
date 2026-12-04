@@ -88,3 +88,5 @@ class FixedSink(Datasink):
 
     def write(self, blocks, context):
         raise RuntimeError('the compile corpus never writes')
+
+    prepare = inspect = commit = abort = write

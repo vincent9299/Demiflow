@@ -12,7 +12,7 @@ import re
 from typing import Mapping
 from demiflow.resources.contracts import ResourceProfile
 
-from demiflow.execution.contracts.dataflow import Bounds, RuntimePolicy
+from demiflow.execution.contracts.dataflow import Bounds, RuntimePolicy, WORKER_PROVIDERS
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.dataflow import BATCH_TARGET_BYTES, MAX_NATIVE_ROW_BYTES
 
@@ -95,7 +95,6 @@ def execution_limits(values=None):
 
 RUNTIME_POLICY_VERSION = "demiflow.runtime_policy.v3"
 
-_PROVIDERS = frozenset({"local", "ray_core"})
 _DURABILITY = frozenset({"ephemeral", "durable"})
 _RECOVERY = frozenset({"checkpoint", "final_commit", "delivery_only", "attempt_only"})
 
@@ -164,8 +163,8 @@ def resolve_runtime_policy(
     provider: str,
     explicit_limits: tuple[str, ...] = (),
 ) -> tuple[RuntimePolicy, Bounds]:
-    if provider not in _PROVIDERS:
-        raise _reject("provider must be local or ray_core", field="provider")
+    if provider not in WORKER_PROVIDERS:
+        raise _reject("unknown Worker provider", field="provider")
     if not isinstance(options, Mapping):
         raise _reject("options must be a mapping")
     if not isinstance(limits, Mapping):
@@ -242,6 +241,8 @@ def resolve_runtime_policy(
     )
 
     mode = options.get("worker_mode", "process")
+    if type(mode) is not str or mode not in _STR_OPTIONS['worker_mode']:
+        raise _reject("worker_mode must be process or thread", field="worker_mode")
     if mode == "thread" and provider != "local":
         raise _reject("thread worker mode requires the local provider")
     policy = RuntimePolicy(
@@ -415,7 +416,7 @@ PREFLIGHT_BOUNDS = Bounds(
 
 def explain_policy(provider, options, *, action_kinds):
     """Validate explain declarations without source I/O or runtime admission."""
-    if provider not in ("local", "ray_core"):
+    if provider not in WORKER_PROVIDERS:
         raise DataflowError("INVALID_CONTRACT", "unknown provider: " + str(provider))
     metadata_fields = {'action_kind', 'terminal_category', 'terminal_native_options',
                        'source_parallelism_cap', 'terminal_parallelism_cap'}
@@ -426,8 +427,8 @@ def explain_policy(provider, options, *, action_kinds):
     # pass to the canonical validator and fail rather than being swallowed.
     runtime_options = {key: value for key, value in options.items() if key not in metadata_fields}
     policy, bounds = resolve_runtime_policy(runtime_options, {}, provider=provider)
-    action_kind = options.get('action_kind', 'collect_summary')
-    if type(action_kind) is not str or action_kind not in action_kinds:
+    action_kind = options.get('action_kind')
+    if 'action_kind' in options and (type(action_kind) is not str or action_kind not in action_kinds):
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'unknown explain action kind')
     category = options.get('terminal_category', 'action')
     if type(category) is not str or category not in ('action', 'sink'):
@@ -439,47 +440,3 @@ def explain_policy(provider, options, *, action_kinds):
     if options.get('terminal_native_options') is not None:
         normalize_native_options(options['terminal_native_options'], operation_kind=action_kind)
     return policy, bounds
-
-
-def stream_residency(facts, limits):
-    """Conservative platform payload admission, not a promise about process RSS.
-
-    Each worker reserves input/batch and a completed result while downstream is
-    blocked. Queues have separate reservations; dequeuing never erases ownership.
-    Candidate internal temporaries remain protected by the enclosing process.
-    """
-    row_bytes = limits['max_row_bytes']
-    batch_bytes = limits['max_batch_bytes']
-    # Materialization cache plus bounded control state, and reader/serialization
-    # buffers. Native libraries and candidate temporaries still need the process
-    # guard; this reservation describes platform-owned Python payload.
-    fixed = max(80 * 1024**2, 32 * 1024**2 + 3 * limits.get("max_state_bytes", 16 * 1024**2)) + 3 * batch_bytes
-    facts = list(facts)
-    if any(f.get("native", {}).get("contract") == "demiflow.prompt.http" for f in facts):
-        # Recovery index, output encoding and atomic batch publication buffers.
-        fixed += min(512 * 1024**2, limits["memory_bytes"] // 8) + 8 * 1024**2 + 2 * row_bytes
-    total = fixed
-    stages = []
-    for fact in facts:
-        args = fact['arguments']
-        concurrency = args.get('concurrency') or 1
-        depth = args.get('queue_depth') or concurrency
-        batch_rows = args.get('max_batch') or 1
-        if any(type(value) is not int or value < 1 for value in (concurrency, depth, batch_rows)):
-            raise ValueError('Stream concurrency, queue depth and batch rows must be positive integers')
-        if concurrency > 64 or depth > 256 or batch_rows > limits['batch_rows']:
-            raise ValueError('Stream worker/queue/batch admission limit exceeded')
-        # A batch may be small enough by row count yet exceed its byte budget;
-        # workers check that budget before appending each incoming row.
-        inputs = min(batch_rows * row_bytes, batch_bytes) if fact['kind'] == 'batch_map' else row_bytes
-        # Retain the original expansion while a post-filter list/serialized
-        # child is awaiting downstream capacity.
-        output = 2 * batch_bytes if fact['kind'] in {'async_map', 'batch_map', 'flat_map'} else row_bytes
-        reserved = (depth * (row_bytes + 1024) + concurrency * (inputs + output + 4096)
-                    + fact.get('reserved_bytes', 0))
-        stages.append({'kind': fact['kind'], 'reserved_bytes': reserved})
-        total += reserved
-    if total > limits['memory_bytes']:
-        raise ValueError(f'Stream payload reservation {total} exceeds memory budget {limits["memory_bytes"]}')
-    return {'reserved_bytes': total, 'fixed_bytes': fixed, 'stages': stages,
-            'assurance': 'platform_payload_admission; third_party_temporaries_require_process_guard'}

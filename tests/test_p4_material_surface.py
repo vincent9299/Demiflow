@@ -47,7 +47,7 @@ def test_sdk_links_preserve_identity_and_refuse_subclasses_or_overbudget():
 
 def test_all_schema_nodes_share_one_native_pass_and_preserve_wire(no_execution, monkeypatch):
     from demiflow.execution.compiler_support import dataflow_schema
-    captured = capture_pipeline(lambda: data.from_items([{'x': 1}]).select_columns(['x']).take_all(), {})
+    captured = capture_pipeline(lambda: data.from_items([{'x': 1}]).select_columns(['x']).take_all(max_rows=1_000_000, max_bytes=1024**3), {})
     compiled, bounds = captured.compiled, captured.bounds
     before = encode_wire(compiled.graph, type_name='DataflowGraph', bounds=bounds)
     original, calls = dataflow_schema.node_schemas, []
@@ -66,7 +66,7 @@ def test_all_schema_nodes_share_one_native_pass_and_preserve_wire(no_execution, 
 
 def test_schema_budget_is_unavailable_not_unknown_and_corruption_stays_error(no_execution, monkeypatch):
     from demiflow.execution.compiler_support import dataflow_schema
-    captured = capture_pipeline(lambda: data.range(3).map(passive).take_all(), {})
+    captured = capture_pipeline(lambda: data.range(3).map(passive).take_all(max_rows=1_000_000, max_bytes=1024**3), {})
     result = compiled_node_materials(captured.compiled, bounds=replace(captured.bounds, max_nodes=1))
     assert all(item.schema.availability == 'unavailable' and item.schema.output is None for item in result.values())
     assert all(item.configuration.availability == 'available' for item in result.values())
@@ -83,7 +83,7 @@ def test_schema_budget_is_unavailable_not_unknown_and_corruption_stays_error(no_
 
 
 def test_passive_function_source_and_opaque_configuration_remain_renderable(no_execution):
-    captured = capture_pipeline(lambda: data.range(3).map(passive).take_all(), {})
+    captured = capture_pipeline(lambda: data.range(3).map(passive).take_all(max_rows=1_000_000, max_bytes=1024**3), {})
     source = Path(__file__).resolve()
     details = build_plan_details(captured.compiled, root=source.parent,
         sources={source.name: hashlib.sha256(source.read_bytes()).hexdigest()})
@@ -113,47 +113,46 @@ def test_inventory_public_validation_is_pure_and_same_native_implementation(tmp_
 
 
 def test_borrowed_native_slot_is_drained_before_session_close(tmp_path, monkeypatch):
-    from demiflow.execution.hosts import datafusion as native
-    from test_native_resources import session
-    monkeypatch.setattr(native, '_cpu_capacity', lambda: 4)
-    monkeypatch.setattr(native, '_cgroup_memory', lambda: (0, 32 * 2**30))
-    borrowed, release, closed = Event(), Event(), Event()
-    instance = session(tmp_path, 2 * 2**30)
-    instance.__enter__()
-    failures = []
-    def work():
-        try:
-            with instance.borrow_resources() as options:
-                assert options is instance.options
-                borrowed.set()
-                assert release.wait(5)
-                raise ValueError('caller failed')
-        except ValueError:
-            pass
-        except BaseException as exc:
-            failures.append(exc)
-    def close():
-        instance.__exit__(None, None, None)
-        closed.set()
-    worker = Thread(target=work)
-    worker.start()
+    import time
+    from types import SimpleNamespace
+    from test_runtime_v3_k import services, spec, program, rec, InputPort, OperatorKernel
+    borrowed, release = Event(), Event()
+    events = []
+    class BorrowedActor:
+        def __call__(self, row):
+            borrowed.set()
+            assert release.wait(5)
+            events.append('call-exited')
+            raise ValueError('caller failed')
+        async def aclose(self):
+            events.append('closed')
+    actor = BorrowedActor()
+    svc = services(programs={'fn': program(actor)})
+    svc.bounds = SimpleNamespace(**{**vars(svc.bounds), 'timeout_ms': 30})
+    kernel = OperatorKernel(spec('MapOp', {'program': 'fn', 'concurrency': 2},
+        inputs=[InputPort('input', 'incremental')]), services=svc, partition_id='p0')
+    kernel.start()
+    list(kernel.push('input', rec({'v': 1})))
     assert borrowed.wait(5)
-    closer = Thread(target=close)
-    closer.start()
     try:
-        assert not closed.wait(.05)
+        with pytest.raises(DataflowError, match='did not drain'):
+            kernel.close()
+        assert not kernel._closed and not events
+        assert kernel._instances  # the still-running call retains its actual owner
     finally:
         release.set()
-        worker.join(5)
-        closer.join(5)
-    assert closed.is_set() and not failures and not list(tmp_path.glob('slot-*.json'))
-    with pytest.raises(RuntimeError):
-        with instance.borrow_resources():
-            pytest.fail('closed session borrowed')
+    deadline = time.monotonic() + 5
+    while not events and time.monotonic() < deadline:
+        time.sleep(.005)
+    kernel.close()
+    assert events == ['call-exited', 'closed'] and kernel._closed
+    assert not kernel._instances
+    with pytest.raises(DataflowError, match='closed'):
+        list(kernel.push('input', rec({'v': 2})))
 
 
 def test_configuration_projection_limits_and_redaction_do_not_become_schema(no_execution):
-    captured = capture_pipeline(lambda: data.range(3).take_all(), {})
+    captured = capture_pipeline(lambda: data.range(3).take_all(max_rows=1_000_000, max_bytes=1024**3), {})
     original = captured.compiled
     source = original.graph.nodes[0]
     def with_configuration(configuration):
@@ -176,7 +175,7 @@ def test_configuration_projection_limits_and_redaction_do_not_become_schema(no_e
 
 def test_schema_redaction_failure_only_disables_that_material(no_execution):
     from demiflow.workbench.graph.plan_schema import build_schema_details
-    captured = capture_pipeline(lambda: data.range(3).take_all(), {})
+    captured = capture_pipeline(lambda: data.range(3).take_all(max_rows=1_000_000, max_bytes=1024**3), {})
     projected = compiled_node_materials(captured.compiled, bounds=captured.bounds)
     key = captured.compiled.graph.nodes[0].occurrence_id
     item = projected[key]

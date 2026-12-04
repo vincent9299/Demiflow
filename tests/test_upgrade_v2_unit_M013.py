@@ -1,7 +1,7 @@
 """M013: native_request_budget stages the existing CALL_RESERVATION.
 
-The helper only stages a reservation; RunPromptJournal applies it in the same
-savepoint as the request intent. None inherits the run ceiling, an explicit 0
+The helper only stages a reservation; the authenticated worker port applies it atomically
+without a default request/response log. None inherits the run ceiling, an explicit 0
 forbids fresh dispatch, and the ContextVar is always restored on exit.
 """
 import pytest
@@ -10,7 +10,9 @@ from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.operator_llm.errors import PromptBudgetExceededError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, identity
 from demiflow.operator_llm.stream_recovery import native_request_budget, CALL_RESERVATION
-from demiflow.execution.journal.prompt import RunPromptJournal
+from driver_operator_test_support import bound_embedding
+from test_upgrade_v2_unit_M007 import _actor
+from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
 
 
 def _request():
@@ -40,27 +42,32 @@ def test_none_inherits_run_ceiling_zero_and_explicit_are_distinct(tmp_path):
 
 
 def test_zero_ceiling_rejects_reserve_without_intent(tmp_path):
-    with RunContext.start(tmp_path / 'run', limits={'max_requests': 5}) as run:
-        journal = run._native_prompt_journal = RunPromptJournal(run)
-        request = _request()
-        with native_request_budget(run, node_id='n', max_requests=0):
-            with pytest.raises(PromptBudgetExceededError, match='Operator LLM request budget exhausted'):
-                journal.reserve(request)
-        assert journal.lookup(request) is None
-        assert run.journal.budget_consumed('requests') == 0
+    from dataclasses import replace
+    from test_release_work_authority import _bound_worker
+    from test_native_request_budget import _declarations, _command
+    def zero(service):
+        _declarations(service)
+        declaration = service._request_budget_declarations['occurrence'][0]
+        service._request_budget_declarations['occurrence'] = (
+            replace(declaration, components={**declaration.components, 'requests-node': 0}),)
+    with _bound_worker(tmp_path, configure=zero) as (_, service, _, _, client, _):
+        with pytest.raises(ExecutionBudgetExceeded, match='Execution budget exhausted'):
+            client.native_request(_command(service))
+        assert service._journal.budget_consumed('requests') == 0
+        with service._journal._connection() as db:
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
 
 
 def test_reserve_applies_both_components_atomically(tmp_path):
-    node = 'requests-' + identity('n')
-    with RunContext.start(tmp_path / 'run', limits={'max_requests': 5}) as run:
-        journal = run._native_prompt_journal = RunPromptJournal(run)
-        request = _request()
-        with native_request_budget(run, node_id='n', max_requests=2):
-            assert journal.reserve(request)
+    with bound_embedding(tmp_path, _actor(max_requests=2)) as (run, rec):
+        with native_request_budget(rec.action.context, node_id=rec.node_id, max_requests=2):
+            assert rec.journal.reserve(_request())
         assert run.journal.budget_consumed('requests') == 1
-        assert run.journal.budget_consumed(node) == 1
-        journal.response(request, {'body': 'ok'})
-        assert journal.lookup(request)['body'] == 'ok'
+        assert run.journal.budget_consumed('requests-' + identity(rec.node_id)) == 1
+        rec.journal.response(_request(), {'body': 'ok'})
+        assert rec.journal.lookup(_request()) is None
+        with run.journal._connection() as db:
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
 
 
 def test_restores_prior_token_on_exception(tmp_path):

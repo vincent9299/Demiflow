@@ -1,27 +1,54 @@
-"""Everything the plan compiler needs besides the request and its bounds.
-
-The compiler used to read two things from its surroundings while it worked: the
-executor attached to the action, for three defaults, and the checked-execution
-context variable, for report bindings. Both are now handed to it as one explicit
-``CompileInputs`` value, and ``compile_inputs`` is the single place where the
-surroundings are read.
-
-``lower_action(request, bounds=..., inputs=...)`` accepts the value; when a
-caller passes none, the compiler calls ``compile_inputs(request)`` once, at its
-entry, before it captures anything. A caller that lowers the same request more
-than once may resolve the inputs once and pass the same value each time.
-
-Equivalence with the previous behaviour:
-
-* The defaults are the same three attribute reads with the same fallbacks.
-* The report bindings are asked through the same context object, lazily, when
-  the compiler reaches a source, an operation or the terminal, exactly as the
-  old code read the three mappings. Nothing is copied or cached.
-"""
+"""Explicit compile defaults and report context for one action."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import TYPE_CHECKING, Callable, Mapping
+from types import MappingProxyType
+
+from demiflow.execution.contracts.execution_shares import (
+    ExecutionLimits, freeze_control_bindings, freeze_control_replay,
+)
+
+if TYPE_CHECKING:
+    from demiflow.data.plan import LogicalPlan
+    from demiflow.data.sources import SourcePlan
+
+
+@dataclass(frozen=True, kw_only=True)
+class CompileAction:
+    """A passive action declaration, with no run, host or execution authority.
+
+    Preview, submission inspection and explain use the original compiler with
+    explicit CompileInputs. Runtime requests retain their authenticated type.
+    Terminal programs and sinks belong to graph operators, never this carrier.
+    """
+    kind: str
+    source: SourcePlan
+    plan: LogicalPlan
+    arguments: Mapping
+    action_id: str
+    sink: None = field(default=None, init=False, repr=False)
+    programs: tuple = field(default=(), init=False, repr=False)
+
+    def __post_init__(self):
+        from demiflow.data.plan import LogicalPlan
+        from demiflow.data.sources import SourcePlan
+        from demiflow.execution.contracts.dataflow import (
+            _ACTION_KINDS, _enum, _ident, _json_map, thaw_json, validate_take, validate_take_all,
+        )
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        if not isinstance(self.source, SourcePlan) or type(self.plan) is not LogicalPlan:
+            raise DataflowError('INVALID_CONTRACT', 'CompileAction requires a SourcePlan and LogicalPlan')
+        _enum(self.kind, 'CompileAction.kind', _ACTION_KINDS)
+        _ident(self.action_id, 'CompileAction.action_id')
+        object.__setattr__(self, 'arguments', _json_map(thaw_json(self.arguments), 'CompileAction.arguments'))
+        try:
+            if self.kind == 'take':
+                validate_take(self.arguments.get('limit', 20), self.arguments.get('format', 'rows'))
+            elif self.kind == 'take_all':
+                validate_take_all(self.arguments.get('max_rows'), self.arguments.get('max_bytes'))
+        except ValueError as exc:
+            raise DataflowError('INVALID_CONTRACT', str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -83,6 +110,11 @@ def _source_schema_reader():
     return literal_schema
 
 
+def _source_fixed_dataset_reader():
+    from demiflow.execution.sources.snapshots import declared_fixed_dataset_source
+    return declared_fixed_dataset_source
+
+
 @dataclass(frozen=True)
 class CompileInputs:
     defaults: CompileDefaults = CompileDefaults()
@@ -91,21 +123,46 @@ class CompileInputs:
     # Execution limits the caller declared rather than took by default. A
     # declared row/batch/state ceiling keeps a relational kernel's full window.
     explicit_limits: frozenset[str] = frozenset()
+    control_declarations: Mapping[str, str] = field(default_factory=dict)
+    control_replay: tuple[tuple[int, str, ExecutionLimits], ...] | None = None
+    node_groups: Mapping[str, int] = field(default_factory=dict)
+    source_fixed_dataset: Callable = field(default_factory=_source_fixed_dataset_reader)
+    # Frozen original limit for AggregateOp; passive capture has no request.execution.
+    aggregate_batch_rows: int | None = None
+
+    def __post_init__(self):
+        if (self.aggregate_batch_rows is not None and
+                (type(self.aggregate_batch_rows) is not int or not 0 < self.aggregate_batch_rows < 2**63)):
+            from demiflow.execution.contracts.dataflow_errors import DataflowError
+            raise DataflowError('INVALID_CONTRACT', 'aggregate_batch_rows requires a positive original limit')
+        object.__setattr__(self, 'control_declarations', freeze_control_bindings(self.control_declarations))
+        object.__setattr__(self, 'control_replay', freeze_control_replay(self.control_replay))
+        if not isinstance(self.node_groups, Mapping) or len(self.node_groups) > 65536:
+            from demiflow.execution.contracts.dataflow_errors import DataflowError
+            raise DataflowError('INVALID_CONTRACT', 'node groups require a bounded mapping')
+        groups = {}
+        for name, limit in self.node_groups.items():
+            ExecutionLimits(limit, group=name)
+            groups[name] = limit
+        object.__setattr__(self, 'node_groups', MappingProxyType(groups))
 
 
-def executor_defaults(executor) -> CompileDefaults:
-    """The three defaults of an executor; every missing attribute is ``None``."""
-    local = getattr(executor, '_local_kernel', None)
-    return CompileDefaults(batch_rows=getattr(local, 'batch_rows', None),
-                           block_size=getattr(executor, '_block_size', None),
-                           partitions=getattr(local, 'partitions', None))
+def compile_inputs(request, *, control_declarations=None, control_replay=None, node_groups=None) -> CompileInputs:
+    """Combine frozen execution defaults with the driver's control declarations.
 
-
-def compile_inputs(request) -> CompileInputs:
-    """Read the compiler's inputs from the request's own executor and the current report context."""
+    Control mappings are copied and frozen. The caller supplies the run table
+    and any original topology replay; this helper does not allocate or commit IDs.
+    """
     from demiflow.execution.pipeline.checked import current
     context = current()
-    run = getattr(getattr(request, 'action', None), 'context', None)
-    return CompileInputs(defaults=executor_defaults(getattr(request, 'executor', None)),
-                         report=ReportBindings(context) if context is not None else None,
-                         explicit_limits=frozenset(getattr(run, 'explicit_limits', None) or ()))
+    execution = request.execution
+    return CompileInputs(
+        defaults=CompileDefaults(batch_rows=execution.batch_rows,
+                                 block_size=execution.block_size,
+                                 partitions=execution.partitions),
+        report=ReportBindings(context) if context is not None else None,
+        explicit_limits=execution.explicit_limits,
+        control_declarations={} if control_declarations is None else control_declarations,
+        control_replay=control_replay,
+        node_groups={} if node_groups is None else node_groups,
+    )

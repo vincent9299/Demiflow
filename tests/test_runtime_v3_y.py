@@ -51,9 +51,9 @@ def _ray_import_ban():
 
 # --- frozen-contract test-domain fakes (C14: spec-bound, test domain only) ---
 _VALID_KINDS = {
-    "take", "take_all", "take_batch", "iter_rows", "iter_batches", "count",
+    "take", "take_all", "iter_rows", "iter_batches", "count",
     "aggregate", "schema", "columns", "size_bytes", "materialize",
-    "write_datasink", "write_lance", "write_file", "run_stream", "collect_summary",
+    "write_datasink", "write_lance", "write_file", "run_stream",
 }
 _VALID_PROVIDERS = {"local", "ray_core"}
 _VALID_FORMATS = {"items", "arrow", "numpy", "pandas"}
@@ -158,8 +158,6 @@ class FakeResultHandle:
     def execution_metadata(self):
         return self._metadata
 
-    def operator_llm_usage(self) -> dict:
-        return dict(self._usage)
 
 
 def _default_result(kind: str) -> Any:
@@ -466,9 +464,9 @@ def test_y009(executor, source, plan):
 
 
 def test_y010(executor, source, plan):
-    _assert_terminal(executor, source, plan, "take_batch",
-                     lambda: Dataset(source, plan, executor).take_batch(32, batch_format='pyarrow'),
-                     {"batch_size": 32, "batch_format": "pyarrow"})
+    _assert_terminal(executor, source, plan, "take",
+                     lambda: Dataset(source, plan, executor).take(32, format='pyarrow'),
+                     {"limit": 32, "format": "pyarrow"})
 
 
 def test_y011(executor, source, plan):
@@ -617,19 +615,9 @@ def test_y023(executor, source, plan):
 
 
 def test_y024(executor, source, plan):
-    from demiflow.operator_llm.model import OperatorLLMUsage
-    empty = OperatorLLMUsage().to_dict()
-    # Every stable usage dimension is present and zero before actual execution.
-    assert executor.operator_llm_usage() == empty
-    ENGINE.next_result = FakeResultHandle("materialize")
-    Dataset(source, plan, executor).materialize()._source.handle
-    assert executor.operator_llm_usage() == empty
-
-    observed = OperatorLLMUsage(4, 4, 4, 4, 0, 20, 16).to_dict()
-    executor._dataflow_prompt_usage = observed.copy()
-    assert executor.operator_llm_usage() == observed
-    assert executor.operator_llm_usage() == observed
-    assert executor._dataflow_prompt_usage == observed
+    assert not hasattr(executor, 'operator_llm_usage')
+    assert not hasattr(executor, '_dataflow_prompt_usage')
+    assert ENGINE.requests == [] and ENGINE.run_calls == []
 
 
 

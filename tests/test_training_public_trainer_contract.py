@@ -1,5 +1,6 @@
 """End-to-end and contract tests for the zero-internal-import public trainer API."""
 from __future__ import annotations
+from training_capacity import managed_training_capacity
 
 from dataclasses import replace
 import json
@@ -54,9 +55,11 @@ def _public_recipe(trainer, *, save_steps=(1, 3), optimizer_updates=3, parameter
     )
 
 
-def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sealed_weights(tmp_path, monkeypatch):
+@pytest.mark.parametrize('sequential', [False, True], ids=['same-action', 'later-action'])
+def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sealed_weights(tmp_path, monkeypatch, sequential):
     """Acceptance chain #1: zero-internal-import trainer passes full DF-02 Forge check,
     runs through native workbench execution, and Predictor reads sealed weights from ModelStore."""
+    monkeypatch.setenv('DEMIFLOW_FORGE_DOMAIN', str(tmp_path / 'runtime-domain'))
     monkeypatch.setenv('DEMIFLOW_RESOURCE_ROOT', str(tmp_path / 'private-resources'))
     proj = tmp_path / 'clean_train_proj'
     initialize_project(proj, name='public-trainer-e2e')
@@ -115,6 +118,7 @@ def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sea
     (proj / 'flows' / 'train.py').write_text(
         '"""零内部导入的原生训练与封存权重评测流程。"""\n'
         'from demiflow import data\n'
+        'from demiflow.lance import LanceWriteSpec\n'
         'from operators.training import SealedPredictor, public_trainer\n\n\n'
         'def run(digest: str, target: dict):\n'
         '    predictor = data.PredictorSpec(\n'
@@ -137,8 +141,8 @@ def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sea
         '    )\n'
         '    fitted = data.from_items([{"x": 1}]).fit(recipe=recipe)\n'
         '    holdout = data.from_items([{"x": 5}, {"x": 7}])\n'
-        '    scores = fitted.checkpoints.select(steps=[400, 800]).predict(on=holdout)\n'
-        '    return scores.write_lance(target["uri"], mode=target.get("mode", "create"), return_receipt=True)\n',
+        '    scores = holdout.map_batches(fitted.select(steps=[400, 800]))\n'
+        '    return scores.write(LanceWriteSpec(target["uri"], mode="create"), mode="create").run()\n',
         encoding='utf-8',
     )
 
@@ -149,6 +153,11 @@ def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sea
         }),
         encoding='utf-8',
     )
+
+    if sequential:
+        flow = proj / 'flows/train.py'
+        flow.write_text(flow.read_text().replace('def run(digest: str, target: dict):\n',
+            'def run(digest: str, target: dict):\n    data.range(1).run()\n'))
 
     register_flow(proj, 'flows/train.py:run', params='configs/train.json')
 
@@ -166,7 +175,9 @@ def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sea
     deployment.write_text(json.dumps(dict(project_id='project', project_root=str(proj), binding=binding.to_dict())))
     monkeypatch.setenv('DEMIFLOW_TRAINING_DEPLOYMENT', str(deployment))
 
-    prepared = runs.prepare(proj, 'flows/train.py:run', params='configs/train.json')
+    from demiflow.execution.hosts.capacity import local_capacity_domain
+    with local_capacity_domain(str(tmp_path / 'private-resources'), scratch_bytes=2 << 20):
+        prepared = runs.prepare(proj, 'flows/train.py:run', params='configs/train.json')
     assert prepared['status'] == 'prepared'
     monkeypatch.delenv('DEMIFLOW_TRAINING_DEPLOYMENT')
     result = execute(proj, prepared)
@@ -181,7 +192,7 @@ def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sea
     ]
 
 
-def test_public_return_only_without_report_snapshot_and_interrupted_resume_chains(tmp_path):
+def test_public_return_only_without_report_snapshot_and_interrupted_resume_chains(tmp_path, managed_training_capacity):
     """Acceptance chain #2:
     (a) return-only trainer without report_snapshot works end-to-end;
     (b) interrupted launch 1 reports step 1 -> launch 2 delivers ONLY step 3 -> both steps predict;
@@ -197,9 +208,9 @@ def test_public_return_only_without_report_snapshot_and_interrupted_resume_chain
     binding_a = replace(binding_a, provider_options={'cpu_millis': 100, 'memory_bytes': 16 << 20})
     with RunContext.start(run_a / 'run', training=TrainingDeployment('project', binding_a)):
         train = data.read_lance(str(source), version=1)
-        scores = train.fit(recipe=_public_recipe(public_return_only_trainer)).checkpoints.select(
-            steps=[1, 3]).predict(on=data.from_items([{'x': 9}]))
-        observed = scores.take_all()
+        scores = (data.from_items([{'x': 9}])).map_batches(train.fit(recipe=_public_recipe(public_return_only_trainer)).select(
+            steps=[1, 3]))
+        observed = scores.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r['step'], r['x'], r['weight']) for r in observed) == [
         (1, 9, 'public-return-1'),
         (3, 9, 'public-return-3'),
@@ -212,9 +223,9 @@ def test_public_return_only_without_report_snapshot_and_interrupted_resume_chain
     binding_b = replace(binding_b, provider_options={'cpu_millis': 100, 'memory_bytes': 16 << 20})
     with RunContext.start(run_b / 'run', training=TrainingDeployment('project', binding_b)):
         train = data.read_lance(str(source), version=1)
-        scores = train.fit(recipe=_public_recipe(public_report_and_resume_trainer)).checkpoints.select(
-            steps=[1, 3]).predict(on=data.from_items([{'x': 4}]))
-        observed_b = scores.take_all()
+        scores = (data.from_items([{'x': 4}])).map_batches(train.fit(recipe=_public_recipe(public_report_and_resume_trainer)).select(
+            steps=[1, 3]))
+        observed_b = scores.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r['step'], r['x'], r['weight']) for r in observed_b) == [
         (1, 4, 'resumed-weight-1'),
         (3, 4, 'resumed-weight-3-from-opt-state-1'),
@@ -227,16 +238,16 @@ def test_public_return_only_without_report_snapshot_and_interrupted_resume_chain
     binding_c = replace(binding_c, provider_options={'cpu_millis': 100, 'memory_bytes': 16 << 20})
     with RunContext.start(run_c / 'run', training=TrainingDeployment('project', binding_c)):
         train = data.read_lance(str(source), version=1)
-        scores = train.fit(recipe=_public_recipe(public_reconcile_crash_trainer)).checkpoints.select(
-            steps=[1, 3]).predict(on=data.from_items([{'x': 6}]))
-        observed_c = scores.take_all()
+        scores = (data.from_items([{'x': 6}])).map_batches(train.fit(recipe=_public_recipe(public_reconcile_crash_trainer)).select(
+            steps=[1, 3]))
+        observed_c = scores.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r['step'], r['x'], r['weight']) for r in observed_c) == [
         (1, 6, 'reconciled-weight-1'),
         (3, 6, 'reconciled-weight-3'),
     ]
 
 
-def test_final_step_outside_save_steps_requires_explicit_return_and_succeeds_when_returned(tmp_path):
+def test_final_step_outside_save_steps_requires_explicit_return_and_succeeds_when_returned(tmp_path, managed_training_capacity):
     """When save_steps=(1,) and optimizer_updates=3, reporting step 1 and returning None must fail,
     while returning {3: ...} succeeds and allows selecting step 1."""
     source = tmp_path / 'train.lance'
@@ -250,14 +261,14 @@ def test_final_step_outside_save_steps_requires_explicit_return_and_succeeds_whe
     with pytest.raises(Exception):
         with RunContext.start(run_fail / 'run', training=TrainingDeployment('project', binding_fail)):
             train = data.read_lance(str(source), version=1)
-            train.fit(
+            (data.from_items([{'x': 2}])).map_batches(train.fit(
                 recipe=_public_recipe(
                     public_final_step_outside_save_steps_trainer,
                     save_steps=(1,),
                     optimizer_updates=3,
                     parameters={'deliver_final': False},
                 )
-            ).checkpoints.select(steps=[1]).predict(on=data.from_items([{'x': 2}])).take_all()
+            ).select(steps=[1])).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     # Explicitly returning final step 3 -> succeeds
     run_ok = tmp_path / 'run_with_final'
@@ -266,14 +277,14 @@ def test_final_step_outside_save_steps_requires_explicit_return_and_succeeds_whe
     binding_ok = replace(binding_ok, provider_options={'cpu_millis': 100, 'memory_bytes': 16 << 20})
     with RunContext.start(run_ok / 'run', training=TrainingDeployment('project', binding_ok)):
         train = data.read_lance(str(source), version=1)
-        observed = train.fit(
+        observed = (data.from_items([{'x': 2}])).map_batches(train.fit(
             recipe=_public_recipe(
                 public_final_step_outside_save_steps_trainer,
                 save_steps=(1,),
                 optimizer_updates=3,
                 parameters={'deliver_final': True},
             )
-        ).checkpoints.select(steps=[1]).predict(on=data.from_items([{'x': 2}])).take_all()
+        ).select(steps=[1])).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert observed == [{'x': 2, 'step': 1, 'weight': 'step-1-saved'}]
 
 

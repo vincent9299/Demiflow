@@ -13,6 +13,7 @@ from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.storage.state_artifacts import atomic_bytes
 
 _SCHEMA = 'demiflow.registered-native-write.v1'
+_GRAPH_SCHEMA = 'demiflow.registered-native-write.v2'
 _LIMIT = 16384
 
 
@@ -26,8 +27,15 @@ def _read_locator(path):
     if len(raw) > _LIMIT:
         raise RecoveryContractError('Registration locator exceeds byte budget')
     value = json.loads(raw)
-    if (type(value) is not dict or set(value) != {'schema', 'run_id', 'directory', 'relative', 'action_id'}
-            or value['schema'] != _SCHEMA or type(value['relative']) is not bool
+    keys = {'schema', 'run_id', 'directory', 'relative', 'action_id'}
+    if type(value) is dict and value.get('schema') == _GRAPH_SCHEMA:
+        keys.add('occurrence_id')
+        occurrence = value.get('occurrence_id')
+        if (type(occurrence) is not str or len(occurrence) != 64
+                or any(c not in '0123456789abcdef' for c in occurrence)):
+            raise RecoveryContractError('Invalid registration write occurrence')
+    if (type(value) is not dict or set(value) != keys
+            or value['schema'] not in {_SCHEMA, _GRAPH_SCHEMA} or type(value['relative']) is not bool
             or any(type(value[k]) is not str or not value[k] for k in ('run_id', 'directory', 'action_id'))
             or len(value['run_id']) > 64 or len(value['action_id']) > 64):
         raise RecoveryContractError('Invalid native registration locator')
@@ -49,10 +57,12 @@ def _read_locator(path):
     return value, journal
 
 
-def _confirmed(journal, action_id, *, request):
+def _confirmed(journal, action_id, *, request, occurrence=None):
     binding = journal.source_binding(action_id + '-registered-write')
     if binding != request:
         raise ValueError('Registered fingerprint/schema request differs; use a new location')
+    if occurrence is not None:
+        return _confirmed_graph(journal, action_id, request, occurrence)
     fact = journal.latest_execution_commit(action_id)
     if fact is None or fact['status'] != 'acked' or fact['prepared'] is None:
         return None
@@ -85,6 +95,35 @@ def _confirmed(journal, action_id, *, request):
     return receipt, fact['commit_id']
 
 
+def _confirmed_graph(journal, action_id, request, occurrence):
+    """Read the original whole-write ACK; no target or new factory is opened."""
+    from demiflow.execution.journal.dataflow_stage_facts import iter_graph_write_facts
+    from demiflow.execution.outputs.lance_sink import spec_from_identity
+    from demiflow.planning.dataflow_policy import PREFLIGHT_BOUNDS
+
+    entries = iter_graph_write_facts(journal, action_id, {occurrence: 'whole'}, bounds=PREFLIGHT_BOUNDS)
+    try:
+        entry = next(entries, None)
+        if entry is None or entry['status'] != 'acked':
+            return None
+        if next(entries, None) is not None:
+            raise RecoveryContractError('Registration has more than one whole write scope')
+    finally:
+        entries.close()
+    declaration = entry['declaration']
+    spec = spec_from_identity(declaration['target'])
+    native = entry['receipt']
+    if native['sink_id'] != 'lance' or native['status'] != 'committed':
+        raise RecoveryContractError('Registration ACK has no original Lance publication receipt')
+    receipt = LanceWriteReceipt.from_dict(native['data'])
+    if (spec.mode != 'create' or declaration['options']['mode'] != 'create'
+            or spec.content_hash != receipt.request_hash or spec.uri != receipt.uri
+            or receipt.status != 'committed' or receipt.schema_hash != request['schema_hash']
+            or receipt.input_rows != receipt.written_rows):
+        raise RecoveryContractError('Registration ACK differs from its declared whole create')
+    return receipt, entry['commit_id']
+
+
 def _verify_table(uri, receipt, options, expected_schema, commit_id):
     table = open_lance_dataset(uri, receipt.committed_version, options)
     transaction = table.read_transaction(receipt.committed_version)
@@ -105,7 +144,8 @@ def write_registered_native(dataset, *, uri, relative_uri, schema, fingerprint,
     """
     from .storage import normalize_storage_options
     from ..errors import LanceWriteConflict
-    from demiflow.execution.executors.dataset_runtime import bind_lance_action
+    from demiflow.execution.executors.dataset_runtime import bind_action_declaration
+    from .model import LanceWriteSpec
     options = normalize_storage_options(storage_options)
     request = {'schema': _SCHEMA, 'relative_uri': relative_uri,
                'fingerprint': fingerprint, 'schema_hash': schema_hash(schema)}
@@ -124,7 +164,8 @@ def write_registered_native(dataset, *, uri, relative_uri, schema, fingerprint,
         active = current_run()
         if original is not None:
             locator, journal = original
-            confirmed = _confirmed(journal, locator['action_id'], request=request)
+            confirmed = _confirmed(journal, locator['action_id'], request=request,
+                                   occurrence=locator.get('occurrence_id'))
             if confirmed is not None:
                 receipt, commit_id = confirmed
                 _verify_table(uri, receipt, options, schema, commit_id)
@@ -135,6 +176,8 @@ def write_registered_native(dataset, *, uri, relative_uri, schema, fingerprint,
                     with active.action(prior['declaration'], action_id=locator['action_id']):
                         pass
                 return receipt, True
+            if locator['schema'] == _SCHEMA:
+                raise RecoveryContractError('Unfinished legacy registration requires its original release; start a new location')
             reference = RunRef(str(journal.directory), locator['run_id'])
             if active is not None:
                 if not active.resuming or active.ref != reference:
@@ -153,27 +196,47 @@ def write_registered_native(dataset, *, uri, relative_uri, schema, fingerprint,
             scope = RunContext.start(owned, entry_identity=request)
 
         with scope as run:
-            def bind(action, spec):
-                if spec.uri != uri or spec.mode != 'create':
-                    raise RecoveryContractError('Registration must bind its original native create action')
+            target = LanceWriteSpec(uri, mode='create', schema=schema, storage_options=options)
+            def bind(action_request):
+                from demiflow.execution.action_driver.services import resolve_action_runtime
+                from demiflow.planning.dataflow_compile import lower_action
+                from demiflow.execution.outputs.lance_sink import spec_from_identity
+                action = action_request.action
+                _, bounds = resolve_action_runtime(action_request)
+                compiled = lower_action(action_request, bounds=bounds)
+                writes = [node for node in compiled.graph.nodes if node.kernel.kind == 'WriteOp']
+                if len(writes) != 1:
+                    raise RecoveryContractError('Registered write requires one explicit output occurrence')
+                node = writes[0]
+                config = node.kernel.configuration
+                spec = spec_from_identity(config['target'])
+                if (spec != target or config['mode'] != 'create' or config['commit_scope'] != 'whole'):
+                    raise RecoveryContractError('Registration differs from its whole create declaration')
                 if original is not None and action.action_id != original[0]['action_id']:
                     raise RecoveryContractError('Registration action position changed on resume')
                 action.context.journal.bind_source(action.context.fence,
                     action.action_id + '-registered-write', request)
                 local = action.context.directory.is_relative_to(directory)
-                pointer = {'schema': _SCHEMA, 'run_id': action.context.ref.run_id,
+                pointer = {'schema': _GRAPH_SCHEMA, 'run_id': action.context.ref.run_id,
                     'directory': str(action.context.directory.relative_to(directory) if local else action.context.directory),
-                    'relative': local, 'action_id': action.action_id}
+                    'relative': local, 'action_id': action.action_id, 'occurrence_id': node.occurrence_id}
                 if original is None:
                     atomic_bytes(locator_path, document(pointer, _LIMIT))
                 elif pointer != original[0]:
                     raise RecoveryContractError('Original registration locator changed')
-            with bind_lance_action(bind, max_rows_per_batch=max_rows_per_batch):
-                receipt = dataset.write_lance(uri, mode='create', schema=schema,
-                    storage_options=storage_options, return_receipt=True)
+                def check(actual):
+                    matches = [n for n in actual.nodes if n.kernel.kind == 'WriteOp']
+                    if (len(matches) != 1 or matches[0].occurrence_id != node.occurrence_id
+                            or matches[0].kernel.configuration != config):
+                        raise RecoveryContractError('Actual compiled registration differs from its original locator')
+                return check
+            with bind_action_declaration(bind, max_rows_per_batch=max_rows_per_batch):
+                result = dataset.write(target, mode='create').run()
             located = _read_locator(locator_path)
-            verified = _confirmed(located[1], located[0]['action_id'], request=request)
-            if verified is None or verified[0] != receipt:
+            occurrence = located[0]['occurrence_id']
+            verified = _confirmed(located[1], located[0]['action_id'], request=request, occurrence=occurrence)
+            actual = result.write_receipts.get(occurrence)
+            if verified is None or actual is None or LanceWriteReceipt.from_dict(actual['data']) != verified[0]:
                 raise RecoveryContractError('Registered write lacks its original final ACK/receipt')
             _verify_table(uri, verified[0], options, schema, verified[1])
             return verified[0], False

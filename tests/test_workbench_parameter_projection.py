@@ -68,7 +68,7 @@ def test_registered_plain_configuration_cold_open_switch_and_reload(browser, tmp
         'def run(*, extra):\n'
         '    rows = data.from_items([{"id":1}]).map(transform)\n'
         '    if extra: rows = rows.filter(keep)\n'
-        '    return rows.take_all()\n')
+        '    return rows.take_all(max_rows=128, max_bytes=65536)\n')
     entry = 'flow.py:run'
     parameter_file = root / 'base.json'
     parameter_file.write_text(json.dumps({'arguments': {'extra': False}}))

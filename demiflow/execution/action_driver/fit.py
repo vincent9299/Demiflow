@@ -26,6 +26,25 @@ class FitDependencies:
         self.fixed = {}
         bind_action_deployment(action, self.deployment.project_id, self.deployment.binding)
 
+    def verify_initial_replay(self):
+        """Prove existing jobs from sealed direct inputs before any row replay."""
+        controls = {}
+        for job in self.graph.jobs:
+            edges = [edge for edge in self.graph.value_edges if edge.consumer == job.occurrence_id]
+            # Materialized inputs and parent fits need their original row cut.
+            if (job.configuration['parent'] is not None or not edges or
+                    any(edge.kind != 'fixed_dataset' or edge.producer not in self.sources for edge in edges)):
+                return False
+            route = self.action.context.journal.source_binding(
+                'fit-route-' + identity([self.action.action_id, job.occurrence_id]))
+            if route is None:
+                return False
+            runtime = self._control(job, edges, None)
+            runtime.verify_original_launch()
+            controls[job.occurrence_id] = runtime
+        self.controls.update(controls)
+        return bool(controls)
+
     def _control(self, job, parents, image):
         conf = job.configuration
         schemas = {'train': conf['train_schema'], **conf['monitor_schemas']}
@@ -145,14 +164,76 @@ class FitDependencies:
                           'plan_id': self.physical.plan_id, 'dag_id': self.graph.dag_id}
             self.controls[occurrence].retain_table(self.action.action_id, provenance)
 
+    def _output_selections(self, occurrence):
+        node, = (node for node in self.graph.nodes if node.occurrence_id == occurrence)
+        if node.kernel.kind != 'WriteOp':
+            raise DataflowError('INVALID_CONTRACT', 'Model retention requires a sealed write occurrence')
+        if node.kernel.configuration['target_kind'] not in ('lance_whole', 'lance_schema_merge', 'lance_batch'):
+            return {}
+        parents = {}
+        for edge in self.graph.edges:
+            parents.setdefault(edge.consumer, []).append(edge.producer)
+        ancestors, pending = set(), [occurrence]
+        while pending:
+            self.check_stop()
+            current = pending.pop()
+            if current not in ancestors:
+                ancestors.add(current)
+                pending.extend(parents.get(current, ()))
+        selected = {}
+        for edge in self.graph.value_edges:
+            if edge.input_port == 'model' and edge.consumer in ancestors:
+                selected.setdefault(edge.producer, []).append(dict(step=edge.step,
+                    predictor_digest=identity(self.pins[edge.consumer]), prediction=edge.consumer))
+        return selected
+
+    def retain_graph_output(self, occurrence, uri):
+        """Keep only this sealed output's original upstream models before publication."""
+        for fit, selection in self._output_selections(occurrence).items():
+            provenance = dict(uri=uri, selection=selection, parent_action_id=self.action.action_id,
+                write_occurrence=occurrence, plan_id=self.physical.plan_id, dag_id=self.graph.dag_id,
+                sources={s.source_id: dict(identity_digest=identity(thaw_record_value(s.immutable_identity)),
+                    version=s.immutable_identity.get('version')) for s in self.physical.sources})
+            self.controls[fit].retain_table(occurrence, provenance, write_occurrence=occurrence)
+
+    def confirm_graph_output(self, occurrence, receipt):
+        """Confirm the original child-scope receipt without executing or importing a model."""
+        for fit in self._output_selections(occurrence):
+            confirm_table_consumption(self.action, fit, self.deployment.binding, receipt,
+                                      write_occurrence=occurrence)
+
     def cancel(self):
+        failure = None
         for runtime in self.controls.values():
-            runtime.cancel()
+            try:
+                runtime.cancel()
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
+                elif exc is not failure:
+                    failure.add_note('Fit cancellation also failed: ' + str(exc))
+        if failure is not None:
+            raise failure
 
     def drain_cancel(self, deadline):
         pending = list(self.controls.values())
         while pending:
-            pending = [runtime for runtime in pending if not runtime.cancel()]
+            remaining_controls, failure = [], None
+            for runtime in pending:
+                try:
+                    if not runtime.cancel():
+                        remaining_controls.append(runtime)
+                except BaseException as exc:
+                    remaining_controls.append(runtime)
+                    if failure is None:
+                        failure = exc
+                    elif exc is not failure:
+                        failure.add_note('Fit cancellation also failed: ' + str(exc))
+            # Provider errors are not permission to replay its request. All
+            # siblings got this round; retain every original runtime for close.
+            if failure is not None:
+                raise failure
+            pending = remaining_controls
             if not pending:
                 return
             remaining = deadline - time.monotonic()
@@ -161,8 +242,17 @@ class FitDependencies:
             time.sleep(min(.05, remaining))
 
     def release(self):
+        failure = None
         for key in self.results:
-            self.controls[key].release_active()
+            try:
+                self.controls[key].release_active()
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
+                elif exc is not failure:
+                    failure.add_note('Fit release also failed: ' + str(exc))
+        if failure is not None:
+            raise failure
 
 
 def fix_input(occurrence, columns, *, graph, physical, action, image, services, check_stop, media, media_roots):
@@ -171,7 +261,9 @@ def fix_input(occurrence, columns, *, graph, physical, action, image, services, 
     source = next((s for s in physical.sources if s.source_id == occurrence), None)
     proof = source_proof(graph, physical, occurrence)
     if source is not None:
-        return direct_training_input(source, columns, proof=proof, bounds=services.bounds,
+        node = next(node for node in graph.nodes if node.occurrence_id == occurrence)
+        return direct_training_input(source, columns,
+            declaration=node.kernel.configuration.get('fixed_dataset_source'), proof=proof, bounds=services.bounds,
             check_stop=check_stop, media=media, media_roots=media_roots)
     uri, version = publish_training_input(occurrence, proof, action=action, image=image,
         services=services, check_stop=check_stop)

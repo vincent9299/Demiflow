@@ -47,7 +47,7 @@ def worker_arguments(name, arguments):
     if type(arguments) is not dict:
         raise ForgeError('Worker run arguments must be an object', code='invalid_request')
     if name == 'run_prepare':
-        internal = {k: v for k, v in arguments.items() if k in {'reserved_run_id', 'prepare_request_id', 'native_deployment', 'training_location', 'capacity_domain', 'environment_names', 'executable_dirs'}}
+        internal = {k: v for k, v in arguments.items() if k in {'reserved_run_id', 'prepare_request_id', 'native_deployment', 'training_location', 'capacity_domain', 'capacity_scratch_bytes', 'environment_names', 'executable_dirs'}}
         public = {k: v for k, v in arguments.items() if k not in internal}
         # request_id belongs to the parent receipt wrapper, not _prepare.
         if 'request_id' in public:
@@ -71,6 +71,9 @@ def worker_arguments(name, arguments):
             elif key == 'capacity_domain':
                 from demiflow.forge.runs.native_resources import capacity_domain
                 capacity_domain(value)
+            elif key == 'capacity_scratch_bytes':
+                from demiflow.forge.runs.native_resources import capacity_scratch_bytes
+                capacity_scratch_bytes(value)
             else:
                 Field('text', nullable=True).check(key, value)
         return {**values, **internal}

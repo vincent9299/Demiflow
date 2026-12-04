@@ -54,7 +54,7 @@ def test_async_materialize_spills_reuses_and_writes(tmp_path):
     data, actor = DataAPI(executor), CountingActor(event_path)
     cached = (
         data.from_items([{'i': i} for i in range(5)])
-        .map_async(actor, concurrency=2, queue_depth=2)
+        .map(actor, concurrency=2, queue_depth=2)
         .filter(lambda row: row['i'] != 3)
         .map(lambda row: {'i': row['i'], 'value': row['value'] + 1})
         .materialize()
@@ -64,7 +64,7 @@ def test_async_materialize_spills_reuses_and_writes(tmp_path):
     assert any(e["event"] == "close" for e in observed)
     assert all(e["pid"] != os.getpid() for e in observed if e["event"] in ("start", "call", "close"))
     assert cached.count() == 4
-    assert sorted(cached.take_all(), key=lambda row: row['i']) == [
+    assert sorted(cached.take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda row: row['i']) == [
         {'i': i, 'value': i * 2 + 1} for i in [0, 1, 2, 4]
     ]
     handle = cached._source.handle
@@ -96,7 +96,7 @@ def test_failed_materialize_cleans_only_its_spills(tmp_path):
     event_path = tmp_path / 'failed-events'
     actor = CountingActor(event_path, fail_at=2)
     with pytest.raises(ValueError, match='injected materialize failure'):
-        data.from_items([{'i': i} for i in range(4)]).map_async(actor, concurrency=1).materialize()
+        data.from_items([{'i': i} for i in range(4)]).map(actor, concurrency=1).materialize()
     assert any(e['event'] == 'close' for e in events(event_path))
     failed = RunJournal(executor._run_ref.directory)
     assert failed.execution_status()['status'] == 'failed'
@@ -124,7 +124,7 @@ def test_failed_materialize_cleans_only_its_spills(tmp_path):
     assert failed.directory != handle._store.root.parent
     assert not list((failed.directory / '.dataflow-store').rglob('*.tmp'))
     assert all(handle._store.inspect(ref) for ref in refs)
-    assert previous.take_all() == [{'i': -1}]
+    assert previous.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i': -1}]
     previous.release()
     executor.close()
 
@@ -133,8 +133,8 @@ def test_empty_async_materialize_closes_actor(tmp_path):
     executor = LocalDatasetExecutor(workers=1)
     event_path = tmp_path / 'empty-events'
     actor = CountingActor(event_path)
-    cached = DataAPI(executor).from_items([]).map_async(actor).materialize()
-    assert cached.count() == 0 and cached.take_all() == []
+    cached = DataAPI(executor).from_items([]).map(actor).materialize()
+    assert cached.count() == 0 and cached.take_all(max_rows=1_000_000, max_bytes=1024**3) == []
     observed = events(event_path)
     assert not [e for e in observed if e['event'] == 'call']
     assert any(e['event'] == 'close' and e['pid'] != os.getpid() for e in observed)
@@ -153,10 +153,10 @@ def test_batch_materialize_reuses_complete_batches(tmp_path):
 
     cached = (
         data.from_items([{'i': i} for i in range(5)])
-        .batch_map(summarize, max_batch=2, concurrency=1)
+        .map_batches(summarize, batch_size=2, concurrency=1, batch_format='rows')
         .materialize()
     )
-    assert sorted(row['total'] for row in cached.take_all()) == [1, 4, 5]
+    assert sorted(row['total'] for row in cached.take_all(max_rows=1_000_000, max_bytes=1024**3)) == [1, 4, 5]
     assert cached.count() == 3 and [e["count"] for e in events(calls)] == [2, 2, 1]
     assert cached.map(lambda row: {'total': row['total'] * 2}).count() == 3
     assert [e["count"] for e in events(calls)] == [2, 2, 1]
@@ -204,7 +204,7 @@ def test_materialization_retains_snapshot_for_reused_mutable_input():
             row['value'][:] = [i]
             yield row
     cached = DataAPI(executor).from_iter(rows).materialize()
-    assert cached.take_all() == [{'value': [i]} for i in range(4)]
-    cached.take_all()[0]['value'].append('consumer mutation')
-    assert cached.take_all()[0] == {'value': [0]}
+    assert cached.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': [i]} for i in range(4)]
+    cached.take_all(max_rows=1_000_000, max_bytes=1024**3)[0]['value'].append('consumer mutation')
+    assert cached.take_all(max_rows=1_000_000, max_bytes=1024**3)[0] == {'value': [0]}
     executor.close()

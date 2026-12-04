@@ -9,14 +9,12 @@ carrier and never contact a cluster.
 """
 import contextlib
 import hashlib
-import io
 import json
 import sqlite3
 import sys
 import tempfile
 import threading
 import time
-import zipfile
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -30,7 +28,6 @@ import _runtime_v3_h_doubles as D
 
 D.assert_tree()
 df = D.install()
-D.install_fake_seal()
 
 
 @pytest.fixture(autouse=True)
@@ -39,10 +36,10 @@ def _ray_carrier_double(monkeypatch):
     monkeypatch.setitem(sys.modules, 'ray', ray)
     monkeypatch.setitem(sys.modules, 'ray.exceptions', ray.exceptions)
     monkeypatch.setattr(WH, 'WorkerRuntime', FakeRuntime)
-    monkeypatch.setattr(HOSTS, '_RAY_AVAILABLE', True)
-    monkeypatch.setattr(HOSTS, 'ray', ray, raising=False)
-    monkeypatch.setattr(HOSTS, 'RayActorError', ray.exceptions.RayActorError, raising=False)
-    monkeypatch.setattr(HOSTS, 'GetTimeoutError', ray.exceptions.GetTimeoutError, raising=False)
+    monkeypatch.setattr(RAY_HOSTS, '_RAY_AVAILABLE', True)
+    monkeypatch.setattr(RAY_HOSTS, 'ray', ray, raising=False)
+    monkeypatch.setattr(RAY_HOSTS, 'RayActorError', ray.exceptions.RayActorError, raising=False)
+    monkeypatch.setattr(RAY_HOSTS, 'GetTimeoutError', ray.exceptions.GetTimeoutError, raising=False)
     yield
 
 # dataflow_hosts defines RayHostEndpoint only when the carrier imports, so bind
@@ -53,10 +50,10 @@ sys.modules['ray.exceptions'] = _RAY.exceptions
 
 from demiflow.execution.journal import dataflow_authority as AUTH
 from demiflow.execution.storage import staging as ARTIFACT_PORT
-from demiflow.execution.seal import runtime_bundle as ART
 from demiflow.execution.hosts import configuration as HOST_DOMAIN
 from demiflow.execution.hosts import dataflow_control as CTRL
 from demiflow.execution.hosts import endpoints as HOSTS
+from demiflow.execution.hosts import ray_endpoints as RAY_HOSTS
 from demiflow.execution.action_driver import services as DRIVER_SERVICES
 from demiflow.execution.worker import runtime as WORKER_SERVICES
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -205,6 +202,42 @@ def worker_client(replies=None, error=None, expires=None):
     return WORKER_SERVICES.WorkerJournalClient(transport=t, lease=lease, bounds=BIG), t, lease
 
 
+def test_worker_journal_old_view_cannot_send_or_consume_new_work_reply(monkeypatch):
+    _, transport, lease = worker_client()
+    root = WORKER_SERVICES.WorkerJournalClient(
+        transport=transport, lease=lease, bounds=BIG, action_id='action-1')
+    work = df.PartitionWork('demiflow.partition_work.v1', oid('original-work'), 'stage-1', 'p0', (), ())
+    operation = oid('same-effect-scope')
+    old = root.bind_work(work, assignment_epoch=1)
+    with pytest.raises(DataflowError, match='business needs an original work view'):
+        root.reserve(operation, {'requests': 1})
+    old.reserve(operation, {'requests': 1})
+    first = transport.requests[-1]
+    assert first.work_id == work.work_id and first.assignment_epoch == 1
+    assert first.operation_id != operation and first.payload['operation_id'] == operation
+    with pytest.raises(DataflowError, match='original requests drain'):
+        root.bind_work(work, assignment_epoch=2)
+
+    # Stand in for a later coordinator release to exercise immutable stale views.
+    assert not root._pending
+    root._active_work = None
+    current = root.bind_work(work, assignment_epoch=2)
+    with pytest.raises(DataflowError, match='work view is no longer active'):
+        old.reserve(operation, {'requests': 1})
+
+    def reply_from_old_work(event, *, deadline_ms):
+        assert event.assignment_epoch == 2 and event.work_id == current.active_work_id
+        assert event.payload['operation_id'] == operation and event.operation_id != first.operation_id
+        assert tuple(root._pending) == (event.operation_id,)
+        return ControlReply(operation_id=first.operation_id, status='ok', payload={},
+                            payload_ref=None, error_code=None)
+
+    monkeypatch.setattr(transport, 'request', reply_from_old_work)
+    with pytest.raises(DataflowError, match='reply operation_id does not match'):
+        current.reserve(operation, {'requests': 1})
+    assert not root._pending
+
+
 class FakeConnection:
     def __init__(self):
         self.out = []
@@ -306,10 +339,14 @@ class FakeExecutor:
     def request_cut(self, r):
         self.cuts.append(r)
 
+    def receive(self, command):
+        assert command['kind'] == 'receipt'
+        self.accept_receipt(command['commit_id'], cut_id=command['cut_id'])
+
     def accept_receipt(self, commit_id, *, cut_id):
         self.receipts.append((commit_id, cut_id))
 
-    def cancel(self, reason, *, deadline_ms):
+    def cancel(self, reason, *, deadline_ms, progress=None):
         self.cancelled = (reason, deadline_ms)
 
     def close(self):
@@ -317,7 +354,8 @@ class FakeExecutor:
 
 
 class FakeRuntime(WORKER_SERVICES.WorkerRuntime):
-    def __init__(self, launch_spec, *, control=None, manifest_loader=None):
+    def __init__(self, launch_spec, *, control=None, peer_bind_host="127.0.0.1"):
+        assert peer_bind_host == "127.0.0.1"
         self._control = control
         self._v3_config = dict(launch_spec.get('dataflow_v3') or {})
         self._v3_executor = None
@@ -382,7 +420,7 @@ def doubled_endpoint(cls, services, phase='TERMINATED'):
     if not hasattr(services, 'resources'):
         services.resources = FakeManager(phase)
     HOSTS._EndpointBase.__init__(ep, mklease('local'), services=services)
-    if cls is HOSTS.RayHostEndpoint:
+    if cls is RAY_HOSTS.RayHostEndpoint:
         ep._pending_pull = None
         ep._pull_limit = 0
         ep._pull_started = 0.0
@@ -391,7 +429,7 @@ def doubled_endpoint(cls, services, phase='TERMINATED'):
     ep._state = FakeState()
     ep._manager = services.resources
     ep._model = FakeModel()
-    ep._sock = NS(settimeout=lambda t: None)
+    ep._sock = NS(settimeout=lambda t: None, gettimeout=lambda: None)
     ep._argv = ('x',)
     return ep
 
@@ -538,63 +576,51 @@ def test_h010():
 
 # ===== H011-H014 artifacts =====
 
-def test_h011():
-    tmp = newtmp()
-    store = make_store(tmp)
-    p1 = store.put(iter([json.dumps({'name': 'mod_a', 'code': 'x'}).encode()]), max_bytes=1 << 20, media_type='application/json')
-    p2 = store.put(iter([json.dumps({'name': 'mod_b', 'code': 'y'}).encode()]), max_bytes=1 << 20, media_type='application/json')
-    pin = store.put(iter([b'pin']), max_bytes=100, media_type='x')
-    sealed = df.SealedExecution(logical_ref=pin, physical_ref=pin, programs=(p1, p2), code_pin_ref=pin,
-                                identity_bridge_ref=pin, source_refs=(), constants_ref=pin)
-    bundle = ART.stage_runtime_bundle(sealed, store=store, bounds=BIG)
-    raw = b''.join(store.read(bundle, max_bytes=1 << 20))
-    with zipfile.ZipFile(io.BytesIO(raw)) as z:
-        man = json.loads(z.read('manifest.json'))
-        assert man['modules'] == {'mod_a': p1.digest, 'mod_b': p2.digest}
-        assert man['schema'] == ART.BUNDLE_SCHEMA
-    p3 = store.put(iter([json.dumps({'name': 'mod_a', 'code': 'DIFF'}).encode()]), max_bytes=1 << 20, media_type='application/json')
-    sealed2 = df.SealedExecution(logical_ref=pin, physical_ref=pin, programs=(p1, p3), code_pin_ref=pin,
-                                 identity_bridge_ref=pin, source_refs=(), constants_ref=pin)
-    with pytest.raises(DataflowError) as ei:
-        ART.stage_runtime_bundle(sealed2, store=store, bounds=BIG)
-    assert ei.value.code == 'INVALID_CONTRACT'
+def test_h011(tmp_path, monkeypatch):
+    """The actual business-source loader verifies the sealed module bytes and pin."""
+    from demiflow.execution.seal.business_sources import mount_sources, source_media
+    from demiflow.execution.contracts.recovery_contract import identity
+    from test_runtime_v3_artifact_accounting import store_fixture
+    with store_fixture(tmp_path/'run') as (_, store, _):
+        raw = b'VALUE = 7\n'
+        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=source_media('sealed_module'))
+        refs = {'sealed_module': asdict(ref)}
+        expected = {'sealed_module': {'sha256': ref.digest, 'bytes': len(raw), 'package': False}}
+        monkeypatch.setattr(sys, 'path', list(sys.path))
+        mount_sources(refs, expected, store=store, cache=tmp_path/'cache')
+        assert (tmp_path/'cache'/'business'/identity(expected)/'sealed_module.py').read_bytes() == raw
+        with pytest.raises(DataflowError, match='Business source differs from the program pin'):
+            mount_sources(refs, {'sealed_module': {**expected['sealed_module'], 'sha256': '0'*64}},
+                          store=store, cache=tmp_path/'bad-pin')
 
 
-def test_h012():
-    tmp = newtmp()
-    store = make_store(tmp)
-    p1 = store.put(iter([json.dumps({'name': 'm'}).encode()]), max_bytes=1 << 20, media_type='application/json')
-    pin = store.put(iter([b'pin']), max_bytes=100, media_type='x')
-    sealed = df.SealedExecution(logical_ref=pin, physical_ref=pin, programs=(p1,), code_pin_ref=pin,
-                                identity_bridge_ref=pin, source_refs=(), constants_ref=pin)
-    bundle = ART.stage_runtime_bundle(sealed, store=store, bounds=BIG)
-    cache = tmp / 'cache'
-    out = ART.fetch_runtime_bundle(bundle, cache=cache, store=store, bounds=BIG)
-    assert out == cache / bundle.digest and (out / 'manifest.json').exists()
-    assert not list(cache.glob('.bundle-*'))
-    b = io.BytesIO()
-    with zipfile.ZipFile(b, 'w') as z:
-        z.writestr('../escape', 'x')
-    evil = store.put(iter([b.getvalue()]), max_bytes=1 << 20, media_type='application/zip')
-    with pytest.raises(DataflowError) as ei:
-        ART.fetch_runtime_bundle(evil, cache=tmp / 'c2', store=store, bounds=BIG)
-    assert ei.value.code == 'INVALID_CONTRACT'
-    assert not list((tmp / 'c2').glob('.bundle-*'))
-    b = io.BytesIO()
-    with zipfile.ZipFile(b, 'w') as z:
-        zi = zipfile.ZipInfo('link')
-        zi.external_attr = (0o120777 << 16)
-        z.writestr(zi, 't')
-    sym = store.put(iter([b.getvalue()]), max_bytes=1 << 20, media_type='application/zip')
-    with pytest.raises(DataflowError):
-        ART.fetch_runtime_bundle(sym, cache=tmp / 'c3', store=store, bounds=BIG)
+
+def test_h012(tmp_path):
+    """Retired ZIP extraction attacks are exercised against the real source cache."""
+    from demiflow.execution.seal.business_sources import mount_sources, source_media
+    from test_runtime_v3_artifact_accounting import store_fixture
+    with store_fixture(tmp_path/'run') as (_, store, _):
+        raw = b'VALUE = 7\n'
+        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=source_media('sealed_module'))
+        fact = {'sha256': ref.digest, 'bytes': len(raw), 'package': False}
+        with pytest.raises(DataflowError, match='canonical relative file'):
+            mount_sources({'sealed_module:../escape': asdict(ref)}, {'sealed_module:../escape': fact},
+                          store=store, cache=tmp_path/'cache')
+        outside = tmp_path/'outside'
+        outside.mkdir()
+        cache = tmp_path/'linked-cache'
+        cache.symlink_to(outside, target_is_directory=True)
+        with pytest.raises(DataflowError, match='Business code cache contains a symlink'):
+            mount_sources({'sealed_module': asdict(ref)}, {'sealed_module': fact}, store=store, cache=cache)
+        assert list(outside.iterdir()) == [] and not (tmp_path/'escape').exists()
+
 
 
 def test_h013():
     tmp = newtmp()
     store = make_store(tmp)
     challenge = store.put(iter([b'challenge-bytes']), max_bytes=100, media_type='x')
-    host = df.HostDescriptor(host_id='host-1', provider='local', runtime_revision='r',
+    host = df.HostDescriptor(host_id='local', provider='local', runtime_revision='r',
                              store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
     proof = HOST_DOMAIN.verify_host_domain(host, store=store, challenge=challenge, bounds=BIG)
     assert proof.durable and proof.challenge_digest == challenge.digest
@@ -604,7 +630,7 @@ def test_h013():
         HOST_DOMAIN.verify_host_domain(host, store=store, challenge=wrong, bounds=BIG)
     with pytest.raises(DataflowError) as ei:
         HOST_DOMAIN.verify_host_domain(host, store=store, challenge=aref('absent'), bounds=BIG)
-    assert ei.value.code == 'UNKNOWN_EFFECT'
+    assert ei.value.code == 'RESOURCE_INFEASIBLE'  # Missing proof cannot admit this host.
     host2 = df.HostDescriptor(host_id='h2', provider='local', runtime_revision='r',
                               store_domains=('other',), logical_resources={}, isolation_capabilities=())
     with pytest.raises(DataflowError):
@@ -634,11 +660,11 @@ def test_h015():
     with driver_env('h015') as e:
         rayh = df.HostDescriptor(host_id='ray-1', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST, rayh), resources=FakeManager())
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST, rayh), resources=FakeManager())
         ep = HOSTS.make_host_endpoint(mklease('local'), services=services)
         assert isinstance(ep, HOSTS.LocalHostEndpoint)
         ep2 = HOSTS.make_host_endpoint(mklease('ray-1'), services=services)
-        assert isinstance(ep2, HOSTS.RayHostEndpoint)
+        assert isinstance(ep2, RAY_HOSTS.RayHostEndpoint)
         with pytest.raises(DataflowError) as ei:
             HOSTS.make_host_endpoint(mklease('nope'), services=services)
         assert ei.value.code == 'INVALID_CONTRACT'
@@ -651,22 +677,22 @@ def test_h016(monkeypatch):
     import demiflow.execution.hosts.endpoints as W
     import demiflow.execution.hosts.worker_bootstrap as B
     with driver_env('h016') as e:
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
         ep = doubled_endpoint(HOSTS.LocalHostEndpoint, services)
         assignment = mkassignment()
         calls = []
-        ep._build_launch = lambda a: ({'dataflow_v3': {}}, {'grant_id': 'g', 'scope_id': 'action-1'}, {'sha256': oid('pin')})
-        ep._send_k3 = lambda kind, payload: calls.append(kind) or {}
-        monkeypatch.setattr(B, 'recv_message', lambda sock: {'kind': 'Register'})
+        ep._build_launch = lambda a, **kwargs: ({'dataflow_v3': {}}, {'grant_id': 'g', 'scope_id': 'action-1'}, {'sha256': oid('pin')})
+        ep._send_k3 = lambda kind, payload, **options: calls.append(kind) or {}
+        monkeypatch.setattr(B, 'recv_message', lambda sock, **options: {'kind': 'Register'})
         monkeypatch.setattr(W, 'WorkerProtocolModel', FakeModel)
         monkeypatch.setattr(WORKER_CONTRACT, 'make_worker_control_assignment', lambda *a, **k: {'restore_point': None})
         ep._connector.driver_socks = {'alloc-1': ep._sock}
         with pytest.raises(DataflowError, match='staged'):
-            ep.activate(assignment)
-        ep.prepare(assignment)
+            ep.activate(assignment, deadline_ms=POLICY.control_timeout_ms)
+        ep.prepare(assignment, deadline_ms=POLICY.control_timeout_ms)
         assert ep._connector.staged
         assert ep._manager is services.resources  # one allocator, staged before spawn
-        ep.activate(assignment)
+        ep.activate(assignment, deadline_ms=POLICY.control_timeout_ms)
         assert ep._activated and calls == ['VerifyArtifactAndCapabilities', 'Restore', 'Activate', 'Assign']
         ep2 = doubled_endpoint(HOSTS.LocalHostEndpoint, services)
         ep2._build_launch = ep._build_launch
@@ -674,7 +700,7 @@ def test_h016(monkeypatch):
             raise DataflowError('RESOURCE_INFEASIBLE', 'spawn preparation failed')
         ep2._connector.stage = fail_stage
         with pytest.raises(DataflowError):
-            ep2.prepare(assignment)
+            ep2.prepare(assignment, deadline_ms=POLICY.control_timeout_ms)
         assert not ep2._activated and not ep2._provider.absent_calls
 
 
@@ -688,6 +714,7 @@ def test_h017(monkeypatch):
     sender, ep._sock = socket.socketpair()
     ep._control_reader = B.ControlFrameReader(ep._sock, timeout_s=1)
     ep._services = NS(bounds=BIG, policy=POLICY)
+    ep._frame_admission = None
     ep._events = deque()
     try:
         B.send_messages(sender, [{'type': 'worker_event', 'event': payload} for _ in range(5)])
@@ -704,13 +731,17 @@ def test_h017(monkeypatch):
 
 def test_h018():
     with driver_env('h018') as e:
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
         ep = doubled_endpoint(HOSTS.LocalHostEndpoint, services)
-        cut = NS(cut_id='cut-1', sequence=1, plan_revision=1, route_epoch=0, participants=('s:p0',), final=False)
+        cut = NS(cut_id='cut-1', sequence=1, plan_revision=1, route_epoch=0, participants=('s:p0',), final=False,
+                 work_assignments={oid('work'): (ep._allocation_id, ep._boot_id, 1)})
         with pytest.raises(DataflowError) as ei:
             ep.request_cut(cut)
         assert ei.value.code == 'FENCED'
         ep._activated = True
+        with pytest.raises(DataflowError, match='original active work'):
+            ep.request_cut(cut)
+        ep._work_binding, ep._work_started = (oid('work'), 1), True
         ep.request_cut(cut)
         ep.request_cut(cut)
         assert len(ep._connector.cuts) == 1
@@ -722,11 +753,11 @@ def test_h018():
 
 def test_h019():
     with driver_env('h019') as e:
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
         ep = doubled_endpoint(HOSTS.LocalHostEndpoint, services, phase='RUNNING')
         ep._scope_id = 'scope-1'
         sent = []
-        ep._send_k3 = lambda kind, payload: sent.append((kind, payload)) or {}
+        ep._send_k3 = lambda kind, payload, **options: sent.append((kind, payload)) or {}
         ep.cancel('done', deadline_ms=100)
         assert sent[0][0] == 'Cancel' and sent[0][1]['reason'] == 'done'
         assert not ep.closed()  # cancel receipt alone cannot free physical capacity
@@ -737,7 +768,7 @@ def test_h019():
 
 def test_h020():
     with driver_env('h020') as e:
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
         ep = doubled_endpoint(HOSTS.LocalHostEndpoint, services, phase='RUNNING')
         ep._scope_id = 'scope-1'
         assert ep.closed() is False
@@ -749,8 +780,8 @@ def test_h021(monkeypatch):
     with driver_env('h021') as e:
         rayh = df.HostDescriptor(host_id='local', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
-        ep = doubled_endpoint(HOSTS.RayHostEndpoint, services)
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
+        ep = doubled_endpoint(RAY_HOSTS.RayHostEndpoint, services)
         # This is the K3 staging-order unit, with no artifact store/real program.
         # Credential selection is exercised through real Ray native API cases.
         import demiflow.execution.hosts.environment as envs
@@ -759,15 +790,15 @@ def test_h021(monkeypatch):
         monkeypatch.setattr(envs, 'allocation_environment',
             lambda assignment, **kwargs: selected.append(assignment) or {})
         ep._connector.stage_environment = lambda allocation_id, environment: None
-        ep._build_launch = lambda a: ({'dataflow_v3': {}}, {'grant_id': 'g', 'scope_id': 'scope-1'}, {'sha256': oid('pin')})
+        ep._build_launch = lambda a, **kwargs: ({'dataflow_v3': {}}, {'grant_id': 'g', 'scope_id': 'scope-1'}, {'sha256': oid('pin')})
         ep._open_scope = lambda *a: None
         ep._apply = lambda *a: None
         monkeypatch.setattr(WORKER_CONTRACT, 'make_worker_control_assignment', lambda *a, **k: {'restore_point': None})
         assignment = mkassignment()
-        ep._send_k3 = lambda kind, payload: ep._connector.handled.append(kind) or {}
+        ep._send_k3 = lambda kind, payload, **options: ep._connector.handled.append(kind) or {}
         with pytest.raises(DataflowError, match='staged'):
-            ep.activate(assignment)
-        ep.prepare(assignment)
+            ep.activate(assignment, deadline_ms=POLICY.control_timeout_ms)
+        ep.prepare(assignment, deadline_ms=POLICY.control_timeout_ms)
         observed = {'phase':'RUNNING', 'boot_id':ep._boot_id, 'allocation_id':ep._allocation_id,
                     'effective_resources':{'cpu_millis':1000, 'memory_bytes':1048576}}
         selected_binding = [None]
@@ -775,11 +806,12 @@ def test_h021(monkeypatch):
         for invalid in (None, {**observed, 'phase':'PENDING'}, {**observed, 'boot_id':'other'}):
             selected_binding[0] = None if invalid is None else {'spec_hash':oid('resource-spec'), 'observation':invalid}
             with pytest.raises(DataflowError, match='running allocation'):
-                ep.activate(assignment)
+                ep.activate(assignment, deadline_ms=POLICY.control_timeout_ms)
             assert not ep._connector.handled
         selected_binding[0] = {'spec_hash':oid('resource-spec'), 'observation':observed}
-        ep.activate(assignment)
-        assert ep._allocation_envelope == {'allocation_id':ep._allocation_id,
+        ep.activate(assignment, deadline_ms=POLICY.control_timeout_ms)
+        assert ep._allocation_envelope == {'schema':'demiflow.allocation_envelope.v2',
+            'scratch_bytes':0, 'control_reserved':None, 'allocation_id':ep._allocation_id,
             'spec_hash':oid('resource-spec'), 'cpu_millis':1000, 'memory_bytes':1048576,
             'resource_directory':str(e.ctx.directory/'worker-cache'/ep._allocation_id)}
         assert ep._activated
@@ -791,8 +823,8 @@ def test_h022():
     with driver_env('h022') as e:
         rayh = df.HostDescriptor(host_id='local', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
-        ep = doubled_endpoint(HOSTS.RayHostEndpoint, services)
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
+        ep = doubled_endpoint(RAY_HOSTS.RayHostEndpoint, services)
         ev = mk_event('e')
         ep._connector.pulled = [ev, ev, ev]
         got = ep.poll(max_events=2, deadline_ms=100)
@@ -800,7 +832,7 @@ def test_h022():
 
         class DeadConn(FakeConn):
             def pull(self, aid, limit):
-                raise HOSTS.RayActorError('actor died')
+                raise RAY_HOSTS.RayActorError('actor died')
 
         ep._connector = DeadConn()
         with pytest.raises(DataflowError, match='UNKNOWN_EFFECT'):
@@ -811,13 +843,17 @@ def test_h023():
     with driver_env('h023') as e:
         rayh = df.HostDescriptor(host_id='local', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
-        ep = doubled_endpoint(HOSTS.RayHostEndpoint, services)
-        cut = NS(cut_id='cut-1', sequence=1, plan_revision=1, route_epoch=0, participants=('s:p0',), final=False)
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
+        ep = doubled_endpoint(RAY_HOSTS.RayHostEndpoint, services)
+        cut = NS(cut_id='cut-1', sequence=1, plan_revision=1, route_epoch=0, participants=('s:p0',), final=False,
+                 work_assignments={oid('work'): (ep._allocation_id, ep._boot_id, 1)})
         with pytest.raises(DataflowError) as ei:
             ep.request_cut(cut)
         assert ei.value.code == 'FENCED'
         ep._activated = True
+        with pytest.raises(DataflowError, match='original active work'):
+            ep.request_cut(cut)
+        ep._work_binding, ep._work_started = (oid('work'), 1), True
         ep.request_cut(cut)
         ep.request_cut(cut)
         assert len(ep._connector.cuts) == 1
@@ -827,10 +863,10 @@ def test_h024():
     with driver_env('h024') as e:
         rayh = df.HostDescriptor(host_id='local', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
-        ep = doubled_endpoint(HOSTS.RayHostEndpoint, services)
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
+        ep = doubled_endpoint(RAY_HOSTS.RayHostEndpoint, services)
         ep._scope_id = 'scope-1'
-        ep._send_k3 = lambda kind, payload: {}
+        ep._send_k3 = lambda kind, payload, **options: {}
         ep.cancel('actor died', deadline_ms=100)
         assert not ep._closed_flag and ep._provider.absent_calls == []
         assert ep.closed()  # only allocator-confirmed exit releases capacity
@@ -840,8 +876,8 @@ def test_h025():
     with driver_env('h025') as e:
         rayh = df.HostDescriptor(host_id='local', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
-        ep = doubled_endpoint(HOSTS.RayHostEndpoint, services, phase='RUNNING')
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
+        ep = doubled_endpoint(RAY_HOSTS.RayHostEndpoint, services, phase='RUNNING')
         ep._scope_id = 'scope-1'
         assert ep.closed() is False
         ep._manager = FakeManager('TERMINATED')
@@ -851,7 +887,7 @@ def test_h025():
 def test_h028():
     with driver_env('h028') as e:
         resources = FakeManager()
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,), resources=resources)
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,), resources=resources)
         ep = HOSTS.LocalHostEndpoint(mklease('local'), services=services)
         ep2 = HOSTS.LocalHostEndpoint(mklease('local'), services=services)
         assert not ep._activated and ep._scope_id is None
@@ -865,9 +901,9 @@ def test_h029():
         rayh = df.HostDescriptor(host_id='local', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
         resources = FakeManager()
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,), resources=resources)
-        ep = HOSTS.RayHostEndpoint(mklease('local'), services=services)
-        ep2 = HOSTS.RayHostEndpoint(mklease('local'), services=services)
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,), resources=resources)
+        ep = RAY_HOSTS.RayHostEndpoint(mklease('local'), services=services)
+        ep2 = RAY_HOSTS.RayHostEndpoint(mklease('local'), services=services)
         assert ep._activated is False and ep._scope_id is None
         assert ep._manager is ep2._manager is resources
         assert ep._connector is ep2._connector is resources.provider._control
@@ -907,12 +943,12 @@ def test_h027(monkeypatch):
         s1 = DRIVER_SERVICES.make_driver_services(action, policy=POLICY, bounds=BIG)
         prog_raw = json.dumps({'name': 'mod'}).encode()
         program_ref = s1.store.put(iter([prog_raw]), max_bytes=1 << 20, media_type='application/json')
-        constants_ref = s1.store.put(iter([json.dumps({'k': 1}).encode()]), max_bytes=1 << 20, media_type='application/json')
+        from demiflow.execution.seal.plan import CONSTANTS_SCHEMA, CONSTANTS_MEDIA
+        constants = {'schema': CONSTANTS_SCHEMA, 'action_id': 'action-a', 'dag_id': oid('dag'),
+                     'constants': {oid('occ'): {'k': 1}}}
+        constants_ref = s1.store.put(iter([json.dumps(constants, sort_keys=True, separators=(',', ':')).encode()]),
+                                    max_bytes=1 << 20, media_type=CONSTANTS_MEDIA)
         placeholder = aref('pin')
-        sealed_stage = df.SealedExecution(logical_ref=placeholder, physical_ref=placeholder, programs=(program_ref,),
-                                          code_pin_ref=placeholder, identity_bridge_ref=placeholder, source_refs=(),
-                                          constants_ref=constants_ref)
-        bundle_ref = ART.stage_runtime_bundle(sealed_stage, store=s1.store, bounds=BIG)
         grant_doc = {'run_id': ctx.ref.run_id, 'attempt': ctx.attempt, 'fence': ctx.fence,
                      'plan_revision': 2, 'controller_epoch': ctx.attempt, 'scope_id': 'scope-1'}
         grant_ref = s1.store.put(iter([json.dumps(grant_doc).encode()]), max_bytes=1 << 20, media_type='application/json')
@@ -920,9 +956,8 @@ def test_h027(monkeypatch):
                                host_id='local', endpoint_ref='ep', grant_ref=grant_ref, expires_at_ms=10 ** 13)
         plan_id = oid('plan')
         sealed_assign = df.SealedExecution(logical_ref=placeholder, physical_ref=placeholder, programs=(program_ref,),
-                                           code_pin_ref=bundle_ref, identity_bridge_ref=placeholder, source_refs=(),
+                                           code_pin_ref=placeholder, identity_bridge_ref=placeholder, source_refs=(),
                                            constants_ref=constants_ref)
-        D.SEAL_STATE.update(sealed=sealed_assign, plan_id=plan_id, plan_revision=2, program_ref=program_ref)
         assignment = df.WorkerAssignment(schema='demiflow.dataflow_assignment.v3', run_id=ctx.ref.run_id,
                                          action_id='action-a', attempt=ctx.attempt, fence=ctx.fence, plan_id=plan_id,
                                          plan_revision=2, lease=lease, sealed=sealed_assign, stages=(), inputs=(),
@@ -955,8 +990,10 @@ def test_h027(monkeypatch):
             values.prediction_bindings = {}
             return values
         monkeypatch.setattr(WORKER_SERVICES, 'load_worker_programs', load_programs)
-        rs = WORKER_SERVICES.make_runtime_services(assignment, transport=transport, cache=cache)
-        assert rs.store.store_id == 'store-1' and rs.constants == {'k': 1}
+        host = next(host for host in s1.hosts if host.host_id == lease.host_id)
+        rs = WORKER_SERVICES.make_runtime_services(assignment, transport=transport, cache=cache,
+                                                 host_source_domains=host.source_domains)
+        assert rs.store.store_id == 'store-1' and rs.constants == constants
         occ = hashlib.sha256(b'occ').hexdigest()
         assert occ in rs.programs and rs.programs[occ].digest == program_ref.digest
         assert 'check_grant' in transport.requests
@@ -1081,33 +1118,15 @@ def test_h037():
 
 
 def test_h056():
-    with driver_env('h056') as e:
-        svc = e.svc
-        binding = df.QueueBinding(action_id='action-1', source_id=None, mode='raw_fetch', contract_digest='d' * 64,
-                                  generation=None, pool=None, source_occurrence=None, fetch_occurrence=oid('f'), final_occurrence=None)
-        with pytest.raises(DataflowError) as ei:
-            svc.queue(df.QueueCommand(operation_id=oid('q1'), operation='drop_table', binding=binding, record_id=None, delivery_ref=None, row_ref=None), lease=None)
-        assert ei.value.code == 'INVALID_CONTRACT'
-        with pytest.raises(DataflowError) as ei:
-            svc.queue(df.QueueCommand(operation_id=oid('q2'), operation='poll', binding=binding, record_id=None, delivery_ref=None, row_ref=None), lease=None)
-        assert ei.value.code == 'INVALID_CONTRACT'
-        native = NS(action_id='action-1', poll=lambda cmd, *, lease: df.QueueReply(operation_id=cmd.operation_id, status='pending', delivery_ref=None, row_ref=None, native_fact_ref=None, retry_after_ms=0))
-        svc.bind_queue(native)
-        rep = svc.queue(df.QueueCommand(operation_id=oid('q3'), operation='poll', binding=binding, record_id=None, delivery_ref=None, row_ref=None), lease=None)
-        assert rep.status == 'pending'
+    with driver_env('test_h056') as e:
+        assert not hasattr(e.svc,'queue') and not hasattr(e.svc,'bind_queue')
+
 
 
 def test_h057():
-    client, t, lease = worker_client(replies={'queue': {'operation_id': 'q1', 'status': 'confirmed', 'delivery_ref': None, 'row_ref': None, 'native_fact_ref': None, 'retry_after_ms': 0}})
-    binding = df.QueueBinding(action_id='action-1', source_id=None, mode='raw_fetch', contract_digest='d' * 64,
-                              generation=None, pool=None, source_occurrence=None, fetch_occurrence=oid('f'), final_occurrence=None)
-    cmd = df.QueueCommand(operation_id=oid('q1'), operation='finalize', binding=binding, record_id=oid('r1'), delivery_ref=aref('delivery'), row_ref=aref('row'))
-    assert client.queue(cmd).status == 'confirmed'
-    assert t.requests[0].kind == 'queue'
-    client2, t2, _ = worker_client(error=DataflowError('UNKNOWN_EFFECT', 'lost'))
-    with pytest.raises(DataflowError) as ei:
-        client2.queue(cmd)
-    assert ei.value.code == 'UNKNOWN_EFFECT'
+    client,t,lease=worker_client()
+    assert not hasattr(client,'queue') and not t.requests
+
 
 
 def test_h066():
@@ -1132,6 +1151,7 @@ def test_h067():
                 break
             time.sleep(0.01)
         assert len(replies) == 1 and replies[0].reply.status == 'ok'
+        svc.acknowledge_reply(replies[0])
         with pytest.raises(DataflowError):
             svc.poll_replies(max_replies=0)
         assert svc.poll_replies(max_replies=8) == ()
@@ -1213,18 +1233,9 @@ def test_h074():
 
 
 def test_h075():
-    with driver_env('h075') as e:
-        svc = e.svc
-        native = NS(action_id='action-1')
-        svc.bind_queue(native)
-        svc.bind_queue(native)
-        with pytest.raises(DataflowError):
-            svc.bind_queue(NS(action_id='other'))
-        with pytest.raises(DataflowError):
-            svc.bind_queue(NS(action_id='action-1', different=True))
-        svc.close(deadline_ms=100)
-        with pytest.raises(DataflowError):
-            svc.bind_queue(native)
+    with driver_env('test_h075') as e:
+        assert not hasattr(e.svc,'queue') and not hasattr(e.svc,'bind_queue')
+
 
 
 # ===== H038-H044, H049-H053, H060 worker host =====
@@ -1548,7 +1559,7 @@ def test_h065():
 # ===== H054-H055, H058-H059 connectors / deliver =====
 
 def test_h054():
-    conn = object.__new__(HOSTS.DataflowRayConnector)
+    conn = object.__new__(RAY_HOSTS.DataflowRayConnector)
     host = conn.host_class()
     assert host.remote_options == {'max_restarts': 0, 'max_task_retries': 0, 'max_concurrency': 8}
     assert host._cls is WH.HostedDataflowWorker
@@ -1576,7 +1587,7 @@ def test_h055():
 
 def test_h058():
     with driver_env('h058') as e:
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
         ep = doubled_endpoint(HOSTS.LocalHostEndpoint, services)
         r = mk_reply('r')
         ep.deliver_reply(r)
@@ -1584,7 +1595,7 @@ def test_h058():
 
 
 def test_h059():
-    ep = HOSTS.RayHostEndpoint.__new__(HOSTS.RayHostEndpoint)
+    ep = RAY_HOSTS.RayHostEndpoint.__new__(RAY_HOSTS.RayHostEndpoint)
     ep._allocation_id = 'a'
     ep._connector = FakeConn()
     r = mk_reply('r')

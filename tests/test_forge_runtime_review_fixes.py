@@ -32,7 +32,16 @@ from test_forge_runtime_integration import _server, _request
 
 
 def control_fixture(root, digit="1", request=None, prepared=True, objects=()):
+    from demiflow import data
+    from demiflow.execution.host.inspection import capture_managed_pipeline
+    from demiflow.forge.project_io import write_control
+
     root = Path(root)
+    contract = capture_managed_pipeline(
+        lambda: data.range(1).take_all(max_rows=1, max_bytes=4096),
+        {}, limits=runs.DEFAULT_LIMITS).submission
+    report = dict(format='demiflow_forge_native_inspection_v1', native_contract=contract)
+    report['digest'] = content_digest(report)
     manifest = dict(
         format=runs.FORMAT,
         run_id="r" + digit * 24,
@@ -43,7 +52,8 @@ def control_fixture(root, digit="1", request=None, prepared=True, objects=()):
         limits=dict(runs.DEFAULT_LIMITS),
         parameter_path=None,
         created_at=time.time(),
-        report_digest="fixture",
+        report_digest=report['digest'],
+        native_submission=True,
         runtime_contract="demiflow_forge_runtime_v1",
         platform={"files": [{"path": "workbench/runs/worker.py"}]},
         prepare_request_id=request,
@@ -51,6 +61,7 @@ def control_fixture(root, digit="1", request=None, prepared=True, objects=()):
     manifest["digest"] = content_digest(manifest)
     target = runs.directory(root, manifest["run_id"])
     RunJournal(target).initialize(manifest, attempts=True)
+    write_control(target / 'inspection.json', report, create=True)
     journal = RunJournal(target, attempt=1)
     if prepared:
         journal.transition({None}, "prepared")
@@ -556,3 +567,29 @@ def test_r4_public_reconcile_uses_bounded_preparation_worker(
     old = run_requests.read(root, identity)
     fixed = run_requests.reconcile(root, identity)
     assert fixed["status"] == "failed" and fixed["run_id"] == old["run_id"]
+
+
+@pytest.mark.parametrize('fact', ['empty', 'identity', 'unknown_table', 'usage', 'attempt'])
+def test_preparation_reads_current_empty_schema_without_discarding_execution_facts(tmp_path, fact):
+    from demiflow.execution.host.inspection import read_run, RunReadError
+
+    manifest, target, journal = control_fixture(tmp_path / 'project', prepared=False)
+    with sqlite3.connect(journal.path) as db:
+        if fact == 'identity':
+            db.execute("INSERT INTO runtime_identity VALUES(1,'{}')")
+        elif fact == 'unknown_table':
+            db.execute('CREATE TABLE future_execution_fact(value TEXT)')
+        elif fact == 'usage':
+            db.execute('UPDATE runtime_storage SET bytes=1')
+        elif fact == 'attempt':
+            db.execute("UPDATE attempts SET document='{}'")
+    before = journal.path.read_bytes()
+    with read_run(target) as reader:
+        if fact == 'empty':
+            evidence = reader.preparation_evidence()
+            assert evidence['status'] == 'never_started'
+            assert evidence['run_id'] == manifest['run_id']
+        else:
+            with pytest.raises(RunReadError):
+                reader.preparation_evidence()
+    assert journal.path.read_bytes() == before

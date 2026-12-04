@@ -3,12 +3,13 @@ from __future__ import annotations
 
 
 from dataclasses import replace
+from demiflow.operator_llm.declaration import PromptCallSpec
 
 from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds, InputPort, KernelSpec
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.dataflow_codec import _json_config
 from demiflow.execution.contracts.recovery_contract import identity
-from demiflow.data.plan import AgentMapOp, EmbeddingMapOp, LogicalOp, OperatorLLMMapOp, ReadDocumentsOp, RegisterDocumentsBatchOp, RegisterDocumentsOp, SearchWebOp, VectorSearchOp
+from demiflow.data.plan import AgentMapOp, EmbeddingMapOp, LogicalOp, SearchWebOp, VectorSearchOp
 from demiflow.planning.dataflow_budget import _model_profile
 
 
@@ -22,14 +23,14 @@ def _input_ports(names):
     return tuple(InputPort(name=name, requirement='incremental', ordering='none', schema_ref=None)
                  for name in names)
 
-def build_model_factory(operation: LogicalOp, *, program_ref: ArtifactRef | None, bounds: Bounds) -> KernelSpec:
+def build_model_factory(operation: LogicalOp | PromptCallSpec, *, program_ref: ArtifactRef | None, bounds: Bounds) -> KernelSpec:
     """Freeze the full declarative config/construction declaration of a model node.
 
     No model, client, lock or pool is constructed here (driver construction count
     is zero); the program artifact carries code, the configuration carries only
     strict-JSON declaration.
     """
-    if isinstance(operation, OperatorLLMMapOp):
+    if isinstance(operation, PromptCallSpec):
         prompt = operation.config.prompt_definitions[operation.prompt_name]
         gpu = prompt.model.transport == 'diffusers'
         role = 'gpu' if gpu else 'remote_api'
@@ -52,11 +53,14 @@ def build_model_factory(operation: LogicalOp, *, program_ref: ArtifactRef | None
         ports = _input_ports(('main',))
     elif isinstance(operation, EmbeddingMapOp):
         config = {'inputs': _json_config(operation.inputs), 'output': operation.output,
-                  'max_batch': operation.max_batch, 'flush_interval': operation.flush_interval,
+                  'max_batch': operation.batch_size, 'flush_interval': operation.flush_interval,
                   'concurrency': operation.concurrency, 'model_contract': _json_config(operation.model_contract)}
         kind, state, effect, role = 'embedding', 'none', 'journaled', 'remote_api'
         actor = getattr(operation.callable.target, '__self__', None)
         service = getattr(actor, 'service', None)
+        policy_ref = getattr(actor, '_request_policy', None)
+        if policy_ref is not None:
+            config['request_policy_ref'] = policy_ref
         if service is not None and service.gpus:
             config['managed_http_devices'] = {'indices': list(service.gpus),
                 'device_order': service.env.get('CUDA_DEVICE_ORDER')}
@@ -75,25 +79,22 @@ def build_model_factory(operation: LogicalOp, *, program_ref: ArtifactRef | None
     elif isinstance(operation, AgentMapOp):
         environment = operation.environment
         runtime_kind = getattr(environment, 'runtime', 'demiflow') if environment is not None else 'demiflow'
-        config = {'concurrency': operation.concurrency, 'queue_depth': operation.queue_depth,
-                  'label': operation.label, 'runtime': runtime_kind,
+        controls = operation.stream_options
+        config = {'concurrency': controls.concurrency, 'queue_depth': controls.queue_depth,
+                  'label': controls.label, 'runtime': runtime_kind,
                   'resources': getattr(environment, 'resources', None)}
         kind, state = 'agent', 'nonrecoverable' if runtime_kind == 'codex' else 'none'
         effect = 'unknown_replay_forbidden' if runtime_kind == 'codex' else 'journaled'
         role = 'remote_api'
         ports = _input_ports(('main',))
     elif isinstance(operation, (SearchWebOp, VectorSearchOp)):
-        config = {'output': operation.output, 'concurrency': operation.concurrency}
+        controls = getattr(operation, 'stream_options', None) or operation
+        config = {'output': operation.output, 'concurrency': controls.concurrency}
         if isinstance(operation, SearchWebOp):
-            config.update({'requests': operation.requests, 'checkpoint': operation.checkpoint,
-                           'checkpoint_operator': operation.checkpoint_operator})
+            config.update({'requests': operation.requests})
         else:
             config.update({'query': operation.query, 'search_spec': _json_config(operation.search_spec)})
         kind, state, effect, role = 'fetch', 'none', 'journaled', 'remote_api'
-        ports = _input_ports(('main',))
-    elif isinstance(operation, (ReadDocumentsOp, RegisterDocumentsOp, RegisterDocumentsBatchOp)):
-        config = {'request': operation.request, 'output': operation.output}
-        kind, state, effect, role = 'document', 'none', 'journaled', 'io'
         ports = _input_ports(('main',))
     else:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Not a native model operation: ' + type(operation).__name__)
@@ -111,7 +112,7 @@ def build_model_factory(operation: LogicalOp, *, program_ref: ArtifactRef | None
 
 def lower_prompt_declaration(operation: LogicalOp, declaration, *, program_ref: ArtifactRef | None,
                              bounds: Bounds) -> KernelSpec:
-    """Lower a validated prompt-factory declaration (map_prompt_async, agentmap_async, typed prompt).
+    """Lower a validated prompt-factory declaration (map_prompt and map_agent).
 
     The declaration carries the native operation and the actor settings. The model
     kernel is the one build_model_factory freezes; concurrency, the caught
@@ -125,8 +126,12 @@ def lower_prompt_declaration(operation: LogicalOp, declaration, *, program_ref: 
                                 program_ref=program_ref, bounds=bounds)
     # A KernelSpec configuration is frozen strict Json, for which _json_config is the plain copy.
     configuration = _json_config(model.configuration)
+    controls = getattr(operation, 'stream_options', None) or operation
     configuration.update(concurrency=settings.get('concurrency', 1),
-                         catch=[c.__module__ + '.' + c.__qualname__ for c in getattr(operation, 'catch', ())])
+                         catch=[c.__module__ + '.' + c.__qualname__ for c in getattr(controls, 'catch', ())])
+    policy_ref = settings.get('request_policy')
+    if policy_ref is not None:
+        configuration['request_policy_ref'] = policy_ref
     state = model.state
     predicate = settings.get('when')
     if predicate is not None and model.kind == 'prompt' and state == 'none':
@@ -173,17 +178,22 @@ def compile_routed_prompt(operation, declaration, *, program_ref, bounds):
 
     from demiflow.planning.dataflow_budget import _model_profile
     from demiflow.execution.contracts.dataflow_codec import _json_config
+    controls = getattr(operation, 'stream_options', None) or operation
     children, limits, route, isolate, max_requests = declaration.constructor_args
     if any(child.constructor_args[1].get('service') is not None for child in children.values()):
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Owned Prompt route services require independent service placement')
-    models = {name: build_model_factory(child.constructor_args[0], program_ref=None, bounds=bounds)
-              for name, child in children.items()}
+    models = {name: lower_prompt_declaration(child.constructor_args[0], child,
+              program_ref=None, bounds=bounds) for name, child in children.items()}
     first = next(iter(models.values()))
     configuration = {'route': route, 'routes': {name: _json_config(model.configuration)
         for name, model in models.items()}, 'route_limits': limits,
-        'isolate_route_failures': isolate, 'concurrency': operation.concurrency,
+        'isolate_route_failures': isolate, 'concurrency': controls.concurrency,
         'max_requests': max_requests,
-        'catch': [c.__module__ + '.' + c.__qualname__ for c in operation.catch]}
+        'catch': [c.__module__ + '.' + c.__qualname__ for c in controls.catch]}
+    refs = sorted({model.configuration['request_policy_ref'] for model in models.values()
+                   if 'request_policy_ref' in model.configuration})
+    if refs:
+        configuration['request_policy_refs'] = refs
     configuration['node_id'] = identity(['routed-prompt', configuration])
     from demiflow.execution.compiler_support.operator_policy import function_residency_kind
     state = 'nonrecoverable' if any('private_journal' in model.configuration for model in models.values()) else 'none'
@@ -194,5 +204,5 @@ def compile_routed_prompt(operation, declaration, *, program_ref, bounds):
             # state. Retain the runtime's existing attempt-only restriction.
             state = 'nonrecoverable'
     return replace(first, implementation_ref=program_ref, configuration=configuration, state=state,
-        profile=_model_profile(first.resource_role, bounds, operation.concurrency, state,
+        profile=_model_profile(first.resource_role, bounds, controls.concurrency, state,
                                operation=operation))

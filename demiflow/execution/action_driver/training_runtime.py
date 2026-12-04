@@ -43,12 +43,6 @@ class FitRuntime:
         self._completed = None
         self._copies = None
         self._capability_checked = False
-        self._last_observation = None
-        self._sequence = 0
-        seal = self.run.journal.source_binding(self.action.action_id+'-dataflow-sealed')
-        self._scope_fields = dict(plan_id=seal['plan_id'], dag_id=seal['dag_id'],
-                                  plan_revision=seal['plan_revision'], occurrence_id=occurrence)
-        self.run.journal.reserve_nodes([(self.action.action_id, occurrence, 0)])
 
     def _call(self, method, *args, before_start=None):
         if self._transport is None:
@@ -57,26 +51,6 @@ class FitRuntime:
             return getattr(self.provider, method)(*args)
         deadline = time.monotonic() + max(0.0,self.run.deadline-time.time())
         return (yield from self._transport.call(method,args,deadline,before_start=before_start))
-
-    def _observe(self, row, state, detail):
-        refs = dict(instance=row['instance'], fit_key=row['fit_key'], producer_run=row['run_id'],
-                    producer_action=row['action'], request_key=row['request_key'])
-        if row['job']:
-            refs['job_identity'] = identity(json.loads(row['job']))
-        if row['manifest']:
-            refs['manifest'] = json.loads(row['manifest'])['sha256']
-            refs['producer_commit'] = row['commit_id']
-        if row['snapshot']:
-            refs['resumed_from_step'] = str(json.loads(row['snapshot'])['step'])
-        latest = (state, detail, refs)
-        if self._last_observation == latest:
-            return
-        self._sequence += 1
-        evidence = [dict(kind='training', resource=name, id=value) for name, value in refs.items()]
-        self.run.journal.observe_nodes([dict(action_id=self.action.action_id, node_id=self.occurrence,
-            occurrence=0, document=dict(self._scope_fields, sequence=self._sequence, state=state,
-                                        detail=detail, evidence=evidence))])
-        self._last_observation = latest
 
     def _claim(self):
         run = self.run
@@ -94,6 +68,47 @@ class FitRuntime:
                                          action=self.action.action_id, occurrence=self.occurrence,
                                          attempt=run.attempt)
         return row
+
+    def verify_original_launch(self):
+        """Authenticate one existing producer/job without claiming or dispatching."""
+        route = dict(action=self.action.action_id, occurrence=self.occurrence, instance=self.request.instance_id,
+                     project=self.request.project_id, binding_digest=identity(self.binding.to_dict()))
+        original = self.run.journal.source_binding(
+            'fit-route-' + identity([self.action.action_id, self.occurrence]))
+        row = self.index.read(self.request.instance_id)
+        if (original != route or row is None or not self._owner(row)
+                or row['run_dir'] != str(self.run.directory) or row['project'] != self.request.project_id
+                or row['provider_scope'] != self.binding.provider_scope or row['fit_key'] != self.request.fit_key
+                or row['state'] not in ('claimed', 'published') or row['attempt'] > self.run.attempt
+                or FitRequest.from_dict(json.loads(row['request'])) != self.request):
+            raise FitConflict('Initial fit recovery lacks its exact original producer/request')
+        self.index.request_keys(row)
+        fact = self._control(row)
+        if fact['state'] not in ('sent', 'unknown', 'confirmed'):
+            raise FitConflict('Initial fit recovery lacks an originally dispatched job')
+        if self.binding.hosting == 'EngineManaged':
+            self.provider.verify_original_launch(self._launch(row), row['request_key'])
+        operation = self._call('lookup', row['request_key'])
+        try:
+            while True:
+                self.run.check_stop()
+                try:
+                    next(operation)
+                except StopIteration as done:
+                    lookup = done.value
+                    break
+                time.sleep(.01)
+        finally:
+            operation.close()
+        if (type(lookup) is not JobLookup or lookup.status != 'found'
+                or lookup.job.scope != row['provider_scope']
+                or lookup.evidence.get('scope') != row['provider_scope']
+                or lookup.evidence.get('request_key') != row['request_key']
+                or fact['state'] == 'confirmed' and fact['job'] != lookup.job.to_dict()
+                or row['job'] is not None and json.loads(row['job']) != lookup.job.to_dict()):
+            raise FitConflict('Initial fit recovery cannot confirm the same original job')
+        if fact['state'] != 'confirmed':
+            self._control(row, 'confirm', job=lookup.job.to_dict(), evidence=lookup.to_dict()['evidence'])
 
     def _change(self, operation, *args, **kwargs):
         # An epoch in the project database alone cannot authorize the old
@@ -140,7 +155,6 @@ class FitRuntime:
             fit_key=row['fit_key'], instance=row['instance'], producer_run=row['run_id'],
             producer_action=row['action'], producer_commit=row['commit_id'], manifest=ref.to_dict()))
         self._manifest = ref
-        self._observe(row, 'succeeded' if self._owner(row) else 'reused', 'confirmed_model_manifest')
         return self._completed
 
     def selected_model(self, result, step, predictor_digest):
@@ -158,11 +172,14 @@ class FitRuntime:
     def release_active(self):
         self._change(self.index.release_active, self._consumer('active'), self.request.instance_id)
 
-    def retain_table(self, write_id, provenance, *, receipt=None):
-        if write_id != self.action.action_id or type(provenance) is not dict:
+    def retain_table(self, write_id, provenance, *, receipt=None, write_occurrence=None):
+        if (write_id != (write_occurrence or self.action.action_id) or type(provenance) is not dict
+                or write_occurrence is not None and (provenance.get('parent_action_id') != self.action.action_id
+                    or provenance.get('write_occurrence') != write_occurrence)):
             raise FitConflict("Retention requires the consuming action's original write identity")
         if receipt is not None:
-            confirm_table_consumption(self.action, self.occurrence, self.binding, receipt)
+            confirm_table_consumption(self.action, self.occurrence, self.binding, receipt,
+                                      write_occurrence=write_occurrence)
             return
         owner = self._consumer('table', write_id)
         row = self.index.read(self.request.instance_id)
@@ -406,15 +423,11 @@ class FitRuntime:
         if row['state'] == 'published':
             return self._reuse(row)
         if row['state'] in ('failed','cancelled'):
-            self._observe(row, 'failed' if row['state'] == 'failed' else 'incomplete', row['state'])
             raise FitConflict(row['reason'] or row['state'])
         if not self._owner(row):
-            self._observe(row, 'pending', 'waiting_for_original_producer')
             return None
         coordinates = row['instance'], row['epoch'], row['request_key']
         fact = self._control(row)
-        if fact['state'] != 'confirmed':
-            self._observe(row, 'running', 'submission_' + fact['state'])
         if row['state'] != 'cancelling':
             if not self._capability_checked:
                 if self.binding.input_destinations and not all(
@@ -452,7 +465,6 @@ class FitRuntime:
         status = yield from self._inspect_job(row, job)
         if status not in ('pending','running','unknown','succeeded','failed','cancelled','interrupted'):
             raise FitConflict("Invalid provider job state")
-        self._observe(row, 'running', ('cancel_requested_' if row['state'] == 'cancelling' else 'job_') + status)
         if status in ('pending','running','unknown'):
             return None
         if self.binding.max_charge:
@@ -528,6 +540,5 @@ class FitRuntime:
             self.advance()
         final = self.index.read(row['instance'])
         if final['state'] in ('failed','cancelled'):
-            self._observe(final, 'failed' if final['state'] == 'failed' else 'incomplete', final['state'])
             return True
         return final['state'] == 'published'

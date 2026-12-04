@@ -1,10 +1,11 @@
 """Opt-in physical CUDA proofs, distinct from logical inventory unit tests.
 
 Run only on explicitly authorised, idle hardware with
-DEMIFLOW_PHYSICAL_GPU=1.  Inventory is derived from nvidia-smi, never invented.
+DEMIFLOW_PHYSICAL_GPU=1 and DEMIFLOW_PHYSICAL_GPU_UUID. Inventory comes from nvidia-smi.
 The test reserves one whole real card; tensor peaks are measured, not presented
 as CUDA-driver/cgroup hard isolation or as a fractional GPU reservation.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import os
 from pathlib import Path
@@ -22,19 +23,41 @@ def _smi(fields, kind='gpu'):
         '--format=csv,noheader,nounits'], text=True, timeout=15).strip()
 
 
-@pytest.fixture
-def physical_gpu(tmp_path, monkeypatch):
+def _idle_physical_gpu():
+    """Require a named, currently idle device before any real CUDA execution."""
     if os.environ.get('DEMIFLOW_PHYSICAL_GPU') != '1':
         pytest.skip('explicit real-GPU execution opt-in required')
-    pytest.importorskip('torch')
+    expected = os.environ.get('DEMIFLOW_PHYSICAL_GPU_UUID')
+    assert expected, 'DEMIFLOW_PHYSICAL_GPU_UUID must name the authorised physical device'
     inventory = []
     for line in _smi('index,uuid,name,memory.total,memory.used,utilization.gpu').splitlines():
         index, uuid, name, total, used, utilization = [part.strip() for part in line.split(',')]
         inventory.append(dict(index=int(index), uuid=uuid, name=name,
                               memory_mib=int(total), used_mib=int(used), utilization=int(utilization)))
-    selected = next(gpu for gpu in inventory if gpu['index'] == 0)
+    matches = [gpu for gpu in inventory if gpu['uuid'] == expected]
+    assert len(matches) == 1, (expected, inventory)
+    selected, = matches
     assert selected['used_mib'] == 0 and selected['utilization'] == 0, selected
     assert selected['uuid'] not in _smi('pid,gpu_uuid,used_gpu_memory', 'compute-apps')
+    # Respect an existing cooperative service owner even before it loads CUDA.
+    # Checking this lock does not replace the original allocation authority.
+    import fcntl
+    import socket
+    roots = {Path.home() / '.cache/demiflow/resources',
+             Path(os.environ.get('DEMIFLOW_RESOURCE_HOME', str(Path.home() / '.cache/demiflow/resources')))}
+    for root in roots:
+        lock = root / socket.gethostname() / f"gpu_{selected['index']}.lock"
+        if lock.exists():
+            with lock.open('r') as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(stream, fcntl.LOCK_UN)
+    return selected, inventory
+
+
+@pytest.fixture
+def physical_gpu(tmp_path, monkeypatch):
+    selected, inventory = _idle_physical_gpu()
+    pytest.importorskip('torch')
     path = tmp_path / 'physical-inventory.json'
     path.write_text(json.dumps({'devices': [{'device_id': selected['uuid'], 'type': 'gpu',
         'memory_bytes': selected['memory_mib'] * 1024**2, 'max_residents': 1}]}))
@@ -113,7 +136,7 @@ def _pipeline(selected, evidence, count=3, **flags):
 
 
 def _local():
-    return data.local_execution(workers=5, worker_mode='process', partitions=1,
+    return _local_execution(workers=5, worker_mode='process', partitions=1,
                                 memory_bytes=8*1024**3)
 
 
@@ -153,7 +176,7 @@ def test_physical_cuda_cpu_gpu_cpu_final_ack_and_replay(tmp_path, physical_gpu, 
     with pytest.raises(InterruptedAfterAction):
         with RunContext.start(tmp_path/'run', limits=_limits()) as run, _local():
             ref = run.ref
-            result = _pipeline(selected, evidence).take_all()
+            result = _pipeline(selected, evidence).take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert [row['n'] for row in result] == [0, 1, 2]
             for row in result:
                 assert row['cpu_before'] != row['cuda']['pid'] != row['cpu_after']
@@ -167,7 +190,7 @@ def test_physical_cuda_cpu_gpu_cpu_final_ack_and_replay(tmp_path, physical_gpu, 
         raise AssertionError('final ACK must replay without new CPU/GPU work')
     monkeypatch.setattr(DataflowExecution, '_launch_phase', no_launch)
     with RunContext.resume(ref) as run, _local():
-        assert _pipeline(selected, evidence).take_all() == result
+        assert _pipeline(selected, evidence).take_all(max_rows=1_000_000, max_bytes=1024**3) == result
         assert run.journal.execution_commits('action-1') == commits
     assert _calls(evidence) == original_calls and len(original_calls) == 3
 
@@ -176,7 +199,7 @@ def test_physical_cuda_failure_releases_original_grant(tmp_path, physical_gpu):
     selected, evidence = physical_gpu
     with pytest.raises(Exception, match='owned physical CUDA business failure'):
         with RunContext.start(tmp_path/'run', limits=_limits()), _local():
-            _pipeline(selected, evidence, fail=True).take_all()
+            _pipeline(selected, evidence, fail=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert {call['n'] for call in _calls(evidence)} >= {0, 1}
 
 
@@ -224,11 +247,11 @@ def test_physical_cuda_nonfinal_ack_recovery_uses_original_cut(tmp_path, physica
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_advance_cut', stop_after_ack)
-                _pipeline(selected, evidence, count=32, pace=True).take_all()
+                _pipeline(selected, evidence, count=32, pace=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert saved and 0 < saved[0][1] < 32
     _assert_released(tmp_path, selected, evidence)
     with RunContext.resume(ref) as run, _local():
-        result = _pipeline(selected, evidence, count=32, pace=True).take_all()
+        result = _pipeline(selected, evidence, count=32, pace=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['n'] for row in result] == list(range(32))
         commits = run.journal.execution_commits('action-1')
         assert any(entry['commit_id'] == saved[0][0] for entry in commits)

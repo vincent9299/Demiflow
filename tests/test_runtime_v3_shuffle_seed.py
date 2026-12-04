@@ -1,4 +1,6 @@
+from demiflow.execution.contracts.dataflow import thaw_record_value
 """Explicit shuffle seeds keep the same value order across native actions."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from collections import Counter
 from dataclasses import replace
 import hashlib
@@ -14,11 +16,11 @@ ROWS = [{'a': i % 3, 'b': i, 'v': float(i)} for i in range(30)]
 
 @pytest.mark.parametrize('reuse_shuffle', [False, True])
 def test_explicit_seed_repeats_the_original_thirty_row_order(tmp_path, reuse_shuffle):
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
+    with RunContext.start(tmp_path / 'run'), _local_execution():
         source = data.from_items(ROWS)
         shuffled = source.random_shuffle(seed=7)
-        first = shuffled.take_all()
-        second = (shuffled if reuse_shuffle else source.random_shuffle(seed=7)).take_all()
+        first = shuffled.take_all(max_rows=1_000_000, max_bytes=1024**3)
+        second = (shuffled if reuse_shuffle else source.random_shuffle(seed=7)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert Counter(row['b'] for row in first) == Counter(row['b'] for row in ROWS)
     # Preserve the original failing ordered assertion; multiplicity alone is insufficient.
     assert [row['b'] for row in first] == [row['b'] for row in second]
@@ -28,11 +30,11 @@ def test_seed_repeats_union_flatmap_multiplicity_despite_input_order(tmp_path):
     def expand(row):
         return [{'v': row['id'] % 5}, {'v': row['id'] % 5}]
 
-    with RunContext.start(tmp_path / 'run'), data.local_execution(workers=2, partitions=3):
+    with RunContext.start(tmp_path / 'run'), _local_execution(workers=2, partitions=3):
         source = data.range(30).flat_map(expand)
-        first = source.union(source).random_shuffle(seed=7, num_blocks=2).take_all()
+        first = source.union(source).random_shuffle(seed=7, num_blocks=2).take_all(max_rows=1_000_000, max_bytes=1024**3)
         alternate = data.from_items([{'v': i % 5} for i in reversed(range(30)) for _ in range(4)])
-        second = alternate.random_shuffle(seed=7, num_blocks=4).take_all()
+        second = alternate.random_shuffle(seed=7, num_blocks=4).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert Counter(row['v'] for row in first) == {i: 24 for i in range(5)}
     assert first == second
     # Every value appears in multiple runs, rather than one digest-equal group.
@@ -49,9 +51,11 @@ def _record(row, index, action='a', *, max_bytes=4096):
 
 def _services(store, port, *, stop=lambda: None):
     from test_runtime_v3_c import make, bounds
+    window = bounds(max_resident_bytes=1 << 20, max_row_bytes=4096,
+                    max_batch_bytes=32768, max_open_files=12, max_spill_bytes=16 << 20)
     return make('RuntimeServices', store=store, journal=port, check_stop=stop,
-        bounds=bounds(max_resident_bytes=1 << 20, max_row_bytes=4096,
-                      max_batch_bytes=32768, max_open_files=12, max_spill_bytes=16 << 20))
+                bounds=window, assignment=make('WorkerAssignment', bounds=replace(window,
+                    max_row_bytes=32768, max_batch_bytes=1 << 20, max_depth=512)))
 
 
 def _spec(*, version=True, occurrence='shuffle-a'):
@@ -140,7 +144,7 @@ def test_actual_operator_owned_spool_fills_old_segment_under_original_budget(tmp
         services = _services(store, port)
         services = replace(services, bounds=replace(services.bounds, max_batch_bytes=1 << 20))
         windows = shuffle_windows(services)
-        legacy = _SpoolPort('legacy', services, 8192)
+        legacy = _SpoolPort('legacy', services, 8192, memory_bytes=services.bounds.max_resident_bytes // 2, allow_spill=True)
         kernel = OperatorKernel(_operator_spec(), services=services, partition_id='p0')
         try:
             kernel.start()
@@ -309,9 +313,14 @@ def test_borrowed_metadata_is_admitted_while_first_sort_runs_exist(tmp_path, mon
             routing='forward', scope_id='shuffle-scope', route_epoch=0, storage_bytes=16 << 20)
         seal = seal_scope(exchange.scope_id, tuple(ProducerCompletion(p, 0, 'succeeded', -1, manifest)
             for p in producers), store=store)
-        assignment = replace(services.assignment, inputs=(exchange,),
-            lease=replace(services.assignment.lease, partition_ids=('p0',)))
-        services = replace(services, assignment=assignment)
+        from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+        stage = make('StageSpec', stage_id='shuffle-stage', partitions=('p0',),
+                     resident_bytes=services.bounds.max_resident_bytes)
+        assignment = replace(services.assignment, inputs=(exchange,), stages=(stage,),
+            lease=replace(services.assignment.lease, stage_id=stage.stage_id, partition_ids=('p0',)))
+        work = make('PartitionWork', stage_id=stage.stage_id, partition_id='p0', chunk=None,
+            work_id=compute_whole_work_id(assignment.action_id, assignment.plan_revision, stage.stage_id, 'p0'))
+        services = replace(services, assignment=assignment, work=work, assignment_epoch=1)
         entry = {'schema': 'demiflow.borrowed-finite-input.v1', 'seal_ref': seal,
             'manifest_ref': manifest, 'edge_id': exchange.edge_id, 'producer': producers[0],
             'target': 'p0', 'rows': 0, 'bytes': 0, 'total_rows': 0, 'total_bytes': 0}
@@ -446,7 +455,7 @@ def test_legacy_formula_and_old_sealed_configuration_remain_unchanged(tmp_path, 
     compile_kernel = dataflow_compile.compile_kernel_spec
     def original_config(*args, **kwargs):
         result = compile_kernel(*args, **kwargs)
-        return replace(result, configuration={k: v for k, v in result.configuration.items()
+        return replace(result, configuration={k: dataflow_compile._plain(v) for k, v in result.configuration.items()
                                              if k != 'shuffle_order_version'})
     with monkeypatch.context() as patch:
         patch.setattr(dataflow_compile, 'compile_kernel_spec', original_config)
@@ -454,7 +463,11 @@ def test_legacy_formula_and_old_sealed_configuration_remain_unchanged(tmp_path, 
             # Reload after the original coordinator has surrendered its lease.
             execution.close()
             patch.setattr(execution_module, 'lower_action', lambda *a, **k: pytest.fail('sealed plan was recompiled'))
-            reloaded = execution_module.DataflowExecution(execution._request, services=services)
+            # Closing the first driver closes its original writer/scratch scope.
+            # Reopen the same run through its normal service factory.
+            fresh = execution_module.make_driver_services(execution._action,
+                policy=services.policy, bounds=services.bounds)
+            reloaded = execution_module.DataflowExecution(execution._request, services=fresh)
             try:
                 assert reloaded.prepare() == execution._sealed
                 shuffle = next(n for n in reloaded._graph.nodes if n.kernel.kind == 'RandomShuffleOp')
@@ -482,14 +495,17 @@ def test_same_typed_input_order_on_local_and_ray_core(tmp_path):
     results = []
     with private_ray():
         for provider in ('local', 'ray_core'):
+            from relational_consumer_fixtures import execution_memory
+            from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
+            raw_window = 2 * MAX_DOCUMENT_BYTES if provider == 'ray_core' else 65536 + 4
             with executor(provider), RunContext.start(tmp_path / provider,
-                    limits={'memory_bytes': 32 << 20, 'max_row_bytes': 4096,
-                            'max_batch_bytes': 1 << 20}):
+                    limits={'memory_bytes': execution_memory(32 << 20, raw_window_bytes=raw_window),
+                            'max_row_bytes': 4096, 'max_batch_bytes': 1 << 20}):
                 source = data.range(30).map(lambda row: {
                     'a': row['id'] % 3, 'b': row['id'], 'v': float(row['id'])})
                 same = source.random_shuffle(seed=7, num_blocks=2)
-                first, again = same.take_all(), same.take_all()
-                changed_layout = source.random_shuffle(seed=7, num_blocks=4).take_all()
+                first, again = same.take_all(max_rows=1_000_000, max_bytes=1024**3), same.take_all(max_rows=1_000_000, max_bytes=1024**3)
+                changed_layout = source.random_shuffle(seed=7, num_blocks=4).take_all(max_rows=1_000_000, max_bytes=1024**3)
                 assert first == again == changed_layout
                 results.append(first)
     assert results[0] == results[1]
@@ -505,8 +521,8 @@ def test_original_nonfinal_cut_resumes_the_same_seeded_order(tmp_path, monkeypat
         return data.from_items(ROWS).random_shuffle(seed=7, num_blocks=2)
     limits = {'memory_bytes': 32 << 20, 'max_row_bytes': 4096, 'max_batch_bytes': 1 << 20,
               'checkpoint_interval_ms': 60000, 'checkpoint_rows': 5}
-    with RunContext.start(tmp_path / 'expected', limits=limits), data.local_execution():
-        expected = dataset().take_all()
+    with RunContext.start(tmp_path / 'expected', limits=limits), _local_execution():
+        expected = dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
     cuts = []
     finish_publication = DataflowExecution._finish_publication
     def interrupt(execution, image):
@@ -518,17 +534,17 @@ def test_original_nonfinal_cut_resumes_the_same_seeded_order(tmp_path, monkeypat
             cuts.append(image.commit_id)
             raise Interrupted()
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'recover', limits=limits) as run, data.local_execution():
+        with RunContext.start(tmp_path / 'recover', limits=limits) as run, _local_execution():
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_finish_publication', interrupt)
-                dataset().take_all()
+                dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(cuts) == 1
-    with RunContext.resume(ref) as run, data.local_execution():
+    with RunContext.resume(ref) as run, _local_execution():
         original_seal = run.journal.source_binding('action-1-dataflow-sealed')
         with monkeypatch.context() as patch:
             patch.setattr(execution_module, 'lower_action', lambda *a, **k: pytest.fail('recovery recompiled the graph'))
-            actual = dataset().take_all()
+            actual = dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert run.journal.source_binding('action-1-dataflow-sealed') == original_seal
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     assert actual == expected

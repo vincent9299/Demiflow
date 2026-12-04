@@ -48,14 +48,14 @@ def inspection_environment(pass_fds=(), *, allow_preparation=True, inherit_autho
         "MALLOC_ARENA_MAX": "2",
         "DEMIFLOW_INSPECTION_PARENT": str(os.getpid()),
     }
-    from demiflow.resources.process_observation import inherited_unit, UNIT_ENV
+    from demiflow.resources.capacity import inherited_process_allocation
     if os.environ.get("DEMIFLOW_FORGE_DOMAIN"):
         env["DEMIFLOW_FORGE_DOMAIN"]=os.environ["DEMIFLOW_FORGE_DOMAIN"]
     if os.environ.get("TMPDIR"):
         env["TMPDIR"]=os.environ["TMPDIR"]
-    unit_fds=inherited_unit() if inherit_authority else ()
+    inherited_environment, unit_fds = inherited_process_allocation() if inherit_authority else ({}, ())
     allow_preparation = allow_preparation and inherit_authority
-    if unit_fds:env[UNIT_ENV]=str(unit_fds[0])
+    env.update(inherited_environment)
     preparation_fds=pass_fds if allow_preparation else ()
     if allow_preparation and not preparation_fds and os.environ.get('DEMIFLOW_FORGE_PREPARATION_FD'):
         preparation_fds=(int(os.environ['DEMIFLOW_FORGE_PREPARATION_FD']),)

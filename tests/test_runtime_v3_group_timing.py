@@ -1,4 +1,5 @@
 """Real timed groups: consumer causality, retained bytes and original cut recovery."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import os
 from pathlib import Path
@@ -19,7 +20,7 @@ def test_group_first_output_arrives_before_source_eoi_with_typed_rows(tmp_path):
         assert seen.exists(),'No timed group output arrived while source was still open'
         eoi.write_text('done')
         yield {'key':'a','value':(2.0,b'two')}
-    with RunContext.start(tmp_path/'run',limits={'timeout_s':45}),data.local_execution(workers=4):
+    with RunContext.start(tmp_path/'run',limits={'timeout_s':45}),_local_execution(workers=4):
         iterator=iter(data.from_iter(source).group_batches('key',max_rows=8,flush_interval=.03,
             chunk_bytes=4096,buffer_bytes=8192).iter_rows())
         first=next(iterator)
@@ -34,20 +35,21 @@ def test_group_first_output_arrives_before_source_eoi_with_typed_rows(tmp_path):
 
 def test_group_pressure_preserves_all_rows_and_oversize_refuses(tmp_path):
     rows=[{'key':str(i%3),'value':'x'*600,'id':i} for i in range(20)]
-    with RunContext.start(tmp_path/'run'),data.local_execution(workers=4):
+    with RunContext.start(tmp_path/'run'),_local_execution(workers=4):
         groups=data.from_items(rows).group_batches('key',max_rows=100,flush_interval=30,
-            chunk_bytes=2048,buffer_bytes=4096,max_groups=2).take_all()
+            chunk_bytes=2048,buffer_bytes=4096,max_groups=2).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r for g in groups for r in g['items']),key=lambda r:r['id'])==rows
     assert all(set(g)=={'key','items'} for g in groups)
-    with pytest.raises(ValueError,match='chunk_bytes'),RunContext.start(tmp_path/'oversize'),data.local_execution(workers=4):
+    with pytest.raises(ValueError,match='chunk_bytes'),RunContext.start(tmp_path/'oversize'),_local_execution(workers=4):
         data.from_items([{'key':'a','value':'x'*10000}]).group_batches('key',flush_interval=.03,
-            chunk_bytes=2048,buffer_bytes=4096).take_all()
+            chunk_bytes=2048,buffer_bytes=4096).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 CHILD=r'''
 import json,os,sys
 from pathlib import Path
 from demiflow import data
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.contracts.recovery_contract import RunRef
@@ -76,10 +78,10 @@ if mode=='crash':
  commit.fault_point=fault
 p=root/'run';old=RunJournal(p).recovery_identity() if p.exists() else None
 ctx=RunContext.resume(RunRef(str(p),old['run_id'])) if old else RunContext.start(p,limits={'checkpoint_rows':1,'timeout_s':60})
-with ctx as run,data.local_execution(workers=4):
+with ctx as run,_local_execution(workers=4):
  contexts.append(run)
  result=data.from_items([{'key':'a','id':i} for i in range(3)]).group_batches('key',max_rows=8,
-     flush_interval=30,chunk_bytes=4096,buffer_bytes=8192).take_all()
+     flush_interval=30,chunk_bytes=4096,buffer_bytes=8192).take_all(max_rows=128, max_bytes=65536)
  (root/'result.json').write_text(json.dumps({'rows':result,'attempt':run.attempt,
      'commits':[{'id':f['commit_id'],'status':f['status']} for f in run.journal.execution_commits('action-1')]}))
 '''

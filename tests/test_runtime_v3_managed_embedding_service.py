@@ -69,7 +69,7 @@ def test_overridden_native_class_method_and_ungranted_gpu_are_rejected(tmp_path,
     operation = dataset(fixture, tmp_path)._plan.operations[-1]
     worker = native_model_declaration(operation).instantiate()
     import asyncio
-    with pytest.raises(ModelServiceError, match='device grant'):
+    with pytest.raises(ModelServiceError, match='no admitted process port'):
         asyncio.run(worker.service.bind(worker.model).ensure_ready())
     assert events(fixture) == []
 
@@ -78,7 +78,7 @@ def test_overridden_native_class_method_and_ungranted_gpu_are_rejected(tmp_path,
 def test_failure_reaps_real_service(tmp_path, monkeypatch, request, mode):
     fixture = managed_fixture(tmp_path, monkeypatch, request=request, mode=mode)
     with pytest.raises(httpx.HTTPStatusError if mode == 'failure' else ModelServiceError, match='503|ready|readiness'):
-        dataset(fixture, tmp_path).take_all()
+        dataset(fixture, tmp_path).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert_reaped(fixture, requests=1 if mode == 'failure' else 0)
 
 
@@ -87,7 +87,7 @@ def test_original_port_owner_is_not_attached_or_terminated(tmp_path, monkeypatch
     with HTTPServer(('127.0.0.1', 0), BaseHTTPRequestHandler) as occupied:
         fixture = managed_fixture(tmp_path, monkeypatch, request=request, port=occupied.server_port)
         with pytest.raises(ModelServiceError, match='occupied'):
-            dataset(fixture, tmp_path).take_all()
+            dataset(fixture, tmp_path).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert occupied.fileno() >= 0 and events(fixture) == []
 
 
@@ -107,7 +107,7 @@ def test_cancel_reaps_actual_worker_owned_service(tmp_path, monkeypatch, request
             thread = threading.Thread(target=cancel)
             thread.start()
             try:
-                dataset(fixture, tmp_path, cached=False).take_all()
+                dataset(fixture, tmp_path, cached=False).take_all(max_rows=1_000_000, max_bytes=1024**3)
             finally:
                 thread.join(16)
     assert cancelled.is_set() and not thread.is_alive()
@@ -166,7 +166,7 @@ def test_worker_sigkill_retains_unit_until_actual_service_tree_exits(tmp_path, m
         # SIGKILL can sever either the read or write half of the real socket.
         with pytest.raises(Exception, match='UNKNOWN_EFFECT|worker connection closed|Connection reset by peer|Broken pipe'):
             with RunContext.start(tmp_path / 'run', limits={'timeout_s': 25}):
-                dataset(fixture, tmp_path, cached=False).take_all()
+                dataset(fixture, tmp_path, cached=False).take_all(max_rows=1_000_000, max_bytes=1024**3)
     finally:
         thread.join(16)
         (tmp_path / 'worker-kill-proof.json').write_text(json.dumps(proof, indent=2))

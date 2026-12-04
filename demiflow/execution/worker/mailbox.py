@@ -6,6 +6,7 @@ import time
 from collections import deque
 from typing import Callable, TYPE_CHECKING
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.control_memory import control_completion
 from demiflow.execution.contracts.dataflow_codec import wire_digest as _wire_digest
 if TYPE_CHECKING:
     from demiflow.execution.contracts.dataflow import Bounds, ControlReply, WorkerEvent
@@ -33,6 +34,17 @@ class ControlMailbox:
         self._max = bounds.max_pending_events
         self._on_outbox = on_outbox
 
+    def _room(self, event, *, pending=False):
+        # Same finite window, one original slot reserved for actual returns.
+        maximum = self._max if control_completion(event.kind, event.payload) else max(1, self._max - 1)
+        return len(self._outbox) < maximum and (not pending or len(self._pending) < maximum)
+
+    def _next_index(self):
+        # Only closed cleanup/return commands can pass ordinary traffic.
+        # The relative order of all business notifications remains unchanged.
+        return next((i for i, value in enumerate(self._outbox)
+                     if control_completion(value.kind, value.payload)), 0)
+
     def request(self, event: "WorkerEvent", *, deadline_ms: int) -> "ControlReply":
         self._check_stop()
         digest = _wire_digest(event, "WorkerEvent", self._bounds)
@@ -46,7 +58,7 @@ class ControlMailbox:
                 if waiter.digest != digest:
                     raise DataflowError("INVALID_CONTRACT", "operation id reused with a different payload")
             else:
-                while len(self._pending) >= self._max or len(self._outbox) >= self._max:
+                while not self._room(event, pending=True):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise DataflowError("BUDGET_EXCEEDED", "control mailbox pending ceiling reached")
@@ -80,9 +92,10 @@ class ControlMailbox:
 
     def send(self, event):
         # Notifications share the bounded outbox but never wait for a journal RPC.
+        _wire_digest(event, 'WorkerEvent', self._bounds)
         deadline = time.monotonic() + self._bounds.timeout_ms / 1000
         with self._condition:
-            while len(self._outbox) >= self._max:
+            while not self._room(event):
                 self._check_stop()
                 remaining = deadline - time.monotonic()
                 if self._closed or remaining <= 0:
@@ -96,16 +109,91 @@ class ControlMailbox:
                 self._on_outbox()
             self._condition.notify_all()
 
-    def drain(self, *, max_events: int) -> tuple["WorkerEvent", ...]:
+    def drain(self, *, max_events: int, admission=None) -> tuple["WorkerEvent", ...]:
         if max_events < 1:
             raise DataflowError("INVALID_CONTRACT", "drain max_events must be positive")
         limit = min(max_events, self._max)
         with self._condition:
             batch = []
             while self._outbox and len(batch) < limit:
-                batch.append(self._outbox.popleft())
+                index = self._next_index()
+                event = self._outbox[index]
+                if admission is not None and not admission(event):
+                    break
+                batch.append(event)
+                del self._outbox[index]
             self._condition.notify_all()
             return tuple(batch)
+
+    def drain_encoded(self, *, max_events, encode, maximum):
+        """Same original outbox, one aggregate bounded carrier byte result."""
+        if type(max_events) is not int or max_events < 1 or type(maximum) is not int or maximum < 5:
+            raise DataflowError('INVALID_CONTRACT', 'Encoded control drain requires original finite limits')
+        with self._condition:
+            result, count = bytearray(), 0
+            while self._outbox and count < min(max_events, self._max):
+                index = self._next_index()
+                raw = encode(self._outbox[index])
+                if type(raw) is not bytes or len(raw) + 4 > maximum:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Original event cannot fit its aggregate carrier frame')
+                if len(result) + len(raw) + 4 > maximum:
+                    break
+                result.extend(len(raw).to_bytes(4, 'big'))
+                result.extend(raw)
+                del self._outbox[index]
+                count += 1
+            self._condition.notify_all()
+            return bytes(result)
+
+    def try_send(self, event):
+        """Keep a synchronous control caller out of its own outbox wait.
+
+        False transfers no responsibility: the original bounded sender must
+        retain the event's facts and retry from its existing service thread.
+        """
+        with self._condition:
+            if self._closed:
+                raise DataflowError('CANCELLED', 'control mailbox closed')
+            if not self._room(event):
+                return False
+            was_empty = not self._outbox
+            self._outbox.append(event)
+            if was_empty and self._on_outbox is not None:
+                self._on_outbox()
+            self._condition.notify_all()
+            return True
+
+    def take_transport_acks(self, *, max_bytes: int) -> tuple[dict, ...]:
+        """Transfer only unsent cleanup ACKs into the original close receipt.
+
+        The IO pump uses the same lock, so an ACK belongs either to that pump
+        or to this bounded receipt, never both. A refused handoff leaves the
+        outbox untouched for a later drain/close retry.
+        """
+        import json
+        from demiflow.execution.contracts.dataflow_codec import encode_wire
+
+        if type(max_bytes) is not int:
+            raise DataflowError('BUDGET_EXCEEDED', 'Final transport receipt has no metadata room')
+        maximum = min(max_bytes, self._bounds.max_control_bytes)
+        with self._condition:
+            if self._closed:
+                raise DataflowError('UNKNOWN_EFFECT', 'Cleanup mailbox closed before ACK handoff')
+            values, retained, size = [], deque(), 2
+            for event in self._outbox:
+                if (event.kind != 'ack' or event.payload is None
+                        or event.payload.get('phase') not in ('consumer', 'producer_released')):
+                    retained.append(event)
+                    continue
+                value = json.loads(encode_wire(event, type_name='WorkerEvent', bounds=self._bounds))['payload']
+                size += len(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                       ensure_ascii=False).encode()) + bool(values)
+                if size > maximum:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Final transport ACKs exceed close receipt bound')
+                values.append(value)
+            self._outbox = retained
+            self._condition.notify_all()
+            return tuple(values)
 
     def deliver(self, reply: "ControlReply") -> None:
         digest = _wire_digest(reply, "ControlReply", self._bounds)

@@ -3,6 +3,7 @@
 These tests certify compilation and sealing, not a successful hosted run.
 All run state is isolated beneath pytest's /tmp/demiflow-* basetemp.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from contextlib import contextmanager
 from dataclasses import replace
 import math
@@ -62,7 +63,8 @@ def test_real_compiler_seal_roundtrip(tmp_path):
         assert physical.plan_id == compute_physical_digest(physical)
         assert len(graph.nodes) == 3
         assert len(sealed.programs) == 2  # source + map; terminal is a platform implementation
-        assert ex._acquisition is None
+        assert not ex._started and not ex._scope_open
+        assert ex._active_worker_allocations == set() and not ex._endpoints
 
 
 def test_two_sources_bound_to_their_graph_occurrences(tmp_path):
@@ -250,7 +252,7 @@ def test_two_real_local_allocations_share_manager_and_close_confirmed(tmp_path):
         try:
             for stage in ex._physical.stages[:2]:
                 work = ex._initial_work(stage, stage.partitions[0])
-                lease = ex._scheduler.place(work, prepare=ex._prepare_launch, host_id="local")
+                lease = ex._scheduler.place(work, prepare=ex._prepare_launch, host_id="local", deadline_ms=ex._policy.control_timeout_ms)
                 assert ex._endpoints[lease.allocation_id]._manager is services.resources
             snapshot = services.resources.get(scope)
             assert len(snapshot["allocations"]) == 2
@@ -283,8 +285,13 @@ def test_source_resume_replays_pending_record_with_original_provenance(tmp_path)
 
 def test_native_operation_has_one_type_authority():
     from demiflow.data.dataflow_operation import NativeOperation as public
-    from demiflow.execution.contracts.dataflow import NativeOperation as contract
-    assert public is contract
+    from demiflow.execution.contracts import dataflow
+    from demiflow.execution.executors import dataflow_api
+    from demiflow.planning import dataflow_compile
+    assert public is dataflow_api.NativeOperation is dataflow_compile.NativeOperation
+    assert public.__module__ == "demiflow.data.dataflow_operation"
+    assert public.__qualname__ == "NativeOperation"
+    assert not hasattr(dataflow, "NativeOperation"), "02 declaration is not a 16 wire DTO"
 
 
 @pytest.mark.parametrize("override", [None, 0, -1, 1, 2, 4, 12])
@@ -309,31 +316,32 @@ def test_input_block_boundaries_and_history_match_pre_v3(override):
         handle.release()
 
 
-def test_real_native_cut_commit_and_recovery_with_typed_sink_record(tmp_path):
-    from demiflow.execution.contracts.dataflow import CutContribution, SourceCursor
-    from demiflow.execution.outputs.sinks import make_sink_adapter, prepare_sink_partition
-    from demiflow.execution.kernels.dataflow import _output_record
-    with prepared(tmp_path, data.from_items([{"value": (b"a", [-0.0])}])) as (ex, services):
-        runtime = reader_services(ex, services)
-        terminal = next(node for node in ex._graph.nodes if node.kind == "terminal")
-        sink = make_sink_adapter(terminal.kernel, services=services)
-        record = _output_record("a" * 64, {"index": 0}, {"value": (b"a", [-0.0])}, 0, runtime)
-        staged = prepare_sink_partition(iter((record,)), spec=terminal.kernel, services=runtime)
-        cut = ex._checkpoint.begin(final=False)
-        for index, participant in enumerate(cut.participants):
-            cursors = tuple(SourceCursor(split.split_id, {"index": 1}, 1, True, None, ())
-                            for split in ex._physical.splits) if index == 0 else ()
-            contribution = CutContribution(cut.cut_id, participant, "boot", cursors,
-                            {}, {}, (), (), {terminal.kernel.kind: staged} if index == 0 else {}, False)
-            ex._checkpoint.contribute(contribution)
-        image = ex._checkpoint.commit(cut.cut_id, sinks={terminal.kernel.kind: sink})
-        assert image.commit_id != "0" * 64
-        assert services.action.context.journal.execution_commit(image.commit_id)["status"] == "acked"
-        restored = ex._checkpoint.recover(sinks={terminal.kernel.kind: sink})
-        assert restored.commit_id == image.commit_id and restored.source_vector == image.source_vector
-        # EOI becomes evidence only after a complete native cut, not from one
-        # worker's optimistic progress counter.
-        assert ex._checkpoint.begin(final=True).final
+def test_real_native_cut_commit_and_recovery_with_typed_sink_record(tmp_path, monkeypatch):
+    from demiflow.execution.checkpoint import commit as native
+    from demiflow.execution.storage.state_artifacts import StateArtifacts
+    import math
+    def collect():
+        return data.from_items([{'value': (b'a', [-0.0])}]).take_all(max_rows=10, max_bytes=65536)
+    def lose_reply(point, commit_id):
+        if point == 'after_prepared':
+            raise RuntimeError('original prepared reply lost')
+    with pytest.raises(RuntimeError, match='original prepared reply lost'):
+        with RunContext.start(tmp_path / 'typed-native') as run, _local_execution():
+            reference = run.ref
+            with monkeypatch.context() as fault:
+                fault.setattr(native, 'fault_point', lose_reply)
+                collect()
+    with RunContext.resume(reference) as run, _local_execution():
+        before, = run.journal.execution_commits('action-1')
+        assert before['status'] == 'prepared'
+        rows = collect()
+        after, = run.journal.execution_commits('action-1')
+        assert after['status'] == 'acked' and after['commit_id'] == before['commit_id']
+        assert rows == [{'value': (b'a', [-0.0])}] and math.copysign(1, rows[0]['value'][1][0]) == -1
+        carrier = StateArtifacts(run).read(after['prepared']['state']['dataflow-cut-v3'])
+        image = carrier['image']['payload']
+        assert image['cut']['final'] and image['completed_work']
+        assert image['source_vector'] and all(cursor['end_of_input'] for cursor in image['source_vector'])
 
 
 def test_real_local_host_verifies_loads_and_activates_map_program(tmp_path):
@@ -347,9 +355,9 @@ def test_real_local_host_verifies_loads_and_activates_map_program(tmp_path):
         transform = next(node for node in ex._graph.nodes if node.kind == "transform")
         stage = next(stage for stage in ex._physical.stages if transform.occurrence_id in stage.occurrences)
         lease = ex._scheduler.place(ex._initial_work(stage, stage.partitions[0]),
-                                   prepare=ex._prepare_launch, host_id="local")
+                                   prepare=ex._prepare_launch, host_id="local", deadline_ms=ex._policy.control_timeout_ms)
         endpoint = ex._endpoints[lease.allocation_id]
-        endpoint.activate(ex._assignment(lease, stage))
+        ex._activate(lease, stage, deadline_ms=ex._policy.control_timeout_ms)
         assert endpoint._activated
         endpoint.cancel("activation verification complete", deadline_ms=5000)
 
@@ -381,6 +389,7 @@ def test_driver_control_repeated_reads_and_unread_reply_backpressure(tmp_path):
                     assert time.monotonic() < deadline
                     time.sleep(0.005)
                 assert len(replies) == 1 and replies[0].reply.status == "ok"
+                service.acknowledge_reply(replies[0])
                 if _ == 0:
                     assert service.submit(event)  # repeat after a consumed reply must answer again
             assert service.submit(other)
@@ -456,9 +465,12 @@ def test_real_sort_spill_preserves_typed_records_and_provenance(tmp_path):
             from demiflow.execution.contracts.dataflow_errors import DataflowError
             with pytest.raises(DataflowError, match="single sort frame"):
                 build_sort_runs(iter(records), spec=spec, services=small)
-            with pytest.raises(DataflowError, match="two input file slots"):
+            files_before = runtime.store.open_file_slots
+            with pytest.raises(DataflowError) as denied:
                 list(merge_sort_runs(runs + runs, spec=spec,
                      services=replace(runtime, bounds=replace(runtime.bounds, max_open_files=1))))
+            assert denied.value.code == 'BUDGET_EXCEEDED'
+            assert runtime.store.open_file_slots == files_before
         finally:
             reader.close()
 
@@ -567,8 +579,12 @@ def test_explicit_worker_grant_includes_exact_private_load_buffer(tmp_path):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
 
     def task(grant):
-        return data.from_items([{'k': 1}]).map(CountingTask, backend_options={
-            'ray': {'worker_resources': {'memory_bytes': grant}}})
+        from demiflow.data.plan import CallableSpec, LogicalPlan, MapOp
+        from demiflow.data.native_options import parse_native_options
+        dataset = data.from_items([{'k': 1}])
+        operation = MapOp(CallableSpec.create(CountingTask), parse_native_options(
+            {'ray': {'worker_resources': {'memory_bytes': grant}}}, family='row_transform'))
+        return dataset._replace_plan(dataset._source, LogicalPlan((operation,)))
 
     def measured(ex):
         node = next(n for n in ex._graph.nodes if n.kind == 'transform')

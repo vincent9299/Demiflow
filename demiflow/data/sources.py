@@ -10,6 +10,15 @@ from ..lance.model import LanceQuerySpec
 from .native_options import NativeOptions
 
 
+def _validate_request_policy(value):
+    if value is not None:
+        from demiflow.execution.contracts.recovery_contract import identifier, RecoveryContractError
+        try:
+            identifier(value)
+        except RecoveryContractError:
+            raise ValueError('request_policy must name a bounded run request policy') from None
+
+
 class SourcePlan:
     pass
 
@@ -23,8 +32,13 @@ class PlanInput:
 
 @dataclass(frozen=True)
 class UnionSource(SourcePlan):
-    """Concatenation within one local task engine; never nested Dataset actions."""
+    """Original input plans/owners and their declared concatenation order.
+
+    ``ordered=False`` permits interleaving. ``ordered=True`` emits one complete
+    input before the next. No nested Dataset action or live reader is stored.
+    """
     inputs: tuple[PlanInput, ...]
+    ordered: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -58,30 +72,54 @@ class RangeSource(SourcePlan):
 
 @dataclass(frozen=True)
 class FileSource(SourcePlan):
+    """File locations and connector options with a separate named request policy."""
     format: str
     paths: Tuple[str, ...]
     options: Mapping[str, Any] = field(default_factory=dict)
     native_options: NativeOptions | None = None
 
+    request_policy: str | None = field(default=None, kw_only=True)
+
+    def __post_init__(self):
+        _validate_request_policy(self.request_policy)
+
 
 @dataclass(frozen=True)
 class SqlSource(SourcePlan):
+    """SQL text and connection factory; request policy never enters DB options."""
     sql: str
     connection_factory: Callable[[], Any]
     options: Mapping[str, Any] = field(default_factory=dict)
     native_options: NativeOptions | None = None
 
+    request_policy: str | None = field(default=None, kw_only=True)
+
+    def __post_init__(self):
+        _validate_request_policy(self.request_policy)
+
 
 @dataclass(frozen=True)
 class DatasourceSource(SourcePlan):
+    """Opaque reader declaration; business capability flags grant no request control."""
     datasource: Datasource
     native_options: NativeOptions | None = None
+
+    request_policy: str | None = field(default=None, kw_only=True)
+
+    def __post_init__(self):
+        _validate_request_policy(self.request_policy)
 
 
 @dataclass(frozen=True)
 class LanceSource(SourcePlan):
+    """Fixed or lazily pinned Lance query and independent named request policy."""
     query: LanceQuerySpec
     native_options: NativeOptions | None = None
+
+    request_policy: str | None = field(default=None, kw_only=True)
+
+    def __post_init__(self):
+        _validate_request_policy(self.request_policy)
 
 
 @dataclass(frozen=True)

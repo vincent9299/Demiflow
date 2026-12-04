@@ -1,4 +1,5 @@
 """Real actor owners, bounded cancellation, and stop-before-close ordering."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 import functools
 import os
@@ -48,7 +49,7 @@ class SyncActor(PlainActor):
 def test_public_plain_actor_owner_is_the_lifecycle_owner(tmp_path, form):
     path = tmp_path / "events"
     actor = (SyncActor if form in {"class", "args"} else PlainActor)(path)
-    with data.local_execution():
+    with _local_execution():
         ds = data.from_items([{"n": 1}, {"n": 2}])
         if form == "class":
             ds = ds.map(SyncActor, fn_constructor_args=[str(path)])
@@ -57,8 +58,8 @@ def test_public_plain_actor_owner_is_the_lifecycle_owner(tmp_path, form):
         else:
             target = {"instance": actor, "method": actor.__call__,
                       "partial": functools.partial(actor.__call__, plus=0)}[form]
-            ds = ds.map_async(target)
-        assert ds.take_all() == [{"n": 1}, {"n": 2}]
+            ds = ds.map(target)
+        assert ds.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{"n": 1}, {"n": 2}]
     observed = events(path)
     assert [e["event"] for e in observed] == ["start", "call", "call", "stop", "close"]
     assert all(e["pid"] != os.getpid() for e in observed)
@@ -82,7 +83,7 @@ def test_lifecycle_is_once_and_failed_hook_does_not_skip_close(fail_at):
                 raise ValueError("stop")
         async def aclose(self):
             seen.append("close")
-            if fail_at == "close":
+            if fail_at == "close" and seen.count("close") == 1:
                 raise ValueError("close")
         def __call__(self, row):
             return row
@@ -98,10 +99,15 @@ def test_lifecycle_is_once_and_failed_hook_does_not_skip_close(fail_at):
     if fail_at in ("stop", "close"):
         with pytest.raises(ValueError, match=fail_at):
             instance.close()
+        if fail_at == "close":
+            assert not instance._closed and instance.thread is thread and thread.is_alive()
+            assert instance.loop is not None and not instance.loop.is_closed()
     else:
         instance.close()
     instance.close()
-    assert seen == ["start", "stop", "close"]
+    assert seen == ["start", "stop", "close"] + (["close"] if fail_at == "close" else [])
+    instance.close()
+    assert seen.count("close") == (2 if fail_at == "close" else 1)
     assert not thread.is_alive()
 
 
@@ -194,6 +200,8 @@ def test_cancelled_to_thread_finishes_before_resources_close():
 
 def test_kernel_does_not_close_actor_before_blocking_call_exits():
     from test_runtime_v3_k import services as kernel_services, spec, program, rec, InputPort, OperatorKernel
+    from dataclasses import replace
+    from demiflow.execution.compiler_support.dataflow_native import operator_execution_fields
     started, release = threading.Event(), threading.Event()
     seen = []
     class Actor:
@@ -209,8 +217,10 @@ def test_kernel_does_not_close_actor_before_blocking_call_exits():
     svc = kernel_services(programs={"fn": program(Actor())})
     # A short close deadline is a controlled assertion, not a business timeout.
     svc.bounds = SimpleNamespace(**{**vars(svc.bounds), "timeout_ms": 30})
-    kernel = OperatorKernel(spec("MapOp", {"program": "fn", "concurrency": 2},
-                                inputs=[InputPort("input", "incremental")]), services=svc, partition_id="p0")
+    value = spec("MapOp", {"program": "fn", "concurrency": 2}, inputs=[InputPort("input", "incremental")])
+    fields, effect = operator_execution_fields(value)
+    value = replace(value, configuration={**value.configuration, **fields}, effect=effect)
+    kernel = OperatorKernel(value, services=svc, partition_id="p0")
     kernel.start()
     list(kernel.push("input", rec({"v": 1})))
     assert started.wait(1)

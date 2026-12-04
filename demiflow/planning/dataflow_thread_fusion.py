@@ -6,12 +6,30 @@ or timed batch flushes. Logical state/recovery/effect declarations remain intact
 from dataclasses import replace
 from ..resources.contracts import ResourceProfile
 
-_TERMINALS = frozenset({'take', 'take_all', 'take_batch', 'iter_rows', 'iter_batches',
-    'count', 'columns', 'schema', 'size_bytes', 'materialize', 'collect_summary', 'run_stream',
+_TERMINALS = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches',
+    'count', 'columns', 'schema', 'size_bytes', 'materialize', 'run_stream', 'run',
     'write_lance', 'write_file'})
 
 
-def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
+def _overlapping_calls(kernel):
+    config = kernel.configuration
+    return (config.get('streaming_map', False) or config.get('concurrency', 1) > 1
+            or config.get('flush_interval') is not None)
+
+
+def _incremental_commit(kernel):
+    # Co-location preserves each original call and semantic owner; it neither
+    # merges transactions nor supplies a recovery proof. Fixed publication
+    # batches and whole-input targets retain their independent boundaries.
+    contract = kernel.configuration.get('execution_contract', {})
+    return (kernel.effect == 'committing' and kernel.resource_role == 'cpu'
+            and kernel.state in {'adapter', 'auto_json', 'nonrecoverable'}
+            and contract.get('batch_membership') == 'row'
+            and kernel.inputs and all(port.requirement == 'incremental' for port in kernel.inputs))
+
+
+def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts, source_domains=None):
+    from .dataflow_place import _source_hosts
     if not policy.fusion:
         return stages
     if any('graph_route' in node.kernel.configuration for node in graph.nodes):
@@ -47,7 +65,7 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
     # A default four-worker linear pipeline must not park every pure map just
     # because it has more than four logical stages. Reuse the already supported
     # source + suffix ownership, preserving every original logical kernel.
-    # Broader/shared DAGs retain their existing small-worker/prepend rules.
+    # Broader/shared DAGs retain their existing small-worker rules.
     linear_suffix = (policy.provider == 'local' and policy.max_active_workers is not None
         and policy.max_active_workers >= 2 and over_workers
         and len(graph.sources) == len(graph.terminals) == 1
@@ -60,20 +78,14 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
     # boundaries, including atomic expansion into a downstream batch consumer.
     bounded_suffix = pure_dag_suffix or linear_suffix or (policy.provider == 'local' and policy.max_active_workers == 2
         and over_workers)
-    # A shared upstream feeding both prepend ports must run once. Preserve all
-    # input owners/ports, but put the prepend and its result consumer together
-    # when that removes an otherwise unnecessary worker-budget phase boundary.
-    prepend_tail = (policy.provider == 'local' and policy.max_active_workers is not None
-        and sum(len(s.partitions) for s in stages) > policy.max_active_workers
-        and any(n.kernel.kind == 'StreamPrependOp' for n in graph.nodes))
     # Both providers execute these kernels through the same GraphRunner. Keep
     # the independent source and summed concurrent CPU/memory grant on Ray too;
     # provider choice alone must not force an unparkable queue past its worker
     # ceiling. The per-host and explicit-profile checks below still apply.
     async_suffix = (policy.max_active_workers is not None
         and sum(len(s.partitions) for s in stages) > policy.max_active_workers
-        and any(n.kernel.kind in {'AsyncMapOp', 'DeduplicateOp', 'SaveLanceOp'} for n in graph.nodes))
-    if policy.worker_mode != 'thread' and not bounded_suffix and not prepend_tail and not async_suffix:
+        and any(_overlapping_calls(n.kernel) or _incremental_commit(n.kernel) for n in graph.nodes))
+    if policy.worker_mode != 'thread' and not bounded_suffix and not async_suffix:
         return stages
     owner = {occ: stage for stage in stages for occ in stage.occurrences}
     used, replacements = set(), {}
@@ -87,6 +99,8 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
         while pending:
             current = pending.pop()
             inputs = incoming.get(current, ())
+            if nodes[current].kernel.kind == 'union' and nodes[current].kernel.configuration.get('ordered'):
+                continue
             if not bounded_suffix and len(inputs) != 1:
                 continue
             for edge in inputs:
@@ -95,16 +109,9 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
                     continue
                 node, stage = nodes[candidate], owner[candidate]
                 kernel = node.kernel
-                native_journaled = (kernel.effect == 'journaled'
-                    and kernel.state in {'adapter', 'auto_json', 'nonrecoverable'}
-                    and (kernel.kind == 'SaveLanceOp' and kernel.resource_role == 'io'
-                         or kernel.kind == 'DeduplicateOp' and kernel.resource_role == 'cpu'))
-                prepend = (prepend_tail and kernel.kind == 'StreamPrependOp'
-                           and {port.name: port.requirement for port in kernel.inputs}
-                           == {'main': 'incremental', 'prefix': 'finite_complete'})
                 if (not (node.kind == 'transform' or node.kind == 'relational' and kernel.kind == 'union')
-                        or not (kernel.effect == 'pure' and kernel.resource_role == 'cpu' or native_journaled)
-                        or not (prepend or kernel.inputs
+                        or not (kernel.effect == 'pure' and kernel.resource_role == 'cpu' or _incremental_commit(kernel))
+                        or not (kernel.inputs
                                 and all(port.requirement == 'incremental' for port in kernel.inputs))
                         or not bounded_suffix and len(outgoing.get(candidate, ())) != 1
                         or len(stage.occurrences) != 1 or len(stage.partitions) != 1
@@ -120,9 +127,8 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
         if (len(suffix) < 2 or any(len(s.partitions) != 1 or len(s.occurrences) != 1
                     or s.profile.limits or s.profile.requirements
                     or set(s.profile.requests) - {'cpu_millis', 'memory_bytes'} for s in members)
-                or not (bounded_suffix or any(nodes[o].kernel.configuration.get('streaming_map')
-                           or nodes[o].kernel.kind in {'AsyncMapOp', 'DeduplicateOp', 'SaveLanceOp'}
-                           or prepend_tail and nodes[o].kernel.kind == 'StreamPrependOp' for o in suffix))):
+                or not (bounded_suffix or any(_overlapping_calls(nodes[o].kernel)
+                           or _incremental_commit(nodes[o].kernel) for o in suffix))):
             continue
         resident = sum(max(s.resident_bytes, s.profile.requests['memory_bytes']) for s in members)
         # GraphRunner passes the very same immutable Record directly into a
@@ -136,9 +142,7 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
                 continue
             endpoints = (nodes[edge.producer].kernel, nodes[edge.consumer].kernel)
             if all(k.state == 'none' and k.effect == 'pure' and k.resource_role == 'cpu'
-                   and not k.configuration.get('streaming_map')
-                   and k.kind != 'AsyncMapOp'
-                   and k.configuration.get('concurrency', 1) == 1
+                   and not _overlapping_calls(k)
                    and 'codec_min_bytes' in k.configuration
                    and k.profile.requests['memory_bytes'] >= bounds.max_row_bytes + bounds.max_batch_bytes
                    for k in endpoints):
@@ -156,7 +160,7 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
         if not any(cpu <= host.logical_resources.get('cpu_millis',
                        host.logical_resources.get('cpu', 0) * 1000)
                    and resident <= host.logical_resources.get('memory_bytes', 0)
-                   for host in hosts):
+                   for host in _source_hosts(hosts, selected, source_domains)):
             continue
         merged = replace(members[0], occurrences=tuple(suffix),
             profile=ResourceProfile(requests={'cpu_millis': cpu,

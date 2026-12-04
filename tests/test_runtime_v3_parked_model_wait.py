@@ -1,4 +1,5 @@
 """Parking drains live model requests without spending cut-coordination time."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from types import SimpleNamespace as NS
 
 import pytest
@@ -11,6 +12,8 @@ from test_codex_exec import PACK, fake_cli
 def test_only_authorized_native_residency_drain_extends_business_wait(monkeypatch, kind):
     driver, clock = _driver(monkeypatch)
     driver._graph.nodes[0].kernel.kind = kind
+    driver._graph.nodes[0].kernel.inputs = (NS(requirement='incremental'),)
+    driver._graph.nodes[0].kernel.configuration['execution_contract']['business_wait'] = 'work_retirement'
     driver._durable_residency = None
     with pytest.raises(DataflowError, match='sealed business drain'):
         _wait(driver)
@@ -24,21 +27,23 @@ def test_only_authorized_native_residency_drain_extends_business_wait(monkeypatc
         driver._check_checkpoint_deadline()
 
 
-def test_model_wait_requires_driver_parking_and_native_model_kind():
+def test_business_wait_requires_driver_parking_sealed_capability_and_actual_call():
     runner = _runner()
-    kernel = NS(pending_calls=True, _spec=NS(kind='prompt'))
+    kernel = NS(pending_calls=True, business_call_activity=True,
+        _spec=NS(kind='prompt', configuration={}))
     runner.e = NS(_kernels={('model', 'p0'): kernel})
     runner._checkpoint_wait_requested = True
     runner._activity_generation = 1
     runner._park_mode = True  # A worker's smaller local grant is not authorization.
     assert runner._checkpoint_wait_notification() is None
     runner._park_wait_authorized = True
-    kernel._spec.kind = 'AsyncMapOp'
+    kernel._spec.kind = 'MapOp'
     assert runner._checkpoint_wait_notification() is None
-    kernel._spec.kind = 'embedding'
+    kernel._spec.configuration = {'execution_contract': {'business_wait': 'work_retirement'}}
     assert runner._checkpoint_wait_notification()['occurrence_id'] == 'model'
     assert runner._checkpoint_wait_notification() is None
-    kernel.pending_calls = False
+    kernel.business_call_activity = False  # Restored logical pending alone is not live work.
+    assert kernel.pending_calls
     assert runner._checkpoint_wait_notification()['occurrence_id'] is None
 
 
@@ -74,12 +79,12 @@ def test_serial_native_model_completes_under_smaller_checkpoint_budget(tmp_path,
     with RunContext.start(tmp_path/'run', limits={
         'memory_bytes': 80*1024**2, 'max_state_bytes': 1024**2, 'max_row_bytes': 16*1024**2,
         'max_batch_bytes': 32*1024**2, 'checkpoint_timeout_s': 2,
-        'checkpoint_interval_ms': 100, 'timeout_s': 60}), data.local_execution(worker_mode='thread'):
-        rows = data.from_items([{'task': 'one', 'images': []}]).map_prompt_async(
+        'checkpoint_interval_ms': 100, 'timeout_s': 60}), _local_execution(worker_mode='thread'):
+        rows = data.from_items([{'task': 'one', 'images': []}]).map_prompt(
             'author', config=pack, inputs=['task', 'images'], output='answer',
-            max_requests=1, options=options, concurrency=1, queue_depth=1).map_prompt_async(
+            max_requests=1, options=options, concurrency=1, queue_depth=1).map_prompt(
             'author', config=pack, inputs=['task', 'images'], output='second',
-            max_requests=1, options=options, concurrency=1, queue_depth=1).take_all()
+            max_requests=1, options=options, concurrency=1, queue_depth=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(rows) == 1 and rows[0]['task'] == 'one'
     assert rows[0]['answer'] == rows[0]['second'] == 7
     assert len(capture.read_text().splitlines()) == 2

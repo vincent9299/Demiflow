@@ -8,7 +8,7 @@ version = "0.3.0"
 description = "Declarative dataset pipelines: lazy local execution, async streaming stage, Lance I/O, LLM operators"
 requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
-dependencies = ["pyarrow==25.0.1", "PyYAML>=6", "click>=8", "packaging>=23", "datafusion==54.0.0", "pylance==12.0.0+demiflow.arrowfix1", "cloudpickle>=2.2", "psutil>=5.9", "tomli>=2; python_version < '3.11'"]
+dependencies = ["pyarrow==25.0.1", "PyYAML>=6", "click>=8", "packaging>=23", "pylance==12.0.0+demiflow.arrowfix1", "cloudpickle==3.1.2", "psutil>=5.9", "tomli>=2; python_version < '3.11'"]
 
 [project.scripts]
 demiflow = "demiflow.cli:main"
@@ -17,13 +17,13 @@ demiflow = "demiflow.cli:main"
 demiflow-sandbox = "demiflow.workbench.analysis.provisioner:SandboxProvisioner"
 
 [project.optional-dependencies]
-local = ["cloudpickle>=2.2"]
+local = ["cloudpickle==3.1.2"]
 # Closed managed tensor value protocol; CUDA devices remain deployment-owned.
 gpu = ["torch>=2.13,<2.14"]
 fetch = ["httpx>=0.27,<0.29"]
-queue-postgresql = ["psycopg[binary]>=3.3,<4"]
 lance = ["pylance>=0.9"]
-ray = ["ray[data]>=2.9"]
+ray = ["ray>=2.9"]
+ray-jobs = ["ray[default]>=2.9"]
 llm = ["requests>=2.31", "httpx>=0.27"]      # operator_llm 客户端惰性 import requests（真实依赖）
 tokens = ["tiktoken>=0.9"]
 images = ["pillow>=10"]
@@ -37,6 +37,7 @@ search-browser = ["playwright==1.63.0"]
 dev = ["pytest>=8", "pytest-asyncio>=0.23"]
 analysis = ["jupyter_client==8.10.0", "ipykernel==7.3.0", "nbformat==5.11.1",
             "pandas==2.3.3", "matplotlib==3.11.1", "pillow==12.3.0"]
+workbench-sql = ["datafusion==54.0.0"]
 notebook = ["notebook==7.5.7", "jupyterlab==4.5.11", "ipykernel==7.3.0", "pandas==2.3.3"]
 
 [tool.setuptools.packages.find]

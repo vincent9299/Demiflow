@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from demiflow.execution.contracts.recovery_contract import identity
-from test_runtime_v3_b import worker_env, _cut, _events
+from test_runtime_v3_b import worker_env, _cut, _events, _start, _send
 
 
 @pytest.mark.parametrize('arrival', ['after_snapshot', 'during_snapshot'])
@@ -13,7 +13,7 @@ def test_late_eoi_waits_for_resume_but_receipt_and_recut_stay_live(tmp_path, mon
     with worker_env(tmp_path, rows=[]) as env:
         item = env.make('transform')
         worker = item.worker
-        worker.start()
+        _start(worker)
         runner = worker._runner
         # Fill the entire original business allowance. Control must not depend
         # on a spare business slot or consume the late EOI to make room.
@@ -24,10 +24,10 @@ def test_late_eoi_waits_for_resume_but_receipt_and_recut_stay_live(tmp_path, mon
         original = runner.snapshot
         def snapshot(request):
             if arrival == 'during_snapshot' and request.sequence == 0:
-                worker.receive(dict(late))
+                _send(worker, dict(late))
             return original(request)
         monkeypatch.setattr(runner, 'snapshot', snapshot)
-        worker.receive({'kind': 'pause'})
+        _send(worker, {'kind': 'pause'})
         first = _cut(item, sequence=0)
         worker.request_cut(first)
         worker.step(max_records=1, deadline_ms=50)
@@ -40,11 +40,11 @@ def test_late_eoi_waits_for_resume_but_receipt_and_recut_stay_live(tmp_path, mon
         before = state(contribution)
         assert not before['inputs'] and not before['nodes'] and not before['emitted_eoi']
         if arrival == 'after_snapshot':
-            worker.receive(dict(late))
+            _send(worker, dict(late))
         assert len(runner._queue) == runner.bounds.max_pending_events
         commit_id = identity(['test-real-worker-receipt', first.cut_id])
-        worker.receive({'kind': 'receipt', 'cut_id': first.cut_id, 'commit_id': commit_id})
-        worker.receive({'kind': 'pause'})
+        _send(worker, {'kind': 'receipt', 'cut_id': first.cut_id, 'commit_id': commit_id})
+        _send(worker, {'kind': 'pause'})
         worker.step(max_records=1, deadline_ms=50)
         events = _events(item)
         assert worker._receipts[first.cut_id] == commit_id
@@ -63,12 +63,12 @@ def test_late_eoi_waits_for_resume_but_receipt_and_recut_stay_live(tmp_path, mon
         for field in ('inputs', 'nodes', 'emitted_eoi', 'finished_ports'):
             assert after[field] == before[field]
         assert len(runner._queue) == 1
-        worker.receive({'kind': 'receipt', 'cut_id': second.cut_id,
+        _send(worker, {'kind': 'receipt', 'cut_id': second.cut_id,
                         'commit_id': identity(['test-real-worker-receipt', second.cut_id])})
         worker.step(max_records=1, deadline_ms=50)
         assert not runner._finished_inputs
         _events(item)
-        worker.receive({'kind': 'resume'})
+        _send(worker, {'kind': 'resume'})
         worker.step(max_records=1, deadline_ms=50)
         events = _events(item)
         assert runner._finished_inputs == {(spec.edge_id, spec.producer_partitions[0])}

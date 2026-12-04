@@ -66,11 +66,29 @@ def aref(key: str | None = None) -> d.ArtifactRef:
 
 
 _WIRE_OVERRIDE = {
+    'QuotaLimit': {'concurrency': 1},
+    'QuotaRule': {'selector': {'account': 'account'}},
+    'RequestResourceDeclaration': {'credential_header': 'Authorization', 'credential_prefix': 'Bearer '},
+    'QuotaGrant': {'concurrency': 1},
+    'RequestShareReturn': {'return_rate': True},
+    'ExecutionShareReclaim': {'dimensions': ('concurrency',)},
+    'RequestShareReclaim': {'dimensions': ('concurrency', 'rate')},
+    'PhysicalDataflow': {'schema': 'demiflow.physical_dataflow.v5'},
+    'ChunkPolicy': {'occurrences': (sha('node'),), 'source_split_ids': (sha('split'),),
+                    'handoff_mode': 'memory_incremental'},
+    'Distribution': {'kind': 'unknown', 'partitions': ('p0',), 'keys': (),
+                     'key_encoding_version': None, 'partition_function': None,
+                     'order': 'none', 'boundaries_ref': None},
+    "TerminalResult": {"kind": "take", "scalar": None, "write_receipts": {}},
+    "TransportEndpoint": {"allocation_id": "allocation", "carriers": ("tcp",),
+                          "formats": ("record_frames",)},
+    "TransferBlock": {"artifact": aref()},
     "Record": {"inline": {}},
+    "KernelSpec": {"effect": "pure"},
     "ValueEdge": {"kind": "fixed_dataset", "output_port": "dataset", "input_port": "train"},
-    "WorkerEvent": {"payload": {}},
+    "WorkerEvent": {"kind": "ready", "payload": {}},
+    "WorkerLease": {"partition_ids": ("p0",)},
     "ControlReply": {"status": "ok", "error_code": None},
-    "QueueCommand": {"operation": "poll"},
     "ScheduleChoice": {"retry_after_ms": 1},
     "SourceCursor": {"offset": {"next": 0}},
 }
@@ -78,6 +96,39 @@ _WIRE_OVERRIDE = {
 
 def _min(spec):
     kind = spec[0]
+    if kind in ('share_ident', 'share_target'):
+        return 'id0'
+    if kind == 'rate_period':
+        return 1.0
+    if kind == 'request_scope':
+        return 'run'
+    if kind == 'blank_text':
+        return ''
+    if kind in ('opt_secret', 'request_proxy', 'share_pairs', 'share_adaptive'):
+        return None
+    if kind in ('share_dtomap', 'share_membership', 'share_strmap'):
+        return {}
+    if kind == 'request_origins':
+        return ()
+    if kind == 'share_sequence':
+        return '1'
+    if kind == 'share_holder':
+        return ('allocation', 'boot')
+    if kind == 'share_idents':
+        return ()
+    if kind == 'share_imap':
+        return {}
+    if kind in ('opt_share_ident', 'share_period'):
+        return None
+    if kind == 'union':
+        return make(spec[1][0])
+    if kind in ('unionmap', 'dtomap'):
+        return {}
+    if kind == 'position':
+        return (0, 0)
+    if kind == "runref":
+        from demiflow.execution.contracts.recovery_contract import RunRef
+        return RunRef("/tmp/demiflow-contract-run", "run-1")
     if kind == "dto":
         return make(spec[1])
     if kind == "sha256":
@@ -110,7 +161,7 @@ def _min(spec):
         return None
     if kind in ("refs", "dtos", "strs", "strs_nested", "texts", "profiles"):
         return ()
-    if kind in ("imap", "fmap", "refmap", "jmapmap"):
+    if kind in ("imap", "fmap", "refmap", "source_refmap", "jmapmap"):
         return {}
     raise AssertionError("unhandled spec kind " + kind)
 
@@ -123,8 +174,6 @@ def _nonwire(name):
     if name == "EncodedRecord":
         return dict(record_id=sha("encoded"), encoding="json", data=b"x", ref=None,
                     encoded_bytes=1, decoded_upper_bytes=1, sequence=0)
-    if name == "NativeOperation":
-        return dict(kind="sql", configuration={}, bindings={}, factory=object())
     if name == "NativeRunView":
         return dict(limits={}, fence="f0", check_stop=lambda: None)
     if name == "NativeActionView":
@@ -139,11 +188,13 @@ def _nonwire(name):
         return dict(graph=make("DataflowGraph"), declarations=(make("ProgramDeclaration"),))
     if name == "ActionRequest":
         return dict(kind=sorted(d._ACTION_KINDS)[0], source=object(), plan=object(),
-                    arguments={}, sink=None, programs=(), provider="local", action=object())
+                    arguments={}, sink=None, programs=(),
+                    worker_host_ref=d.WorkerHostRef("local", None, ("run", 1, "fence", sha("configuration")), object()),
+                    action=object())
     if name == "RuntimeServices":
         return dict(store=object(), journal=object(), bounds=make("Bounds"),
                     assignment=make("WorkerAssignment"), clock_ms=lambda: 0,
-                    check_stop=lambda: None, constants={}, programs={})
+                    check_stop=lambda: None, constants={}, programs={}, host_source_domains=(), host_store_domains=())
     if name == "DriverServices":
         return dict(action=object(), journal_service=object(), store=object(),
                     resources=object(), policy=make("RuntimePolicy"), bounds=make("Bounds"),
@@ -159,7 +210,27 @@ def make(type_name, **overrides):
     else:
         kwargs = _nonwire(type_name)
     kwargs.update(overrides)
-    return getattr(d, type_name)(**kwargs)
+    if type_name == 'ProgramLoadFacts':
+        if 'manifest_ref' not in overrides:
+            kwargs['manifest_ref'] = dataclasses.replace(aref(), media_type='application/x-demiflow-program-v4')
+        if 'payload_ref' not in overrides:
+            kwargs['payload_ref'] = aref()
+    if type_name == 'WorkChunk' and not overrides:
+        kwargs['end_cursor'] = dataclasses.replace(kwargs['start_cursor'], end_of_input=True)
+        kwargs['last_in_split'] = True
+    if type_name == 'DrainedDomainOutput':
+        # A drained cut retains the same ordered, nonempty source membership.
+        cursor = make('SourceCursor')
+        for field in ('start_cursors', 'end_cursors'):
+            if field not in overrides:
+                kwargs[field] = {sha('source'): cursor}
+    if type_name == 'WorkCompletion':
+        if 'work_id' not in overrides:
+            kwargs['work_id'] = c.compute_whole_work_id(
+                kwargs['action_id'], kwargs['plan_revision'], kwargs['stage_id'], kwargs['partition_id'])
+        if 'participant_id' not in overrides:
+            kwargs['participant_id'] = c.compute_participant_id(kwargs['stage_id'], kwargs['partition_id'])
+    return (c._WIRE_TYPES[type_name][0] if type_name in c._WIRE_TYPES else getattr(d, type_name))(**kwargs)
 
 
 def _check_dto(name, **overrides):
@@ -268,7 +339,7 @@ def _physical(partitions=("p0",), constants_key=None, plan_id=None):
         output_bytes=1024, state_bytes=0, kernel_refs=(),
     )
     return d.PhysicalDataflow(
-        schema="demiflow.physical_dataflow.v3", dag_id=sha("dag"), plan_id=plan_id or sha("plan"),
+        schema="demiflow.physical_dataflow.v5", dag_id=sha("dag"), plan_id=plan_id or sha("plan"),
         plan_revision=0, stages=(stage,), exchanges=(),
         residency=d.ResidencyPlan(simultaneous_groups=(), control_reserved_bytes=1024,
                                   consumer_reserved_slots=1, required_spill_bytes=0),
@@ -487,7 +558,7 @@ def test_c021():
 
 def test_c022():
     obj = _check_dto("PhysicalDataflow")
-    assert obj.schema == "demiflow.physical_dataflow.v3"
+    assert obj.schema == "demiflow.physical_dataflow.v5"
 
 
 def test_c023():
@@ -777,20 +848,28 @@ def test_c075():
 
 
 # --- C076..C086 DTOs --------------------------------------------------------
+def _reject_retired_queue_dto(name):
+    # W17 retirement removes both construction and wire admission; old frames
+    # must not be interpreted as ordinary transport or native-request DTOs.
+    assert not hasattr(d, name)
+    raw = json.dumps({"schema": c.WIRE_SCHEMA, "type": name, "payload": {}}).encode()
+    with pytest.raises(DataflowError, match="unknown wire type") as error:
+        c.decode_wire(raw, type_name=name, bounds=bounds())
+    assert error.value.code == "INVALID_CONTRACT"
+    with pytest.raises(DataflowError, match="unknown wire type"):
+        c.encode_wire(object(), type_name=name, bounds=bounds())
+
+
 def test_c076():
-    _check_dto("QueueBinding")
-    _negative("QueueBinding")
+    _reject_retired_queue_dto("QueueBinding")
 
 
 def test_c077():
-    _check_dto("QueueCommand", operation="poll")
-    with pytest.raises(DataflowError):
-        make("QueueCommand", operation="acquire", row_ref=None)
+    _reject_retired_queue_dto("QueueCommand")
 
 
 def test_c078():
-    _check_dto("QueueReply")
-    _negative("QueueReply")
+    _reject_retired_queue_dto("QueueReply")
 
 
 def test_c079():

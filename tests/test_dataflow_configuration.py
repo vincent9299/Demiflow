@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.relational_region import REDUCER_MEMORY_FIELD
 
 from demiflow.planning import dataflow_configuration as schema
@@ -26,6 +27,8 @@ def context(tmp_path_factory):
 
 @pytest.fixture(scope='module')
 def graphs(context):
+    from demiflow.execution.pipeline.managed_native import capture_pipeline
+
     compiled = {}
     for name in sorted(corpus.CASES):
         try:
@@ -34,13 +37,44 @@ def graphs(context):
             continue          # a refused declaration has no graph; refusals are pinned by the corpus test
     for name in sorted(corpus.CAPTURED):
         compiled['captured ' + name] = corpus.capture(name, context).compiled.graph
+    map_fetch = capture_pipeline(
+        lambda: context.rows([{'request': 'https://example.test/object'}]).map_fetch(
+            request_policy='shared').take_all(max_rows=1, max_bytes=65536), {})
+    compiled['captured map_fetch with request policy'] = map_fetch.compiled.graph
     return compiled
 
 
 def test_every_compiled_graph_of_the_corpus_fits_the_schema(graphs):
-    assert len(graphs) >= 320
+    # The prior 316 graph floor already excluded retired business queues.
+    # D06/D09 remove three metadata-only terminal declarations plus their
+    # three action captures; schema/columns/size are passive SDK queries.
+    # Ordered union preserves the two former prepend graphs. Six 64/80-KiB
+    # sort cases cannot hold the original finite spool plus algorithm minimum
+    # and are now refused at compilation, before producing an unusable graph.
+    assert len(graphs) >= 304
+    assert {'case map_fetch', 'case map_fetch_bytes', 'case map_search_web',
+            'captured map_fetch', 'captured map_search_web'} <= set(graphs)
     found = {name: configuration_findings(graph) for name, graph in graphs.items()}
     assert {name: value for name, value in found.items() if value} == {}
+
+
+
+@pytest.mark.parametrize('budget', ['m64_r8_b20', 'm80_r8_b20', 'm80_r8_b16_s128'])
+@pytest.mark.parametrize('operation', ['sorts', 'write_lance_sorted'])
+def test_small_sort_corpus_cases_refuse_the_actual_insufficient_algorithm_window(context, budget, operation):
+    from demiflow.data.plan import SortOp
+    from demiflow.execution.kernels.operator import finite_spool_windows
+    from demiflow.operators.ordering import sort_workspace_floor
+    from demiflow.planning.dataflow_compile import compile_kernel_spec
+    # Even granting the entire original run ceiling to this kernel cannot
+    # fit its finite-port partition and original sort algorithm simultaneously.
+    # This pins each of the six removed graphs, instead of only lowering a count.
+    bounds = corpus.BOUNDS[budget]()
+    kernel = compile_kernel_spec(SortOp(('id',)), program_ref=None, bounds=corpus.bounds())
+    windows = finite_spool_windows(kernel, bounds=bounds, memory_bytes=bounds.max_resident_bytes)
+    assert windows['execution_bytes'] < sort_workspace_floor(bounds)
+    with pytest.raises(DataflowError, match='Sort finite windows cannot fit'):
+        corpus.lower_case(f'budget/{operation}@{budget}', context)
 
 
 def test_every_key_the_corpus_produces_has_one_writer(graphs):
@@ -74,12 +108,11 @@ def test_names_owned_by_other_modules_are_mirrored_exactly():
     assert record_schema.KEY == schema.SCHEMA_KEY
     assert MANAGED_HTTP_DEVICES_FIELD == 'managed_http_devices' in schema.MODEL_KEYS['prompt']
     assert TASK_KINDS == schema.TASK_KINDS
-    assert dataflow_compile._NON_SEMANTIC_FIELDS | {'callable', 'native_options', 'stream_options'} == schema.NOT_COPIED
+    assert dataflow_compile._NON_SEMANTIC_FIELDS | {'callable', 'native_options', 'stream_options', 'cache'} == schema.NOT_COPIED
 
 
 def test_every_key_a_reader_asks_for_is_explained():
     """Source scan: a key read from a configuration is written by a known stage, or listed as a gap."""
-    import dataclasses
     import compile_contract_inventory as inventory
     from demiflow.data import plan
     from demiflow.planning.dataflow_training import FIT_CONFIGURATION_FIELDS
@@ -87,9 +120,8 @@ def test_every_key_a_reader_asks_for_is_explained():
     read = set(access['literal']) | set(access['accessor'])
     declared = set()
     for name in dir(plan):
-        operation = getattr(plan, name)
-        if isinstance(operation, type) and dataclasses.is_dataclass(operation) and name.endswith('Op'):
-            declared |= {field.name for field in dataclasses.fields(operation)}
+        if name.endswith('Op'):
+            declared.update(schema.declared_fields(name) or ())
     written = (set(schema.COMPILER_KEYS) | set().union(*schema.SOURCE_KEYS.values())
                | set().union(*schema.MODEL_KEYS.values()) | schema.TERMINAL_KEYS | schema.STREAM_KEYS
                | {schema.SCHEMA_KEY} | declared | schema.SEAL_KEYS | FIT_CONFIGURATION_FIELDS)
@@ -98,16 +130,24 @@ def test_every_key_a_reader_asks_for_is_explained():
     # (the run record, a sink declaration) and the inner mapping of graph_result.
     assert unexplained == {'limits', 'limits_explicit', 'run_id', 'started_at',     # run record
                            'unconfirmed_window',                                    # run record
-                           'stream_protocol',                                       # run recovery format
-                           'partition_id', 'sink_id',                                # sink declaration
-                           'ancestor', 'targets'}                                    # inside graph_result
+                           'stream_protocol', 'worker_host_ref', 'native_host_admission',  # run format and placement
+                           'sink_id',                                                # sink declaration
+                           'ancestor', 'targets',                                   # inside graph_result
+                           'cache', 'cache_namespace'}                             # explicit retired-field rejection only
+    for name in ('cache', 'cache_namespace'):
+        assert access['literal'][name] == ['execution/kernels/dataflow.py']
+    # The retired v3 writer read partition_id from a sink declaration. Current
+    # v4 outputs use the authenticated WorkIdentity, never a configuration alias.
+    assert 'partition_id' not in read
     assert set(schema.READ_WITHOUT_WRITER) <= read and not set(schema.READ_WITHOUT_WRITER) & written
     assert schema.SEAL_KEYS <= read
 
 
 def test_keys_without_a_writer_are_one_of_two_things(graphs):
     assert set(schema.HISTORICAL_KEYS) == {'initial', 'initial_program', 'reducer_kwargs'}
-    assert set(schema.UNPRODUCED_KEYS) == {'aggregates', 'cache', 'cache_namespace'}
+    # The retired aggregate kernel no longer reads an unproduced aggregates
+    # field. AggregateOp keeps its actual callables in the original program.
+    assert schema.UNPRODUCED_KEYS == {}
     assert not set(schema.HISTORICAL_KEYS) & set(schema.UNPRODUCED_KEYS)
     root = Path(__file__).resolve().parents[1]
     relational = (root / 'demiflow/execution/kernels/relational.py').read_text(encoding='utf-8')
@@ -119,12 +159,13 @@ def test_keys_without_a_writer_are_one_of_two_things(graphs):
     # No compiled plan reaches the kernels the other keys declare.
     nodes = [node for graph in graphs.values() for node in graph.nodes]
     assert not any(set(node.kernel.configuration) & set(schema.READ_WITHOUT_WRITER) for node in nodes)
-    assert {node.kind for node in nodes if node.kernel.kind == 'aggregate'} == {'terminal'}
+    assert not any(node.kernel.kind == 'aggregate' for node in nodes)
+    assert {node.kind for node in nodes if node.kernel.kind == 'AggregateOp'} == {'transform'}
     assert not any(node.kernel.kind in ('fetch', 'document') for node in nodes)
     engine = root / 'demiflow'
     writers = [path.relative_to(engine).as_posix() for path in sorted(engine.rglob('*.py'))
                if 'cache_namespace' in path.read_text(encoding='utf-8')]
-    assert writers == ['execution/kernels/dataflow.py', 'planning/dataflow_configuration.py']   # one reader, this schema
+    assert writers == ['execution/kernels/dataflow.py']   # only a rejection guard; no alternate executor
 
 
 def _mutate(graph, kernel_kind, change):
@@ -152,18 +193,24 @@ def _set(name, value):
     ('case map', 'MapOp', _set('not_a_key', 1), 'is not admitted on this node'),
     ('case map', 'MapOp', _set('occurrence_id', 'f' * 64), 'occurrence_id does not name this node'),
     ('case map', 'MapOp', _set('program', 'f' * 64), 'program does not name this node'),
-    ('case map', 'MapOp', _drop('task_origin'), 'needs task_batch_rows, task_group and task_origin together'),
+    ('case filter', 'FilterOp', _drop('task_origin'), 'needs task_batch_rows, task_group and task_origin together'),
     ('case map', 'MapOp', _set('task_batch_rows', 0), 'key task_batch_rows does not have the shape'),
     ('case select_drop_rename', 'SelectColumnsOp', _set('task_origin', True), 'key task_origin is not admitted'),
     ('case limit', 'LimitOp', _set('task_group', 'g'), 'key task_group is not admitted'),
     ('case map_batches', 'MapBatchesOp', _set('default_batch_size', 0), 'key default_batch_size does not have the shape'),
     ('case map_batches_sized', 'MapBatchesOp', _set('default_batch_size', 8), 'default_batch_size beside a declared batch_size'),
-    ('case fetch', 'AsyncMapOp', _set('native_operation', 'download'), 'key native_operation does not have the shape'),
-    ('case ack_queue', 'AsyncMapOp', _set('native_key', 'k'), 'native_key without an acquire or search declaration'),
+    ('case map_fetch', 'MapOp', _set('resource_budget', []), 'key resource_budget does not have the shape'),
+    ('case map_fetch', 'MapOp', _set('native_key', 'k'), 'is not admitted on this node'),
     ('case map', 'take', _set('kind', 'count'), 'terminal kind differs from its kernel kind'),
     ('case map', 'take', _set('terminal_memory', {'payload_bytes': 1}), 'key terminal_memory does not have the shape'),
-    ('case terminal_write_lance', 'write_lance', _set('publication_workspace', {'schema': 'v0', 'resident_bytes': 1}),
+    ('case terminal_write_lance', 'WriteOp', _set('publication_workspace', {'schema': 'v0', 'resident_bytes': 1}),
      'key publication_workspace does not have the shape'),
+    ('case terminal_write_file', 'WriteOp', _set('commit_scope', 'driver'),
+     'key commit_scope does not have the shape'),
+    ('case terminal_write_file', 'WriteOp', _set('native_options', {'backend': 'ray'}),
+     'key native_options does not have the shape'),
+    ('case terminal_write_file', 'WriteOp', _set('reference_kind', 'file_path'),
+     'key reference_kind does not have the shape'),
     ('case exclude_keys', 'exclude_keys', _set('lance_key_source', 'f' * 64), 'lance_key_source does not name a source'),
     ('case join', 'join', _set('output_carrier', 'stored_typed_row.v1'), 'output_carrier has no matching consumer'),
     ('case source_range', 'range', _set('rows', 5), 'key rows is not admitted'),
@@ -200,8 +247,14 @@ def test_the_opt_in_gate_collects_reports_and_counts_checked_graphs():
 def test_a_kind_the_schema_does_not_describe_is_reported_not_guessed(graphs):
     graph = graphs['case map']
     node = next(node for node in graph.nodes if node.kernel.kind == 'MapOp')
+    configuration = _plain(node.kernel.configuration)
+    with pytest.raises(DataflowError, match='no corresponding registered capability'):
+        replace(node.kernel, kind='raw_fetch', configuration=configuration)
+    historical = {key: value for key, value in configuration.items()
+                  if key not in {'execution_contract', 'ordered_output', 'binding_adapter'}}
     strange = replace(graph, nodes=tuple(
-        replace(item, kernel=replace(item.kernel, kind='raw_fetch')) if item is node else item for item in graph.nodes))
+        replace(item, kernel=replace(item.kernel, kind='raw_fetch', configuration=historical))
+        if item is node else item for item in graph.nodes))
     assert any('not described by the configuration schema' in finding for finding in configuration_findings(strange))
 
 
@@ -270,7 +323,18 @@ def test_full_scan_is_total_for_compiler_fields_and_nested_json(graphs):
         else:
             raise AssertionError('no admitted node for ' + key)
         for value in values:
-            changed = _mutate(graph, node.kernel.kind, _set(key, value))
+            try:
+                changed = _mutate(graph, node.kernel.kind, _set(key, value))
+            except DataflowError as error:
+                assert key in {'execution_contract', 'ordered_output', 'binding_adapter', 'local_read_roots'}
+                assert error.code == 'INVALID_CONTRACT'
+                if key == 'local_read_roots':
+                    assert 'local_read_roots requires' in str(error)
+                    continue
+                assert 'Invalid sealed operator execution contract' in str(error)
+                if key == 'ordered_output':
+                    assert type(value) is not bool
+                continue
             findings = tuple(schema._graph_findings(changed))
             assert all(f.code != 'check_error' for f in findings), (key, value, findings)
             assert tuple(f.text() for f in findings) == configuration_findings(changed)

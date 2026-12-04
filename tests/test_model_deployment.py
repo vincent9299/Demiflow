@@ -181,7 +181,7 @@ def test_services_cli_reads_the_same_complete_prompt_configuration(tmp_path,monk
     from demiflow.operator_llm.runtime import OperatorLLMRuntime,InProcessOperatorLLMCoordinator
     from demiflow.operator_llm.parser import parse_prompt_pack
     runtime=OperatorLLMRuntime(parse_prompt_pack(path.read_text()),InProcessOperatorLLMCoordinator())
-    with pytest.raises(ValueError,match='map_prompt_async'):
+    with pytest.raises(ValueError,match='map_prompt'):
         runtime.call('match',{'payload':'no per-row model loading'})
 
 
@@ -237,7 +237,7 @@ async def test_runtime_reuses_declaration_but_retains_each_request_admission(tmp
     runtime = AsyncOperatorLLMRuntime(None, InProcessOperatorLLMCoordinator())
     async def call():
         async with runtime.transport_context(model) as url:
-            assert url == 'http://fixture/v1'
+            assert url.endpoint == 'http://fixture/v1' and url.resource_id is None
             await asyncio.sleep(0)
     try:
         assert not events
@@ -275,8 +275,8 @@ async def test_managed_prompt_uses_physical_url_but_replays_without_a_service(tm
         return httpx.Response(200,json={'answers':{'match':{'type':'noul','noul':.8}}})
     from demiflow.operator_llm import runtime as runtime_module
     from demiflow.operator_llm.client import AsyncOperatorLLMClient
-    def create(model,options=None):
-        client=AsyncOperatorLLMClient(model,options)
+    def create(model,options=None,**binding):
+        client=AsyncOperatorLLMClient(model,options,**binding)
         client.client=httpx.AsyncClient(transport=httpx.MockTransport(handle))
         client.configure_capacity=lambda _:None
         return client

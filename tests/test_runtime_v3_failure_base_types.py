@@ -1,4 +1,5 @@
 """A worker failure outside the fixed vocabulary reaches the caller as its nearest built-in base."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import errno
 
 import pytest
@@ -74,7 +75,7 @@ def test_model_service_failures_keep_their_type(error, options):
 @pytest.mark.parametrize('mode', ['thread', 'process'])
 def test_caller_catches_a_callback_error_by_its_builtin_base(tmp_path, mode):
     with pytest.raises(ValueError, match='record 1 has no id') as failure:
-        with RunContext.start(tmp_path / 'run'), data.local_execution(workers=1, worker_mode=mode):
+        with RunContext.start(tmp_path / 'run'), _local_execution(workers=1, worker_mode=mode):
             data.from_items([{'n': 1}]).map(reject).materialize()
     assert type(failure.value) is ValueError
     assert 'BadRecord' in ''.join(failure.value.__notes__)

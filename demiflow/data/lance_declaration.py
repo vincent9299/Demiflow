@@ -9,7 +9,7 @@ from ..lance.model import LanceScanSpec
 
 
 def make_lance_scan_source(
-    uri: str, *, version: int | None = None,
+    uri: str, *, request_policy: str | None = None, version: int | None = None,
     columns: Sequence[str] | None = None, filter: str | None = None,
     limit: int | None = None, storage_options: Mapping[str, str] | None = None,
     batch_size: int | None = None, batch_readahead: int | None = None,
@@ -23,4 +23,4 @@ def make_lance_scan_source(
         batch_size=batch_size, batch_readahead=batch_readahead,
         fragment_readahead=fragment_readahead, projection=projection,
     )
-    return LanceSource(query, parse_native_options(backend_options, family="source"))
+    return LanceSource(query, parse_native_options(backend_options, family="source"), request_policy=request_policy)

@@ -1,5 +1,6 @@
 """Real V012/V023 resource experiments; measurements never grant resources."""
 from __future__ import annotations
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 
 from contextlib import contextmanager, closing
 import hashlib
@@ -18,36 +19,7 @@ def _write(path, value):
     Path(path).write_text(json.dumps(value, indent=2, default=str) + '\n')
 
 
-class ArrowAllocationProbe:
-    """Actual business actor observes the real Arrow pool before conversion."""
-    def __init__(self, directory):
-        import pyarrow as pa
-        self.directory = directory
-        self.previous = pa.default_memory_pool()
-        self.pool = pa.proxy_memory_pool(self.previous)
-        _ARROW_POOLS.append(self.pool)
-        pa.set_memory_pool(self.pool)
-
-    def __call__(self, batch):
-        values = batch.to_pylist()
-        assert values == [{'value': None}] * len(batch)
-        _write(Path(self.directory) / 'callback.json', {'rows': len(batch),
-            'retained_bytes': batch.get_total_buffer_size(), 'nbytes': batch.nbytes,
-            'schema': str(batch.schema), 'values': values})
-        return batch
-
-    def snapshot_state(self):
-        return {}
-
-    def restore_state(self, state):
-        assert state == {}
-
-    def close(self):
-        import pyarrow as pa
-        _write(Path(self.directory) / 'allocation.json', {'pid': os.getpid(),
-            'peak_bytes': self.pool.max_memory(), 'live_bytes': self.pool.bytes_allocated(),
-            'allocation_count': self.pool.num_allocations()})
-        pa.set_memory_pool(self.previous)
+from _publication_arrow_probe import ArrowAllocationProbe
 
 
 def arrow_worker_preallocation(directory, *, provider='local', rejected=True):
@@ -59,7 +31,9 @@ def arrow_worker_preallocation(directory, *, provider='local', rejected=True):
     schema = pa.schema([('value', pa.list_(pa.float64(), 1024) if rejected else pa.float64())])
     count = 16 if rejected else 8  # Separate legal positive; the 16-row red case never shrinks.
     source = pa.Table.from_pylist([{'value': None}] * count, schema=schema)
-    limits = dict(memory_bytes=4*1024**2, max_row_bytes=1024,
+    from _publication_window_fixtures import execution_bytes_for
+    # Separate the real control carrier/replies from unchanged business caps.
+    limits = dict(memory_bytes=execution_bytes_for(provider), max_row_bytes=1024,
         max_batch_bytes=4096, max_state_bytes=512*1024, timeout_s=30)
     error = None
     try:
@@ -70,7 +44,8 @@ def arrow_worker_preallocation(directory, *, provider='local', rejected=True):
                 batch_size=16, batch_format='pyarrow')
             # The positive isolates constructor admission from the independently
             # bounded terminal block-index window at this deliberately tiny cap.
-            actual = flow.take_all() if rejected else flow.count()
+            actual = (flow.take_all(max_rows=1_000_000, max_bytes=1024**3) if rejected
+                      else flow.count().take_all(max_rows=1, max_bytes=4096)[0]['count'])
     except Exception as exc:
         error = {'type': type(exc).__name__, 'text': str(exc)}
     _write(directory / 'error.json', error)
@@ -100,7 +75,7 @@ def _executor(provider, *, workers, memory_bytes, batch_rows=1):
     from demiflow.data.api import _use_executor
     from demiflow.execution.executors.ray import RayDatasetExecutor
     if provider == 'local':
-        with data.local_execution(workers=workers, memory_bytes=memory_bytes, batch_rows=batch_rows) as session:
+        with _local_execution(workers=workers, memory_bytes=memory_bytes, batch_rows=batch_rows) as session:
             yield session
         return
     executor = RayDatasetExecutor(workers=workers,
@@ -336,8 +311,8 @@ def observe_execution(*, workers, memory_bytes):
         assert execution._physical.bounds.max_resident_bytes == memory_bytes
         assert execution._physical.policy.max_active_workers == workers
         return value
-    def launch(execution, lease, stage):
-        value = originals[1](execution, lease, stage)
+    def launch(execution, lease, stage, *, deadline_ms):
+        value = originals[1](execution, lease, stage, deadline_ms=deadline_ms)
         assert len(report['launches']) < 2048
         report['launches'].append({'at_ns': time.time_ns(), 'stage': stage.stage_id,
             'allocation_id': lease.allocation_id, 'host_id': lease.host_id,
@@ -542,7 +517,7 @@ def hot_key_disk(directory, *, provider='local', small_disk=False):
         try:
             with RunContext.start(directory/'run',limits=limits) as run,_executor(provider,
                     workers=4,memory_bytes=limits['memory_bytes']):
-                rows=data.from_iter(_hot_rows).reduce_by_key('k',_hot_reduce).take_all()
+                rows=data.from_iter(_hot_rows).reduce_by_key('k',_hot_reduce).take_all(max_rows=1_000_000, max_bytes=1024**3)
         except Exception as exc:
             error={'type':type(exc).__name__,'text':str(exc),'code':getattr(exc,'code',None)}
         facts=_journal(run)
@@ -579,7 +554,7 @@ def single_row_admission(directory, *, provider='local'):
         with RunContext.start(directory/'run',limits=limits) as run,_executor(provider,
                 workers=4,memory_bytes=limits['memory_bytes']):
             data.from_iter(_oversized_row).map(SlowBranch,
-                fn_constructor_kwargs={'directory':str(directory),'name':'forbidden','delay':0}).take_all()
+                fn_constructor_kwargs={'directory':str(directory),'name':'forbidden','delay':0}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     except Exception as exc:
         error={'type':type(exc).__name__,'text':str(exc),'code':getattr(exc,'code',None)}
     facts=_journal(run)
@@ -604,7 +579,7 @@ def state_output_residency(directory, *, provider='local', rejected=False):
             with RunContext.start(directory/'run',limits=limits) as run,_executor(provider,
                     workers=4,memory_bytes=limits['memory_bytes']):
                 rows=data.from_items([{'id':i} for i in range(16)]).map(StateAndOutput,
-                    fn_constructor_kwargs={'directory':str(directory)}).take_all()
+                    fn_constructor_kwargs={'directory':str(directory)}).take_all(max_rows=1_000_000, max_bytes=1024**3)
         except Exception as exc:
             error={'type':type(exc).__name__,'text':str(exc),'code':getattr(exc,'code',None)}
     result={'limits':limits,'error':error,'observed':observed,'journal':_journal(run)}

@@ -1,4 +1,5 @@
 """Real native recovery harness and explicitly separate actor component calls."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 
 import pytest
@@ -7,8 +8,8 @@ from demiflow import data
 from demiflow.execution.pipeline.run_context import RunContext
 
 
-def collect_before_commit(dataset, directory, monkeypatch):
-    """Run actual workers, observe their actual rows, interrupt before native commit."""
+def _collect_at_cut(dataset, directory, monkeypatch, *, confirmed):
+    """Observe actual worker rows and interrupt at the selected original cut boundary."""
     from demiflow.execution.outputs.terminals import TerminalSubscription
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.contracts.dataflow import thaw_record_value
@@ -29,39 +30,51 @@ def collect_before_commit(dataset, directory, monkeypatch):
             rows.append(thaw_record_value(record.inline))
         return records
 
-    def interrupted(*args, **kwargs):
-        raise BeforeCommit('test interruption before native commit')
+    commit = DataflowCheckpointCoordinator.commit
+    def interrupted(coordinator, image, *args, **kwargs):
+        if confirmed:
+            result = commit(coordinator, image, *args, **kwargs)
+            if not result.cut.final:
+                return result
+        raise BeforeCommit('test interruption at the selected original cut boundary')
 
     with pytest.raises(BeforeCommit):
-        with RunContext.start(directory) as run, data.local_execution():
+        with RunContext.start(directory) as run, _local_execution():
             reference = run.ref
             with monkeypatch.context() as fault:
                 fault.setattr(TerminalSubscription, 'read_admitted', observed)
                 fault.setattr(DataflowCheckpointCoordinator, 'commit', interrupted)
-                dataset.take_all()
+                dataset.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows, 'the real worker must have produced a row before the injected interruption'
-    assert run.journal.execution_commits('action-1') == []
+    commits = run.journal.execution_commits('action-1')
+    if confirmed:
+        assert commits and commits[-1]['status'] == 'acked'
+    else:
+        assert commits == []
     return rows, reference
 
 
+def collect_before_commit(dataset, directory, monkeypatch):
+    """Observe live rows but leave no confirmed output, for refusal cases."""
+    return _collect_at_cut(dataset, directory, monkeypatch, confirmed=False)
+
+
+def collect_after_ack(dataset, directory, monkeypatch):
+    """Interrupt only after the real final ACK preserves output and call fields."""
+    return _collect_at_cut(dataset, directory, monkeypatch, confirmed=True)
+
+
 def resume_collect(dataset, reference):
-    with RunContext.resume(reference), data.local_execution():
-        return dataset.take_all()
+    with RunContext.resume(reference), _local_execution():
+        return dataset.take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
-def call_metrics(row):
-    """Aggregate returned worker trace, never the unexecuted driver declaration."""
-    from demiflow.execution.journal.run_telemetry import CallMetrics
+def call_attempts(row):
+    """Read explicitly requested business traces without default telemetry objects."""
     call = row.get('call') or row['error']['call']
-    metrics = CallMetrics()
     turns = call.get('environment', {}).get('turns')
-    if turns is None:
-        metrics.observe(call)
-    else:
-        for turn in turns:
-            for attempt in turn.get('attempts') or [turn]:
-                metrics.observe(attempt)
-    return metrics.summary()
+    return [attempt for turn in (turns if turns is not None else [call])
+            for attempt in turn.get('attempts') or [turn]]
 
 
 def collect_actor_component(declaration):
@@ -85,7 +98,9 @@ def collect_actor_component(declaration):
     assert isinstance(actor, PromptActor)
 
     async def invoke():
-        await actor.astart()
+        start = getattr(actor, 'astart', None)
+        if start is not None:
+            await start()
         try:
             return [await actor(row) for row in rows]
         finally:

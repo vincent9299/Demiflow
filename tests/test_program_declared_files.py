@@ -94,3 +94,49 @@ def test_inherited_package_root_is_classified_by_the_active_interpreter(tmp_path
     assert _classify_dependency_module(module) == source
     monkeypatch.setattr(site, 'getsitepackages', lambda: [str(installed)])
     assert _classify_dependency_module(module) is None
+
+
+@pytest.mark.parametrize('kind', ['aggregate', 'sink'])
+def test_non_callable_programs_pin_their_actual_business_helpers(tmp_path, monkeypatch, kind):
+    package = tmp_path / 'sealed_domain_program'
+    package.mkdir()
+    (package / '__init__.py').write_text('')
+    (package / 'helper.py').write_text('def transform(value): return value + 1\n')
+    (package / 'recipe.yaml').write_text('original configuration')
+    (package / 'program.py').write_text('''from demiflow.data.aggregate import AggregateFnV2
+from demiflow.data.datasink import Datasink
+from . import helper
+calls = []
+class Total(AggregateFnV2):
+    __demiflow_package_files__ = {'sealed_domain_program': ('recipe.yaml',)}
+    def __init__(self):
+        super().__init__('total', lambda: 0, on=None, ignore_nulls=False)
+    def aggregate_block(self, block):
+        calls.append('aggregate')
+        return helper.transform(len(block))
+    def combine(self, left, right):
+        return helper.transform(left + right)
+class Target(Datasink):
+    __demiflow_package_files__ = {'sealed_domain_program': ('recipe.yaml',)}
+    def recovery_identity(self):
+        return {'target': 'original'}
+    def write(self, blocks, context):
+        calls.append('write')
+        return helper.transform(1)
+''')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = importlib.import_module('sealed_domain_program.program')
+    try:
+        value = (module.Total(),) if kind == 'aggregate' else module.Target()
+        before = source_identity(business_sources(kind, value))
+        assert {'sealed_domain_program', 'sealed_domain_program.program',
+                'sealed_domain_program.helper', 'sealed_domain_program:recipe.yaml'} <= before.keys()
+        assert not module.calls
+        (package / 'helper.py').write_text('def transform(value): return value + 2\n')
+        after = source_identity(business_sources(kind, value))
+        assert after['sealed_domain_program.helper']['sha256'] != before['sealed_domain_program.helper']['sha256']
+        assert not module.calls
+    finally:
+        for name in tuple(sys.modules):
+            if name == 'sealed_domain_program' or name.startswith('sealed_domain_program.'):
+                sys.modules.pop(name, None)

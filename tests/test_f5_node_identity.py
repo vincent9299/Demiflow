@@ -14,6 +14,7 @@ rejects duplicate occurrence_id / self-loop / cycle / dangling edge, but never
 blanket-rejects a repeated logical_node_id. K1-K6 contracts are byte-frozen;
 the wire-stability category proves the recomputed identities flow through them.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 
 from demiflow.execution.compiler_support import operator_policy
 import copy
@@ -173,7 +174,7 @@ def test_chain_sealing_input_distinguishes_repeated_async_map():
     # sink=output); operators are nodes[1:-1]. Two identical async_map occurrences
     # must seal as two distinct operator identities, not one collided node.
     source = ItemsSource(items=({"x": 1}, {"x": 2}))
-    async_op = ops.AsyncMapOp(callable=CallableSpec.create(_passthrough), concurrency=1)
+    async_op = ops.MapOp(callable=CallableSpec.create(_passthrough), stream_options=ops.MapStreamOptions(concurrency=1))
     plan = LogicalPlan((async_op, async_op))
     dag = compile_logical_dag(action_id="chain-f5", source=source,
                               operations=plan.operations,
@@ -204,14 +205,14 @@ def test_unified_chain_repeated_map_async_runs_end_to_end(tmp_path, mode):
 
     limits = {"checkpoint_rows": 2, "checkpoint_interval_ms": 60000}
     with RunContext.start(tmp_path / "run", limits=limits) as run:
-        with data.local_execution(workers=1, worker_mode=mode, partitions=1):
+        with _local_execution(workers=1, worker_mode=mode, partitions=1):
             handle = (data.from_items([{"x": i} for i in range(8)])
-                      .map_async(inc, concurrency=1)
-                      .map_async(inc, concurrency=1)
+                      .map(inc, concurrency=1)
+                      .map(inc, concurrency=1)
                       .materialize())
             sealed = load_sealed_plan(run.directory, 'action-1', version='v3')
             graph = sealed['graph']
-            nodes = [node for node in graph.nodes if node.kernel.kind == 'AsyncMapOp']
+            nodes = [node for node in graph.nodes if node.kernel.kind == 'MapOp']
             assert len(nodes) == 2
             assert nodes[0].semantic_id == nodes[1].semantic_id
             assert nodes[0].occurrence_id != nodes[1].occurrence_id
@@ -219,7 +220,7 @@ def test_unified_chain_repeated_map_async_runs_end_to_end(tmp_path, mode):
             assert any(edge.producer == nodes[0].occurrence_id and
                        edge.consumer == nodes[1].occurrence_id for edge in graph.edges)
             assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
-            rows = handle.take_all()
+            rows = handle.take_all(max_rows=1_000_000, max_bytes=1024**3)
             handle.release()
     assert sorted(rows, key=lambda r: r["x"]) == [{"x": i + 2} for i in range(8)]
     calls = events(evidence)

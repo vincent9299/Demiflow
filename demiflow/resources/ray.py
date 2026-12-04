@@ -16,9 +16,13 @@ and confirmed death evidence before cleanup is reported (``ray.kill`` called is
 not itself confirmation).
 """
 import time
+from concurrent.futures import Future, TimeoutError as FutureTimeout
+from threading import Thread
 
 import ray
-from ray.exceptions import GetTimeoutError, RayActorError
+from ray.exceptions import GetTimeoutError, RayActorError, ActorDiedError
+
+from .capacity import _check_deadline
 
 from .contracts import (
     ResourceError, identifier, spec_hash, validate_observation,
@@ -27,6 +31,34 @@ from .contracts import (
 
 def _now_ms():
     return int(time.time() * 1000)
+
+
+def _remaining(deadline):
+    _check_deadline(deadline)
+    return deadline - time.monotonic()
+
+
+def _actor_state(actor_id, *, deadline):
+    """Query the exact original actor through Core's GCS with one RPC deadline.
+
+    The private State API's synchronous accessor has no per-call timeout.
+    This uses the same Core channel, without a dashboard or a cluster scan.
+    """
+    from ray._private.gcs_utils import create_gcs_channel
+    from ray.core.generated.gcs_service_pb2 import GetActorInfoRequest
+    from ray.core.generated.gcs_service_pb2_grpc import ActorInfoGcsServiceStub
+    from ray.core.generated.gcs_pb2 import ActorTableData
+    node = ray._private.worker.global_worker.node
+    with create_gcs_channel(node.gcs_address) as channel:
+        response = ActorInfoGcsServiceStub(channel).GetActorInfo(
+            GetActorInfoRequest(actor_id=bytes.fromhex(actor_id)), timeout=_remaining(deadline))
+    if response.status.code:
+        raise ResourceError('PROVIDER_UNAVAILABLE', 'Original Ray actor state is unavailable')
+    item = response.actor_table_data
+    if not item.actor_id:
+        return None
+    return {'ActorID': item.actor_id.hex(), 'Name': item.name,
+            'State': ActorTableData.ActorState.Name(item.state)}
 
 
 class RayResourceProvider:
@@ -42,8 +74,69 @@ class RayResourceProvider:
         self._actors = {}
         self._validated = set()
         self._owned = set()
-        self._never_created = set()
+        self._never_created = {}
         self._allocation_reader = allocation_reader
+        self._deaths = {}
+        self._actor_clusters = {}
+        self._pending_lookup = None
+
+    def _lookup_actor(self, name, *, namespace, deadline):
+        """Bound waiting on Core's synchronous lookup, retaining its real owner.
+
+        Core offers no per-call deadline on get_actor. One original lookup may
+        outlive this call; retries consume that same result. A different lookup
+        cannot accumulate another thread while the original is outstanding.
+        """
+        _check_deadline(deadline, required=True)
+        binding = (self.deployment_binding()['ray_cluster_id'], namespace, name)
+        if self._pending_lookup is not None:
+            original, future, thread = self._pending_lookup
+            if original != binding and future.done() and not thread.is_alive():
+                # A completed read-only name query created no resource. Its
+                # retirement says nothing about that actor's physical death.
+                self._pending_lookup = None
+        if self._pending_lookup is None:
+            future = Future()
+
+            def lookup():
+                try:
+                    if self.deployment_binding()['ray_cluster_id'] != binding[0]:
+                        raise ResourceError('ARTIFACT_MISMATCH', 'Original Ray connection changed')
+                    result = ray.get_actor(name, namespace=namespace)
+                    if self.deployment_binding()['ray_cluster_id'] != binding[0]:
+                        raise ResourceError('ARTIFACT_MISMATCH', 'Original Ray connection changed')
+                    future.set_result(result)
+                except BaseException as error:
+                    future.set_exception(error)
+
+            thread = Thread(target=lookup, name='demiflow-ray-lookup', daemon=True)
+            self._pending_lookup = (binding, future, thread)
+            thread.start()
+        original, future, thread = self._pending_lookup
+        if original != binding:
+            raise ResourceError('PROVIDER_UNAVAILABLE', 'Original Ray lookup has not been consumed')
+        try:
+            future.result(timeout=_remaining(deadline))
+        except FutureTimeout as error:
+            if not future.done():
+                raise ResourceError('OUTCOME_UNKNOWN', 'Original Ray lookup is still outstanding') from error
+            # A completed lookup can itself fail with TimeoutError. Preserve its
+            # actual failure below; it is not proof that an actor is absent.
+        except BaseException:
+            if not future.done():
+                raise
+        thread.join(timeout=max(0, deadline - time.monotonic()))
+        _check_deadline(deadline)
+        if thread.is_alive():
+            raise ResourceError('OUTCOME_UNKNOWN', 'Original Ray lookup owner is still exiting')
+        self._pending_lookup = None
+        return future.result()
+
+    def deployment_binding(self):
+        if not ray.is_initialized():
+            raise ResourceError('PROVIDER_UNAVAILABLE', 'Original Ray Core connection is unavailable')
+        return {'ray_cluster_id': ray._private.worker.global_worker.node.cluster_id.hex(),
+                'ray_namespace': ray.get_runtime_context().namespace}
 
     def describe_and_normalize(self, binding, requirements, spec):
         if not ray.is_initialized():
@@ -90,7 +183,7 @@ class RayResourceProvider:
                     placement=placement)
         effective = {"cpu_millis": requests["cpu_millis"], "memory_bytes": requests["memory_bytes"]}
         if "scratch_bytes" in requests:
-            effective["scratch_bytes"] = requests["scratch_bytes"]
+            raise ResourceError('UNSUPPORTED_CAPABILITY', 'Ray Core has no original local scratch authority')
         if self._device_pool is not None and requests.get("accelerators"):
             effective["accelerators"] = [dict(item) for item in requests["accelerators"]]
         normalized = {"effective": effective, "spec": spec, "spec_hash": spec_hash(spec)}
@@ -114,16 +207,16 @@ class RayResourceProvider:
         }
         return validate_observation(value)
 
-    def _release_devices(self, allocation_id, evidence_ref):
-        if self._device_pool is not None and self._device_pool.reservation_view(allocation_id) is not None:
+    def _release_devices(self, allocation_id, evidence_ref, *, deadline):
+        if self._device_pool is not None and self._device_pool.reservation_view(allocation_id, deadline=deadline) is not None:
             self._device_pool.release(allocation_id, {
                 "confirmed": True, "identity": None, "evidence_ref": evidence_ref,
-            })
+            }, deadline=deadline)
 
-    def _device_placement(self, allocation_id):
+    def _device_placement(self, allocation_id, *, deadline):
         if self._device_pool is None:
             return None
-        view = self._device_pool.reservation_view(allocation_id)
+        view = self._device_pool.reservation_view(allocation_id, deadline=deadline)
         if view is None:
             return None
         return {"device_ids": [d["device_id"] for d in view["devices"]]}
@@ -137,10 +230,10 @@ class RayResourceProvider:
 
     def device_host_feasible(self, host_id, profile):
         reader = getattr(self._control, 'device_host_feasible', None)
-        return True if reader is None else reader(host_id, profile)
+        return not profile.requests.get('accelerators') if reader is None else reader(host_id, profile)
 
-    def _actor_placement(self, allocation_id, actor, expected):
-        value = self._device_placement(allocation_id) or {}
+    def _actor_placement(self, allocation_id, actor, expected, *, deadline):
+        value = self._device_placement(allocation_id, deadline=deadline) or {}
         value.update(actor_id=actor._actor_id.hex(),
                      ray_namespace=ray.get_runtime_context().namespace,
                      ray_cluster_id=ray._private.worker.global_worker.node.cluster_id.hex(),
@@ -151,12 +244,12 @@ class RayResourceProvider:
             value['physical_gpu_uuids'] = actual_uuids
         return value
 
-    def _finish_present(self, allocation_id, immutable_spec, normalized, actor, expected):
+    def _finish_present(self, allocation_id, immutable_spec, normalized, actor, expected, *, deadline):
         scope_id = immutable_spec['scope_id']
         effective = normalized['effective']
-        placement = self._actor_placement(allocation_id, actor, expected)
+        placement = self._actor_placement(allocation_id, actor, expected, deadline=deadline)
         try:
-            live = ray.get(actor.identity.remote(), timeout=self._provision_timeout_s)
+            live = ray.get(actor.identity.remote(), timeout=min(self._provision_timeout_s, _remaining(deadline)))
         except GetTimeoutError:
             # The original handle and its physical allocation remain owned.
             # A later retry verifies this same shell; cleanup must prove death.
@@ -164,14 +257,11 @@ class RayResourceProvider:
                 effective=effective, conditions=['identity_pending', 'capacity_pending'], placement=placement,
                 evidence_ref='ray-actor-pending:' + self._actor_name(allocation_id))
         except RayActorError as exc:
-            self._actors.pop(allocation_id, None)
-            self._validated.discard(allocation_id)
-            self._owned.discard(allocation_id)
-            self._control.abort(allocation_id)
-            self._release_devices(allocation_id, 'ray-actor-dead:' + self._actor_name(allocation_id))
-            return self._observation(scope_id, allocation_id, 'FAILED', 'FRESH',
+            proof = self._death_from_error(allocation_id, actor, expected, exc)
+            return self._observation(scope_id, allocation_id, 'FAILED' if proof else 'PENDING',
+                'FRESH' if proof else 'STALE_UNKNOWN', boot_id=expected['boot_id'],
                 effective=effective, conditions=['LAUNCH_FAILED', str(exc)[:256]],
-                placement=placement)
+                placement=placement, evidence_ref=proof)
         if live.get('spec_hash') != expected['spec_hash'] or live.get('boot_id') != expected['boot_id']:
             # Do not kill a different actor merely because its name collided.
             raise ResourceError('ARTIFACT_MISMATCH', 'named actor spec_hash/boot differs',
@@ -195,7 +285,7 @@ class RayResourceProvider:
                     self._device_pool.reserve(allocation_id, expected['spec_hash'], effective['accelerators'],
                         deadline_ms=immutable_spec['request']['provision_deadline_ms'],
                         device_memory_bytes=normalized.get('device_memory_bytes'),
-                        device_ids=list(actual_ids), pin_required=True)
+                        device_ids=list(actual_ids), pin_required=True, deadline=deadline)
                 except ResourceError as exc:
                     if exc.code != 'CAPACITY_PENDING':
                         raise
@@ -205,6 +295,8 @@ class RayResourceProvider:
         elif allocation_id in self._validated and live.get('accelerator_binding') != expected.get('accelerator_binding'):
             raise ResourceError('ARTIFACT_MISMATCH', 'Adopted worker device identity changed',
                                 allocation_id=allocation_id)
+        placement = self._actor_placement(allocation_id, actor, live, deadline=deadline)
+        _check_deadline(deadline)
         self._actors[allocation_id] = (actor, live, scope_id)
         if allocation_id not in self._validated:
             self._control.adopt(allocation_id, actor)
@@ -213,9 +305,10 @@ class RayResourceProvider:
             boot_id=live['boot_id'], effective=effective,
             provider_uid='ray-' + expected['spec_hash'][:32],
             evidence_ref='ray-actor:' + self._actor_name(allocation_id),
-            placement=self._actor_placement(allocation_id, actor, live))
+            placement=placement)
 
-    def ensure_present(self, allocation_id, immutable_spec):
+    def ensure_present(self, allocation_id, immutable_spec, *, deadline):
+        _check_deadline(deadline, required=True)
         identifier(allocation_id)
         scope_id = immutable_spec['scope_id']
         normalized = self.describe_and_normalize(
@@ -227,7 +320,7 @@ class RayResourceProvider:
             actor, expected, owner = existing
             if owner != scope_id or expected['spec_hash'] != normalized['spec_hash']:
                 raise ResourceError('ARTIFACT_MISMATCH', 'Owned actor allocation changed', allocation_id=allocation_id)
-            return self._finish_present(allocation_id, immutable_spec, normalized, actor, expected)
+            return self._finish_present(allocation_id, immutable_spec, normalized, actor, expected, deadline=deadline)
         effective = normalized['effective']
         strict_binding = hasattr(self._control, 'validate_device_binding')
         if not strict_binding and self._device_pool is not None and effective.get('accelerators'):
@@ -238,22 +331,25 @@ class RayResourceProvider:
                     deadline_ms=immutable_spec['request']['provision_deadline_ms'],
                     device_memory_bytes=normalized.get('device_memory_bytes'),
                     device_ids=normalized['device_plan']['device_ids'],
-                    pin_required=normalized['device_plan']['pin_required'])
+                    pin_required=normalized['device_plan']['pin_required'], deadline=deadline)
             except ResourceError as exc:
                 if exc.code != 'CAPACITY_PENDING':
                     raise
-                self._never_created.add(allocation_id)
+                self._never_created[allocation_id] = (scope_id, normalized['spec_hash'])
                 return self._observation(scope_id, allocation_id, 'PENDING', 'FRESH',
                                          effective=effective, conditions=['capacity_pending'])
         launch = self._control.launch_spec(allocation_id)
         expected = {'spec_hash': normalized['spec_hash'], 'boot_id': launch['boot_id']}
         options = self._control.placement_options(allocation_id) if hasattr(self._control, 'placement_options') else {}
-        self._never_created.discard(allocation_id)
+        self._never_created.pop(allocation_id, None)
+        _check_deadline(deadline)
         # Remote creation can have an unknown outcome. Only an actual handle or
         # original Ray death evidence permits subsequent confirmed cleanup.
         try:
-            actor = ray.get_actor(self._actor_name(allocation_id))
+            actor = self._lookup_actor(self._actor_name(allocation_id),
+                namespace=ray.get_runtime_context().namespace, deadline=deadline)
         except ValueError:
+            _check_deadline(deadline)
             actor = self._control.host_class().options(
                 name=self._actor_name(allocation_id), get_if_exists=False,
                 num_cpus=max(.001, effective['cpu_millis']/1000), memory=effective['memory_bytes'],
@@ -263,9 +359,11 @@ class RayResourceProvider:
             # It authorizes cleanup of a pending shell, never business activation.
             self._owned.add(allocation_id)
         self._actors[allocation_id] = (actor, expected, scope_id)
-        return self._finish_present(allocation_id, immutable_spec, normalized, actor, expected)
+        self._actor_clusters[allocation_id] = ray._private.worker.global_worker.node.cluster_id.hex()
+        return self._finish_present(allocation_id, immutable_spec, normalized, actor, expected, deadline=deadline)
 
-    def inspect(self, scope_id, page_token):
+    def inspect(self, scope_id, page_token, *, deadline):
+        _check_deadline(deadline, required=True)
         identifier(scope_id)
         if page_token is not None:
             raise ResourceError("RESYNC_REQUIRED", "RayCore inventory is single-page")
@@ -274,17 +372,20 @@ class RayResourceProvider:
             if owner_scope != scope_id:
                 continue
             try:
-                ray.get(actor.identity.remote(), timeout=self._provision_timeout_s)
+                live = ray.get(actor.identity.remote(), timeout=min(self._provision_timeout_s, _remaining(deadline)))
+                if live.get('spec_hash') != identity['spec_hash'] or live.get('boot_id') != identity['boot_id']:
+                    raise ResourceError('ARTIFACT_MISMATCH', 'Original Ray actor identity changed')
                 phase, freshness = ("RUNNING" if allocation_id in self._validated else "PENDING"), "FRESH"
-            except RayActorError:
-                phase, freshness = "LOST", "FRESH"
+            except RayActorError as exc:
+                proved = self._death_from_error(allocation_id, actor, identity, exc)
+                phase, freshness = ('LOST', 'FRESH') if proved else ('RUNNING', 'STALE_UNKNOWN')
             except GetTimeoutError:
                 phase, freshness = "RUNNING", "STALE_UNKNOWN"
             allocations.append(self._observation(
                 scope_id, allocation_id, phase, freshness, boot_id=identity["boot_id"],
                 provider_uid="ray-" + identity["spec_hash"][:32],
                 evidence_ref="ray-actor:" + self._actor_name(allocation_id),
-                placement=self._actor_placement(allocation_id, actor, identity)))
+                placement=self._actor_placement(allocation_id, actor, identity, deadline=deadline)))
         return {"allocations": allocations, "next_page_token": None, "sampled_at_ms": _now_ms()}
 
     def _unconfirmed(self, allocation_id):
@@ -292,13 +393,34 @@ class RayResourceProvider:
                 'evidence_ref': 'ray-actor-unconfirmed:' + self._actor_name(allocation_id),
                 'observed_at_ms': _now_ms()}
 
-    def _confirmed_dead(self, allocation_id):
+    def _remember_dead(self, allocation_id, actor_id, expected, cluster, *, scope_id):
+        proof = 'ray-actor-dead:' + spec_hash({'allocation_id': allocation_id, 'actor_id': actor_id,
+            'cluster_id': cluster, 'boot_id': expected['boot_id'], 'spec_hash': expected['spec_hash']})
+        original = {'proof': proof, 'scope_id': scope_id, 'boot_id': expected['boot_id'],
+                    'provider_uid': 'ray-' + expected['spec_hash'][:32]}
+        previous = self._deaths.setdefault(allocation_id, original)
+        if previous != original:
+            raise ResourceError('ARTIFACT_MISMATCH', 'Original Ray death proof changed')
+        return proof
+
+    def _death_from_error(self, allocation_id, actor, expected, error):
+        cluster = ray._private.worker.global_worker.node.cluster_id.hex()
+        if (not isinstance(error, ActorDiedError)
+                or error.actor_id not in (None, actor._actor_id.hex())
+                or self._actor_clusters.get(allocation_id) != cluster):
+            return None
+        return self._remember_dead(allocation_id, actor._actor_id.hex(), expected, cluster,
+                                   scope_id=self._actors[allocation_id][2])
+
+    def _confirmed_dead(self, allocation_id, *, deadline):
+        proof = self._deaths[allocation_id]['proof']
+        # Keep the proof and every original handle through partial cleanup.
+        self._release_devices(allocation_id, proof, deadline=deadline)
+        self._control.close(allocation_id)
         self._actors.pop(allocation_id, None)
         self._validated.discard(allocation_id)
         self._owned.discard(allocation_id)
-        self._control.close(allocation_id)
-        proof = 'ray-actor-dead:' + self._actor_name(allocation_id)
-        self._release_devices(allocation_id, proof)
+        self._actor_clusters.pop(allocation_id, None)
         return {'allocation_id': allocation_id, 'cleanup': 'CONFIRMED',
                 'evidence_ref': proof, 'observed_at_ms': _now_ms()}
 
@@ -309,10 +431,10 @@ class RayResourceProvider:
         observation = {} if record is None else record['observation']
         placement = observation.get('placement') or {}
         cluster = ray._private.worker.global_worker.node.cluster_id.hex()
-        if placement.get('ray_cluster_id') not in (None, cluster):
+        if placement.get('ray_cluster_id') != cluster:
             return None, False
         expected_hash = None if record is None else record['spec_hash']
-        device = None if self._device_pool is None else self._device_pool.reservation_view(allocation_id)
+        device = None if self._device_pool is None else self._device_pool.reservation_view(allocation_id, deadline=deadline)
         if expected_hash is None and device is not None:
             expected_hash = device['spec_hash']
         expected_boot = exact_identity.get('boot_id') or observation.get('boot_id') or placement.get('expected_boot_id')
@@ -322,64 +444,90 @@ class RayResourceProvider:
                 or placement.get('expected_boot_id') not in (None, expected_boot)):
             return None, False
         actor_id = placement.get('actor_id')
-        if actor_id is not None:
-            info = ray._private.state.actors(actor_id)
-            if not info or info.get('Name') != self._actor_name(allocation_id):
-                return None, False
-            if info.get('State') == 'DEAD':
-                return None, True  # Exact original actor in the same Ray cluster.
+        if type(actor_id) is not str or not actor_id:
+            return None, False
+        info = _actor_state(actor_id, deadline=deadline)
+        if not info or info.get('ActorID') != actor_id or info.get('Name') != self._actor_name(allocation_id):
+            return None, False
+        if info.get('State') == 'DEAD':
+            self._remember_dead(allocation_id, actor_id, {'spec_hash': expected_hash, 'boot_id': expected_boot},
+                                cluster, scope_id=scope_id)
+            return None, True
+        _check_deadline(deadline)
         try:
-            actor = ray.get_actor(self._actor_name(allocation_id),
-                                  namespace=placement.get('ray_namespace', ray.get_runtime_context().namespace))
+            actor = self._lookup_actor(self._actor_name(allocation_id),
+                namespace=placement.get('ray_namespace', ray.get_runtime_context().namespace), deadline=deadline)
         except ValueError:
             return None, False  # Absence of a name is not original exit evidence.
         if actor_id is not None and actor._actor_id.hex() != actor_id:
             return None, False
-        live = ray.get(actor.identity.remote(), timeout=max(.001, deadline - time.monotonic()))
+        live = ray.get(actor.identity.remote(), timeout=_remaining(deadline))
         if live.get('spec_hash') != expected_hash or live.get('boot_id') != expected_boot:
             return None, False
         entry = (actor, live, scope_id)
         self._actors[allocation_id] = entry
+        self._actor_clusters[allocation_id] = cluster
         self._owned.add(allocation_id)  # Ownership only; never business-binding admission.
         return entry, False
 
     def ensure_absent(self, exact_identity, terminate_deadline_ms):
+        if type(terminate_deadline_ms) is not int or terminate_deadline_ms <= 0:
+            raise ResourceError('INVALID_SPEC', 'Termination needs a positive remaining duration')
         scope_id = exact_identity['scope_id']
         allocation_id = exact_identity['allocation_id']
         identifier(scope_id); identifier(allocation_id)
         deadline = time.monotonic() + terminate_deadline_ms / 1000
+        dead = self._deaths.get(allocation_id)
+        if dead is not None:
+            if (dead['scope_id'] != scope_id or exact_identity.get('boot_id') not in (None, dead['boot_id'])
+                    or exact_identity.get('provider_uid') not in (None, dead['provider_uid'])):
+                return self._unconfirmed(allocation_id)
+            return self._confirmed_dead(allocation_id, deadline=deadline)
         entry = self._actors.get(allocation_id)
         if entry is None:
             if allocation_id in self._never_created:
-                self._release_devices(allocation_id, 'never-created:' + allocation_id)
+                owner, original_hash = self._never_created[allocation_id]
+                if (owner != scope_id or exact_identity.get('boot_id') is not None
+                        or exact_identity.get('provider_uid') not in (None, 'ray-' + original_hash[:32])):
+                    return self._unconfirmed(allocation_id)
+                self._release_devices(allocation_id, 'never-created:' + allocation_id, deadline=deadline)
                 return {'allocation_id': allocation_id, 'cleanup': 'CONFIRMED',
                         'evidence_ref': 'never-created:' + allocation_id, 'observed_at_ms': _now_ms()}
             try:
                 entry, dead = self._recover_actor(exact_identity, deadline)
-            except (GetTimeoutError, RayActorError, ValueError):
+            except ResourceError:
+                raise
+            except Exception:
                 return self._unconfirmed(allocation_id)
             if dead:
-                return self._confirmed_dead(allocation_id)
+                return self._confirmed_dead(allocation_id, deadline=deadline)
             if entry is None:
                 return self._unconfirmed(allocation_id)
         actor, expected, owner = entry
-        if owner != scope_id or exact_identity.get('boot_id') not in (None, expected['boot_id']):
+        if (owner != scope_id or exact_identity.get('boot_id') not in (None, expected['boot_id'])
+                or exact_identity.get('provider_uid') not in (None, 'ray-' + expected['spec_hash'][:32])
+                or self._actor_clusters.get(allocation_id) != ray._private.worker.global_worker.node.cluster_id.hex()):
             return self._unconfirmed(allocation_id)
         if allocation_id not in self._owned:
             try:
-                live = ray.get(actor.identity.remote(), timeout=max(.001, deadline - time.monotonic()))
-            except RayActorError:
-                return self._confirmed_dead(allocation_id)
+                live = ray.get(actor.identity.remote(), timeout=_remaining(deadline))
+            except RayActorError as exc:
+                if self._death_from_error(allocation_id, actor, expected, exc):
+                    return self._confirmed_dead(allocation_id, deadline=deadline)
+                return self._unconfirmed(allocation_id)
             except GetTimeoutError:
                 return self._unconfirmed(allocation_id)
             if live.get('spec_hash') != expected['spec_hash'] or live.get('boot_id') != expected['boot_id']:
                 return self._unconfirmed(allocation_id)
+        _check_deadline(deadline)
         ray.kill(actor, no_restart=True)
         while time.monotonic() < deadline:
             try:
-                ray.get(actor.identity.remote(), timeout=max(.001, deadline - time.monotonic()))
-            except RayActorError:
-                return self._confirmed_dead(allocation_id)
+                ray.get(actor.identity.remote(), timeout=_remaining(deadline))
+            except RayActorError as exc:
+                if self._death_from_error(allocation_id, actor, expected, exc):
+                    return self._confirmed_dead(allocation_id, deadline=deadline)
+                return self._unconfirmed(allocation_id)
             except GetTimeoutError:
                 break
             time.sleep(min(.01, max(0, deadline - time.monotonic())))

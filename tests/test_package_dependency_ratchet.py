@@ -27,13 +27,12 @@ LEAVES = {'resources', '_compat'}    # import no other demiflow package
 # 'root' is the top-level modules of ``demiflow/`` (errors, objects, cli, ...).
 PRIVATE_IMPORT_BUDGET = {
     # ('workbench', 'resources') counts the reader's pidfd stop (_pidfd/_signal_fd) again, as on main (budget 8).
-    ('execution', 'lance'): 10, ('workbench', 'resources'): 6,
+    ('execution', 'lance'): 4, ('workbench', 'resources'): 6,
     ('execution', 'planning'): 5, ('execution', 'root'): 4, ('root', 'operator_llm'): 3,
     ('data', 'root'): 3, ('execution', 'operator_llm'): 3, ('execution', 'resources'): 3,
     ('data', 'execution'): 2, ('execution', 'services'): 2,
     ('planning', 'execution'): 2, ('operator_llm', 'root'): 1,
     ('execution', 'collect'): 1, ('embeddings', 'operator_llm'): 1,
-    ('lance', 'execution'): 1,
 }
 
 # P1 moved the sole executor context into a pure SDK contract. These exact
@@ -76,6 +75,9 @@ PLANNING_MAY_IMPORT = {
     'demiflow.execution.contracts.dataflow_codec',
     'demiflow.execution.contracts.dataflow_errors',
     'demiflow.execution.contracts.dataflow_kinds',
+    'demiflow.execution.contracts.distribution',  # 16 pure sealed layout vocabulary
+    'demiflow.execution.contracts.transport_requirements',  # 16 pure pair/placement predicates
+    'demiflow.execution.contracts.filesystem_access',  # 16 passive normalized path requirements; no IO or permission
     'demiflow.execution.contracts.errors',
     'demiflow.execution.contracts.relational_region',  # sealed data and pure grant arithmetic
     'demiflow.execution.compiler_support.dataflow_compile_inputs',
@@ -85,6 +87,7 @@ PLANNING_MAY_IMPORT = {
     'demiflow.execution.compiler_support.dataflow_schema',
     'demiflow.execution.compiler_support.capabilities',  # original pure capability vocabulary
     'demiflow.execution.contracts.record_schema',
+    'demiflow.execution.contracts.request_shares',  # 16 closed pure policy reference values; no authority
     'demiflow.execution.compiler_support.operator_policy',
     'demiflow.execution.seal.plan_facts',
     'demiflow.execution.contracts.recovery_contract',

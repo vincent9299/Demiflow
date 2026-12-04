@@ -111,7 +111,7 @@ SCENARIO_MODULES: dict[str, tuple[tuple[str, str], ...]] = {
     "model_effect_recovery": (('demiflow.execution.operator_bindings.dataflow_models', "M"), ('demiflow.execution.operator_bindings.dataflow_model_journal', "M")),
     "actor_state_lifecycle": (("demiflow.execution.kernels.operator", "K"), ("demiflow.execution.worker.runtime", "B")),
     "cache_materialize": (('demiflow.execution.operator_bindings.dataflow_models', "M"), ('demiflow.execution.outputs.dataflow_handles', "T")),
-    "queue_full_business": (('demiflow.execution.native_queue.dataflow_queue', "Q"), ('demiflow.execution.native_queue.queue_execution', "Q")),
+    "operator_full_business": (('demiflow.execution.operator_bindings.dataflow_search', "K"), ('demiflow.execution.operator_bindings.dataflow_fetch', "K"), ('demiflow.execution.outputs.write_operator', "K")),
     "memory_peak": (("demiflow.execution.action_driver.dataflow", "E"), ("demiflow.planning.dataflow_policy", "E")),
     "disk_gc": (("demiflow.execution.exchange.dataflow_channels", "X"), ("demiflow.execution.storage.objects", "H")),
     "remote_journal": (('demiflow.execution.journal.dataflow_authority', "H"), ('demiflow.execution.hosts.dataflow_worker_host', "H")),
@@ -122,7 +122,7 @@ SCENARIO_MODULES: dict[str, tuple[tuple[str, str], ...]] = {
     "workbench_real_plan": (("demiflow.workbench.runs.facts", "W"), ("demiflow.workbench.graph.model", "W")),
     "product_regression": (("demiflow.forge.runs.manager", "W"), ("demiflow.workbench.graph.model", "W")),
     "bounded_terminal": (('demiflow.execution.outputs.terminals', "T"), ("demiflow.execution.action_driver.dataflow", "E")),
-    "artifact_security": (("demiflow.execution.seal.runtime_bundle", "H"), ("demiflow.execution.storage.objects", "H")),
+    "artifact_security": (("demiflow.execution.seal.business_sources", "H"), ("demiflow.execution.storage.objects", "H")),
     "performance": (("demiflow.execution.action_driver.dataflow", "E"), ("demiflow.execution.scheduler.placement", "E")),
     "all_regressions": (("demiflow.execution.action_driver.dataflow", "E"),),
 }
@@ -551,7 +551,7 @@ class RuntimeV3Fixture:
         from demiflow.execution.pipeline.run_context import RunContext
         executor = LocalDatasetExecutor() if self.provider == "local" else RayDatasetExecutor()
         from contextlib import nullcontext
-        self_managed = scenario in {'commit_crash_matrix', 'model_effect_recovery', 'remote_journal', 'api_matrix',
+        self_managed = scenario in {'operator_full_business', 'commit_crash_matrix', 'model_effect_recovery', 'remote_journal', 'api_matrix',
             'multiworker_barrier', 'route_recovery', 'driver_restart', 'actor_state_lifecycle', 'performance',
             'history_identity', 'workbench_real_plan', 'product_regression', 'cpu_gpu_isolation', 'node_loss', 'two_hosts'}
         scope = nullcontext() if self_managed else RunContext.start(self.journal_dir / scenario)
@@ -798,21 +798,24 @@ def _s_no_ray_data(fx: RuntimeV3Fixture, fault: str | None) -> dict[str, Any]:
     src.write_text("".join(json.dumps(r) + "\n" for r in rows))
     ds = data.read_json(str(src)).map(lambda r: {**r, "w": r["v"] + 1}).filter(lambda r: r["w"] % 2 == 1)
     batched = ds.map_batches(lambda batch: batch, batch_size=4, batch_format="pyarrow")
-    out = batched.take_all()
+    out = batched.take_all(max_rows=1_000_000, max_bytes=1024**3)
     fx.assert_semantics(24, len(out), ordering="ordered")
-    sorted_out = ds.sort("id").take_all()
+    sorted_out = ds.sort("id").take_all(max_rows=1_000_000, max_bytes=1024**3)
     fx.assert_semantics([r["id"] for r in sorted_out], sorted(r["id"] for r in rows), ordering="ordered")
     return {"rows": len(out), "sorted_ids": [r["id"] for r in sorted_out], "terminal": "take_all+sort"}
 
 
 def _s_api_matrix(fx: RuntimeV3Fixture, fault: str | None) -> dict[str, Any]:
     from runtime_v3_api_scenarios import api_matrix
+    from runtime_v3_api_catalog import api_symbols
+    expected = api_symbols()
     if fx.provider == 'ray_core':
         from runtime_v3_ray_matrix_process import run_ray_api_matrix
         evidence = run_ray_api_matrix(fx, fault)
     else:
         evidence = api_matrix(fx, fault)
-    assert evidence['api_count'] == 98 and len(evidence['api']) == 98
+    assert type(evidence['api_count']) is int and evidence['api_count'] == len(expected)
+    assert set(evidence['api']) == expected, 'API evidence identity set differs from reviewed target census'
     if evidence['failed']:
         # Fixture cleanup removes its owned directory even on failure. Export
         # the original case details through the same evidence hook used by
@@ -823,7 +826,7 @@ def _s_api_matrix(fx: RuntimeV3Fixture, fault: str | None) -> dict[str, Any]:
         detail = {'unverified_api': evidence['not_run'], 'executed': evidence['executed']}
         fx._record_not_run('api_matrix', detail)
         raise NotRunError('api_matrix', detail)
-    assert evidence['complete'] and len(evidence['tested']) == 98
+    assert evidence['complete'] and set(evidence['tested']) == expected
     assert set(evidence['executed']) == set(evidence['tested']) == set(evidence['api'])
     assert evidence['cases'] and all(case['status'] == 'passed' for case in evidence['cases'])
     return evidence
@@ -838,8 +841,8 @@ def _api_positive_and_negative(data: Any, symbol: str, fx: RuntimeV3Fixture) -> 
         if owner == "Dataset":
             ds = data.from_items([{"i": 1, "k": "a"}, {"i": 2, "k": "b"}])
             method = getattr(ds, name)
-            if name in ("take", "take_all", "count", "take_batch", "iter_rows", "iter_batches",
-                        "schema", "columns", "size_bytes", "collect_summary", "materialize",
+            if name in ("take", "take_all", "count", "iter_rows", "iter_batches",
+                        "schema", "columns", "size_bytes", "materialize",
                         "execution_metadata", "stats"):
                 _invoke_terminal(name, method, fx)
                 positive = "ok"
@@ -874,16 +877,12 @@ def _invoke_terminal(name: str, method: Any, fx: RuntimeV3Fixture) -> None:
     if name == "take":
         method(1)
     elif name == "take_all":
-        method()
-    elif name == "take_batch":
-        method(max_batch=1)
+        method(max_rows=2, max_bytes=65536)
     elif name == "count":
         method()
     elif name in ("iter_rows", "iter_batches"):
         for _ in method():
             break
-    elif name == "collect_summary":
-        method(max_rows=2)
     elif name == "materialize":
         method().release()
     else:
@@ -892,34 +891,34 @@ def _invoke_terminal(name: str, method: Any, fx: RuntimeV3Fixture) -> None:
 
 def _invoke_transform(name: str, method: Any) -> None:
     if name == "map":
-        method(lambda r: r).take_all()
+        method(lambda r: r).take_all(max_rows=1_000_000, max_bytes=1024**3)
     elif name == "filter":
-        method(lambda r: True).take_all()
+        method(lambda r: True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     elif name == "flat_map":
-        method(lambda r: [r]).take_all()
+        method(lambda r: [r]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     elif name == "select_columns":
-        method(["i"]).take_all()
+        method(["i"]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     elif name == "drop_columns":
-        method(["k"]).take_all()
+        method(["k"]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     elif name == "rename_columns":
-        method({"i": "j"}).take_all()
+        method({"i": "j"}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     elif name == "add_column":
-        method("z", lambda r: 0).take_all()
+        method("z", lambda r: 0).take_all(max_rows=1_000_000, max_bytes=1024**3)
     elif name == "limit":
-        method(1).take_all()
+        method(1).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def _invoke_read(name: str, func: Any, fx: RuntimeV3Fixture) -> None:
     if name == "from_items":
-        func([{"i": 1}]).take_all()
+        func([{"i": 1}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     elif name == "from_iter":
-        func(lambda: iter([{"i": 1}])).take_all()
+        func(lambda: iter([{"i": 1}])).take_all(max_rows=1_000_000, max_bytes=1024**3)
     elif name == "range":
-        func(2).take_all()
+        func(2).take_all(max_rows=1_000_000, max_bytes=1024**3)
     elif name == "read_records":
         p = fx.source_dir / "m.jsonl"
         p.write_text('{"i": 1}\n')
-        func(str(p)).take_all()
+        func(str(p)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     elif name in ("read_json", "read_csv", "read_text", "read_parquet"):
         p = fx.source_dir / f"m.{name.split('_')[1]}"
         if name == "read_json":
@@ -937,21 +936,21 @@ def _invoke_read(name: str, func: Any, fx: RuntimeV3Fixture) -> None:
     elif name == "from_arrow":
         import pyarrow as pa
 
-        func(pa.table({"i": [1]})).take_all()
+        func(pa.table({"i": [1]})).take_all(max_rows=1_000_000, max_bytes=1024**3)
     elif name == "from_numpy":
         import numpy as np
 
-        func(np.array([1, 2])).take_all()
+        func(np.array([1, 2])).take_all(max_rows=1_000_000, max_bytes=1024**3)
     elif name == "from_pandas":
         import pandas as pd
 
-        func(pd.DataFrame({"i": [1]})).take_all()
+        func(pd.DataFrame({"i": [1]})).take_all(max_rows=1_000_000, max_bytes=1024**3)
     elif name == "read_lance":
         p = fx.sink_dir / "m.lance"
         import lance
 
         lance.write_dataset([{"i": 1}], str(p))
-        func(str(p)).take_all()
+        func(str(p)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     else:
         # remaining reads need specific resources; presence + signature check
         import inspect
@@ -986,13 +985,13 @@ def _s_shared_diamond(fx: RuntimeV3Fixture, fault: str | None) -> dict[str, Any]
         return row
     shared = _data().from_items([{'n': i} for i in range(3)]).map(observe)
     result = shared.map(lambda row: {**row, 'branch': 'left'}).union(
-        shared.map(lambda row: {**row, 'branch': 'right'})).take_all()
+        shared.map(lambda row: {**row, 'branch': 'right'})).take_all(max_rows=1_000_000, max_bytes=1024**3)
     fx.assert_semantics([{'n': i, 'branch': b} for b in ('left', 'right') for i in range(3)],
                         result, ordering='unordered')
     first = Path(log).read_text().splitlines()
     fx.assert_semantics(['0', '1', '2'], first, ordering='unordered')
     base = _data().from_items([{'n': 3}])
-    result = base.map(observe).union(base.map(observe)).take_all()
+    result = base.map(observe).union(base.map(observe)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     fx.assert_semantics([{'n': 3}, {'n': 3}], result, ordering='unordered')
     last = Path(log).read_text().splitlines()
     fx.assert_semantics(['3', '3'], last[len(first):], ordering='unordered')
@@ -1051,7 +1050,7 @@ def _s_three_exchange_modes(fx: RuntimeV3Fixture, fault: str | None) -> dict[str
             ds = _data().from_items([{'n': i} for i in range(6)]).map(lambda row: row)
             if mode == 'finite_sealed':
                 ds = ds.sort('n')
-            rows = ds.take_all()
+            rows = ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
         fx.assert_semantics([{'n': i} for i in range(6)], rows, ordering='unordered')
         execution = observed[-1]
         channels = [edge for edge in execution._physical.exchanges if edge.mode == mode]
@@ -1085,20 +1084,20 @@ def _s_relational_semantics(fx: RuntimeV3Fixture, fault: str | None) -> dict[str
     data = _data()
     left = data.from_items([{"k": 1, "a": "x"}, {"k": 1, "a": "y"}, {"k": None, "a": "n"}, {"k": 2, "a": "z"}])
     right = data.from_items([{"k": 1, "b": "p"}, {"k": 1, "b": "q"}, {"k": 3, "b": "r"}])
-    inner = left.join(right, on="k", how="inner").take_all()
+    inner = left.join(right, on="k", how="inner").take_all(max_rows=1_000_000, max_bytes=1024**3)
     # null does not match; duplicate key 1 yields 2x2=4 pairs.
     fx.assert_semantics(4, len(inner), ordering="unordered")
-    semi = left.join(right, on="k", how="semi").take_all()
+    semi = left.join(right, on="k", how="semi").take_all(max_rows=1_000_000, max_bytes=1024**3)
     fx.assert_semantics(2, len(semi), ordering="unordered")
-    anti = left.join(right, on="k", how="anti").take_all()
+    anti = left.join(right, on="k", how="anti").take_all(max_rows=1_000_000, max_bytes=1024**3)
     fx.assert_semantics(2, len(anti), ordering="unordered")
-    leftj = left.join(right, on="k", how="left").take_all()
+    leftj = left.join(right, on="k", how="left").take_all(max_rows=1_000_000, max_bytes=1024**3)
     fx.assert_semantics(6, len(leftj), ordering="unordered")
 
     def non_assoc(acc: list, row: dict) -> list:
         return (acc or []) + [row["k"]]
 
-    grouped = left.reduce_by_key("k", non_assoc, initial=[]).take_all()
+    grouped = left.reduce_by_key("k", non_assoc, initial=[]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     return {"inner": len(inner), "semi": len(semi), "anti": len(anti), "left": len(leftj), "groups": len(grouped)}
 
 
@@ -1106,12 +1105,12 @@ def _s_sort_shuffle_aggregate(fx: RuntimeV3Fixture, fault: str | None) -> dict[s
     data = _data()
     rows = [{"a": i % 3, "b": i, "v": float(i)} for i in range(30)]
     ds = data.from_items(rows)
-    sorted_out = ds.sort(["a", "b"]).take_all()
+    sorted_out = ds.sort(["a", "b"]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     keys = [(r["a"], r["b"]) for r in sorted_out]
     fx.assert_semantics(sorted(keys), keys, ordering="ordered")
-    shuffled = ds.random_shuffle(seed=7).take_all()
+    shuffled = ds.random_shuffle(seed=7).take_all(max_rows=1_000_000, max_bytes=1024**3)
     fx.assert_semantics(rows, shuffled, ordering="unordered")
-    again = ds.random_shuffle(seed=7).take_all()
+    again = ds.random_shuffle(seed=7).take_all(max_rows=1_000_000, max_bytes=1024**3)
     fx.assert_semantics([r["b"] for r in shuffled], [r["b"] for r in again], ordering="ordered")
     total = ds.aggregate(data.Sum("v", alias_name="total"), data.Count("v", alias_name="n"))
     return {"sorted": len(sorted_out), "shuffle_stable": True, "aggregate": total}
@@ -1123,11 +1122,11 @@ def _s_source_snapshots(fx: RuntimeV3Fixture, fault: str | None) -> dict[str, An
 
     p = fx.sink_dir / "snap.lance"
     lance.write_dataset([{"i": 1}], str(p))
-    v1 = data.read_lance(str(p)).take_all()
+    v1 = data.read_lance(str(p)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     lance.write_dataset([{"i": 2}], str(p), mode="append")
-    pinned = data.read_lance(str(p), version=1).take_all()
+    pinned = data.read_lance(str(p), version=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     fx.assert_semantics([{"i": 1}], pinned, ordering="unordered")
-    head = data.read_lance(str(p)).take_all()
+    head = data.read_lance(str(p)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     fx.assert_semantics(2, len(head), ordering="unordered")
     return {"pinned_version": len(pinned), "head": len(head), "v1": len(v1)}
 
@@ -1172,9 +1171,9 @@ def _s_cache_materialize(fx: RuntimeV3Fixture, fault: str | None) -> dict[str, A
     return {"historical_defects": results}
 
 
-def _s_queue_full_business(fx: RuntimeV3Fixture, fault: str | None) -> dict[str, Any]:
-    from runtime_v3_queue_business_scenarios import queue_full_business
-    return queue_full_business(fx, fault)
+def _s_operator_full_business(fx: RuntimeV3Fixture, fault: str | None) -> dict[str, Any]:
+    from runtime_v3_operator_business_scenarios import operator_full_business
+    return operator_full_business(fx, fault)
 
 
 def _s_memory_peak(fx: RuntimeV3Fixture, fault: str | None) -> dict[str, Any]:
@@ -1231,14 +1230,14 @@ def _s_bounded_terminal(fx: RuntimeV3Fixture, fault: str | None) -> dict[str, An
     ds = data.from_items([{"i": i} for i in range(10)])
     fx.assert_semantics([], ds.take(0), ordering="ordered")
     fx.assert_semantics(1, len(ds.take(1)), ordering="ordered")
-    fx.assert_semantics(10, len(ds.take_all()), ordering="ordered")
+    fx.assert_semantics(10, len(ds.take_all(max_rows=1_000_000, max_bytes=1024**3)), ordering="ordered")
     fx.assert_semantics(10, ds.count(), ordering="ordered")
     try:
-        ds.take_all(limit=5)
+        ds.take_all(max_rows=5, max_bytes=1024**3)
     except ValueError:
         pass
     else:
-        raise AssertionError("take_all(limit=5) truncated instead of rejecting overflow")
+        raise AssertionError("take_all(max_rows=5, max_bytes=1024**3) truncated instead of rejecting overflow")
     it = ds.iter_rows()
     next(it)
     it.close()
@@ -1287,7 +1286,7 @@ _SCENARIO_FUNCS: dict[str, Callable[[RuntimeV3Fixture, str | None], dict[str, An
     "model_effect_recovery": _s_model_effect_recovery,
     "actor_state_lifecycle": _s_actor_state_lifecycle,
     "cache_materialize": _s_cache_materialize,
-    "queue_full_business": _s_queue_full_business,
+    "operator_full_business": _s_operator_full_business,
     "memory_peak": _s_memory_peak,
     "disk_gc": _s_disk_gc,
     "remote_journal": _s_remote_journal,

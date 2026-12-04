@@ -21,12 +21,12 @@ def _count(row, *, state, log):
 
 
 def _pipeline(log, form):
-    source = data.from_items([{'i': i} for i in range(4)]).map_async(_identity, concurrency=1)
+    source = data.from_items([{'i': i} for i in range(4)]).map(_identity, concurrency=1)
     state = [0]
     if form == 'cell':
         def callback(row):
             return _count(row, state=state, log=log)
-        return source.map_async(callback, concurrency=1)
+        return source.map(callback, concurrency=1)
     return source.map(_count, fn_kwargs={'state': state, 'log': log})
 
 
@@ -70,7 +70,7 @@ def test_real_ray_function_state_is_independent_of_host_capacity(tmp_path, ray_c
     log = str(tmp_path / 'calls.jsonl')
     with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 1,
             'checkpoint_interval_ms': 60000, 'timeout_s': 90}) as run:
-        assert _pipeline(log, form).take_all() == [{'i': i, 'count': i + 1} for i in range(4)]
+        assert _pipeline(log, form).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i': i, 'count': i + 1} for i in range(4)]
         plan = load_sealed_plan(run.directory, 'action-1')
         assert plan['physical'].policy.provider == 'ray_core'
         assert len(plan['physical'].splits) == 1
@@ -105,13 +105,13 @@ def test_real_ray_bound_state_resumes_the_original_ack(tmp_path, ray_capacity, m
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_advance_cut', interrupt)
-                _pipeline(log, 'kwargs').take_all()
+                _pipeline(log, 'kwargs').take_all(max_rows=1_000_000, max_bytes=1024**3)
     original = run.journal.execution_commits('action-1')
     prefix = [json.loads(line) for line in Path(log).read_text().splitlines()
               if json.loads(line)['i'] < saved['rows']]
     assert [row['i'] for row in prefix] == list(range(saved['rows']))
     with RunContext.resume(ref) as run:
-        assert _pipeline(log, 'kwargs').take_all() == [{'i': i, 'count': i + 1} for i in range(4)]
+        assert _pipeline(log, 'kwargs').take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i': i, 'count': i + 1} for i in range(4)]
         commits = run.journal.execution_commits('action-1')
         assert commits[:len(original)] == original and commits[-1]['status'] == 'acked'
         assert saved['commit'] in {entry['commit_id'] for entry in commits}

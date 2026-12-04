@@ -47,8 +47,11 @@ def test_no_ray_data(runtime_v3_fixture):
 
 def test_api_matrix(runtime_v3_fixture):
     evidence = _run_unified(runtime_v3_fixture, "api_matrix")
-    assert evidence["api_count"] == 98
-    assert len(evidence["retired_rejected"]) == 4
+    from runtime_v3_api_catalog import api_catalog, api_symbols
+    assert evidence['api_count'] == len(api_symbols())
+    assert set(evidence['api']) == api_symbols()
+    assert set(evidence['retired_rejected']) == {entry['symbol'] for entry in api_catalog()
+        if entry['disposition'] == 'retired_preserved_rejection'}
 
 
 def test_shared_diamond(runtime_v3_fixture):
@@ -128,8 +131,8 @@ def test_cache_materialize(runtime_v3_fixture):
     )
 
 
-def test_queue_full_business(runtime_v3_fixture):
-    _run_unified(runtime_v3_fixture, "queue_full_business")
+def test_operator_full_business(runtime_v3_fixture):
+    _run_unified(runtime_v3_fixture, "operator_full_business")
 
 
 def test_memory_peak(runtime_v3_fixture):

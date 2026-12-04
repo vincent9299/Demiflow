@@ -11,10 +11,6 @@
   },
   "exports": {
     "control": {
-      "CheckedExecution": [
-        "demiflow.execution.pipeline.checked",
-        "CheckedExecution"
-      ],
       "DEFAULT_LIMITS": [
         "demiflow.planning.dataflow_policy",
         "DEFAULT_LIMITS"
@@ -67,16 +63,16 @@
         "demiflow.execution.hosts.execution_recovery",
         "retained_process_units"
       ],
-      "stream_limits": [
-        "demiflow.execution.compiler_support.payload_limits",
-        "stream_limits"
-      ],
       "training_deployment_reference": [
         "demiflow.execution.pipeline.training_deployment",
         "training_deployment_reference"
       ]
     },
     "inspection": {
+      "NATIVE_SEQUENCE_SUBMISSION_FORMAT": [
+        "demiflow.execution.contracts.pipeline",
+        "NATIVE_SEQUENCE_SUBMISSION_FORMAT"
+      ],
       "OBSERVATION_COUNT": [
         "demiflow.execution.journal.run_journal",
         "OBSERVATION_COUNT"
@@ -97,13 +93,13 @@
         "demiflow.execution.journal.run_reader",
         "RunReadError"
       ],
-      "VERSION": [
-        "demiflow.execution.compiler_support.capabilities",
-        "VERSION"
-      ],
       "action_recovery_facts": [
         "demiflow.execution.journal.run_reader",
         "action_recovery_facts"
+      ],
+      "admit_graph_write_target": [
+        "demiflow.execution.journal.graph_publications",
+        "admit_graph_write_target"
       ],
       "admit_prepared_stage": [
         "demiflow.execution.journal.publication_facts",
@@ -133,6 +129,10 @@
         "demiflow.data.declaration_inspection",
         "dataset_declaration_links"
       ],
+      "describe_write_permission": [
+        "demiflow.execution.outputs.target_grants",
+        "describe_write_permission"
+      ],
       "execution_instances": [
         "demiflow.execution.seal.plan_facts",
         "execution_instances"
@@ -153,17 +153,21 @@
         "demiflow.execution.journal.run_reader",
         "observe_storage"
       ],
+      "prepare_write_target": [
+        "demiflow.execution.outputs.target_grants",
+        "prepare_write_target"
+      ],
       "read_action_plan": [
         "demiflow.execution.journal.sealed_plan_facts",
         "read_action_plan"
       ],
-      "read_run_call_evidence": [
-        "demiflow.execution.journal.run_reader",
-        "read_run_call_evidence"
-      ],
       "read_run": [
         "demiflow.execution.journal.run_reader",
         "read_run"
+      ],
+      "read_run_call_evidence": [
+        "demiflow.execution.journal.run_reader",
+        "read_run_call_evidence"
       ],
       "read_verified_identity_bridge": [
         "demiflow.execution.journal.sealed_plan_facts",
@@ -177,9 +181,21 @@
         "demiflow.execution.journal.run_telemetry",
         "series"
       ],
-      "stream_residency": [
-        "demiflow.planning.dataflow_policy",
-        "stream_residency"
+      "validate_action_permissions": [
+        "demiflow.execution.contracts.pipeline",
+        "validate_action_permissions"
+      ],
+      "validate_native_submission": [
+        "demiflow.execution.pipeline.managed_native",
+        "validate_native_submission"
+      ],
+      "verify_graph_write_no_effect": [
+        "demiflow.execution.journal.graph_publications",
+        "verify_graph_write_no_effect"
+      ],
+      "verify_graph_write_output": [
+        "demiflow.execution.journal.graph_publications",
+        "verify_graph_write_output"
       ],
       "verify_published_output": [
         "demiflow.execution.journal.publication_facts",
@@ -231,20 +247,6 @@
       ],
       "StallError": [
         "demiflow/workbench/runs/worker.py"
-      ]
-    },
-    "demiflow.execution.hosts.datafusion": {
-      "DataFusionOptions": [
-        "demiflow/workbench/analysis/case_worker.py",
-        "demiflow/workbench/analysis/materialize.py",
-        "demiflow/workbench/analysis/query.py",
-        "demiflow/workbench/analysis/read_worker.py"
-      ],
-      "DataFusionSession": [
-        "demiflow/workbench/analysis/case_worker.py",
-        "demiflow/workbench/analysis/materialize.py",
-        "demiflow/workbench/analysis/query.py",
-        "demiflow/workbench/analysis/read_worker.py"
       ]
     },
     "demiflow.execution.journal.output_watch": {
@@ -424,12 +426,6 @@
     }
   },
   "members": {
-    "control.CheckedExecution": {
-      "constructor": "__init__(*, nodes, edges, actions, operators, source_root, limits, record, check_stop, observe=None, resource_root=None, work_root=None, report_digest=None, targets=None), unchanged. bind_context() returns context manager with existing exact action-completion check.",
-      "members": [
-        "bind_context"
-      ]
-    },
     "control.RunContext": {
       "members": [
         "attach",
@@ -437,10 +433,10 @@
         "__exit__",
         "validate_recovery_identity"
       ],
-      "returned": "Existing context manager establishment only; validate_recovery_identity accepts an original identity document, purely validates supported format/protocol without I/O, state change or platform comparison, and raises original RecoveryContractError; worker does not bind returned RunContext or access its state. CheckedExecution.bind_context() independently uses original ContextVar mechanism; no new coupling."
+      "returned": "Existing context manager establishment only; validate_recovery_identity accepts an original identity document, purely validates supported format/protocol without I/O, state change or platform comparison, and raises original RecoveryContractError; worker does not bind returned RunContext or access its state. NativeExecution.bind_context() independently uses original ContextVar mechanism; no new coupling."
     },
     "control.RunJournal": {
-      "conditional": "connection_scope is process-local bounded connection reuse; transactions and attempt fencing remain per operation. reserve_nodes/reserve_actions only initial prepare; resumed managed attempts must pass both to begin_attempt. Remove listed read members that final facts migration leaves unused; never expand to arbitrary class members.",
+      "conditional": "connection_scope is process-local bounded connection reuse; transactions and attempt fencing remain per operation. reserve_actions only initial prepare; resumed managed attempts must pass actions to begin_attempt. Remove listed read members that final facts migration leaves unused; never expand to arbitrary class members.",
       "constructor": "directory, attempt=None; existing approved public options only, no _maintenance_deadline from host",
       "forbidden": [
         "db",
@@ -462,13 +458,11 @@
         "transition",
         "record_usage",
         "begin_attempt",
-        "reserve_nodes",
         "reserve_actions",
         "execution_view",
         "action_event",
         "recovery_identity",
-        "finish",
-        "observe_nodes"
+        "finish"
       ]
     },
     "inspection.capture_pipeline.return": {
@@ -505,9 +499,6 @@
     "Catalog": [
       "versions"
     ],
-    "CheckedExecution": [
-      "bind_context"
-    ],
     "CompiledDataflow": [
       "graph",
       "declarations",
@@ -520,11 +511,6 @@
       "configuration",
       "implementation",
       "prompts"
-    ],
-    "DataFusionSession": [
-      "borrow_resources",
-      "query",
-      "options"
     ],
     "DataflowGraph": [
       "dag_id",
@@ -629,13 +615,11 @@
       "transition",
       "record_usage",
       "begin_attempt",
-      "reserve_nodes",
       "reserve_actions",
       "execution_view",
       "action_event",
       "recovery_identity",
-      "finish",
-      "observe_nodes"
+      "finish"
     ],
     "RunReader": [
       "training_provenance",
@@ -711,14 +695,31 @@
     }
   },
   "record_fields": {
+    "record:ActionPermission": {
+      "action_id": "value",
+      "declaration_ref": "value",
+      "kind": "value",
+      "ordinal": "value",
+      "source_refs": "value",
+      "target_refs": "value",
+      "value_refs": "value"
+    },
+    "record:ActionPermissions": {
+      "actions": "seq:record:ActionPermission",
+      "declarations": "seq:record:PassiveDeclaration"
+    },
     "record:NativeOutput": {
+      "commit_scope": "value",
       "expected_version": "value",
       "max_index_bytes": "value",
       "mode": "value",
       "node_id": "value",
       "occurrence_id": "value",
+      "parent_action_id": "value",
       "schema_identity": "value",
       "stage": "value",
+      "target": "opaque:write_target",
+      "target_kind": "value",
       "uri": "value",
       "write_spec": "value",
       "writer_mode": "value"
@@ -735,8 +736,21 @@
       "format": "value",
       "graph": "opaque:compiled_wire",
       "kind": "value",
+      "local_read_roots": "value",
       "object_roots": "value",
-      "outputs": "seq:record:NativeOutput"
+      "outputs": "seq:record:NativeOutput",
+      "permissions": "record:ActionPermissions"
+    },
+    "record:PassiveDeclaration": {
+      "admission": "opaque:passive_admission",
+      "api": "value",
+      "arguments": "opaque:wiring_arguments",
+      "id": "value",
+      "inputs": "value",
+      "kind": "value",
+      "role": "value",
+      "site": "value",
+      "value_inputs": "value"
     },
     "record:VerifiedPublication": {
       "action_id": "value",
@@ -744,6 +758,8 @@
       "attempt": "value",
       "checkpoint_node": "value",
       "current_attempt": "value",
+      "kind": "value",
+      "receipt": "value",
       "recording": "record:NativeRecording",
       "reference": "value",
       "result_kind": "value",
@@ -753,7 +769,23 @@
       "schema_hash": "value",
       "schema_identity": "value",
       "uri": "value",
-      "version": "value"
+      "version": "value",
+      "write_fact": "value"
+    },
+    "record:WriteTargetGrant": {
+      "baseline": "value",
+      "output": "record:NativeOutput"
+    },
+    "record:WriteTargetPermission": {
+      "commit_scope": "value",
+      "expected_version": "value",
+      "mode": "value",
+      "parent_action_id": "value",
+      "permission_ref": "value",
+      "schema_identity": "value",
+      "target": "opaque:write_target",
+      "target_kind": "value",
+      "uri": "value"
     }
   },
   "reexport_origins": {
@@ -769,7 +801,6 @@
   "result_origins": {
     "CapturedAction.compiled": "CompiledDataflow",
     "CapturedAction.submission": "record:NativeSubmission",
-    "CheckedExecution.bind_context": "CheckedExecution",
     "CompiledDataflow.declarations": "opaque:declarations",
     "CompiledDataflow.graph": "DataflowGraph",
     "CompiledDataflow.observation_labels": "opaque:labels",
@@ -786,7 +817,6 @@
     "contextlib.ExitStack": "stdlib:ExitStack",
     "demiflow.data.dataset.Dataset": "Dataset",
     "demiflow.data.dataset.MaterializedDataset": "Dataset",
-    "demiflow.execution.host.control.CheckedExecution": "CheckedExecution",
     "demiflow.execution.host.control.NativeExecution": "NativeExecution",
     "demiflow.execution.host.control.RunContext": "RunContext",
     "demiflow.execution.host.control.RunContext.attach": "RunContext",
@@ -794,11 +824,14 @@
     "demiflow.execution.host.inspection.capture_managed_pipeline": "CapturedAction",
     "demiflow.execution.host.inspection.capture_pipeline": "CapturedAction",
     "demiflow.execution.host.inspection.compiled_node_materials": "map:CompiledNodeMaterials",
+    "demiflow.execution.host.inspection.describe_write_permission": "record:WriteTargetPermission",
     "demiflow.execution.host.inspection.observe_storage": "StorageObservation",
+    "demiflow.execution.host.inspection.prepare_write_target": "record:WriteTargetGrant",
     "demiflow.execution.host.inspection.read_run": "RunReader",
+    "demiflow.execution.host.inspection.validate_action_permissions": "record:ActionPermissions",
+    "demiflow.execution.host.inspection.verify_graph_write_output": "record:VerifiedPublication",
     "demiflow.execution.host.inspection.verify_published_output": "record:VerifiedPublication",
     "demiflow.execution.host.inspection.verify_write_receipt": "record:VerifiedPublication",
-    "demiflow.execution.hosts.datafusion.DataFusionSession": "DataFusionSession",
     "demiflow.execution.journal.output_watch.OutputWatch": "OutputWatch",
     "demiflow.lance.preview": "LancePreview",
     "demiflow.lance.refs.DatasetRef": "DatasetRef",
@@ -901,6 +934,16 @@
       },
       "signature": "action_recovery_facts(directory, action_id, *, attempt=None, deadline=None) -> ActionRecoveryFacts"
     },
+    "admit_graph_write_target": {
+      "authority": "Original scope and target evidence only; never reconciles, publishes, ACKs or executes business code.",
+      "result": "True only for the original unchanged grant or proven original prepared/ACKed target; False before original binding is available.",
+      "signature": "admit_graph_write_target(directory, output, *, report_digest, attempt=None, deadline=None, metadata_reader=None) -> bool"
+    },
+    "describe_write_permission": {
+      "authority": "Original target declaration only; never opens a target, reserves capacity or grants a write.",
+      "result": "Passive native target facts with source permission reference; no compiled occurrence.",
+      "signature": "describe_write_permission(arguments, *, action_id, permission_ref) -> WriteTargetPermission"
+    },
     "observe_storage": {
       "related_types": {
         "NativeFootprint": {
@@ -925,6 +968,14 @@
       },
       "signature": "observe_storage(directory=None, *, directory_fd=None, deadline=None) -> contextmanager[StorageObservation]"
     },
+    "prepare_write_target": {
+      "authority": "Read-only preparation. No sink construction, publication or journal change.",
+      "result": {
+        "baseline": "original Lance version, File inode/size/time identity, or None",
+        "output": "exact sealed graph-write target descriptor"
+      },
+      "signature": "prepare_write_target(output) -> WriteTargetGrant"
+    },
     "read_action_plan": {
       "result": {
         "action_id": "str original",
@@ -947,6 +998,34 @@
         "ref": "original validated carrier reference {sha256:str,path:str,bytes:int}"
       },
       "signature": "read_verified_identity_bridge(directory, action_id, *, expected_dag_id, expected_report_digest, max_bytes, deadline=None) -> VerifiedBridge|None"
+    },
+    "validate_action_permissions": {
+      "authority": "No graph compilation, action execution, capacity reservation or confirmation authority.",
+      "result": "The same closed bounded passive permission facts after structural/reference validation.",
+      "signature": "validate_action_permissions(value) -> ActionPermissions"
+    },
+    "verify_graph_write_no_effect": {
+      "authority": "Same original graph-write verifier; no result reference, new receipt, target creation or journal change.",
+      "result": "True only for an original ACKed finished write with inspected no-effect preparation and no native publication.",
+      "signature": "verify_graph_write_no_effect(directory, output, *, report_digest, attempt=None, deadline=None, metadata_reader=None) -> bool"
+    },
+    "verify_graph_write_output": {
+      "authority": "Read-only original ACK projection; historical attempts retain their original pointer. Progress of other scopes cannot select a different historical result.",
+      "result": {
+        "action_id": "original write occurrence",
+        "kind": "file or lance",
+        "receipt": "original ACKed target receipt",
+        "recording": "None",
+        "reference": "fixed file identity or Lance uri/version",
+        "result_kind": "result",
+        "row_count": "fixed total output rows",
+        "schema_hash": "Lance only",
+        "schema_identity": "Lance only",
+        "uri": "exact original target",
+        "version": "Lance only, fixed committed version",
+        "write_fact": "original parent_action_id/occurrence_id/scope_id/commit_id/ordinal pointer"
+      },
+      "signature": "verify_graph_write_output(directory, output, *, report_digest, attempt=None, recover=False, require_current_head=False, deadline=None, metadata_reader=None) -> VerifiedPublication|None"
     },
     "verify_published_output": {
       "result": {

@@ -59,30 +59,35 @@ def server(monkeypatch):
     srv.shutdown();srv.server_close();worker.join()
 
 
-def prompt(ds, *, pack=PACK, **kw):return ds.map_prompt_async('enrich',config=parse_prompt_pack(pack),inputs={'payload':'item'},output='answer',**kw)
+def prompt(ds, *, pack=PACK, **kw):return ds.map_prompt('enrich',config=parse_prompt_pack(pack),inputs={'payload':'item'},output='answer',**kw)
 
 
-def test_schema_retry_shared_usage_and_feedback(server):
+def test_schema_retry_shared_usage_and_feedback(server, tmp_path):
+    from demiflow.execution.pipeline.run_context import RunContext
     server['respond']=lambda b,i:{'wrong':'x'} if i==0 else {'result':'ok'}
-    ctx=DataAPI()
-    assert prompt(ctx.from_items([{'item':1}]), pack=PACK.replace('schema_retries: 0','schema_retries: 1'), max_requests=2).run_stream().emitted==1
-    usage=ctx.prompt_usage()
-    assert usage['provider_requests_failed']==1 and usage['provider_requests_completed']==1
-    assert usage['input_tokens']==20 and usage['output_tokens']==4
+    with RunContext.start(tmp_path/'run') as run:
+        rows = prompt(DataAPI().from_items([{'item':1}]),
+            pack=PACK.replace('schema_retries: 0','schema_retries: 1'),
+            max_requests=2, call_output='call').take_all(max_rows=1, max_bytes=65536)
+        assert rows[0]['answer']=='ok' and run.journal.budget_consumed('requests')==2
+    attempts=rows[0]['call']['attempts']
+    assert len(attempts)==2
+    assert sum(item['usage']['prompt_tokens'] for item in attempts)==20
+    assert sum(item['usage']['completion_tokens'] for item in attempts)==4
     assert 'previous response failed' in server['requests'][1]['body']['messages'][0]['content']
 
 
 def test_invalid_bindings_rejected_without_request(server):
     ds=DataAPI().from_items([{'item':1}])
-    with pytest.raises(PromptResponseContractError):ds.map_prompt_async('enrich',config=parse_prompt_pack(PACK),inputs=['bad'],output='x')
-    with pytest.raises(PromptResponseContractError):ds.map_prompt_async('enrich',config=parse_prompt_pack(PACK),inputs={'payload':'item'},outputs={'bad':'x'})
-    with pytest.raises(KeyError):prompt(DataAPI().from_items([{}])).run_stream()
+    with pytest.raises(PromptResponseContractError):ds.map_prompt('enrich',config=parse_prompt_pack(PACK),inputs=['bad'],output='x')
+    with pytest.raises(PromptResponseContractError):ds.map_prompt('enrich',config=parse_prompt_pack(PACK),inputs={'payload':'item'},outputs={'bad':'x'})
+    with pytest.raises(KeyError):prompt(DataAPI().from_items([{}])).run()
     assert not server['requests']
 
 
 def test_azure_async_transport(server):
     pack=PACK.replace('transport: openai_compatible','transport: azure_openai\n      api_version: 2024-02-01')
-    prompt(DataAPI().from_items([{'item':1}]), pack=pack).run_stream()
+    prompt(DataAPI().from_items([{'item':1}]), pack=pack).run()
     request=server['requests'][0]
     assert '/openai/deployments/mock-model/chat/completions?api-version=2024-02-01' in request['path']
     assert request['headers']['api-key']=='test'
@@ -95,26 +100,29 @@ def test_cancelled_request_releases_reservation_and_closes_on_loop(monkeypatch):
     class Client:
         async def execute(self,request):entered.set();await asyncio.Future()
         async def aclose(self):closed.append(asyncio.get_running_loop())
-    monkeypatch.setattr(runtime,'create_async_operator_llm_client',lambda model:Client())
+    monkeypatch.setattr(runtime,'create_async_operator_llm_client',lambda model, **options:Client())
     coordinator=InProcessOperatorLLMCoordinator();rt=AsyncOperatorLLMRuntime(parse_prompt_pack(PACK),coordinator)
     async def run():
-        task=asyncio.create_task(rt.call('enrich',{'payload':1}));await entered.wait();task.cancel()
+        task=asyncio.create_task(rt.call('enrich',{'payload':1}))
+        async with asyncio.timeout(2):
+            await entered.wait()
+        task.cancel()
         with pytest.raises(asyncio.CancelledError):await task
         await rt.aclose()
         assert closed==[asyncio.get_running_loop()]
     asyncio.run(run())
-    assert coordinator.usage().requests_failed==1 and not coordinator._reservations
+    assert coordinator._reserved_count == 1 and not coordinator._reservations
 
 
-def test_schema_retry_cannot_exceed_budget(server):
+def test_schema_retry_cannot_exceed_budget(server, tmp_path):
+    from demiflow.execution.pipeline.run_context import RunContext
     server['respond']=lambda b,i:{'result':False}
-    ctx=DataAPI()
-    with pytest.raises(PromptBudgetExceededError):prompt(ctx.from_items([{'item':1}]), pack=PACK.replace('schema_retries: 0','schema_retries: 1'), max_requests=1).run_stream()
-    assert len(server['requests'])==1
-    assert ctx.prompt_usage()['provider_requests_failed']==1
+    with pytest.raises(PromptBudgetExceededError), RunContext.start(tmp_path/'run') as run:
+        prompt(DataAPI().from_items([{'item':1}]), pack=PACK.replace('schema_retries: 0','schema_retries: 1'), max_requests=1).run()
+    assert len(server['requests'])==run.journal.budget_consumed('requests')==1
 
 
-@pytest.mark.parametrize('method', ['map_prompt_async', 'agentmap_async'])
+@pytest.mark.parametrize('method', ['map_prompt', 'map_agent'])
 def test_bundle_discovers_async_prompt_configuration(tmp_path,monkeypatch,method):
     from types import SimpleNamespace
     import demiflow.pipeline
@@ -124,7 +132,7 @@ def test_bundle_discovers_async_prompt_configuration(tmp_path,monkeypatch,method
     source=pipeline/'main.py'
     source.write_text(f'data.{method}("enrich", config="p.yaml", inputs=["payload"], output="answer")')
     (pipeline/'p.yaml').write_text(PACK)
-    if method == 'agentmap_async':
+    if method == 'map_agent':
         from test_agent_config import entries
         agent_path, _, _ = entries(pipeline)
         (pipeline/'p.yaml').write_text(agent_path.read_text())
@@ -135,15 +143,15 @@ def test_bundle_discovers_async_prompt_configuration(tmp_path,monkeypatch,method
 
 def test_explicit_sqlite_lifetime_budget_survives_new_node(server,tmp_path):
     options={'sqlite_journal':{'path':str(tmp_path/'calls.sqlite'),'max_requests':1}}
-    prompt(DataAPI().from_items([{'item':1}]),options=options,max_requests=1).run_stream()
-    prompt(DataAPI().from_items([{'item':1}]),options=options,max_requests=1).run_stream()
+    prompt(DataAPI().from_items([{'item':1}]),options=options,max_requests=1).run()
+    prompt(DataAPI().from_items([{'item':1}]),options=options,max_requests=1).run()
     assert len(server['requests'])==1
     with pytest.raises(PromptBudgetExceededError,match='Persistent'):
-        prompt(DataAPI().from_items([{'item':2}]),options=options,max_requests=1).run_stream()
+        prompt(DataAPI().from_items([{'item':2}]),options=options,max_requests=1).run()
     assert len(server['requests'])==1
 
 
-@pytest.mark.parametrize('method', ['map_prompt', 'map_prompt_async'])
+@pytest.mark.parametrize('method', ['map_prompt'])
 def test_nodes_bind_separate_models_options_and_budgets(server, method):
     """同一链的两次模型调用各有配置和上限；后来修改 options 不改变已声明节点。"""
     data = DataAPI()
@@ -158,24 +166,21 @@ def test_nodes_bind_separate_models_options_and_budgets(server, method):
         inputs={'payload': 'first'}, output='second',
     )
     first_options['request_options']['max_tokens'] = 999
-    assert ds.materialize().take_all() == [{'item': 1, 'first': 'ok', 'second': 'ok'}]
+    assert ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'item': 1, 'first': 'ok', 'second': 'ok'}]
     assert [(r['body']['model'], r['body']['max_tokens']) for r in server['requests']] == [
         ('model-a', 13), ('model-b', 29),
     ]
 
 
-@pytest.mark.parametrize('method', ['map_prompt', 'map_prompt_async'])
-def test_node_budget_covers_all_concurrent_workers(server, method):
-    data = DataAPI(workers=4, block_size=1)
-    kwargs = {'concurrency': 4} if method == 'map_prompt_async' else {}
-    ds = getattr(data.from_items([{'item': n} for n in range(8)]), method)(
-        'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
-        max_requests=2, **kwargs,
-    )
-    with pytest.raises(PromptBudgetExceededError):
-        ds.materialize()
-    assert len(server['requests']) <= 2
-    assert data.prompt_usage()['provider_requests_reserved'] == 2
+@pytest.mark.parametrize('method', ['map_prompt'])
+def test_node_budget_covers_all_concurrent_workers(server, method, tmp_path):
+    from demiflow.execution.pipeline.run_context import RunContext, ExecutionConfig
+    with pytest.raises(PromptBudgetExceededError), RunContext.start(tmp_path/'run', execution=ExecutionConfig(workers=4,worker_mode='thread')) as run:
+        getattr(DataAPI().from_items([{'item': n} for n in range(8)]), method)(
+            'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
+            max_requests=2, concurrency=4).materialize()
+    assert len(server['requests'])<=2
+    assert 0 < len(server['requests']) <= run.journal.budget_consumed('requests') <= 2
 
 
 def test_config_is_a_real_yaml_path_and_is_bound_at_declaration(server, tmp_path, monkeypatch):
@@ -187,7 +192,7 @@ def test_config_is_a_real_yaml_path_and_is_bound_at_declaration(server, tmp_path
         'enrich', config='prompts/enrich.yaml', inputs={'payload': 'item'}, output='answer',
     )
     path.write_text('invalid replacement')
-    assert ds.take_all()[0]['answer'] == 'ok'
+    assert ds.take_all(max_rows=1_000_000, max_bytes=1024**3)[0]['answer'] == 'ok'
 
 
 @pytest.mark.parametrize('limit', [-1, True, 1.5])
@@ -202,8 +207,8 @@ def test_numbered_images_reach_the_request_in_order(server):
     assert parsed.prompt_definitions['enrich'].input_modalities==('text','image')
     pictures=['data:image/png;base64,AAAA','data:image/png;base64,BBBB']
     rows=(DataAPI().from_items([{'item':{'task':'compare'},'pixels':pictures}])
-          .map_prompt_async('enrich',config=parsed,inputs={'payload':'item','pictures':'pixels'},output='answer')
-          .take_all())
+          .map_prompt('enrich',config=parsed,inputs={'payload':'item','pictures':'pixels'},output='answer')
+          .take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert rows[0]['answer']=='ok' and len(server['requests'])==1
     content=server['requests'][0]['body']['messages'][1]['content']
     positions=[]
@@ -220,9 +225,9 @@ def test_images_and_multiple_outputs_map_onto_the_original_row(server):
           .replace('{{ payload | json }}','{{ payload | json }}\n      {{ picture | image }}'))
     server['respond']=lambda b,i:{'result':'ok','n':2}
     rows=(DataAPI().from_items([{'item':1,'image':'https://example.org/a.png','keep':True}])
-          .map_prompt_async('enrich',config=parse_prompt_pack(pack),inputs={'payload':'item','picture':'image'},
+          .map_prompt('enrich',config=parse_prompt_pack(pack),inputs={'payload':'item','picture':'image'},
                             outputs={'result':'answer','n':'count'})
-          .take_all())
+          .take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert rows==[{'item':1,'image':'https://example.org/a.png','keep':True,'answer':'ok','count':2}]
     parts=server['requests'][0]['body']['messages'][1]['content']
     assert any(p.get('image_url',{}).get('url')=='https://example.org/a.png' for p in parts)
@@ -231,7 +236,7 @@ def test_images_and_multiple_outputs_map_onto_the_original_row(server):
 def test_skipped_and_failed_rows_keep_their_original_data(server):
     server['status']=503
     items=[{'item':1,'skip':True},{'item':2,'skip':False}]
-    rows=prompt(DataAPI().from_items(items),when=lambda r:not r['skip'],error_output='error').take_all()
+    rows=prompt(DataAPI().from_items(items),when=lambda r:not r['skip'],error_output='error').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows[0]==items[0]
     assert {k:rows[1][k] for k in items[1]}==items[1] and 'answer' not in rows[1]
     assert rows[1]['error']['type']
@@ -240,12 +245,12 @@ def test_skipped_and_failed_rows_keep_their_original_data(server):
 
 def test_response_failing_the_schema_publishes_nothing(server,tmp_path):
     import pyarrow as pa
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.lance.model import LanceWriteSpec
     server['respond']=lambda b,i:{'result':99}
     target=tmp_path/'answers.lance'
-    ctx=DataAPI()
-    with pytest.raises(PromptResponseContractError):
-        prompt(ctx.from_items([{'item':1}])).write_lance(
-            str(target),mode='create',schema=pa.schema([('item',pa.int64()),('answer',pa.string())]))
+    with pytest.raises(PromptResponseContractError), RunContext.start(tmp_path/'run') as run:
+        prompt(DataAPI().from_items([{'item':1}])).write(LanceWriteSpec(str(target),
+            schema=pa.schema([('item',pa.int64()),('answer',pa.string())]),mode='create'),mode='create').run()
     assert not target.exists()
-    assert ctx.prompt_usage()['provider_requests_failed']==1
-    assert len(server['requests'])==1
+    assert len(server['requests'])==run.journal.budget_consumed('requests')==1

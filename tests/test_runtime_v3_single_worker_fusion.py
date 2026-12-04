@@ -1,4 +1,5 @@
 """Explicit one-worker pipelines retain the real graph, budgets and recovery."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 
 from demiflow import data
@@ -18,7 +19,7 @@ def test_timer_operator_cannot_share_a_blocking_source_business_thread():
     from demiflow.planning.dataflow_fusion import fuse_single_worker_pipeline
     from demiflow.planning.dataflow_place import partition_stages
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
-    dataset = data.range(2).batch_map(lambda rows: rows, max_batch=2, flush_interval=.01)
+    dataset = data.range(2).map_batches(lambda rows: rows, batch_size=2, flush_interval=.01, batch_format='rows')
     action = RunAction(_CompileContext(), 'timer-compile', {})
     request = ActionRequest(kind='take_all', source=dataset._source, plan=dataset._plan,
         arguments={}, sink=None, programs=(), provider='local', action=action)
@@ -47,8 +48,8 @@ def test_one_worker_crosses_credit_windows_without_process_restarts(tmp_path, mo
     monkeypatch.setattr(DataflowExecution, 'prepare', preparing)
     monkeypatch.setattr(DataflowExecution, '_set_result', finishing)
     monkeypatch.setattr(DataflowExecution, '_prepare_launch', allocating)
-    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 60}) as run, data.local_execution(workers=1):
-        assert pipeline().take_all() == [{'n': n + 1} for n in range(300)]
+    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 60}) as run, _local_execution(workers=1):
+        assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n + 1} for n in range(300)]
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     graph, physical = plans[0]
     assert len(allocations) == len(physical.stages) == 1
@@ -82,14 +83,14 @@ def test_fused_checkpoint_restores_original_plan_and_result_prefix(tmp_path, mon
     limits = {'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000, 'timeout_s': 60}
     def small_pipeline():
         return data.range(6).map(lambda row: {'n': row['id']})
-    with pytest.raises(Interrupted), RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(workers=1):
+    with pytest.raises(Interrupted), RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(workers=1):
         ref = run.ref
         with monkeypatch.context() as patch:
             patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupt)
-            small_pipeline().take_all()
-    with RunContext.resume(ref) as resumed, data.local_execution(workers=1):
+            small_pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
+    with RunContext.resume(ref) as resumed, _local_execution(workers=1):
         before = resumed.journal.execution_commits('action-1')
-        assert small_pipeline().take_all() == [{'n': n} for n in range(6)]
+        assert small_pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(6)]
         after = resumed.journal.execution_commits('action-1')
         assert after[:len(before)] == before
     assert len(plans[0].stages) == 1 and plans[1].plan_id == plans[0].plan_id

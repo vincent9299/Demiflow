@@ -37,14 +37,14 @@ def test_plain_materialize_single_action(monkeypatch):
     calls = _action_spy(monkeypatch)
     mat = _plain().materialize()
     assert calls == ["materialize"]
-    assert mat.take_all() == [{"id": i} for i in range(6)]
+    assert mat.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{"id": i} for i in range(6)]
 
 
 def test_empty_input_materialize_single_action(monkeypatch):
     calls = _action_spy(monkeypatch)
     mat = data.from_items([]).map(lambda r: r).materialize()
     assert calls == ["materialize"]
-    assert mat.take_all() == []
+    assert mat.take_all(max_rows=1_000_000, max_bytes=1024**3) == []
 
 
 

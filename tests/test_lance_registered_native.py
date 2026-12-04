@@ -34,9 +34,16 @@ def registered(root, factory=original_rows, **kwargs):
 def original_journal(root):
     control = control_directory(str(root / 'rows.lance'))
     pointer = json.loads((control / 'registered-native.json').read_text())
-    assert set(pointer) == {'schema', 'run_id', 'directory', 'relative', 'action_id'}
+    assert set(pointer) == {'schema', 'run_id', 'directory', 'relative', 'action_id', 'occurrence_id'}
     path = control / pointer['directory'] if pointer['relative'] else pointer['directory']
     return pointer, RunJournal(path)
+
+
+def graph_facts(pointer, journal):
+    from demiflow.execution.journal.dataflow_stage_facts import iter_graph_write_facts
+    from demiflow.planning.dataflow_policy import PREFLIGHT_BOUNDS
+    return list(iter_graph_write_facts(journal, pointer['action_id'],
+        {pointer['occurrence_id']: 'whole'}, bounds=PREFLIGHT_BOUNDS))
 
 
 @pytest.mark.parametrize('root,relative', [
@@ -71,7 +78,11 @@ def test_catalog_failure_projects_original_ack_and_survives_move(tmp_path, monke
         registered(root)
     pointer, journal = original_journal(root)
     commits = journal.execution_commits(pointer['action_id'])
-    assert len(commits) == 1 and commits[0]['status'] == 'acked'
+    assert [c['sequence'] for c in commits] == list(range(1, len(commits)+1))
+    assert len(commits) >= 2
+    assert all(c['status'] == 'acked' for c in commits)
+    write, = graph_facts(pointer, journal)
+    assert write['status'] == 'acked' and write['receipt']['sink_id'] == 'lance'
     assert journal.source_binding(pointer['action_id'] + '-registered-write')['fingerprint'] == 'original-input-v1'
     assert pointer['relative'] and pointer['directory'] == 'registered-run'
     assert lance.dataset(str(root / 'rows.lance')).version == 1
@@ -94,7 +105,7 @@ def test_active_run_is_reused_and_remains_open(tmp_path):
         assert pointer['run_id'] == run.ref.run_id
         assert current_run() is run and run.active
         assert rows == 2 and not replayed
-        assert journal.execution_action(pointer['action_id'])['declaration']['kind'] == 'write_table'
+        assert journal.execution_action(pointer['action_id'])['declaration']['kind'] == 'run'
         assert journal.latest_execution_commit(pointer['action_id'])['status'] == 'acked'
         # A read of already confirmed facts does not stage this different code.
         assert registered(root, refusing_rows) == (ref, rows, True)
@@ -126,7 +137,11 @@ def test_unfinished_registration_uses_original_recovery_and_code_pin(tmp_path, m
     else:
         ref, rows, replayed = registered(tmp_path)
         assert rows == 2 and not replayed and ref.lance_version == 1
-        assert len(journal.execution_commits(pointer['action_id'])) == 1
+        recovered = journal.execution_commits(pointer['action_id'])
+        assert [c['sequence'] for c in recovered] == [1, 2]
+        assert recovered[0]['commit_id'] == first[0]['commit_id']
+        write, = graph_facts(pointer, journal)
+        assert write['status'] == 'acked' and write['receipt']['sink_id'] == 'lance'
         assert journal.latest_execution_commit(pointer['action_id'])['status'] == 'acked'
         assert lance.dataset(str(tmp_path / 'rows.lance')).to_table().to_pylist() == [{'id': 1}, {'id': 2}]
 
@@ -150,3 +165,70 @@ def test_same_schema_count_version_foreign_table_cannot_replace_original_publica
     (tmp_path / 'rows.lance').rename(tmp_path / 'foreign.lance')
     original.rename(tmp_path / 'rows.lance')
     assert registered(tmp_path, refusing_rows) == (ref, rows, True)
+
+
+def test_registration_locator_is_fixed_before_source_and_matches_actual_compile(tmp_path, monkeypatch):
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    marker = tmp_path / 'source-called'
+    def rows():
+        marker.touch()
+        yield {'id': 1}
+    original = DataflowExecution.start
+    inspected = []
+    def start(execution):
+        assert not marker.exists()
+        pointer, journal = original_journal(tmp_path)
+        node, = [node for node in execution._graph.nodes if node.kernel.kind == 'WriteOp']
+        assert pointer['occurrence_id'] == node.occurrence_id
+        assert journal.source_binding(pointer['action_id'] + '-registered-write')
+        inspected.append(pointer['occurrence_id'])
+        return original(execution)
+    monkeypatch.setattr(DataflowExecution, 'start', start)
+    _, rows_written, replayed = registered(tmp_path, rows)
+    assert marker.exists() and rows_written == 1 and not replayed and len(inspected) == 1
+
+
+def test_different_actual_write_declaration_rejects_before_worker_or_factory(tmp_path, monkeypatch):
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from dataclasses import replace
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    original = DataflowExecution.prepare
+    def prepare(execution):
+        result = original(execution)
+        nodes = tuple(replace(node, kernel=replace(node.kernel,
+            configuration={**thaw_json(node.kernel.configuration), 'commit_scope': 'batch'}))
+            if node.kernel.kind == 'WriteOp' else node for node in execution._graph.nodes)
+        execution._graph = replace(execution._graph, nodes=nodes)
+        return result
+    def forbidden(*args, **kwargs):
+        raise AssertionError('mismatched declaration must not launch workers')
+    monkeypatch.setattr(DataflowExecution, 'prepare', prepare)
+    monkeypatch.setattr(DataflowExecution, 'start', forbidden)
+    with pytest.raises(RecoveryContractError, match='Actual compiled registration differs'):
+        registered(tmp_path, refusing_rows)
+    assert not (tmp_path / 'rows.lance').exists()
+
+
+def test_confirmed_historical_sidecar_reads_original_version_without_execution(tmp_path, monkeypatch):
+    from demiflow.lance import checkpoint as legacy
+    from demiflow.lance.storage import schema_hash
+    from demiflow.lance import registered_write
+    uri = str(tmp_path / 'rows.lance')
+    table = lance.write_dataset(pa.Table.from_pylist([{'id': 1}, {'id': 2}], schema=SCHEMA), uri)
+    control = control_directory(uri)
+    control.mkdir(parents=True, exist_ok=True)
+    sidecar = control / 'checkpoint.json'
+    record = {'schema_version': 'demiflow_lance_checkpoint_v1', 'fingerprint': 'original-input-v1',
+              'uri': 'file:///historical-location/rows.lance', 'committed_version': table.version,
+              'row_count': 2, 'schema_hash': schema_hash(SCHEMA)}
+    original = json.dumps(record, indent=2).encode()
+    sidecar.write_bytes(original)
+    monkeypatch.setattr(registered_write, 'write_registered_native', refusing_rows)
+    assert legacy.read_checkpoint_record(uri) == record
+    reference, rows, replayed = registered(tmp_path, refusing_rows, register=False)
+    assert reference.lance_version == table.version and rows == 2 and replayed
+    assert sidecar.read_bytes() == original and not (control / 'registered-native.json').exists()
+    assert not hasattr(legacy, 'checkpoint_lance')
+    import demiflow.lance as facade
+    assert not hasattr(facade, 'checkpoint_lance')

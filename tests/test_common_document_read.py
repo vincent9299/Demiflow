@@ -1,0 +1,145 @@
+"""Verified document reading keeps its algorithm and state in the common map."""
+import asyncio
+from dataclasses import replace
+
+import pytest
+
+from demiflow import data
+from demiflow.collect.reading import PromptContext, ReadDocuments, read_documents
+from demiflow.planning.dataflow_policy import resolve_runtime_policy
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.compiler_support.dataflow_native import native_variant
+from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
+from demiflow.operator_llm.parser import parse_prompt_pack
+from demiflow.operator_llm.tokens import CharacterBudget
+from demiflow.planning.dataflow_registry import operator_registry
+from test_agentmap_async import api_call, resource, PACK
+from test_search_predicate_state import binding, _Counter, _HookCounter
+
+
+def inputs(row, reading):
+    return {'payload': reading}
+
+
+def context():
+    return PromptContext(parse_prompt_pack(PACK).prompt_definitions['enrich'],
+                         CharacterBudget(60000), inputs)
+
+
+def actor(**options):
+    return ReadDocuments('request', 'reading', context(), **options)
+
+
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+@pytest.mark.parametrize('reuse_workers', [0, 2])
+def test_real_map_matches_same_direct_algorithm_and_skipped_row(tmp_path, resource, mode, reuse_workers):
+    request = api_call(resource)['arguments']['request']
+    expected = asyncio.run(read_documents(request, context=context()))
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(worker_mode=mode)):
+        rows = data.from_items([{'request': request, 'skip': False},
+                              {'request': None, 'skip': True}]).map(
+            actor(reuse_workers=reuse_workers, reuse_worker_max_tasks=1,
+                  when=lambda row: not row['skip']), concurrency=1).take_all(
+                      max_rows=2, max_bytes=1024**2)
+    assert rows[0]['reading'] == expected
+    assert rows[1] == {'request': None, 'skip': True}
+    assert expected['materials'] and expected['readings']
+
+
+def test_passive_common_map_keeps_read_effect_and_actual_pool_bound():
+    operation = data.from_items([]).map(actor(reuse_workers=2), concurrency=1)._plan.operations[-1]
+    facts = native_variant(operation, None, bounds=resolve_runtime_policy({}, {}, provider='local')[1])
+    assert type(operation).__name__ == 'MapOp'
+    assert facts.name == 'verified_read' and facts.state == 'adapter'
+    from demiflow.planning.dataflow_compile import compile_kernel_spec
+    spec = compile_kernel_spec(operation, program_ref=None, bounds=resolve_runtime_policy({}, {}, provider='local')[1])
+    assert spec.effect == 'replayable_external' and spec.resource_role == 'io'
+    assert spec.configuration['execution_contract']['snapshot_mode'] == 'quiescent'
+    operation = data.from_items([]).map(actor(reuse_workers=3), concurrency=1)._plan.operations[-1]
+    with pytest.raises(DataflowError, match='map document concurrency'):
+        native_variant(operation, None, bounds=resolve_runtime_policy({}, {}, provider='local')[1])
+    operation = data.from_items([]).map(actor(reuse_workers=3), concurrency=2)._plan.operations[-1]
+    assert native_variant(operation, None, bounds=resolve_runtime_policy({}, {}, provider='local')[1]).state == 'adapter'
+    assert not hasattr(data.Dataset, 'read_documents')
+    assert not {'ReadDocumentsOp', 'read_documents'} & set(operator_registry())
+
+
+@pytest.mark.parametrize('option,value,match', [
+    ('context', None, 'PromptContext'), ('document_concurrency', 0, 'positive'),
+    ('timeout_s', float('inf'), 'finite'), ('max_bytes', True, 'positive'),
+    ('reuse_workers', -1, 'nonnegative'), ('reuse_worker_max_tasks', 8193, '8192'),
+])
+def test_reader_declaration_rejects_invalid_original_limits(option, value, match):
+    values = dict(request='request', output='reading', context=context())
+    values[option] = value
+    with pytest.raises((TypeError, ValueError), match=match):
+        ReadDocuments(**values)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', [_Counter, _HookCounter])
+async def test_original_when_state_is_saved_and_restored_by_same_kernel_owner(kind):
+    value = actor(when=kind())
+    restrictions = []
+    value.bind_state(binding(restrictions), 4096)
+    assert not value.when({})
+    image = await value.snapshot_state()
+    assert value.when({})
+    await value.restore_state(image)
+    assert value.when.count == 1 and value.when({})
+    assert not restrictions
+    with pytest.raises(DataflowError, match='owner or adapter'):
+        await value.restore_state(dict(image, schema='foreign'))
+
+
+def test_mutable_input_builder_is_not_claimed_recoverable():
+    calls = [0]
+    def mutable(row, reading):
+        calls[0] += 1
+        return {'payload': reading}
+    value = ReadDocuments('request', 'reading', replace(context(), build_inputs=mutable))
+    operation = data.from_items([]).map(value)._plan.operations[-1]
+    assert native_variant(operation, None, bounds=resolve_runtime_policy({}, {}, provider='local')[1]).state == 'nonrecoverable'
+    restrictions = []
+    value.bind_state(binding(restrictions), 4096)
+    assert restrictions and calls == [0]
+
+
+def test_nonfinal_ack_restores_original_when_progress_without_restarting_rows(tmp_path, monkeypatch):
+    import json
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from demiflow.execution.contracts import state_codec
+    from test_search_predicate_state import _RecoveringPredicate
+    saved = []
+    original = DataflowCheckpointCoordinator.commit
+    def stop_after_ack(coordinator, *args, **kwargs):
+        image = original(coordinator, *args, **kwargs)
+        if saved or image.cut.final:
+            return image
+        for contribution in image.contributions:
+            for ref in contribution.operator_states.values():
+                if ref.media_type != 'application/x-demiflow-kernel-image-v3':
+                    continue
+                raw = b''.join(coordinator._store.read(ref, max_bytes=ref.size_bytes))
+                value = state_codec.loads(raw, max_bytes=ref.size_bytes).get('state', {}).get('value', {})
+                if value.get('schema') == 'demiflow.read_documents_predicate_state.v1':
+                    count = value['value']['count']
+                    if 0 < count < 8:
+                        saved.append(count)
+                        raise RuntimeError('confirmed-read-when-crash')
+        return image
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'commit', stop_after_ack)
+    def dataset():
+        return data.from_items([{'id': n, 'request': api_call()['arguments']['request']}
+                                for n in range(8)]).map(
+            actor(when=_RecoveringPredicate(tmp_path / 'restores')), concurrency=1, queue_depth=1)
+    with pytest.raises(RuntimeError, match='confirmed-read-when-crash'):
+        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 1,
+                'checkpoint_interval_ms': 1, 'max_row_bytes': 65536, 'max_batch_bytes': 131072}) as run:
+            dataset().materialize()
+    assert len(saved) == 1
+    with RunContext.resume(run.ref):
+        rows = dataset().materialize().take_all(max_rows=8, max_bytes=1024**2)
+    assert [row['id'] for row in rows if 'reading' in row] == [1, 3, 5, 7]
+    assert [json.loads(line) for line in (tmp_path / 'restores').read_text().splitlines()] == [
+        {'count': saved[0]}]

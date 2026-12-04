@@ -39,7 +39,8 @@ def build_service(name, config, manifest, *, validation_batch_size=1):
         replicas=[]
         for index in range(count):
             child={**config,'replicas':1,'gpus':config['gpus'][index*width:(index+1)*width],
-                   'request_concurrency':1}
+                   'request_concurrency':config['request_concurrency']//count +
+                       int(index < config['request_concurrency']%count)}
             prepared={**manifest,'ports':manifest['ports'][index*port_count:(index+1)*port_count],
                       'component_prefix':f'replica-{index}-'}
             replicas.append(build_service(name,child,prepared))

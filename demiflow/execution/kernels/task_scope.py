@@ -38,6 +38,11 @@ def snapshot_function(function, *, max_bytes, occurrence=None):
 
 
 def restore_function(function, state, *, max_bytes, occurrence=None):
+    # Only a plain function owns task closure state. An object that merely has
+    # function-like attributes describes as empty and would otherwise be
+    # accepted and have its own fields cleared.
+    if not inspect.isfunction(function):
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'task closure state requires a plain function')
     expected = snapshot_function(function, max_bytes=max_bytes, occurrence=occurrence)
     fields = state.get('value')
     if expected['mode'] != 'task_function' or type(fields) is not dict or set(fields) != set(expected['value']):

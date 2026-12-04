@@ -1,5 +1,7 @@
 """Native journal attempts retain facts and fence obsolete workers."""
 import concurrent.futures
+import json
+import sqlite3
 
 import pytest
 
@@ -12,10 +14,13 @@ def interrupted(tmp_path):
     worker = RunJournal(tmp_path, attempt=1)
     worker.transition({None}, 'prepared')
     worker.transition({'prepared'}, 'running')
-    worker.reserve_nodes([('a', 'n', 0)])
+    worker.reserve_actions(['a'])
     worker.action_event('a', 'value', {'value': 1})
-    worker.observe_nodes([{'action_id': 'a', 'node_id': 'n', 'occurrence': 0,
-                          'document': {'sequence': 1, 'state': 'succeeded', 'calls': 1}}])
+    # Seed the original historical format; current execution never writes node reports.
+    with sqlite3.connect(control.path) as db:
+        db.execute('INSERT INTO node_observations VALUES (?,?,?,?,?,?,?)',
+                   (1, 'a', 'n', 0, 1, 1, json.dumps(
+                       {'sequence': 1, 'state': 'succeeded', 'calls': 1})))
     worker.finish({'outcome': 'interrupted'})
     worker.transition({'running'}, 'interrupted', usage={'requests': 3, 'output_bytes': 100})
     return control, worker
@@ -29,10 +34,10 @@ def test_new_attempt_preserves_previous_facts_usage_and_completion(tmp_path):
     current = RunJournal(tmp_path, attempt=2)
     assert current.execution_view()['events'] == []
     assert current.execution_view()['completion'] is None
-    current.reserve_nodes([('a', 'n', 0)])
+    current.reserve_actions(['a'])
     current.action_event('a', 'value', {'value': 2})
-    current.observe_nodes([{'action_id': 'a', 'node_id': 'n', 'occurrence': 0,
-                           'document': {'sequence': 1, 'state': 'running', 'calls': 0}}])
+    assert current.execution_view()['observations'] == []
+    assert before['observations'][0]['calls'] == 1
     assert previous.execution_view() == before
     assert current.execution_view()['events'][0]['value'] == {'value': 2}
     assert len(control.list_attempts()) == 2
@@ -46,16 +51,23 @@ def test_obsolete_worker_cannot_report_into_new_attempt(tmp_path, method):
     control.begin_attempt(expected_attempt=1, expected_revision=worker.execution_status()['revision'])
     operations = {
         'action': lambda: worker.action_event('a', 'value', {'value': 99}),
-        'observation': lambda: worker.observe_nodes([]),
-        'reserve': lambda: worker.reserve_nodes([]),
+        'reserve': lambda: worker.reserve_actions([]),
         'transition': lambda: worker.transition({'prepared'}, 'running'),
         'finish': lambda: worker.finish({'outcome': 'succeeded'}),
         'activity': lambda: worker.activity('model', 'old'),
         'poll': worker.execution_status,
         'usage': lambda: worker.record_usage(elapsed_ms=1, output_bytes=100),
     }
-    with pytest.raises(ValueError, match='Stale'):
-        operations[method]()
+    if method == 'observation':
+        # This mutation was retired for every attempt, including an obsolete worker.
+        before = control.path.read_bytes()
+        with pytest.raises(AttributeError, match='observe_nodes'):
+            worker.observe_nodes([])
+        assert not hasattr(RunJournal(tmp_path, attempt=2), 'observe_nodes')
+        assert control.path.read_bytes() == before
+    else:
+        with pytest.raises(ValueError, match='Stale'):
+            operations[method]()
     assert control.execution_view()['state']['status'] == 'prepared'
     assert control.execution_view()['completion'] is None
 

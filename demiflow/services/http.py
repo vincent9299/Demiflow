@@ -132,6 +132,10 @@ class _HTTPOwner:
     def base_url(self):
         return self.declaration.base_url
 
+    @property
+    def request_capacity(self):
+        return self.declaration.request_concurrency or 1
+
     def _report(self, message):
         try:
             (self.declaration.log or logger.info)(message)
@@ -211,7 +215,7 @@ class _HTTPOwner:
         if self._closed:
             raise ModelServiceError('Service owner has already closed')
         if self._startup is None:
-            self._startup = asyncio.create_task(self._start())
+            self._startup = (getattr(self, '_create_service_task', None) or asyncio.create_task)(self._start())
         await asyncio.shield(self._startup)
         if self._log_pump is not None and self._log_pump.error is not None:
             raise ModelServiceError('Service log failed: '+str(self._log_pump.error))

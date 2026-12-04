@@ -1,4 +1,5 @@
 """Pre-constructor rejection and unchanged real Local/Ray columnar terminals."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from contextlib import nullcontext
 from dataclasses import replace
 from decimal import Decimal
@@ -181,13 +182,13 @@ def provider():
 
 
 def _local(provider, memory):
-    return (data.local_execution(workers=2, worker_mode='process', memory_bytes=memory)
+    return (_local_execution(workers=2, worker_mode='process', memory_bytes=memory)
             if provider == 'local' else nullcontext())
 
 
 def _consume(ds, terminal, fmt, count):
     if terminal == 'take_batch':
-        return ds.take_batch(count, batch_format=fmt)
+        return ds.take(count, format=fmt)
     batches = list(ds.iter_batches(batch_size=count, batch_format=fmt))
     assert len(batches) == 1
     return batches[0]
@@ -231,8 +232,8 @@ def test_public_typed_null_schema_preserved(tmp_path, provider):
               'max_batch_bytes': 256 * 1024, 'max_row_bytes': 32768, 'max_state_bytes': 32768}
     with RunContext.start(tmp_path / 'run', limits=limits), _local(provider, limits['memory_bytes']):
         ds = data.from_arrow(table)
-        assert ds.take_batch(1, batch_format='pyarrow').equals(table, check_metadata=True)
-        pd.testing.assert_frame_equal(ds.take_batch(1, batch_format='pandas'), table.to_pandas())
+        assert ds.take(1, format='pyarrow').equals(table, check_metadata=True)
+        pd.testing.assert_frame_equal(ds.take(1, format='pandas'), table.to_pandas())
 
 
 _STANDARD_LAYOUTS = [
@@ -286,7 +287,7 @@ def test_public_standard_layout_schema_and_pandas(tmp_path, provider, dtype, val
               'max_batch_bytes': 256 * 1024, 'max_row_bytes': 32768, 'max_state_bytes': 32768}
     with RunContext.start(tmp_path / 'run', limits=limits), _local(provider, limits['memory_bytes']):
         ds = data.from_arrow(table)
-        actual = ds.take_batch(3, batch_format='pyarrow')
+        actual = ds.take(3, format='pyarrow')
         assert actual.equals(table, check_metadata=True)
         batches = list(ds.iter_batches(batch_size=3, batch_format='pandas'))
         assert len(batches) == 1
@@ -302,7 +303,7 @@ def test_public_builtin_nullable_extension_preserves_schema(tmp_path, provider, 
                        metadata={b'source': b'nullable-builtin'})
     expected = pa.Table.from_pylist(rows, schema=schema)
     with RunContext.start(tmp_path / 'run', limits={'timeout_s': 60}) as run, _local(provider, 4*1024*1024):
-        actual = data.from_arrow(expected).take_batch(1, batch_format='pyarrow')
+        actual = data.from_arrow(expected).take(1, format='pyarrow')
         assert actual.equals(expected, check_metadata=True)
         assert actual.schema.equals(schema, check_metadata=True)
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'

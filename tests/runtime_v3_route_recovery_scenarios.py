@@ -5,6 +5,8 @@ source reads, worker executions, channel snapshots, leases and commits belong
 to the original engine. An actual worker is killed after a nonfinal native ACK.
 """
 from __future__ import annotations
+from runtime_v3_route_programs import _shared, _echo, _model_result, _identity, _native_consumer
+from _route_publication_probe import observe_publications, actual_row_event
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -17,30 +19,12 @@ import time
 from unittest.mock import patch
 
 
-def _shared(row, *, directory):
-    import json
-    import os
-    from pathlib import Path
-    path = Path(directory)/('source-'+str(os.getpid())+'.jsonl')
-    with path.open('a') as stream:
-        stream.write(json.dumps({'i':row['i'],'pid':os.getpid()})+'\n')
-        stream.flush()
-        os.fsync(stream.fileno())
-    return {**row,'source_pid':os.getpid()}
 
 
-async def _echo(row):
-    import os
-    return {**row,'branch':'echo','consumer_pid':os.getpid()}
 
 
-def _model_result(row):
-    import os
-    return {**row,'branch':'model','consumer_pid':os.getpid()}
 
 
-async def _identity(row):
-    return row
 
 
 @contextmanager
@@ -81,7 +65,9 @@ def _channel_images(coordinator,image,*,parked=False):
             ref=ArtifactRef(**dict(document))
             raw=b''.join(coordinator._store.read(ref,max_bytes=coordinator._physical.bounds.max_control_bytes))
             state=json.loads(raw)
-            origin = contribution.cut_id if parked else image.cut.cut_id
+            # Completed work keeps its original natural capture when the later
+            # combined checkpoint confirms it alongside live participants.
+            origin = contribution.cut_id
             assert state['cut_id']==origin and state['channel_id']==name
             values.append({'participant':contribution.participant_id,'ref':asdict(ref),'state':state})
     return values
@@ -116,17 +102,18 @@ def _kill_owned_worker(execution,fx):
     return fact
 
 
-def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False):
+def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False,recovery_error=None):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
-    from demiflow.execution.contracts.dataflow import thaw_record_value
+    from demiflow.execution.contracts.dataflow_codec import _thaw_json
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.pipeline.run_context import RunContext
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     from runtime_v3_residency_scenarios import _provider,_cut_facts
     from runtime_v3_support import _ExecuteActionRecorder,_RayDataBlocker
     root=fx.journal_dir/name
     cuts,events,duplicates,loss=[],[],[],{}
+    active_execution = []
     commit=DataflowCheckpointCoordinator.commit
     handle=DataflowExecution._handle_event
     advance=DataflowExecution._advance_cut
@@ -136,26 +123,31 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
         facts['channels']=_channel_images(coordinator,image,parked=parked)
         facts['attempt']=coordinator._action.context.attempt
         cuts.append(facts)
+        if active_execution:
+            # This is the original durable ACK, before capture release lets
+            # fast workers consume the remaining suffix.
+            attempt_loss(active_execution[0], image, facts)
         return image
     def observed(execution,event):
-        value=thaw_record_value(event.payload) if event.payload is not None else {}
+        active_execution[:] = [execution]
+        value=_thaw_json(event.payload) if event.payload is not None else {}
         row=None
+        observation={}
         if event.kind=='data':
-            from demiflow.execution.contracts.record_codec import _decode_record_document
-            from demiflow.execution.contracts.dataflow import ArtifactRef
-            if 'ref' in value:
-                raw=b''.join(execution._store.read(ArtifactRef(**value['ref']),max_bytes=execution._bounds.max_row_bytes))
-            else:
-                from demiflow.execution.exchange.dataflow_transport import read_peer
-                raw=read_peer(value['peer'],bounds=execution._bounds)
-            record=_decode_record_document(raw,record_id=value['record_id'],sequence=value['sequence'],
-                                           max_bytes=execution._bounds.max_row_bytes)
-            row=thaw_record_value(record.inline)
+            identity=execution._current_worker_observations[event.allocation_id]
+            path=probe/(str(identity['worker_process_id'])+'-'+value['delivery_id']+'.json')
+            assert path.stat().st_size < 4096
+            observation=json.loads(path.read_text())
+            assert observation['payload']==value, 'wire block differs from its actual producer'
+            assert observation['pid']==execution._current_worker_observations[event.allocation_id]['worker_process_id']
+            row=observation['row']
         result=handle(execution,event)
-        if event.kind in ('data','ack','ready'):
+        if event.kind in ('data','ack','ready','work_started'):
             assert len(events)<4096,'finite route evidence budget exceeded'
             events.append({'kind':event.kind,'attempt':event.attempt,'allocation_id':event.allocation_id,
-                           'boot_id':event.boot_id,'payload':value,'row':row})
+                           'boot_id':event.boot_id,'payload':value,'row':row,
+                           'record_id':observation.get('record_id'),'sequence':observation.get('sequence'),
+                           'block_partition':observation.get('block_partition')})
         durable = execution._durable_residency if parked else None
         stored = (execution._exchange._parked.get(value['delivery_id'])
                   if event.kind=='data' and durable is not None else None)
@@ -183,12 +175,24 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
                     'confirmed_rows_unchanged':counters[0],'terminal_seen_unchanged':counters[1],
                     'commit_prefix_unchanged':len(prefix)})
             else:raise AssertionError('duplicate real in-flight delivery admitted')
+        # Paid responses can arrive after the first real ACK. Observe that
+        # original image while the same live workers still own its suffix.
+        image = execution._restore_image
+        if image is not None and not image.cut.final and not loss:
+            facts = next((c for c in reversed(cuts) if c['commit_id'] == image.commit_id), None)
+            if facts is not None:
+                attempt_loss(execution, image, facts)
         return result
     def boundary(execution):
         result=advance(execution)
         image=execution._restore_image
         if image is None or image.cut.final or loss:return result
         facts=next(c for c in reversed(cuts) if c['commit_id']==image.commit_id)
+        attempt_loss(execution, image, facts)
+        return result
+    def attempt_loss(execution, image, facts):
+        if image.cut.final or loss:
+            return
         # A finite phase can keep an older restore image while a later live
         # phase emits uncommitted data. Kill only after that actual live route
         # owns a positive ordinal IN the current original committed image.
@@ -199,19 +203,26 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
         qualified=False
         for event in events:
             if event['kind']!='data' or event['attempt']!=execution._attempt():continue
-            payload=event['payload'];spec=specs[payload['edge_id']];producer=payload['producer_partition']
+            payload=actual_row_event(event);spec=specs[payload['edge_id']];producer=payload['producer_partition']
             state=saved.get((compute_participant_id(owners[producer],producer),spec.channel_id))
             if state and state['routing_ordinal']>0:qualified=True;break
-        if not qualified:return result
-        if eligible is not None and not eligible(facts):return result
+        eligible_now = eligible is None or eligible(facts)
+        live = [key for key in execution._endpoints
+                if key in execution._current_worker_observations and key not in execution._done]
+        facts['loss_probe'] = dict(route_qualified=qualified, eligible=eligible_now,
+                                 live=live, observed=len(execution._current_worker_observations),
+                                 done=len(execution._done))
+        if not qualified or not eligible_now:return
+        if not live:
+            return  # A finite phase has exited; wait for an actual live owner.
         loss.update(boundary=facts,plan_id=execution._physical.plan_id,dag_id=execution._graph.dag_id,
                     attempt=execution._attempt(),fence=execution._fence(),
                     worker=_kill_owned_worker(execution,fx))
-        return result
     limits={'checkpoint_rows':2,'checkpoint_interval_ms':60000,'timeout_s':120,
         'max_row_bytes':65536,'max_batch_bytes':262144,'max_state_bytes':2*1024**2,
         'memory_bytes':512*1024**2,'max_scratch_bytes':1024**3}
-    with _provider(fx,workers=workers,fusion=False),_ExecuteActionRecorder() as recorder,_RayDataBlocker() as blocker, \
+    with observe_publications(fx.root/(name+'-producer-probe')) as probe, \
+            _provider(fx,workers=workers,fusion=False),_ExecuteActionRecorder() as recorder,_RayDataBlocker() as blocker, \
             patch.object(DataflowCheckpointCoordinator,'commit',committed), \
             patch.object(DataflowExecution,'_handle_event',observed):
         error=None
@@ -219,9 +230,11 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
             with RunContext.start(root,limits=limits) as run:
                 ref=run.ref
                 with patch.object(DataflowExecution,'_advance_cut',boundary):
-                    if first_run is None:build().take_all()
+                    if first_run is None:build().take_all(max_rows=1_000_000, max_bytes=1024**3)
                     else:first_run(build(),run)
-        except (DataflowError,BrokenPipeError,ConnectionResetError) as failure:
+        except (DataflowError,BrokenPipeError,ConnectionResetError,ConnectionRefusedError) as failure:
+            if isinstance(failure, ConnectionRefusedError):
+                assert loss, 'Connection refusal without an authenticated killed owner'
             error={'type':type(failure).__name__,'code':getattr(failure,'code',None),'message':str(failure)}
         except Exception as failure:
             # With concurrent journal replies, the very next RPC may observe
@@ -236,24 +249,39 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
             assert loss['worker']['death']['state']=='DEAD'
             error={'type':type(failure).__name__,'code':getattr(failure,'code',None),'message':str(failure),
                    'actor_id':failure.actor_id,'authenticated_ray_death':True}
+        (fx.root/(name+'-first-attempt.json')).write_text(json.dumps(
+            {'cuts':cuts,'events':events,'loss':loss,'error':error}, default=str))
         assert loss and error,(loss,error)
-        assert (error['code']=='UNKNOWN_EFFECT' or error['type'] in ('BrokenPipeError','ConnectionResetError')
+        assert (error['code']=='UNKNOWN_EFFECT' or error['type'] in ('BrokenPipeError','ConnectionResetError','ConnectionRefusedError')
                 or error.get('authenticated_ray_death') is True),error
         before=run.journal.execution_commits('action-1')
         assert before[-1]['status']=='acked' and not loss['boundary']['final']
-        with RunContext.resume(ref) as resumed:
-            assert resumed.attempt==loss['attempt']+1 and resumed.fence!=loss['fence']
-            rows=build().take_all()
-            after=resumed.journal.execution_commits('action-1')
-            assert after[:len(before)]==before and after[-1]['status']=='acked'
-            attempts={'old':loss['attempt'],'new':resumed.attempt,'old_fence':loss['fence'],'new_fence':resumed.fence}
-        bundle=load_sealed_plan(ref.directory,'action-1')
+        rows, recovery_failure = None, None
+        try:
+            with RunContext.resume(ref) as resumed:
+                assert resumed.attempt==loss['attempt']+1 and resumed.fence!=loss['fence']
+                attempts={'old':loss['attempt'],'new':resumed.attempt,'old_fence':loss['fence'],'new_fence':resumed.fence}
+                rows=build().take_all(max_rows=1_000_000, max_bytes=1024**3)
+        except Exception as failure:
+            if recovery_error is None or not isinstance(failure, recovery_error):
+                raise
+            recovery_failure = {'type': type(failure).__name__, 'message': str(failure)}
+        after=resumed.journal.execution_commits('action-1')
+        assert after[:len(before)]==before
+        assert (recovery_failure is not None) == (recovery_error is not None)
+        if recovery_error is None:
+            assert after[-1]['status']=='acked'
+        with resumed.journal._connection() as db:
+            budgets = {name: {'consumed': count, 'ceiling': ceiling}
+                       for name, count, ceiling in db.execute('SELECT name,consumed,ceiling FROM runtime_budgets')}
+        bundle=load_execution_plan(ref.directory,'action-1')
         assert bundle['physical'].plan_id==loss['plan_id'] and bundle['graph'].dag_id==loss['dag_id']
         physical=bundle['physical'];graph=bundle['graph']
         assert not blocker.attempts
-    assert cuts[-1]['final'] and duplicates
+    assert duplicates and (cuts[-1]['final'] or recovery_failure is not None)
     result={'rows':rows,'loss':loss,'error':error,'cuts':cuts,'events':events,'duplicate_delivery':duplicates,
         'attempts':attempts,'commits_before':before,'commits_after':after,
+        'recovery_failure':recovery_failure,'budgets':budgets,
         'physical':{'plan_id':physical.plan_id,'dag_id':graph.dag_id,
             'exchanges':[asdict(e) for e in physical.exchanges],
             'stages':[{'stage_id':s.stage_id,'partitions':list(s.partitions),
@@ -285,7 +313,7 @@ def _assert_actual_routes(result):
     suffix=[];ordinals={};unique=set()
     for event in result['events']:
         if event['kind']!='data':continue
-        payload=event['payload'];spec=specs[payload['edge_id']]
+        payload=actual_row_event(event);spec=specs[payload['edge_id']]
         producer=payload['producer_partition'];consumer=payload['target_partition']
         delivery=(event['attempt'],payload['delivery_id'])
         assert delivery not in unique,'duplicate actual delivery'
@@ -293,11 +321,15 @@ def _assert_actual_routes(result):
         if spec['routing']=='target':assert consumer==event['row'][spec['keys'][0]]
         if spec['routing']=='hash':
             from demiflow.execution.exchange.dataflow_channels import _route_targets
-            from demiflow.execution.contracts.dataflow import ExchangeSpec,Record
+            from demiflow.execution.contracts.dataflow import Record
+            from types import SimpleNamespace
             from demiflow.execution.contracts.record_codec import _encode_payload
             row=event['row'];encoded=_encode_payload(row,max_bytes=65536)
             record=Record(payload['record_id'],{},None,row,len(encoded),payload['sequence'])
-            assert (consumer,)==_route_targets(record,spec=ExchangeSpec(**spec),
+            from demiflow.execution.contracts.dataflow import Distribution
+            typed_spec = {**spec, 'distribution': (Distribution(**spec['distribution'])
+                          if spec.get('distribution') is not None else None)}
+            assert (consumer,)==_route_targets(record,spec=SimpleNamespace(**typed_spec),
                 ordinal=payload['route_sequence'],window=65536)
         assert producer in spec['producer_partitions'] and consumer in spec['consumer_partitions']
         if spec['routing']=='rebalance':
@@ -317,7 +349,7 @@ def _assert_actual_routes(result):
     result['verified_suffix']=suffix
 
 
-def public_shared_models(fx):
+def public_shared_models(fx, *, reuse=True):
     from demiflow import data
     from demiflow.operator_llm.parser import parse_prompt_pack
     from test_runtime_v3_native_execution import PACK
@@ -325,22 +357,41 @@ def public_shared_models(fx):
     def build():
         source=data.from_items([{'i':i,'route':'a' if i%2==0 else 'b'} for i in range(12)]).map(
             _shared,fn_kwargs={'directory':str(directory)})
-        routed=source.map_prompt_async('enrich',config=parse_prompt_pack(PACK),
+        routed=source.map_prompt('enrich',config=parse_prompt_pack(PACK),
             inputs={'payload':'i'},output='answer',concurrency=1,queue_depth=1,max_requests=12,
             routes={name:{'config':parse_prompt_pack(PACK.replace('local-fixture','route-'+name)),
                           'concurrency':1,'max_requests':6} for name in ('a','b')},route='route',
-            options={'max_response_bytes':65536,'max_event_bytes':65536,'trust_env':False})
-        return routed.map(_model_result).union(source.map_async(_echo,concurrency=1,queue_depth=1))
+            options={'max_response_bytes':65536,'max_event_bytes':65536,'trust_env':False,
+                     **({'response_records': {'reuse': True}} if reuse else {})})
+        return routed.map(_model_result).union(source.map(_echo,concurrency=1,queue_depth=1))
     with _model_server() as calls:
-        result=_recover(fx,'public-shared-model-routes',build,eligible=lambda facts:0<len(calls)<12)
-        assert len(calls)==12
+        def eligible(facts):
+            counts = facts.setdefault('paid_request_counts', [])
+            if len(calls) not in counts:
+                counts.append(len(calls))
+            prefix = facts['sources'][0]['offset']['index']
+            # Require actual paid work outside the original ACK as well as a
+            # confirmed prefix, to distinguish optional reuse from default cost.
+            return 0 < prefix < len(calls) < 12
+        from demiflow.operator_llm.errors import PromptBudgetExceededError
+        result=_recover(fx,'public-shared-model-routes',build,eligible=eligible,
+            recovery_error=None if reuse else PromptBudgetExceededError)
+        if reuse:
+            assert len(calls)==12
         expected={(i,branch) for i in range(12) for branch in ('echo','model')}
-        assert {(r['i'],r['branch']) for r in result['rows']}==expected and len(result['rows'])==24
-        for row in result['rows']:
+        if reuse:
+            assert {(r['i'],r['branch']) for r in result['rows']}==expected and len(result['rows'])==24
+        else:
+            assert result['recovery_failure']['type'] == 'PromptBudgetExceededError'
+            assert 0 < len(calls) <= result['budgets']['requests']['consumed'] <= 12
+            assert any(budget['consumed'] == budget['ceiling'] in (6, 12)
+                       for name, budget in result['budgets'].items() if name.startswith('requests-'))
+            assert len({json.dumps(c['messages'], sort_keys=True) for c in calls}) < len(calls)
+        for row in result['rows'] or ():
             if row['branch']=='model':assert row['answer']=='route-'+row['route']
             assert row['source_pid']!=row['consumer_pid']!=os.getpid()
         seen=[json.loads(line) for path in directory.glob('*.jsonl') for line in path.read_text().splitlines()]
-        owner_attempt={e['payload']['worker_process_id']:e['attempt'] for e in result['events'] if e['kind']=='ready'}
+        owner_attempt={e['payload']['worker_process_id']:e['attempt'] for e in result['events'] if e['kind'] in ('ready','work_started')}
         for row in seen:row['attempt']=owner_attempt[row['pid']]
         per_attempt=Counter((r['attempt'],r['i']) for r in seen)
         assert per_attempt and set(per_attempt.values())=={1},'shared upstream was repeated for a downstream branch'
@@ -352,7 +403,11 @@ def public_shared_models(fx):
         assert len(result['physical']['sources'])==1
         outgoing=Counter(e['producer'] for e in result['physical']['edges'])
         assert any(n>=2 for n in outgoing.values())
-        assert Counter(c['model'] for c in calls)=={'route-a':6,'route-b':6}
+        route_calls = Counter(c['model'] for c in calls)
+        if reuse:
+            assert route_calls=={'route-a':6,'route-b':6}
+        else:
+            assert set(route_calls) <= {'route-a', 'route-b'} and max(route_calls.values()) <= 6
         result.update(http_requests=calls,source_calls=seen,
             semantic_scope='public shared Dataset forks and business-field RoutedPromptActor; not literal target/broadcast ExchangeSpec')
     return result
@@ -363,18 +418,22 @@ def public_hash_rebalance(fx):
     def build():
         left=data.from_items([{'k':i%2,'i':i} for i in range(12)])
         right=data.from_items([{'k':0},{'k':1}])
-        return left.join(right,on='k').repartition(2,shuffle=True).map_async(_identity,concurrency=1)
-    result=_recover(fx,'public-hash-rebalance',build)
+        return left.join(right,on='k').repartition(2,shuffle=True).map(_identity,concurrency=1)
+    result=_recover(fx,'public-hash-rebalance',build,
+        eligible=lambda facts:any(state['state']['mode']=='memory_incremental'
+            and 0 < state['state']['routing_ordinal'] < 12 for state in facts['channels']))
     assert sorted(result['rows'],key=lambda r:r['i'])==[{'k':i%2,'i':i} for i in range(12)]
-    assert {'hash','rebalance'} <= {s['routing'] for s in result['physical']['exchanges']}
+    assert 'hash' in {s['routing'] for s in result['physical']['exchanges']}
+    blocks = [event['block_partition'] for event in result['events']
+              if event['kind'] == 'data' and event['block_partition'] is not None]
+    assert blocks and all(block['count'] == 2 for block in blocks)
+    assert {block['index'] for block in blocks} == {0, 1}
+    result['logical_repartition_blocks'] = blocks
+    result['semantic_scope'] = ('Public repartition(2) preserves two logical blocks with concurrency=1; '
+        'native_exchange rebalance separately verifies exact physical routing after real loss')
     return result
 
 
-def _native_consumer(row):
-    import os
-    import time
-    time.sleep(.01)
-    return {**row,'consumer_pid':os.getpid()}
 
 
 def _first_native_action(fx,dataset,run,routing,evidence):
@@ -395,11 +454,10 @@ def _first_native_action(fx,dataset,run,routing,evidence):
         solve_residency)
     from demiflow.execution.seal.plan import (stage_dataflow_programs,resolve_execution_constants,seal_dataflow)
     from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits
-    from demiflow.execution.seal.runtime_bundle import stage_runtime_bundle
     from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
     from runtime_v3_residency_scenarios import _provider
     from demiflow.execution.outputs.terminals import open_terminal, collect_rows
-    request=make_action_request(dataset._executor,dataset._source,dataset._plan,kind='take_all',arguments={'limit':None})
+    request=make_action_request(dataset._executor,dataset._source,dataset._plan,kind='take_all',arguments={'max_rows': 1_000_000, 'max_bytes': 1024**3})
     policy,bounds=resolve_runtime_policy({'worker_mode':'process'},run.limits,provider=fx.provider)
     policy=replace(policy,fusion=False,default_partitions=1,max_replicas=2)
     services=make_driver_services(request.action,policy=policy,bounds=bounds)
@@ -415,11 +473,14 @@ def _first_native_action(fx,dataset,run,routing,evidence):
                                  bounds=bounds,source_id=declaration.occurrence_id)
             snapshots.append(snap)
             splits.extend(plan_source_splits(snap,declaration.source_spec,target_partitions=1,bounds=bounds))
-        constants=resolve_execution_constants(graph,action=request.action,store=services.store,policy=policy)
+        constants=resolve_execution_constants(graph,action=request.action,store=services.store,bounds=bounds,policy=policy)
         physical=compile_physical_dataflow(graph,tuple(snapshots),tuple(splits),policy=policy,
             hosts=services.hosts,bounds=bounds,constants_ref=constants)
         consumer=next(n.occurrence_id for n in graph.nodes if n.kind=='transform')
-        stages=tuple(replace(s,partitions=('r0','r1'),replica_min=2,replica_target=2,replica_max=2)
+        stages=tuple(replace(s,partitions=('r0','r1'),replica_min=2,replica_target=2,replica_max=2,
+            output_distributions={occ:replace(layout,kind='unknown',partitions=('r0','r1'),
+                                                 keys=(),key_encoding_version=None,partition_function=None)
+                                  for occ,layout in s.output_distributions.items()})
             if consumer in s.occurrences else s for s in physical.stages)
         owner={o:s for s in stages for o in s.occurrences}
         edges={e.edge_id:e for e in graph.edges}
@@ -430,17 +491,17 @@ def _first_native_action(fx,dataset,run,routing,evidence):
             exchanges.append(replace(spec,producer_partitions=owner[edge.producer].partitions,
                 consumer_partitions=owner[edge.consumer].partitions,routing=route,
                 keys=('target',) if route=='target' else ('k',) if route=='hash' else (),credit_rows=2,
-                reason='explicit native contract fixture: '+route))
-        exchanges=tuple(exchanges)
+                distribution=None,reason='explicit native contract fixture: '+route))
+        from demiflow.planning.dataflow_distribution import bind_layouts
+        stages,exchanges=bind_layouts(graph,stages,tuple(exchanges))
         residency=solve_residency(stages,exchanges,hosts=services.hosts,bounds=bounds,
             max_active_workers=policy.max_active_workers)
         physical=replace(physical,stages=stages,exchanges=exchanges,residency=residency)
         physical=replace(physical,plan_id=compute_physical_digest(physical))
         validate_physical_dataflow(graph,physical)
         sealed=seal_dataflow(request.action,graph,physical,store=services.store)
-        bundle=stage_runtime_bundle(sealed,store=services.store,bounds=bounds)
         prepared={'attempt':run.attempt,'fence':run.fence,'plan_id':physical.plan_id,
-            'dag_id':graph.dag_id,'sealed':asdict(sealed),'runtime_bundle':asdict(bundle),
+            'dag_id':graph.dag_id,'sealed':asdict(sealed),
             'exchanges':[asdict(e) for e in physical.exchanges],
             'scope':'explicit original native physical contract; no public Dataset lowering claim'}
         evidence.update(prepared)
@@ -469,7 +530,7 @@ def _assert_broadcast_recovery(result, incoming):
     for event in result['events']:
         if event['kind'] != 'data' or event['payload']['edge_id'] != incoming['edge_id']:
             continue
-        p = event['payload']
+        p = actual_row_event(event)
         assert p['producer_partition'] == producer and p['target_partition'] in readers
         targets = groups[event['attempt']].setdefault(p['route_sequence'], {})
         assert p['target_partition'] not in targets, 'duplicate physical delivery appeared'
@@ -505,14 +566,14 @@ def native_exchange(fx,routing):
     assert route_events
     delivered=Counter()
     for event in route_events:
-        p=event['payload']
+        p=actual_row_event(event)
         delivered[(event['attempt'],p['route_sequence'],p['target_partition'])]+=1
     assert set(delivered.values())=={1},'duplicate physical delivery appeared'
     if routing!='broadcast':
         assert len(result['rows'])==12 and sorted(r['i'] for r in result['rows'])==list(range(12))
         if routing=='target':
             for event in route_events:
-                p=event['payload'];assert p['target_partition']=='r'+str(p['sequence']%2)
+                p=actual_row_event(event);assert p['target_partition']=='r'+str(p['sequence']%2)
     else:
         assert len(result['rows'])==24 and Counter(r['i'] for r in result['rows'])=={i:2 for i in range(12)}
         for i in range(12):assert len({r['consumer_pid'] for r in result['rows'] if r['i']==i})==2
@@ -550,7 +611,7 @@ def public_unknown_model(fx):
     with _model_server() as calls:
         try:
             with _provider(fx,workers=3,fusion=False),RunContext.start(fx.journal_dir/'public-unknown-model') as run:
-                _pipeline([{'item':'a','route':'undeclared'}],total=1).take_all()
+                _pipeline([{'item':'a','route':'undeclared'}],total=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         except KeyError as error:
             assert 'undeclared' in str(error)
             result={'error':str(error),'http_requests':list(calls),

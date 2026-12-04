@@ -6,7 +6,6 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 import json
 import copy
 import pickle
-from demiflow.execution.contracts.record_codec import canonical_record_json as _canonical
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 from collections.abc import Mapping
@@ -253,31 +252,23 @@ def project_columns(columns, kind, configuration):
     return None
 
 
-def key_token(value: Any) -> Any:
-    """Type-tagged encoding keeping -0.0/bytes/tuple/IEEE distinct (C01/C06)."""
-    if value is None:
-        return ["n"]
-    if isinstance(value, bool):
-        return ["b", value]
-    if isinstance(value, int):
-        return ["i", value]
-    if isinstance(value, float):
-        return ["f", repr(value)]
-    if isinstance(value, str):
-        return ["s", value]
-    if isinstance(value, bytes):
-        return ["y", value.hex()]
-    if isinstance(value, tuple):
-        return ["t", [key_token(item) for item in value]]
-    if isinstance(value, list):
-        return ["l", [key_token(item) for item in value]]
-    if isinstance(value, Mapping):
-        items = sorted(value.items(), key=lambda kv: _canonical(key_token(kv[0])))
-        return ["d", [[key_token(k), key_token(v)] for k, v in items]]
-    raise TypeError(f'Object of type {type(value).__name__} is not JSON serializable')
+from demiflow.execution.contracts.relational_keys import key_token, group_key as _encoded_group_key
+
+
+def group_key_row(row: Mapping[str, Any], fields: tuple[str, ...]) -> dict:
+    """Select grouping values: an absent column has the same key as NULL.
+
+    This is operator semantics, not a new byte representation. Routing for the
+    selected relational distribution uses this same projection before the
+    original codec validation; ordinary sorting still requires its columns.
+    """
+    return {field: row.get(field) for field in fields}
+
 
 def group_key(row: Mapping[str, Any], fields: tuple[str, ...]) -> str:
-    return _canonical([key_token(row[field]) for field in fields])
+    """Encode the selected grouping values with the original versioned codec."""
+    return _encoded_group_key(group_key_row(row, fields), fields)
+
 
 def group_key_values(raw):
     """Recover the typed sort columns from a canonical finite join key."""
@@ -364,13 +355,16 @@ def reduce_ordered_groups(ordered, *, reducer, initial, fn_kwargs, validation,
 
 def select_columns(row, columns):
     """Original Python row projection; a missing column raises its KeyError."""
+    from demiflow.execution.contracts.buffer_layout import BufferRowRef
+    if type(row) is BufferRowRef:
+        return row.project(tuple((column, column) for column in dict.fromkeys(columns)))
     return {column: row[column] for column in columns}
 
 def drop_columns(row, columns):
-    """Original checked row projection, independent of record identity/schema."""
-    missing = [column for column in columns if column not in row]
-    if missing:
-        raise DataflowError("INVALID_CONTRACT", "drop column missing", context={"fields": missing})
+    """Keep original column order, ignoring absent names and retaining native backing."""
+    from demiflow.execution.contracts.buffer_layout import BufferRowRef
+    if type(row) is BufferRowRef:
+        return row.project(tuple((key, key) for key in row if key not in columns))
     return {key: value for key, value in row.items() if key not in columns}
 
 def rename_columns(row, names):
@@ -379,26 +373,17 @@ def rename_columns(row, names):
         targets = [names.get(key, key) for key in row]
         if len(targets) != len(set(targets)):
             raise DataflowError("INVALID_CONTRACT", "rename produces duplicate column names")
+        from demiflow.execution.contracts.buffer_layout import BufferRowRef
+        if type(row) is BufferRowRef:
+            return row.project(tuple(zip(row, targets)))
         return {names.get(key, key): value for key, value in row.items()}
     else:
         targets = tuple(names)
         if len(row) != len(targets):
             raise DataflowError("INVALID_CONTRACT", "rename list length must match schema")
+        if len(targets) != len(set(targets)):
+            raise DataflowError("INVALID_CONTRACT", "rename produces duplicate column names")
+        from demiflow.execution.contracts.buffer_layout import BufferRowRef
+        if type(row) is BufferRowRef:
+            return row.project(tuple(zip(row, targets)))
         return dict(zip(targets, row.values()))
-
-
-def add_column_row(row, column, values):
-    if len(values) != 1:
-        raise DataflowError('INVALID_CONTRACT', 'add_column result length must match batch')
-    return {**row, column: values[0]}
-
-
-def add_column_rows(rows, column, values, *, schema, on_schema):
-    if len(values) != len(rows):
-        raise DataflowError('INVALID_CONTRACT', 'add_column result length must match batch')
-    if schema is not None:
-        import pyarrow as pa
-        fields = [field for field in schema if field.name != column]
-        fields.append(pa.field(column, pa.array(values).type))
-        on_schema(pa.schema(fields, metadata=schema.metadata))
-    return [{**row, column: value} for row, value in zip(rows, values)]

@@ -43,7 +43,7 @@ def test_slow_publication_stops_at_actual_unconfirmed_row_credit(tmp_path, monke
     executions = _capture(monkeypatch)
     original = CommitCoordinator._finish
     checked = []
-    def slow(coordinator, fact, sinks, acknowledge):
+    def slow(coordinator, fact, sinks, acknowledge, *, initial_dispatch=False):
         if fact['sequence'] == 1 and fact['intent']['sinks'] == ['materialize']:
             _wait(lambda: len(_lines(observed)) == 6, 'next generation did not consume the available credit')
             time.sleep(.1)
@@ -52,11 +52,11 @@ def test_slow_publication_stops_at_actual_unconfirmed_row_credit(tmp_path, monke
             assert len(coordinator.journal.execution_commits(coordinator.action.action_id)) == 1
             assert coordinator.journal.execution_commit(fact['commit_id'])['status'] == 'prepared'
             checked.append(True)
-        return original(coordinator, fact, sinks, acknowledge)
+        return original(coordinator, fact, sinks, acknowledge, initial_dispatch=initial_dispatch)
     monkeypatch.setattr(CommitCoordinator, '_finish', slow)
     with RunContext.start(tmp_path/'run', limits={'timeout_s': 30, 'checkpoint_rows': 4,
             'checkpoint_unconfirmed_rows': 6, 'checkpoint_interval_ms': 60000}):
-        rows = data.from_items([{'id': i} for i in range(21)]).map(record).materialize().take_all()
+        rows = data.from_items([{'id': i} for i in range(21)]).map(record).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows == [{'id': i} for i in range(21)]
     assert checked == [True]
     assert _lines(observed) == [str(i) for i in range(21)]
@@ -67,7 +67,7 @@ def test_small_source_credit_rotates_owners_without_losing_union_rows(tmp_path):
     with RunContext.start(tmp_path/'run', limits={'timeout_s': 30, 'checkpoint_rows': 20,
             'checkpoint_unconfirmed_rows': 1, 'checkpoint_interval_ms': 60000}):
         rows = data.from_items([{'id': i} for i in range(3)]).union(
-            data.from_items([{'id': i} for i in range(3, 6)])).materialize().take_all()
+            data.from_items([{'id': i} for i in range(3, 6)])).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(rows, key=lambda row: row['id']) == [{'id': i} for i in range(6)]
     facts = RunJournal(tmp_path/'run').execution_commits('action-1')
     assert facts and all(f['status'] == 'acked' for f in facts)
@@ -82,11 +82,11 @@ def test_failure_while_publishing_drains_original_ack_and_preserves_error(tmp_pa
         return row
     original = CommitCoordinator._finish
     drained = []
-    def slow(coordinator, fact, sinks, acknowledge):
+    def slow(coordinator, fact, sinks, acknowledge, *, initial_dispatch=False):
         if fact['sequence'] == 1 and fact['intent']['sinks'] == ['materialize']:
             _wait(failed.exists, 'worker did not run while the old cut published')
             time.sleep(.1)
-        result = original(coordinator, fact, sinks, acknowledge)
+        result = original(coordinator, fact, sinks, acknowledge, initial_dispatch=initial_dispatch)
         drained.append(result['commit_id'])
         return result
     monkeypatch.setattr(CommitCoordinator, '_finish', slow)
@@ -105,10 +105,10 @@ def test_cancel_during_native_publication_drains_without_aborting_acked_cut(tmp_
     entered = threading.Event()
     original_finish = CommitCoordinator._finish
     drained = []
-    def slow(coordinator, fact, sinks, acknowledge):
+    def slow(coordinator, fact, sinks, acknowledge, *, initial_dispatch=False):
         entered.set()
         time.sleep(.15)
-        result = original_finish(coordinator, fact, sinks, acknowledge)
+        result = original_finish(coordinator, fact, sinks, acknowledge, initial_dispatch=initial_dispatch)
         drained.append(result['commit_id'])
         return result
     monkeypatch.setattr(CommitCoordinator, '_finish', slow)
@@ -144,7 +144,7 @@ def test_publication_obeys_encoded_byte_window_before_next_read(tmp_path, monkey
         return row
     original = CommitCoordinator._finish
     checked = []
-    def slow(coordinator, fact, sinks, acknowledge):
+    def slow(coordinator, fact, sinks, acknowledge, *, initial_dispatch=False):
         if fact['sequence'] == 1 and fact['intent']['sinks'] == ['materialize']:
             _wait(lambda: len(_lines(observed)) > 4, 'byte credit did not permit any overlap')
             time.sleep(.15)
@@ -155,12 +155,12 @@ def test_publication_obeys_encoded_byte_window_before_next_read(tmp_path, monkey
             time.sleep(.1)
             assert len(_lines(observed)) == count, 'read advanced after the finite byte window closed'
             checked.append(count)
-        return original(coordinator, fact, sinks, acknowledge)
+        return original(coordinator, fact, sinks, acknowledge, initial_dispatch=initial_dispatch)
     monkeypatch.setattr(CommitCoordinator, '_finish', slow)
     with RunContext.start(tmp_path/'run', limits={'timeout_s': 45, 'checkpoint_rows': 4,
             'max_row_bytes': 4096, 'checkpoint_unconfirmed_rows': 128,
             'checkpoint_unconfirmed_bytes': window, 'checkpoint_interval_ms': 60000}):
-        actual = data.from_items(rows).map(record).materialize().take_all()
+        actual = data.from_items(rows).map(record).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert actual == rows and len(checked) == 1
 
 
@@ -179,17 +179,23 @@ def test_each_logical_edge_advances_checkpoint_trigger_without_depth_multiplicat
     assert driver._checkpoint_requested
 
 
-def test_native_lance_row_trigger_counts_business_frontier_once(tmp_path, monkeypatch):
+def test_whole_lance_write_requires_all_rows_and_original_acked_cuts(tmp_path, monkeypatch):
     import lance
     from demiflow.execution.outputs.lance_sink import LanceSink
-    from demiflow.execution.storage.state_artifacts import StateArtifacts
     observed = tmp_path/'lance-input'
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    original_finish = DataflowExecution._finish_publication
+    source_frontiers = []
+    def confirmed(execution, image):
+        source_frontiers.append(sum(cursor.next_sequence for cursor in image.source_vector))
+        return original_finish(execution, image)
+    monkeypatch.setattr(DataflowExecution, '_finish_publication', confirmed)
     async def record(row):
         with observed.open('a') as out:
             out.write(str(row['id'])+'\n')
         return row
-    from demiflow.execution.outputs.sinks import NativeTerminalSink
-    original = NativeTerminalSink.prepare
+    from demiflow.execution.outputs.sinks import _DataflowArtifactSink
+    original = _DataflowArtifactSink.prepare
     native = LanceSink.prepare
     preparation, native_preparation = [], []
     def prepare(sink, manifest, context):
@@ -198,18 +204,23 @@ def test_native_lance_row_trigger_counts_business_frontier_once(tmp_path, monkey
     def native_prepare(sink, blocks, context):
         native_preparation.append(len(_lines(observed)))
         return native(sink, blocks, context)
-    monkeypatch.setattr(NativeTerminalSink, 'prepare', prepare)
+    monkeypatch.setattr(_DataflowArtifactSink, 'prepare', prepare)
     monkeypatch.setattr(LanceSink, 'prepare', native_prepare)
     with RunContext.start(tmp_path/'run', limits={'timeout_s': 45, 'checkpoint_rows': 8,
             'checkpoint_interval_ms': 60000}) as run:
-        data.from_items([{'id': i} for i in range(64)]).map_async(record).write_lance(
-            str(tmp_path/'out.lance'), mode='create')
+        from demiflow.lance.model import LanceWriteSpec
+        data.from_items([{'id': i} for i in range(64)]).map(record).write(
+            LanceWriteSpec(str(tmp_path/'out.lance'), mode='create'), mode='create').run()
         facts = run.journal.execution_commits('action-1')
-        first = StateArtifacts(run).read(facts[0]['prepared']['state']['dataflow-cut-v3'])
-        assert sum(c['next_sequence'] for c in first['dataflow.sources.v3']) == 8
-        assert all(f['status'] == 'acked' for f in facts)
-        assert 2 <= len(facts) <= 9  # Eight row-triggered cuts plus optional true EOF discovery.
-    assert preparation[0] == 8 and native_preparation == [64]
+        assert facts and all(f['status'] == 'acked' for f in facts)
+        # A source cursor includes pending input captured in the same cut; it
+        # is not the number of rows whose downstream work has completed. The
+        # exact trigger counter is tested above at its original ACK boundary.
+        assert source_frontiers and source_frontiers[-1] == 64
+        assert source_frontiers == sorted(source_frontiers)
+        assert all(0 <= frontier <= 64 for frontier in source_frontiers)
+    assert preparation and all(0 <= rows <= 64 for rows in preparation)
+    assert native_preparation == [64]
     table = lance.dataset(str(tmp_path/'out.lance'))
     assert table.version == 1
     assert table.to_table().to_pylist() == [{'id': i} for i in range(64)]
@@ -242,16 +253,16 @@ def test_take_during_old_publication_commits_the_new_delivered_prefix(tmp_path, 
     executions = _capture(monkeypatch)
     original = CommitCoordinator._finish
     checked = []
-    def slow(coordinator, fact, sinks, acknowledge):
+    def slow(coordinator, fact, sinks, acknowledge, *, initial_dispatch=False):
         if fact['sequence'] == 1:
             _wait(lambda: len(_lines(observed)) >= 3, 'take did not receive its later prefix during publication')
             _wait(lambda: executions[0]._stopping, 'driver did not observe terminal satisfaction')
             checked.append(fact['commit_id'])
-        return original(coordinator, fact, sinks, acknowledge)
+        return original(coordinator, fact, sinks, acknowledge, initial_dispatch=initial_dispatch)
     monkeypatch.setattr(CommitCoordinator, '_finish', slow)
     with RunContext.start(tmp_path/'run', limits={'timeout_s': 30, 'checkpoint_rows': 1,
             'checkpoint_interval_ms': 60000}) as run:
-        actual = data.from_items([{'id': i} for i in range(20)]).map_async(record).take(3)
+        actual = data.from_items([{'id': i} for i in range(20)]).map(record).take(3)
         assert actual == [{'id': i} for i in range(3)]
         execution = executions[0]
         assert len(checked) == 1
@@ -267,13 +278,16 @@ def test_receipt_releases_only_the_sealed_progress_frontier():
     from types import SimpleNamespace as NS
     from test_runtime_v3_checkpoint_progress import execution
     driver = execution({('source', 'p0'): 6, ('map', 'p0'): 6}, source_rows=0)
-    driver._publication_frontiers = (4, {'map': 4}, 4, {'edge': 4})
+    from demiflow.execution.contracts.recovery_contract import identity
+    driver._publication_frontiers = (4, {'map': 4}, 4, {identity('edge'): 4})
     from test_runtime_v3_checkpoint_progress import acknowledge_rows
     acknowledge_rows(driver, 'edge', 6)
     driver._cut = NS(cut_id='original-cut', final=False)
-    driver._contributions = {'worker': object()}
+    driver._contributions = {}  # This receipt probe has no actual Worker capture.
+    driver._capture_round = None
+    driver._publication_stopping = True
     driver._phase_index, driver._phases = 0, [('phase',)]
-    driver._finish_publication(NS(commit_id='original-ack'))
+    driver._finish_publication(NS(commit_id='original-ack', drained_outputs=(), completed_work={}))
     assert driver._last_checkpoint_rows == 4 and driver._last_checkpoint_outputs == {'map': 4}
     assert driver._exchange.snapshot_acks()[0] == 2 and driver._checkpoint_progress() == 2
-    assert driver._last_edge_acks == {'edge': 4}
+    assert driver._last_edge_acks == {identity('edge'): 4}

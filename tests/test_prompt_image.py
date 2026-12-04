@@ -14,6 +14,7 @@ from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.objects import ObjectRef
 from demiflow.operator_llm.parser import parse_prompt_pack
 from image_http_fixture import fixture_http,definition,picture,SlowConsumer
+from _file_signal_fixture import FileSignal
 from test_managed_image_execution import native_dataset,run_limits
 
 
@@ -27,7 +28,7 @@ def node(root,server,rows,**changes):
     arguments=dict(config=parse_prompt_pack(json.dumps(definition(server['base']))),
         inputs={'instruction':'instruction','refs':'refs'},output='image',call_output='call',error_output='error',
         max_requests=2,options=settings(root))
-    return data.from_items(rows).map_prompt_async('generate',**(arguments|changes))
+    return data.from_items(rows).map_prompt('generate',**(arguments|changes))
 
 
 def test_output_binding_and_when_preserve_native_rows(tmp_path,fixture_http):
@@ -51,7 +52,7 @@ def test_three_interleaved_references_preserve_order_and_text(tmp_path,fixture_h
     template+='{% text_segment %}Generate {{ instruction }}'
     config=parse_prompt_pack(json.dumps(definition(fixture_http['base'],'chat_interleaved',template)))
     with RunContext.start(tmp_path/'run',limits=run_limits()):
-        row,=data.from_items([values]).map_prompt_async('generate',config=config,inputs=list(values),
+        row,=data.from_items([values]).map_prompt('generate',config=config,inputs=list(values),
             output='image',call_output='call',error_output='error',max_requests=1,
             options=settings(tmp_path/'assets')).take(1)
     assert row['error'] is None
@@ -107,10 +108,10 @@ def test_enospc_cleans_unprepared_object_and_returns_no_reference(tmp_path,fixtu
 
 
 def test_slow_consumer_applies_finite_queue_backpressure(tmp_path,fixture_http):
-    entered,release=threading.Event(),threading.Event()
+    entered,release=FileSignal(tmp_path/'entered'),FileSignal(tmp_path/'released')
     def execute():
         with RunContext.start(tmp_path/'run',limits=run_limits()):
-            return native_dataset(tmp_path/'assets',fixture_http,16).map_async(SlowConsumer(entered,release),
+            return native_dataset(tmp_path/'assets',fixture_http,16).map(SlowConsumer(entered,release),
                 concurrency=1,queue_depth=1).take(16)
     with ThreadPoolExecutor(max_workers=1) as pool:
         future=pool.submit(execute)

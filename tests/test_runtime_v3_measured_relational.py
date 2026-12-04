@@ -5,6 +5,7 @@ The planner first gives a join or reducer its full window (every row as large as
 state) ceilings are engine defaults, does it place them with their sealed floor;
 the kernel then counts actual bytes against the grant it received.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import logging
 
 import pytest
@@ -73,16 +74,16 @@ def test_a_plan_that_fits_full_windows_is_laid_out_as_without_a_floor(build, par
 
 def test_small_budget_join_and_reduce_run_measured_and_say_so(caplog):
     caplog.set_level(logging.WARNING, logger='demiflow.planning.memory')
-    with data.local_execution(workers=2, worker_mode='thread', memory_bytes=128 * KB) as local:
-        rows = _join().take_all()
+    with _local_execution(workers=2, worker_mode='thread', memory_bytes=128 * KB) as local:
+        rows = _join().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r['k'], r['v'], r['r']) for r in rows) == sorted((i % 3, i, -(i % 3)) for i in range(9))
     (step,) = local.stats['measured_memory']
     assert step['kind'] == 'join' and step['granted_bytes'] < step['preferred_bytes'] == 32 * KB + 6 * 32 * KB
     assert 0 < step['row_bytes_hint'] < 32 * KB
     assert any('join' in r.getMessage() and 'measured memory' in r.getMessage() for r in caplog.records)
     caplog.clear()
-    with data.local_execution(workers=3, worker_mode='thread', memory_bytes=192 * KB) as local:
-        rows = _reduce().take_all()
+    with _local_execution(workers=3, worker_mode='thread', memory_bytes=192 * KB) as local:
+        rows = _reduce().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r['k'], r['n']) for r in rows) == [(0, 10), (1, 10), (2, 10)]
     (step,) = local.stats['measured_memory']
     assert step['kind'] == 'reduce' and step['granted_bytes'] < step['preferred_bytes']
@@ -90,8 +91,8 @@ def test_small_budget_join_and_reduce_run_measured_and_say_so(caplog):
 
 
 def test_a_full_window_plan_reports_no_measured_step():
-    with data.local_execution(workers=2, worker_mode='thread') as local:
-        assert len(_join().take_all()) == 9
+    with _local_execution(workers=2, worker_mode='thread') as local:
+        assert len(_join().take_all(max_rows=1_000_000, max_bytes=1024**3)) == 9
     assert 'measured_memory' not in local.stats
 
 
@@ -106,8 +107,8 @@ def test_a_row_too_large_for_the_measured_join_fails_during_the_run_naming_its_g
     # 20 KiB is a legal row under the 32 KiB default ceiling (and fits the full
     # 224 KiB window), but the measured grant cannot index it with its copy.
     with pytest.raises(DataflowError) as failure:
-        with data.local_execution(workers=2, worker_mode='thread', memory_bytes=128 * KB):
-            _join(width=20 * KB).take_all()
+        with _local_execution(workers=2, worker_mode='thread', memory_bytes=128 * KB):
+            _join(width=20 * KB).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert failure.value.code == 'BUDGET_EXCEEDED' and launches
     message = str(failure.value)
     assert 'join runs with measured memory' in message and 'of its preferred 229376 bytes' in message
@@ -119,8 +120,8 @@ def test_reducer_state_beyond_its_measured_share_is_refused():
     # small share of it. A state growing by 1 KiB a row must stop at that
     # share, not use memory the grant does not have.
     with pytest.raises(DataflowError) as failure:
-        with data.local_execution(workers=3, worker_mode='thread', memory_bytes=192 * KB):
-            _reduce(_grow, rows=90).take_all()
+        with _local_execution(workers=3, worker_mode='thread', memory_bytes=192 * KB):
+            _reduce(_grow, rows=90).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert failure.value.code == 'BUDGET_EXCEEDED'
     assert 'reduce runs with measured memory' in str(failure.value)
 
@@ -137,6 +138,6 @@ def test_declared_row_ceilings_keep_the_refusal_before_any_work(tmp_path, monkey
     memory = 128 * KB if build is _join else 192 * KB
     limits = {'memory_bytes': memory, 'max_row_bytes': memory // 4, 'max_batch_bytes': memory // 4}
     with pytest.raises(DataflowError) as failure:
-        with RunContext.start(tmp_path / 'run', limits=limits), data.local_execution(workers=2):
-            build().take_all()
+        with RunContext.start(tmp_path / 'run', limits=limits), _local_execution(workers=2):
+            build().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert failure.value.code == 'RESOURCE_INFEASIBLE' and launches == []

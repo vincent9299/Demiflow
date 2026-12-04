@@ -36,7 +36,7 @@ def forbidden(row): raise AssertionError('must not execute rows')
 def run_pipeline(*, stage: str):
     rows = data.from_items([{'id': 1}]).map(forbidden)
     if stage == 'combined': rows = rows.union(data.from_items([{'id': 2}]))
-    return rows.take_all()
+    return rows.take_all(max_rows=128, max_bytes=65536)
 ''')
     (original / 'settings/small.json').write_text(json.dumps({
         'format': 'demiflow_forge_flow_parameters_v1', 'arguments': {'stage': 'plain'}}))
@@ -182,7 +182,7 @@ def _transform(row):
 
 def _pipeline():
     first = data.from_items([{'id': 1}]).map(_transform)
-    return first.union(data.from_items([{'id': 2}])).take_all()
+    return first.union(data.from_items([{'id': 2}])).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 @pytest.fixture

@@ -7,12 +7,10 @@ host and transport.
 import threading
 import time
 from collections import deque
-from pathlib import Path
 
 import ray
 from ray.exceptions import GetTimeoutError, RayActorError
 
-from demiflow.execution.storage.artifacts import read as _read_artifact
 from ..contracts.errors import ProtocolError
 from ..worker.runtime import WorkerRuntime, validate_worker_launch
 
@@ -35,13 +33,8 @@ class _RayWorkerHost:
                     raise RuntimeError("Worker outbox exceeded its bounded budget")
                 self._outbox.append(frame)
 
-        directory = launch_spec["directory"]
-
-        def manifest_loader(ref):
-            return _read_artifact(Path(directory) / (ref["sha256"] + ".json"))
-
         self.runtime = WorkerRuntime(
-            launch_spec, control=send, manifest_loader=manifest_loader)
+            launch_spec, control=send)
         self.runtime.register()
 
     def identity(self):
@@ -90,6 +83,8 @@ class RayControlConnector:
 
     def stage(self, allocation_id, launch_spec):
         validate_worker_launch(launch_spec)
+        if allocation_id in self._staged and self._staged[allocation_id] != launch_spec:
+            raise ProtocolError('FENCED', 'Original Ray allocation launch changed after staging')
         self._staged[allocation_id] = launch_spec
 
     def launch_spec(self, allocation_id):
@@ -123,11 +118,7 @@ class RayControlConnector:
                 pass
 
     def close(self, allocation_id):
-        actor = self._actors.pop(allocation_id, None)
+        # Only the provider calls this after positive death evidence. A fresh
+        # Actor RPC here would add a new wait after physical cleanup completed.
+        self._actors.pop(allocation_id, None)
         self._staged.pop(allocation_id, None)
-        if actor is None:
-            return
-        try:
-            ray.get(actor.close.remote(), timeout=10)
-        except (RayActorError, GetTimeoutError):
-            pass

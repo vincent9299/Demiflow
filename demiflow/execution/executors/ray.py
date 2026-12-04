@@ -32,6 +32,7 @@ class RayDatasetExecutor(DatasetExecutor):
         resource_root=None, planning_policy=None, candidate_execution=None,
         workers: int | None = None, native_resources=None,
     ) -> None:
+        super().__init__()
         if workers is not None and (type(workers) is not int or workers < 1):
             raise ValueError('workers must be a positive integer or None')
         from demiflow.planning.dataflow_policy import parse_native_resources
@@ -46,10 +47,12 @@ class RayDatasetExecutor(DatasetExecutor):
         self._last_metadata: ExecutionMetadata | None = None
         self._run_ref = None
         self._closed = False
-
-    def operator_llm_usage(self) -> dict[str, int]:
-        from demiflow.execution.journal.dataflow_usage import executor_prompt_usage
-        return executor_prompt_usage(self)
+        if not self._configuration_from_run:
+            from demiflow.execution.pipeline.execution_config import ExecutionConfig
+            self._execution_config = ExecutionConfig(
+                workers=self._workers, native_resources=self._native_resources,
+                resource_root=self.resource_root, planning=self._planning_policy.to_dict(),
+            )
 
     def plan(
         self, source, plan, action_kind, *, terminal_category="action",
@@ -75,23 +78,9 @@ class RayDatasetExecutor(DatasetExecutor):
         return materialize_graph(self, graph_spec, host_id=host_id, resource_root=resource_root,
                                  control_timeout_s=control_timeout_s)
 
-    def schema(self, source: SourcePlan, plan: LogicalPlan, *, fetch_if_missing: bool = True) -> Any:
-        if not fetch_if_missing:
-            return None
-        from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
-        request = make_action_request(self, source, plan, kind="schema",
-                                      arguments={"fetch_if_missing": fetch_if_missing})
-        return run_dataset_action(request)
-
-    def columns(
-        self, source: SourcePlan, plan: LogicalPlan, *, fetch_if_missing: bool,
-    ) -> list[str] | None:
-        if not fetch_if_missing:
-            return None
-        from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
-        request = make_action_request(self, source, plan, kind="columns",
-                                      arguments={"fetch_if_missing": fetch_if_missing})
-        return run_dataset_action(request)
+    def schema(self, source: SourcePlan, plan: LogicalPlan) -> Any | None:
+        """Read declared schema through the common compiler without execution."""
+        return super().schema(source, plan)
 
     def num_blocks(self, source: SourcePlan, plan: LogicalPlan) -> int:
         if not isinstance(source, MaterializedSource) or not plan.is_empty:

@@ -57,7 +57,7 @@ def test_readonly_runtime_never_starts_service_even_without_zero_budget(server, 
                                  resource_directory=tmp_path / 'service-ports')
     result = prompt(data.from_items([{'item': 'saved'}, {'item': 'new'}]),
                     options={'sqlite_journal': {'path': str(path), 'read_only': True}},
-                    error_output='error', service=service).materialize().take_all()
+                    error_output='error', service=service).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     by_item = {r['item']: r for r in result}
     assert by_item['saved']['answer'] == 'ok'
     assert by_item['new']['error']['type'] == 'PromptReplayMissError'

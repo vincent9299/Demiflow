@@ -57,23 +57,23 @@ def test_actor_ownership_without_policy_attributes(data, form, start_failure, tm
 
     actor = Actor if form == "class" else Actor()
     fn = actor.__call__ if form == "bound_method" else actor
-    ds = data.from_items([{"x": 1}]).map_async(fn, catch=(Exception,))
+    ds = data.from_items([{"x": 1}]).map(fn, catch=(Exception,))
     if form != "class":
-        ds = ds.map_async(fn)  # same owner at two distinct logical stages
+        ds = ds.map(fn)  # same owner at two distinct logical stages
     if start_failure:
         with pytest.raises(ValueError, match="start failed"):
             ds.materialize()
     else:
-        rows = ds.materialize().take_all()
+        rows = ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{"x": 2 if form == "class" else 3}]
         assert recorded().count("stop") == 1
     assert recorded().count("construct") == recorded().count("start") == recorded().count("close") == 1
 
 
-def _checked(dataset, returns):
+def _checked(dataset, returns, *, parameter="row"):
     op = dataset._plan.operations[-1]
     row = {**scalar("record"), "fields": {"x": field(scalar("int"))}}
-    contract = {"label": "fixture-node", "parameters": [{"name": "row", "type": row}],
+    contract = {"label": "fixture-node", "parameters": [{"name": parameter, "type": row}],
                 "returns": returns, "max_row_bytes": 4096, "awaitable": True}
     op = replace(op, callable=replace(op.callable, runtime_contract=contract))
     return Dataset(dataset._source, LogicalPlan((op,)), dataset._executor, dataset._stages)
@@ -88,28 +88,30 @@ def test_async_actual_return_checked_after_await_and_outside_business_catch(data
         return {"x": "wrong"}
 
     row_type = {**scalar("record"), "fields": {"x": field(scalar("int"))}}
-    ds = _checked(data.from_items([{"x": 1}]).map_async(malformed, catch=(Exception,)), row_type)
+    ds = _checked(data.from_items([{"x": 1}]).map(malformed, catch=(Exception,)), row_type)
     with pytest.raises(RuntimeContractError, match="expected int"):
         ds.materialize()
     assert calls.read_text().splitlines() == ["1"]
 
 
 def test_async_none_list_and_business_miss_preserve_native_semantics(data):
-    async def expand(row):
-        if row["x"] == 0:
+    async def expand(item):
+        if item["x"] == 0:
             return None
-        if row["x"] == 1:
+        if item["x"] == 1:
             raise ValueError("business miss")
-        return [{"x": row["x"]}, {"x": row["x"] + 10}]
+        return [{"x": item["x"]}, {"x": item["x"] + 10}]
 
     row_type = {**scalar("record"), "fields": {"x": field(scalar("int"))}}
     returns = union_type(row_type, {**scalar("list"), "item": row_type}, scalar("none"))
-    ds = _checked(data.from_items([{"x": i} for i in range(3)]).map_async(expand, catch=(ValueError,)), returns)
-    assert ds.materialize().take_all() == [{"x": 2}, {"x": 12}]
+    ds = _checked(data.from_items([{"payload": {"x": i}} for i in range(3)]).map(
+        expand, inputs={'item': 'payload'}, output='prepared', catch=(ValueError,)), returns, parameter="item")
+    ds = ds.flat_map(lambda row: row['prepared'] or [])
+    assert ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{"x": 2}, {"x": 12}]
 
 
 def test_materialize_consumer_does_not_append_business_operator(data, monkeypatch):
-    ds = data.from_items([{"x": 1}]).map_async(lambda row: row)
+    ds = data.from_items([{"x": 1}]).map(lambda row: row)
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     original = DataflowExecution.prepare
     observed = []
@@ -124,5 +126,5 @@ def test_materialize_consumer_does_not_append_business_operator(data, monkeypatc
         return result
 
     monkeypatch.setattr(DataflowExecution, 'prepare', prepare)
-    assert ds.materialize().take_all() == [{"x": 1}]
-    assert observed == [(['AsyncMapOp'], ['materialize'])]
+    assert ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{"x": 1}]
+    assert observed == [(['MapOp'], ['materialize'])]

@@ -41,11 +41,11 @@ def test_independent_sources_pack_without_restarting_original_completed_work(tmp
                           interrupt_partial if boundary == 'partial' else interrupt_complete)
         if boundary == 'none':
             with RunContext.start(tmp_path/'run', limits=limits):
-                assert sorted(flow().take_all(), key=lambda r: r['k']) == expected
+                assert sorted(flow().take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda r: r['k']) == expected
         else:
             with pytest.raises(Interrupted), RunContext.start(tmp_path/'run', limits=limits) as run:
                 reference = run.ref
-                flow().take_all()
+                flow().take_all(max_rows=1_000_000, max_bytes=1024**3)
     first = launches[0]
     assert len(first) == 2  # Original scheduler unnecessarily serialized these two sources.
     if boundary == 'none':
@@ -56,7 +56,7 @@ def test_independent_sources_pack_without_restarting_original_completed_work(tmp
         saved = StateArtifacts(run).read(old[-1]['prepared']['state']['dataflow-cut-v3'])
         assert set(saved['residency']['active_stages']) == set(first)
         patch.setattr(DataflowExecution, '_launch_phase', observe)
-        assert sorted(flow().take_all(), key=lambda r: r['k']) == expected
+        assert sorted(flow().take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda r: r['k']) == expected
         assert run.journal.execution_commits('action-1')[:len(old)] == old
     if boundary == 'partial':
         assert set(launches[0]) == set(first)

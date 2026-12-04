@@ -26,6 +26,7 @@ def shuffle_key_bytes(record_id: str, *, seed: int, occurrence_id: str) -> bytes
 
 
 MAX_SORT_MERGE_FAN_IN = 32
+_SORT_RUN_METADATA_BYTES = 4096
 
 
 @dataclass(frozen=True)
@@ -403,18 +404,30 @@ def merge_sorted_frames(readers, *, check_stop, budget=None):
             reader.close()
 
 
+def sort_workspace_floor(bounds):
+    """Necessary algorithm window before the original finite spool partition.
+
+    The planner must solve for a whole working grant whose execution window
+    meets this floor. It is not a full-input proof or a maximum-row guarantee;
+    the existing byte, file and run limits still apply during execution.
+    """
+    floor = 16 * _SORT_RUN_METADATA_BYTES
+    sort_windows(bounds, floor)
+    return floor
+
+
 def sort_windows(bounds, grant):
     """Original build/merge subwindows of an already admitted grant."""
     metadata = grant // 16
     run = grant // 8
     codec = 3 * grant // 8
-    if metadata < 4096:
+    if metadata < _SORT_RUN_METADATA_BYTES:
         raise _ordering_error('RESOURCE_INFEASIBLE', 'ordering lacks space for run metadata')
     window = SortWindow(resident_bytes=7 * grant // 8, run_bytes=run, frame_bytes=run,
         read_chunk_bytes=min(4096, bounds.max_row_bytes, max(1, run // 16)),
         merge_fan_in=min(MAX_SORT_MERGE_FAN_IN, bounds.max_open_files),
         codec_bytes=codec, merge_reader_bytes=codec, merge_resident_bytes=2 * codec,
-        max_runs=metadata // 4096)
+        max_runs=metadata // _SORT_RUN_METADATA_BYTES)
     window.validate(bounds)
     return 7 * grant // 16, metadata, window
 
@@ -470,8 +483,9 @@ def descending_flags(value, count: int) -> tuple[bool, ...]:
     return flags
 
 def repartition_sort_key(row, configuration):
-    from demiflow.operators.relational import group_key as _group_key
+    from demiflow.operators.relational import group_key as _group_key, group_key_row
     keys = tuple(configuration.get('keys') or ())
+    row = group_key_row(row, keys)
     bucket = int.from_bytes(hashlib.sha256(_group_key(row, keys).encode()).digest()[:8], 'big') % configuration['num_blocks']
     fields = tuple(sort_field_token(row[key], False) for key in keys) if configuration.get('sort') else ()
     return ((0, bucket), *fields)

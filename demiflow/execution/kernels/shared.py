@@ -1,37 +1,107 @@
 """Worker-local shared actor ownership authenticated by the original graph."""
 from demiflow.execution.contracts.dataflow import shared_binding
-from demiflow.data.plan import actor_owner
+from demiflow.execution.operator_bindings.dataflow_model_factory import operator_owner_facts, shared_operator_state
 
 
 from collections.abc import Mapping
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
+class _SharedResources:
+    """Resource lifecycles on the already authenticated shared actor base.
+
+    Each occurrence retains its own explicit graph and work-bound authorization;
+    no resource is promoted to semantic actor state or shared across work.
+    """
+    def __init__(self):
+        self.members = []
+        self.closed = set()
+        self.started = 0
+        self.create_task = None
+
+    def add(self, resources):
+        self.members.append(resources)
+        if self.create_task is not None:
+            resources.bind_tasks(create_task=self.create_task)
+
+    def bind_tasks(self, *, create_task):
+        self.create_task = create_task
+        for resources in self.members:
+            resources.bind_tasks(create_task=create_task)
+
+    async def astart(self):
+        while self.started < len(self.members):
+            resources = self.members[self.started]
+            self.started += 1
+            await resources.astart()
+
+    async def aclose(self):
+        failures = []
+        for resources in reversed(self.members):
+            if id(resources) in self.closed:
+                continue
+            try:
+                await resources.aclose()
+            except BaseException as error:
+                failures.append(error)
+            else:
+                self.closed.add(id(resources))
+        if failures:
+            raise BaseExceptionGroup('Shared actor resources have not physically closed', failures)
+
+
 class SharedActor:
     """One real lifecycle/event loop, distinct per-occurrence call adapters."""
-    def __init__(self, binding, owner):
+    def __init__(self, binding, owner, state_adapter=None):
         self.binding, self.owner = binding, owner
+        self.state_adapter = state_adapter
         self.base = None
         self.active = set()
         self.restored = set()
+        self._resources = None
 
-    def acquire(self, occurrence, target, services, *, timeout, await_calls, lifecycle):
+    def acquire(self, occurrence, target, services, *, timeout, await_calls, lifecycle, resources=None, retain=None):
         from demiflow.execution.kernels.async_instance import AsyncInstance
-        if occurrence in self.active:
-            raise DataflowError('INVALID_CONTRACT', 'Shared actor occurrence acquired twice')
+        if occurrence not in self.binding['members'] or occurrence in self.active:
+            raise DataflowError('INVALID_CONTRACT', 'Shared actor occurrence is absent or acquired twice')
+        if self.base is not None:
+            original = self.base.services
+            if (original.work != services.work or original.assignment_epoch != services.assignment_epoch
+                    or original.assignment != services.assignment):
+                raise DataflowError('FENCED', 'Shared actor resource binding crossed its original work')
+            self.base.check_lifecycle()
+            if self.base._closed or self.base._stopping.is_set():
+                raise DataflowError('FENCED', 'Shared actor original owner has already exited')
         if self.base is None:
             self.base = AsyncInstance(self.owner, services, owner=self.owner, lifecycle=lifecycle)
-        self.active.add(occurrence)
         view = AsyncInstance(target, services, owner=self.owner, timeout=timeout, await_calls=await_calls)
         view._shared = self
         view._shared_occurrence = occurrence
         view._stopping = self.base._stopping
+        self.active.add(occurrence)
+        if retain is not None:
+            retain(view)
+        if resources is not None:
+            if self._resources is None:
+                self._resources = _SharedResources()
+                self.base.bind_resources(self._resources)
+            # The base and the occurrence's retained view both exist before
+            # any resource hook runs. A failed member cannot strand a resource
+            # or close another active occurrence's semantic owner.
+            self._resources.add(resources)
         return view
 
-    def release(self, occurrence):
+    def start(self):
+        if self.base._started:
+            if self._resources is not None:
+                self.base.resolve(self._resources.astart())
+            return
+        self.base.start()
+
+    def release(self, occurrence, *, deadline=None):
         self.active.discard(occurrence)
         if not self.active and self.base is not None:
-            self.base.close()
+            self.base.close(deadline=deadline)
 
     def restoring(self, occurrence, state):
         if occurrence in self.restored or not isinstance(state, Mapping):
@@ -45,16 +115,24 @@ class SharedActor:
         return occurrence == self.binding['state_owner']
 
 
-def shared_actors(specs, programs, assignment, *, graph=None):
+def shared_actors(specs, programs, assignment, *, graph=None, work=None):
     groups = {}
+    allowed = assignment.lease.partition_ids
+    current_partition = work.partition_id if work is not None else allowed[0] if len(allowed) == 1 else None
     for occ, spec in specs.items():
         binding = shared_binding(spec.configuration, occ)
         if binding is None:
             continue
-        if not set(binding['members']) <= set(specs) or len(assignment.lease.partition_ids) != 1:
+        if (not set(binding['members']) <= set(specs) or current_partition not in allowed
+                or work is not None and work.stage_id != assignment.lease.stage_id):
             raise DataflowError('INVALID_CONTRACT', 'Shared actor group is split between worker owners')
-        owner = actor_owner(programs[occ].value.target)
-        group = groups.setdefault(binding['owner'], SharedActor(binding, owner))
+        owner, auxiliary = operator_owner_facts(programs[occ].value)
+        if spec.configuration.get('shared_auxiliary_state', False) != auxiliary:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Shared auxiliary state differs from its trusted adapter')
+        group = groups.get(binding['owner'])
+        if group is None:
+            group = SharedActor(binding, owner, shared_operator_state(binding, programs))
+            groups[binding['owner']] = group
         if group.binding != binding or owner is None or group.owner is not owner:
             raise DataflowError('CORRUPT_ARTIFACT', 'Shared program lost its actual actor identity')
     for group in groups.values():

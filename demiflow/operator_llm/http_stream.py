@@ -10,7 +10,9 @@ from .errors import PromptStreamError
 
 
 class ChatCompletionStream:
-    def __init__(self, options):
+    def __init__(self, options, *, sampled=False, retain_call_output=False):
+        self.sampled = sampled
+        self.retain_call_output = retain_call_output
         self.max_bytes = options.get('max_response_bytes', 8 * 1024 * 1024)
         self.max_event = options.get('max_event_bytes', 1024 * 1024)
         self.max_events = options.get('max_stream_events', 100000)
@@ -27,14 +29,22 @@ class ChatCompletionStream:
         self.provider_error = None
         self.last_event = None
         self.last_chunk = None
-        self.metrics = dict(bytes_received=0, events_received=0, first_byte_s=None,
-                            first_event_s=None, first_content_s=None, max_body_gap_s=0.0)
+        self.metrics = dict(bytes_received=0, events_received=0)
+        if sampled:
+            self.begin_sample()
+
+    def begin_sample(self):
+        if self.metrics['bytes_received']:
+            raise PromptStreamError('SSE sampling must be selected before consuming the response')
+        self.sampled = True
+        self.metrics.update(first_byte_s=None, first_event_s=None,
+                            first_content_s=None, max_body_gap_s=0.0)
 
     def feed(self, chunk, elapsed):
         self.metrics['bytes_received'] += len(chunk)
         if self.metrics['bytes_received'] > self.max_bytes:
             raise PromptStreamError('Response exceeds max_response_bytes')
-        if chunk:
+        if chunk and self.sampled:
             if self.last_chunk is None:
                 self.metrics['first_byte_s'] = elapsed
             else:
@@ -80,11 +90,12 @@ class ChatCompletionStream:
             return  # comments / heartbeat
         raw = '\n'.join(self.data)
         self.data = []
-        self.last_event = raw
+        if self.retain_call_output:
+            self.last_event = raw
         self.metrics['events_received'] += 1
         if self.metrics['events_received'] > self.max_events:
             raise PromptStreamError('SSE response exceeds max_stream_events')
-        if self.metrics['first_event_s'] is None:
+        if self.sampled and self.metrics['first_event_s'] is None:
             self.metrics['first_event_s'] = elapsed
         if raw == '[DONE]':
             self.done = True
@@ -96,7 +107,8 @@ class ChatCompletionStream:
         if not isinstance(event, dict):
             raise PromptStreamError('SSE data must contain a JSON object')
         if 'error' in event:
-            self.provider_error = event
+            if self.retain_call_output:
+                self.provider_error = event
             raise PromptStreamError('Provider returned an error inside HTTP 200 SSE')
         for field in ('id', 'model', 'created', 'system_fingerprint'):
             if field in event:
@@ -106,7 +118,8 @@ class ChatCompletionStream:
         if event.get('usage') is not None:
             if not isinstance(event['usage'], dict):
                 raise PromptStreamError('Invalid SSE usage object')
-            self.usage = event['usage']  # cumulative snapshot; never sum chunks
+            if self.retain_call_output:
+                self.usage = event['usage']  # cumulative snapshot; never sum chunks
         choices = event.get('choices', [])
         if not isinstance(choices, list) or len(choices) > 1:
             raise PromptStreamError('Expected one streamed completion choice')
@@ -128,7 +141,7 @@ class ChatCompletionStream:
                     raise PromptStreamError('Content arrived after finish_reason')
                 if part:
                     target.append(part)
-                    if field == 'content' and self.metrics['first_content_s'] is None:
+                    if self.sampled and field == 'content' and self.metrics['first_content_s'] is None:
                         self.metrics['first_content_s'] = elapsed
             finish = choice.get('finish_reason')
             if finish is not None:
@@ -150,8 +163,13 @@ class ChatCompletionStream:
         return self.body()
 
     def snapshot(self):
-        return {'transport': 'sse', 'stream': dict(self.metrics), 'stream_complete': self.done and self.finish == 'stop',
-                'usage': self.usage or {}, 'partial_response': self.body(),
+        return {'transport': 'sse', 'stream': dict(self.metrics),
+                'stream_complete': self.done and self.finish == 'stop'}
+
+    def failure_details(self):
+        if not self.retain_call_output:
+            return {}
+        return {**({'usage': self.usage} if self.usage is not None else {}), 'partial_response': self.body(),
                 'pending_event': '\n'.join(self.data) + self.buffer,
                 'last_event': self.last_event,
                 **({'provider_error': self.provider_error} if self.provider_error is not None else {})}

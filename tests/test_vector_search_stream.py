@@ -10,7 +10,7 @@ import pytest
 from demiflow import data
 from demiflow.data.plan import VectorSearchOp
 from demiflow.errors import InvalidLanceRequest
-from demiflow.lance import search
+from demiflow.lance import search, LanceVectorSource
 from _row_capture import run_stream_rows as collect
 
 
@@ -31,7 +31,9 @@ def plan(uri, rows, **kwargs):
                     vector_column='embedding', columns=['id'], top_k=1,
                     metric='l2', concurrency=2, queue_depth=1)
     settings.update(kwargs)
-    return data.from_items(rows).search_vectors(**settings)
+    source = LanceVectorSource(**{key: settings.pop(key) for key in
+        ('uri', 'vector_column', 'columns', 'version', 'storage_options') if key in settings})
+    return data.from_items(rows).map_search_vectors(source, **settings)
 
 
 def test_lazy_native_node_preserves_queries_and_duplicates(table, monkeypatch):
@@ -39,8 +41,9 @@ def test_lazy_native_node_preserves_queries_and_duplicates(table, monkeypatch):
     opened = []
     native_open = search.open_lance_dataset
     def tracked(*args, **kwargs):
-        opened.append((args, kwargs))
-        return native_open(*args, **kwargs)
+        table = native_open(*args, **kwargs)
+        opened.append((args, kwargs, table.version))
+        return table
     monkeypatch.setattr(search, 'open_lance_dataset', tracked)
     closed = []
     native_close = search.VectorSearch.aclose
@@ -60,18 +63,19 @@ def test_lazy_native_node_preserves_queries_and_duplicates(table, monkeypatch):
     assert all(set(r['hits'][0]) == {'id', '_distance'} for r in rows)
     assert all(r['hits'][0]['_distance'] == 0 for r in rows)
     assert len(opened) == len(closed) == 1  # The action released its handle.
-    assert opened[0][1]['index_cache_size_bytes'] == 256 * 2**20
+    assert opened[0][1]['index_cache_size_bytes'] == 8 * 2**20
+    assert opened[0][1]['metadata_cache_size_bytes'] == 2 * 2**20
     collect(stream)
     assert len(opened) == len(closed) == 2  # Action-owned handle can be reopened safely.
-    assert stats.metrics['resources']['VectorSearch:0']['version'] == 1
-    assert stats.metrics['resources']['VectorSearch:0']['queries'] == 3
+    assert [entry[2] for entry in opened] == [1, 1]
+    assert len(rows) == 3  # Includes the duplicate query row.
 
 
 def test_static_and_per_row_filters_empty_hits_and_materialization(table):
     uri, _ = table
     rows = plan(uri, [dict(vector=[0., 1.], predicate="id = 'c'"),
                       dict(vector=[0., 1.], predicate="id = 'b'")],
-                filter="group = 'x'", filter_column='predicate').materialize().take_all()
+                filter="group = 'x'", filter_column='predicate').materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     by_filter = {r['predicate']: r['hits'] for r in rows}
     assert by_filter["id = 'c'"][0]['id'] == 'c'
     assert by_filter["id = 'b'"] == []
@@ -96,7 +100,7 @@ def test_head_pinned_for_action_and_explicit_version(table, tmp_path):
     assert pinned[0]['hits'][0]['id'] != 'new'
     head, _ = collect(plan(uri, inputs[:1]))
     assert head[0]['hits'][0]['id'] == 'new'
-    assert stats.metrics['resources']['VectorSearch:0']['version'] == 1
+    assert lance.dataset(uri).version == 2  # The head really moved during the first action.
 
 
 def test_empty_input_does_not_open_table(monkeypatch):
@@ -117,7 +121,7 @@ def test_invalid_queries_fail_instead_of_dropping_rows(table, vector):
     nonfinite = isinstance(vector, list) and any(isinstance(v, float) and not math.isfinite(v) for v in vector)
     with pytest.raises(RecoveryContractError if nonfinite else InvalidLanceRequest,
                        match='Nonfinite' if nonfinite else None):
-        stream.run_stream()
+        stream.run()
 
 
 @pytest.mark.parametrize('kwargs', [dict(columns=[]), dict(output='vector'),
@@ -142,14 +146,14 @@ def test_query_and_result_byte_admission(table, monkeypatch):
     with monkeypatch.context() as patch:  # Refused before table I/O.
         patch.setattr(search, 'open_lance_dataset', forbidden)
         with pytest.raises(InvalidLanceRequest, match='max_query_dimensions'):
-            stream.run_stream()
+            stream.run()
     lance.write_dataset(pa.Table.from_pylist([
         dict(id='wide', group='z', embedding=[1., 0.], text='x' * 20000)], schema=schema), uri, mode='overwrite')
     for options, message in [({'max_result_bytes': 1000}, 'max_result_bytes'),
                               ({'max_python_result_bytes': 2000}, 'max_python_result_bytes')]:
         stream = plan(uri, [dict(vector=[1., 0.])], columns=['id', 'text'], options=options)
         with pytest.raises(MemoryError, match=message):
-            stream.run_stream()
+            stream.run()
     with pytest.raises(MemoryError, match='top_k'):
         plan(uri, [], top_k=10000, options={'max_python_result_bytes': 1000})
 
@@ -203,7 +207,7 @@ def test_failure_drains_other_search_before_closing_handle(table, monkeypatch):
     monkeypatch.setattr(search.VectorSearch, '__call__', run)
     monkeypatch.setattr(search.VectorSearch, 'aclose', close)
     with pytest.raises(ValueError, match='broken query'):
-        plan(table[0], [dict(vector=[1., 0.], bad=True), dict(vector=[0., 1.], bad=False)]).run_stream()
+        plan(table[0], [dict(vector=[1., 0.], bad=True), dict(vector=[0., 1.], bad=False)]).run()
     assert closed == [True]
 
 
@@ -235,9 +239,9 @@ def test_concurrency_and_slow_consumer_backpressure(table, monkeypatch, tmp_path
         return row
     monkeypatch.setattr(search.VectorSearch, '__call__', run)
     stream = plan(table[0], [dict(vector=[1., 0.])] * 20)
-    stats = stream.map_async(consume, concurrency=1, queue_depth=1).run_stream()
+    stats = stream.map(consume, concurrency=1, queue_depth=1).run()
     assert 1 < peak <= 2 and active == 0
-    assert finished == consumed() == stats.emitted == 20
+    assert finished == consumed() == stats.committed_output_rows == 20
     assert max_ahead <= 4  # Two search workers, downstream queue and consumer.
 
 
@@ -292,11 +296,11 @@ def test_hnsw_refinement_stream_chain_matches_exact(hnsw_table, monkeypatch, ef)
     # Large refinement scope makes this a deterministic contract check, not
     # a performance recommendation: the expanded k covers the small corpus.
     options = dict(nprobes=2, refine_factor=16, ef=ef)
-    stream = (data.from_items(rows).map_async(upstream, concurrency=2, queue_depth=1)
-        .search_vectors(query='vector', output='hits', uri=uri, version=version,
-            vector_column='embedding', columns=['id'], top_k=20, metric='cosine',
+    stream = (data.from_items(rows).map(upstream, concurrency=2, queue_depth=1)
+        .map_search_vectors(LanceVectorSource(uri, 'embedding', ['id'], version),
+            query='vector', output='hits', top_k=20, metric='cosine',
             concurrency=2, queue_depth=1, options=options))
-    actual = stream.materialize().take_all()
+    actual = stream.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(actual) == len(rows) and len(opened) == 1
     for row in actual:
         assert row['vector'] == rows[row['qid']]['vector']

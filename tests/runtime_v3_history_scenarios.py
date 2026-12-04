@@ -45,7 +45,7 @@ def prompt_identities():
     for size in (1024, 1025, 1500):
         configured = text.replace("result: {type: string}", "result: {type: string, enum: "
             + json.dumps([str(index) for index in range(size)]) + "}")
-        dataset = data.from_items([{"item": "one"}]).map_prompt_async("enrich",
+        dataset = data.from_items([{"item": "one"}]).map_prompt("enrich",
             config=parse_prompt_pack(configured), inputs={"payload": "item"}, output="answer")
         native = operation_facts(dataset._plan.operations[-1])["native"]
         action = plan_identity("materialize", dataset._source, dataset._plan)

@@ -3,6 +3,7 @@ from email.utils import parsedate_to_datetime
 import ipaddress
 import logging
 from contextvars import ContextVar
+from contextlib import asynccontextmanager
 import ssl
 import time
 from urllib.parse import quote,unquote, urljoin, urlsplit
@@ -91,8 +92,9 @@ class Transfer:
         self.gates = {}
         self.url_policy = URLPolicy()
 
-    def open(self):
+    def open(self, *, request_route=None):
         p = self.policy
+        self.request_route = request_route
         # Invalid local CA paths/configuration fail before any request/receipt.
         _protect_transport_logs()
         if p.http.ca_file is None:self.tls=ssl.create_default_context()
@@ -111,7 +113,7 @@ class Transfer:
         for value in self.headers.values():
             if type(value) is not str or len(value.encode('utf8')) > 4096 or any(ord(c)<32 or ord(c)>126 for c in value):
                 raise ValueError('Invalid resolved header')
-        self.proxy = resolve(p.http.proxy)
+        self.proxy = resolve(p.http.proxy) if request_route is None else request_route.proxy
         if self.proxy is not None:
             try:
                 proxy = urlsplit(self.proxy)
@@ -190,13 +192,43 @@ class Transfer:
                 if not address.is_global:
                     raise ValueError('Private HTTP origin requires allow_private')
 
-    async def attempt(self, request, writer, budget, attempt):
+    @asynccontextmanager
+    async def _admission(self, url, route, deadline, authorize_cost):
+        gate = self._gate(url)
+        if route is None:
+            async with gate.enter():
+                await authorize_cost()
+                yield None
+            return
+        routing = self.request_route
+        control = routing.control
+        if control is None:
+            routing.access.check_active()
+            await authorize_cost()
+            async with gate.enter():
+                routing.access.check_active()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Request admission deadline expired')
+                yield None
+            return
+        await control.wait_ready(routing.access, route, deadline)
+        await authorize_cost()
+        while True:
+            async with gate.enter():
+                permit = control.try_start(routing.access, route, deadline)
+                if permit is not None:
+                    yield permit
+                    return
+            await control.wait_ready(routing.access, route, deadline)
+
+    async def attempt(self, request, writer, budget, attempt, *, require_proven_drain=False, deadline=None):
         p = self.policy
         url, base_headers = self._url(request)
         initial_origin = origin(url)
         quantum = wire_quantum(writer.maximum,p.redirects)
         grant_no = granted = used = requests = 0
         partial = 0
+        drained = True
         async def grant(extra, request_count):
             nonlocal grant_no,granted,requests
             amount = granted
@@ -224,9 +256,39 @@ class Transfer:
                 req.headers.pop('cookie',None)
                 if hop_origin == initial_origin and 'cookie' in headers:
                     req.headers['cookie'] = headers['cookie']
-                async with self._gate(url).enter():
-                    await grant(0,requests+1)
-                    response = await self.client.send(req,stream=True,follow_redirects=False)
+                route = self.request_route.for_request(req) if self.request_route is not None else None
+                def authorize_cost():
+                    return grant(0,requests+1)
+
+                # A TLS rejection has no Response to close. Retain only this
+                # request's actual newly opened stream, so a certificate failure
+                # can prove its close without closing other concurrent requests.
+                opened_stream = None
+                tls_failed = application_started = False
+                async def trace(name, info):
+                    nonlocal opened_stream, tls_failed, application_started
+                    if name == 'connection.connect_tcp.complete':
+                        opened_stream = info['return_value']
+                    elif name == 'connection.start_tls.failed':
+                        tls_failed = True
+                    elif name.endswith('.send_request_headers.started'):
+                        application_started = True
+                req.extensions['trace'] = trace
+                async with self._admission(url, route, deadline, authorize_cost) as permit:
+                    drained = False
+                    try:
+                        response = await self.client.send(req,stream=True,follow_redirects=False)
+                    except httpx.ConnectError as exc:
+                        if (peer_certificate_error(exc) and tls_failed and opened_stream is not None
+                                and not application_started):
+                            # The failure's original stream, not Future/exception
+                            # completion, is the physical exit proof. Failed close
+                            # keeps the original unknown usage and sender permit.
+                            await opened_stream.aclose()
+                            drained = True
+                            if permit is not None:
+                                self.request_route.control.local_closed(permit)
+                        raise
                     self.client.cookies.clear()
                     try:
                         status = response.status_code
@@ -314,6 +376,9 @@ class Transfer:
                             pinned=bool(request.get('expected_sha256') or version.get('kind') in {'http_etag','cos_version_id'}))
                     finally:
                         await response.aclose()
+                        drained = True
+                        if permit is not None:
+                            self.request_route.control.local_closed(permit)
         except httpx.ConnectError as exc:
             if peer_certificate_error(exc):
                 raise Outcome('tls_peer_rejected',partial=partial) from None
@@ -322,5 +387,10 @@ class Transfer:
             raise Outcome('transport_interrupted',retryable=True,partial=partial) from None
         finally:
             # Response close and blocking writer jobs have drained before refund.
-            try:await self.io.run(budget.finish_attempt,attempt,used)
-            finally:_RAW_HTTP_LOGS.reset(log_token)
+            try:
+                if require_proven_drain and not drained:
+                    from demiflow.execution.contracts.dataflow_errors import DataflowError
+                    raise DataflowError('UNKNOWN_EFFECT', 'Transfer has no confirmed transport drain')
+                await self.io.run(budget.finish_attempt,attempt,used)
+            finally:
+                _RAW_HTTP_LOGS.reset(log_token)

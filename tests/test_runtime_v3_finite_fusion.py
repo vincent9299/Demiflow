@@ -18,7 +18,7 @@ HOSTS = (HostDescriptor(host_id='local', provider='local', runtime_revision='tes
 
 def compiled(*, asynchronous=False):
     ds = data.from_items([{'k': 1}]).join(data.from_items([{'k': 1, 'v': b'wide'}]), on='k')
-    ds = ds.map_async(lambda row: row, concurrency=1) if asynchronous else ds.map(lambda row: row)
+    ds = ds.map(lambda row: row, concurrency=1) if asynchronous else ds.map(lambda row: row)
     action = RunAction(_CompileContext(), 'finite-fusion', {})
     request = ActionRequest(kind='take_all', source=ds._source, plan=ds._plan,
         arguments={}, sink=None, programs=(), provider='local', action=action)

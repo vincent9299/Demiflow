@@ -1,4 +1,5 @@
 """One explicitly allowed real local GPU, native Dataset/cache/cancel paths."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import os
 from pathlib import Path
@@ -19,10 +20,11 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 @pytest.fixture
 def gpu_service(tmp_path, monkeypatch, request):
-    if os.environ.get('DEMIFLOW_PHYSICAL_GPU') != '1':
-        pytest.skip('explicit real-GPU execution opt-in required')
+    from test_runtime_v3_physical_gpu import _idle_physical_gpu
+    selected, _ = _idle_physical_gpu()
     physical = _physical_devices()
     expected = os.environ['DEMIFLOW_MANAGED_TEST_GPU_UUID']
+    assert expected == selected['uuid']
     index = next(i for i, row in enumerate(physical) if row['uuid'] == expected)
     device = physical[index]
     inventory = tmp_path / 'inventory.json'
@@ -95,12 +97,12 @@ def test_real_managed_gpu_uses_original_uuid_grant_and_releases_tree(tmp_path, g
             fixture['events'].with_suffix('.release').touch()
 
     def execute():
-        with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(
                 workers=4, memory_bytes=4*1024**3, native_resources={'max_rss_bytes': 2*1024**3}):
             ds = dataset(fixture, tmp_path, cached=mode == 'normal')
             thread = threading.Thread(target=observe, args=(run.ref,)); thread.start()
             try:
-                result = ds.take_all()
+                result = ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
             finally:
                 stopped.set()
                 thread.join(42)
@@ -116,9 +118,9 @@ def test_real_managed_gpu_uses_original_uuid_grant_and_releases_tree(tmp_path, g
     released = _released(fixture)
     if mode == 'normal':
         fixture['script'].unlink()
-        with RunContext.start(tmp_path / 'replay', limits=limits), data.local_execution(
+        with RunContext.start(tmp_path / 'replay', limits=limits), _local_execution(
                 workers=4, memory_bytes=4*1024**3, native_resources={'max_rss_bytes': 2*1024**3}):
-            assert dataset(fixture, tmp_path).take_all()[0]['call']['reused']
+            assert dataset(fixture, tmp_path).take_all(max_rows=1_000_000, max_bytes=1024**3)[0]['call']['reused']
         assert sum(r['event'] == 'start' for r in events(fixture)) == 1
         _released(fixture)
     assert not list((tmp_path / 'port-locks').glob('gpu_*.lock'))
@@ -131,7 +133,7 @@ def test_gpu_service_requires_explicit_model_rss_before_launch(tmp_path, monkeyp
     fixture = managed_fixture(tmp_path, monkeypatch, request=request)
     fixture['service'].gpus = (0,)
     with pytest.raises(DataflowError, match='explicit native_resources.max_rss_bytes'):
-        dataset(fixture, tmp_path).take_all()
+        dataset(fixture, tmp_path).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert events(fixture) == []
 
 
@@ -145,9 +147,9 @@ def test_gpu_service_rejects_ambiguous_or_undeployed_devices_before_launch(tmp_p
         monkeypatch.setenv('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
     with pytest.raises(DataflowError, match='PCI_BUS_ID' if missing == 'device_order' else 'explicit deployment inventory'):
         with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 4*1024**3,
-                'max_rss_bytes': 2*1024**3}), data.local_execution(
+                'max_rss_bytes': 2*1024**3}), _local_execution(
                 memory_bytes=4*1024**3, native_resources={'max_rss_bytes': 2*1024**3}):
-            dataset(fixture, tmp_path).take_all()
+            dataset(fixture, tmp_path).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert events(fixture) == []
 
 
@@ -162,9 +164,15 @@ def test_gpu_service_profile_does_not_expand_run_or_admit_ray_indices():
     policy = SimpleNamespace(provider='local', worker_mode=None, native_limits={'max_rss_bytes': 512*1024**2})
     with pytest.raises(DataflowError, match='original run envelope'):
         service_profile(kernel, policy=policy, bounds=bounds)
+    # 04 derives only the per-instance profile; the legacy numeric slots stay
+    # Local-process only through the sealed device binding (06).
+    policy.native_limits = {'max_rss_bytes': 128*1024**2}
     policy.provider = 'ray_core'
+    assert service_profile(kernel, policy=policy, bounds=bounds).requests['memory_bytes'] == 128*1024**2
+    from demiflow.execution.seal.plan import service_constants
+    graph = SimpleNamespace(nodes=(SimpleNamespace(occurrence_id='o', kernel=kernel),))
     with pytest.raises(DataflowError, match='Local process host'):
-        service_profile(kernel, policy=policy, bounds=bounds)
+        service_constants(graph, policy=policy)
 
 
 @pytest.mark.parametrize('gpu_service', ['overrss'], indirect=True)
@@ -172,9 +180,9 @@ def test_real_gpu_service_tree_rss_exhaustion_stops_and_releases_original_grant(
     fixture = gpu_service
     with pytest.raises(Exception):
         with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 4*1024**3,
-                'max_rss_bytes': 1024**3, 'timeout_s': 60}), data.local_execution(
+                'max_rss_bytes': 1024**3, 'timeout_s': 60}), _local_execution(
                 workers=4, memory_bytes=4*1024**3, native_resources={'max_rss_bytes': 1024**3}):
-            dataset(fixture, tmp_path, cached=False).take_all()
+            dataset(fixture, tmp_path, cached=False).take_all(max_rows=1_000_000, max_bytes=1024**3)
     log = fixture['service'].log_path.read_text()
     assert 'worker/service tree exceeds its original max_rss_bytes grant' in log
     _released(fixture)

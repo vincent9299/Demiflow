@@ -14,7 +14,7 @@ from demiflow.forge.platform import discover_catalog
 
 @pytest.fixture(scope="module")
 def catalog():
-    value = discover_catalog(["demiflow.data"])
+    value = discover_catalog(["demiflow.data", "demiflow.lance"])
     assert value["inspection_complete"], value["diagnostics"]
     return value
 
@@ -23,7 +23,8 @@ def catalog():
 def composition(tmp_path, catalog):
     for directory in ("flows", "operators"):
         (tmp_path / directory).mkdir()
-    doc = Path(__file__).parents[1] / "tests/fixtures/forge-stage2-contract-design-20261102.md"
+    # Current test input; its header records how it differs from the historical stage-2 document.
+    doc = Path(__file__).parents[1] / "tests/fixtures/forge-current-contract-composition.md"
     blocks = re.findall(r"```python\n(.*?)\n```", doc.read_text(), re.S)
     op = tmp_path / "operators/question_rules.py"
     op.write_text(blocks[0] + "\n")
@@ -64,7 +65,19 @@ def test_complete_example_and_variants(composition):
     root, flow, op, tables, args, inspect = composition
     a, b = inspect(), inspect("select_b")
     assert a["status"] == b["status"] == "checked", (a["diagnostics"], b["diagnostics"])
-    assert len(a["nodes"]) == 7 and len(a["edges"]) == 6
+    # The six original nodes and five edges, then the passive target declaration, the write barrier and run.
+    assert [n["kind"] for n in a["nodes"]] == [
+        "read_table", "map", "read_table", "join", "map", "filter",
+        "declare_lance_write_spec", "write", "run",
+    ]
+    index = {n["id"]: i for i, n in enumerate(a["nodes"])}
+    assert sorted((index[e["from"]], index[e["to"]], e["port"]) for e in a["edges"]) == [
+        (0, 1, 0), (1, 3, 0), (2, 3, 1), (3, 4, 0), (4, 5, 0), (5, 7, 0), (7, 8, 0),
+    ]
+    write, run = a["nodes"][7], a["nodes"][8]
+    assert write["effects"] == ["write_table"] and write["result"] == "dataset"
+    assert write["parameters"]["mode"] == "create"
+    assert a["actions"] == [run["id"]]
     assert a["digest"] != b["digest"]
     assert [
         n["parameters"]["fn_kwargs"]["minimum"]
@@ -78,15 +91,16 @@ def test_complete_example_and_variants(composition):
 
 
 @pytest.mark.parametrize('tail,category', [
-    ('.run_stream()', 'unsupported'),
+    ('.run_stream()', 'unknown'),  # Retired entry: no longer a public API.
     ('.unknown_transform()', 'unknown'),
     ('.repartition(2)', 'invalid'),  # Supported transform still needs a terminal action.
     ('.limit(-1)', 'invalid'),
-    (".write_lance(target['uri'], mode='append', return_receipt=True)", 'denied'),
+    (".write(LanceWriteSpec(target['uri'], mode='append'), mode='append').run()", 'denied'),
 ])
 def test_capability_diagnostic_categories(composition, tail, category):
     root, flow, op, tables, args, inspect_flow = composition
-    flow.write_text("from demiflow import data\ndef select_a(*, candidates, scores, target):\n"
+    flow.write_text("from demiflow import data\nfrom demiflow.lance import LanceWriteSpec\n"
+                    "def select_a(*, candidates, scores, target):\n"
                     "    return data.read_lance(candidates['uri'], version=candidates['version'])" + tail + "\n")
     report = inspect_flow()
     assert report['diagnostics'][0]['category'] == category, report['diagnostics']
@@ -103,8 +117,8 @@ def test_capability_diagnostic_categories(composition, tail, category):
         ),
         ('version=candidates["version"]', "version=None", "FL-05"),
         ('how="inner"', 'how="left"', "FL-06"),
-        ("return_receipt=True", "return_receipt=False", "FL-09"),
-        ('mode="create",', "", "FL-09"),
+        ('LanceWriteSpec(target["uri"], mode="create")', 'target["uri"]', "FL-09"),
+        ('mode="create",', "", "FL-03"),
         (
             'output="normalized_question"',
             'output="normalized_question", outputs={"x": "y"}',
@@ -116,8 +130,8 @@ def test_capability_diagnostic_categories(composition, tail, category):
             "FL-06",
         ),
         (
-            "return selected.write_lance(",
-            "return selected\n    selected.write_lance(",
+            "return selected.write(",
+            "return selected\n    selected.write(",
             "FL-04",
         ),
         (
@@ -313,12 +327,12 @@ def simple_flow(
     ).inspect("flows/simple.py:run", arguments or {})
 
 
-def test_native_range_filter_count_declares_integer_ids_and_scalar_result(tmp_path, catalog):
+def test_native_range_filter_count_declares_a_dataset_consumed_by_summary(tmp_path, catalog):
     source = """from demiflow import data
 from operators.rules import is_even
 
 def run():
-    return data.range(10).filter(is_even).count()
+    return data.range(10).filter(is_even).count().take_all(max_rows=1, max_bytes=65536)
 """
     predicate = """from typing import TypedDict
 class Row(TypedDict):
@@ -328,8 +342,10 @@ def is_even(row: Row) -> bool:
 """
     report = simple_flow(tmp_path, catalog, source, predicate)
     assert report['status'] == 'checked', report['diagnostics']
-    assert [node['kind'] for node in report['nodes']] == ['range', 'filter', 'count']
+    assert [node['kind'] for node in report['nodes']] == ['range', 'filter', 'count', 'take_all']
     assert report['nodes'][0]['fields']['id'] == field(scalar('int'))
+    assert report['nodes'][-2]['fields'] == {'count': field(scalar('int'))}
+    assert report['nodes'][-2]['result'] == 'dataset'
     assert report['nodes'][-1]['result'] == 'value'
     assert report['coverage']['execution'] == 'not_run'
 
@@ -366,12 +382,12 @@ def is_even(row: Row) -> bool:
             "checked",
             None,
         ),
-        ("op", "async def op(x: int) -> int:\n    return x\n", "invalid", "OP-02"),
+        ("op", "async def op(x: int) -> int:\n    return x\n", "checked", None),
         (
             "op",
             "class op:\n    def __call__(self, x: int) -> int:\n        return x\n    async def aclose(self) -> None:\n        pass\n",
-            "invalid",
-            "OP-07",
+            "checked",
+            None,
         ),
         (
             "op",
@@ -412,7 +428,7 @@ def is_even(row: Row) -> bool:
     ],
 )
 def test_operator_subset(tmp_path, catalog, expression, operator, status, rule):
-    flow = f'from demiflow import data\nfrom operators.rules import op\ndef run():\n    source = data.read_lance("/fixture/source.lance", version=1)\n    result = source.map({expression}, inputs={{"x":"x"}}, output="value")\n    return result.write_lance("/fixture/out.lance", mode="create", return_receipt=True)\n'
+    flow = f'from demiflow import data\nfrom demiflow.lance import LanceWriteSpec\nfrom operators.rules import op\ndef run():\n    source = data.read_lance("/fixture/source.lance", version=1)\n    result = source.map({expression}, inputs={{"x":"x"}}, output="value")\n    return result.write(LanceWriteSpec("/fixture/out.lance", mode="create"), mode="create").run()\n'
     result = simple_flow(tmp_path, catalog, flow, operator)
     assert result["status"] == status, result["diagnostics"]
     if rule:
@@ -437,7 +453,7 @@ def test_borrowed_mutation_cannot_hide_in_containers(tmp_path, catalog, mutation
         "x": field(scalar("int")),
         "items": field({**scalar("list"), "item": scalar("int")}),
     }
-    flow = 'from demiflow import data\nfrom operators.rules import op\ndef run():\n    result = data.read_lance("/fixture/source.lance", version=1).filter(op)\n    return result.write_lance("/fixture/out.lance",mode="create",return_receipt=True)\n'
+    flow = 'from demiflow import data\nfrom demiflow.lance import LanceWriteSpec\nfrom operators.rules import op\ndef run():\n    result = data.read_lance("/fixture/source.lance", version=1).filter(op)\n    return result.write(LanceWriteSpec("/fixture/out.lance", mode="create"), mode="create").run()\n'
     result = simple_flow(tmp_path, catalog, flow, operator, fields=fields)
     assert (
         result["status"] == "invalid" and result["diagnostics"][0]["rule"] == "OP-07"
@@ -446,6 +462,7 @@ def test_borrowed_mutation_cannot_hide_in_containers(tmp_path, catalog, mutation
 
 def test_config_branches_expansion_aliases_and_independent_actions(tmp_path, catalog):
     code = """from demiflow import data as native
+from demiflow.lance import LanceWriteSpec
 from operators.rules import op as fn
 
 def _part(source):
@@ -459,7 +476,7 @@ def run(*, enabled, targets):
         source = _part(source)
     for target in targets:
         result = _part(source)
-        result.write_lance(target, mode="create", return_receipt=True)
+        result.write(LanceWriteSpec(target, mode="create"), mode="create").run()
 """
     result = simple_flow(
         tmp_path,
@@ -473,11 +490,19 @@ def run(*, enabled, targets):
         targets=["/fixture/a.lance", "/fixture/b.lance"],
     )
     assert result["status"] == "checked", result["diagnostics"]
-    assert (
-        len(result["nodes"]) == 6
-        and len(result["edges"]) == 5
-        and len(set(n["id"] for n in result["nodes"])) == 6
-    )
+    # read, the configured branch map, then one independent map -> target declaration -> write -> run per target.
+    assert [n["kind"] for n in result["nodes"]] == [
+        "read_table", "map",
+        "map", "declare_lance_write_spec", "write", "run",
+        "map", "declare_lance_write_spec", "write", "run",
+    ]
+    assert len(set(n["id"] for n in result["nodes"])) == 10
+    index = {n["id"]: i for i, n in enumerate(result["nodes"])}
+    assert sorted((index[e["from"]], index[e["to"]]) for e in result["edges"]) == [
+        (0, 1), (1, 2), (1, 6), (2, 4), (4, 5), (6, 8), (8, 9),
+    ]
+    assert [index[a] for a in result["actions"]] == [5, 9]
+    assert [result["nodes"][i]["effects"] for i in (4, 8)] == [["write_table"], ["write_table"]]
     repeated = simple_flow(
         tmp_path,
         catalog,
@@ -593,11 +618,12 @@ class op:
         pass
 """
     flow = """from demiflow import data
+from demiflow.lance import LanceWriteSpec
 from operators.rules import op
 def run():
     source = data.read_lance("/fixture/source.lance",version=1)
     result = source.map(op,inputs={"x":"x"},output="value",concurrency=1,queue_depth=1,callable_scope="worker",catch=(ValueError,)).materialize()
-    return result.write_lance("/fixture/out.lance",mode="create",return_receipt=True)
+    return result.write(LanceWriteSpec("/fixture/out.lance", mode="create"), mode="create").run()
 """
     good = simple_flow(tmp_path, catalog, flow, operator)
     assert good["status"] == "checked", good["diagnostics"]
@@ -659,22 +685,27 @@ def test_module_function_alias_preserves_definition(composition):
 
 def test_async_shape_and_checkpoint_effect_are_explicit(tmp_path, catalog):
     operator = 'from typing import TypedDict\nclass Row(TypedDict):\n    x: int\nasync def op(row: Row) -> Row:\n    return {"x": row["x"]}\n'
-    flow = 'from demiflow import data\nfrom operators.rules import op\ndef run():\n    result = data.read_lance("/fixture/source.lance",version=1).map_async(op).materialize()\n    return result.write_lance("/fixture/out.lance",mode="create",return_receipt=True)\n'
+    flow = 'from demiflow import data\nfrom demiflow.lance import LanceWriteSpec\nfrom operators.rules import op\ndef run():\n    result = data.read_lance("/fixture/source.lance",version=1).map(op).materialize()\n    return result.write(LanceWriteSpec("/fixture/out.lance", mode="create"), mode="create").run()\n'
     good = simple_flow(tmp_path, catalog, flow, operator)
     assert good["status"] == "checked", good["diagnostics"]
     bad = simple_flow(
         tmp_path,
         catalog,
-        flow.replace("map_async(op)", 'map_async(op,checkpoint={"path":"hidden"})'),
+        flow.replace(".map(op)", '.map(op,checkpoint={"path":"hidden"})'),
         operator,
     )
-    assert bad["status"] == "incomplete" and bad["diagnostics"][0]["rule"] == "FL-07"
+    assert bad["status"] == "invalid" and bad["diagnostics"][0]["rule"] == "FL-03", bad["diagnostics"]
+    assert "checkpoint" in bad["diagnostics"][0]["detail"]
 
 
 def test_output_cannot_be_silently_relocated(composition):
     root,_,_,_,_,inspect=composition
+    assert inspect()['status']=='checked'
     directory=root/'_demiflow';directory.mkdir()
     (directory/'lance_locations.json').write_text(json.dumps({'version':1,'tables':{'selected.lance':'other.lance'}}))
     result=inspect()
     assert result['status']=='invalid' and result['diagnostics'][0]['rule']=='FL-09',result
+    assert result['diagnostics'][0]['category']=='denied'
+    assert result['diagnostics'][0]['detail'].startswith('Output resolves away from its declared location')
     assert 'physical target' in result['diagnostics'][0]['detail']
+    assert not (root/'selected.lance').exists() and not (root/'other.lance').exists()

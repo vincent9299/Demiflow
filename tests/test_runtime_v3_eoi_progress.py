@@ -33,11 +33,11 @@ def test_eoi_keeps_polling_a_downstream_timer_while_upstream_waits(tmp_path, bat
         return group
     ds = data.from_items([{'key': 'a', 'id': 1}, {'key': 'b', 'id': 2}, {'key': 'a', 'id': 3}])
     if batch:
-        ds = ds.batch_map(upstream, max_batch=2, concurrency=2, queue_depth=1)
+        ds = ds.map_batches(upstream, batch_size=2, concurrency=2, queue_depth=1, batch_format='rows')
     else:
-        ds = ds.map_async(upstream, concurrency=3, queue_depth=1)
-    ds.group_batches('key', max_rows=4, flush_interval=.5, chunk_bytes=4096, buffer_bytes=8192).map_async(
-        downstream, concurrency=1, queue_depth=1).run_stream()
+        ds = ds.map(upstream, concurrency=3, queue_depth=1)
+    ds.group_batches('key', max_rows=4, flush_interval=.5, chunk_bytes=4096, buffer_bytes=8192).map(
+        downstream, concurrency=1, queue_depth=1).run()
     observed = events(observed)
     assert sorted(event['id'] for event in observed if event['event'] == 'result') == [1, 2, 3]
     assert sorted(event['ids'] for event in observed if event['event'] == 'invoke') == (
@@ -48,13 +48,14 @@ CHILD = r'''
 import json,os,sys
 from pathlib import Path
 from demiflow import data
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.embeddings import EmbeddingModel
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.contracts.recovery_contract import RunRef
 from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
 from demiflow.execution.contracts import state_codec
-root=Path(sys.argv[1]);mode=sys.argv[2];url=sys.argv[3]
+root=Path(sys.argv[1]);mode=sys.argv[2];url=sys.argv[3];maximum=int(sys.argv[4])
 if mode=='crash':
  original=DataflowCheckpointCoordinator.commit
  def commit(coordinator,*args,**kwargs):
@@ -66,7 +67,7 @@ if mode=='crash':
     if ref.media_type=='application/x-demiflow-kernel-image-v3':
      state=state_codec.loads(raw,max_bytes=coordinator._physical.bounds.max_state_bytes)
      if state.get('kind')=='embedding':states.append(state)
-    elif b'demiflow.worker-frontier.v3' in raw:
+    elif b'demiflow.worker-frontier.' in raw:
      frontier=json.loads(raw)
    for state in states:
     if not state.get('inflight_calls') or not frontier or not frontier.get('finished_ports'):continue
@@ -77,21 +78,21 @@ if mode=='crash':
         'batch_ordinal':state['batch_ordinal']}))
   return image
  DataflowCheckpointCoordinator.commit=commit
- from demiflow.execution.journal.prompt import RunPromptJournal
- response=RunPromptJournal.response
- def confirmed(journal,*args,**kwargs):
-  result=response(journal,*args,**kwargs)
+ from demiflow.embeddings.runtime import EmbeddingActor
+ response=EmbeddingActor._exchange
+ async def confirmed(actor,*args,**kwargs):
+  result=await response(actor,*args,**kwargs)
   assert (root/'cut.json').exists(),'native response preceded pending EOF cut'
   os._exit(77)
- RunPromptJournal.response=confirmed
+ EmbeddingActor._exchange=confirmed
 p=root/'run'
 prior=RunJournal(p).recovery_identity() if p.exists() else None
 ctx=RunContext.resume(RunRef(str(p),prior['run_id'])) if prior else RunContext.start(p,
- limits={'timeout_s':45,'checkpoint_rows':64,'checkpoint_interval_ms':100,'max_requests':1})
-with ctx as run,data.local_execution(workers=4):
+ limits={'timeout_s':45,'checkpoint_rows':64,'checkpoint_interval_ms':100,'max_requests':maximum})
+with ctx as run,_local_execution(workers=4,worker_mode='thread'):
  rows=data.from_items([{'text':'one'}]).map_embeddings(
    model=EmbeddingModel('fixture','v1',3,url+'/v1'),inputs={'text':'text'},
-   batch_size=8,concurrency=2,max_requests=1).take_all()
+   batch_size=8,concurrency=2,max_requests=maximum).take_all(max_rows=128, max_bytes=65536)
  with run.journal._connection() as db:
   requests=db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0]
  (root/'result.json').write_text(json.dumps({'rows':rows,'attempt':run.attempt,'requests':requests,
@@ -99,7 +100,8 @@ with ctx as run,data.local_execution(workers=4):
 '''
 
 
-def test_final_native_batch_eoi_cut_survives_crash_without_second_request(tmp_path):
+@pytest.mark.parametrize('maximum', [1, 3])
+def test_pending_native_batch_recompute_uses_original_cumulative_budget(tmp_path, maximum):
     calls = []
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -127,7 +129,7 @@ def test_final_native_batch_eoi_cut_survives_crash_without_second_request(tmp_pa
     env = dict(os.environ,PYTHONPATH=str(tree)+':'+str(tree/'tests'),PYTHONDONTWRITEBYTECODE='1')
     def child(mode):
         return subprocess.run([sys.executable,'-B',str(script),str(tmp_path),mode,
-            'http://127.0.0.1:'+str(server.server_port)],cwd=tree,env=env,
+            'http://127.0.0.1:'+str(server.server_port),str(maximum)],cwd=tree,env=env,
             capture_output=True,text=True,timeout=65)
     try:
         first = child('crash')
@@ -135,12 +137,20 @@ def test_final_native_batch_eoi_cut_survives_crash_without_second_request(tmp_pa
         cut = json.loads((tmp_path/'cut.json').read_text())
         assert cut['finished_ports'] and cut['inputs'] and cut['batch_ordinal']==1
         second = child('resume')
-        assert second.returncode == 0, second.stdout+second.stderr
-        result = json.loads((tmp_path/'result.json').read_text())
-        assert result['attempt']==2 and result['requests']==1
-        assert result['rows']==[{'text':'one','embedding':[1.,0.,0.]}]
-        assert any(c['id']==cut['commit_id'] and c['status']=='acked' for c in result['commits'])
-        assert len(calls)==1 and calls[0]['input']==['one']
+        from demiflow.execution.journal.run_journal import RunJournal
+        journal = RunJournal(tmp_path/'run')
+        assert journal.execution_commit(cut['commit_id'])['status'] == 'acked'
+        if maximum == 1:
+            assert second.returncode != 0 and 'budget exhausted' in second.stderr
+            assert not (tmp_path/'result.json').exists()
+            assert journal.budget_consumed('requests') == len(calls) == 1
+        else:
+            assert second.returncode == 0, second.stdout+second.stderr
+            result = json.loads((tmp_path/'result.json').read_text())
+            assert result['attempt']==2 and result['requests']==2
+            assert result['rows']==[{'text':'one','embedding':[1.,0.,0.]}]
+            assert journal.budget_consumed('requests') == len(calls) == 2
+        assert all(call['input']==['one'] for call in calls)
     finally:
         server.shutdown(); server.server_close(); server_thread.join(timeout=5)
         assert not server_thread.is_alive()

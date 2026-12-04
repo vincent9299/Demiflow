@@ -1,4 +1,5 @@
 """Native run protocol: actual process death, durable effects and fenced owners."""
+from _publication_consumer_fixtures import protocol_action
 import json
 import os
 from pathlib import Path
@@ -43,7 +44,7 @@ def protocol_worker(root, window=None):
                 os._exit(37)
         protocol.fault_point = interrupt
     with scope as run:
-        with run.action(dict(kind="fixture", source={"fixed": 1})) as action:
+        with protocol_action(run) as action:
             sinks = {key: BlockSink(action, key) for key in ("left", "right")}
             coordinator = CommitCoordinator(action)
             ack = lambda position, context: acknowledge(root, position, context)
@@ -152,7 +153,7 @@ def test_state_is_durable_before_any_sink_publication(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="prepared"):
         with RunContext.start(tmp_path / "run") as run:
             reference = run.ref
-            with run.action({"source": "fixed"}) as action:
+            with protocol_action(run) as action:
                 sink = BlockSink(action)
                 sink.append({"x": 1})
                 def fail(name, _):
@@ -166,7 +167,7 @@ def test_state_is_durable_before_any_sink_publication(tmp_path, monkeypatch):
     (tmp_path / "run" / state["path"]).write_bytes(b"corrupt")
     monkeypatch.setattr(protocol, "fault_point", lambda *_: None)
     with pytest.raises(RecoveryContractError, match="unconfirmed"), RunContext.resume(reference) as run:
-        with run.action({"source": "fixed"}) as action:
+        with protocol_action(run) as action:
             sink = BlockSink(action)
             with pytest.raises(RecoveryContractError, match="State artifact"):
                 CommitCoordinator(action).recover({"output": sink})
@@ -175,7 +176,7 @@ def test_state_is_durable_before_any_sink_publication(tmp_path, monkeypatch):
 
 def test_empty_outputs_still_confirm_input_occurrences(tmp_path):
     with RunContext.start(tmp_path / "run") as run:
-        with run.action({"source": "fixed"}) as action:
+        with protocol_action(run) as action:
             sink = BlockSink(action)
             fact = CommitCoordinator(action).commit(1, outputs={"output": (sink, None)},
                 position=SourcePosition("source", 4))
@@ -186,7 +187,7 @@ def test_empty_outputs_still_confirm_input_occurrences(tmp_path):
 
 def test_oversized_state_does_not_publish_or_advance(tmp_path):
     with pytest.raises(RecoveryContractError, match="unconfirmed"), RunContext.start(tmp_path / "run", limits={"max_state_bytes": 16}) as run:
-        with run.action({"source": "fixed"}) as action:
+        with protocol_action(run) as action:
             sink = BlockSink(action)
             with pytest.raises(RecoveryContractError, match="byte budget"):
                 CommitCoordinator(action).commit(1, outputs={"output": (sink, None)},
@@ -210,7 +211,7 @@ def test_orphan_cleanup_preserves_prepared_and_foreign_files(tmp_path, monkeypat
             orphan = run.directory / 'scratch' / 'owned'
             run.allocate_artifact(orphan)
             orphan.write_bytes(b'unpublished')
-            with run.action({'kind': 'fixture', 'source': {'fixed': 1}}) as action:
+            with protocol_action(run) as action:
                 sink = BlockSink(action)
                 sink.append({'id': 1})
                 CommitCoordinator(action).commit(1, outputs={'output': (sink, None)},
@@ -220,7 +221,7 @@ def test_orphan_cleanup_preserves_prepared_and_foreign_files(tmp_path, monkeypat
     assert list((tmp_path / 'run/materializations').rglob('*.pkl'))
     monkeypatch.setattr(protocol, 'fault_point', lambda *args: None)
     with RunContext.resume(reference) as run:
-        with run.action({'kind': 'fixture', 'source': {'fixed': 1}}) as action:
+        with protocol_action(run) as action:
             facts = CommitCoordinator(action).recover({'output': BlockSink(action)})
             assert facts[0]['status'] == 'acked'
             action.complete({'rows': 1})
@@ -247,7 +248,7 @@ def test_lost_owner_cannot_mark_run_successful(tmp_path):
 
 def test_lineage_and_position_cannot_regress(tmp_path):
     with RunContext.start(tmp_path / 'run') as run:
-        with run.action({'kind': 'fixture'}) as action:
+        with protocol_action(run) as action:
             sink = BlockSink(action)
             CommitCoordinator(action).commit(1, outputs={'output': (sink, [])},
                                             position=SourcePosition('fixed', 2))
@@ -291,7 +292,7 @@ def test_cancel_after_prepare_prevents_publication(tmp_path, monkeypatch):
     monkeypatch.setattr(protocol, 'fault_point', stop)
     with pytest.raises(RecoveryContractError, match='cancellation'):
         with RunContext.start(tmp_path / 'run') as run:
-            with run.action({'kind': 'fixture'}) as action:
+            with protocol_action(run) as action:
                 CommitCoordinator(action).commit(1, outputs={'output': (BlockSink(action), [{'id': 1}])},
                     position=SourcePosition('fixed', 1))
     fact = RunJournal(tmp_path / 'run').execution_commits('action-1')[0]
@@ -301,7 +302,7 @@ def test_cancel_after_prepare_prevents_publication(tmp_path, monkeypatch):
 def test_aggregate_state_budget_rejects_before_any_artifact(tmp_path):
     with pytest.raises(RecoveryContractError, match='Aggregate'):
         with RunContext.start(tmp_path / 'run', limits={'max_state_bytes': 40}) as run:
-            with run.action({'kind': 'fixture'}) as action:
+            with protocol_action(run) as action:
                 CommitCoordinator(action).commit(1, outputs={'output': (BlockSink(action), [])},
                     position=SourcePosition('fixed', 0), states={'a': 'x'*24, 'b': 'x'*24})
     assert not (tmp_path / 'run/state').exists()
@@ -323,8 +324,7 @@ def test_deadline_is_not_reset_by_another_attempt(tmp_path, monkeypatch):
 
 def test_explicit_checkpoint_is_not_an_alternate_execution_mode(tmp_path):
     from demiflow import data
-    with pytest.raises(RecoveryContractError, match='retired'):
-        data.from_items([]).run_stream(checkpoint={'path': str(tmp_path / 'legacy')})
+    assert not hasattr(data.from_items([]), 'run_stream')
     assert not (tmp_path / 'legacy').exists()
 
 

@@ -15,9 +15,6 @@ from demiflow.forge.runtime.context.sdk import api_markdown, build_reference, se
 LEGACY_MISSING_DOCSTRINGS = frozenset({
     'demiflow.data:BlockMetadata',
     'demiflow.data:ReadTask',
-    'demiflow.data:WriteResult',
-    'demiflow.data:add_lance_columns',
-    'demiflow.data:ensure_lance_vector_index',
     'demiflow.execution:BundlePackages',
     'demiflow.execution:PipelineBackend.run',
     'demiflow.execution:PipelineBundleRef',
@@ -127,7 +124,8 @@ def test_training_contract_docstrings_and_api_source_excerpt():
         'demiflow.data:FitRef',
         'demiflow.data:FitRef.select',
         'demiflow.data:ModelSelection',
-        'demiflow.data:ModelSelection.predict',
+        'demiflow.data:Dataset.map',
+        'demiflow.data:Dataset.map_batches',
     ):
         rows = select_apis(reference, api=symbol)
         assert len(rows) == 1
@@ -151,3 +149,5 @@ def test_training_contract_docstrings_and_api_source_excerpt():
     # Bulk essential SDK listing stays compact without source excerpts.
     essential_rows = select_apis(reference, api=None)
     assert all('source_excerpt' not in row for row in essential_rows)
+    assert any(row['id'] == 'demiflow.data:Dataset.map_batches' for row in essential_rows)
+    assert all(row['id'] != 'demiflow.data:Dataset.map_async' for row in essential_rows)

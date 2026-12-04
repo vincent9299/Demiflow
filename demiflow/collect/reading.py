@@ -11,6 +11,7 @@ from .session import bounded, isolated
 
 @dataclass(frozen=True)
 class PromptContext:
+    """Prompt and token/character budget with a pure row/result input builder."""
     prompt: object
     budget: object
     build_inputs: object  # pure (row, reading_result) -> native template variables
@@ -239,14 +240,45 @@ def select_context(row, spec, documents, failed, context):
 
 
 class ReadDocuments:
+    """Ordinary map actor reading verified documents and selecting complete blocks.
+
+    ``request`` names the row's original reading-contract object; ``output``
+    receives materials, unread ranges and per-document failures. ``context``
+    supplies a fixed prompt/budget and a pure input builder. ``when=False`` keeps
+    the original row. Limits apply to the original isolated reader; a reusable
+    pool recycles each worker after ``reuse_worker_max_tasks`` operations.
+    Map owns row concurrency, ordering, cancellation and semantic checkpointing.
+    No model request or separate Dataset is started by this actor.
+    """
     concurrency = 1
-    def __init__(self, request, output, context, when, document_concurrency, timeout_s, max_bytes,
-                 reuse_workers=0, reuse_worker_max_tasks=128):
+    def __init__(self, request, output, context, when=None, document_concurrency=2,
+                 timeout_s=30, max_bytes=8*1024*1024, reuse_workers=0,
+                 reuse_worker_max_tasks=128):
+        import math
+        from demiflow.operator_llm.tokens import TokenBudget, CharacterBudget
+        if any(not isinstance(v, str) or not v for v in (request, output)) or request == output:
+            raise ValueError('Request and output must be distinct nonempty column names')
+        if when is not None and not callable(when):
+            raise TypeError('when must be a row predicate')
+        if any(type(v) is not int or v < 1 for v in (document_concurrency, max_bytes)):
+            raise ValueError('Concurrency/size limits must be positive integers')
+        if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError('ReadDocuments timeout_s must be positive and finite')
+        if (not isinstance(context, PromptContext)
+                or not isinstance(context.budget, (TokenBudget, CharacterBudget))
+                or not callable(context.build_inputs)):
+            raise TypeError('ReadDocuments requires PromptContext with a pure input builder')
+        context.budget.validate_model(context.prompt.model.name)
+        if type(reuse_workers) is not int or reuse_workers < 0:
+            raise ValueError('reuse_workers must be a nonnegative integer')
+        if type(reuse_worker_max_tasks) is not int or not 1 <= reuse_worker_max_tasks <= 8192:
+            raise ValueError('reuse_worker_max_tasks must be 1..8192')
         self.request, self.output, self.context, self.when = request, output, context, when
         self.document_concurrency, self.timeout_s, self.max_bytes = document_concurrency, timeout_s, max_bytes
         self.reuse_workers = reuse_workers
         self.reuse_worker_max_tasks = reuse_worker_max_tasks
         self.pool = None
+        self._predicate_state = None
         self.resources = [self] if reuse_workers else []
 
     def recovery_identity(self):
@@ -257,11 +289,24 @@ class ReadDocuments:
             'request', 'output', 'context', 'when', 'document_concurrency',
             'timeout_s', 'max_bytes', 'reuse_workers', 'reuse_worker_max_tasks')}
 
-    def snapshot_state(self):
-        return {}  # The isolated reader pool carries no semantic row state.
+    def bind_state(self, binding, maximum):
+        from demiflow.execution.operator_bindings.predicate_state import PredicateState, predicate_policy
+        if predicate_policy(self.when)[1] == 'function_slots_v1':
+            from demiflow.execution.kernels.task_scope import clone_resident_function
+            self.when = clone_resident_function(self.when, max_bytes=maximum)
+        self._predicate_state = PredicateState(self.when, binding, maximum=maximum,
+            schema='demiflow.read_documents_predicate_state.v1')
+        if predicate_policy(self.context.build_inputs)[1] != 'none':
+            binding.mark_restriction('Document input builder has unproven pure state')
 
-    def restore_state(self, state):
-        if state != {}:
+    async def snapshot_state(self):
+        # The isolated pool is reconstructible; the original predicate is not.
+        return await self._predicate_state.snapshot() if self.when is not None else {}
+
+    async def restore_state(self, state):
+        if self.when is not None:
+            await self._predicate_state.restore(state)
+        elif type(state) is not dict or state:
             raise ValueError('Document reader has no mutable semantic state')
 
     async def astart(self):
@@ -294,10 +339,10 @@ class ReadDocuments:
 
 async def read_documents(request, *, context, row=None, document_concurrency=2,
                          timeout_s=30, max_bytes=8*1024*1024):
-    """Public single-row execution of Dataset.read_documents's exact contract.
+    """Single-row execution of the same contract as the ordinary ReadDocuments actor.
 
-    request is the value in the Dataset request column; result is the value
-    written to its output column. No Dataset, actor graph or model is started.
+    request is the original reading-contract object; result is the materials and
+    reading-status object appended by the actor. No Dataset, actor graph or model is started.
     context and resource limits are supplied by the owning node/environment.
     CharacterBudget uses new_chars/total_chars and reports material_chars/
     prompt_chars. TokenBudget retains the existing token fields and behavior.

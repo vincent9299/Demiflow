@@ -238,7 +238,7 @@ def _pipeline_program_aliases_before(
     for node in tree.body:
         if node is target:
             break
-        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "demiurge.demiflow":
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "demiflow.pipeline":
             aliases.update(
                 alias.asname or alias.name
                 for alias in node.names if alias.name == "PipelineProgram"

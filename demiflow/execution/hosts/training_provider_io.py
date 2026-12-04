@@ -112,9 +112,11 @@ def released_gpu_seconds(provider, key, spec_hash):
     return seconds
 
 
-def observe_job_phase(provider, scope_id, key, status):
-    observations = provider.inspect(scope_id, None)['allocations']
+def observe_job_phase(provider, scope_id, key, status, *, deadline):
+    observations = provider.inspect(scope_id, None, deadline=deadline)['allocations']
     if observations:
+        if len(observations) != 1:
+            return 'unknown'
         item, = observations
         if item['allocation_id'] != key or item['observation'] != 'FRESH':
             return 'unknown'

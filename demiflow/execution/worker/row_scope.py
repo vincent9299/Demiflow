@@ -1,4 +1,4 @@
-"""Native stream occurrence/ownership sidecar, never a business-row field."""
+"""Invocation identity and material dependencies, never business-row fields."""
 from contextvars import ContextVar
 from dataclasses import dataclass
 from demiflow.execution.contracts.recovery_contract import identity
@@ -9,10 +9,13 @@ _CURRENT = ContextVar('demiflow_native_row_scope', default=None)
 @dataclass(frozen=True)
 class RowScope:
     occurrence: str
-    delivery: object = None
+    material_refs: tuple = ()
+    record_ids: tuple[str, ...] = ()
+    ordinal: int | None = None
 
     def child(self, index):
-        return RowScope(identity([self.occurrence,index]),self.delivery)
+        return RowScope(identity([self.occurrence,index]), material_refs=self.material_refs,
+                        record_ids=self.record_ids, ordinal=self.ordinal)
 
 
 @dataclass(frozen=True)

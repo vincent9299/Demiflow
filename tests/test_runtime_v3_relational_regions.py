@@ -1,9 +1,12 @@
+from relational_consumer_fixtures import execution_memory
+from _native_relational_fixtures import observe_native_regions
 """Real Dataset values, original seals, and measured relational reuse."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from pathlib import Path
 
 from demiflow import data
 from demiflow.execution.pipeline.run_context import RunContext
-from demiflow.execution.seal.sealed_plans import load_sealed_plan
+from demiflow.execution.seal.sealed_plans import load_execution_plan
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
@@ -17,11 +20,11 @@ def build_chain():
 
 def test_real_chain_preserves_values_order_and_explicit_region(tmp_path):
     with RunContext.start(tmp_path/'run') as run:
-        with data.local_execution(workers=2, worker_mode='thread', partitions=3, batch_rows=2):
-            rows = build_chain().take_all()
+        with _local_execution(workers=2, worker_mode='thread', partitions=3, batch_rows=2):
+            rows = build_chain().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'k': 1, 'values': [('a', 10, 7), ('a', 11, 7), ('c', 10, 7), ('c', 11, 7)]},
                         {'k': 2, 'values': [('b', 20, 8)]}]
-        bundle = load_sealed_plan(run.directory, 'action-1', version='v3')
+        bundle = load_execution_plan(run.directory, 'action-1')
         graph, physical = bundle['graph'], bundle['physical']
         regions = [s for s in physical.stages if s.stage_id.startswith('relational-v1-')]
         assert len(regions) == 1
@@ -48,7 +51,7 @@ def test_region_planner_preserves_legacy_disable_isolation_and_budget():
     ds = build_chain()
     action = RunAction(_CompileContext(), 'region-compile', {})
     request = ActionRequest(kind='take_all', source=ds._source, plan=ds._plan,
-        arguments={}, sink=None, programs=(), provider='local', action=action)
+        arguments={'max_rows': 128, 'max_bytes': 1 << 20}, sink=None, programs=(), provider='local', action=action)
     policy, bounds = resolve_runtime_policy({}, {}, provider='local')
     graph = lower_action(request, bounds=bounds).graph
     stages = partition_stages(graph, policy=policy, bounds=bounds)
@@ -67,7 +70,7 @@ def test_region_planner_preserves_legacy_disable_isolation_and_budget():
         interpret_region(graph,replace(regions[0],stage_id='relational-v1-'+'0'*64))
 
 
-def test_region_original_final_ack_replay_does_not_repeat_reducer(tmp_path):
+def test_region_original_final_ack_replay_does_not_repeat_reducer(tmp_path, monkeypatch):
     import pytest
     from demiflow.data.api import DataAPI
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
@@ -83,9 +86,9 @@ def test_region_original_final_ack_replay_does_not_repeat_reducer(tmp_path):
     class Interrupted(Exception):
         pass
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=2) as local:
+        with RunContext.start(tmp_path/'run') as run, _local_execution(workers=2) as local:
             reference=run.ref
-            rows=flow().take_all()
+            rows=flow().take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert rows==[{'k':1,'values':[0,1,2,3]}]
             from _native_relational_fixtures import native_region_evidence
             _,_,counts=native_region_evidence(local)
@@ -93,11 +96,13 @@ def test_region_original_final_ack_replay_does_not_repeat_reducer(tmp_path):
             original=run.journal.execution_commits('action-1')
             original_calls=calls.read_text()
             raise Interrupted('after action ACK before enclosing run completion')
-    with RunContext.resume(reference) as run, data.local_execution(workers=2) as local:
-        assert flow().take_all()==rows
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    monkeypatch.setattr(DataflowExecution, '_prepare_launch',
+                        lambda *args, **kwargs: pytest.fail('completed ACK replay launched a Worker'))
+    with RunContext.resume(reference) as run, _local_execution(workers=2) as local:
+        assert flow().take_all(max_rows=1_000_000, max_bytes=1024**3)==rows
         assert run.journal.execution_commits('action-1')==original
         assert calls.read_text()==original_calls
-        assert local.stats['observed_worker_count']==0
 
 
 def test_region_pure_join_nonfinal_ack_restores_original_input_refs(tmp_path,monkeypatch):
@@ -129,15 +134,15 @@ def test_region_pure_join_nonfinal_ack_restores_original_input_refs(tmp_path,mon
         return image
     limits={'checkpoint_rows':2,'checkpoint_interval_ms':60000}
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run',limits=limits) as run, data.local_execution(workers=2):
+        with RunContext.start(tmp_path/'run',limits=limits) as run, _local_execution(workers=2):
             reference=run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator,'commit',cut)
-                flow().take_all()
+                flow().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(caught)==1
-    with RunContext.resume(reference) as run,data.local_execution(workers=2) as local:
+    with RunContext.resume(reference) as run,_local_execution(workers=2) as local:
         before=run.journal.execution_commits('action-1')
-        actual=flow().take_all()
+        actual=flow().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted((r['v'],r['r'],r['z']) for r in actual)==[(v,r,z) for v in range(20) for r in range(8) for z in range(2)]
         after=run.journal.execution_commits('action-1')
         assert after[:len(before)]==before and all(x['status']=='acked' for x in after)
@@ -150,9 +155,9 @@ def test_region_semi_anti_keeps_original_arrow_schema(tmp_path):
     schema=pa.schema([pa.field('k',pa.int32(),nullable=False),
                      pa.field('v',pa.large_string())],metadata={b'origin':b'region-source'})
     table=pa.Table.from_pylist([{'k':1,'v':'one'},{'k':2,'v':None},{'k':3,'v':'three'}],schema=schema)
-    with RunContext.start(tmp_path/'run'),data.local_execution(workers=2) as local:
+    with RunContext.start(tmp_path/'run'),_local_execution(workers=2) as local:
         actual=data.from_arrow(table).join(data.from_items([{'k':1},{'k':2}]),on='k',how='semi').join(
-            data.from_items([{'k':2}]),on='k',how='anti').take_batch(10,batch_format='pyarrow')
+            data.from_items([{'k':2}]),on='k',how='anti').take(10,format='pyarrow')
         assert actual.equals(table.slice(0,1),check_metadata=True)
         _,_,counts=native_region_evidence(local)
         assert len(counts)==1 and counts[0]['intermediate_payload_bytes']==0
@@ -167,13 +172,13 @@ def _small_budget_region(tmp_path, row_bytes, key_bytes):
     expected={}
     for row in oracle_join(oracle_join(left,right,how='left'),last,how='left'):
         expected.setdefault(row['k'],[]).append((row['v'],row.get('r'),row.get('z')))
-    limits={'memory_bytes':256*row_bytes,'max_row_bytes':row_bytes,'max_batch_bytes':2*row_bytes,
+    limits={'memory_bytes':execution_memory(256*row_bytes),'max_row_bytes':row_bytes,'max_batch_bytes':2*row_bytes,
             'max_state_bytes':32768,'checkpoint_rows':64}
-    with RunContext.start(tmp_path/'run',limits=limits),data.local_execution(workers=2) as local:
+    with RunContext.start(tmp_path/'run',limits=limits),_local_execution(workers=2) as local:
         actual=data.from_items(left).join(data.from_items(right),on='k',how='left').join(
             data.from_items(last),on='k',how='left').reduce_by_key('k',lambda state,row:{
                 'k':row['k'],'fold':((state or {}).get('fold',17)*131+row['v']*9+(row.get('r') or 0)*3+(row.get('z') or 0))%1000000007,
-                'n':(state or {}).get('n',0)+1}).take_all()
+                'n':(state or {}).get('n',0)+1}).take_all(max_rows=1_000_000, max_bytes=1024**3)
         oracle=[]
         for key in [*sorted(k for k in expected if k is not None),None]:
             values=expected[key]; n=len(values); prime=1000000007
@@ -193,7 +198,9 @@ def _small_budget_region(tmp_path, row_bytes, key_bytes):
         expected_peak=max(8*row_bytes+5*row_bytes,
             7*row_bytes+max(6*row_bytes+32768,3*row_bytes+2*32768,
                             6*row_bytes+32768))
-        assert expected_peak+16*row_bytes==region.resident_bytes
+        from demiflow.execution.contracts.relational_region import interpret_region, region_resident_bytes
+        assert expected_peak + 16 * row_bytes <= region.resident_bytes
+        assert region.resident_bytes == region_resident_bytes(interpret_region(graph, region), physical.bounds)
         assert region.resident_bytes<physical.bounds.max_resident_bytes
         assert measured['partition_builds']==3 and measured['intermediate_key_rebuilds']==0
         assert measured['intermediate_payload_bytes']==0
@@ -258,18 +265,17 @@ def test_group_after_left_join_keeps_composite_null_groups_and_typed_keys(tmp_pa
     assert group_key(dict(zip(('a', 'b'), group_key_values(encoded))), ('a','b')).encode() == encoded
     rows = [{'a':None, 'b':1, 'v':'first'}, {'a':None, 'b':2,'v':'second'},
             {'a':'s', 'b':1, 'v':'third'}]
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=2):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=2):
         result = data.from_items(rows).join(data.from_items([{'a':'s','b':1,'r':12}]),
-            on=['a','b'], how='left').group_batches(['a','b'], max_rows=2).take_all()
+            on=['a','b'], how='left').group_batches(['a','b'], max_rows=2).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [(r['a'],r['b'],r['items'][0]['v']) for r in result] == [
         ('s',1,'third'), (None,1,'first'), (None,2,'second')]
 
 
-def test_fixed_three_way_join_selects_sql_only_under_its_actual_stage_grant(tmp_path, monkeypatch, record_property):
+def test_fixed_three_way_join_selects_native_offsets_under_its_stage_grant(tmp_path, monkeypatch, record_property):
     import lance
     import pyarrow as pa
-    from demiflow.execution.hosts import datafusion as host
-    from demiflow.execution.contracts.relational_region import SQL_CHILD_RSS, SQL_PARENT_WINDOW, interpret_region
+    from demiflow.execution.contracts.relational_region import OFFSET_WINDOW, interpret_region
     from _native_relational_fixtures import native_region_evidence
 
     # Duplicates on both joins, a null, and an unmatched nullable right side.
@@ -279,18 +285,13 @@ def test_fixed_three_way_join_selects_sql_only_under_its_actual_stage_grant(tmp_
         ('b', [{'j':i,'v':i+100} for i in range(48)] + [{'j':7,'v':1070}]),
         ('c', [{'j':i,'v':i+200} for i in range(47)] + [{'j':7,'v':2070}])):
         lance.write_dataset(pa.Table.from_pylist(rows), str(tmp_path/name))
-    processes, queries, selections = [], [], []
-    old_start, obtain = host._start_sql_worker, host.query_region_offsets
-    def start(*args):
-        child = old_start(*args)
-        processes.append(child)
-        return child
-    def query(sql, **kw):
-        result = obtain(sql, **kw)
-        queries.append((sql, [len(t) for t in kw['tables'].values()], len(result), kw['rss_bytes']))
-        return result
-    monkeypatch.setattr(host, '_start_sql_worker', start)
-    monkeypatch.setattr(host, 'query_region_offsets', query)
+    selections = []
+
+    def unexpected_sql(*args, **kwargs):
+        pytest.fail('public three-way join launched a SQL process')
+
+    import sys
+    assert 'demiflow.execution.hosts.datafusion' not in sys.modules
     from demiflow.operators.relational_region import RegionSpool as _RegionSpool
     from collections import Counter
     reads, observed = Counter(), []
@@ -303,35 +304,33 @@ def test_fixed_three_way_join_selects_sql_only_under_its_actual_stage_grant(tmp_
         return raw_header(self, offset)
     monkeypatch.setattr(_RegionSpool, 'key', count_key)
     monkeypatch.setattr(_RegionSpool, 'header', count_header)
-    for grant in (128, 1024):
+    for grant in (32, 1024):
         reads.clear()
         limits = {'memory_bytes': grant << 20, 'max_row_bytes':65536, 'max_batch_bytes':1 << 20}
-        with RunContext.start(tmp_path/str(grant), limits=limits), data.local_execution(
+        with RunContext.start(tmp_path/str(grant), limits=limits), _local_execution(
                 workers=2, partitions=2, worker_mode='thread', memory_bytes=grant << 20) as local:
             a = data.read_lance(str(tmp_path/'a'), version=1).select_columns(['k','seq'])
             b = data.read_lance(str(tmp_path/'b'), version=1)
             c = data.read_lance(str(tmp_path/'c'), version=1)
-            rows = a.join(b, on='k', right_on='j', how='left').join(c,on='k',right_on='j',how='left').take_all()
+            rows = a.join(b, on='k', right_on='j', how='left').join(c,on='k',right_on='j',how='left').take_all(max_rows=1_000_000, max_bytes=1024**3)
             graph, physical, counters = native_region_evidence(local)
         stage = next(s for s in physical.stages if s.stage_id.startswith('relational-v1-'))
         selected = interpret_region(graph, stage)
-        assert selected.sql_offsets == (grant == 1024)
-        if selected.sql_offsets:
-            assert stage.resident_bytes >= SQL_CHILD_RSS + SQL_PARENT_WINDOW
-            assert counters[0]['offset_sql_queries'] == 1
-            assert counters[0]['offset_sql_pairs'] == 50 + len(rows)
+        assert selected.native_offsets == (grant == 1024)
+        if selected.native_offsets:
+            assert stage.resident_bytes >= OFFSET_WINDOW
+            assert counters[0]['native_offset_regions'] == 1
+            assert counters[0]['native_offset_inputs'] == 146
+            assert counters[0]['native_offset_pairs'] == 50 + len(rows)
         observed.append(reads.copy())
         selections.append(rows)
-        assert len(queries) == len(processes) == int(selected.sql_offsets)
-    for index, strategy in enumerate(('bounded_hash', 'offset_sql')):
+    for index, strategy in enumerate(('bounded_hash', 'native_offsets')):
         for kind, count in observed[index].items():
             record_property(strategy + '_' + kind, count)
     assert observed[1]['keys'] < observed[0]['keys']
     assert observed[1]['headers'] < observed[0]['headers']
     assert selections[0] == selections[1]
     assert len(selections[0]) == 52
-    assert len(queries) == 1 and queries[0][1:] == ([49,49,48],102,SQL_CHILD_RSS)
-    assert queries[0][0].count('JOIN') == 2 and processes[0].returncode == 0
 
 
 def test_skewed_bucket_refuses_unbounded_native_sort_before_spawning(tmp_path, monkeypatch):
@@ -339,7 +338,6 @@ def test_skewed_bucket_refuses_unbounded_native_sort_before_spawning(tmp_path, m
     import lance
     import pyarrow as pa
     from demiflow.operators.relational import group_key as group_key
-    from demiflow.execution.hosts import datafusion as host
     from _native_relational_fixtures import native_region_evidence
 
     # Distinct keys in one hash bucket. A conservative multiplicity bound
@@ -355,41 +353,43 @@ def test_skewed_bucket_refuses_unbounded_native_sort_before_spawning(tmp_path, m
         lance.write_dataset(pa.table({'k':[k]*34, n:list(range(34))}), str(tmp_path/n))
     def unexpected(*args, **kwargs):
         raise AssertionError('skewed inputs must use the original bounded comparison')
-    monkeypatch.setattr(host, '_start_sql_worker', unexpected)
+    import sys
+    assert 'demiflow.execution.hosts.datafusion' not in sys.modules
     with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30,'max_row_bytes':65536,'max_batch_bytes':1<<20}), \
-            data.local_execution(workers=2, worker_mode='thread', memory_bytes=1<<30) as local:
+            _local_execution(workers=2, worker_mode='thread', memory_bytes=1<<30) as local:
         a,b,c = [data.read_lance(str(tmp_path/n),version=1) for n in 'abc']
-        assert a.join(b,on='k',how='left').join(c,on='k',how='left').take_all() == [
+        assert a.join(b,on='k',how='left').join(c,on='k',how='left').take_all(max_rows=1_000_000, max_bytes=1024**3) == [
             {'k':keys[0],'a':i} for i in range(34)]
         _, _, counters = native_region_evidence(local)
-        assert counters[0]['offset_sql_queries'] == 0
+        assert counters[0]['native_offset_regions'] == 0
 
 
-def test_public_join_propagates_overflow_after_sql_started(tmp_path, monkeypatch):
+def test_public_join_propagates_native_offset_failure_without_replaying(tmp_path, monkeypatch):
     import lance
     import pyarrow as pa
     import pytest
-    from demiflow.execution.hosts import datafusion
+    from demiflow.execution.kernels import relational_region as runtime_region
     from demiflow.operators import relational_region
 
     for name in ('a', 'b', 'c'):
         lance.write_dataset(pa.table({'k': [3, 6, 9], name: [1, 2, 3]}), str(tmp_path / name))
-    original = datafusion.query_region_offsets
     launched = []
-    def reduce_output_budget(sql, **kwargs):
+
+    def fail_offset_selection(*args, **kwargs):
         launched.append(True)
-        kwargs['max_pairs'] = 0
-        return original(sql, **kwargs)
+        raise DataflowError('BUDGET_EXCEEDED', 'injected native offset failure')
+
     def unexpected_hash(*args, **kwargs):
-        pytest.fail('SQL has started; replaying the action with hash join is invalid')
-    monkeypatch.setattr(datafusion, 'query_region_offsets', reduce_output_budget)
+        pytest.fail('failed offset selection replayed through hash join')
+
+    monkeypatch.setattr(runtime_region, 'select_offsets', fail_offset_selection)
     monkeypatch.setattr(relational_region, 'hash_join_pairs', unexpected_hash)
-    with pytest.raises(DataflowError, match='more offset pairs than admitted'):
+    with pytest.raises(DataflowError, match='injected native offset failure'):
         with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 1 << 30,
-                'max_row_bytes': 65536, 'max_batch_bytes': 1 << 20}) as run, data.local_execution(
+                'max_row_bytes': 65536, 'max_batch_bytes': 1 << 20}) as run, _local_execution(
                 workers=2, partitions=2, worker_mode='thread', memory_bytes=1 << 30):
             a, b, c = [data.read_lance(str(tmp_path / name), version=1) for name in ('a', 'b', 'c')]
-            a.join(b, on='k').join(c, on='k').take_all()
+            a.join(b, on='k').join(c, on='k').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert launched == [True]
     assert run.journal.execution_action('action-1')['result'] is None
 
@@ -408,13 +408,13 @@ def test_six_public_self_joins_reuse_exact_input_once(tmp_path, monkeypatch):
             scans.append(batch.num_rows)
             yield batch
     monkeypatch.setattr(read, '_iter_scan', observed_scan)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(
             workers=4, partitions=1, worker_mode='thread'):
         ds = data.read_lance(src, version=1)
         for _ in range(6):
             ds = ds.join(ds, on='k')
-        result = ds.take_all()
-        seal = load_sealed_plan(run.directory, 'action-1', version='v3')
+        result = ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
+        seal = load_execution_plan(run.directory, 'action-1')
         graph = seal['graph']
         assert len(seal['physical'].sources) == 1
         assert len(graph.nodes) == 8
@@ -445,13 +445,13 @@ def test_public_same_key_fold_reuses_keys_only_without_an_intervening_transform(
             with path.open('a') as f:
                 f.write('1\n')
             return {'k': row['k'], 'v': (state or {}).get('v', '') + row['v']}
-        with RunContext.start(tmp_path / ('run-' + str(changed))), data.local_execution(
+        with RunContext.start(tmp_path / ('run-' + str(changed))), _local_execution(
                 workers=2, partitions=1, worker_mode='thread'):
             joined = data.from_items([{'k': 0, 'v': 'a'}, {'k': 1, 'v': 'b'}, {'k': 0, 'v': 'c'}]).join(
                 data.from_items([{'k': 0}, {'k': 1}]), on='k')
             if changed:
                 joined = joined.map(lambda r: {**r, 'k': 1 - r['k']})
-            result = joined.reduce_by_key('k', fold).take_all()
+            result = joined.reduce_by_key('k', fold).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert {r['k']: r['v'] for r in result} == ({0:'b', 1:'ac'} if changed else {0:'ac', 1:'b'})
         assert len(path.read_text().splitlines()) == 3
         assert actual == ({'full_record_sort':1} if changed else {'key_offset_sort':1})

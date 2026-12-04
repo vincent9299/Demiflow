@@ -1,76 +1,51 @@
-"""U2 LIF/AUT conformance + Local real worker lifecycle (S3).
+"""K3 lifecycle and fencing on the sole current sealed Worker path.
 
-LIF: the worker-side command executor consumes the frozen K3 state machine,
-fencing, idempotency and capability/artifact gates without redefining them.
-AUT: the granted-fence authority attaches against live driver ownership, fenced
-writes succeed, and a driver restart that replaces the fence is rejected by the
-journal backstop. Local: a real worker process serves the lifecycle over an
-inherited socketpair. No GPU/multi-host claims; the data/commit chain is S4.
+The unit transport is the original driver service, not a local WorkerAuthority.
+The final SDK gate runs real thread/process hosts under the same RunContext.
 """
 import time
 import uuid
-from contextlib import contextmanager
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from demiflow import data
+from demiflow.execution.journal.run_reader import read_runtime_owner
 from demiflow.errors import ExecutionConflict
-from demiflow.execution.storage.artifacts import read
-from demiflow.execution.contracts import artifact
-from demiflow.execution.storage.artifacts import save_manifest
 from demiflow.execution.contracts.envelope import WORKER_PROTOCOL_VERSION
 from demiflow.execution.contracts.worker import validate_message
 from demiflow.execution.contracts.errors import ProtocolError
-from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-from demiflow.execution.pipeline.run_context import RunContext, run_scope, current_run
-from demiflow.execution.storage.state_artifacts import StateArtifacts
-from demiflow.execution.worker.runtime import WorkerAuthority
-from demiflow.execution.hosts.worker_bootstrap import recv_message, send_message, spawn_local_worker
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.pipeline.run_context import RunContext, current_run
+from demiflow.execution.hosts.worker_bootstrap import spawn_local_worker
 from demiflow.execution.worker.runtime import WorkerRuntime
-
-
-def _manifest(run_id):
-    return artifact.build_manifest(
-        run_id=run_id,
-        platform={"source_digest": "a" * 64, "distribution": "demiurge",
-                  "version": "1.0", "runtime_identity_ref": "runtime-ref"},
-        business={"bundle_digest": "sha256:" + "b" * 64,
-                  "entrypoints": [{"name": "main", "module_key": "p_" + "b" * 24,
-                                   "definition_ref": {"sha256": "c" * 64}}]},
-        config={"resolved_config_digest": "d" * 64, "model_config_refs": []},
-        environment={"requirements_sha256": "e" * 64, "lock_digest": "f" * 64,
-                     "resolution_digest": "0" * 64},
-        protocol_versions={"worker": {"major": 1, "minor": 0},
-                           "exchange": {"major": 1, "minor": 0},
-                           "checkpoint_schema": 1, "state_schema": 1, "resource_protocol": "1.0"},
-        secret_refs=[])
+from test_runtime_v3_b import worker_env, _launch, _runtime_for
 
 
 @pytest.fixture
 def env(tmp_path):
-    with RunContext.start(tmp_path / "run") as run:
-        config = run.journal.recovery_identity()
-        ids = {k: uuid.uuid4().hex for k in
-               ("scope_id", "allocation_id", "boot_id", "grant_id", "worker_id")}
-        grant = {"grant_id": ids["grant_id"], "run_id": run.ref.run_id, "attempt": run.attempt,
-                 "fence": run.fence, "scope_id": ids["scope_id"], "allocation_id": ids["allocation_id"],
-                 "boot_id": ids["boot_id"], "controller_epoch": run.attempt,
-                 "expires_at_ms": int(time.time() * 1000) + 120000}
-        ref = save_manifest(run.directory, _manifest(run.ref.run_id))
-        mref = {"manifest_id": ref["manifest_id"], "sha256": ref["sha256"]}
-        launch_spec = {"directory": str(run.directory), "run_id": run.ref.run_id,
-                       "scope_id": ids["scope_id"], "allocation_id": ids["allocation_id"],
-                       "boot_id": ids["boot_id"], "controller_epoch": run.attempt,
-                       "capabilities": ["cpu-map", "stream"], "grant": grant,
-                       "artifact_digest_observed": config["platform_revision"]}
-        loader = lambda r: read(run.directory / (r["sha256"] + ".json"))
-        yield SimpleNamespace(run=run, config=config, grant=grant, mref=mref, ids=ids,
-                              launch_spec=launch_spec, loader=loader, tmp_path=tmp_path)
+    with worker_env(tmp_path) as original:
+        item = original.make(load=False)
+        launch = _launch(item, tmp_path)
+        launch['capabilities'] = ['cpu-map', 'stream']
+        run = original.execution._action.context
+        pin = item.assignment.sealed.code_pin_ref.digest
+        ids = {key: item.grant[key] for key in ('scope_id', 'allocation_id', 'boot_id', 'grant_id')}
+        ids['worker_id'] = 'current-worker'
+        result = SimpleNamespace(run=run, config=run.journal.recovery_identity(),
+            grant=launch['grant'], mref={'manifest_id': pin, 'sha256': pin}, ids=ids,
+            launch_spec=launch, item=item, original=original, runtimes=[])
+        try:
+            yield result
+        finally:
+            for runtime in result.runtimes:
+                runtime.close()
 
 
-def _runtime(env, **kw):
-    return WorkerRuntime(env.launch_spec, manifest_loader=env.loader, **kw)
+def _runtime(env):
+    runtime = _runtime_for(env.item, env.launch_spec)
+    env.runtimes.append(runtime)
+    return runtime
 
 
 def _command(env, kind, payload, **over):
@@ -119,14 +94,6 @@ def _activate(env, rt, **over):
     return _handle(env, rt, "Activate", payload, **over)
 
 
-@contextmanager
-def as_worker():
-    """Simulate the worker process context: no driver ContextVar bound while the
-    driver keeps live ownership of the run (runtime_owner stays (attempt, fence))."""
-    with run_scope(None):
-        yield
-
-
 # ---------------- LIF: lifecycle command executor ----------------
 
 def test_register_envelope_is_valid_k3(env):
@@ -154,32 +121,30 @@ def test_verify_missing_capability_rejected(env):
 
 def test_verify_artifact_mismatch_rejected(env):
     rt = _runtime(env)
-    # The loader is keyed by sha256 path, so keep the real digest (content loads)
-    # and corrupt manifest_id: verify_manifest must reject the id/content bind.
+    # Both K3 manifest fields must name the original sealed code pin.
     bad = {"manifest_id": "9" * 64, "sha256": env.mref["sha256"]}
-    with pytest.raises(ProtocolError) as exc:
+    with pytest.raises(DataflowError) as exc:
         _handle(env, rt, "VerifyArtifactAndCapabilities",
                 {"artifact_manifest_ref": bad, "required_capabilities": ["cpu-map"]})
-    assert exc.value.code == "ARTIFACT_MISMATCH"
+    assert exc.value.code == "CODE_MISMATCH"
     assert rt.state == "REGISTERED"
 
 
-def test_restore_reads_state_artifacts(env):
-    ref = StateArtifacts(env.run).put("actor-state", {"count": 7})
+def test_physical_restore_uses_sealed_executor_without_old_state_files(env):
     rt = _runtime(env)
     _verify(env, rt)
-    receipt = _restore(env, rt, [ref])
-    assert receipt["state"] == "READY" and receipt["state_checksums"] == [ref["sha256"]]
-    assert rt._restored["actor-state"] == {"count": 7}
+    receipt = _restore(env, rt)
+    assert receipt['state'] == 'READY' and receipt['state_checksums'] == []
+    assert rt._v3_executor._state == 'restored'
+    assert not rt._v3_executor._readers
 
 
-def test_restore_rejects_corrupt_state_ref(env):
-    ref = StateArtifacts(env.run).put("actor-state", {"count": 7})
-    corrupt = dict(ref, sha256="0" * 64)
+@pytest.mark.parametrize('digest', ['0' * 64, 'a' * 64])
+def test_restore_rejects_legacy_state_ref_without_opening_material(env, digest):
     rt = _runtime(env)
     _verify(env, rt)
-    with pytest.raises(RecoveryContractError):
-        _restore(env, rt, [corrupt])
+    with pytest.raises(DataflowError, match='INCOMPATIBLE_HISTORY'):
+        _restore(env, rt, [{'state_id': 'old', 'path': '/never/open', 'bytes': 1, 'sha256': digest}])
 
 
 def test_assign_plan_revision_cas(env):
@@ -237,7 +202,7 @@ def test_idempotency_conflict_on_payload_change(env):
 
 def test_cancel_retires_from_any_state(env):
     rt = _runtime(env)
-    receipt = _handle(env, rt, "Cancel", {"operation_id": uuid.uuid4().hex, "reason": "stop"})
+    receipt = _handle(env, rt, "Cancel", {"operation_id": uuid.uuid4().hex, "reason": "stop", "deadline_ms": 1000})
     assert receipt["state"] == "RETIRED" and rt.state == "RETIRED"
 
 
@@ -248,194 +213,110 @@ def test_business_input_gate_closed_before_activate(env):
     assert exc.value.code == "FENCED"
 
 
-# ---------------- AUT: granted-fence authority ----------------
+# The old authority's duties remain with the original driver and work grant.
 
-def test_activate_attaches_granted_authority(env):
-    rt = _runtime(env)
-    _verify(env, rt)
-    _restore(env, rt)
-    with as_worker():
-        receipt = _activate(env, rt)
-        assert receipt == {"kind": "Activated", "state": "ACTIVATED"}
-        assert rt.authority is not None and rt.authority.fence == env.run.fence
-        assert current_run() is rt.authority
-        assert rt.admit_business_input(now_ms=int(time.time() * 1000)) is True
-        rt.close()
-    assert rt.authority is None
-
-
-def test_fenced_write_succeeds_under_grant(env):
+def test_activate_never_attaches_driver_authority_or_starts_business(env):
     rt = _runtime(env)
     _ready(env, rt)
-    with as_worker():
-        _activate(env, rt)
-        rt.authority.allocate_artifact(env.run.directory / "scratch" / "block.bin", atomic=False)
-        with env.run.journal._connection() as db:
-            owner = db.execute("SELECT attempt,fence FROM runtime_owner").fetchone()
-        assert owner == (env.run.attempt, env.run.fence)  # worker never replaced ownership
-        rt.close()
+    assert current_run() is env.run
+    assert _activate(env, rt) == {'kind': 'Activated', 'state': 'ACTIVATED'}
+    assert current_run() is env.run and not hasattr(rt, 'authority')
+    assert not rt._v3_executor._readers and not rt._v3_executor._kernels
+    assert rt.admit_business_input(now_ms=int(time.time() * 1000))
+    rt.close()
+    assert current_run() is env.run
 
 
-def test_stale_fence_attach_rejected(env):
-    env.run.journal.claim_execution(env.config, uuid.uuid4().hex)  # driver restart
+def test_physical_grant_cannot_allocate_business_artifacts_or_budget(env):
     rt = _runtime(env)
     _ready(env, rt)
+    _activate(env, rt)
+    journal = rt._v3_executor._services.journal
+    assert not hasattr(journal, '_connection')
+    for forbidden in ('transition', 'begin_attempt', 'claim_execution', 'finish_execution'):
+        assert not hasattr(journal, forbidden)
+    with pytest.raises(DataflowError, match='FENCED'):
+        journal.reserve('a' * 64, {'rows': 1})
+    assert read_runtime_owner(env.run.journal) == (env.run.attempt, env.run.fence)
+
+
+def test_driver_fence_replacement_rejects_original_worker_rpc(env):
+    rt = _runtime(env)
+    _ready(env, rt)
+    journal = rt._v3_executor._services.journal
+    journal.check_grant()
+    env.run.journal.claim_execution(env.config, uuid.uuid4().hex)
     try:
-        with as_worker():
-            with pytest.raises(ExecutionConflict):
-                _activate(env, rt)
-            assert rt.authority is None and rt.state == "READY"
+        with pytest.raises((DataflowError, ExecutionConflict)):
+            journal.check_grant()
     finally:
-        env.run.journal.claim_execution(env.config, env.run.fence)  # restore for clean driver exit
-
-
-def test_stale_fence_write_and_poll_rejected(env):
-    rt = _runtime(env)
-    _ready(env, rt)
-    with as_worker():
-        _activate(env, rt)
-        env.run.journal.claim_execution(env.config, uuid.uuid4().hex)  # restart replaces fence
-        with pytest.raises(ExecutionConflict):
-            rt.authority.allocate_artifact(env.run.directory / "scratch" / "stale.bin", atomic=False)
-        with pytest.raises(ExecutionConflict):
-            rt.authority.check_stop()
-        rt.close()
-    env.run.journal.claim_execution(env.config, env.run.fence)  # restore for clean driver exit
+        env.run.journal.claim_execution(env.config, env.run.fence)
 
 
 def test_expired_grant_rejected(env):
-    env.grant["expires_at_ms"] = int(time.time() * 1000) - 1
     rt = _runtime(env)
     _ready(env, rt)
-    with as_worker():
-        with pytest.raises(ProtocolError) as exc:
-            _activate(env, rt)
-        assert exc.value.code == "GRANT_REVOKED"
-        assert rt.authority is None
+    env.grant['expires_at_ms'] = int(time.time() * 1000) - 1
+    with pytest.raises(ProtocolError) as exc:
+        _activate(env, rt)
+    assert exc.value.code == 'GRANT_REVOKED' and rt.state == 'READY'
+    assert not rt._admit_open
 
 
 def test_grant_ref_mismatch_rejected(env):
     rt = _runtime(env)
     _ready(env, rt)
-    with as_worker():
-        with pytest.raises(ProtocolError) as exc:
-            _handle(env, rt, "Activate", {"grant_ref": uuid.uuid4().hex,
-                                          "controller_epoch": env.run.attempt,
-                                          "operation_id": uuid.uuid4().hex})
-        assert exc.value.code == "GRANT_REVOKED"
+    with pytest.raises(ProtocolError) as exc:
+        _handle(env, rt, 'Activate', {'grant_ref': uuid.uuid4().hex,
+            'controller_epoch': env.run.attempt, 'operation_id': uuid.uuid4().hex})
+    assert exc.value.code == 'GRANT_REVOKED' and not rt._admit_open
 
 
-def test_authority_exposes_no_lifecycle_authority(env):
-    with as_worker():
-        auth = WorkerAuthority(env.run.directory, env.grant)
-        auth.__enter__()
-        for forbidden in ("transition", "begin_attempt", "claim_execution", "finish_execution"):
-            assert not hasattr(auth, forbidden)
-        auth.__exit__(None, None, None)
+@pytest.mark.parametrize('worker_mode', ['thread', 'process'])
+def test_current_hosts_run_sdk_actions_under_one_original_run(tmp_path, worker_mode):
+    from demiflow.execution.pipeline.local_kernel import local_execution
+    from demiflow.lance import LanceWriteSpec
+    with RunContext.start(tmp_path / 'run') as run, local_execution(
+            workers=1, worker_mode=worker_mode, partitions=1):
+        assert data.range(3).select_columns(['id']).take_all(max_rows=3, max_bytes=4096) == [
+            {'id': 0}, {'id': 1}, {'id': 2}]
+        result = data.range(2).write(LanceWriteSpec(str(tmp_path / 'out.lance'), mode='create'), mode='create').run()
+        assert result.run_ref == run.ref and result.committed_output_rows == 2
+        assert current_run() is run
+        assert read_runtime_owner(run.journal) == (run.attempt, run.fence)
+    assert current_run() is None
+    import lance
+    assert lance.dataset(str(tmp_path / 'out.lance')).count_rows() == 2
 
 
-# ---------------- Local: real worker process lifecycle ----------------
-
-def _drive(sock, env, kind, payload):
-    op = uuid.uuid4().hex
-    send_message(sock, {"protocol_version": WORKER_PROTOCOL_VERSION, "kind": kind,
-                        "scope_id": env.ids["scope_id"], "run_id": env.run.ref.run_id,
-                        "operation_id": op, "controller_epoch": env.run.attempt,
-                        "authority_ref": env.ids["grant_id"], "allocation_id": env.ids["allocation_id"],
-                        "boot_id": env.ids["boot_id"], "payload": payload})
-    events = []
-    while True:
-        message = recv_message(sock)
-        if message is None:
-            raise AssertionError("worker closed before responding to " + kind)
-        if message.get("response_to") == op:
-            return message, events
-        events.append(message)
-
-
-def test_local_worker_full_lifecycle_real_process(env):
-    log = env.tmp_path / "worker.log"
-    process, sock, launch_path = spawn_local_worker(env.launch_spec, log_path=log)
-    try:
-        sock.settimeout(20)
-        register = recv_message(sock)
-        assert register["kind"] == "Register"
-        assert register["payload"]["boot_id"] == env.ids["boot_id"]
-        assert register["payload"]["allocation_id"] == env.ids["allocation_id"]
-
-        r, _ = _drive(sock, env, "VerifyArtifactAndCapabilities",
-                      {"artifact_manifest_ref": env.mref, "required_capabilities": ["cpu-map"]})
-        assert r["receipt"]["state"] == "VERIFIED"
-        r, _ = _drive(sock, env, "Restore",
-                      {"assignment_ref": uuid.uuid4().hex, "restore_point": None, "state_refs": []})
-        assert r["receipt"]["state"] == "READY"
-        r, events = _drive(sock, env, "Activate",
-                           {"grant_ref": env.ids["grant_id"], "controller_epoch": env.run.attempt,
-                            "operation_id": uuid.uuid4().hex})
-        assert r["receipt"]["state"] == "ACTIVATED"
-        assert any(e["kind"] == "Ready" for e in events)  # worker emitted Ready after Restore
-        r, _ = _drive(sock, env, "Assign", {"assignment": _assignment(env)})
-        assert r["receipt"]["kind"] == "Assigned"
-        r, _ = _drive(sock, env, "Drain", {"deadline_ms": 5000, "reason": "run ended"})
-        assert r["receipt"]["state"] == "DRAINING" and r["receipt"]["release_hint"] == "DRAINED"
-        process.wait(timeout=10)
-        assert process.returncode == 0, log.read_text()
-        # The worker attached under the granted fence without replacing ownership.
-        with env.run.journal._connection() as db:
-            assert db.execute("SELECT attempt,fence FROM runtime_owner").fetchone() == (env.run.attempt, env.run.fence)
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=5)
-        sock.close()
-        Path(launch_path).unlink(missing_ok=True)
-
-
-def test_local_worker_rejects_stale_boot_real_process(env):
-    log = env.tmp_path / "worker.log"
-    process, sock, launch_path = spawn_local_worker(env.launch_spec, log_path=log)
-    try:
-        sock.settimeout(20)
-        recv_message(sock)  # Register
-        op = uuid.uuid4().hex
-        send_message(sock, {"protocol_version": WORKER_PROTOCOL_VERSION,
-                            "kind": "VerifyArtifactAndCapabilities", "scope_id": env.ids["scope_id"],
-                            "run_id": env.run.ref.run_id, "operation_id": op,
-                            "controller_epoch": env.run.attempt, "authority_ref": env.ids["grant_id"],
-                            "allocation_id": env.ids["allocation_id"], "boot_id": uuid.uuid4().hex,
-                            "payload": {"artifact_manifest_ref": env.mref, "required_capabilities": ["cpu-map"]}})
-        response = recv_message(sock)
-        assert response["response_to"] == op and response["error"]["code"] == "BOOT_FENCED"
-        r, _ = _drive(sock, env, "Cancel", {"operation_id": uuid.uuid4().hex, "reason": "done"})
-        assert r["receipt"]["state"] == "RETIRED"
-        process.wait(timeout=10)
-        assert process.returncode == 0, log.read_text()
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=5)
-        sock.close()
-        Path(launch_path).unlink(missing_ok=True)
-
-def test_retired_execution_launch_never_enters_a_control_connector(tmp_path):
-    from demiflow.execution.hosts.worker_bootstrap import LocalControlConnector
-
-    invalid = {'execution': {}}
-    with pytest.raises(ProtocolError, match='retired'):
-        WorkerRuntime(invalid)
-    with pytest.raises(ProtocolError, match='retired'):
-        spawn_local_worker(invalid, log_path=tmp_path / 'worker.log')
+@pytest.mark.parametrize('invalid', [{'execution': {}}, {}, {'directory': '/old-run', 'grant': {}}])
+def test_retired_launch_never_enters_a_control_connector(tmp_path, invalid):
+    from demiflow.execution.hosts.worker_bootstrap import LocalControlConnector, run_worker
+    from demiflow.execution.hosts.thread import DataflowThreadConnector
+    for action in (lambda: WorkerRuntime(invalid),
+                   lambda: spawn_local_worker(invalid, log_path=tmp_path / 'worker.log'),
+                   lambda: run_worker(invalid, None)):
+        with pytest.raises(ProtocolError) as error:
+            action()
+        assert error.value.code == 'UNSUPPORTED_CAPABILITY'
     assert list(tmp_path.iterdir()) == []
-    local = LocalControlConnector()
-    with pytest.raises(ProtocolError, match='retired'):
-        local.stage('allocation', invalid)
-    assert local.driver_socks == {} and local._staged == {} and local._pending == {}
+    for connector in (LocalControlConnector(), DataflowThreadConnector()):
+        with pytest.raises(ProtocolError, match='retired'):
+            connector.stage('allocation', invalid)
+        assert connector._staged == {}
 
 
 def test_retired_ray_launch_never_enters_provider_staging():
-    pytest.importorskip('ray')
+    from importlib.metadata import PackageNotFoundError, distribution
+    from pathlib import Path
+    try:
+        distribution('ray')
+    except PackageNotFoundError:
+        pytest.skip('Ray Core is not installed; the dedicated Ray environment verifies this optional carrier')
+    import ray
+    assert ray.__file__ is not None and Path(ray.__file__).is_file()
+    assert ray.ObjectRef is ray._raylet.ObjectRef
     from demiflow.execution.hosts.ray_worker_host import RayControlConnector
-
     connector = RayControlConnector()
     with pytest.raises(ProtocolError, match='retired'):
         connector.stage('allocation', {'execution': {}})

@@ -1,4 +1,7 @@
+from relational_consumer_fixtures import run_stats, run_lance_write, whole_write_facts
+from demiflow.lance import LanceWriteSpec
 """Public Dataset proofs: genuine managed workers and native commit journal."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import math
 import os
 from pathlib import Path
@@ -14,7 +17,7 @@ def _rows():
 
 
 def test_public_map_take_commits_actual_records(tmp_path):
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
         actual = data.from_items(_rows()).map(lambda r: {'n': r['n'] + 10}).take(3)
         assert actual == [{'n': 10}, {'n': 11}, {'n': 12}]
         commits = run.journal.execution_commits('action-1')
@@ -25,30 +28,31 @@ def test_public_map_take_commits_actual_records(tmp_path):
 
 
 def test_public_filter_count(tmp_path):
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
-        assert data.from_items(_rows()).filter(lambda r: r['n'] % 2 == 0).count() == 3
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
+        assert data.from_items(_rows()).filter(lambda r: r['n'] % 2 == 0).count().take(1)[0]['count'] == 3
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
 
 
 def test_materialized_count_uses_authenticated_rows_and_records_action(tmp_path):
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
         stored = data.from_items(_rows()).map(lambda row: row).materialize()
-        assert stored.count() == 6
-        assert stored.execution_metadata().diagnostics['observed_worker_count'] == 0
+        assert stored.count().take(1)[0]['count'] == 6
+        assert run.journal.source_binding('action-2-dataflow-sealed') is not None
         receipt = run.journal.execution_action('action-2')['result']
-        assert receipt == {'kind': 'count', 'scalar': 6, 'source': stored._source.handle.recovery_reference}
-        assert stored.filter(lambda row: row['n'] > 3).count() == 2
-        assert stored.execution_metadata().diagnostics['observed_worker_count'] > 0
+        assert receipt is not None
+        assert run.journal.execution_commits('action-2')[-1]['status'] == 'acked'
+        assert stored.filter(lambda row: row['n'] > 3).count().take(1)[0]['count'] == 2
+        assert run.journal.execution_commits('action-3')[-1]['status'] == 'acked'
         stored.release()
         with pytest.raises(RuntimeError, match='release'):
-            stored.count()
+            stored.count().take(1)[0]['count']
 
 
 @pytest.mark.parametrize('damage', ['missing', 'same-size', 'manifest'])
 def test_materialized_count_rejects_damaged_input(tmp_path, damage):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.storage.segments import segment_refs
-    with pytest.raises(DataflowError) as rejected, RunContext.start(tmp_path / 'run') as run, data.local_execution():
+    with pytest.raises(DataflowError) as rejected, RunContext.start(tmp_path / 'run') as run, _local_execution():
         stored = data.from_items(_rows()).map(lambda row: row).materialize()
         handle = stored._source.handle
         ref = handle._manifest_ref if damage == 'manifest' else next(
@@ -62,7 +66,7 @@ def test_materialized_count_rejects_damaged_input(tmp_path, damage):
             else:
                 with path.open('r+b') as payload:
                     payload.write(bytes([original[0] ^ 1]))
-            stored.count()
+            stored.count().take(1)[0]['count']
         finally:
             path.write_bytes(original)
             stored.release()
@@ -71,68 +75,70 @@ def test_materialized_count_rejects_damaged_input(tmp_path, damage):
 
 
 @pytest.mark.parametrize('change', ['mtime', 'replace-before-reopen', 'damaged', 'missing'])
-def test_completed_direct_count_reopens_its_receipt_without_sealing(tmp_path, change):
+def test_completed_direct_count_reopens_its_receipt_without_sealing(tmp_path, change, monkeypatch):
+    """The lazy aggregate replays its own confirmed output, without new workers.
+
+    The retired scalar shortcut had no seal. Current count is an ordinary
+    aggregate with an original seal and ACK; new actions still authenticate input.
+    """
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.storage.segments import segment_refs
-
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
     def materialize():
         return data.from_items(_rows()).map(lambda row: row).materialize()
-
-    root = tmp_path / 'run'
-    with pytest.raises(KeyboardInterrupt), RunContext.start(root) as run, data.local_execution():
+    with pytest.raises(KeyboardInterrupt), RunContext.start(tmp_path / 'run') as run, _local_execution():
         ref = run.ref
         stored = materialize()
-        assert stored.count() == 6
+        assert stored.count().take(1) == [{'count': 6}]
         receipt = run.journal.execution_action('action-2')['result']
+        commits = run.journal.execution_commits('action-2')
+        sealed = run.journal.source_binding('action-2-dataflow-sealed')
         handle = stored._source.handle
         leaf = next(leaf for block in handle._blocks for leaf in segment_refs(handle._store, block, handle._bounds))
         path = handle._store._object_path(leaf)
+        original = path.read_bytes()
         stored.release()
         raise KeyboardInterrupt
-
     if change == 'replace-before-reopen':
         replacement = path.with_suffix('.replacement')
-        replacement.write_bytes(path.read_bytes())
+        replacement.write_bytes(original)
         os.replace(replacement, path)
-    with RunContext.resume(ref) as run, data.local_execution():
-        stored = materialize()
-        try:
-            if change == 'mtime':
-                os.utime(path)
-            if change in ('damaged', 'missing'):
-                if change == 'missing':
+    with RunContext.resume(ref) as run, _local_execution():
+        with monkeypatch.context() as patch:
+            patch.setattr(DataflowExecution, '_prepare_launch',
+                          lambda *args, **kwargs: pytest.fail('confirmed aggregate replay launched a Worker'))
+            stored = materialize()
+            try:
+                if change == 'mtime':
+                    os.utime(path)
+                elif change == 'missing':
                     path.unlink()
-                else:
-                    with path.open('r+b') as block:
-                        byte = block.read(1)
-                        block.seek(0)
-                        block.write(bytes([byte[0] ^ 1]))
-                with pytest.raises(DataflowError) as rejected:
-                    stored.count()
-                assert rejected.value.code in ('CORRUPT_ARTIFACT', 'INVALID_CONTRACT', 'UNKNOWN_EFFECT')
-            else:
-                assert stored.count() == 6
-                assert stored.execution_metadata().diagnostics['observed_worker_count'] == 0
-            assert run.journal.source_binding('action-2-dataflow-sealed') is None
-            assert not run.journal.execution_commits('action-2')
-            assert run.journal.execution_action('action-2')['result'] == receipt
-        finally:
-            stored.release()
+                elif change == 'damaged':
+                    path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+                assert stored.count().take(1) == [{'count': 6}]
+                assert run.journal.source_binding('action-2-dataflow-sealed') == sealed
+                assert run.journal.execution_commits('action-2') == commits
+                assert run.journal.execution_action('action-2')['result'] == receipt
+            finally:
+                # Input authentication for a new aggregate is covered by the
+                # preceding original damaged-input cases; restore this fixture.
+                path.write_bytes(original)
+                stored.release()
 
 
 def test_public_union_take_all(tmp_path):
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
+    with RunContext.start(tmp_path / 'run'), _local_execution():
         left = data.from_items([{'n': 1}, {'n': 2}])
         right = data.from_items([{'n': 3}])
-        assert sorted(left.union(right).take_all(), key=lambda r: r['n']) == [{'n': 1}, {'n': 2}, {'n': 3}]
+        assert sorted(left.union(right).take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda r: r['n']) == [{'n': 1}, {'n': 2}, {'n': 3}]
 
 
 def test_public_materialize_fidelity_readback(tmp_path):
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
+    with RunContext.start(tmp_path / 'run'), _local_execution():
         value = {'negative': [-0.0], 'positive': [0.0], 'tuple': (b'data', [None])}
         materialized = data.from_items([value]).map(lambda r: r).materialize()
         try:
-            actual = materialized.take_all()
+            actual = materialized.take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert actual == [value]
             assert type(actual[0]['tuple']) is tuple
             assert type(actual[0]['tuple'][1]) is list
@@ -150,13 +156,13 @@ def test_replay_committed_result_reuses_seal_and_commit(tmp_path):
     class Interrupted(Exception):
         pass
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run') as run, _local_execution():
             ref = run.ref
             assert _resume_dataset().take(3) == [{'n': 10}, {'n': 11}, {'n': 12}]
             seal = run.journal.source_binding('action-1-dataflow-sealed')
             commits = run.journal.execution_commits('action-1')
             raise Interrupted()
-    with RunContext.resume(ref) as resumed, data.local_execution():
+    with RunContext.resume(ref) as resumed, _local_execution():
         assert _resume_dataset().take(3) == [{'n': 10}, {'n': 11}, {'n': 12}]
         assert resumed.attempt == 2
         assert resumed.journal.source_binding('action-1-dataflow-sealed') == seal
@@ -187,16 +193,20 @@ def test_partial_cut_restores_input_kernel_and_terminal_prefix(tmp_path, monkeyp
             raise Interrupted()
         return result
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run', limits={'checkpoint_interval_ms': 60000}) as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run', limits={'checkpoint_interval_ms': 60000}) as run, _local_execution():
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, 'pump', interrupt_after_cut)
-                dataset().count()
-    with RunContext.resume(ref) as run, data.local_execution():
-        assert dataset().count() == 150
+                dataset().count().take(1)[0]['count']
+    with RunContext.resume(ref) as run, _local_execution():
+        assert dataset().count().take(1)[0]['count'] == 150
         assert run.attempt == 2
         commits = run.journal.execution_commits('action-1')
-        assert len(commits) == 2 and all(c['status'] == 'acked' for c in commits)
+        assert len(commits) >= 2 and all(c['status'] == 'acked' for c in commits)
+        # A lazy aggregate seals an additional finite-input completion cut.
+        images = [_recovery_image(run, fact) for fact in commits]
+        assert not images[0].cut.final and images[-1].cut.final
+        assert [fact['sequence'] for fact in commits] == list(range(1, len(commits)+1))
     assert sorted(map(int, call_log.read_text().splitlines())) == list(range(150))
 
 
@@ -205,39 +215,46 @@ def test_public_lance_write_recovery_after_prepared(tmp_path, monkeypatch):
     from demiflow.execution.checkpoint import commit
     class Interrupted(Exception):
         pass
+    interrupted = []
     def fault(name, commit_id):
-        if name == 'after_prepared':
-            raise Interrupted()
+        if name == 'after_prepared' and run.journal.execution_commit(commit_id)['intent']['sinks'] == ['lance']:
+            interrupted.append(run.journal.execution_commit(commit_id))
+            raise Interrupted('controlled prepared-write interruption')
     target = tmp_path / 'output.lance'
-    with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with pytest.raises(DataflowError, match='controlled prepared-write interruption') as failure:
+        with RunContext.start(tmp_path / 'run') as run, _local_execution():
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(commit, 'fault_point', fault)
-                _resume_dataset().write_lance(str(target), mode='create', return_receipt=True)
+                run_lance_write(_resume_dataset(), LanceWriteSpec(str(target), mode='create'))
             raise AssertionError('fault was not reached')
+    assert failure.value.code == 'INTERNAL_PROTOCOL'
+    assert len(interrupted) == 1 and interrupted[0]['status'] == 'prepared'
     assert not target.exists()
-    with RunContext.resume(ref) as run, data.local_execution():
-        receipt = _resume_dataset().write_lance(str(target), mode='create', return_receipt=True)
+    with RunContext.resume(ref) as run, _local_execution():
+        receipt = run_lance_write(_resume_dataset(), LanceWriteSpec(str(target), mode='create'))
         assert receipt.status == 'committed' and receipt.written_rows == 6
         assert receipt.committed_version == 1
-        assert len(run.journal.execution_commits('action-1')) == 1
+        fact, = whole_write_facts(run)
+        assert fact['status'] == 'acked' and fact['receipt']['data']['committed_version'] == 1
+        assert all(c['status'] == 'acked' for c in run.journal.execution_commits('action-1'))
     assert lance.dataset(str(target)).to_table().to_pylist() == [{'n': i + 10} for i in range(6)]
 
 
 def test_public_global_sort_complete_scope(tmp_path):
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
-        rows = data.from_items([{'n': i} for i in (5, 1, 4, 2, 3)]).sort('n').take_all()
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
+        rows = data.from_items([{'n': i} for i in (5, 1, 4, 2, 3)]).sort('n').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'n': i} for i in range(1, 6)]
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
 
 
 def test_public_join_different_keys_from_materialized_sources(tmp_path):
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
+    with RunContext.start(tmp_path / 'run'), _local_execution():
         left = data.from_items([{'id': 1, 'v': 'a'}, {'id': 2, 'v': 'b'}]).materialize()
         right = data.from_items([{'key': 2, 'score': 8}]).materialize()
         try:
-            assert left.join(right, on='id', right_on='key').take_all() == [
+            assert left.join(right, on='id', right_on='key').take_all(max_rows=1_000_000, max_bytes=1024**3) == [
                 {'id': 2, 'v': 'b', 'key': 2, 'score': 8}]
         finally:
             left.release()
@@ -247,25 +264,30 @@ def test_public_join_different_keys_from_materialized_sources(tmp_path):
 def test_public_terminal_metadata_aggregate_and_zero_read(tmp_path):
     import pyarrow as pa
     from demiflow.data.aggregate import Sum, Count, Mean
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
-        ds = data.from_items(_rows())
-        assert ds.take_batch(2, batch_format='pyarrow').to_pylist() == _rows()[:2]
-        assert ds.schema() == pa.schema([('n', pa.int64())])
-        assert ds.columns() == ['n']
-        assert ds.size_bytes() > 0
-        assert ds.aggregate(Sum('n'), Count(), Mean('n')) == {'sum(n)': 15, 'count()': 6, 'mean(n)': 2.5}
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
+        assert data.from_items(_rows()).schema() is None
+        ds = data.from_arrow(pa.Table.from_pylist(_rows()))
+        position = run.position
+        schema = ds.schema()
+        assert schema == pa.schema([('n', pa.int64())]) and schema.names == ['n']
+        assert run.position == position
+        preview = ds.take(2, format='pyarrow')
+        assert preview.to_pylist() == _rows()[:2] and preview.nbytes > 0
+        aggregate = ds.aggregate(Sum('n'), Count(), Mean('n'))
+        assert run.position == position + 1
+        assert aggregate.take(1) == [{'sum(n)': 15, 'count()': 6, 'mean(n)': 2.5}]
         def forbidden(row):
             raise AssertionError('take(0) must not evaluate its source or operations')
         assert ds.map(forbidden).take(0) == []
-        assert run.journal.execution_commits('action-6')[-1]['status'] == 'acked'
+        assert run.journal.execution_commits('action-2')[-1]['status'] == 'acked'
 
 
 def test_public_bound_map_inputs_outputs_and_call_arguments(tmp_path):
     def transform(text, *, suffix):
         return {'value': text.upper() + suffix}
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
+    with RunContext.start(tmp_path / 'run'), _local_execution():
         rows = data.from_items([{'text': 'hello'}]).map(transform, inputs={'text': 'text'},
-            outputs={'value': 'result'}, fn_kwargs={'suffix': '!'}).take_all()
+            outputs={'value': 'result'}, fn_kwargs={'suffix': '!'}).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'text': 'hello', 'result': 'HELLO!'}]
 
 
@@ -277,23 +299,27 @@ def test_public_lance_nonzero_fragment_keeps_first_row(tmp_path):
     lance.write_dataset(pa.table({'n': [3, 4, 5]}), target, mode='overwrite')
     version = lance.dataset(target).version
     assert lance.dataset(target).get_fragments()[0].fragment_id != 0
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
-        assert data.read_lance(target, version=version).take_all() == [{'n': 3}, {'n': 4}, {'n': 5}]
+    with RunContext.start(tmp_path / 'run'), _local_execution():
+        assert data.read_lance(target, version=version).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': 3}, {'n': 4}, {'n': 5}]
 
 
 def test_public_automatic_cuts_lance_publishes_once(tmp_path):
     import lance
     target = tmp_path / 'destination.lance'
-    with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2}) as run, data.local_execution():
-        receipt = _resume_dataset().write_lance(str(target), mode='create', return_receipt=True)
+    with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2}) as run, _local_execution():
+        receipt = run_lance_write(_resume_dataset(), LanceWriteSpec(str(target), mode='create'))
         assert receipt.committed_version == 1
         assert lance.dataset(str(target)).to_table().to_pylist() == [{'n': i + 10} for i in range(6)]
         cuts = run.journal.execution_commits('action-1')
         # Publication overlaps graph progress (2bd6c34b): a cut in flight absorbs the rows that
         # arrive meanwhile, so six rows need at least one automatic cut and the final one.
         assert len(cuts) >= 2 and all(c['status'] == 'acked' for c in cuts)
-        assert all(c['prepared']['sinks']['write_lance']['native'] is None for c in cuts[:-1])
-        assert cuts[-1]['prepared']['sinks']['write_lance']['native'] is not None
+        fact, = whole_write_facts(run)
+        assert fact['status'] == 'acked' and fact['declaration']['request']['eoi'] is True
+        assert fact['receipt']['data']['committed_version'] == 1
+        assert fact['receipt']['data']['written_rows'] == 6
+        images = [_recovery_image(run, cut) for cut in cuts]
+        assert not images[0].cut.final and images[-1].cut.final
 
 
 def test_public_recovery_preserves_completed_branch_frontier(tmp_path, monkeypatch):
@@ -305,25 +331,24 @@ def test_public_recovery_preserves_completed_branch_frontier(tmp_path, monkeypat
     def dataset():
         left = data.from_items([{'n': 2}, {'n': 1}]).sort('n')
         right = data.from_items([{'n': i} for i in range(3, 43)]).map(slow)
-        return left.union(right)
+        return left.union(right, ordered=True)
     class Interrupted(Exception):
         pass
     pump = DataflowExecution.pump
     def interrupted(ex, **kw):
         status = pump(ex, **kw)
         image = ex._restore_image
-        if image is not None and not image.cut.final:
-            assert any(c.end_of_input for c in image.source_vector), 'completed branch not reached'
+        if image is not None and not image.cut.final and any(c.end_of_input for c in image.source_vector):
             raise Interrupted()
         return status
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 12}) as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 12}) as run, _local_execution():
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, 'pump', interrupted)
-                dataset().take_all()
-    with RunContext.resume(ref), data.local_execution():
-        assert dataset().take_all() == [{'n': i} for i in range(1, 43)]
+                dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
+    with RunContext.resume(ref), _local_execution():
+        assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': i} for i in range(1, 43)]
 
 
 @pytest.mark.parametrize('batch_format', ['default', 'numpy', 'pandas', 'pyarrow'])
@@ -337,8 +362,8 @@ def test_public_json_batches_preserve_requested_boundaries(tmp_path, batch_forma
             return [{'size': len(values), 'total': sum(r['n'] for r in values)}]
         column = values['n']
         return [{'size': len(column), 'total': int(sum(column))}]
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
-        result = data.read_json(str(source)).map_batches(batch, batch_size=4, batch_format=batch_format).limit(2).take_all()
+    with RunContext.start(tmp_path / 'run'), _local_execution():
+        result = data.read_json(str(source)).map_batches(batch, batch_size=4, batch_format=batch_format).limit(2).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert result == [{'size': 4, 'total': 6}, {'size': 4, 'total': 22}]
 
 
@@ -347,8 +372,8 @@ def test_public_multifile_json_each_split_read_once(tmp_path):
     files = [tmp_path / 'a.json', tmp_path / 'b.jsonl']
     files[0].write_text(json.dumps([{'n': 0}, {'n': 1}]))
     files[1].write_text('{"n": 2}\n{"n": 3}\n')
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
-        rows = data.read_json([str(p) for p in files], include_paths=True).take_all()
+    with RunContext.start(tmp_path / 'run'), _local_execution():
+        rows = data.read_json([str(p) for p in files], include_paths=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(row['n'] for row in rows) == [0, 1, 2, 3]
         assert all(row['path'] == str(files[row['n'] // 2]) for row in rows)
 
@@ -364,7 +389,7 @@ def test_public_async_lifecycle_same_loop_and_cleanup(tmp_path):
             assert asyncio.get_running_loop() is self.loop
             assert not self.task.cancelled()
             await asyncio.sleep(.001)
-            return None if row['n'] == 0 else [{'n': row['n']}, {'n': row['n'] * 10}]
+            return [] if row['n'] == 0 else [{'n': row['n']}, {'n': row['n'] * 10}]
         async def aclose(self):
             assert asyncio.get_running_loop() is self.loop
             self.task.cancel()
@@ -373,8 +398,8 @@ def test_public_async_lifecycle_same_loop_and_cleanup(tmp_path):
             except asyncio.CancelledError:
                 pass
             Path(closed).write_text('closed')
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
-        rows = data.from_items([{'n': 0}, {'n': 1}, {'n': 2}]).map_async(Actor).take_all()
+    with RunContext.start(tmp_path / 'run'), _local_execution():
+        rows = data.from_items([{'n': 0}, {'n': 1}, {'n': 2}]).flat_map(Actor).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'n': 1}, {'n': 10}, {'n': 2}, {'n': 20}]
     assert Path(closed).read_text() == 'closed'
 
@@ -398,13 +423,13 @@ def test_private_actor_state_resumes_at_committed_prefix(tmp_path, monkeypatch):
             raise Interrupted()
         return result
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 3}) as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 3}) as run, _local_execution():
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, 'pump', interrupt)
-                pipeline().take_all()
-    with RunContext.resume(ref), data.local_execution():
-        assert pipeline().take_all() == [{'n': i, 'ordinal': i + 1} for i in range(12)]
+                pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
+    with RunContext.resume(ref), _local_execution():
+        assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': i, 'ordinal': i + 1} for i in range(12)]
 
 
 def test_resource_actor_partial_resume_rejects_before_any_new_call(tmp_path, monkeypatch):
@@ -430,15 +455,15 @@ def test_resource_actor_partial_resume_rejects_before_any_new_call(tmp_path, mon
             raise Interrupted()
         return result
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 3}) as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 3}) as run, _local_execution():
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, 'pump', interrupt)
-                pipeline().count()
+                pipeline().count().take(1)[0]['count']
     first_attempt = Path(log).read_bytes()
     with pytest.raises(RecoveryContractError, match='attempt-only'):
-        with RunContext.resume(ref), data.local_execution():
-            pipeline().count()
+        with RunContext.resume(ref), _local_execution():
+            pipeline().count().take(1)[0]['count']
     assert Path(log).read_bytes() == first_attempt
 
 
@@ -453,8 +478,8 @@ def test_logical_limit_stops_unbounded_source_and_commits_native_output(tmp_path
                 yield {'n': i}
         finally:
             Path(closed).write_text('closed')
-    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30}) as run, data.local_execution():
-        receipt = data.from_iter(rows).map(lambda r: r).limit(3).write_lance(str(tmp_path / 'out.lance'), mode='create', return_receipt=True)
+    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30}) as run, _local_execution():
+        receipt = run_lance_write(data.from_iter(rows).map(lambda r: r).limit(3), LanceWriteSpec(str(tmp_path / 'out.lance'), mode='create'))
         assert receipt.written_rows == 3
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     assert lance.dataset(str(tmp_path / 'out.lance')).to_table().to_pylist() == [{'n': 0}, {'n': 1}, {'n': 2}]
@@ -467,9 +492,9 @@ def test_limit_branch_keeps_shared_prefix_alive_for_other_consumer(tmp_path):
         with open(log, 'a') as stream:
             stream.write(str(row['n']) + '\n')
         return row
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
+    with RunContext.start(tmp_path / 'run'), _local_execution():
         prefix = data.from_items([{'n': i} for i in range(6)]).map(shared)
-        rows = prefix.limit(2).union(prefix.filter(lambda r: r['n'] % 2 == 0)).take_all()
+        rows = prefix.limit(2).union(prefix.filter(lambda r: r['n'] % 2 == 0), ordered=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [r['n'] for r in rows] == [0, 1, 0, 2, 4]
     assert list(map(int, Path(log).read_text().splitlines())) == list(range(6))
 
@@ -486,9 +511,18 @@ def test_run_stream_uses_real_workers_and_commit_with_driver_hooks(tmp_path):
     async def report(stats):
         assert os.getpid() == driver
         progress.append(stats.emitted)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
-        stats = data.from_items(_rows()).map_async(worker).run_stream(on_progress=report, on_drain=drained.append)
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
+        stats = run_stats(data.from_items(_rows()).map(worker), on_progress=report, on_drain=drained.append)
         assert stats.emitted == 6
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
         assert run.journal.source_binding('action-1-dataflow-sealed')
     assert drained == [stats] and progress
+
+
+def _recovery_image(run, fact):
+    from demiflow.execution.storage.state_artifacts import StateArtifacts
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    bounds = load_execution_plan(run.directory, fact['action_id'])['physical'].bounds
+    carrier = StateArtifacts(run).read(fact['prepared']['state']['dataflow-cut-v3'])
+    return decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=bounds)

@@ -2,13 +2,16 @@
 import fcntl
 import hashlib
 import json
+import math
 import os
 import time
 import uuid
 from pathlib import Path
 from .errors import PromptBudgetExceededError, PromptError
 
-class UncertainPromptCall(PromptError):pass
+class UncertainPromptCall(PromptError):
+    """A reserved external request has no proven terminal response."""
+    __operator_failure_spec__ = ('demiflow.operator_llm.journal.UncertainPromptCall', 'unknown_effect')
 
 
 def canonical(value):return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':'))
@@ -43,6 +46,16 @@ class RequestRecord(dict):
 def request_key(value):
     return (value.request_key if isinstance(value, RequestRecord)
             else hashlib.sha256(canonical(value).encode()).hexdigest())
+
+
+def _failure_record(error, elapsed):
+    """Keep original failure evidence; an unmeasured duration is absent."""
+    if elapsed is not None and (type(elapsed) not in (int, float)
+            or not math.isfinite(elapsed) or elapsed < 0):
+        raise ValueError('Failure elapsed must be absent or finite and non-negative')
+    return {'type': type(error).__name__, 'detail': str(error),
+            **({'elapsed_s': elapsed} if elapsed is not None else {}),
+            **({'call': error.call} if getattr(error, 'call', None) else {})}
 
 
 def immutable(path,value):
@@ -85,6 +98,14 @@ class PromptJournal:
             return True
 
     def response(self,request,record):immutable(self.paths(request)['response'],record)
-    def failed(self,request,error,elapsed):
-        immutable(self.paths(request)['transport_error'],{'type':type(error).__name__,'detail':str(error),'elapsed_s':elapsed,
-            **({'call':error.call} if getattr(error,'call',None) else {})})
+    def failed(self,request,error,elapsed=None):
+        immutable(self.paths(request)['transport_error'], _failure_record(error, elapsed))
+
+
+def records_enabled(journal):
+    """Whether the chosen explicit journal promises durable request records.
+
+    The native budget-only adapter deliberately has no record writer. Existing
+    caller-selected journals retain their original synchronous delivery promise.
+    """
+    return journal is not None and getattr(journal, 'records_enabled', True)

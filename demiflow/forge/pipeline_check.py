@@ -66,6 +66,15 @@ def _keep_diagnostic(item):
     return True
 
 
+def _wiring_traversed(report):
+    """Operator unknowns may be set aside only for a flow whose whole wiring was traversed."""
+    return report.get('coverage', {}).get('wiring') == 'checked'
+
+
+def _untraversed(path):
+    return diagnostic('FL-10', path, '算子无法静态判定，其后的接线未完成检查。', status='incomplete')
+
+
 def result(diagnostics, inspected, *, applicable=True):
     diagnostics = [d for d in diagnostics if _keep_diagnostic(d)]
     invalid = any(d.get('status') == 'invalid' for d in diagnostics)
@@ -104,7 +113,7 @@ def _layout(report):
                 operators.add((filename, callback['line']))
             else:
                 issues.append(diagnostic('DF-01', module, '无法确认算子定义位置。', status='incomplete'))
-        if node['api'].rsplit('.', 1)[-1] in {'map_prompt', 'map_prompt_async', 'agentmap_async'}:
+        if node['api'].rsplit('.', 1)[-1] in {'map_prompt', 'map_agent'}:
             prompts.update((resource['path'], None) for resource in node['source_resources'])
     inspected, violations = check_layout(changed=(path,), operators=sorted(operators), prompts=sorted(prompts))
     return inspected | {path}, issues + violations
@@ -462,7 +471,8 @@ def _check(root, view, paths, entry, params, reference, table_resolver, table_de
             if (paths and path not in relevant and param not in relevant
                     and 'workspace.json' not in relevant and dependencies.isdisjoint(relevant)):
                 kept_unrelated_diags = [d for d in report['diagnostics'] if _keep_diagnostic(d)]
-                if report['status'] != 'checked' and (report['status'] != 'incomplete' or kept_unrelated_diags):
+                if report['status'] != 'checked' and (report['status'] != 'incomplete' or kept_unrelated_diags
+                                                      or not _wiring_traversed(report)):
                     native.append(diagnostic('FL-10', path, '入口依赖未能完整解析，与变更的关系待核实。',
                                              status='incomplete'))
                 continue
@@ -471,10 +481,13 @@ def _check(root, view, paths, entry, params, reference, table_resolver, table_de
                 continue
             visited_sources.update(dependencies)
             for node in report['nodes']:
-                if node['api'].rsplit('.', 1)[-1] == 'agentmap_async':
+                if node['api'].rsplit('.', 1)[-1] == 'map_agent':
                     agent_configs.update(r['path'] for r in node['source_resources'] if r['kind'] == 'config')
             checked.append(candidate)
             native.extend({**d, 'entry': candidate, 'params': param} for d in report['diagnostics'])
+            untraversed = report['status'] == 'incomplete' and not _wiring_traversed(report)
+            if untraversed and not any(_keep_diagnostic(d) for d in report['diagnostics']):
+                native.append({**_untraversed(path), 'entry': candidate, 'params': param})
             inspected, issues = _layout(report)
             layout_paths.update(inspected)
             layout.extend({**d, 'entry': candidate, 'params': param} for d in issues)
@@ -482,7 +495,7 @@ def _check(root, view, paths, entry, params, reference, table_resolver, table_de
             kept_entry_diags = [d for d in report['diagnostics'] if _keep_diagnostic(d)]
             entry_status = (
                 'invalid' if any(d.get('status') == 'invalid' for d in kept_entry_diags)
-                else 'incomplete' if kept_entry_diags
+                else 'incomplete' if kept_entry_diags or untraversed
                 else ('checked' if report['status'] in ('checked', 'incomplete') else report['status'])
             )
             row = dict(entry=candidate, params=param, status=entry_status)

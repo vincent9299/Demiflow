@@ -67,7 +67,7 @@ def test_map_prompt_standalone(monkeypatch):
                                 for i in range(3)])
                 .map_prompt("enrich", config=pack,
                             inputs=["entity"], outputs={"summary": "summary"})
-                .take_all())
+                .take_all(max_rows=1_000_000, max_bytes=1024**3))
         assert len(rows) == 3
         assert all(r["summary"].startswith("ok:") for r in rows), rows
         assert all("entity" in r for r in rows)          # 未映射字段保留

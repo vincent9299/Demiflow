@@ -1,32 +1,101 @@
-"""Nine frozen source readers (lane S, C04).
+"""Bounded ordinary source readers (lane S, C04).
 
 Each reader owns its snapshot, split, next-read cursor, read-but-not-sent refs
 and a bounded decoder/FD. ``next_record`` advances at most one bounded record;
 ``snapshot`` reports the next read position plus pending refs (the sent frontier
-lives in the channel, never here). QueueReader only talks to the driver queue
-service port and never ACKs on close.
+lives in the channel, never here).
 """
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from demiflow.execution.contracts.dataflow import stage_resident_bytes
 
-import csv
 import gzip
+import io
 import json
 import pickle
 import itertools
+import sys
 from collections import deque
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
 from demiflow.data.sources import DatasourceSource, FileSource, ItemsSource, IterableSource, LanceSource, MaterializedSource, RangeSource, SqlSource
-from demiflow.execution.contracts.dataflow import ArtifactRef, QueueBinding, QueueCommand, Record, RuntimeServices, SourceCursor, SourcePoll, SourceSnapshot, SourceSplit
+from demiflow.execution.contracts.dataflow import ArtifactRef, Record, RuntimeServices, SourceCursor, SourcePoll, SourceSnapshot, SourceSplit
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.dataflow import thaw_record_value
 from demiflow.execution.contracts.recovery_contract import identity
 
+from .chunk_metadata import (
+    source_chunk_metadata_bounds, validate_source_chunk_metadata,
+    validate_source_control, source_control_integer,
+)
+
 _RECORD_MEDIA_TYPE = "application/vnd.demiflow.record.v3"
+
+# Engine control fields every built-in reader's Record.source_position carries.
+_POSITION_FIELDS = {
+    'range': ('next',), 'items': ('index',), 'materialized': ('index',),
+    'file': ('file_index', 'record_index'), 'lance': ('row_offset',),
+}
+
+
+@dataclass(frozen=True)
+class SourceCapture:
+    """One reader boundary; pending records are not durable cursors yet.
+
+    Only immutable values and their native backing owners survive here. The
+    reader, iterator, source service and live work are deliberately not held.
+    """
+    source_id: str
+    cursor: SourceCursor
+    pending_records: tuple[Record, ...]
+    resident_bytes: int
+    retained_bytes: int
+    chunk_state: object | None = None
+
+
+def capture_source_state(reader, *, bounds) -> SourceCapture:
+    """Called under the original work advance lock; never flush or write."""
+    if isinstance(reader, SourceChunkReader):
+        from .chunk_capture import capture_chunk_source
+        return capture_chunk_source(reader, bounds=bounds)
+    if not isinstance(reader, _BaseReader):
+        raise DataflowError('INVALID_CONTRACT', 'Source does not provide a stable capture adapter')
+    reader._check_open()
+    validate_source_control(reader._snapshot, reader._offset, reader._next_sequence)
+    cursor = SourceCursor(reader._split.split_id, reader._offset, reader._next_sequence,
+                          reader._eoi, reader._lease_ref, tuple(reader._pending))
+    pending = () if reader._pending_record is None else (reader._pending_record,)
+    if pending and pending[0].sequence + 1 != cursor.next_sequence:
+        raise DataflowError('INVALID_CONTRACT', 'Source pending record differs from its read boundary')
+    from demiflow.execution.contracts.record_codec import metadata_bytes, retained_record_bytes, resident_limit
+    resident = resident_limit(bounds, stage_resident_bytes(getattr(reader._services, 'assignment', None)))
+    retained = metadata_bytes((reader._snapshot.source_id, reader._offset, cursor.pending_refs, cursor.lease_ref))
+    retained += sum(retained_record_bytes(record, bounds) for record in pending)
+    if retained > resident or len(cursor.pending_refs) > bounds.max_pending_events:
+        raise DataflowError('BUDGET_EXCEEDED', 'Source capture exceeds its original retained budget')
+    return SourceCapture(reader._snapshot.source_id, cursor, pending, resident, retained)
+
+
+def persist_source_state(capture: SourceCapture, *, store, bounds, maximum_material_bytes=None):
+    """Save only a fixed source value through its registered candidate view."""
+    if type(capture) is not SourceCapture:
+        raise DataflowError('INVALID_CONTRACT', 'Source persistence requires an original capture')
+    if capture.chunk_state is not None:
+        from .chunk_capture import persist_chunk_source
+        return persist_chunk_source(capture, store=store, bounds=bounds,
+                                    maximum_material_bytes=maximum_material_bytes)
+    from demiflow.execution.contracts.record_codec import frame_parts
+    pending = list(capture.cursor.pending_refs)
+    for record in capture.pending_records:
+        size, chunks = frame_parts(record, bounds, resident_bytes=capture.resident_bytes,
+                                   retained=capture.retained_bytes, newline=False)
+        pending.append(store.put(chunks, max_bytes=size,
+                                 media_type='application/vnd.demiflow.source-pending.v3'))
+    cursor = replace(capture.cursor, offset=thaw_record_value(capture.cursor.offset),
+                     pending_refs=tuple(pending))
+    return cursor, None, ()
 
 
 def _load_row(ref: ArtifactRef, store: Any, max_bytes: int) -> Any:
@@ -43,8 +112,39 @@ def _source_plan(snapshot: SourceSnapshot, services: RuntimeServices) -> Any:
 
 
 def _encoded_size(row: Any, *, max_bytes: int) -> int:
-    from demiflow.execution.contracts.record_codec import _encode_payload
-    return len(_encode_payload(row, max_bytes=max_bytes))
+    """Original typed payload size, without encoding or building a typed tree.
+
+    A trusted Record reuses its frozen body facts; a BufferRowRef or a new
+    plain value is measured by the original shape walk.
+    """
+    from demiflow.execution.contracts.record_codec import _typed_shape, record_body_facts
+    if type(row) is Record:
+        from types import SimpleNamespace
+        facts = record_body_facts(row, SimpleNamespace(max_row_bytes=max_bytes), need='encoded')
+        return facts.typed_bytes if row.inline is not None else row.encoded_bytes
+    return _typed_shape(row, max_bytes, need='encoded')[0]
+
+
+def _close_source_handles(reader, names):
+    """Close this reader's bounded independent handles, keeping the first error."""
+    first, seen = None, set()
+    for name in names:
+        handle = getattr(reader, name, None)
+        setattr(reader, name, None)
+        if handle is None or id(handle) in seen:
+            continue
+        seen.add(id(handle))
+        close = getattr(handle, 'close', None)
+        if callable(close):
+            try:
+                close()
+            except BaseException as error:
+                if first is None:
+                    first = error
+                else:
+                    first.add_note('Additional source close failed: ' + type(error).__name__)
+    if first is not None:
+        raise first
 
 
 class _BaseReader:
@@ -63,32 +163,165 @@ class _BaseReader:
         self._eoi = False
         self._pending: tuple[ArtifactRef, ...] = ()
         self._replay_pending = deque()
+        self._native_source_block = None
+        self._native_source_hold = 0
         self._pending_record = None
         self._lease_ref: ArtifactRef | None = None
         self._closed = False
         self._opened = False
+        self._chunk_setup_pending = False
         from demiflow.execution.storage.record_schema import RecordSchemas
         self._schemas = RecordSchemas(services)
         self._schema_ref = None
+        self._material_refs = ()
+        self._chunk_services_base = None
+        self._chunk_detached = False
+        self._chunk_schema = None
+
+    @property
+    def _pending_record(self):
+        return self._pending_record_value
+
+    # Readers that publish their own pending holding to the Worker frame window.
+    # Items does so for literal rows; FileReader for every row it decoded.
+    _counts_pending = False
+
+    @_pending_record.setter
+    def _pending_record(self, record):
+        # A source owns exactly one pending shell. Its immutable metadata is
+        # measured on replacement, not every time the worker asks for holding.
+        self._pending_record_value = record
+        self._pending_hold_bytes = 0
+        if record is not None and (self._counts_pending or getattr(self, '_literal_rows', None) is not None):
+            self._pending_hold_bytes = self._pending_shell_bytes(record)
+
+    def _pending_shell_bytes(self, record):
+        from demiflow.execution.contracts.record_codec import retained_record_bytes, _body_facts_bytes
+        return retained_record_bytes(record, self._services.bounds) - _body_facts_bytes(record)
+
+    @property
+    def pending_record_bytes(self):
+        record = self._pending_record
+        if record is None:
+            return 0
+        from demiflow.execution.contracts.record_codec import retained_record_bytes, _record_native_bytes
+        size = retained_record_bytes(record, self._services.bounds)
+        from demiflow.execution.contracts.dataflow import BufferRowRef
+        if (type(record.inline) is BufferRowRef
+                and record.inline.block is self._native_source_block):
+            size -= _record_native_bytes(record, self._services.bounds)
+        return size
+
+    @property
+    def buffered_bytes(self):
+        return self._native_source_hold
+
+    @property
+    def retained_bytes(self):
+        return self.buffered_bytes + self.pending_record_bytes
+
+    def bind_chunk_services(self, services: RuntimeServices | None) -> None:
+        """Bind one durable source scope before any write; detach preserves type.
+
+        This only borrows the original work's narrow services. Actual scope
+        admission and material custody remain with the original artifact port.
+        It never closes the parent writer or releases the old scope's owners.
+        """
+        if self._closed or self._pending_record is not None or self._replay_pending:
+            raise DataflowError('FENCED', 'Source scope switch requires an actual idle read boundary')
+        if services is None:
+            if self._chunk_detached:
+                return
+            if self._chunk_services_base is None:
+                raise DataflowError('FENCED', 'Ordinary source has no chunk scope to detach')
+            schema = self._schemas._output[0]
+            if schema is None and self._schema_ref is not None:
+                schema = self._schemas.read(self._schema_ref)
+            self._chunk_schema = schema
+            self._schema_ref = None
+            self._schemas._input = self._schemas._output = (None, None)
+            self._chunk_detached = True
+            return
+        base = self._services if self._chunk_services_base is None else self._chunk_services_base
+        if (services.bounds != base.bounds or services.assignment != base.assignment
+                or services.work != base.work or services.assignment_epoch != base.assignment_epoch
+                or not getattr(services.store, '_allocation_scope_id', None)):
+            raise DataflowError('FENCED', 'Source scope must retain its original work and narrow bounds')
+        if self._chunk_services_base is not None and not self._chunk_detached:
+            if services.store is self._services.store:
+                return
+            raise DataflowError('FENCED', 'Source must detach its original chunk view before replacement')
+        from demiflow.execution.storage.record_schema import RecordSchemas
+        schemas = RecordSchemas(services)
+        ref = schemas.put(self._chunk_schema) if self._chunk_schema is not None else None
+        self._chunk_services_base = base
+        self._services, self._schemas, self._schema_ref = services, schemas, ref
+        self._chunk_detached = False
 
     # -- lifecycle ---------------------------------------------------------
     def open(self, split: SourceSplit, cursor: SourceCursor | None) -> None:
+        self._open_position(split, cursor)
+        self._setup(split)
+        validate_source_control(self._snapshot, self._offset, self._next_sequence,
+                                history=cursor is not None)
+        self._opened = True
+
+    def restore_chunk_position(self, split: SourceSplit, cursor: SourceCursor) -> None:
+        """Restore checked source coordinates without opening a decoder or writer.
+
+        The source owner calls this only after validating the original full W.
+        It grants no read: the existing admitted building scope must be bound
+        before resume_chunk_setup performs the original adapter's setup.
+        """
+        if type(cursor) is not SourceCursor:
+            raise DataflowError('FENCED', 'Deferred source reopen requires its original cursor')
+        self._open_position(split, cursor)
+        self._chunk_setup_pending = True
+        self._opened = True
+
+    def resume_chunk_setup(self) -> None:
+        """Run the original setup once, under the admitted next chunk's store."""
+        if not self._chunk_setup_pending:
+            return
+        self._check_open()
+        if not getattr(self._services.store, '_allocation_scope_id', None) or self._chunk_detached:
+            raise DataflowError('FENCED', 'Deferred source setup requires its original admitted chunk scope')
+        # If setup raises after acquiring a resource, ordinary close still runs
+        # its teardown; a failed setup never becomes a successful source pull.
+        self._chunk_setup_pending = False
+        self._setup(self._split)
+        validate_source_control(self._snapshot, self._offset, self._next_sequence, history=True)
+
+    def _open_position(self, split: SourceSplit, cursor: SourceCursor | None) -> None:
+        if self._closed:
+            raise DataflowError('CANCELLED', 'Closed source reader cannot reopen')
         if self._opened:
             raise DataflowError("INVALID_CONTRACT", "reader is already open")
         if split.source_id != self._snapshot.source_id:
             raise DataflowError("INVALID_CONTRACT", "split belongs to another source")
         if split.split_id != identity([self._snapshot.source_id, thaw_record_value(split.locator)]):
             raise DataflowError("INVALID_CONTRACT", "split_id does not match its locator")
+        self._restoring = cursor is not None
         if cursor is not None:
             if cursor.split_id != split.split_id:
                 raise DataflowError("INVALID_CONTRACT", "cursor belongs to another split")
             if self._snapshot.replay == "attempt_only":
                 raise DataflowError("INVALID_CONTRACT", "attempt_only source cannot resume from a cursor")
-            self._offset = thaw_record_value(cursor.offset)
+            offset = thaw_record_value(cursor.offset)
+            # A restored cursor's counters are saved facts: illegal values are
+            # incompatible history, never a fresh read from the beginning.
+            validate_source_control(self._snapshot, offset, cursor.next_sequence, history=True)
+            pending = tuple(cursor.pending_refs)
+            if len(pending) > cursor.next_sequence:
+                raise DataflowError('INCOMPATIBLE_HISTORY',
+                                    'Source pending records exceed their saved read sequence')
+            self._offset = offset
             self._next_sequence = cursor.next_sequence
             self._eoi = cursor.end_of_input
-            self._pending = tuple(cursor.pending_refs)
-            self._replay_pending.extend(cursor.pending_refs)
+            self._pending = pending
+            self._replay_pending.extend(pending)
+            # Pending frames are the most recent unhanded reads, in order.
+            self._replay_sequence = cursor.next_sequence - len(pending)
             self._lease_ref = cursor.lease_ref
         else:
             self._offset = dict(split.start_cursor)
@@ -96,12 +329,13 @@ class _BaseReader:
             self._eoi = False
             self._pending = ()
             self._lease_ref = None
+            validate_source_control(self._snapshot, self._offset, self._next_sequence)
         self._split = split
-        self._setup(split)
-        self._opened = True
 
     def next_record(self) -> SourcePoll:
         self._check_open()
+        if self._chunk_detached or self._chunk_setup_pending:
+            raise DataflowError('FENCED', 'Detached source cannot pull or write pending material')
         if self._replay_pending:
             from demiflow.execution.storage.streams import read_pending_frame
             from demiflow.execution.contracts.record_codec import decode_document
@@ -123,6 +357,7 @@ class _BaseReader:
                 record = decode_document(encoded,
                     record_id=saved["record_id"], sequence=saved["sequence"],
                     bounds=self._services.bounds, resident_bytes=stage_resident_bytes(getattr(self._services, 'assignment', None)))
+            self._check_replayed(record)
             # Retain the replayed item until the next successful pull confirms
             # ordered publication, just as on the original attempt.
             self._pending = (ref, *self._replay_pending)
@@ -132,7 +367,9 @@ class _BaseReader:
         # Pulling again confirms the previous record reached the ordered output.
         self._pending = ()
         self._pending_record = None
+        validate_source_control(self._snapshot, self._offset, self._next_sequence, advance=1)
         result = self._advance()
+        validate_source_control(self._snapshot, self._offset, self._next_sequence)
         if result is None:
             self._eoi = True
             return SourcePoll("eoi", None, 0)
@@ -141,7 +378,8 @@ class _BaseReader:
         record_id = identity([self._snapshot.source_id, self._split.split_id, position])
         from demiflow.execution.contracts.record_codec import ArrowPayload
         if isinstance(row, ArrowPayload):
-            record = Record(record_id, position, row.ref, None, row.encoded_bytes, sequence, self._schema_ref)
+            record = Record(record_id, position, row.ref, None, row.encoded_bytes, sequence, self._schema_ref,
+                            material_refs=self._material_refs)
         else:
             encoded_bytes = getattr(self, '_decoded_row_bytes', None)
             self._decoded_row_bytes = None
@@ -153,7 +391,8 @@ class _BaseReader:
                 from demiflow.execution.contracts.record_codec import admit_workspace, _typed_shape
                 native = _typed_shape(row, self._services.bounds.max_row_bytes)[1]
                 self._literal_frame_call(admit_workspace, 2 * native + 512, self._services.bounds)
-            record = Record(record_id, position, None, row, encoded_bytes, sequence, self._schema_ref)
+            record = Record(record_id, position, None, row, encoded_bytes, sequence, self._schema_ref,
+                            material_refs=self._material_refs)
         if self._snapshot.replay != "attempt_only":
             # Keep one bounded in-flight row. Persist it only if a snapshot
             # precedes its downstream acknowledgement, not on every seek read.
@@ -167,8 +406,51 @@ class _BaseReader:
             self._eoi = True
         return SourcePoll("record", record, 0)
 
+    def _check_replayed(self, record):
+        """A restored pending frame must be this split's original next record.
+
+        Its sequence continues the saved prefix exactly, its position carries
+        this source's legal control fields, and its record_id is the original
+        identity(source, split, position). Anything else is incompatible
+        history: it is neither delivered nor silently re-read.
+        """
+        expected = self._replay_sequence
+        position = record.source_position
+        try:
+            if not isinstance(position, Mapping):
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'pending source position is not a mapping')
+            fields = _POSITION_FIELDS.get(self._snapshot.kind, ())
+            for name in fields:
+                if name not in position:
+                    raise DataflowError('INCOMPATIBLE_HISTORY', 'pending source position lacks ' + name)
+                source_control_integer(position[name], 'Pending source ' + name, history=True)
+        except DataflowError as error:
+            raise DataflowError('INCOMPATIBLE_HISTORY', str(error)) from error
+        if (record.sequence != expected
+                or record.record_id != identity([self._snapshot.source_id, self._split.split_id,
+                                                 thaw_record_value(position)])):
+            raise DataflowError('INCOMPATIBLE_HISTORY',
+                                'pending source record differs from its original split sequence/identity')
+        self._replay_sequence = expected + 1
+
     def measured_row_size(self, row):
-        """Apply the same row copy and byte budgets for each emitted source record."""
+        """Apply the same row copy and byte budgets for each emitted source record.
+
+        A validated BufferRowRef's backing is already held by its 09 output
+        owner; only its row shell is new, so no private copy is admitted.
+        """
+        from demiflow.execution.contracts.dataflow import BufferRowRef
+        if type(row) is BufferRowRef:
+            if self._measure_row_copies:
+                from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes
+                shell = sys.getsizeof(row) + (metadata_bytes(row.field_map) if row.field_map is not None else 0)
+                shared = getattr(self, '_shared_frame_call', None)
+                if shared is not None:
+                    shared(admit_workspace, shell, self._services.bounds)
+                else:
+                    admit_workspace(shell, self._services.bounds,
+                                    resident_bytes=stage_resident_bytes(getattr(self._services, 'assignment', None)))
+            return _encoded_size(row, max_bytes=self._services.bounds.max_row_bytes)
         if self._measure_row_copies:
             from demiflow.execution.contracts.record_codec import admit_row_copies
             bounds = self._services.bounds
@@ -183,8 +465,7 @@ class _BaseReader:
         """A quiescent cut has captured every already-published record downstream.
 
         Cursor admission may precede publication. Pending transfer documents are
-        retained until this acknowledgement; queue claim references stay owned
-        by the native queue settlement protocol.
+        retained until this acknowledgement.
         """
         self._check_open()
         self._pending_record = None
@@ -192,32 +473,30 @@ class _BaseReader:
             if ref.media_type != "application/vnd.demiflow.source-pending.v3")
 
     def snapshot(self) -> SourceCursor:
-        self._check_open()
-        if self._pending_record is not None:
-            from demiflow.execution.contracts.record_codec import frame_parts
-            record = self._pending_record
-            if getattr(self, '_literal_rows', None) is not None:
-                size, chunks = self._literal_frame_call(frame_parts, record, self._services.bounds, newline=False)
-            else:
-                size, chunks = frame_parts(record, self._services.bounds, resident_bytes=stage_resident_bytes(getattr(self._services, 'assignment', None)), newline=False)
-            ref = self._services.store.put(chunks, max_bytes=size,
-                media_type="application/vnd.demiflow.source-pending.v3")
-            self._pending = (ref,)
+        capture = capture_source_state(self, bounds=self._services.bounds)
+        cursor, _, _ = persist_source_state(capture, store=self._services.store, bounds=self._services.bounds)
+        if capture.pending_records:
+            # This synchronous compatibility wrapper still owns the reader's
+            # advance boundary. The background persistence API never writes it.
+            self._pending = cursor.pending_refs
             self._pending_record = None
-        return SourceCursor(
-            split_id=self._split.split_id, offset=dict(self._offset),
-            next_sequence=self._next_sequence, end_of_input=self._eoi,
-            lease_ref=self._lease_ref, pending_refs=self._pending,
-        )
+        return cursor
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
         try:
-            self._teardown()
+            if not self._chunk_setup_pending:
+                self._teardown()
         finally:
+            self._pending_record = None
+            self._replay_pending.clear()
             self._pending = ()
+            self._schema_ref = None
+            self._material_refs = ()
+            self._chunk_schema = None
+            self._schemas._input = self._schemas._output = (None, None)
 
     # -- hooks -------------------------------------------------------------
     def _setup(self, split: SourceSplit) -> None:
@@ -232,7 +511,7 @@ class _BaseReader:
         return False
 
     def _teardown(self) -> None:
-        return None
+        _close_source_handles(self, ('_rows',))
 
     def _check_open(self) -> None:
         if self._closed:
@@ -246,9 +525,12 @@ class ItemsReader(_BaseReader):
 
     def _setup(self, split: SourceSplit) -> None:
         plan = _source_plan(self._snapshot, self._services)
-        self._start = int(split.locator.get("start", 0))
-        self._index = int(self._offset.get("index", self._start))
+        restoring = getattr(self, '_restoring', False)
+        self._start = source_control_integer(split.locator.get("start", 0), 'Items split start')
+        self._index = source_control_integer(self._offset.get("index", self._start), 'Items cursor index',
+                                             history=restoring)
         self._typed_rows = False
+        self._material_rows = False
         self._literal_rows = None
         from demiflow.execution.sources.literal_source import LiteralSourceReference, LiteralRows
         self._literal_items = isinstance(plan, (ItemsSource, LiteralSourceReference))
@@ -263,9 +545,13 @@ class ItemsReader(_BaseReader):
                     or reference.count != count or reference.kind != kind
                     or reference.items_digest != digest):
                 raise DataflowError('SOURCE_CHANGED', 'literal source program differs from its snapshot')
-            self._end = int(split.locator.get('end', reference.count))
-            if not self._start <= self._index <= self._end <= reference.count:
-                raise DataflowError('INVALID_CONTRACT', 'items cursor outside split range')
+            source_control_integer(reference.count, 'Literal source count')
+            self._end = source_control_integer(split.locator.get('end', reference.count), 'Items split end')
+            if not self._start <= self._end <= reference.count:
+                raise DataflowError('INVALID_CONTRACT', 'items split outside its sealed count')
+            if not self._start <= self._index <= self._end:
+                raise DataflowError('INCOMPATIBLE_HISTORY' if restoring else 'INVALID_CONTRACT',
+                                    'items cursor outside split range')
             self._literal_rows = LiteralRows(self._snapshot, reference, services=self._services,
                 start=self._index, end=self._end, frame_call=self._literal_frame_call)
             self._rows = self._literal_rows
@@ -277,19 +563,38 @@ class ItemsReader(_BaseReader):
             # A materialized handle may contain many disk blocks: never turn its
             # entire row iterator into a tuple merely to seek to this split.
             count = plan.handle.row_count
+            from demiflow.execution.outputs.dataflow_handles import StoredMaterializedHandle
+            self._material_rows = type(plan.handle) is StoredMaterializedHandle
             self._typed_rows = hasattr(plan.handle, 'typed_rows')
-            rows = plan.handle.typed_rows() if self._typed_rows else plan.handle.rows()
+            rows = (plan.handle.material_rows() if self._material_rows else
+                    plan.handle.typed_rows() if self._typed_rows else plan.handle.rows())
         else:
             raise DataflowError("INVALID_CONTRACT", "ItemsReader requires items/materialized source")
-        self._end = int(split.locator.get("end", count))
-        if not self._start <= self._index <= self._end <= count:
-            raise DataflowError("INVALID_CONTRACT", "items cursor outside split range")
+        source_control_integer(count, 'Items source count')
+        self._end = source_control_integer(split.locator.get("end", count), 'Items split end')
+        if not self._start <= self._end <= count:
+            raise DataflowError("INVALID_CONTRACT", "items split outside its sealed count")
+        if not self._start <= self._index <= self._end:
+            raise DataflowError('INCOMPATIBLE_HISTORY' if restoring else 'INVALID_CONTRACT',
+                                "items cursor outside split range")
         self._rows = rows
         self._iterator = itertools.islice(rows, self._index, self._end)
 
+    def suspend_storage(self):
+        # Only this owner's known immutable artifact iterator is restartable.
+        # Keep the in-flight Record/cursor; closing is not acknowledgement.
+        if self._literal_rows is not None and not getattr(self, '_storage_suspended', False):
+            self._literal_rows.close()
+            self._storage_suspended = True
+
     def _advance(self) -> tuple[Any, dict[str, Any]] | None:
+        if getattr(self, '_storage_suspended', False):
+            self._setup(self._split)
+            self._storage_suspended = False
         if self._index >= self._end:
             return None
+        # Prove the next index before reading, publishing a schema or moving.
+        following = source_control_integer(self._index, 'Source index', advance=1)
         try:
             row = (self._literal_rows.next_row() if self._literal_rows is not None
                    else next(self._iterator))
@@ -298,12 +603,15 @@ class ItemsReader(_BaseReader):
                 self._schema_ref = self._literal_rows.last_schema_ref
         except StopIteration as exc:
             raise DataflowError("SOURCE_CHANGED", "materialized input ended before its sealed row count") from exc
-        if self._typed_rows:
+        if self._material_rows:
+            row, schema, self._material_refs = row
+            self._schema_ref = self._schemas.put(schema)
+        elif self._typed_rows:
             row, schema = row
             self._schema_ref = self._schemas.put(schema)
         position = {"index": self._index}
-        self._index += 1
-        self._offset = {"index": self._index}
+        self._index = following
+        self._offset = {"index": following}
         return row, position
 
     @property
@@ -311,16 +619,18 @@ class ItemsReader(_BaseReader):
         record = self._pending_record
         if self._literal_rows is None or record is None or record.inline is None:
             return 0
-        from demiflow.execution.contracts.record_codec import _typed_shape
-        return _typed_shape(record.inline, self._services.bounds.max_row_bytes)[1]
+        from demiflow.execution.contracts.record_codec import record_body_facts
+        return record_body_facts(record, self._services.bounds, need='native').native_bytes
 
     @property
     def pending_record_bytes(self):
         record = self._pending_record
         if self._literal_rows is None or record is None:
             return 0
-        from demiflow.execution.contracts.record_codec import retained_record_bytes
-        return retained_record_bytes(record, self._services.bounds)
+        from demiflow.execution.contracts.record_codec import _body_facts_bytes
+        # Lazy fact fields may grow after source publication. Recount only that
+        # fixed three-integer cache; an old cached total would omit this growth.
+        return self._pending_hold_bytes + _body_facts_bytes(record)
 
     @property
     def retained_bytes(self):
@@ -344,10 +654,10 @@ class ItemsReader(_BaseReader):
             retained=retained, **kwargs)
 
     def _teardown(self) -> None:
-        self._pending_record = None
-        close = getattr(self._rows, "close", None)
-        if close is not None:
-            close()
+        try:
+            _close_source_handles(self, ('_rows', '_literal_rows'))
+        finally:
+            self._iterator = None
 
     def _at_known_end(self) -> bool:
         return self._literal_items and self._index == self._end
@@ -360,140 +670,347 @@ class RangeReader(_BaseReader):
         plan = _source_plan(self._snapshot, self._services)
         if not isinstance(plan, RangeSource):
             raise DataflowError("INVALID_CONTRACT", "RangeReader requires a range source")
-        self._start = int(split.locator.get("start", 0))
-        self._end = int(split.locator.get("end", plan.count))
-        value = int(self._offset.get("next", self._start))
+        restoring = getattr(self, '_restoring', False)
+        count = source_control_integer(plan.count, 'Range count')
+        self._start = source_control_integer(split.locator.get("start", 0), 'Range split start')
+        self._end = source_control_integer(split.locator.get("end", count), 'Range split end')
+        if not self._start <= self._end <= count:
+            raise DataflowError("INVALID_CONTRACT", "range split outside its sealed count")
+        value = source_control_integer(self._offset.get("next", self._start), 'Range cursor next',
+                                       history=restoring)
         if value < self._start or value > self._end:
-            raise DataflowError("INVALID_CONTRACT", "range cursor outside split range")
+            raise DataflowError('INCOMPATIBLE_HISTORY' if restoring else 'INVALID_CONTRACT',
+                                "range cursor outside split range")
         self._value = value
 
     def _advance(self) -> tuple[Any, dict[str, Any]] | None:
         if self._value >= self._end:
             return None
+        # The increment is proven before the row or its position exists.
+        following = source_control_integer(self._value, 'Range next', advance=1)
         position = {"next": self._value}
         row = {"id": self._value}
-        self._value += 1
-        self._offset = {"next": self._value}
+        self._value = following
+        self._offset = {"next": following}
         return row, position
 
     def _at_known_end(self) -> bool:
         return self._value == self._end
 
 
+# TextIOWrapper reads and decodes 8 KiB per refill (its default _CHUNK_SIZE).
+_TEXT_CHUNK = 8192
+
+
+def _csv_field_width(pa, types):
+    """Largest decoded bytes per CSV field over ``types`` (inference: <= 8)."""
+    width = 8
+    for kind in types:
+        if pa.types.is_dictionary(kind):
+            kind = kind.index_type
+        if pa.types.is_large_string(kind) or pa.types.is_large_binary(kind):
+            size = 8
+        elif pa.types.is_string(kind) or pa.types.is_binary(kind):
+            size = 4
+        else:
+            try:
+                size = max(1, (kind.bit_width + 7) // 8)
+            except ValueError:
+                size = 32
+        width = max(width, size)
+    return width
+
+
+_EOF = object()
+
+
 class FileReader(_BaseReader):
     """Fixed file manifest with a per-format bounded decoder and one open FD."""
+
+    # Bytes the suspended format generator still retains (stream workspace,
+    # decoded Arrow batch, row-group pages, partial text line). It is reset only
+    # when that generator or stream actually exits.
+    _decode_hold = 0
+    _counts_pending = True
+
+    def _pending_shell_bytes(self, record):
+        from demiflow.execution.contracts.dataflow import BufferRowRef
+        from demiflow.execution.contracts.record_codec import retained_record_bytes, _record_native_bytes
+        if type(record.inline) is BufferRowRef:
+            # Native image/binary backing belongs to its 09 output owner and is
+            # already in that holding set; this reader keeps only the shell.
+            bounds = self._services.bounds
+            return retained_record_bytes(record, bounds) - _record_native_bytes(record, bounds)
+        return super()._pending_shell_bytes(record)
+
+    @property
+    def pending_inline_bytes(self):
+        from demiflow.execution.contracts.dataflow import BufferRowRef
+        record = self._pending_record
+        if record is None or record.inline is None or type(record.inline) is BufferRowRef:
+            return 0
+        from demiflow.execution.contracts.record_codec import record_body_facts
+        return record_body_facts(record, self._services.bounds, need='native').native_bytes
+
+    @property
+    def pending_record_bytes(self):
+        record = self._pending_record
+        if record is None:
+            return 0
+        from demiflow.execution.contracts.record_codec import _body_facts_bytes
+        return self._pending_hold_bytes + _body_facts_bytes(record)
+
+    @property
+    def buffered_bytes(self):
+        return self._decode_hold + self._native_source_hold
+
+    @property
+    def retained_bytes(self):
+        return self.buffered_bytes + self.pending_record_bytes
+
+    def _hold_decode(self, size):
+        self._decode_hold = size
+
+    def _admit_decode(self, peak):
+        """Admit a decoder peak that already includes this reader's holding.
+
+        Within a Worker the original shared frame call composes it with every
+        other admitted owner of the same grant; standalone readers use the
+        assignment's resident grant. Neither path creates another budget.
+        """
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        bounds = self._services.bounds
+        shared = getattr(self, '_shared_frame_call', None)
+        if shared is not None:
+            shared(admit_workspace, peak, bounds, _frame_source_reader_growth=self)
+            return
+        admit_workspace(peak, bounds,
+                        resident_bytes=stage_resident_bytes(getattr(self._services, 'assignment', None)),
+                        retained=self.retained_bytes - self.buffered_bytes)
+
+    def _format_io(self):
+        from demiflow.execution.contracts.record_codec import resident_limit
+        from .file_formats import read_chunk
+        bounds = self._services.bounds
+        resident = resident_limit(bounds, stage_resident_bytes(getattr(self._services, 'assignment', None)))
+        return dict(admit=self._admit_decode, hold=self._hold_decode,
+                    check_stop=self._services.check_stop), read_chunk(bounds, resident)
 
     def _setup(self, split: SourceSplit) -> None:
         plan = _source_plan(self._snapshot, self._services)
         if not isinstance(plan, FileSource):
             raise DataflowError("INVALID_CONTRACT", "FileReader requires a file source")
+        from .snapshots import _read_source_manifest, _options_digest
+        facts = self._snapshot.immutable_identity
+        if (facts.get('format') != plan.format or facts.get('options_digest') != _options_digest(plan.options)
+                or self._snapshot.manifest_ref is None
+                or facts.get('manifest_digest') != self._snapshot.manifest_ref.digest):
+            raise DataflowError('SOURCE_CHANGED', 'File declaration differs from its sealed snapshot')
+        manifest = _read_source_manifest(self._snapshot, store=self._services.store, bounds=self._services.bounds)
+        files = manifest.get('files')
+        if (type(files) is not list or len(files) != facts.get('file_count')
+                or len(files) != len(plan.paths)
+                or any(type(entry) is not dict or entry.get('path') != str(Path(path))
+                       for entry, path in zip(files, plan.paths))):
+            raise DataflowError('SOURCE_CHANGED', 'Sealed file path differs from its declaration or manifest membership')
         self._plan = plan
-        self._paths = tuple(plan.paths)
+        self._display_paths = tuple(str(Path(path)) for path in plan.paths)
+        self._paths = tuple(entry.get('read_path', entry['path']) for entry in files)
+        if any(not Path(path).is_absolute() for path in self._paths):
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Relative historical file source lacks a sealed read location')
         self._format = plan.format
         self._options = dict(plan.options)
-        self._file_start = int(split.locator.get("file_index", 0))
-        self._file_stop = min(len(self._paths), self._file_start + 1)
-        self._file_index = int(self._offset.get("file_index", self._file_start))
-        if not self._file_start <= self._file_index <= self._file_stop:
-            raise DataflowError("INVALID_CONTRACT", "file cursor outside assigned split")
-        self._record_index = int(self._offset.get("record_index", 0))
+        self._is_csv = self._format == 'csv'
+        restoring = getattr(self, '_restoring', False)
+        start = source_control_integer(split.locator.get('file_index', 0), 'File split ordinal')
+        offset = source_control_integer(self._offset.get('file_index', start), 'File cursor ordinal',
+                                        history=restoring)
+        ordinal = source_control_integer(self._offset.get('record_index', 0), 'File record ordinal',
+                                         history=restoring)
+        count = source_control_integer(len(files), 'File manifest count')
+        self._entries = tuple(files)
+        empty = split.locator.get('empty', False)
+        if type(empty) is not bool or (empty and (count or start or offset or ordinal)):
+            raise DataflowError('INVALID_CONTRACT', 'Empty file split differs from its sealed range')
+        self._file_start, self._file_index, self._record_index = start, offset, ordinal
+        self._file_stop = min(count, start + 1)
+        self._binary_fact = ((files[start].get('size'), files[start].get('sha256'))
+                             if self._format == 'binary_files' and start < count else None)
+        if not empty and not start < count:
+            raise DataflowError('INVALID_CONTRACT', 'File split outside its sealed manifest')
+        if (not start <= offset <= self._file_stop or offset == self._file_stop and ordinal
+                or self._eoi and offset != self._file_stop):
+            raise DataflowError('INCOMPATIBLE_HISTORY' if restoring else 'INVALID_CONTRACT',
+                                'File cursor outside assigned split')
         self._iter: Iterator[Any] | None = None
         self._stream: Any = None
-        if self._file_index < self._file_stop and not split.locator.get("empty"):
+        self._csv_read_path = None
+        empty = split.locator.get("empty", False)
+        if self._is_csv:
+            from demiflow.execution.sources.snapshots import open_csv_split
+            self._csv_read_path, self._stream = open_csv_split(
+                self._snapshot, plan, index=self._file_start, empty=empty, services=self._services)
+        if self._file_index < self._file_stop and not empty and not (self._is_csv and self._eoi):
             self._open_file(skip=self._record_index)
+        elif self._is_csv:
+            self._close_stream()
 
     def _open_file(self, *, skip: int) -> None:
-        self._close_stream()
+        """Reopen the current file and re-read exactly ``skip`` original rows.
+
+        Skipped rows still pass every decoder/size check, so a resume cannot
+        bypass a bad row. ``skip`` is the saved record_index of this file.
+        """
+        if type(skip) is not int or skip != self._record_index:
+            raise DataflowError('INVALID_CONTRACT', 'File reopen skip differs from its record cursor')
+        source_control_integer(skip, 'File reopen skip', history=getattr(self, '_restoring', False))
+        # Close any previous decoder first. A CSV split keeps its one verified
+        # stream from _setup; every other format opens its own descriptor.
+        _close_source_handles(self, ('_iter', '_input'))
         path = self._paths[self._file_index]
+        if self._format not in ('csv', 'binary_files'):
+            # Prove content now, before open() returns or any row is decoded;
+            # the decoder then reads only this descriptor. CSV/binary prove
+            # their own descriptor in open_csv_split/read_binary_row.
+            self._input = self._verified_input(path)
         self._iter = self._file_rows(path)
-        for _ in range(skip):
-            if next(self._iter, None) is None:
-                break
+        try:
+            for done in range(skip):
+                self._services.check_stop()
+                source_control_integer(done, 'File skipped rows', advance=1)
+                if next(self._iter, _EOF) is _EOF:
+                    raise StopIteration
+        except StopIteration as exc:
+            error = DataflowError("SOURCE_CHANGED", "source file ended before its saved cursor")
+            try:
+                self._close_stream()
+            except BaseException as cleanup:
+                error.add_note('File seek cleanup failed: ' + type(cleanup).__name__)
+            raise error from exc
+        except BaseException as error:
+            try:
+                self._close_stream()
+            except BaseException as cleanup:
+                error.add_note('File seek cleanup failed: ' + type(cleanup).__name__)
+            raise
         self._record_index = skip
 
     def _file_rows(self, path: str) -> Iterator[Any]:
         fmt = self._format
         options = self._options
+        display_path = self._display_paths[self._file_index]
+        from . import file_formats
+        io_hooks, chunk = self._format_io()
+        maximum = self._services.bounds.max_row_bytes
         if fmt in ("json", "jsonl"):
-            opener = gzip.open if path.endswith(".gz") else open
-            with opener(path, "rb") as stream:
+            stream, raw = self._binary_input(path)
+            with raw, stream:
                 prefix = stream.read(1)
                 while prefix and prefix.isspace():
+                    self._services.check_stop()
                     prefix = stream.read(1)
                 stream.seek(0)
                 if prefix == b"[":
-                    import ijson
-                    rows = ijson.items(stream, options.get("item_prefix") or "item", use_float=True)
+                    # Each selected item stays raw and bounded until the original
+                    # raw_workspace admission; ijson validates only the skeleton.
+                    rows = file_formats.json_items(stream, options.get("item_prefix") or "item",
+                                                   max_bytes=maximum, chunk=chunk, **io_hooks)
                 else:
-                    def lines():
-                        while True:
-                            line = stream.readline(self._services.bounds.max_row_bytes + 1)
-                            if not line:
-                                return
-                            if len(line) > self._services.bounds.max_row_bytes:
-                                raise DataflowError("BUDGET_EXCEEDED", "JSON line exceeds max_row_bytes")
-                            if line.strip():
-                                yield json.loads(line)
-                    rows = lines()
-                for row in rows:
-                    if not isinstance(row, dict):
-                        raise DataflowError("INVALID_CONTRACT", "JSON Dataset requires object rows")
-                    if options.get("include_paths"):
-                        row = {**row, "path": path}
-                    yield row
+                    rows = file_formats.json_lines(stream, max_bytes=maximum, **io_hooks)
+                try:
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            raise DataflowError("INVALID_CONTRACT", "JSON Dataset requires object rows")
+                        if options.get("include_paths"):
+                            # A new mapping shell coexists with the parsed row.
+                            self._admit_decode(self._decode_hold + sys.getsizeof(row) + 256)
+                            row = {**row, "path": display_path}
+                        box = [row]
+                        del row
+                        yield box.pop()
+                finally:
+                    rows.close()
             return
         if fmt == "records":
-            from demiflow.data.records import iter_file_records
-
-            record_format = "json" if fmt == "json" else ("text" if fmt == "text" else "jsonl")
-            if fmt == "records":
-                record_format = options.get("format", "jsonl")
-            yield from iter_file_records(
-                path, format=record_format, item_prefix=options.get("item_prefix"),
+            rows = file_formats.located_records(
+                path, format=options.get("format", "jsonl"), item_prefix=options.get("item_prefix"),
                 max_records=options.get("max_records"), missing=options.get("missing", "error"),
-            )
+                max_bytes=maximum, chunk=chunk, open_input=self._binary_input, **io_hooks)
+            try:
+                yield from rows
+            finally:
+                rows.close()
             return
         if fmt == "text":
             encoding = str(options.get("encoding", "utf-8"))
             drop_empty = bool(options.get("drop_empty_lines", True))
-            opener = gzip.open if path.endswith(".gz") else open
-            with opener(path, "rt", encoding=encoding) as stream:
-                for line in stream:
-                    text = line.rstrip("\n")
-                    if text or not drop_empty:
-                        yield {"text": text}
+            stream, raw = self._binary_input(path)
+            with raw, stream:
+                # {"text": line} encodes at least one byte per code point.
+                lines = file_formats.text_lines(stream, encoding=encoding, max_chars=maximum,
+                                                chunk=chunk, **io_hooks)
+                try:
+                    for text in lines:
+                        box = [{"text": text}] if text or not drop_empty else []
+                        del text
+                        if box:
+                            yield box.pop()
+                finally:
+                    lines.close()
             return
         if fmt == "binary_files":
-            include_paths = bool(options.get("include_paths", False))
-            maximum = self._services.bounds.max_row_bytes
-            with open(path, 'rb') as stream:
-                data = stream.read(maximum + 1)
-            if len(data) > maximum:
-                raise DataflowError('BUDGET_EXCEEDED', 'Binary file exceeds max_row_bytes')
-            yield {'bytes': data, **({'path': path} if include_paths else {})}
+            from .binary_rows import read_binary_row
+            yield read_binary_row(self, path, display_path=display_path, chunk=chunk)
             return
         if fmt == "csv":
             if any(options.get(key) is not None for key in
                    ('read_options', 'parse_options', 'convert_options')):
                 yield from self._native_csv_rows(path)
                 return
-            opener = gzip.open if path.endswith(".gz") else open
-            with opener(path, "rt", newline="", encoding="utf-8") as stream:
-                for row in csv.DictReader(stream):
-                    yield {**row, 'path': path} if options.get('include_paths') else row
+            from demiflow.execution.contracts.record_codec import resident_limit
+            from demiflow.execution.sources.csv_source import string_csv_rows
+            bounds = self._services.bounds
+            resident = resident_limit(bounds, stage_resident_bytes(getattr(self._services, 'assignment', None)))
+            workspace = min(bounds.max_batch_bytes,
+                            resident - bounds.max_row_bytes - self._stream.raw.workspace_bytes)
+            self._stream.raw.check_version()
+            # Verified split stream plus our TextIOWrapper's decoded chunk
+            # (8 KiB of bytes decode to at most 8 Ki code points).
+            stream_bytes = (self._stream.raw.workspace_bytes + _TEXT_CHUNK
+                            + 4 * _TEXT_CHUNK + sys.getsizeof(''))
+            payload = self._stream
+            if self._csv_read_path.endswith(".gz"):
+                payload = gzip.GzipFile(fileobj=payload, mode="rb")
+            # The verified split stream's buffers stay held between rows; each
+            # logical record's parser workspace is admitted before every read.
+            self._admit_decode(stream_bytes)
+            self._hold_decode(stream_bytes)
+            try:
+                with io.TextIOWrapper(payload, newline="", encoding="utf-8") as stream:
+                    for row in string_csv_rows(stream, record_bytes=bounds.max_row_bytes,
+                                               workspace_bytes=workspace, check_stop=self._services.check_stop,
+                                               admit=lambda peak: self._admit_decode(stream_bytes + peak),
+                                               hold=lambda header: self._hold_decode(stream_bytes + header)):
+                        if options.get('include_paths'):
+                            row['path'] = self._display_paths[self._file_index]
+                        box = [row]
+                        del row
+                        yield box.pop()
+            finally:
+                self._hold_decode(0)
             return
         if fmt == "parquet":
-            import pyarrow.parquet as pq
-
-            columns = options.get("columns")
-            with pq.ParquetFile(path) as parquet:
-                # One row per decoded batch bounds conversion independently of
-                # row-group size; oversize rows are rejected before publication.
-                for batch in parquet.iter_batches(batch_size=1, columns=columns):
-                    if batch.nbytes > self._services.bounds.max_row_bytes:
-                        raise DataflowError("BUDGET_EXCEEDED", "Parquet row exceeds max_row_bytes")
-                    self._schema_ref = self._schemas.put(batch.schema)
-                    yield from batch.to_pylist()
+            from .arrow_payload import native_source_rows
+            rows = file_formats.parquet_rows(
+                path, columns=options.get("columns"), bounds=self._services.bounds, chunk=chunk,
+                open_input=self._take_input,
+                on_schema=lambda schema: setattr(self, '_schema_ref', self._schemas.put(schema)),
+                native_rows=lambda batch: native_source_rows(batch, reader=self),
+                **io_hooks)
+            try:
+                yield from rows
+            finally:
+                rows.close()
             return
         if fmt == "images":
             yield from self._image_rows(path)
@@ -510,6 +1027,8 @@ class FileReader(_BaseReader):
         """
         import pyarrow as pa
         import pyarrow.csv as pacsv
+        from demiflow.execution.contracts.record_codec import resident_limit
+        from demiflow.execution.sources.csv_source import arrow_csv_input
 
         options, bounds = self._options, self._services.bounds
         read_options = options.get('read_options')
@@ -521,15 +1040,48 @@ class FileReader(_BaseReader):
         # The source profile owns max_batch_bytes + max_row_bytes. Keep the
         # input block and lookahead together with the converted batch within
         # the first window; the yielded Python row uses the second window.
+        resident = resident_limit(bounds, stage_resident_bytes(getattr(self._services, 'assignment', None)))
         batch_window = min(bounds.max_batch_bytes,
-                           bounds.max_resident_bytes - bounds.max_row_bytes)
+                           resident - bounds.max_row_bytes - self._stream.raw.workspace_bytes)
         if 2 * block_bytes >= batch_window:
             raise DataflowError('BUDGET_EXCEEDED',
                                 'CSV input blocks leave no decoded batch budget')
-        with pacsv.open_csv(path, read_options=read_options,
-                            parse_options=options.get('parse_options'),
-                            convert_options=options.get('convert_options')) as reader:
+        self._stream.raw.check_version()
+        from demiflow.execution.outputs.row_memory import arrow_row_bound
+        # The verified split stream and Arrow's input block plus lookahead are
+        # held for the whole scan; admit them before open_csv reads the first
+        # block (which it does to infer the schema).
+        input_hold = self._stream.raw.workspace_bytes + 2 * block_bytes
+        self._admit_decode(input_hold)
+        self._hold_decode(input_hold)
+        try:
+            yield from self._native_csv_batches(pa, pacsv, read_options, block_bytes, batch_window,
+                                                input_hold, arrow_row_bound)
+        finally:
+            self._hold_decode(0)
+
+    def _native_csv_batches(self, pa, pacsv, read_options, block_bytes, batch_window,
+                            input_hold, arrow_row_bound):
+        from demiflow.execution.sources.csv_source import arrow_csv_input
+        options, bounds = self._options, self._services.bounds
+        # Each input byte ends at most one field. A decoded batch built from
+        # the current block plus its carried partial row therefore holds at
+        # most 2*block fields of the widest fixed/offset column type, its
+        # variable-length bytes and validity bits. Arrow decodes the first
+        # block inside open_csv for inference (types <= 8 bytes unless the
+        # explicit column_types are wider), so admit that before opening.
+        convert = options.get('convert_options')
+        width = _csv_field_width(pa, (convert.column_types.values()
+                                      if convert is not None and convert.column_types else ()))
+        self._admit_decode(input_hold + 2 * block_bytes * (width + 2))
+        with (arrow_csv_input(self._stream, self._csv_read_path) as input_stream,
+              pacsv.open_csv(input_stream, read_options=read_options,
+                             parse_options=options.get('parse_options'),
+                             convert_options=convert) as reader):
             schema = reader.schema
+            # Later batches also add the per-column buffer alignment padding.
+            decode_bound = (2 * block_bytes * (max(width, _csv_field_width(pa, schema.types)) + 2)
+                            + 3 * 64 * max(1, len(schema)))
             if options.get('include_paths'):
                 index = schema.get_field_index('path')
                 field = pa.field('path', pa.string())
@@ -538,6 +1090,7 @@ class FileReader(_BaseReader):
             ordinal = 0
             while True:
                 self._services.check_stop()
+                self._admit_decode(input_hold + decode_bound)
                 try:
                     batch = reader.read_next_batch()
                 except StopIteration:
@@ -548,11 +1101,21 @@ class FileReader(_BaseReader):
                     if batch.get_total_buffer_size() + 2 * block_bytes > batch_window:
                         raise DataflowError('BUDGET_EXCEEDED',
                                             'CSV decoded buffers and input blocks exceed batch budget')
+                    held = input_hold + batch.get_total_buffer_size()
+                    self._hold_decode(held)
+                    following = source_control_integer(ordinal, 'CSV record_index', advance=batch.num_rows)
+                    from demiflow.execution.sources.arrow_payload import native_source_rows
+                    extra = (('path', self._display_paths[self._file_index]),) if options.get('include_paths') else ()
+                    native = native_source_rows(batch, reader=self, extra_fields=extra)
+                    if native is not None:
+                        yield from native
+                        ordinal = following
+                        continue
                     if self._snapshot.immutable_identity.get('record_carrier_v1') == 'mapped_arrow':
                         from demiflow.execution.sources.arrow_payload import publish_source_rows
                         yield from publish_source_rows(batch, reader=self, retained_bytes=2 * block_bytes,
                             position_at=lambda i: {'file_index':self._file_index, 'record_index':ordinal + i})
-                        ordinal += batch.num_rows
+                        ordinal = following
                         continue
                     for index in range(batch.num_rows):
                         self._services.check_stop()
@@ -560,86 +1123,77 @@ class FileReader(_BaseReader):
                         try:
                             if part.nbytes > bounds.max_row_bytes:
                                 raise DataflowError('BUDGET_EXCEEDED', 'CSV row exceeds max_row_bytes')
+                            # The Python row coexists with the held batch; bound
+                            # it from offsets/types before to_pylist allocates.
+                            self._admit_decode(held + arrow_row_bound(part, 0) + 256)
                             row = part.to_pylist()[0]
                         finally:
                             del part
                         if options.get('include_paths'):
-                            row['path'] = path
-                        yield row
+                            row['path'] = self._display_paths[self._file_index]
+                        box = [row]
                         del row
+                        yield box.pop()
+                    ordinal = following
                 finally:
                     # Do not retain a previous batch while asking Arrow to
                     # allocate and decode the next one.
                     del batch
+                    self._hold_decode(input_hold)
+
+    def _verified_input(self, path):
+        """This split file, content-proven on the descriptor decoders read."""
+        from .snapshots import open_verified_file
+        io_hooks, chunk = self._format_io()
+        return open_verified_file(path, self._entries[self._file_index], chunk=chunk,
+                                  admit=io_hooks['admit'], check_stop=io_hooks['check_stop'])
+
+    def _take_input(self, path):
+        raw, self._input = getattr(self, '_input', None), None
+        return raw if raw is not None else self._verified_input(path)
+
+    def _binary_input(self, path):
+        """Buffered (optionally gzip) view over the verified descriptor."""
+        raw = self._take_input(path)
+        try:
+            if path.endswith('.gz'):
+                return gzip.GzipFile(fileobj=raw, mode='rb'), raw
+            return io.BufferedReader(raw), raw
+        except BaseException:
+            raw.close()
+            raise
 
     def _image_rows(self, path: str) -> Iterator[Any]:
-        from PIL import Image
-        import numpy as np
-        options, bounds = self._options, self._services.bounds
-        maximum = int(options.get('max_pixels', 64 * 1024 * 1024))
-        size, mode = options.get('size'), options.get('mode')
-        if size is not None and (not isinstance(size, (tuple, list)) or len(size) != 2
-                or any(type(n) is not int or n <= 0 for n in size)):
-            raise DataflowError('INVALID_CONTRACT', 'Image size requires positive (height, width)')
-        if mode is not None and (not isinstance(mode, str) or mode not in Image.MODES):
-            raise DataflowError('INVALID_CONTRACT', 'Image mode is not supported by Pillow')
-        with Image.open(path) as opened:
-            width, height = opened.size
-            target_height, target_width = size or (height, width)
-            source_bytes = width * height * max(4, len(opened.getbands()))
-            target_bytes = target_width * target_height * 4
-            if max(width * height, target_width * target_height) > maximum:
-                raise DataflowError('BUDGET_EXCEEDED', 'Image exceeds decode pixel budget')
-            if max(source_bytes, target_bytes) > bounds.max_row_bytes:
-                raise DataflowError('BUDGET_EXCEEDED', 'Decoded image exceeds max_row_bytes')
-            # Input decoder, resize/conversion and ndarray/serialization copies
-            # can coexist. Admit their conservative upper bound before load.
-            peak = source_bytes + 4 * target_bytes
-            if peak > min(bounds.max_resident_bytes, bounds.max_batch_bytes):
-                raise DataflowError('BUDGET_EXCEEDED', 'Image decode/conversion copies exceed resident budget')
-            opened.load()
-            image, temporary = opened, []
-            try:
-                if image.size != (target_width, target_height):
-                    image = image.resize((target_width, target_height), resample=Image.Resampling.BILINEAR)
-                    temporary.append(image)
-                if mode is not None and image.mode != mode:
-                    image = image.convert(mode)
-                    temporary.append(image)
-                # Own the ndarray bytes; closing Pillow cannot retain a decoder
-                # buffer or mutate a row already handed to the next stage.
-                array = np.array(image, copy=True)
-                yield {'image': array, **({'path': path} if options.get('include_paths', False) else {})}
-            finally:
-                for image in reversed(temporary):
-                    image.close()
+        from .image_rows import read_image_row
+        # Pillow decodes from the very descriptor whose content was proven.
+        with self._take_input(path) as stream:
+            box = [read_image_row(self, stream, display_path=self._display_paths[self._file_index])]
+        yield box.pop()
 
     def _close_stream(self) -> None:
-        if self._stream is not None:
-            try:
-                self._stream.close()
-            finally:
-                self._stream = None
-        if self._iter is not None:
-            close = getattr(self._iter, "close", None)
-            if close is not None:
-                close()
-        self._iter = None
+        _close_source_handles(self, ('_iter', '_input', '_stream'))
 
     def _advance(self) -> tuple[Any, dict[str, Any]] | None:
         while self._file_index < self._file_stop:
+            # Both counters are proven advanceable before any decoder read.
+            following = source_control_integer(self._record_index, 'File record_index', advance=1)
             if self._iter is None:
                 self._open_file(skip=0)
-            row = next(self._iter, None)
-            if row is not None:
+            row = next(self._iter, _EOF)
+            if row is None:
+                raise DataflowError('INVALID_CONTRACT', 'File source produced a None row')
+            if row is not _EOF:
                 position = {"file_index": self._file_index, "record_index": self._record_index}
-                self._record_index += 1
-                self._offset = {"file_index": self._file_index, "record_index": self._record_index}
+                self._record_index = following
+                self._offset = {"file_index": self._file_index, "record_index": following}
                 return row, position
+            next_file = source_control_integer(self._file_index, 'File file_index', advance=1)
+            if next_file > self._file_stop:
+                raise DataflowError('INVALID_CONTRACT', 'File cursor would leave its assigned split')
             self._close_stream()
-            self._file_index += 1
+            self._file_index = next_file
             self._record_index = 0
-            self._offset = {"file_index": self._file_index, "record_index": 0}
+            self._offset = {"file_index": next_file, "record_index": 0}
         return None
 
     def _teardown(self) -> None:
@@ -657,17 +1211,31 @@ class LanceReader(_BaseReader):
             raise DataflowError("INVALID_CONTRACT", "LanceReader requires a Lance source")
         self._plan = plan
         self._version = self._snapshot.immutable_identity["version"]
-        if int(self._offset.get("version", self._version)) != self._version:
+        if (type(self._offset.get('version', self._version)) is not int
+                or self._offset.get('version', self._version) != self._version):
             raise DataflowError("INCOMPATIBLE_HISTORY", "Lance cursor differs from the pinned source version")
         self._fragment_ids = tuple(split.locator.get("fragment_ids", ()))
         self._global = bool(split.locator.get("global_query", False))
         self._arrow_cursor = None
-        target_fragment = int(self._offset.get("fragment_id", 0))
-        target_offset = int(self._offset.get("row_offset", 0))
+        restoring = getattr(self, '_restoring', False)
+        target_fragment = self._offset.get('fragment_id', 0)
+        target_offset = source_control_integer(self._offset.get('row_offset', 0), 'Lance row offset',
+                                               history=restoring)
+        if (type(target_fragment) is not int or target_fragment < 0
+                or not self._global and self._fragment_ids and target_fragment not in self._fragment_ids
+                or (self._global or not self._fragment_ids) and target_fragment != 0):
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Lance cursor names a fragment outside its sealed split')
+        if not self._global and not self._fragment_ids and target_offset:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Empty Lance split has a nonempty cursor')
         self._fragment_id = target_fragment
         self._row_offset = target_offset
         saved = self._offset.get('arrow_batch')
-        self._rows = self._iter_rows()
+        if saved is not None and self._chunk_services_base is not None:
+            # A whole-run shared batch artifact cannot be re-entered by a
+            # chunked source whose payloads must stay inside one chunk scope.
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Chunked Lance source cannot resume a whole arrow_batch cursor')
+        self._scan_rows = self._iter_rows()
+        self._rows = self._scan_rows
         prefix = None
         if saved is not None:
             from demiflow.execution.storage.arrow_payload import ArrowBatchCache
@@ -677,28 +1245,54 @@ class LanceReader(_BaseReader):
             from demiflow.execution.contracts.record_codec import ARROW_BATCH_MEDIA
             if ref.media_type != ARROW_BATCH_MEDIA:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Lance cursor does not reference a source batch')
-            batch, header = cache.load(ref)
-            if (header['source_id'] != self._snapshot.source_id or header['split_id'] != split.split_id
-                    or header['version'] != self._version or header['fragment_id'] != target_fragment
-                    or not header['start'] <= target_offset <= header['start'] + header['count']):
-                raise DataflowError('INCOMPATIBLE_HISTORY', 'Arrow cursor differs from the original source binding')
-            self._schema_ref = self._schemas.put(batch.schema)
-            begin = target_offset
-            target_offset = header['start'] + header['count']
-            prefix = ((target_fragment, offset, ArrowPayload(ref, header['sizes'][offset - header['start']]))
-                      for offset in range(begin, target_offset))
-            cache.close()
-            del batch
+            try:
+                batch, header = cache.load(ref)
+                if (header['source_id'] != self._snapshot.source_id or header['split_id'] != split.split_id
+                        or header['version'] != self._version or header['fragment_id'] != target_fragment
+                        or not header['start'] <= target_offset <= header['start'] + header['count']):
+                    raise DataflowError('INCOMPATIBLE_HISTORY', 'Arrow cursor differs from the original source binding')
+                source_control_integer(header['count'], 'Lance batch count', history=True)
+                source_control_integer(header['start'], 'Lance batch start', advance=header['count'], history=True)
+                self._schema_ref = self._schemas.put(batch.schema)
+                begin = target_offset
+                target_offset = header['start'] + header['count']
+                prefix = ((target_fragment, offset, ArrowPayload(ref, header['sizes'][offset - header['start']]))
+                          for offset in range(begin, target_offset))
+                del batch
+            finally:
+                cache.close()
         if target_fragment or target_offset:
-            # Offset denotes the next unread row. Keep the matching row and
-            # advance into the following fragment when the saved fragment ended.
-            order = {fragment: index for index, fragment in enumerate(self._fragment_ids)}
-            target_index = order.get(target_fragment, 0)
-            self._rows = itertools.dropwhile(
-                lambda item: (order.get(item[0], 0), item[1]) < (target_index, target_offset),
-                self._rows)
+            self._rows = self._resume_rows(self._scan_rows, target_fragment, target_offset)
         if prefix is not None:
-            self._rows = itertools.chain(prefix, self._rows)
+            self._rows = self._prepend_rows(prefix, self._rows)
+
+    def _resume_rows(self, rows, fragment, offset):
+        order = {value: index for index, value in enumerate(self._fragment_ids)}
+        target = (0 if self._global else order[fragment], offset)
+        seen = 0
+        try:
+            for item in rows:
+                rank = 0 if self._global else order[item[0]]
+                if rank == target[0]:
+                    seen = item[1] + 1
+                if (rank, item[1]) >= target:
+                    if rank > target[0] and seen != offset:
+                        raise DataflowError('SOURCE_CHANGED', 'Lance source ended before its saved row cursor')
+                    yield item
+                    yield from rows
+                    return
+            if seen != offset:
+                raise DataflowError('SOURCE_CHANGED', 'Lance source ended before its saved row cursor')
+        finally:
+            rows.close()
+
+    @staticmethod
+    def _prepend_rows(prefix, rows):
+        try:
+            yield from prefix
+            yield from rows
+        finally:
+            rows.close()
 
     def pinned_keys(self, field, *, positions):
 
@@ -743,11 +1337,19 @@ class LanceReader(_BaseReader):
             offset = self._row_offset if index == 0 else 0
             if frag_id not in by_id:
                 raise DataflowError('SOURCE_CHANGED', 'pinned source fragment disappeared')
-            for batch in _iter_scan(query, dataset=dataset, batch_size=count, batch_bytes=workspace,
-                                    fragments=[by_id[frag_id]], offset=offset):
-                if batch.num_rows:
-                    yield frag_id, offset, batch
-                    offset += batch.num_rows
+            batches = _iter_scan(query, dataset=dataset, batch_size=count, batch_bytes=workspace,
+                                 fragments=[by_id[frag_id]], offset=offset)
+            try:
+                for batch in batches:
+                    if batch.num_rows:
+                        # The batch's end offset is proven before it is visible.
+                        following = source_control_integer(offset, 'Lance row_offset', advance=batch.num_rows)
+                        yield frag_id, offset, batch
+                        offset = following
+            finally:
+                close = getattr(batches, 'close', None)
+                if close is not None:
+                    close()
 
     def next_arrow_batch(self, max_rows, max_bytes):
         """Advance to the next unread source row only for the returned contiguous slice."""
@@ -755,8 +1357,9 @@ class LanceReader(_BaseReader):
         self._check_open()
         if self._eoi:
             return None
-        if max_rows <= 0 or max_bytes <= 0:
-            raise DataflowError('INVALID_CONTRACT', 'native scan needs positive row and byte credit')
+        if (type(max_rows) is not int or type(max_bytes) is not int
+                or max_rows <= 0 or max_bytes <= 0):
+            raise DataflowError('INVALID_CONTRACT', 'native scan needs positive integer row and byte credit')
         if not hasattr(self, '_batch_scan'):
             self._batch_scan = self._native_batches()
             self._batch_remainder = None
@@ -785,11 +1388,15 @@ class LanceReader(_BaseReader):
             for index in range(size):
                 if row_upper(piece, index) > bounds.max_row_bytes:
                     _encoded_size(fallback_row(piece, index), max_bytes=bounds.max_row_bytes)
-        self._batch_remainder = ((fragment, offset + size, batch.slice(size))
+        # Every counter is proven before any reader state moves; a failure
+        # leaves the remainder and cursor exactly where they were.
+        following_sequence = source_control_integer(self._next_sequence, 'Source next_sequence', advance=size)
+        following = source_control_integer(offset, 'Lance row_offset', advance=size)
+        self._batch_remainder = ((fragment, following, batch.slice(size))
                                  if size < batch.num_rows else None)
-        self._fragment_id, self._row_offset = fragment, offset + size
-        self._offset = {'version': self._version, 'fragment_id': fragment, 'row_offset': offset + size}
-        self._next_sequence += size
+        self._fragment_id, self._row_offset = fragment, following
+        self._offset = {'version': self._version, 'fragment_id': fragment, 'row_offset': following}
+        self._next_sequence = following_sequence
         return piece
 
     def _iter_rows(self) -> Iterator[tuple[int, int, Any]]:
@@ -830,11 +1437,19 @@ class LanceReader(_BaseReader):
             exact = replace(exact, batch_size=min(exact.batch_size, batch_rows))
         self._arrow_scan_rows = getattr(exact, 'batch_size', None) or batch_rows
         def rows(batch, fragment_id, start):
-            if batch.nbytes > self._services.bounds.max_batch_bytes:
-                raise DataflowError('BUDGET_EXCEEDED', 'Lance decoded batch exceeds max_batch_bytes')
+            if batch.get_total_buffer_size() > self._services.bounds.max_batch_bytes:
+                raise DataflowError('BUDGET_EXCEEDED', 'Lance decoded backing exceeds max_batch_bytes')
+            # Every position this batch can publish is proven before any
+            # schema, carrier or row exists.
+            source_control_integer(start, 'Lance row_offset', advance=batch.num_rows)
             if columns and exact.projection:
                 batch = batch.select(columns)
             self._schema_ref = self._schemas.put(batch.schema)
+            from demiflow.execution.sources.arrow_payload import native_source_rows
+            native = native_source_rows(batch, reader=self)
+            if native is not None:
+                yield from native
+                return
             from demiflow.execution.sources.arrow_payload import publish_batch
             from demiflow.execution.contracts.record_codec import ArrowPayload
             from demiflow.execution.sources.arrow_payload import fallback_row
@@ -860,29 +1475,36 @@ class LanceReader(_BaseReader):
                 yield fallback_row(batch, index)
         def scan_batches(fragments=None):
             batches = _iter_scan(exact, batch_size=batch_rows, fragments=fragments, dataset=dataset)
-            if self.batch_carrier == 'mapped_arrow.v1':
-                # A scanner may admit just one worst-case row per fetch. Group
-                # its *actual* small buffers before creating an IPC artifact.
-                from demiflow.execution.contracts.record_codec import _MAX_ROWS as ARROW_MAX_ROWS
-                from demiflow.execution.sources.arrow_payload import compact_scan_batches
-                target = limit_value(self._services, 'batch_rows', self._plan.query.batch_size or ARROW_MAX_ROWS)
-                yield from compact_scan_batches(batches, services=self._services, target_rows=target)
-            else:
-                yield from batches
+            try:
+                if self.batch_carrier == 'mapped_arrow.v1':
+                    # A scanner may admit just one worst-case row per fetch. Group
+                    # its *actual* small buffers before creating an IPC artifact.
+                    from demiflow.execution.contracts.record_codec import _MAX_ROWS as ARROW_MAX_ROWS
+                    from demiflow.execution.sources.arrow_payload import compact_scan_batches
+                    target = limit_value(self._services, 'batch_rows', self._plan.query.batch_size or ARROW_MAX_ROWS)
+                    yield from compact_scan_batches(batches, services=self._services, target_rows=target)
+                else:
+                    yield from batches
+            finally:
+                close = getattr(batches, 'close', None)
+                if close is not None:
+                    close()
 
         if isinstance(exact, LanceVectorSearchSpec):
             index = 0
             for batch in _iter_vector(exact, batch_size=batch_rows):
                 for row in rows(batch, 0, index):
+                    following = source_control_integer(index, 'Lance row_offset', advance=1)
                     yield 0, index, row
-                    index += 1
+                    index = following
             return
         if self._global:
             row_offset = 0
             for batch in scan_batches():
                 for row in rows(batch, 0, row_offset):
+                    following = source_control_integer(row_offset, 'Lance row_offset', advance=1)
                     yield 0, row_offset, row
-                    row_offset += 1
+                    row_offset = following
             return
         if dataset is None:
             dataset = open_lance_dataset(exact.uri, self._version, exact.storage_options)
@@ -894,23 +1516,30 @@ class LanceReader(_BaseReader):
             row_offset = 0
             for batch in scan_batches([fragment]):
                 for row in rows(batch, fragment_id, row_offset):
+                    following = source_control_integer(row_offset, 'Lance row_offset', advance=1)
                     yield fragment_id, row_offset, row
-                    row_offset += 1
+                    row_offset = following
 
     def _advance(self) -> tuple[Any, dict[str, Any]] | None:
+        # The scan generator proves each batch's offsets before publishing a
+        # carrier; the current cursor must also still be advanceable.
+        source_control_integer(self._row_offset, 'Lance row_offset', advance=1)
         item = next(self._rows, None)
         if item is None:
             return None
         fragment_id, row_offset, row = item
+        following = source_control_integer(row_offset, 'Lance row_offset', advance=1)
         position = {"version": self._version, "fragment_id": fragment_id, "row_offset": row_offset}
         from demiflow.execution.sources.lance_key_source import LanceKeySource
         if isinstance(self._plan, LanceKeySource):
             row = dict(row)
             position["row_id"] = row.pop("_rowid")
+            if type(position['row_id']) is not int or not 0 <= position['row_id'] < 2**64:
+                raise DataflowError('SOURCE_CHANGED', 'Lance native row_id is not its fixed uint64 value')
         self._fragment_id = fragment_id
-        self._row_offset = row_offset + 1
+        self._row_offset = following
         self._offset = {"version": self._version, "fragment_id": fragment_id,
-                        "row_offset": row_offset + 1}
+                        "row_offset": following}
         from demiflow.execution.contracts.record_codec import ArrowPayload
         from demiflow.execution.contracts.record_codec import ARROW_BATCH_MEDIA
         if isinstance(row, ArrowPayload) and row.ref.media_type == ARROW_BATCH_MEDIA:
@@ -919,14 +1548,10 @@ class LanceReader(_BaseReader):
         return row, position
 
     def _teardown(self):
-        if hasattr(self, '_batch_scan'):
-            self._batch_scan.close()
-            self._batch_remainder = None
-        self._native_dataset = None
-        rows, self._rows = self._rows, iter(())
-        close = getattr(rows, 'close', None)
-        if close is not None:
-            close()
+        try:
+            _close_source_handles(self, ('_batch_scan', '_rows', '_scan_rows'))
+        finally:
+            self._batch_remainder = self._native_dataset = self._arrow_cursor = None
 
 
 class SqlReader(_BaseReader):
@@ -937,6 +1562,10 @@ class SqlReader(_BaseReader):
         if not isinstance(plan, SqlSource):
             raise DataflowError("INVALID_CONTRACT", "SqlReader requires a SQL source")
         self._plan = plan
+        if self._snapshot.replay not in ('attempt_only', 'durable_spool'):
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Ordinary SQL cannot resume an unproven seek snapshot')
+        if self._snapshot.replay == 'durable_spool' and self._restoring and self._offset.get('spool') is None:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'SQL recovery requires its already completed spool')
         self._snapshot_id = self._offset.get("snapshot_id")
         self._keyset = self._snapshot.immutable_identity.get("keyset")
         self._last_key = self._offset.get("last_key")
@@ -944,7 +1573,7 @@ class SqlReader(_BaseReader):
         self._cursor = None
         self._columns: tuple[str, ...] = ()
         self._spooled: Iterator[Any] | None = None
-        self._spool_index = 0
+        self._spool_index = source_control_integer(0 if self._offset.get('last_key') is None else self._offset['last_key'], 'SQL source ordinal')
         if self._snapshot.replay == "durable_spool":
             self._open_spool()
         else:
@@ -959,10 +1588,16 @@ class SqlReader(_BaseReader):
         if spool is None:
             def chunks():
                 rows = self._capture()
+                written = 0
                 try:
                     for row in rows:
                         self._services.check_stop()
-                        yield _encode_payload(row, max_bytes=bounds.max_row_bytes) + b'\n'
+                        chunk = _encode_payload(row, max_bytes=bounds.max_row_bytes) + b'\n'
+                        # Cumulative encoded bytes are a control count: proven
+                        # before the chunk reaches the store.
+                        written = source_control_integer(written, 'SQL spool encoded bytes', advance=len(chunk))
+                        yield chunk
+                        del chunk
                 finally:
                     rows.close()
             # put reserves the disk allowance before the generator queries SQL.
@@ -973,7 +1608,9 @@ class SqlReader(_BaseReader):
                 "key": ref.key, "media_type": ref.media_type}}
         else:
             ref = ArtifactRef(**dict(spool))
-        self._spool_index = int(self._offset.get("last_key") or 0)
+        position = self._offset.get('last_key')
+        self._spool_index = source_control_integer(0 if position is None else position, 'SQL spool ordinal',
+                                                   history=getattr(self, '_restoring', False))
         if ref.media_type == "application/vnd.demiflow.sql-spool.v3":
             # Already sealed legacy images keep their identity. Admit their
             # whole-object format before decoding; new captures never use it.
@@ -1004,67 +1641,98 @@ class SqlReader(_BaseReader):
     def _connect(self) -> Any:
         return self._plan.connection_factory()
 
+    @staticmethod
+    def _column_names(cursor):
+        description = cursor.description
+        if type(description) not in (tuple, list) or not 0 < len(description) <= 65536:
+            raise DataflowError('INVALID_CONTRACT', 'SQL cursor has no complete column description')
+        if any(type(item) not in (tuple, list) or not item for item in description):
+            raise DataflowError('INVALID_CONTRACT', 'SQL cursor column description is incomplete')
+        names = tuple(item[0] for item in description)
+        if (any(type(name) is not str or not name for name in names)
+                or len(set(names)) != len(names)):
+            raise DataflowError('INVALID_CONTRACT', 'SQL column names must be unique strings')
+        return names
+
     def _capture(self) -> Iterator[Any]:
         connection = self._connect()
+        cursor = None
+        failure = None
         try:
             cursor = connection.cursor()
-            params = self._plan.options.get("sql_params") or ()
+            params = self._plan.options.get('sql_params') or ()
             cursor.execute(self._plan.sql, params)
-            names = tuple(item[0] for item in cursor.description)
-            for values in cursor:
+            names = self._column_names(cursor)
+            count = 0
+            while True:
+                following = source_control_integer(count, 'SQL captured rows', advance=1)
+                self._services.check_stop()
+                values = cursor.fetchone()
+                if values is None:
+                    return
+                if len(values) != len(names):
+                    raise DataflowError('INVALID_CONTRACT', 'SQL row does not cover its declared columns')
+                count = following
                 yield dict(zip(names, values))
+        except BaseException as error:
+            failure = error
+            raise
         finally:
-            connection.close()
+            cleanup = None
+            for handle in (cursor, connection):
+                if handle is None:
+                    continue
+                try:
+                    handle.close()
+                except BaseException as error:
+                    if cleanup is None:
+                        cleanup = error
+                    else:
+                        cleanup.add_note('Additional SQL cleanup failed: ' + type(error).__name__)
+            if cleanup is not None:
+                if failure is None or isinstance(failure, GeneratorExit):
+                    raise cleanup
+                failure.add_note('SQL capture cleanup failed: ' + type(cleanup).__name__)
 
     def _open_cursor(self) -> None:
         self._connection = self._connect()
         self._cursor = self._connection.cursor()
-        params = self._plan.options.get("sql_params") or ()
-        if self._keyset and self._last_key is not None:
-            column = self._keyset[0]
-            sql = f"SELECT * FROM ({self._plan.sql}) AS _snapshot WHERE {column} > ? ORDER BY {column}"
-            self._cursor.execute(sql, (*params, self._last_key))
-        else:
-            self._cursor.execute(self._plan.sql, params)
-        self._columns = tuple(item[0] for item in self._cursor.description)
+        params = self._plan.options.get('sql_params') or ()
+        self._cursor.execute(self._plan.sql, params)
+        self._columns = self._column_names(self._cursor)
+
+    def suspend_storage(self):
+        if self._snapshot.replay == 'durable_spool' and self._spooled is not None:
+            close = getattr(self._spooled, 'close', None)
+            if close is not None:
+                close()
+            self._spooled = None
+            self._storage_suspended = True
 
     def _advance(self) -> tuple[Any, dict[str, Any]] | None:
+        following = source_control_integer(self._spool_index, 'SQL source ordinal', advance=1)
+        if getattr(self, '_storage_suspended', False):
+            self._open_spool()
+            self._storage_suspended = False
         if self._spooled is not None:
             try:
                 row = next(self._spooled)
             except StopIteration:
                 return None
-            position = {"snapshot_id": self._snapshot_id, "partition": "0",
-                        "last_key": self._spool_index}
-            self._spool_index += 1
-            self._offset = {**self._offset, "last_key": self._spool_index}
-            return row, position
-        values = self._cursor.fetchone()
-        if values is None:
-            return None
-        row = dict(zip(self._columns, values))
-        last_key = row.get(self._keyset[0]) if self._keyset else None
-        position = {"snapshot_id": self._snapshot_id, "partition": "0", "last_key": last_key}
-        self._last_key = last_key
-        self._offset = dict(position)
+        else:
+            values = self._cursor.fetchone()
+            if values is None:
+                return None
+            if len(values) != len(self._columns):
+                raise DataflowError('INVALID_CONTRACT', 'SQL row does not cover its declared columns')
+            row = dict(zip(self._columns, values))
+        position = {'snapshot_id': self._snapshot_id, 'partition': '0', 'last_key': self._spool_index}
+        self._spool_index = following
+        self._offset = {**self._offset, 'last_key': following}
         return row, position
 
     def _teardown(self) -> None:
-        if self._spooled is not None:
-            close = getattr(self._spooled, 'close', None)
-            if close is not None:
-                close()
-            self._spooled = None
-        if self._cursor is not None:
-            try:
-                self._cursor.close()
-            finally:
-                self._cursor = None
-        if self._connection is not None:
-            try:
-                self._connection.close()
-            finally:
-                self._connection = None
+        _close_source_handles(self, ('_spooled', '_cursor', '_connection'))
 
 
 class TaskReader(_BaseReader):
@@ -1074,30 +1742,60 @@ class TaskReader(_BaseReader):
         plan = _source_plan(self._snapshot, self._services)
         if not isinstance(plan, DatasourceSource):
             raise DataflowError("INVALID_CONTRACT", "TaskReader requires a datasource source")
+        from .task_plan import checked_task
+        self._index = source_control_integer(self._offset.get('index', 0), 'Task resume index')
+        task = checked_task(plan, self._snapshot, split, self._index, bounds=self._services.bounds)
         self._plan = plan
-        task_index = int(split.locator.get("task_index", 0))
-        tasks = plan.datasource.get_read_tasks(1)
-        if split.locator.get("empty"):
-            self._rows = iter(())
-        else:
-            if task_index >= len(tasks):
-                raise DataflowError("INVALID_CONTRACT", "task index outside datasource plan")
-            self._rows = self._task_rows(tasks[task_index])
-        self._index = int(self._offset.get("index", 0))
-        for _ in range(self._index):
-            if next(self._rows, None) is None:
-                break
+        self._rows = iter(()) if task is None else self._task_rows(task)
+        skip = self._index - split.locator['start_position']
+        for _ in range(skip):
+            try:
+                next(self._rows)
+            except StopIteration as exc:
+                raise DataflowError('SOURCE_CHANGED', 'Task ended before its original resume position') from exc
 
     def _task_rows(self, task: Any) -> Iterator[Any]:
-        for block in task.read_fn():
-            yield from _block_rows(block)
+        if task.per_task_row_limit == 0:
+            return
+        blocks = iter(task.read_fn())
+        emitted = 0
+        try:
+            while task.per_task_row_limit is None or emitted < task.per_task_row_limit:
+                self._services.check_stop()
+                try:
+                    block = next(blocks)
+                except StopIteration:
+                    return
+                rows = _block_rows(block, max_rows=self._services.bounds.max_output_rows,
+                                   max_bytes=self._services.bounds.max_batch_bytes)
+                try:
+                    while True:
+                        next_count = source_control_integer(emitted, 'Task emitted rows', advance=1)
+                        try:
+                            row = next(rows)
+                        except StopIteration:
+                            break
+                        emitted = next_count
+                        yield row
+                        if task.per_task_row_limit is not None and emitted == task.per_task_row_limit:
+                            return
+                finally:
+                    rows.close()
+        finally:
+            close = getattr(blocks, 'close', None)
+            if callable(close):
+                close()
 
     def _advance(self) -> tuple[Any, dict[str, Any]] | None:
-        row = next(self._rows, None)
-        if row is None:
+        following = source_control_integer(self._index, 'Source index', advance=1)
+        try:
+            row = next(self._rows)
+        except StopIteration:
             return None
+        if row is None:
+            raise DataflowError('INVALID_CONTRACT', 'Task source yielded a null row')
         position = {"index": self._index}
-        self._index += 1
+        self._index = following
         self._offset = {"index": self._index}
         return row, position
 
@@ -1109,27 +1807,31 @@ class IteratorReader(_BaseReader):
         plan = _source_plan(self._snapshot, self._services)
         if not isinstance(plan, IterableSource):
             raise DataflowError("INVALID_CONTRACT", "IteratorReader requires an iterable source")
+        self._index = source_control_integer(self._offset.get('index', 0), 'Iterator start index')
+        if self._index:
+            raise DataflowError('INVALID_CONTRACT', 'Attempt-only iterator must start at zero')
         _precheck_factory(plan.factory)
-        self._iterator = iter(plan.factory())
-        self._index = int(self._offset.get("index", 0))
         self._generator_closed = False
-        for _ in range(self._index):
-            if next(self._iterator, None) is None:
-                break
+        self._iterator = iter(plan.factory())
 
     def _advance(self) -> tuple[Any, dict[str, Any]] | None:
-        row = next(self._iterator, None)
-        if row is None:
+        following = source_control_integer(self._index, 'Source index', advance=1)
+        try:
+            row = next(self._iterator)
+        except StopIteration:
             return None
+        if row is None:
+            raise DataflowError('INVALID_CONTRACT', 'Iterator source yielded a null row')
         position = {"index": self._index}
-        self._index += 1
+        self._index = following
         self._offset = {"index": self._index}
         return row, position
 
     def _teardown(self) -> None:
-        if not self._generator_closed:
+        if not getattr(self, '_generator_closed', False):
             self._generator_closed = True
-            close = getattr(self._iterator, "close", None)
+            iterator, self._iterator = getattr(self, '_iterator', None), None
+            close = getattr(iterator, "close", None)
             if callable(close):
                 close()
 
@@ -1149,233 +1851,81 @@ def _precheck_factory(factory: Any) -> None:
             )
 
 
-class QueueReader(_BaseReader):
-    """Claims only through the driver queue service port; close never ACKs."""
-
-    def _setup(self, split: SourceSplit) -> None:
-        facts = self._services.journal.read_configuration()
-        self._binding = QueueBinding(**dict(facts['queue_binding']))
-        if (self._binding.action_id != self._services.assignment.action_id or
-                self._binding.source_occurrence != self._snapshot.source_id):
-            raise DataflowError('FENCED', 'Queue reader differs from the driver-sealed source')
-        self._record_index = int(self._offset.get("record_index", 0))
-        self._claim_ref = self._offset.get("claim_ref", "")
-        self._delivery_ref: ArtifactRef | None = None
-
-    def next_record(self) -> SourcePoll:
-        self._check_open()
-        if self._replay_pending:
-            # Re-deliver the already captured record, without claiming another
-            # task. This restores provenance only; the driver still owns lease
-            # validation before any acquire/finalize operation.
-            poll = super().next_record()
-            encoded = poll.record.source_position.get("queue_delivery_ref")
-            if not isinstance(encoded, str):
-                raise DataflowError("INCOMPATIBLE_HISTORY", "pending queue record lacks delivery provenance")
-            try:
-                delivery = ArtifactRef(**json.loads(encoded))
-            except (TypeError, ValueError) as exc:
-                raise DataflowError("INCOMPATIBLE_HISTORY", "pending queue delivery provenance is invalid") from exc
-            if self._lease_ref != delivery:
-                raise DataflowError("INCOMPATIBLE_HISTORY", "pending queue delivery differs from cursor lease")
-            self._delivery_ref = delivery
-            return poll
-        if self._eoi:
-            return SourcePoll("eoi", None, 0)
-        self._pending = ()
-        # Match _BaseReader's ordered-publication acknowledgement. The native
-        # lease remains held independently; pending/eoi must not reseal a row
-        # already handed off before this pull.
-        self._pending_record = None
-        from demiflow.execution.native_queue.dataflow_acquisition_call import queue_service_request
-
-        operation_id = identity([
-            self._binding.action_id, self._snapshot.source_id, self._record_index,
-            self._claim_ref, "poll",
-        ])
-        command = QueueCommand(
-            operation_id=operation_id, operation="poll", binding=self._binding,
-            record_id=None, delivery_ref=None, row_ref=None,
-        )
-        reply = queue_service_request(command, services=self._services)
-        if reply.status == "pending":
-            return SourcePoll("pending", None, max(1, reply.retry_after_ms))
-        if reply.status == "eoi":
-            self._eoi = True
-            return SourcePoll("eoi", None, 0)
-        if reply.status != "record" or reply.row_ref is None:
-            raise DataflowError("INTERNAL_PROTOCOL", f"unexpected queue reply: {reply.status}")
-        from dataclasses import asdict
-        if reply.delivery_ref is None:
-            raise DataflowError('FENCED', 'Queue delivery lacks native ownership')
-        row = json.loads(b''.join(self._services.store.read(reply.row_ref,
-                         max_bytes=self._services.bounds.max_row_bytes)))
-        position = {"claim_ref": reply.delivery_ref.key,
-                    "queue_delivery_ref": json.dumps(asdict(reply.delivery_ref), sort_keys=True),
-                    "record_index": self._record_index}
-        sequence = self._next_sequence
-        record_id = identity([self._snapshot.source_id, self._split.split_id, position])
-        record = Record(record_id, position, None, row,
-                        _encoded_size(row, max_bytes=self._services.bounds.max_row_bytes), sequence)
-        self._delivery_ref = reply.delivery_ref
-        self._claim_ref = position["claim_ref"]
-        self._record_index += 1
-        self._next_sequence += 1
-        self._offset = {"claim_ref": self._claim_ref, "record_index": self._record_index}
-        self._pending_record = record
-        self._lease_ref = reply.delivery_ref
-        return SourcePoll("record", record, 0)
-
-    def _advance(self) -> tuple[Any, dict[str, Any]] | None:
-        raise DataflowError("INTERNAL_PROTOCOL", "QueueReader uses its own poll loop")
 
 
-class ProducerReader(QueueReader):
-    """Fixed native source enumeration; transformations run in graph workers."""
-
-    def _setup(self, split):
-        super()._setup(split)
-        self._offset.setdefault('record_index', self._record_index)
-
-    def next_record(self):
-        from demiflow.execution.contracts.dataflow import clone_record
-        from demiflow.execution.contracts.dataflow_codec import _thaw_json
-        import json
-        replaying = bool(self._replay_pending)
-        poll = super().next_record()
-        if poll.status != 'record' or replaying:
-            # Producer provenance and next cursor were already sealed together.
-            # Rewriting them would advance the producer a second time.
-            return poll
-        descriptor = json.loads(b''.join(self._services.store.read(self._delivery_ref,
-            max_bytes=self._services.bounds.max_control_bytes)))
-        self._offset.update(producer_position=descriptor['position'] + 1,
-                            producer_cursor=descriptor['next_cursor'])
-        position = _thaw_json(poll.record.source_position)
-        position.update(queue_delivery_kind='producer', producer_unit=descriptor['position'])
-        record = clone_record(poll.record, record_id=descriptor['occurrence'], source_position=position)
-        self._pending_record = record
-        return SourcePoll('record', record, 0)
 
 
-class HistoryReader(_BaseReader):
-    """Fixed historical queue/legacy/document receipts, read-only; no claim or fetch."""
-
-    def _setup(self, split: SourceSplit) -> None:
-        plan = _source_plan(self._snapshot, self._services)
-        if not isinstance(plan, DatasourceSource):
-            raise DataflowError("INVALID_CONTRACT", "HistoryReader requires a history datasource")
-        self._plan = plan
-        task_index = int(split.locator.get("task_index", 0))
-        if split.locator.get("empty"):
-            self._rows = iter(())
-        else:
-            tasks = plan.datasource.get_read_tasks(1)
-            if task_index >= len(tasks):
-                raise DataflowError("INVALID_CONTRACT", "history task index outside plan")
-            self._rows = self._task_rows(tasks[task_index])
-        self._index = int(self._offset.get("index", 0))
-        for _ in range(self._index):
-            if next(self._rows, None) is None:
-                break
-
-    def _task_rows(self, task: Any) -> Iterator[Any]:
-        for block in task.read_fn():
-            yield from _block_rows(block)
-
-    def _advance(self) -> tuple[Any, dict[str, Any]] | None:
-        row = next(self._rows, None)
-        if row is None:
-            return None
-        position = {"index": self._index}
-        self._index += 1
-        self._offset = {"index": self._index}
-        return row, position
 
 
-def _block_rows(block: Any) -> Iterator[Any]:
+def _block_rows(block: Any, *, max_rows: int, max_bytes: int) -> Iterator[Any]:
+    """Convert an already received finite block without materializing all rows."""
+    if type(max_rows) is not int or max_rows <= 0 or type(max_bytes) is not int or max_bytes <= 0:
+        raise DataflowError('INVALID_CONTRACT', 'Source block needs positive finite row/byte bounds')
+    from demiflow.execution.contracts.record_codec import _typed_shape
+    def row_limit(count):
+        source_control_integer(count, 'Source block row count')
+        if count > max_rows:
+            raise DataflowError('BUDGET_EXCEEDED', 'Source block exceeds its row bound')
     if isinstance(block, Mapping):
         names = tuple(block)
         if not names:
             return
+        if any(type(name) is not str for name in names):
+            raise DataflowError('INVALID_CONTRACT', 'Source block column names must be strings')
         columns = [block[name] for name in names]
-        lengths = {len(column) for column in columns}
+        try:
+            lengths = {len(column) for column in columns}
+        except TypeError as exc:
+            raise DataflowError('INVALID_CONTRACT', 'Source block columns must be finite sequences') from exc
         if len(lengths) != 1:
-            raise DataflowError("INVALID_CONTRACT", "block columns must have equal lengths")
-        for index in range(lengths.pop()):
-            yield {name: column[index] for name, column in zip(names, columns)}
-        return
-    if hasattr(block, "to_pylist"):
-        yield from block.to_pylist()
-        return
-    if hasattr(block, "to_dict"):
-        yield from block.to_dict(orient="records")
-        return
-    if isinstance(block, (list, tuple)):
-        yield from block
-        return
-    yield block
+            raise DataflowError('INVALID_CONTRACT', 'block columns must have equal lengths')
+        count = lengths.pop()
+        row_limit(count)
+        rows = ({name: column[index] for name, column in zip(names, columns)} for index in range(count))
+    elif type(block).__module__.split('.')[0] == 'pyarrow':
+        import pyarrow as pa
+        if not isinstance(block, (pa.Table, pa.RecordBatch)):
+            raise DataflowError('INVALID_CONTRACT', 'Source Arrow block must be a table or batch')
+        row_limit(block.num_rows)
+        if block.get_total_buffer_size() > max_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Source Arrow backing exceeds the block byte bound')
+        rows = (block.slice(index, 1).to_pylist()[0] for index in range(block.num_rows))
+    elif type(block).__module__.split('.')[0] == 'pandas':
+        import pandas as pd
+        if not isinstance(block, pd.DataFrame):
+            raise DataflowError('INVALID_CONTRACT', 'Source Pandas block must be a dataframe')
+        row_limit(len(block))
+        if int(block.memory_usage(index=True, deep=True).sum()) > max_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Source Pandas frame exceeds the block byte bound')
+        names = tuple(block.columns)
+        if any(type(name) is not str for name in names) or len(set(names)) != len(names):
+            raise DataflowError('INVALID_CONTRACT', 'Source Pandas columns must be unique strings')
+        rows = (dict(zip(names, values)) for values in block.itertuples(index=False, name=None))
+    elif type(block) in (list, tuple):
+        row_limit(len(block))
+        rows = iter(block)
+    else:
+        row_limit(1)
+        rows = iter((block,))
+    size = 0
+    try:
+        for row in rows:
+            if row is None:
+                raise DataflowError('INVALID_CONTRACT', 'Source block contains a null row')
+            size += _typed_shape(row, max_bytes, need='encoded')[0]
+            if size > max_bytes:
+                raise DataflowError('BUDGET_EXCEEDED', 'Source block exceeds its aggregate byte bound')
+            yield row
+    finally:
+        close = getattr(rows, 'close', None)
+        if callable(close):
+            close()
 
 
 __all__ = [
     "ItemsReader", "RangeReader", "FileReader", "LanceReader", "SqlReader",
-    "TaskReader", "IteratorReader", "QueueReader", "HistoryReader",
+    "TaskReader", "IteratorReader",
 ]
-
-
-def register_native_sources(context, sources, *, payload_read, with_row_addr):
-    import lance
-    import pyarrow as pa
-    for name, ref in sources.items():
-        if ref.get('format') == 'csv':
-            from demiflow.execution.sources.csv_source import assert_csv_unchanged
-            from datafusion import CsvReadOptions
-            assert_csv_unchanged(ref)
-            context.register_csv(name, ref['uri'], options=CsvReadOptions(
-                schema=pa.schema([(n, pa.string()) for n in ref['columns']]), delimiter=ref['delimiter'], quote=ref['quote'],
-                newlines_in_values=ref['newlines_in_values'],
-                file_compression_type=ref['compression'],
-                file_extension=Path(ref['uri']).suffix, null_regex=r'\b\B'))
-            continue
-        context.register_table(name, lance.FFILanceTableProvider(lance.dataset(ref['uri'], version=ref['version']),
-            with_row_id=bool(payload_read and name == payload_read['source']),
-            with_row_addr=with_row_addr))
-
-def open_native_payload(sources, payload_read, result, query_batch_rows):
-    import lance
-    payload_snapshot = None
-    if payload_read:
-        ref = sources[payload_read['source']]
-        payload_snapshot = lance.dataset(ref['uri'], version=ref['version'])
-        result['payload_read'] = dict(source=ref, batch_rows=payload_read['batch_rows'],
-            rows=0, batches=0, max_batch_bytes=0, max_lookup_bytes=0, sort_payload_columns=0,
-            query_batch_rows=query_batch_rows)
-    return payload_snapshot
-
-def hydrate_native_payload(batches, payload_snapshot, payload_read, *, writer_batch_bytes, max_row_bytes, stats):
-    from demiflow.lance.arrow_batches import bounded_record_batches
-    for batch in batches:
-        for start in range(0, batch.num_rows, payload_read['batch_rows']):
-            ids = batch.column(payload_read['row_id']).slice(start, payload_read['batch_rows'])
-            # Lance row IDs, not physical addresses or offsets.
-            table = payload_snapshot._take_rows(ids, columns=payload_read['columns'])
-            if table.num_rows != len(ids):
-                raise RuntimeError('Pinned sort payload lookup lost rows')
-            values = stats
-            values['rows'] += table.num_rows
-            values['batches'] += 1
-            values['max_lookup_bytes'] = max(values['max_lookup_bytes'], table.nbytes)
-            for part in bounded_record_batches(table.to_batches(), payload_snapshot.schema,
-                    batch_rows=payload_read['batch_rows'], batch_bytes=writer_batch_bytes, max_row_bytes=max_row_bytes):
-                values['max_batch_bytes'] = max(values['max_batch_bytes'], part.nbytes)
-                yield part
-
-
-def verify_native_sources(sources):
-    from demiflow.execution.sources.csv_source import assert_csv_unchanged
-    for ref in sources.values():
-        if ref.get('format') == 'csv':
-            assert_csv_unchanged(ref)
 
 
 def key_rows(reader):
@@ -1387,23 +1937,35 @@ def key_rows(reader):
     batch_rows = max(1, min(query.batch_size or 256,
         bounds.max_batch_bytes // bounds.max_row_bytes))
     fragments = {int(f.fragment_id): f for f in dataset.get_fragments()}
+    missing = [f for f in reader._fragment_ids if f not in fragments]
+    if missing and not reader._global:
+        raise DataflowError('SOURCE_CHANGED', f'Lance key fragment missing: {missing[0]}')
     scopes = [(0, None)] if reader._global else [(f, [fragments[f]]) for f in reader._fragment_ids]
     for fragment_id, selected in scopes:
         scanner = dataset.scanner(columns=list(query.columns), filter=query.filter,
             limit=query.limit, fragments=selected, with_row_id=True, scan_in_order=True,
             batch_size=batch_rows, batch_readahead=1, fragment_readahead=1)
         offset = 0
-        for batch in scanner.to_batches():
-            reader._services.check_stop()
-            if batch.nbytes > bounds.max_batch_bytes:
-                raise DataflowError('BUDGET_EXCEEDED', 'Lance key batch exceeds max_batch_bytes')
-            reader._schema_ref = reader._schemas.put(batch.schema.remove(batch.schema.get_field_index('_rowid')))
-            for index in range(batch.num_rows):
-                part = batch.slice(index, 1)
-                if part.nbytes > bounds.max_row_bytes:
-                    raise DataflowError('BUDGET_EXCEEDED', 'Lance key row exceeds max_row_bytes')
-                yield fragment_id, offset, part.to_pylist()[0]
-                offset += 1
+        batches = scanner.to_batches()
+        try:
+            for batch in batches:
+                reader._services.check_stop()
+                if batch.nbytes > bounds.max_batch_bytes:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Lance key batch exceeds max_batch_bytes')
+                source_control_integer(offset, 'Lance key row_offset', advance=batch.num_rows)
+                reader._schema_ref = reader._schemas.put(batch.schema.remove(batch.schema.get_field_index('_rowid')))
+                for index in range(batch.num_rows):
+                    part = batch.slice(index, 1)
+                    if part.nbytes > bounds.max_row_bytes:
+                        raise DataflowError('BUDGET_EXCEEDED', 'Lance key row exceeds max_row_bytes')
+                    box = [part.to_pylist()[0]]
+                    del part
+                    yield fragment_id, offset, box.pop()
+                    offset += 1
+        finally:
+            close = getattr(batches, 'close', None)
+            if close is not None:
+                close()
 
 def _hydration_rows(schema, services, requested):
     """Choose a bulk read before allocation. Variable-width values retain the sealed row ceiling."""
@@ -1455,12 +2017,19 @@ class PinnedKeyScan:
         self.reader, self.dataset, self.fragments = reader, dataset, fragments
         self.field, self.positions, self.batch_rows = field, positions, rows
         self.dtype = dataset.schema.field(field).type
-        self.counts = [f.count_rows() for f in fragments]
-        self.count = sum(self.counts)
-        self.chunk_bound = sum((n+rows-1)//rows for n in self.counts)
-        self._scan = self._batches()
+        source_control_integer(rows, 'Pinned key batch rows')
+        if rows < 1:
+            raise DataflowError('INVALID_CONTRACT', 'Pinned key batch rows must be positive')
+        self.counts, total, chunks = [], 0, 0
+        for fragment in fragments:
+            n = source_control_integer(fragment.count_rows(), 'Pinned fragment row count')
+            total = source_control_integer(total, 'Pinned source row count', advance=n)
+            chunks = source_control_integer(chunks, 'Pinned key chunk bound', advance=-(-n // rows))
+            self.counts.append(n)
+        self.count, self.chunk_bound = total, chunks
+        self._replay = source_control_integer(reader._next_sequence, 'Pinned key replay sequence')
         self._pending = None
-        self._replay = reader._next_sequence
+        self._scan = self._batches()
 
     def _batches(self):
         for fragment in self.fragments:
@@ -1468,21 +2037,35 @@ class PinnedKeyScan:
             scan = self.dataset.scanner(columns=[self.field], fragments=[fragment], scan_in_order=True,
                 with_row_id=self.positions, batch_size=self.batch_rows, strict_batch_size=True,
                 io_buffer_size=self.reader._services.bounds.max_batch_bytes, batch_readahead=1, fragment_readahead=1)
-            for batch in scan.to_batches():
-                if not batch.num_rows:
-                    continue
-                if batch.nbytes > self.reader._services.bounds.max_batch_bytes:
-                    raise DataflowError('BUDGET_EXCEEDED', 'decoded key projection exceeds its batch window')
-                yield int(fragment.fragment_id), offset, batch
-                offset += batch.num_rows
+            batches = scan.to_batches()
+            try:
+                for batch in batches:
+                    if not batch.num_rows:
+                        continue
+                    if batch.nbytes > self.reader._services.bounds.max_batch_bytes:
+                        raise DataflowError('BUDGET_EXCEEDED', 'decoded key projection exceeds its batch window')
+                    following = source_control_integer(offset, 'Lance row_offset', advance=batch.num_rows)
+                    yield int(fragment.fragment_id), offset, batch
+                    offset = following
+            finally:
+                close = getattr(batches, 'close', None)
+                if close is not None:
+                    close()
 
     def close(self):
-        self._scan.close()
-        self._pending = self._admitted = None
+        """Close the scan; local holding is cleared even if that close fails."""
+        try:
+            self._scan.close()
+        finally:
+            self._pending = self._admitted = None
 
     def advance(self, max_rows, max_bytes):
         """Return a new native buffer once; only admitted rows advance the durable cursor."""
+        if (type(max_rows) is not int or type(max_bytes) is not int
+                or max_rows <= 0 or max_bytes <= 0):
+            raise DataflowError('INVALID_CONTRACT', 'pinned key scan needs positive integer row and byte credit')
         self.reader._services.check_stop()
+        source_control_integer(self.reader._next_sequence, 'Source next_sequence', advance=1)
         new = None
         if self._pending is None:
             item = next(self._scan, None)
@@ -1509,8 +2092,10 @@ class PinnedKeyScan:
             if not n:
                 raise DataflowError('BUDGET_EXCEEDED', 'a projected key row exceeds its credit')
             charged, size = n, batch.slice(consumed, n).nbytes
-            self.reader._next_sequence += n
-            self.reader._fragment_id, self.reader._row_offset = frag, start + consumed + n
+            following_sequence = source_control_integer(self.reader._next_sequence, 'Source next_sequence', advance=n)
+            following = source_control_integer(start + consumed, 'Lance row_offset', advance=n)
+            self.reader._next_sequence = following_sequence
+            self.reader._fragment_id, self.reader._row_offset = frag, following
             self.reader._offset = {'version': self.reader._version, 'fragment_id': frag,
                                    'row_offset': self.reader._row_offset}
         consumed += n
@@ -1564,6 +2149,8 @@ class PinnedKeyScan:
         requested = query.batch_size or 1024
         maximum = _hydration_rows([schema.field(c) for c in columns], reader._services, requested)
         sequence = reader._next_sequence - projection.num_rows
+        source_control_integer(sequence, 'Pinned projection sequence')
+        source_control_integer(offset, 'Pinned projection row_offset')
         for start in range(0, len(matches), maximum):
             indices = matches.slice(start, maximum)
             table = _take_pinned(self.dataset, columns, pc.take(projection.column('_rowid'), indices),
@@ -1574,11 +2161,17 @@ class PinnedKeyScan:
                 for i in range(batch.num_rows):
                     reader._services.check_stop()
                     local = indices[ordinal].as_py()
-                    pos = {'version': reader._version, 'fragment_id': fragment, 'row_offset': offset + local}
+                    if type(local) is not int or not 0 <= local < projection.num_rows:
+                        raise DataflowError('INVALID_CONTRACT', 'pinned match lies outside its admitted projection')
+                    row_offset = source_control_integer(offset, 'Pinned match row_offset', advance=local)
+                    record_sequence = source_control_integer(sequence, 'Pinned match sequence', advance=local)
+                    pos = {'version': reader._version, 'fragment_id': fragment, 'row_offset': row_offset}
                     row = fallback_row(batch, i)
                     encoded = reader.measured_row_size(row)
-                    yield Record(identity([reader._snapshot.source_id,reader._split.split_id,pos]), pos,
-                        None,row,encoded,sequence+local,reader._schema_ref)
+                    box = [Record(identity([reader._snapshot.source_id,reader._split.split_id,pos]), pos,
+                        None,row,encoded,record_sequence,reader._schema_ref)]
+                    del row
+                    yield box.pop()
                     ordinal += 1
 
 def _take_pinned(dataset, columns, row_ids, services):
@@ -1586,7 +2179,8 @@ def _take_pinned(dataset, columns, row_ids, services):
     table = dataset._take_rows(row_ids, columns=columns)
     if table.num_rows != len(row_ids):
         raise DataflowError('SOURCE_CHANGED', 'Pinned Lance row IDs did not resolve one-for-one')
-    if table.nbytes > services.bounds.max_batch_bytes:
+    # Real parent buffers (dictionaries, slices) are retained, not logical nbytes.
+    if table.get_total_buffer_size() > services.bounds.max_batch_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Lance payload hydration exceeds batch budget')
     return table
 
@@ -1612,11 +2206,17 @@ class PinnedKeyPayload:
         self.requested = min(query.get('batch_size') or 1024, 8192)
 
     def validate_position(self, pos):
-        if pos.get('version') != self.version or type(pos.get('row_id')) is not int:
+        """Complete fixed-position proof: version, real row_id, fragment and offset."""
+        if (not isinstance(pos, Mapping) or pos.get('version') != self.version
+                or type(pos.get('row_id')) is not int or pos['row_id'] < 0):
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Lance anti join lost pinned row identity')
+        if type(pos.get('fragment_id')) is not int or pos['fragment_id'] not in self.fragment_order:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Lance pinned position names an unknown fragment')
+        source_control_integer(pos.get('row_offset'), 'Lance pinned row_offset', history=True)
 
     def scan_order(self, pos):
-        return self.fragment_order.get(pos['fragment_id'], 0), pos['row_offset']
+        self.validate_position(pos)
+        return self.fragment_order[pos['fragment_id']], pos['row_offset']
 
     def hydration_rows(self, *, bulk):
         from demiflow.execution.scheduler.native_limits import limit_value
@@ -1635,12 +2235,45 @@ class PinnedKeyPayload:
         return _take_pinned(self.dataset, self.columns, row_ids, self.services)
 
     def read_rows(self, row_ids, *, bulk):
+        """Python rows from one pinned take, admitted with their native parent.
+
+        The native table's real buffers and every Python row that coexists with
+        it (all rows for bulk, one row otherwise) are admitted against the
+        original resident grant before to_pylist allocates.
+        """
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        from demiflow.execution.outputs.row_memory import arrow_row_bound
+        services = self.services
+        resident = stage_resident_bytes(getattr(services, 'assignment', None))
         table = self.read_table(row_ids)
-        for index in range(table.num_rows):
-            row = table.slice(index, 1)
-            if row.nbytes > self.services.bounds.max_row_bytes:
-                raise DataflowError('BUDGET_EXCEEDED', 'Lance payload hydration exceeds row budget')
-            if not bulk:
-                yield row.to_pylist()[0]
+        held = table.get_total_buffer_size()
+        batch = table.combine_chunks().to_batches()
+        bounds_rows = []
+        for part in batch:
+            for index in range(part.num_rows):
+                services.check_stop()
+                if part.slice(index, 1).nbytes > services.bounds.max_row_bytes:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Lance payload hydration exceeds row budget')
+                bounds_rows.append(arrow_row_bound(part, index))
         if bulk:
-            yield from table.to_pylist()
+            admit_workspace(held + sum(bounds_rows) + 64 + 8 * len(bounds_rows), services.bounds,
+                            resident_bytes=resident)
+            rows = table.to_pylist()
+            del table, batch
+            rows.reverse()
+            while rows:
+                services.check_stop()
+                yield rows.pop()
+            return
+        ordinal = 0
+        for part in batch:
+            for index in range(part.num_rows):
+                services.check_stop()
+                admit_workspace(held + bounds_rows[ordinal] + 64, services.bounds, resident_bytes=resident)
+                ordinal += 1
+                yield part.slice(index, 1).to_pylist()[0]
+
+
+# Keep the source adapter in the existing owner package. Its implementation
+# does not import an executor, scheduler, driver or journal authority.
+from .chunk_reader import SourceChunkReader

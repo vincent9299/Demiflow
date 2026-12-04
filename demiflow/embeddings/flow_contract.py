@@ -22,6 +22,8 @@ def freeze_declaration(actor):
         # Deployment identity is separate from the historical vector/request
         # identity. Default service=None facts stay byte-for-byte unchanged.
         from demiflow.services.http import managed_http_digest
+        from demiflow.services.declaration import managed_service_declaration
+        actor.service = managed_service_declaration(actor.service, actor.model)
         actor._sealed_service_declaration = managed_http_digest(actor.service)
 
 
@@ -57,11 +59,10 @@ def embedding_constructor_parameters(operation, actor):
         raise DataflowError('INVALID_CONTRACT', 'Managed embedding service was removed after declaration')
     policy = getattr(actor, '_request_policy', None)
     # Caller-owned gates have live state and cannot be silently discarded.
-    from demiflow.inference import resolve_request_gate as _resolve_request_gate
-    expected = _resolve_request_gate(policy=policy, gate=None, concurrency=actor.concurrency)
-    if expected is None:
-        from demiflow.services.request_limits import RequestGate
-        expected = RequestGate(actor.concurrency)
+    from demiflow.inference import request_policy_reference
+    request_policy_reference(policy)
+    from demiflow.services.request_limits import RequestGate
+    expected = RequestGate(actor.concurrency)
     if type(expected) is not type(actor.request_gate) or getattr(expected, 'policy', None) != getattr(actor.request_gate, 'policy', None):
         raise DataflowError('INVALID_CONTRACT', 'Embedding request gate differs from its declared policy')
     declaration = {name: getattr(actor, name) for name in (

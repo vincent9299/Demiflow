@@ -357,9 +357,12 @@ def test_fit_observation_is_attempt_scoped_and_read_only(tmp_path):
     journal_path = tmp_path/'run'/'run.sqlite'
     before=journal_path.read_bytes()
     with read_run(journal_path.parent) as reader:
-        rows = [next(reader.observation_rows(n, action_id='train', limit=1)) for n in (1,2)]
-        assert [r['state'] for r in rows] == ['running','succeeded']
-        assert 'producer_commit' in {e['resource'] for e in rows[1]['evidence']}
+        # 9f01e849 retired node report writers: neither attempt writes diagnostic rows.
+        assert [list(reader.observation_rows(n, action_id='train', limit=1)) for n in (1, 2)] == [[], []]
+        # The read-only attempt facts are the confirmed model manifest of the one submitted job.
+        model, = reader.published_models()
+        assert model['action_id'] == 'train' and model['final_step'] == 3
+    # Reading never writes the journal, and resume reused the single original submission.
     assert journal_path.read_bytes() == before and len(provider.sends) == 1
 
 
@@ -528,9 +531,10 @@ def _concurrent_dataset_driver(root, run_name):
         def inspect(self, job, *, deadline):
             return 'succeeded' if (root/'release-service').exists() else 'running'
     with RunContext.start(root/run_name, training=TrainingDeployment('project',binding,SharedTransport())):
-        prediction = data.read_lance(str(root/'inputs.lance'),version=1).fit(
-            recipe=recipe()).checkpoints.select(steps=[1,3]).predict(on=data.from_items([{'x':1}]))
-        assert prediction.count() == 2
+        prediction = (data.from_items([{'x':1}])).map_batches(data.read_lance(str(root/'inputs.lance'),version=1).fit(
+            recipe=recipe()).select(steps=[1,3]))
+        # count is an in-graph aggregate; its single row is read by an actual bounded take.
+        assert prediction.count().take_all(max_rows=1, max_bytes=4096) == [{'count': 2}]
 
 
 def test_two_live_dataset_drivers_submit_one_actual_job(tmp_path):
@@ -576,13 +580,18 @@ def test_two_live_dataset_drivers_submit_one_actual_job(tmp_path):
     _,binding = setup_request(tmp_path)
     row = TrainingIndex(binding).read(routes[0]['instance'])
     assert row['state'] == 'published' and row['request_key'] == keys[0]
-    states = []
+    # 9f01e849 retired node report rows. The owner is the run named by the one
+    # index row; the other driver reused it. Both read the same confirmed manifest.
+    from demiflow.execution.journal.run_journal import RunJournal
+    run_ids = [RunJournal(tmp_path/name).recovery_identity()['run_id'] for name in names]
+    assert run_ids.count(row['run_id']) == 1
+    digests = []
     for name in names:
         with read_run(tmp_path/name) as reader:
-            matches = list(reader.observation_rows(1,action_id=row['action'],node_id=row['occurrence'],limit=1))
-            assert len(matches)==1
-            states.append(matches[0]['state'])
-    assert set(states) == {'succeeded','reused'}
+            assert list(reader.observation_rows(1,action_id=row['action'],node_id=row['occurrence'],limit=1)) == []
+            model, = reader.published_models()
+            digests.append(model['manifest_digest'])
+    assert digests == [row['manifest_digest']] * 2
 
 
 def test_stopped_candidate_before_election_does_not_acquire_or_dispatch(tmp_path,monkeypatch):
@@ -788,6 +797,12 @@ def test_quota_raise_preserves_published_training_and_scoring_table_hold(tmp_pat
 
 
 def _quota_lance_action(root, resume):
+    from training_capacity import managed_training_domain
+    with managed_training_domain(root):
+        return _quota_lance_action_in_domain(root, resume)
+
+
+def _quota_lance_action_in_domain(root, resume):
     from demiflow import data
     from demiflow.execution.contracts.recovery_contract import RunRef
     from demiflow.execution.journal.run_journal import RunJournal
@@ -804,8 +819,9 @@ def _quota_lance_action(root, resume):
         context = RunContext.start(directory,training=deployment)
     with context:
         model = data.read_lance(str(root/'input.lance'),version=1).fit(recipe=replace(recipe(),trainer=waiting_trainer))
-        model.checkpoints.select(steps=[1,3]).predict(on=data.from_items([{'x':7}])).write_lance(
-            str(root/'scored.lance'),mode='create')
+        from demiflow.lance import LanceWriteSpec
+        (data.from_items([{'x':7}])).map_batches(model.select(steps=[1,3])).write(
+            LanceWriteSpec(str(root/'scored.lance'),mode='create'),mode='create').run()
 
 
 def test_original_submitted_action_recovers_using_raised_storage_quota(tmp_path):
@@ -902,10 +918,42 @@ def _score_after_reference_quota_failure(tmp_path):
     def score(directory, binding):
         with RunContext.start(directory,training=DeploymentWithHooks('project',binding,provider)):
             fitted = data.read_lance(source,version=1).fit(recipe=recipe())
-            fitted.checkpoints.select(steps=[1]).predict(on=data.from_items([{'x':2}])).write_lance(
-                scores,mode='create')
-    with pytest.raises(FitConflict,match='reference quota'):
-        score(tmp_path/'limited',original)
+            # The retired write_lance helper is the original native WriteOp: write(...).run().
+            from demiflow.lance.model import LanceWriteSpec
+            schema = pa.schema([('x', pa.int64()), ('step', pa.int64())])
+            (data.from_items([{'x':2}])).map_batches(fitted.select(steps=[1])).write(
+                LanceWriteSpec(scores, mode='create', schema=schema), mode='create').run()
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from demiflow.execution.journal.dataflow_authority import DriverJournalService
+    hops = []
+    dispatch = DriverJournalService.dispatch_reply
+    handle = DataflowExecution._handle_event
+    def record(kind, event, payload):
+        assert len(hops) < 32
+        hops.append({'kind': kind, 'work_id': event.work_id,
+                     **{key: payload[key] for key in ('error_type', 'code', 'message')}})
+    def reply(service, event):
+        result = dispatch(service, event)
+        if event.kind == 'native_request' and result.status == 'error':
+            record('native_request', event, result.payload)
+        return result
+    def event(execution, value):
+        if value.kind == 'failure':
+            record('worker', value, value.payload)
+        return handle(execution, value)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(DriverJournalService, 'dispatch_reply', reply)
+        patch.setattr(DataflowExecution, '_handle_event', event)
+        with pytest.raises(FitConflict,match='reference quota') as failed:
+            score(tmp_path/'limited',original)
+    assert type(failed.value) is FitConflict
+    original_hops = [hop for hop in hops if 'reference quota' in hop['message']]
+    assert [hop['kind'] for hop in original_hops] == ['native_request', 'worker']
+    assert len({hop['work_id'] for hop in original_hops}) == 1
+    assert all(hop['error_type'] == 'demiflow.execution.journal.training_index.FitConflict'
+               and hop['code'] == 'INTERNAL_PROTOCOL' for hop in original_hops)
+    import json
+    (tmp_path/'fit-conflict-hops.json').write_text(json.dumps(original_hops, indent=2))
     (request, _), = provider.jobs.values()
     produced = TrainingIndex(original,readonly=True).read(request.instance_id)
     assert produced['state'] == 'published' and not Path(scores).exists()

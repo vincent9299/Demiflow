@@ -86,7 +86,7 @@ def test_native_arrow_pack_uses_parent_run_for_every_callback(tmp_path):
         with RunContext.start(tmp_path / 'run') as run:
             rows = (source.from_iter(records)
                     .join(source.from_items([{'k': i} for i in range(6)]), on='k')
-                    .map(lambda row: {'k': row['k']}).take_all())
+                    .map(lambda row: {'k': row['k']}).take_all(max_rows=1_000_000, max_bytes=1024**3))
             assert sorted(rows, key=lambda r: r['k']) == [{'k': i} for i in range(6)]
             assert [json.loads(line) for line in seen.read_text().splitlines()] == [
                 [run.ref.directory, run.ref.run_id]] * 6
