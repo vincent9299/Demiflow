@@ -33,7 +33,7 @@ class RayAllocationUnit:
             self.fd=None
 
 
-def observe_unit(fact, *, spec_hash, boot_id, node_id):
+def observe_unit(fact, *, spec_hash, boot_id, node_id, deadline=None):
     """Read one original node/unit; missing or foreign evidence is unknown."""
     import ray
     from .guarded_process import _read
@@ -50,7 +50,7 @@ def observe_unit(fact, *, spec_hash, boot_id, node_id):
         if (original['spec_hash'],original['boot_id'],original['identity'])!=(
                 spec_hash,boot_id,dict(fact['process'],unit=fact['unit'])):
             return dict(released=False,reason='different_original_birth')
-        until=time.monotonic()+.25
+        until=min(time.monotonic()+.25, deadline) if deadline is not None else time.monotonic()+.25
         while True:
             released=unit_lock_status(path,fact['unit'])=='released'
             if released or time.monotonic()>=until:
@@ -61,7 +61,7 @@ def observe_unit(fact, *, spec_hash, boot_id, node_id):
     return dict(released=released,reason='original_unit_released' if released else 'original_unit_held')
 
 
-def verify_child(fact, allocation, body, bounds, *, node_id):
+def verify_child(fact, allocation, body, bounds, *, node_id, deadline=None):
     """Observe child evidence on the original Ray node using its existing unit."""
     import ray
     from ..contracts.dataflow import Bounds
@@ -77,7 +77,7 @@ def verify_child(fact, allocation, body, bounds, *, node_id):
     proof=decode_child_process_fact(body['exit_proof'],bounds=limits) if body['exit_proof'] is not None else None
     try:
         verify_local_child(unit,allocation,intent_id=body['intent_id'],birth=birth,exit_proof=proof,
-            bounds=limits,deadline=time.monotonic()+body['remaining_s'])
+            bounds=limits,deadline=min(time.monotonic()+body['remaining_s'],deadline) if deadline is not None else time.monotonic()+body['remaining_s'])
     except Exception:
         return dict(verified=False)
     return dict(verified=True)

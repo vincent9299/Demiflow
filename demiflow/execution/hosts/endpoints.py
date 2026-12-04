@@ -450,7 +450,7 @@ class _EndpointBase:
         admission owner. Transferred events/holds stay with that owner; this
         endpoint never clears its maps or closes the shared receive budget.
         """
-        _startup_deadline(deadline_ms)
+        deadline = _startup_deadline(deadline_ms)
         if self._receive_buffers_retired:
             return
         if not self._cleanup_completed or any(getattr(self,name,None) is not None for name in
@@ -459,6 +459,8 @@ class _EndpointBase:
         observed=self._state.read_allocation(self._scope_id,self._allocation_id)
         if observed is None or observed.get('cleanup')!='CONFIRMED' or observed.get('boot_id') not in (None,self._boot_id):
             raise DataflowError('UNKNOWN_EFFECT','Receive retirement requires original physical exit confirmation')
+        from .lease_renewal import retire
+        retire(self, deadline=deadline)
         while self._events:
             event=self._events.popleft()
             if self._control_residency is not None:

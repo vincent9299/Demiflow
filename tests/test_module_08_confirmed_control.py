@@ -17,7 +17,8 @@ from test_runtime_v3_c import make
 from test_runtime_v3_x import make_bounds
 
 
-def test_original_socket_renewal_applied_ack_loss_retry_and_fencing():
+@pytest.mark.parametrize('native', [False, True])
+def test_original_socket_renewal_applied_ack_loss_retry_and_fencing(native):
     pytest.importorskip('demiflow.execution.contracts.lease_control')
     from demiflow.execution.worker.runtime import WorkerJournalClient
     if 'decode_lease_renewal' not in WorkerJournalClient.renew_lease.__code__.co_names:
@@ -32,7 +33,9 @@ def test_original_socket_renewal_applied_ack_loss_retry_and_fencing():
     owner._lock = threading.RLock()
     owner._grant = lambda: dict(run_id='run',attempt=1,fence='fence')
     runtime = SimpleNamespace(receive=owner.renew_lease)
-    endpoint = LocalHostEndpoint.__new__(LocalHostEndpoint)
+    from demiflow.execution.hosts.endpoints import NativeHostEndpoint
+    endpoint_type = NativeHostEndpoint if native else LocalHostEndpoint
+    endpoint = endpoint_type.__new__(endpoint_type)
     endpoint._lease, endpoint._lease_renewal = lease, None
     endpoint._activated = True
     endpoint._closed_flag = endpoint._cleanup_completed = False
@@ -277,3 +280,62 @@ def test_gap_adoption_unknown_retains_original_handle_and_exact_fragment(monkeyp
     endpoint.adopt_checkpoint_gap(adoption,deadline_ms=2000)
     assert state['confirmed'] and state['deadline']==deadline
     assert sent[-2:]==[adoption,adoption]
+
+
+@pytest.mark.parametrize('terminal_error', [False, True])
+def test_thread_renewal_keeps_actual_reply_hold_until_physical_retirement(terminal_error):
+    pytest.importorskip('demiflow.execution.contracts.lease_control')
+    from concurrent.futures import Future
+    from demiflow.execution.worker.runtime import WorkerJournalClient
+    from demiflow.execution.hosts.thread import ThreadHostEndpoint
+    from demiflow.execution.hosts.dataflow_worker_host import HostedDataflowWorker
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency,_RETAINED_FIELDS
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    if 'decode_lease_renewal' not in WorkerJournalClient.renew_lease.__code__.co_names:
+        pytest.skip('Requires actual09 confirmed-renewal source')
+    bounds=make_bounds();lease=make('WorkerLease',expires_at_ms=int(time.time()*1000)+10000)
+    client=WorkerJournalClient(transport=None,lease=lease,bounds=bounds,action_id='action')
+    client._grant_doc=dict(run_id='run',attempt=1,fence='fence')
+    host=HostedDataflowWorker.__new__(HostedDataflowWorker)
+    host._runtime=SimpleNamespace(receive=client.renew_lease);host._mailbox=SimpleNamespace(_bounds=bounds)
+    budget=ControlBudget(capacity_bytes=32<<20,completion_bytes=2<<20,ingress_bytes=16<<20)
+    execution=SimpleNamespace(_action=SimpleNamespace(action_id='action'),_polled_events=deque(),**{name:{} for name in _RETAINED_FIELDS})
+    execution._chunk_gc_cursor=None
+    residency=DriverControlResidency(execution,budget)
+    endpoint=ThreadHostEndpoint.__new__(ThreadHostEndpoint)
+    endpoint._lease=lease;endpoint._lease_renewal=None
+    endpoint._activated=True;endpoint._closed_flag=endpoint._cleanup_completed=False
+    endpoint._assignment=SimpleNamespace(run_id='run',attempt=1,fence='fence')
+    endpoint._allocation_id=lease.allocation_id;endpoint._scope_id='scope';endpoint._boot_id=lease.boot_id
+    endpoint._services=SimpleNamespace(bounds=bounds)
+    endpoint._control_residency=residency;endpoint._events=deque()
+    future=Future();commands=[]
+    def submit(name,command):
+        assert name=='renew_control';commands.append(command)
+        return future
+    endpoint._connector=SimpleNamespace(units={lease.allocation_id:SimpleNamespace(submit=submit)},pull=lambda *a,**k:())
+    endpoint.deliver_pending_journal_replies=lambda:None
+    renewed=replace(lease,expires_at_ms=lease.expires_at_ms+10000)
+    with pytest.raises(DataflowError,match='DEADLINE_EXCEEDED'):
+        endpoint.renew_lease(renewed,deadline_ms=20)
+    assert budget.usage()['ingress']>0 and endpoint._lease==lease
+    endpoint._state=SimpleNamespace(read_allocation=lambda *args:dict(cleanup='CONFIRMED',boot_id=lease.boot_id))
+    endpoint._receive_buffers_retired=False;endpoint._frame_admission=None
+    if terminal_error:
+        endpoint._cleanup_completed=True
+        with pytest.raises(DataflowError,match='DEADLINE_EXCEEDED'):
+            endpoint.retire_receive_buffers(deadline_ms=20)
+        assert endpoint._lease_renewal['future'] is future and budget.usage()['ingress']>0
+        future.set_exception(OSError('original worker exited before reply'))
+    else:
+        future.set_result(host.renew_control(commands[0]))
+        endpoint.renew_lease(renewed,deadline_ms=1000)
+        assert len(commands)==1 and endpoint._lease==renewed
+        assert endpoint._lease_renewal['future'] is None
+        assert budget.usage()['ingress']>0 # The decoded original reply is still retained.
+        endpoint._cleanup_completed=True
+        with pytest.raises(DataflowError,match='FENCED'):
+            endpoint.renew_lease(renewed,deadline_ms=1000)
+    endpoint.retire_receive_buffers(deadline_ms=1000)
+    assert endpoint._lease_renewal is None and budget.usage()['ingress']==0
+    residency.close()

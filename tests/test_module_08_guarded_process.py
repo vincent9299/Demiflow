@@ -90,6 +90,20 @@ def original(tmp_path):
                 marker=marker,counts=counts,unit=unit,directory=directory)
         finally: os.close(fd)
 
+def test_legacy_spawn_preserves_actual_command_logs_and_same_birth_exec_gate(original):
+    control = original.control
+    handle = control.spawn([sys.executable, '-B', '-c',
+        'import pathlib,sys; pathlib.Path(sys.argv[1]).touch(); print("original-log",flush=True)', str(original.marker)],
+        cwd=str(original.marker.parent), env=dict(os.environ), shutdown_timeout_s=2)
+    try:
+        assert handle.stdout.readline() == b'original-log\n'
+        assert original.marker.exists() and len(original.journal.births) == 1
+        assert original.counts['files'] > 0 and original.counts['memory'] > 0
+    finally:
+        asyncio.run(control.close(handle, shutdown_timeout_s=2))
+    assert len(original.journal.retired) == 1 and original.counts == dict(files=0, memory=0)
+
+
 def test_real_birth_ack_gate_bounded_io_and_complete_exit(original):
     async def run():
         control=original.control

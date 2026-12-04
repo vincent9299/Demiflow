@@ -40,45 +40,84 @@ class DataflowRayConnector(_RayControlConnector):
         self._environments = {}
         self._device_topology = device_topology
         self._physical_probes = {}
+        self._probe_accounts = None
+        import threading
+        self._physical_probe_lock = threading.RLock()
+
+    def bind_probe_accounts(self, *, file_slots, control_memory, max_bytes):
+        """Borrow the original active driver's accounts without granting capacity."""
+        from .physical_probe import ProbeAccounts
+        accounts = ProbeAccounts(file_slots, control_memory, max_bytes)
+        if self._probe_accounts not in (None, accounts):
+            raise DataflowError('FENCED', 'Physical probe cannot replace its original accounts')
+        self._probe_accounts = accounts
 
     def _physical_probe(self, allocation_id, operation, args, kwargs, *, node_id, deadline):
-        """Retain one exact bounded read-only probe per original allocation."""
-        from ..contracts.recovery_contract import identity
+        """Keep one exact task and its original accounts through unknown results."""
+        from .domain_probe import remaining
+        if not self._physical_probe_lock.acquire(timeout=remaining(deadline) / 1000):
+            raise DataflowError('DEADLINE_EXCEEDED', 'Original physical observation is still owned')
+        try:
+            return self._physical_probe_until(allocation_id, operation, args, kwargs, node_id=node_id, deadline=deadline)
+        finally:
+            self._physical_probe_lock.release()
+
+    def _physical_probe_until(self, allocation_id, operation, args, kwargs, *, node_id, deadline):
+        """Serialize submissions so concurrent child verification keeps one owner."""
+        import json
+        from ..contracts.recovery_contract import identity, document
         from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
         from .domain_probe import remaining
-        from ..contracts.recovery_contract import document
-        # Check the original fixed metadata envelope before hashing/copying it
-        # into Ray. This is a wire bound, not a replacement budget account.
-        document([operation,args,kwargs,node_id], maximum=65536)
+        from .physical_probe import reserve, observe, WIRE_BYTES, REPLY_BYTES
+        from ..contracts.control_memory import json_memory
         remaining(deadline)
-        key=identity([operation,args,kwargs,node_id])
-        prior=self._physical_probes.get(allocation_id)
+        value = [operation, args, kwargs, node_id]
+        prior = self._physical_probes.get(allocation_id)
         if prior is None:
-            from .ray_unit import observe_unit,verify_child
-            function={'unit':observe_unit,'child':verify_child}[operation]
-            task=ray.remote(num_cpus=0,max_retries=0)(function).options(
-                scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node_id,soft=False)).remote(
-                    *args,**kwargs,node_id=node_id)
-            self._physical_probes[allocation_id]=prior=(key,task)
-        if prior[0]!=key:
-            # The previous read has no effect but still owns its actual remote
-            # result. Complete it before opening another observation slot.
-            ready,_=ray.wait([prior[1]],timeout=0)
-            if not ready:
-                return None
-            try: ray.get(prior[1],timeout=remaining(deadline) / 1000)
-            except Exception: pass
-            del self._physical_probes[allocation_id]
-            return self._physical_probe(allocation_id,operation,args,kwargs,node_id=node_id,deadline=deadline)
+            held, peak = reserve(self._probe_accounts, value)
+            try:
+                raw = document(value, maximum=WIRE_BYTES)
+                key = identity(value)
+                pending = dict(key=key, future=None, held=held)
+                self._physical_probes[allocation_id] = pending
+                pending['future'] = ray.remote(num_cpus=0, memory=peak, max_retries=0)(observe).options(
+                    scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)).remote(
+                        raw, request_id=key, node_id=node_id, deadline_ms=remaining(deadline))
+                prior = pending
+            except BaseException:
+                # A missing returned ObjectRef does not prove submission had
+                # no effect. Keep that owner; only pre-submission failures refund.
+                if allocation_id not in self._physical_probes:
+                    held.close()
+                raise
+        if prior['future'] is None:
+            raise DataflowError('UNKNOWN_EFFECT', 'Original physical probe submission is unconfirmed')
         try:
-            value=ray.get(prior[1],timeout=remaining(deadline) / 1000)
+            raw = ray.get(prior['future'], timeout=remaining(deadline) / 1000)
         except GetTimeoutError:
             return None
         except Exception:
-            del self._physical_probes[allocation_id]
-            return None
+            return None  # No normal reader-close proof; no replacement task.
+        if type(raw) is not bytes or len(raw) > REPLY_BYTES:
+            raise DataflowError('INVALID_CONTRACT', 'Physical observation reply exceeds its original bound')
+        result = json.loads(raw)
+        if (type(result) is not dict or result.keys() != {'request_id', 'closed', 'result'}
+                or result['request_id'] != prior['key'] or result['closed'] is not True):
+            raise DataflowError('FENCED', 'Physical observation reply differs from its original task')
+        json_memory(value, maximum=self._probe_accounts.max_bytes)
+        same = prior['key'] == identity(value)
+        observation = result['result'] if same else None
+        # Drop the ObjectRef, raw envelope and decoded wrapper before returning
+        # their receive credit or recursively starting a different observation.
+        prior['future'] = None
+        del raw, result
+        held = prior.pop('held')
         del self._physical_probes[allocation_id]
-        return value
+        del prior
+        held.close()
+        if not same:
+            return self._physical_probe_until(allocation_id, operation, args, kwargs, node_id=node_id, deadline=deadline)
+        return observation
 
     def observe_process_unit(self, allocation_id, original, *, deadline):
         """Require actual original-node unit release, even after the actor died."""
@@ -168,6 +207,10 @@ class RayHostEndpoint(_EndpointBase):
         if not _RAY_AVAILABLE:
             raise DataflowError("UNSUPPORTED_CAPABILITY", "Ray Core provider requires the ray package")
         super().__init__(lease, services=services)
+        if self._control_residency is not None:
+            self._connector.bind_probe_accounts(file_slots=services.store.file_slots,
+                control_memory=self._control_residency.acquire,
+                max_bytes=services.bounds.max_resident_bytes)
         self._argv = (sys.executable, "-B", "-m", 'demiflow.execution.hosts.dataflow_worker_host')
         self._pending_pull = None
         self._pending_control_bytes = None

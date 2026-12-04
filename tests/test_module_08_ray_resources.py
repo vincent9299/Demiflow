@@ -55,14 +55,50 @@ class OriginalUnitConnector(ResourceShellConnector):
     def __init__(self):
         super().__init__()
         self._physical_probes={}
+        self._probe_accounts=None
+        import threading
+        self._physical_probe_lock=threading.RLock()
         self._unit_root=tempfile.TemporaryDirectory(prefix='m08-ray-unit-')
+        from demiflow.execution.storage.objects import RunArtifactStore
+        from demiflow.execution.scheduler.control_budget import ControlBudget
+        from test_runtime_v3_x import make_bounds
+        from dataclasses import replace
+        bounds=replace(make_bounds(),max_resident_bytes=16<<20)
+        self.probe_store=RunArtifactStore(root=Path(self._unit_root.name)/'store',store_id='store',journal=None,bounds=bounds)
+        self.probe_control=ControlBudget(capacity_bytes=bounds.max_resident_bytes,completion_bytes=1<<20)
+        self.bind_probe_accounts(file_slots=self.probe_store.file_slots,
+            control_memory=lambda size:self.probe_control.acquire(('original-probe',uuid.uuid4().hex),size),
+            max_bytes=bounds.max_resident_bytes)
     def stage(self,allocation_id,launch):
         super().stage(allocation_id,launch)
         self._staged[allocation_id].update(cache=self._unit_root.name,allocation_id=allocation_id)
     def host_class(self):
         return OriginalUnitShell
+    bind_probe_accounts=DataflowRayConnector.bind_probe_accounts
     _physical_probe=DataflowRayConnector._physical_probe
+    _physical_probe_until=DataflowRayConnector._physical_probe_until
     observe_process_unit=DataflowRayConnector.observe_process_unit
+
+
+@ray.remote(max_restarts=0, max_task_retries=0)
+class OriginalRenewalShell:
+    """RPC fixture delegates every confirmation to the real 08/09 application."""
+    def __init__(self, lease, bounds):
+        from types import SimpleNamespace as NS
+        from demiflow.execution.worker.runtime import WorkerJournalClient
+        from demiflow.execution.hosts.dataflow_worker_host import HostedDataflowWorker
+        self.client = WorkerJournalClient(transport=None, lease=lease, bounds=bounds, action_id='action')
+        self.client._grant_doc = dict(run_id='run', attempt=1, fence='fence')
+        self.host = HostedDataflowWorker.__new__(HostedDataflowWorker)
+        self.host._runtime = NS(receive=self.client.renew_lease)
+        self.host._mailbox = NS(_bounds=bounds)
+        self.calls = 0
+    def renew_control(self, command):
+        self.calls += 1
+        time.sleep(.1)
+        return self.host.renew_control(command)
+    def count(self):
+        return self.calls
 
 pytestmark = pytest.mark.ray
 
@@ -95,6 +131,9 @@ def actor():
         yield provider, immutable, exact
     finally:
         assert provider.ensure_absent(exact, 10000)['cleanup'] == 'CONFIRMED'
+        assert connector.probe_control.usage()['control']==0
+        assert connector.probe_store.open_file_slots==0
+        connector.probe_store.close()
 
 
 def test_temporary_actor_unavailability_never_forgets_or_refunds(actor, monkeypatch):
@@ -114,6 +153,116 @@ def test_temporary_actor_unavailability_never_forgets_or_refunds(actor, monkeypa
     assert allocation in provider._owned and allocation in provider._validated
     assert allocation not in provider._deaths
     assert ray.get(original[0].identity.remote(), timeout=2)['boot_id'] == exact['boot_id']
+
+
+def test_physical_probe_timeout_keeps_original_future_fd_and_control_hold(actor, monkeypatch):
+    from ray.exceptions import GetTimeoutError
+    provider, immutable, exact = actor
+    connector = provider._control
+    allocation = exact['allocation_id']
+    original = ray.get(provider._actors[allocation][0].identity.remote(), timeout=2)
+    args, kwargs = [original['process_unit']], dict(spec_hash=original['spec_hash'], boot_id=original['boot_id'])
+    def lost_reply(*args, **kwargs):
+        raise GetTimeoutError('original observation reply not received')
+    with monkeypatch.context() as patch:
+        patch.setattr(ray, 'get', lost_reply)
+        assert connector._physical_probe(allocation, 'unit', args, kwargs,
+            node_id=original['node_id'], deadline=time.monotonic()+5) is None
+    pending = connector._physical_probes[allocation]
+    assert pending['future'] is not None
+    assert connector.probe_control.usage()['control'] > 0
+    assert connector.probe_store.open_file_slots == 8
+    result = connector._physical_probe(allocation, 'unit', args, kwargs,
+        node_id=original['node_id'], deadline=time.monotonic()+5)
+    assert result['released'] is False
+    assert not connector._physical_probes
+    assert connector.probe_control.usage()['control'] == connector.probe_store.open_file_slots == 0
+
+
+def test_physical_probe_without_original_credit_never_submits(actor, monkeypatch):
+    from dataclasses import replace
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    provider, immutable, exact = actor
+    connector = provider._control
+    original = connector._probe_accounts
+    def submitted(*args, **kwargs):
+        pytest.fail('Original accounts must be admitted before any Ray task')
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(ray, 'remote', submitted)
+            connector._probe_accounts = None
+            with pytest.raises(DataflowError, match='UNKNOWN_EFFECT'):
+                connector._physical_probe(exact['allocation_id'], 'unit', [], {}, node_id='original', deadline=time.monotonic()+1)
+            connector._probe_accounts = replace(original, control_memory=lambda size: None)
+            with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
+                connector._physical_probe(exact['allocation_id'], 'unit', [], {}, node_id='original', deadline=time.monotonic()+1)
+        assert not connector._physical_probes and connector.probe_store.open_file_slots == 0
+    finally:
+        connector._probe_accounts = original
+
+
+def test_concurrent_physical_probe_waits_under_original_deadline_before_admission(actor):
+    from concurrent.futures import ThreadPoolExecutor
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    provider, immutable, exact = actor
+    connector = provider._control
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with connector._physical_probe_lock:
+            waiting = executor.submit(connector._physical_probe, exact['allocation_id'], 'unit', [], {},
+                node_id='original', deadline=time.monotonic()+.03)
+            with pytest.raises(DataflowError, match='DEADLINE_EXCEEDED'):
+                waiting.result(timeout=2)
+            assert not connector._physical_probes
+            assert connector.probe_control.usage()['control'] == connector.probe_store.open_file_slots == 0
+
+
+def test_actual_ray_renewal_keeps_original_rpc_and_reply_budget_until_retirement():
+    from collections import deque
+    from dataclasses import replace
+    from types import SimpleNamespace as NS
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    from demiflow.execution.hosts.ray_endpoints import RayHostEndpoint
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from test_runtime_v3_c import make
+    from test_runtime_v3_x import make_bounds
+    bounds = make_bounds()
+    lease = make('WorkerLease', expires_at_ms=int(time.time()*1000)+30000)
+    remote = OriginalRenewalShell.remote(lease, bounds)
+    assert ray.get(remote.count.remote(), timeout=10) == 0
+    budget = ControlBudget(capacity_bytes=32<<20, completion_bytes=2<<20, ingress_bytes=16<<20)
+    execution = NS(_action=NS(action_id='action'), _polled_events=deque(), **{name:{} for name in _RETAINED_FIELDS})
+    execution._chunk_gc_cursor = None
+    residency = DriverControlResidency(execution, budget)
+    endpoint = RayHostEndpoint.__new__(RayHostEndpoint)
+    endpoint._lease, endpoint._lease_renewal = lease, None
+    endpoint._activated = True
+    endpoint._closed_flag = endpoint._cleanup_completed = False
+    endpoint._assignment = NS(run_id='run', attempt=1, fence='fence')
+    endpoint._allocation_id, endpoint._boot_id, endpoint._scope_id = lease.allocation_id, lease.boot_id, 'scope'
+    endpoint._services, endpoint._control_residency, endpoint._events = NS(bounds=bounds), residency, deque()
+    endpoint._connector = NS(_actor=lambda allocation: remote)
+    endpoint.deliver_pending_journal_replies = lambda: None
+    endpoint._pull_ready = lambda **kwargs: ()
+    renewed = replace(lease, expires_at_ms=lease.expires_at_ms+10000)
+    try:
+        with pytest.raises(DataflowError, match='DEADLINE_EXCEEDED'):
+            endpoint.renew_lease(renewed, deadline_ms=20)
+        assert endpoint._lease == lease and budget.usage()['ingress'] > 0
+        endpoint.renew_lease(renewed, deadline_ms=5000)
+        assert endpoint._lease == renewed and ray.get(remote.count.remote(), timeout=2) == 1
+        assert budget.usage()['ingress'] > 0
+        ray.kill(remote, no_restart=True)
+        # Explicit cleanup fixture: the endpoint does not acquire this proof by
+        # interpreting a completed renewal as physical exit.
+        endpoint._cleanup_completed = True
+        endpoint._state = NS(read_allocation=lambda *args: dict(cleanup='CONFIRMED', boot_id=lease.boot_id))
+        endpoint._receive_buffers_retired, endpoint._frame_admission = False, None
+        endpoint.retire_receive_buffers(deadline_ms=2000)
+        assert endpoint._lease_renewal is None and budget.usage()['ingress'] == 0
+    finally:
+        ray.kill(remote, no_restart=True)
+        residency.close()
 
 
 def test_actor_death_does_not_refund_original_unit_with_live_guardian(actor):
