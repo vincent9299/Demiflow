@@ -98,3 +98,40 @@ def test_finite_register_only_then_dispatch_once_and_ack_original_identity(tmp_p
         exchange.acknowledge(keys[0],receiver,work_id=works['c'].work_id,assignment_epoch=1)
         assert not exchange.dispatch_registered(keys[0],receiver=receiver,work=works['c'],assignment_epoch=1)
         assert not receiver.sent
+
+
+def test_ack_keeps_selected_offer_registered_until_actual_capture_install(original):
+    from types import MethodType, SimpleNamespace as NS
+    from demiflow.execution.hosts.endpoints import _EndpointBase
+    exchange, spec, store, producer, consumer = original
+    first, second = payload_for(store, spec), payload_for(store, spec, 'selected', 1)
+    work = work_for()
+    key = identity('pending-material')
+    consumer._work_binding = (work.work_id, 1)
+    consumer._checkpoint_captures = {key: NS(role='material_only', work_id=work.work_id,
+        assignment_epoch=1, gap_binding=dict(
+            **{name: second[name] for name in ('edge_id','producer_partition','target_partition','route_epoch')},
+            start_range=coverage(second)))}
+    consumer._capture_confirmations = {key: dict(installed=False)}
+    consumer.input_dispatch_ready = MethodType(_EndpointBase.input_dispatch_ready, consumer)
+    exchange.route(first, spec, producer, {'c': consumer}, parking=False, bounds=store._bounds)
+    exchange.route(second, spec, producer, {'c': consumer}, parking=False, bounds=store._bounds)
+    assert len(consumer.sent) == 1
+    # Queue admission of the preceding input must not turn an unrelated
+    # capture wait into an unknown send or consume this selected offer.
+    queued = dict(schema='demiflow.receiver_admission.v1', phase='queue_accepted', delivery_id=first['delivery_id'], producer_partition='p', revision=1)
+    assert exchange.receive_admission(queued, consumer, work_id=work.work_id, assignment_epoch=1) == ()
+    entry = exchange._inflight[second['delivery_id']]
+    assert entry.queue_state == 'registered' and not entry.admitted
+    assert exchange.dispatch_registered(second['delivery_id'], receiver=consumer,
+        work=work, assignment_epoch=1) == ()
+    assert not exchange.prepare_local_delivery(second['delivery_id'])
+    consumer._capture_confirmations[key]['installed'] = True
+    pairs = exchange.dispatch_registered(second['delivery_id'], receiver=consumer, work=work, assignment_epoch=1)
+    assert len(pairs) == 1 and pairs[0][1]['delivery_id'] == second['delivery_id']
+    target, command = pairs[0]
+    target.send_business(command)
+    queued.update(delivery_id=second['delivery_id'])
+    assert exchange.receive_admission(queued, consumer, work_id=work.work_id, assignment_epoch=1) == ()
+    assert not exchange.dispatch_registered(second['delivery_id'], receiver=consumer, work=work, assignment_epoch=1)
+    assert len(consumer.sent) == 2 and exchange.snapshot_acks()[0] == 0

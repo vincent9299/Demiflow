@@ -210,8 +210,10 @@ class DeliveryExchange:
         if len(lanes | self._live_lanes()) > self._peer_history_limit:
             raise DataflowError('CAPACITY_PENDING', 'Old physical deliveries still own the next cohort window', retryable=True)
         proved = frozenset(checkpoint_work_ids)
-        if (not proved <= {work.work_id for work in works}
-                or proved and not physical.checkpoint_storage_bytes):
+        #03 supplies work IDs only after proving their original finite
+        #invocation windows. This declaration governs body/ACK custody; P is
+        #an optional disk reservation and cannot stand in for that proof.
+        if not proved <= {work.work_id for work in works}:
             raise DataflowError('FENCED', 'Checkpoint delivery ownership lacks original admitted work proof')
         input_partitions = {edge.edge_id: {part for stage in physical.stages
             if edge.consumer in stage.occurrences for part in stage.partitions} for edge in graph.edges}
@@ -491,10 +493,12 @@ class DeliveryExchange:
         for entry in entries:
             if entry.queue_state not in ('registered', 'deferred'):
                 continue
-            entry.queue_state = 'sent'
             work, epoch = receiver_identity[1]
-            return ((entry.receiver, dict(entry.payload, kind='data',
-                       work_id=work, assignment_epoch=epoch)),)
+            command = dict(entry.payload, kind='data', work_id=work, assignment_epoch=epoch)
+            if not entry.receiver.input_dispatch_ready(command):
+                return ()  # The original registered offer remains unsent.
+            entry.queue_state = 'sent'
+            return ((entry.receiver, command),)
         return ()
 
     def prepare_local_delivery(self, key):

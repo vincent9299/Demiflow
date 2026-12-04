@@ -37,6 +37,9 @@ class Endpoint:
         return Snapshot(physical, installed, None if work is None else (*work, self.partition),
                         self._work_started if work is not None else False)
 
+    def input_dispatch_ready(self, command):
+        return True  # This transport fixture has no checkpoint capture.
+
     def send_business(self, command):
         if command['kind'] == self.fail:
             self.fail = None

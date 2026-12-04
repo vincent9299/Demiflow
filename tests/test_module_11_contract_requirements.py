@@ -144,6 +144,9 @@ class PublicEndpoint:
     """Only the frozen public snapshot and control method, no host internals."""
     def __init__(self, original):
         self.value=original.binding_snapshot(); self.sent=[]; self.reads=0
+    def input_dispatch_ready(self, command):
+        return True
+
     def binding_snapshot(self):
         self.reads+=1
         return self.value

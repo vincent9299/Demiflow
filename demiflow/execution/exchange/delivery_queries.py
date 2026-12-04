@@ -37,6 +37,8 @@ def dispatch_registered(exchange, delivery_id, *, receiver, work, assignment_epo
         return ()
     command = dict(payload, kind=payload.get('kind', 'data'),
                    work_id=work.work_id, assignment_epoch=assignment_epoch)
+    if not receiver.input_dispatch_ready(command):
+        return ()
     entry.queue_state = 'sent'
     return ((receiver, command),)
 
