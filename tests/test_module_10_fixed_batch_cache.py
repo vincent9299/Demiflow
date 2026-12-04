@@ -7,6 +7,7 @@ import pytest
 
 from demiflow.data.plan import CallableSpec
 from demiflow.execution.contracts.dataflow import thaw_json
+from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.operator_bindings.dataflow_model_factory import prediction_cache_declaration, instantiate_operator_adapter
 from test_runtime_v3_k import spec
 
@@ -134,6 +135,7 @@ async def test_raw_native_batches_and_lazy_schemas_survive_hit(tmp_path, format)
     import pyarrow as pa
     call = adapter(tmp_path)
     call.batch_format = format
+    call.cache_when = lambda raw: sum(len(chunk) for chunk in raw) == 3
     counts = []
     class Native:
         def __call__(self, batch):
@@ -203,3 +205,144 @@ async def test_empty_record_batch_chunk_keeps_type_and_schema_on_cache_hit(tmp_p
         assert all(type(chunk) is pa.RecordBatch and chunk.schema == pa.schema([('y', pa.int64())])
                    for chunk in chunks)
     assert calls == [1]
+
+
+@pytest.mark.asyncio
+async def test_rows_iterator_keeps_original_row_members_and_closes_on_failure(tmp_path):
+    call = adapter(tmp_path)
+    call.batch_format = 'rows'
+    calls, closed = [], []
+    invalid = False
+    def rows(batch):
+        calls.append(1)
+        try:
+            for row in batch:
+                yield {'y': row['x']}
+            if invalid:
+                yield {'y': 0}
+        finally:
+            closed.append(1)
+    call.fn = rows
+    for _ in range(2):
+        assert list(await call([{'x': 1}, {'x': 2}])) == [{'y': 1}, {'y': 2}]
+    assert calls == closed == [1]
+    invalid = True
+    with pytest.raises(ValueError, match='cardinality'):
+        await call([{'x': 3}])
+    invalid = False
+    assert list(await call([{'x': 3}])) == [{'y': 3}]
+    assert len(calls) == len(closed) == 3
+
+
+def test_chunk_encoding_never_rescans_the_retained_prefix(tmp_path, monkeypatch):
+    from demiflow.data.result_cache import _FixedBatchChunks
+    from demiflow.execution.contracts import record_codec
+    call = adapter(tmp_path)
+    original = record_codec.json_copy_workspace
+    def measured(value):
+        # Measuring one final payload is linear; measuring its growing prefix
+        # on each iteration would visit N*(N-1)/2 retained chunks.
+        assert not (type(value) is list and value and type(value[0]) is dict and 'kind' in value[0])
+        return original(value)
+    monkeypatch.setattr(record_codec, 'json_copy_workspace', measured)
+    packed = call._pack(_FixedBatchChunks([{'y': np.array([i])} for i in range(64)]), 65536)
+    assert len(call._unpack(packed).chunks) == 64
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['missing_ids', 'reordered_ids', 'empty_schema'])
+async def test_unconfirmed_correspondence_or_empty_schema_never_enters_cache(tmp_path, failure):
+    import pyarrow as pa
+    from demiflow.data.training_schema import PREDICTION_ROW_ID as key
+    call = adapter(tmp_path)
+    call.batch_format = 'pyarrow'
+    bad, calls = [True], []
+    class Native:
+        def __call__(self, batch):
+            calls.append(1)
+            if bad[0] and failure == 'empty_schema':
+                yield pa.table({'wrong': pa.array([], type=pa.int64()), key: pa.array([], type=pa.string())})
+            values = {'y': [1, 2, 3], key: ['a', 'b', 'c']}
+            if bad[0] and failure == 'missing_ids': values.pop(key)
+            if bad[0] and failure == 'reordered_ids': values[key].reverse()
+            yield pa.table(values)
+    call.fn = Native()
+    batch = pa.table({'x': [1, 2, 3], key: ['a', 'b', 'c']})
+    with pytest.raises((ValueError, DataflowError)):
+        await call(batch)
+    bad[0] = False
+    for _ in range(2):
+        chunks = list(await call(batch))
+        assert chunks[0][key].to_pylist() == ['a', 'b', 'c']
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_native_schema_is_checked_without_reinferring_python_scalar_types(tmp_path):
+    import pyarrow as pa
+    call = adapter(tmp_path)
+    call.batch_format = 'pyarrow'
+    call.prediction_output_schema = {'y': 'int32'}
+    calls = []
+    def predict(batch):
+        calls.append(1)
+        return pa.table({'y': pa.array([1, 2, 3], type=pa.int32())})
+    call.fn = predict
+    for _ in range(2):
+        result = await call(pa.table({'x': [1, 2, 3]}))
+        assert result.schema == pa.schema([('y', pa.int32())])
+    assert calls == [1]
+
+
+def test_original_worker_model_binding_and_batch_projection_keep_cache_and_row_identity(tmp_path):
+    """Real 09 binding/instance and 10 invocation; store/services are explicit fixtures."""
+    from demiflow.data.training_schema import PREDICTION_ROW_ID as key
+    from demiflow.execution.contracts.dataflow import LoadedProgram
+    from demiflow.execution.worker.runtime import _bind_prediction_program
+    from demiflow.execution.kernels.operator import _resolve_instance
+    from demiflow.execution.kernels.async_instance import AsyncInstance
+    from demiflow.execution.kernels.dataflow import invoke_batch
+    from demiflow.execution.operator_bindings.work import bind_work, resolve_operator_adapter, OperatorStateBinding
+    from test_runtime_v3_k import services, rec
+    class Echo:
+        made = 0
+        def __init__(self, *, model, inputs, parameters):
+            type(self).made += 1
+            assert model['step'] == 1 and inputs == {'x': 'x'} and parameters == {'offset': 10}
+            self.calls = 0
+        def __call__(self, batch):
+            self.calls += 1
+            return {'y': batch['x'] + sum(batch['x']) + 10, key: batch[key]}
+        def snapshot_state(self): return {'calls': self.calls}
+        def restore_state(self, state): self.calls = state['calls']
+    declaration, fields = prediction_cache_declaration(CallableSpec.create(Echo),
+        {'cache_dir': tmp_path, 'version': 'v1'})
+    kernel = spec('MapBatchesOp', {**fields, 'program': 'prediction', 'batch_size': 3,
+        'batch_semantics': 'batch_dependent', 'predict_step': 1,
+        'predict_input_schema': {'x': 'int64'}, 'predict_output_schema': {'y': 'int64'},
+        'predict_inputs': {'x': 'x'}, 'predict_parameters': {'offset': 10}})
+    kernel = replace(kernel, configuration={**thaw_json(kernel.configuration),
+        'execution_contract': {**thaw_json(kernel.configuration['execution_contract']),
+                               'output_cardinality': 'one', 'batch_membership': 'fixed'}})
+    occurrence = kernel.configuration['occurrence_id']
+    model = {'manifest_digest': 'a'*64, 'step': 1, 'predictor_digest': 'b'*64}
+    program = _bind_prediction_program(LoadedProgram('callable', declaration, 'b'*64), model, kernel.configuration)
+    svc = services(programs={'prediction': program})
+    svc.assignment.model_bindings = {occurrence: model}
+    original = _resolve_instance(kernel, svc)
+    state = OperatorStateBinding(('run', 'action', occurrence), 1, lambda reason: None,
+        None, None, None, None)
+    call = bind_work(original, kernel, occurrence=occurrence, services=svc,
+        state_binding=lambda: state, adapter=resolve_operator_adapter(kernel))
+    worker = AsyncInstance(call, svc)
+    try:
+        worker.start()
+        for values in ([1, 2, 3], [1, 2, 3], [4], [4]):
+            records = tuple(rec({'x': x}, sequence=i) for i, x in enumerate(values))
+            result = list(invoke_batch(kernel, records, instance=worker, services=svc, ordinal=0))
+            assert [dict(r.inline) for r in result] == [{'y': x+sum(values)+10} for x in values]
+            assert [r.record_id for r in result] == [r.record_id for r in records]
+        assert call.fn.calls == 2 and Echo.made == 1
+    finally:
+        worker.close()
+    assert not worker.thread.is_alive()

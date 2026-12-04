@@ -504,6 +504,11 @@ class _FixedBatchChunks:
     def __init__(self, chunks):
         self.chunks = tuple(chunks)
 
+    def __iter__(self):
+        # Raw-result predicates may traverse the original lazy batch result;
+        # their inspection must not consume the later business projection.
+        return iter(self.chunks)
+
 
 class CachedFixedBatch(CachedMap):
     """One cache entry for the original ordered predictor batch, including tails.
@@ -561,13 +566,17 @@ class CachedFixedBatch(CachedMap):
             from demiflow.execution.contracts.record_codec import json_copy_workspace
             packed = []
             total = len(encode({'kind': 'batches', 'body': []}, maximum))
+            # Charge each encoded chunk once. Re-measuring the retained
+            # prefix for every chunk makes a valid small-chunk result quadratic.
+            packed_holding = 0
             for chunk in value.chunks:
-                token = self._input_holding.set(self._input_holding.get() + json_copy_workspace(packed))
+                token = self._input_holding.set(self._input_holding.get() + packed.__sizeof__() + packed_holding)
                 try:
                     item = self._pack(chunk, maximum)
                     total += len(encode(item, maximum)) + bool(packed)
                     if total > maximum:
                         raise ValueError('Fixed batch cache exceeds its original byte bound')
+                    packed_holding += json_copy_workspace(item)
                     packed.append(item)
                 finally:
                     self._input_holding.reset(token)
@@ -719,17 +728,42 @@ class CachedFixedBatch(CachedMap):
     async def _call_fixed(self, batch):
         # Validate complete output before saving: a rejected cardinality/schema
         # is an unconfirmed failure and must not become a future cache hit.
-        from demiflow.operators.arrow_batches import batch_to_rows, validate_prediction_row_schema
-        def count_rows(value, *, output=False):
+        from demiflow.operators.arrow_batches import (batch_to_rows, validate_prediction_row_schema,
+            prediction_output_schema, validate_prediction_row)
+        from demiflow.data.training_schema import PREDICTION_ROW_ID
+        import sys
+        prediction_ids = []
+        identity_holding = 128
+        keyed = False
+        def count_rows(value, *, output=False, start=0):
+            nonlocal identity_holding
             count = 0
-            iterator = batch_to_rows(value, self.batch_format)
+            native_schema = False
+            def schema(value):
+                nonlocal native_schema
+                native_schema = value is not None
+                if output and native_schema:
+                    prediction_output_schema(value, self.prediction_output_schema, keyed=keyed)
+            iterator = batch_to_rows(value, self.batch_format, on_schema=schema)
             try:
                 for row in iterator:
                     count += 1
                     if count > self.expected_rows:
                         raise ValueError('Fixed batch exceeds its original membership')
                     if output:
-                        validate_prediction_row_schema(row, self.prediction_output_schema)
+                        if keyed:
+                            # batch_to_rows returns fresh row mappings. Consume
+                            # only their correlation column, never the raw cache
+                            # value that the original kernel still validates.
+                            validate_prediction_row(row, start + count - 1, len(prediction_ids),
+                                                    identities=prediction_ids)
+                        if not native_schema:
+                            validate_prediction_row_schema(row, self.prediction_output_schema)
+                    else:
+                        identity = row.get(PREDICTION_ROW_ID)
+                        identity_holding += 16 + sys.getsizeof(identity)
+                        self._admit(identity_holding)
+                        prediction_ids.append(identity)
             finally:
                 iterator.close()
             return count
@@ -738,6 +772,10 @@ class CachedFixedBatch(CachedMap):
         count = count_rows(batch)
         if not count:
             raise ValueError('Fixed batch cache requires a nonempty original batch')
+        keyed = any(value is not None for value in prediction_ids)
+        if keyed and any(type(value) is not str or not 0 < len(value) <= 128 for value in prediction_ids):
+            raise ValueError('Fixed batch cache has incomplete original prediction identities')
+        self._input_holding.set(self._input_holding.get() + identity_holding)
         value, key = self.prepare(batch)
         with self.lock(key) as handle:
             deadline = time.monotonic() + self.wait_timeout_s
@@ -751,7 +789,17 @@ class CachedFixedBatch(CachedMap):
                     await asyncio.sleep(.02)
             cached = await self._io(self.cached, key)
             if cached['hit']:
+                raw = cached['value']
+                if count_rows(iter(raw.chunks) if type(raw) is _FixedBatchChunks else raw, output=True) != count:
+                    raise ValueError('Fixed batch cache changes its original cardinality')
                 return self.attach(batch, cached['value'])
+            if cached.get('state_replay'):
+                # The prior raw value and authenticated encoded frontier stay
+                # alive while replay executes. Admit them beside the new result.
+                from demiflow.execution.contracts.record_codec import json_copy_workspace
+                retained = self._holding(cached['value'], self.store.max_value_bytes) + json_copy_workspace(cached['packed'])
+                self._admit(retained)
+                self._input_holding.set(self._input_holding.get() + retained)
             result = self.call(value)
             if inspect.isawaitable(result):
                 result = await result
@@ -764,7 +812,13 @@ class CachedFixedBatch(CachedMap):
                 iterator = result
                 try:
                     for chunk in iterator:
-                        size = count_rows(chunk, output=True)
+                        if self.batch_format == 'rows':
+                            # The original rows iterator yields rows, whereas
+                            # native formats yield batches. Keep that public
+                            # distinction through both cache miss and hit.
+                            size = count_rows([chunk], output=True, start=seen)
+                        else:
+                            size = count_rows(chunk, output=True, start=seen)
                         if seen + size > count:
                             raise ValueError('Fixed batch result changes its original cardinality')
                         seen += size
@@ -784,7 +838,7 @@ class CachedFixedBatch(CachedMap):
                     close = getattr(iterator, 'close', None)
                     if close is not None:
                         close()
-                result = _FixedBatchChunks(chunks)
+                result = chunks if self.batch_format == 'rows' else _FixedBatchChunks(chunks)
             if count_rows(iter(result.chunks) if type(result) is _FixedBatchChunks else result, output=True) != count:
                 raise ValueError('Fixed batch result changes its original cardinality')
             projected = self.attach(batch, result)
