@@ -15,7 +15,6 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.hosts.endpoints import _EndpointBase
 from demiflow.execution.scheduler.placement import DataflowScheduler
-from demiflow.planning.dataflow_chunks import _compile_chunk_candidate
 from test_runtime_v3_real_seams import prepared
 from test_chunk_physical_candidate import LIMITS
 from test_runtime_v3_e import ResourceObservations
@@ -23,18 +22,20 @@ from test_runtime_v3_e import ResourceObservations
 
 @contextmanager
 def actual_memory_plan(tmp_path, monkeypatch):
-    from demiflow.execution.action_driver import dataflow
-    original = dataflow.compile_physical_dataflow
-    def choose(*args, **kwargs):
-        whole = original(*args, **kwargs)
-        return _compile_chunk_candidate(args[0], whole, hosts=kwargs['hosts'], source_domains=kwargs['source_domains'])
-    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', choose)
+    from demiflow.planning import dataflow_chunks
+    # Select the actual chunk candidate inside the original compiler search.
+    # Its completion/control and composition proofs must still be sealed by
+    # the public compiler; never replace an already sealed physical plan.
+    def prefer_chunk(graph, whole, candidate):
+        return candidate is not whole and bool(candidate.chunk_policies)
+    monkeypatch.setattr(dataflow_chunks, 'prefer_chunk_candidate', prefer_chunk)
     with prepared(tmp_path, data.range(8).select_columns(['id']), kind='take_all',
                   arguments={'max_rows': 100, 'max_bytes': 1048576}, limits={'checkpoint_rows': 2, 'max_scratch_bytes': 64 * 1024**2,
                       'max_state_bytes': 1024**2, 'max_control_bytes': 1024**2,
                       'max_row_bytes': 4096, 'max_batch_bytes': 4096, **LIMITS},
                   options={'fusion': False, 'max_active_workers': 3, 'default_partitions': 1}) as (ex, _):
         p = ex._physical
+        assert p.control_layout is not None and p.physical_compositions
         cp, = p.chunk_policies.values()
         assert cp.handoff_mode == 'memory_incremental'
         stage = next(s for s in p.stages if not set(s.occurrences).intersection((*ex._graph.sources, *ex._graph.terminals)))

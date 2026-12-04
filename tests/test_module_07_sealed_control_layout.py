@@ -67,7 +67,7 @@ def test_closed_but_differently_partitioned_layout_is_rejected_before_resource_a
 
 def test_real_driver_binds_the_sealed_layout_on_the_recovered_run_account(tmp_path):
     from types import SimpleNamespace as NS
-    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext, ExecutionConfig
     from demiflow.execution.action_driver.control_residency import bind_control_budget
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
     physical, _, _, _ = sealed_layout_fixture()
@@ -75,18 +75,18 @@ def test_real_driver_binds_the_sealed_layout_on_the_recovered_run_account(tmp_pa
     # reservation interpreter must still preserve the sealed C, not H/S.
     reservation = PublicationReservation(NS(nodes=()), physical.stages, physical.bounds,
         declared=physical.residency.control_reserved_bytes, checkpoint_workspace_bytes=0)
-    with RunContext.start(tmp_path / 'run') as run:
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig()) as run:
         account = bind_control_budget(run, physical=physical,
-            actual_policy=physical.policy, reservation=reservation)
+            actual_execution=run.execution, reservation=reservation)
         layout = physical.control_layout
         assert account.capacity_bytes == reservation.base == layout['capacity_bytes']
         assert account.capacities['completion'] == layout['completion_peak_bytes']
         hold = account.acquire(('original-work',), layout['completion_bytes'], lane='completion')
         assert hold is not None
         with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
-            bind_control_budget(run, physical=physical, actual_policy=physical.policy, reservation=reservation)
+            bind_control_budget(run, physical=physical, actual_execution=run.execution, reservation=reservation)
         assert not hold.released
         hold.release()
         assert bind_control_budget(run, physical=physical,
-            actual_policy=replace(physical.policy, worker_mode='thread'), reservation=reservation) is account
+            actual_execution=replace(run.execution, worker_mode='thread'), reservation=reservation) is account
         assert account.capacities['ingress'] == layout['ingress_bytes']
