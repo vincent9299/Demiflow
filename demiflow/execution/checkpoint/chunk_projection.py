@@ -68,7 +68,7 @@ class _Material:
             _fail('material membership exceeds the original window', 'BUDGET_EXCEEDED')
         rows, size = block_totals(self.store, ref, self.bounds)
         rows = 0 if rows is None and size == 0 else rows
-        if type(rows) is not int or rows > self.bounds.max_pending_events or size > self.bounds.max_spill_bytes:
+        if type(rows) is not int or rows > self.bounds.max_output_rows or size > self.bounds.max_spill_bytes:
             _fail('saved forest exceeds its original complete work bound')
         digest, actual = sha256(), 0
         for part in block_chunks(self.store, ref, self.bounds):
@@ -180,6 +180,9 @@ def project_candidate(coordinator, pending, *, store):
             _fail('saved capture differs from its original fixed boundary', 'FENCED')
         verified, digest = read_saved_boundary(value, work=work, graph=graph, physical=physical,
             store=store, bounds=bounds, completion=completed_value or cut.handoff_completions.get(work_id))
+        if completed_value is not None:
+            from .satisfaction import validate_boundary
+            validate_boundary(coordinator, completed_value, verified)
         if verified != local or digest != pending.boundary_digests[work_id]:
             _fail('original saved bytes or capture digest changed', 'FENCED')
         state = local['chunk_state']
@@ -192,6 +195,16 @@ def project_candidate(coordinator, pending, *, store):
                 for document in state[field]:
                     chunk = decode_wire_document(thaw_json(document), type_name='WorkChunk', bounds=bounds)
                     key = _position(chunk)
+                    retired = next((fact for fact in pending.memory_retirements
+                                    if _position(fact.chunk) == key), None)
+                    if retired is not None:
+                        if (field != 'retained_chunks' or not _same_range(retired.chunk, chunk)
+                                or retired.source_work_id != work_id):
+                            _fail('retired source differs from its original captured range', 'FENCED')
+                        # Its output is proved before commit. Do not reopen a
+                        # retired input; preserve the frozen boundary until the
+                        # actual drained output has been validated and held.
+                        continue
                     if key in source_chunks and source_chunks[key] != chunk:
                         _fail('source owners disagree on one saved source range')
                     if chunk.start_cursor.split_id not in work.source_split_ids:
@@ -231,6 +244,7 @@ def project_candidate(coordinator, pending, *, store):
 
     def project_work(work):
         if work.chunk is None:
+            coordinator._validate_whole_input_boundary(work, pending.local_boundaries[work.work_id])
             return work
         local = pending.local_boundaries.get(work.work_id)
         cursor = local['chunk_state']['input_cursor'] if local is not None else None
@@ -490,11 +504,13 @@ def verify_confirmed_image(coordinator, image):
             or carrier['schema'] != 'demiflow.dataflow_cut.v6'
             or fact['commit_id'] != image.commit_id):
         _fail('recovery projection has no original closed ACK carrier', 'FENCED')
-    original = decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=bounds)
+    from .control_workspace import decode_document
+    original = decode_document(coordinator, carrier['image'], type_name='RecoveryImage', retained=(image,carrier,fact))
     if (original != image or carrier['run_id'] != coordinator._action.context.ref.run_id
             or carrier['action_id'] != coordinator._action.action_id
             or carrier['plan_id'] != coordinator._physical.plan_id):
         _fail('recovery projection differs from the entire original ACK carrier', 'FENCED')
+    del original
     completed, boundaries, digests = {}, {}, {}
     graph = coordinator._boundary_graph()
     remaining = bounds.max_control_bytes
@@ -525,6 +541,9 @@ def verify_confirmed_image(coordinator, image):
         boundary, digest = read_confirmed_chunk_boundary(value, image=image,
             graph=graph, physical=coordinator._physical,
             store=coordinator._store, bounds=bounds, completion=completed.get(value.work_id))
+        if value.work_id in completed:
+            from .satisfaction import validate_boundary
+            validate_boundary(coordinator, completed[value.work_id], boundary)
         boundaries[value.work_id], digests[value.work_id] = boundary, digest
     from .chunk_inheritance import read as read_handoff
     for key, ref in image.cut.handoff_completions.items():
@@ -549,9 +568,9 @@ def verify_confirmed_image(coordinator, image):
     verify_ranges(image, boundaries=boundaries, completions=completed,
         physical=coordinator._physical, store=coordinator._store, bounds=bounds,
         consumed_domains=consumed)
-    from .drained import validate
-    for output in image.drained_outputs:
-        validate(coordinator, output, image.cut, completed, store=coordinator._store, confirmed=True)
+    from .drained import validate_outputs
+    validate_outputs(coordinator, image.cut, completed, image.drained_outputs,
+                     store=coordinator._store, confirmed=True)
     projection = ChunkProjection(image.cut, image.contributions, completed, boundaries, image.cut, image.contributions)
     return boundary_proof_for(projection, physical=coordinator._physical,
                               action_id=coordinator._action.action_id, digests=digests)

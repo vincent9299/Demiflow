@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import types
 from dataclasses import replace
 from pathlib import Path
@@ -240,7 +241,7 @@ def runtime_services(action, physical, store, *, partition_ids=("p0", "p1")):
                                   restore_refs=(), bounds=physical.bounds)
     return RuntimeServices(store=store, journal=None, bounds=physical.bounds, assignment=assignment,
                            clock_ms=lambda: 0, check_stop=lambda: None, constants={}, programs={},
-                           host_source_domains=('host',))
+                           host_source_domains=('host',), host_store_domains=('host',))
 
 
 def make_adapter(action, physical, store):
@@ -319,13 +320,13 @@ def _output_sinks(env):
 
 
 def _complete_outputs(env, cut, values=None):
-    from output_v4_fixtures import completed_output
+    from output_v4_fixtures import completed_output, register_completed
     if values is None:
         values = ([{'x': 1}], [{'x': 2}])
     assert len(values) == len(env.works)
     for work, rows in zip(env.works, values):
         _, ref = completed_output(env, work, rows)
-        env.coord.contribute_completion(cut.cut_id, ref)
+        register_completed(env, cut, work, ref)
     return env.coord.commit(cut.cut_id, sinks=_output_sinks(env))
 
 
@@ -351,7 +352,7 @@ def test_d001(env):
 
 # --- D002 -------------------------------------------------------------------
 def test_d002(tmp_path):
-    from output_v4_fixtures import checkpoint_fixture, begin, completed_output
+    from output_v4_fixtures import checkpoint_fixture, begin, completed_output, register_completed
     from test_runtime_v3_real_seams import PreparationOnly
     with pytest.raises(PreparationOnly):
         with RunContext.start(tmp_path / 'eoi') as run:
@@ -368,7 +369,7 @@ def test_d002(tmp_path):
                 for work in env.works:
                     _, ref = completed_output(env, work, [{'x': 1}],
                         sources=tuple(cursor for cursor in eoi if cursor.split_id in work.source_split_ids))
-                    env.coord.contribute_completion(cut.cut_id, ref)
+                    register_completed(env, cut, work, ref)
                 env.coord.commit(cut.cut_id, sinks=_output_sinks(env))
                 final = begin(env, final=True, works=[])
                 assert final.final and final.sequence == 2 and final.cut_id != cut.cut_id
@@ -381,23 +382,23 @@ def test_d002(tmp_path):
 
 # --- D003 -------------------------------------------------------------------
 def test_d003(output_env):
-    from output_v4_fixtures import begin, completed_output
+    from output_v4_fixtures import begin, completed_output, register_completed
     env = output_env
     cut = begin(env)
     _, first = completed_output(env, env.works[0], [{'x': 1}])
-    accepted = env.coord.contribute_completion(cut.cut_id, first)
+    accepted = register_completed(env, cut, env.works[0], first)
     _code_error(lambda: env.coord.commit(cut.cut_id, sinks=_output_sinks(env)), 'INVALID_CONTRACT')
     assert env.coord.contribute_completion(cut.cut_id, first) is accepted
     conflict_output, conflict = completed_output(env, env.works[0], [{'x': 999}])
-    changed = replace(accepted, sinks={SINK_ID: conflict_output}, completion_ref=None)
-    _code_error(lambda: env.coord.contribute(changed), 'INVALID_CONTRACT')
+    _code_error(lambda: env.coord.contribute(replace(accepted,
+        sinks={SINK_ID: conflict_output}, completion_ref=None)), 'INVALID_CONTRACT')
     # A different natural completion cannot replace the adopted original one.
     _code_error(lambda: env.coord.contribute_completion(cut.cut_id, conflict), 'FENCED')
     assert env.coord.contribute_completion(cut.cut_id, first) is accepted
-    foreign = replace(accepted, participant_id='stage-9:p9', completion_ref=None)
-    _code_error(lambda: env.coord.contribute(foreign), 'INVALID_CONTRACT')
+    _code_error(lambda: env.coord.contribute(replace(accepted,
+        participant_id='stage-9:p9', completion_ref=None)), 'INVALID_CONTRACT')
     _, second = completed_output(env, env.works[1], [{'x': 2}])
-    env.coord.contribute_completion(cut.cut_id, second)
+    register_completed(env, cut, env.works[1], second)
     image = env.coord.commit(cut.cut_id, sinks=_output_sinks(env))
     assert set(image.confirmed_sinks) == {SINK_ID}
 
@@ -501,12 +502,12 @@ def test_d005(output_env):
 
 # --- D006 -------------------------------------------------------------------
 def test_d006(output_env):
-    from output_v4_fixtures import begin, completed_output
+    from output_v4_fixtures import begin, completed_output, register_completed
     from test_runtime_v3_artifact_accounting import consumed
     env = output_env
     cut = begin(env)
     _, ref = completed_output(env, env.works[0], [{'x': 1}])
-    env.coord.contribute_completion(cut.cut_id, ref)
+    register_completed(env, cut, env.works[0], ref)
     published = env.store.put(iter((b'published-output',)), max_bytes=1024, media_type='application/octet-stream')
     env.store.retain_closure(published, owner='commit-owner')
     before = consumed(env.run)
@@ -730,7 +731,8 @@ def test_d012(env):
     missing_ref = ArtifactRef(digest="0" * 64, size_bytes=1, store_id="test", key="0" * 64,
                               media_type=seal.PROGRAM_MEDIA)
     bad_graph = replace(staged2, nodes=(replace(staged2.nodes[0], program_ref=missing_ref),)
-                        + staged2.nodes[1:])
+        + staged2.nodes[1:], program_loads={**staged2.program_loads, staged2.nodes[0].occurrence_id:
+            replace(staged2.program_loads[staged2.nodes[0].occurrence_id],manifest_ref=missing_ref)})
     _code_error(lambda: seal.seal_dataflow(action2, bad_graph, physical2, store=env.store),
                 "CORRUPT_ARTIFACT")
     assert env.run.journal.source_binding("action-fail-dataflow-sealed") is None
@@ -873,7 +875,8 @@ def test_program_size_is_independent_of_checkpoint_state(env, shared):
         manifest = _program_manifest(env.store, node.program_ref, bounds)
         assert manifest['payload_ref']['size_bytes'] > bounds.max_state_bytes
         program = seal.verify_dataflow_program(node.program_ref, expected_pin=manifest['code_identity'],
-                                               store=env.store, bounds=bounds, shared_cache=cache)
+                                               store=env.store, bounds=bounds, shared_cache=cache,
+                                               loading_bytes=bounds.max_resident_bytes,deadline=time.monotonic()+bounds.timeout_ms/1000)
         assert program.value.instantiate()({'index': 100_000}) == {'value': ord('x')}
     assert len(cache) == int(shared)
 
@@ -910,9 +913,18 @@ def test_private_task_loads_large_program_with_small_checkpoint(env, opaque):
     assert payload.size_bytes > bounds.max_state_bytes
     assert node.kernel.configuration.get("task_load_bytes") == (payload.size_bytes if opaque else None)
     program = seal.verify_dataflow_program(node.program_ref, expected_pin=manifest["code_identity"],
-                                           store=env.store, bounds=bounds)
-    kernel = OperatorKernel(node.kernel, services=services(programs={key: program}, bounds=bounds),
-                            partition_id="p0")
+                                           store=env.store, bounds=bounds, loading_bytes=bounds.max_resident_bytes, deadline=time.monotonic()+bounds.timeout_ms/1000)
+    runtime = services(programs={key: program}, bounds=bounds)
+    from demiflow.execution.contracts.dataflow import PartitionWork
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+    # This program/snapshot component has one original work. Keep its real
+    # identity and epoch throughout all three calls and the saved snapshots.
+    runtime.work = PartitionWork('demiflow.partition_work.v1',
+        compute_whole_work_id(env.action.action_id, 0, 'program-stage', 'p0'),
+        'program-stage', 'p0', (), ())
+    runtime.assignment_epoch = 1
+    runtime.assignment.action_id = env.action.action_id
+    kernel = OperatorKernel(node.kernel, services=runtime, partition_id="p0")
     observed = []
     try:
         kernel.start()
@@ -927,9 +939,9 @@ def test_private_task_loads_large_program_with_small_checkpoint(env, opaque):
     # Even a same-length modification is rejected on the next opaque task load.
     if opaque:
         tighter = replace(bounds, max_resident_bytes=payload.size_bytes - 1)
-        denied = seal.verify_dataflow_program(node.program_ref, expected_pin=manifest["code_identity"],
-                                              store=env.store, bounds=tighter)
-        _code_error(denied.load_private, "RESOURCE_INFEASIBLE")
+        _code_error(lambda: seal.verify_dataflow_program(node.program_ref, expected_pin=manifest["code_identity"],
+            store=env.store, bounds=tighter, loading_bytes=tighter.max_resident_bytes,
+            deadline=time.monotonic()+tighter.timeout_ms/1000), "RESOURCE_INFEASIBLE")
         raw = env.store._path(payload.key).read_bytes()
         env.store.tamper(payload, raw[:-1] + bytes([raw[-1] ^ 1]))
         with pytest.raises(DataflowError, match=payload.digest) as corrupted:
@@ -975,16 +987,16 @@ def test_d016(env):
     ref = next(node.program_ref for node in staged.nodes if node.kind == 'transform')
     manifest = _program_manifest(env.store, ref, bounds)
     pin = manifest["code_identity"]
-    loaded = seal.verify_dataflow_program(ref, expected_pin=pin, store=env.store, bounds=bounds)
+    loaded = seal.verify_dataflow_program(ref, expected_pin=pin, store=env.store, bounds=bounds, loading_bytes=bounds.max_resident_bytes, deadline=time.monotonic()+bounds.timeout_ms/1000)
     assert isinstance(loaded, LoadedProgram) and loaded.kind == "callable"
     assert loaded.value.instantiate()({"x": 2}) == {"x": 4}
     # a different expected pin is refused
     _code_error(lambda: seal.verify_dataflow_program(ref, expected_pin={"operations": []},
-                                                     store=env.store, bounds=bounds), "INVALID_CONTRACT")
+                                                     store=env.store, bounds=bounds, loading_bytes=bounds.max_resident_bytes, deadline=time.monotonic()+bounds.timeout_ms/1000), "INVALID_CONTRACT")
     # payload bytes changed but ref digest unchanged -> digest gate refuses before load
     payload_ref = sinks._artifact_from_json(manifest["payload_ref"])
     env.store.tamper(payload_ref, b"tampered-pickle-bytes")
-    _code_error(lambda: seal.verify_dataflow_program(ref, expected_pin=pin, store=env.store, bounds=bounds),
+    _code_error(lambda: seal.verify_dataflow_program(ref, expected_pin=pin, store=env.store, bounds=bounds, loading_bytes=bounds.max_resident_bytes, deadline=time.monotonic()+bounds.timeout_ms/1000),
                 "CORRUPT_ARTIFACT")
     # wrong code impersonating the same pin (models importing a different module):
     # rebuild a manifest whose payload is a DIFFERENT function but keep the old pin
@@ -998,7 +1010,7 @@ def test_d016(env):
     forged_raw = document(forged, bounds.max_control_bytes)
     forged_ref = env.store.put(iter([forged_raw]), max_bytes=bounds.max_control_bytes,
                                media_type=seal.PROGRAM_MEDIA)
-    _code_error(lambda: seal.verify_dataflow_program(forged_ref, expected_pin=pin, store=env.store, bounds=bounds),
+    _code_error(lambda: seal.verify_dataflow_program(forged_ref, expected_pin=pin, store=env.store, bounds=bounds, loading_bytes=bounds.max_resident_bytes, deadline=time.monotonic()+bounds.timeout_ms/1000),
                 "INVALID_CONTRACT")
 
 
@@ -1035,8 +1047,9 @@ from demiflow.execution.contracts.dataflow_codec import compute_participant_id
 
 
 def test_only_owner_can_replace_or_abort_parked_cut(env):
-    physical = make_physical(ACTION, make_graph(), env.store, with_sources=True)
-    coordinator = ckpt.DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+    from output_v4_fixtures import checkpoint_fixture
+    original=checkpoint_fixture(env.run,env.action,with_sources=True)
+    physical,coordinator=original.physical,original.coord
     try:
         coordinator.observe_input_satisfied([split.split_id for split in physical.splits])
         assert coordinator.inputs_complete() and not coordinator.sources_exhausted()
@@ -1068,3 +1081,4 @@ def test_only_owner_can_replace_or_abort_parked_cut(env):
         _code_error(lambda: coordinator.abort(cut.cut_id, reason='not pending'), 'INVALID_CONTRACT')
     finally:
         coordinator.close()
+        original.store.close()

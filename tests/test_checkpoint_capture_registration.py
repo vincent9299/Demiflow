@@ -15,7 +15,7 @@ from demiflow.execution.contracts.local_boundary import (
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.storage.staging import StagingLease, staging_paths
-from test_release_work_authority import _bound_worker, _completion_ref, _close_business, _release
+from test_module_13_native_fixture import _bound_worker, _completion_ref, _close_business, _release
 
 
 def _root(service, work, *, size=1024, suffix='first', extra_units=()):
@@ -229,12 +229,15 @@ def test_two_captures_cannot_borrow_the_same_remaining_p(tmp_path):
     with _bound_worker(tmp_path) as (parent, service, lease, work, client, _):
         from demiflow.execution.contracts.dataflow import PartitionWork
         from demiflow.execution.worker.runtime import WorkerJournalClient
-        from test_release_work_authority import _Loopback
+        from test_module_13_native_fixture import _Loopback
         journal, fence, bounds = service._journal, service._fence, service._bounds
         other_work = PartitionWork('demiflow.partition_work.v1', identity('other work'), work.stage_id, 'p2', (), ())
         other_lease = replace(lease, allocation_id='allocation-2', boot_id='boot-2', partition_ids=('p2',))
         service.register_worker(other_lease, ('occurrence',), work=other_work, assignment_epoch=3)
-        second = WorkerJournalClient(transport=_Loopback(parent, service), lease=other_lease, bounds=bounds, action_id=service._action.action_id)
+        assignment = replace(client._root._grant_assignment, lease=other_lease,
+            stages=tuple(replace(s,partitions=('p2',)) for s in client._root._grant_assignment.stages))
+        second = WorkerJournalClient(transport=_Loopback(parent, service), lease=other_lease, bounds=bounds,
+            action_id=service._action.action_id,assignment=assignment)
         second._grant_doc = dict(client._root._grant_doc)
         second = second.bind_work(other_work, assignment_epoch=3)
         root = _root(service, work, extra_units=({'stage_id': work.stage_id, 'partition_id': 'p2'},))
@@ -375,28 +378,65 @@ def test_native_state_never_writes_when_p_cannot_cover_atomic_double_hold(tmp_pa
             assert db.execute('SELECT count(*) FROM runtime_artifacts').fetchone() == (0,)
 
 
-def _coordinator(parent, service, work, *, partitions=None, checkpoint_storage_bytes=None):
+def _coordinator(parent, service, work, *, partitions=None, checkpoint_storage_bytes=None,
+                 transaction=True, proved_p=False):
+    """Small-P calls are transaction components; no-P always uses real seal checks."""
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.contracts.dataflow_codec import compute_physical_digest, compute_graph_digest
     from demiflow.execution.seal.plan import seal_dataflow
     from test_runtime_v3_d import make_physical, make_graph
     # This fixture drives an empty platform terminal. Generation adoption now
     # requires its actual original seal instead of an unregistered plan object.
-    graph = make_graph(service._action.action_id, kinds=('terminal',))
+    graph = make_graph(service._action.action_id, kinds=('source','terminal'))
+    from demiflow.execution.contracts.dataflow import InputPort, SourceSnapshot, ExchangeSpec
     graph = replace(graph, nodes=(replace(graph.nodes[0], kernel=replace(
-        graph.nodes[0].kernel, kind='take_all')),), sources=())
+        graph.nodes[0].kernel, kind='items', configuration={'count':0})),
+        replace(graph.nodes[1], kernel=replace(graph.nodes[1].kernel,
+            kind='take_all', inputs=(InputPort('in','incremental','none',None),)))))
     graph = replace(graph, dag_id=compute_graph_digest(graph))
+    from demiflow.data.sources import ItemsSource
+    from demiflow.execution.contracts.dataflow import CompiledDataflow, ProgramDeclaration
+    from demiflow.execution.seal.plan import stage_dataflow_programs
+    graph = stage_dataflow_programs(CompiledDataflow(graph,(ProgramDeclaration(graph.sources[0],
+        None,ItemsSource(()),None,{}),)),action=service._action,store=parent,bounds=service._bounds)
     physical = make_physical(service._action.action_id, graph, parent,
                              partitions=(work.partition_id,) if partitions is None else partitions, plan_revision=0)
     physical = replace(physical,
         schema='demiflow.physical_dataflow.v5' if checkpoint_storage_bytes is None else 'demiflow.physical_dataflow.v6',
-        checkpoint_storage_bytes=checkpoint_storage_bytes, stages=(replace(physical.stages[0], stage_id=work.stage_id),), bounds=service._bounds)
+        checkpoint_storage_bytes=checkpoint_storage_bytes, stages=(replace(physical.stages[0], stage_id=work.stage_id),),
+        sources=(SourceSnapshot(graph.sources[0],'items',{'count':0},True,'seek',None),),
+        residency=replace(physical.residency,simultaneous_groups=((work.stage_id,),)), bounds=service._bounds,
+        exchanges=tuple(ExchangeSpec(identity(['fixture-channel',e.edge_id]),e.edge_id,
+            physical.stages[0].partitions,physical.stages[0].partitions,'memory_incremental','forward',(),None,0,
+            1,1024,0,physical.policy.store_id,'original empty structural graph') for e in graph.edges))
+    if proved_p:
+        from demiflow.execution.compiler_support.capabilities import (
+            checkpoint_storage_requirement, checkpoint_capture_memory)
+        assert checkpoint_storage_bytes is None and not transaction
+        amount = checkpoint_storage_requirement(graph, physical.stages, bounds=physical.bounds,
+            exchanges=physical.exchanges, residency=physical.residency, policy=physical.policy,
+            splits=physical.splits, sources=physical.sources)
+        memory = checkpoint_capture_memory(graph, physical.stages[0], bounds=physical.bounds,
+            splits=physical.splits, sources=physical.sources, stages=physical.stages,
+            exchanges=physical.exchanges, policy=physical.policy)
+        assert amount is not None and memory is not None
+        business = sum(n.kernel.profile.requests['memory_bytes'] for n in graph.nodes)
+        physical = replace(physical, schema='demiflow.physical_dataflow.v6',
+            checkpoint_storage_bytes=amount,
+            stages=(replace(physical.stages[0], resident_bytes=business+memory.additional_bytes,
+                profile=replace(physical.stages[0].profile, requests={
+                    **physical.stages[0].profile.requests, 'memory_bytes':business+memory.additional_bytes})),),
+            residency=replace(physical.residency, required_spill_bytes=amount))
+        checkpoint_storage_bytes = amount
     physical = replace(physical, plan_id=compute_physical_digest(physical))
+    if checkpoint_storage_bytes is not None and transaction:
+        from test_module_13_p_fixture_support import register_transaction_seal
+        register_transaction_seal(graph, physical)
     seal_dataflow(service._action, graph, physical, store=parent)
     if checkpoint_storage_bytes is not None:
         run = service._action.context
         run.journal.reserve_checkpoint_plan(run.fence, service._action.action_id, physical_digest=physical.plan_id)
-    return DataflowCheckpointCoordinator(service._action, physical, store=parent)
+    return DataflowCheckpointCoordinator(service._action, physical, store=parent, driver_service=service)
 
 
 def _membership(work, lease):
@@ -406,7 +446,7 @@ def _membership(work, lease):
         completed_work={}, chunk_frontiers={}, handoff_completions={})
 
 
-def test_registered_already_completed_work_retires_without_a_synthetic_saver(tmp_path):
+def test_transaction_registered_already_completed_work_retires_without_a_synthetic_saver(tmp_path):
     from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
     from demiflow.execution.contracts.dataflow_codec import compute_participant_id
     from test_work_completion_contract import completion
@@ -434,7 +474,7 @@ def test_registered_already_completed_work_retires_without_a_synthetic_saver(tmp
         coordinator.close()
 
 
-def test_coordinator_registers_before_returning_request_and_old_contribution_is_not_saver_ack(tmp_path):
+def test_transaction_coordinator_registers_before_returning_request_and_old_contribution_is_not_saver_ack(tmp_path):
     with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
         coordinator = _coordinator(parent, service, work, checkpoint_storage_bytes=1024)
         cut = coordinator.begin(final=False, checkpoint_storage_bytes=1024, **_membership(work, lease))
@@ -456,7 +496,7 @@ def test_coordinator_registers_before_returning_request_and_old_contribution_is_
         assert not coordinator.close()
 
 
-def test_coordinator_new_saved_path_retires_after_original_candidate_cleanup(tmp_path):
+def test_transaction_coordinator_new_saved_path_retires_after_original_candidate_cleanup(tmp_path):
     with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
         coordinator = _coordinator(parent, service, work, checkpoint_storage_bytes=1024)
         cut = coordinator.begin(final=False, checkpoint_storage_bytes=1024, **_membership(work, lease))
@@ -469,7 +509,7 @@ def test_coordinator_new_saved_path_retires_after_original_candidate_cleanup(tmp
         assert coordinator.close()
 
 
-def test_actual_coordinator_sink_state_and_ack_share_p_without_polluting_original_sink(tmp_path):
+def test_transaction_actual_coordinator_sink_state_and_ack_share_p_without_polluting_original_sink(tmp_path):
     from demiflow.execution.storage.state_artifacts import StateArtifacts
     from test_runtime_v3_d import make_adapter, make_kernel, runtime_services, SINK_ID
     from demiflow.execution.outputs.terminal_blocks import TerminalBlocks
@@ -531,7 +571,7 @@ def test_capture_identity_is_closed_and_paired_on_the_real_command_wire():
         decode_artifact_command(payload, work_wire=True)
 
 
-def test_memory_completed_capture_uses_inline_original_proof_without_creating_completion_artifact(tmp_path):
+def test_transaction_memory_completed_capture_uses_inline_original_proof_without_creating_completion_artifact(tmp_path):
     from test_work_completion_contract import completion
     with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
         coordinator = _coordinator(parent, service, work, checkpoint_storage_bytes=1024)
@@ -588,16 +628,16 @@ def test_additive_cut_index_preserves_native_batch_membership_writer(tmp_path):
     from demiflow.execution.kernels.batch_membership import NativeBatchMembership
     from test_runtime_v3_d import make_record
     def configure(service):
-        service._batch_nodes = {'occurrence': {'max_batch': 2, 'partitions': ('partition-1',)}}
-    with _bound_worker(tmp_path, configure=configure) as (parent, service, _, work, client, store):
+        service._batch_nodes = {identity('occurrence'): {'max_batch': 2, 'partitions': ('partition-1',)}}
+    with _bound_worker(tmp_path, configure=configure, occurrence=identity('occurrence')) as (parent, service, _, work, client, store):
         membership = NativeBatchMembership(SimpleNamespace(journal=client, store=store, bounds=parent._bounds,
-            assignment=SimpleNamespace(action_id=service._action.action_id)), 'occurrence', work.partition_id)
+            assignment=SimpleNamespace(action_id=service._action.action_id), work=work, assignment_epoch=3), identity('occurrence'), work.partition_id)
         record = make_record(0, {'original': 1}, parent._bounds)
         membership.bind(0, (record,))
         assert membership.expected(0) == [[record.record_id, hashlib.sha256(encode_document(record, parent._bounds)).hexdigest()]]
 
 
-def test_global_material_context_does_not_authorize_another_unit_capture(tmp_path):
+def test_transaction_global_material_context_does_not_authorize_another_unit_capture(tmp_path):
     """Real local P registration sees a closed global context but owns one unit."""
     from demiflow.execution.contracts.dataflow import PartitionWork, WorkerEvent
     from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id, compute_participant_id

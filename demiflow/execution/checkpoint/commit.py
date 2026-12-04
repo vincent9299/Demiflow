@@ -41,7 +41,7 @@ class CommitCoordinator:
             raise RecoveryContractError("A commit needs a fixed source position")
         if type(outputs) is not dict or len(outputs) > MAX_SINKS:
             raise RecoveryContractError("Invalid bounded sink set")
-        states = states or {}
+        states = {} if states is None else states
         if type(states) is not dict or len(states) > MAX_STATES:
             raise RecoveryContractError("State participant count exceeds budget")
         if not outputs and not states:
@@ -232,18 +232,14 @@ class CommitCoordinator:
                         self.journal.publish_receipt(db, context.commit_id, sink_id, receipt)
                 else:
                     self.journal.publish_receipt(publication_db, context.commit_id, sink_id, receipt)
-            fault_point("after_sink_receipt", context.commit_id)
-        # Every publication call has returned; only its removed private staging
-        # registrations are eligible. Durable receipts and prepared data stay.
-        from demiflow.execution.outputs.object_sink import ObjectRowsSink
-        for sink in sinks.values():
-            participants = ([sink.rows, *sink.object_sinks.values()]
-                            if type(sink) is ObjectRowsSink else [sink])
-            for participant in participants:
-                marker = getattr(participant, '_marker', None)
-                if marker is not None:
-                    path = marker(context)
-                    self.run.release_temporaries([path.with_name(path.name + '.staging')])
+                fault_point("after_sink_receipt", context.commit_id)
+                # The original publication lease covers the entire atomic
+                # temporary lifetime. An unsettled prior sink must prevent
+                # the next sink from creating another atomic temporary.
+                # On retry its recorded receipt is inspected and this same
+                # settlement is resumed, without repeating publication.
+                from demiflow.execution.outputs.sinks import settle_publication_staging
+                settle_publication_staging(sink, prepared['sinks'][sink_id], receipt, context)
         self.journal.confirm_commit(self.run.fence, context.commit_id,
             expected="prepared", status="data_committed")
         fault_point("after_data_committed", context.commit_id)

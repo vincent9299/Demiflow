@@ -1,5 +1,5 @@
 """Finished work evidence is immutable and cannot impersonate another work/cut."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
 import json
 from dataclasses import replace
 
@@ -17,27 +17,68 @@ def make_graph(action_id):
     """A builtins-only structural fixture, sealed by the real module 06 writer."""
     from test_runtime_v3_d import make_graph as original
     from demiflow.execution.contracts.dataflow_codec import compute_graph_digest
+    from demiflow.execution.contracts.dataflow import InputPort
     graph = original(action_id)
-    kinds = (('relational', 'union'), ('transform', 'RepartitionOp'), ('terminal', 'take_all'))
-    graph = replace(graph, nodes=tuple(replace(node, kind=kind, kernel=replace(node.kernel, kind=kernel))
+    kinds = (('source', 'items'), ('transform', 'RepartitionOp'), ('terminal', 'take_all'))
+    graph = replace(graph, nodes=tuple(replace(node, kind=kind, kernel=replace(node.kernel, kind=kernel, inputs=(() if kind=='source' else (InputPort('in','incremental','none',None),))))
                                      for node, (kind, kernel) in zip(graph.nodes, kinds)))
     return replace(graph, dag_id=compute_graph_digest(graph))
 
 
+def fixture_exchanges(graph, stages, policy):
+    from demiflow.execution.contracts.dataflow import ExchangeSpec
+    from demiflow.execution.contracts.recovery_contract import identity
+    owners={occ:stage for stage in stages for occ in stage.occurrences}
+    return tuple(ExchangeSpec(identity(['fixture-edge',edge.edge_id]),edge.edge_id,
+        owners[edge.producer].partitions,owners[edge.consumer].partitions,
+        'memory_incremental','forward',(),None,0,1,1024,0,policy.store_id,'original fixture input')
+        for edge in graph.edges)
+
+
 def make_physical(action_id, graph, store, **kwargs):
-    """New structural execution fixture, not a rewritten published old seal."""
+    """Preserve the original limits while completing the sealed source/edge table."""
     from test_runtime_v3_d import make_physical as fixture
+    from demiflow.execution.contracts.dataflow import SourceSnapshot
     from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
-    value = replace(fixture(action_id, graph, store, **kwargs), schema='demiflow.physical_dataflow.v5')
+    value = fixture(action_id, graph, store, **kwargs)
+    sources = tuple(SourceSnapshot(key,'items',{'count':int(bool(kwargs.get('with_sources')))},True,'seek',None)
+                    for key in graph.sources)
+    splits = tuple(replace(split,source_id=graph.sources[0]) for split in value.splits)
+    value=replace(value,schema='demiflow.physical_dataflow.v5',sources=sources,splits=splits,
+        exchanges=fixture_exchanges(graph,value.stages,value.policy),
+        residency=replace(value.residency,simultaneous_groups=tuple((s.stage_id,) for s in value.stages)))
     return replace(value, plan_id=compute_physical_digest(value))
 
 
-def _sealed_coordinator(env, physical, graph=None):
+def stage_fixture_graph(action, graph, physical, store):
+    """Use real program staging for original empty/finite structural sources."""
+    from demiflow.data.sources import ItemsSource
+    from demiflow.execution.contracts.dataflow import CompiledDataflow, ProgramDeclaration
+    from demiflow.execution.contracts.dataflow_codec import compute_graph_digest
+    from demiflow.execution.seal.plan import stage_dataflow_programs
+    nodes,loads=[],{}
+    snapshots={s.source_id:s for s in physical.sources}
+    for node in graph.nodes:
+        if node.kind=='source' and node.program_ref is None:
+            source=ItemsSource(tuple({} for _ in range(snapshots[node.occurrence_id].immutable_identity['count'])))
+            single=replace(graph,nodes=(node,),edges=(),sources=(node.occurrence_id,),terminals=())
+            single=replace(single,dag_id=compute_graph_digest(single))
+            staged=stage_dataflow_programs(CompiledDataflow(single,(ProgramDeclaration(node.occurrence_id,
+                None,source,None,{}),)),action=action,store=store,bounds=physical.bounds)
+            node=staged.nodes[0];loads.update(staged.program_loads)
+        nodes.append(node)
+    if not loads:return graph
+    return replace(graph,schema='demiflow.dataflow_graph.v5',nodes=tuple(nodes),program_loads=loads)
+
+
+def _sealed_coordinator(env, physical, graph=None, *, driver_service=None):
     from demiflow.execution.seal.plan import seal_dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     if env.ctx.journal.source_binding(env.action.action_id + '-dataflow-sealed') is None:
-        seal_dataflow(env.action, make_graph(env.action.action_id) if graph is None else graph, physical, store=env.store)
-    return DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        selected = make_graph(env.action.action_id) if graph is None else graph
+        selected = stage_fixture_graph(env.action,selected,physical,env.store)
+        seal_dataflow(env.action,selected,physical,store=env.store)
+    return DataflowCheckpointCoordinator(env.action, physical, store=env.store, driver_service=driver_service)
 
 
 def completion(**changes):
@@ -266,7 +307,7 @@ def _actual_outputs(env, physical, work, sinks):
     outputs = []
     for sink_id, ref in (sinks or {}).items():
         manifest = validate_work_manifest(read_json_artifact(env.store, ref,
-            max_bytes=physical.bounds.max_control_bytes),
+            max_bytes=physical.bounds.max_control_bytes, bounds=physical.bounds),
             action_id=env.action.action_id, sink_id=sink_id, expected_work=work, bounds=physical.bounds)
         rows = sum(part['rows'] for part in manifest['partitions'])
         output = dict(output_id='0' * 64, occurrence_id=stage.occurrences[-1], partition_id=work.partition_id,
@@ -299,7 +340,7 @@ def _saved_active(env, coordinator, cut, work, sinks):
     from demiflow.execution.contracts.dataflow import WorkerEvent, thaw_json
     from demiflow.execution.contracts.recovery_contract import identity
     from demiflow.execution.worker.runtime import WorkerJournalClient
-    from test_release_work_authority import _Loopback
+    from test_module_13_native_fixture import _Loopback
     from test_runtime_v3_h import mklease
 
     physical = coordinator._physical
@@ -311,8 +352,14 @@ def _saved_active(env, coordinator, cut, work, sinks):
     registration = coordinator.register_capture(cut.cut_id,
         logical_unit=(work.stage_id, work.partition_id), works={work.work_id: work},
         assignments={work.work_id: ('allocation', 'boot', 3)}, completed={})
+    from demiflow.execution.contracts.dataflow import WorkerAssignment
+    from demiflow.execution.seal.plan import load_dataflow
+    _,_,sealed=load_dataflow(env.ctx.directory,env.action.action_id,store=env.store,bounds=bounds)
+    assignment=WorkerAssignment('demiflow.dataflow_assignment.v3',env.ctx.ref.run_id,env.action.action_id,
+        env.ctx.attempt,env.ctx.fence,physical.plan_id,physical.plan_revision,lease,sealed,
+        (replace(stage,partitions=(work.partition_id,)),),(),(),physical.splits,(),bounds)
     client = WorkerJournalClient(transport=_Loopback(env.store, env.svc), lease=lease,
-                                 bounds=bounds, action_id=env.action.action_id)
+                                 bounds=bounds, action_id=env.action.action_id,assignment=assignment)
     client._grant_doc = dict(run_id=env.ctx.ref.run_id, attempt=env.ctx.attempt,
         fence=env.ctx.fence, scope_id='scope-1', controller_epoch=env.ctx.attempt)
     view = client.bind_work(work, assignment_epoch=3)
@@ -353,7 +400,7 @@ def _saved_active(env, coordinator, cut, work, sinks):
             contribution_wire=encode_wire(contribution, type_name='CutContribution', bounds=bounds).decode()))
     coordinator.observe_captured(captured)
     coordinator.contribute_saved(registration.capture_id, contribution, event=saved)
-    from test_checkpoint_receipt_preflight import receipt_driver
+    from test_module_13_native_fixture import receipt_driver
     return receipt_driver(coordinator, registration, contribution)._preflight_publication_receipts
 
 
@@ -361,7 +408,11 @@ def _terminal_graph(action_id):
     """Keep the membership fixture free of unrelated resumable kernel state."""
     from demiflow.execution.contracts.dataflow_codec import compute_graph_digest
     graph = make_graph(action_id)
-    graph = replace(graph, nodes=(graph.nodes[-1],), edges=(), sources=())
+    from demiflow.execution.contracts.dataflow import GraphEdge
+    from demiflow.execution.contracts.recovery_contract import identity
+    source,terminal=graph.nodes[0],graph.nodes[-1]
+    graph = replace(graph,nodes=(source,terminal),edges=(GraphEdge(identity(['terminal-edge',action_id]),
+        source.occurrence_id,'out',terminal.occurrence_id,'in'),),sources=(source.occurrence_id,))
     return replace(graph, dag_id=compute_graph_digest(graph))
 
 
@@ -370,10 +421,16 @@ def _two_terminal_graph(action_id):
     # cannot attach a fabricated output to its completion.
     from demiflow.execution.contracts.dataflow_codec import compute_graph_digest
     graph = make_graph(action_id)
-    nodes = tuple(replace(node, kind='terminal', kernel=replace(node.kernel, kind='take_all'))
-                  for node in (graph.nodes[0], graph.nodes[-1]))
-    graph = replace(graph, nodes=nodes, edges=(), sources=(), terminals=tuple(node.occurrence_id for node in nodes))
-    return replace(graph, dag_id=compute_graph_digest(graph))
+    from demiflow.execution.contracts.dataflow import GraphEdge
+    from demiflow.execution.contracts.recovery_contract import identity
+    source,terminal=graph.nodes[0],graph.nodes[-1]
+    source2=replace(source,occurrence_id=identity(['second-source',action_id]))
+    terminal2=replace(terminal,occurrence_id=identity(['second-terminal',action_id]))
+    graph=replace(graph,nodes=(source,terminal,source2,terminal2),
+        edges=tuple(GraphEdge(identity(['branch-edge',action_id,i]),s.occurrence_id,'out',t.occurrence_id,'in')
+            for i,(s,t) in enumerate(((source,terminal),(source2,terminal2)))),
+        sources=(source.occurrence_id,source2.occurrence_id),terminals=(terminal.occurrence_id,terminal2.occurrence_id))
+    return replace(graph,dag_id=compute_graph_digest(graph))
 
 
 def test_whole_checkpoint_inherits_only_acked_completion_and_reads_only_current_carrier(monkeypatch):
@@ -387,10 +444,11 @@ def test_whole_checkpoint_inherits_only_acked_completion_and_reads_only_current_
         graph = _two_terminal_graph(env.action.action_id)
         physical = make_physical(env.action.action_id, graph, env.store)
         base = physical.stages[0]
-        stages = (replace(base, partitions=('p0',), occurrences=base.occurrences[:1]),
-                  replace(base, stage_id='stage-1', partitions=('p1',), occurrences=base.occurrences[1:]))
-        physical = replace(physical, stages=stages)
-        physical = replace(physical, plan_id=compute_physical_digest(physical))
+        stages = (replace(base, partitions=('p0',), occurrences=base.occurrences[:2]),
+                  replace(base, stage_id='stage-1', partitions=('p1',), occurrences=base.occurrences[2:]))
+        physical = replace(physical,stages=stages,exchanges=fixture_exchanges(graph,stages,physical.policy),
+            residency=replace(physical.residency,simultaneous_groups=tuple((s.stage_id,) for s in stages)))
+        physical = replace(physical,plan_id=compute_physical_digest(physical))
         finished, active = (_work_for(env.action, physical, stage) for stage in stages)
         leaf = env.store.put(iter((b'first-output',)), max_bytes=12, media_type='application/octet-stream')
         original_output = prepare_partition(env.action, physical, env.store, 'p0', [{'x': 1}])
@@ -480,7 +538,7 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
         finally:
             coord.close()
 
-        coord = _sealed_coordinator(env, physical)
+        coord = _sealed_coordinator(env, physical, driver_service=env.svc)
         prepared_output = prepare_partition(env.action, physical, env.store, 'p0', [{'x': 2}])
         ref = _actual_completion(env, physical, work, sinks={SINK_ID: prepared_output})
         cut = _whole_cut(coord, work, finished=ref, final=True)
@@ -496,6 +554,20 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
                 coord.commit(cut.cut_id, sinks=sinks)
             with pytest.raises(DataflowError, match='Prepared cut material'):
                 coord.abort(cut.cut_id, reason='unsafe retry after prepare')
+            # Test the original negative before03 actually closes the service.
+            # Its current cleanup supplies a real handoff, so expecting another
+            # refusal after that completed handoff would assert stale behavior.
+            assert not coord.close()
+            early = _sealed_coordinator(env,physical)
+            try:
+                fact=env.ctx.journal.execution_commits(env.action.action_id)[0]
+                carrier=coord._read_carrier(fact)
+                from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+                candidate=decode_wire_document(carrier['image'],type_name='RecoveryImage',bounds=physical.bounds)
+                with pytest.raises(DataflowError,match='exact physical handoff'):
+                    early._reconcile_closed_candidate(candidate,carrier)
+            finally:
+                early.close()
             driver = DataflowExecution.__new__(DataflowExecution)
             driver._action = env.action
             driver._request = SimpleNamespace(action=env.action)
@@ -503,9 +575,14 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
             driver._bounds, driver._physical, driver._state = physical.bounds, physical, 'failed'
             driver._store, driver._checkpoint = env.store, coord
             driver._channels = driver._acquisition = driver._publication_future = None
+            driver._terminal = None
+            driver._cleanup_registered = False
             driver._completed_save = None
             driver._graph_write = None
             driver._chunk_domains = {}
+            driver._source_windows = {}
+            driver._source_done = set()
+            driver._source_credit_needs_rotation = False
             driver._endpoints, driver._current_worker_observations = {}, {}
             driver._active_worker_allocations = set()
             driver._control_observations_delivered = False
@@ -531,6 +608,12 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
         monkeypatch.setattr(type(sink), 'prepare', no_prepare)
         reopened = _sealed_coordinator(env, physical)
         try:
+            assert coord._closed_service is env.svc and env.svc.physically_stopped()
+            # Driver.close must supply the actual original service after it
+            # physically stops; its local boolean above is not that proof.
+            env.svc.close(deadline_ms=physical.bounds.timeout_ms)
+            assert env.svc.physically_stopped()
+            assert not coord.close(driver_service=env.svc)
             image = reopened.recover(sinks=sinks)
             assert image.cut.final and image.resume_work_ids == ()
             assert dict(image.completed_work) == {work.work_id: ref}
@@ -558,13 +641,13 @@ def test_live_resume_releases_prepared_candidate_holds_only_after_original_exit(
             raise RuntimeError('lost prepared publication response')
 
     with pytest.raises(RuntimeError, match='lost prepared publication response'):
-        with RunContext.start(tmp_path / 'run') as initial, _local_execution():
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig()) as initial:
             ref = initial.ref
             with monkeypatch.context() as fault:
                 fault.setattr(native, 'fault_point', lose_publication_response)
                 collect()
 
-    with RunContext.resume(ref) as resumed, _local_execution():
+    with RunContext.resume(ref) as resumed:
         prior, = resumed.journal.execution_commits('action-1')
         assert prior['status'] == 'prepared'
         carrier = StateArtifacts(resumed).read(prior['prepared']['state']['dataflow-cut-v3'])

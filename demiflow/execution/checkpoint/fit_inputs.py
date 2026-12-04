@@ -1,19 +1,38 @@
 """Fit inputs implementation."""
 from __future__ import annotations
 
-import json
 from demiflow.execution.contracts.recovery_contract import identity
+from demiflow.execution.contracts.control_memory import owned_control_memory
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.record_codec import decode_metadata
+from demiflow.execution.outputs.manifests import PUBLICATION_MEDIA, validate_publication
 from demiflow.execution.outputs.sinks import publication_blocks
+from demiflow.execution.storage.reading import read_sealed_chunks
 
 
 def publish_training_input(occurrence, proof, *, action, image, services, check_stop):
     if image is None or occurrence not in image.confirmed_sinks:
         raise ValueError("Training input requires a confirmed row publication")
     ref = image.confirmed_sinks[occurrence]
-    raw = b''.join(services.store.read(ref, max_bytes=services.bounds.max_control_bytes))
-    publication = json.loads(raw)
-    if publication['sink_id'] != occurrence:
-        raise ValueError("Training input publication belongs to a different occurrence")
+    bounds = services.bounds
+    held = owned_control_memory((image, proof), maximum=bounds.max_resident_bytes, unique=True)
+    if held + 2 * ref.size_bytes + 2 * min(ref.size_bytes, bounds.max_row_bytes) + 512 > bounds.max_resident_bytes:
+        raise DataflowError('BUDGET_EXCEEDED', 'Training publication exceeds its original read workspace')
+    raw = bytearray()
+    chunks = read_sealed_chunks(services.store, ref, media_type=PUBLICATION_MEDIA,
+                               max_bytes=bounds.max_control_bytes)
+    try:
+        for chunk in chunks:
+            raw.extend(chunk)
+    finally:
+        chunks.close()
+    chunk = None
+    try:
+        publication = decode_metadata(raw, bounds, retained=held)
+    except ValueError as exc:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Training publication is not a valid metadata document') from exc
+    del raw
+    validate_publication(publication, action_id=action.action_id, sink_id=occurrence, bounds=bounds)
     root = action.context.directory / 'materializations' / 'fixed-datasets'
     root.mkdir(parents=True, exist_ok=True)
     destination = root / occurrence

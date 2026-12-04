@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
+from dataclasses import dataclass, replace
 from demiflow.execution.contracts.dataflow import CapabilityReport, CutContribution, CutRequest, HistoricalBinding, RecoveryImage, SourceCursor
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 _err = DataflowError
@@ -12,6 +14,573 @@ from demiflow.execution.storage.reading import read_history_carrier as _read_car
 from demiflow.execution.seal.plan import SEAL_SCHEMA as DATAFLOW_SEALED_SCHEMA, TRAINING_SEAL_SCHEMA
 SEALED_PLAN_FACTS_SCHEMA = "demiflow.sealed_plan_facts.v1"
 CHECKPOINT_MANIFEST_SCHEMA = "demiflow.checkpoint_manifest.v1"
+
+
+_SOURCE_RECOVERY_KEYS = {
+    'captures': ('action_id',),
+    'closures': ('operation_id',),
+    'closure_dependencies': ('operation_id', 'dependency_id'),
+    'closure_members': ('operation_id', 'store_id', 'digest', 'key'),
+    'owners': ('digest', 'store_id', 'key', 'owner'),
+    'scopes': ('scope_id',),
+    'producers': ('scope_id', 'stage_id', 'birth_index'),
+    'scope_members': ('scope_id', 'store_id', 'digest', 'key', 'owner'),
+    'scope_roots': ('scope_id', 'owner'),
+    'staging': ('reservation_id',),
+    'private_artifacts': ('path',),
+    'gc': ('gc_id',),
+    'effects': ('action_id', 'effect_id'),
+    'workers': ('allocation_id',),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceRecoverySnapshot:
+    """Volatile entry identities, never disposition or a second source ledger."""
+    run_id: str
+    attempt: int
+    fence: str
+    action_ids: tuple
+    entries: tuple
+    failure: tuple | None = None
+
+
+def _source_recovery_pages(context, kind, bounds, *, retained=(), deadline=None):
+    """Reserve each native page beside the caller's cumulative identities."""
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    after = ()
+    while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Original source inventory exceeded its entry deadline')
+        held = owned_control_memory(retained, maximum=bounds.max_resident_bytes // 16, unique=True)
+        remaining = bounds.max_resident_bytes // 16 - held
+        if remaining < 4096:
+            raise DataflowError('BUDGET_EXCEEDED', 'Original source inventory has no remaining page workspace')
+        # 15 preflights its complete page before fetching; narrow that exact
+        # reader budget so its page and our retained identities coexist.
+        milliseconds = bounds.timeout_ms if deadline is None else int((deadline - time.monotonic()) * 1000)
+        if milliseconds <= 0:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Original source inventory exceeded its entry deadline')
+        page_bounds = replace(bounds, max_resident_bytes=remaining * 16,
+                              timeout_ms=min(bounds.timeout_ms, milliseconds))
+        page = context.journal.native_recovery_material_page(context.fence,
+            kind=kind, bounds=page_bounds, after=after, limit=32)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Original source inventory exceeded its entry deadline')
+        if not page['available'] or page['missing_columns']:
+            raise DataflowError('INCOMPATIBLE_HISTORY',
+                'Original source recovery inventory is unavailable: ' + kind)
+        yield page
+        next_after = page['next_after']
+        if next_after is None:
+            return
+        if type(next_after) is not tuple or next_after <= after:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Original source inventory did not advance')
+        after = next_after
+        del page
+
+
+def _source_recovery_identity(kind, row, bounds, *, retained=()):
+    """Keep primary keys and immutable origin digests, without copying bodies."""
+    from demiflow.execution.contracts.recovery_contract import document
+    key = tuple(row[name] for name in _SOURCE_RECOVERY_KEYS[kind])
+    if any(type(value) not in (str, int) for value in key):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Original source inventory has no complete identity')
+    # Mutable state, pending/recovery associations and byte charges are read
+    # again at assertion time. They must never become cached disposal proof.
+    fields = {
+        'captures': ('checkpoint_cut_key', 'document'),
+        'closures': ('owner', 'root_document', 'worker_origin', 'allocation_scope_id'),
+        'closure_dependencies': (), 'closure_members': (),
+        'owners': ('worker_origin',),
+        'scopes': ('action_id', 'domain_id', 'split_ordinal', 'chunk_ordinal', 'physical_digest'),
+        'producers': ('worker_origin',), 'scope_members': ('worker_origin',),
+        'scope_roots': ('root_document',),
+        'staging': ('store_id', 'device', 'inode', 'worker_origin', 'allocation_scope_id',
+                    'checkpoint_cut_key', 'checkpoint_capture_id'),
+        'private_artifacts': (), 'gc': ('store_id', 'digest', 'device', 'inode'),
+        'effects': (), 'workers': (),
+    }[kind]
+    origin = [row[name] for name in fields]
+    if kind == 'workers':
+        worker = _source_recovery_decode(row['document'], retained, bounds, row)
+        names = ('action_id', 'fence', 'boot_id')
+        if type(worker) is not dict or any(type(worker.get(name)) is not str for name in names):
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Original worker has no complete physical origin')
+        origin = [worker[name] for name in names]
+    try:
+        raw = document(origin, maximum=bounds.max_control_bytes)
+    except RecoveryContractError as exc:
+        raise DataflowError('BUDGET_EXCEEDED', 'Original source origin encoding exceeds its control bound') from exc
+    return key, hashlib.sha256(raw).digest()
+
+
+def capture_run_source_recovery(context, *, bounds):
+    """Freeze original entry identities before any new action or preparation.
+
+    01 calls this after the original claim and retains the opaque, bounded
+    result. Historical inventory failures are deferred in that result so
+    confirmed output reads remain available. A failed snapshot can never
+    authorize source leasing; the later assertion raises its original error.
+    No material body, disposition, or new durable authority is retained.
+    """
+    origin = context.ref.run_id, context.attempt, context.fence
+    try:
+        return _capture_run_source_recovery(context, origin, bounds)
+    except DataflowError as exc:
+        if exc.code not in ('INCOMPATIBLE_HISTORY', 'CORRUPT_ARTIFACT',
+                            'BUDGET_EXCEEDED', 'DEADLINE_EXCEEDED'):
+            raise
+        return _SourceRecoverySnapshot(*origin, (), (), (exc.code,
+            'Original entry source inventory could not be authenticated; ' + exc.code))
+
+
+def _capture_run_source_recovery(context, origin, bounds):
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    from demiflow.execution.contracts.recovery_contract import document
+    deadline = time.monotonic() + min(bounds.timeout_ms / 1000, max(0, context.deadline - time.time()))
+    if time.monotonic() >= deadline:
+        raise DataflowError('DEADLINE_EXCEEDED', 'Original source snapshot has no entry time remaining')
+    held = owned_control_memory(origin, maximum=bounds.max_resident_bytes // 16, unique=True)
+    remaining = bounds.max_resident_bytes // 16 - held
+    if remaining < 4096:
+        raise DataflowError('BUDGET_EXCEEDED', 'Original source snapshot has no action inventory workspace')
+    actions = context.journal.native_recovery_action_ids(context.fence,
+        bounds=replace(bounds, max_resident_bytes=remaining * 16, timeout_ms=max(1, min(bounds.timeout_ms,
+            int((deadline - time.monotonic()) * 1000)))))
+    if time.monotonic() >= deadline:
+        raise DataflowError('DEADLINE_EXCEEDED', 'Original source snapshot exceeded its entry deadline')
+    entries = []
+    encoded_bytes = len(document([*origin, actions], maximum=bounds.max_control_bytes)) + 2
+    for kind in _SOURCE_RECOVERY_KEYS:
+        for page in _source_recovery_pages(context, kind, bounds, retained=(origin, actions, entries), deadline=deadline):
+            for row in page['items']:
+                # The native row and compact digest's encoding coexist before
+                # construction; no raw JSON body survives in the snapshot.
+                held = owned_control_memory((origin, actions, entries, page),
+                    maximum=bounds.max_resident_bytes // 16, unique=True)
+                # Only this row's identity projection is copied. All previous
+                # entries and the native page stay in their original owners.
+                owned_control_memory((row, row), maximum=bounds.max_resident_bytes // 16 - held)
+                key, digest = _source_recovery_identity(kind, row, bounds, retained=(origin, actions, entries, page))
+                item = kind, key, digest
+                size = len(document([kind, key, digest.hex()], maximum=bounds.max_control_bytes)) + 1
+                if encoded_bytes + size > bounds.max_control_bytes:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Original source recovery identities exceed the control bound')
+                held = owned_control_memory((origin, actions, entries, page, item),
+                                             maximum=bounds.max_resident_bytes // 16, unique=True)
+                if held + 128 > bounds.max_resident_bytes // 16:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Original source identities cannot grow within their resident bound')
+                entries.append(item)
+                encoded_bytes += size
+        del page
+    held = owned_control_memory((origin, actions, entries), maximum=bounds.max_resident_bytes // 16, unique=True)
+    if held + 256 + 8 * len(entries) > bounds.max_resident_bytes // 16:
+        raise DataflowError('BUDGET_EXCEEDED', 'Original source snapshot cannot freeze within its resident bound')
+    return _SourceRecoverySnapshot(*origin, actions, tuple(entries))
+
+
+def _require_source_recovery_snapshot(context, snapshot):
+    if (type(snapshot) is not _SourceRecoverySnapshot
+            or (snapshot.run_id, snapshot.attempt, snapshot.fence)
+               != (context.ref.run_id, context.attempt, context.fence)):
+        raise DataflowError('FENCED', 'Source recovery requires this original entry snapshot')
+    if snapshot.failure is not None:
+        raise DataflowError(*snapshot.failure)
+
+
+
+def _source_recovery_admit(state, bounds, *additional):
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    if type(state) is dict and 'deadline' in state and time.monotonic() >= state['deadline']:
+        raise DataflowError('DEADLINE_EXCEEDED', 'Original source proof exceeded its deadline')
+    return owned_control_memory((state, additional), maximum=bounds.max_resident_bytes // 16, unique=True)
+
+
+def _source_recovery_reader_bounds(state, bounds, *additional):
+    return _source_recovery_workspace_bounds(state, bounds, *additional, native=True)
+
+
+def _source_recovery_workspace_bounds(state, bounds, *additional, native=False):
+    held = _source_recovery_admit(state, bounds, *additional)
+    remaining = bounds.max_resident_bytes // 16 - held
+    if remaining < 4096:
+        raise DataflowError('BUDGET_EXCEEDED', 'Original source proof has no remaining native reader workspace')
+    milliseconds = int((state['deadline'] - time.monotonic()) * 1000)
+    if milliseconds <= 0:
+        raise DataflowError('DEADLINE_EXCEEDED', 'Original source proof exceeded its deadline')
+    return replace(bounds, max_resident_bytes=remaining * (16 if native else 1),
+                   timeout_ms=min(bounds.timeout_ms, milliseconds))
+
+
+def _source_recovery_put(state, target, key, value, bounds, page=()):
+    held = _source_recovery_admit(state, bounds, page, key, value)
+    # Growing the builtin table may coexist with its old bucket array. Values
+    # are borrowed, but charging only the new entry would miss that resize.
+    if held + 512 + 128 * (len(target) + 1) > bounds.max_resident_bytes // 16:
+        raise DataflowError('BUDGET_EXCEEDED', 'Run source proof exceeds its original metadata workspace')
+    target[key] = value
+
+
+def _source_recovery_decode(raw, state, bounds, page=()):
+    from demiflow.execution.contracts.record_codec import decode_metadata
+    held = _source_recovery_admit(state, bounds, page, raw)
+    if type(raw) is not str or len(raw) > bounds.max_control_bytes:
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Original source disposition lacks a bounded document')
+    return decode_metadata(raw.encode(), bounds, resident_bytes=bounds.max_resident_bytes // 16, retained=held)
+
+
+def _source_recovery_carrier(directory, ref, *, bounds, deadline, max_bytes):
+    """Admit original reading bytes, then actual JSON structure before decode.
+
+    14 authenticates the bounded bytes first and invokes our admission before
+    json.loads. 16 scans that same bytearray without allocating the tree, so a
+    wide identifier is not charged as one container for every encoded byte.
+    The caller has already subtracted all retained source-recovery owners.
+    """
+    from demiflow.execution.contracts.record_codec import admit_workspace, raw_workspace
+    from demiflow.execution.contracts.errors import PlanContractError
+    from demiflow.execution.storage.reading import read_plan_artifact
+    if type(ref) is not dict or type(ref.get('bytes')) is not int or ref['bytes'] < 0:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Original source carrier lacks its exact byte count')
+    size = ref['bytes']
+    if size > min(max_bytes, bounds.max_state_bytes, bounds.max_control_bytes):
+        raise DataflowError('BUDGET_EXCEEDED', 'Original source carrier exceeds remaining byte bounds')
+    def check():
+        if time.monotonic() >= deadline:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Original source carrier exceeded its entry deadline')
+    check()
+    # The reader's bounded chunk and bytearray resize coexist before decode.
+    admit_workspace(2 * size + 65536, bounds)
+    def admit_decode(raw):
+        check()
+        admit_workspace(raw_workspace(raw, typed=False) + 65536, bounds)
+    try:
+        value = read_plan_artifact(directory, ref, max_bytes=min(max_bytes, bounds.max_state_bytes,
+            bounds.max_control_bytes), deadline=deadline, check_read=check,
+            decode_admit=admit_decode)
+    except PlanContractError as exc:
+        code = 'BUDGET_EXCEEDED' if exc.reason == 'artifact_too_large' else 'CORRUPT_ARTIFACT'
+        if exc.reason == 'unsafe_artifact':
+            code = 'INVALID_CONTRACT'
+        raise DataflowError(code, str(exc.detail)) from exc
+    except (RecursionError, ValueError) as exc:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Original source carrier is not bounded JSON') from exc
+    check()
+    return value
+
+
+def _source_recovery_private_rows(context, state, bounds):
+    for page in _source_recovery_pages(context, 'private_artifacts', bounds,
+                                     retained=state, deadline=state['deadline']):
+        for row in page['items']:
+            _source_recovery_put(state, state['private_rows'], row['path'], row, bounds, page)
+
+
+def _source_recovery_publication(context, action_id, scope, fact, state, bounds):
+    """Use 12's original participant grammar, then 14's actual typed material."""
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.outputs.material_roots import write_material_roots
+    from demiflow.execution.outputs.write_history import confirmed_private_artifact_reference
+    if fact['commit_id'] != identity([context.ref.run_id, scope, fact['sequence']]):
+        raise DataflowError('FENCED', 'Original publication has another run or commit scope')
+    action = context.journal.native_recovery_commit_scope(context.fence, scope,
+        bounds=_source_recovery_reader_bounds(state, bounds, fact))
+    if (action['scope_id'] != scope
+            or action['parent_action_id'] != (None if scope == action_id else action_id)):
+        raise DataflowError('FENCED', 'Original publication scope changed its native parent')
+    declaration = action['declaration']
+    prepared, receipts, intent = fact['prepared'], fact['receipts'], fact['intent']
+    sinks = intent.get('sinks')
+    if (type(sinks) is not list or len(sinks) != len(set(sinks))
+            or set(sinks) != set(prepared['sinks']) or set(sinks) != set(receipts)):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Original ACK lost its exact publication participants')
+    roots = []
+    for sink in sinks:
+        receipt = receipts[sink]
+        if (receipt.get('commit_id'), receipt.get('sink_id')) != (fact['commit_id'], sink):
+            raise DataflowError('FENCED', 'Original receipt has another commit or sink')
+        selected = write_material_roots(declaration=declaration, prepared=prepared['sinks'][sink],
+            receipt=receipt, bounds=_source_recovery_workspace_bounds(state, bounds, fact, action, roots))
+        _source_recovery_admit(state, bounds, fact, action, roots, selected)
+        roots.extend(selected)
+    if roots:
+        from demiflow.execution.storage.gc import material_closure_members
+        material_closure_members(context,
+            _source_recovery_workspace_bounds(state, bounds, fact, action, roots), roots)
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        admit_workspace(512 + 512 * len(roots), _source_recovery_workspace_bounds(state, bounds, fact, action, roots))
+        exact = frozenset((ref.store_id, ref.digest, ref.key) for ref in roots)
+        _source_recovery_put(state, state['published'], fact['commit_id'], exact, bounds, (fact, action))
+    for row in state['private_rows'].values():
+        if row['commit_id'] == fact['commit_id']:
+            proof = confirmed_private_artifact_reference(row, declaration=declaration, commit=fact,
+                bounds=_source_recovery_workspace_bounds(state, bounds, fact, action, roots))
+            if proof is not None:
+                _source_recovery_put(state, state['private_refs'], row['path'],
+                    (fact['commit_id'], proof['bytes'], proof['sha256']), bounds, (fact, action))
+
+
+def _source_recovery_commits(context, snapshot, state, bounds):
+    """Every original native scope must finish its own publication protocol."""
+    for action_id in snapshot.action_ids:
+        if time.monotonic() >= state['deadline']:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Original source commit proof exceeded its deadline')
+        live = {}
+        _source_recovery_put(state, state, 'current_action', live, bounds)
+        scopes = context.journal.native_recovery_commit_scopes(context.fence, action_id,
+            bounds=_source_recovery_reader_bounds(state, bounds))
+        _source_recovery_put(state, live, 'scopes', scopes, bounds)
+        for scope in scopes:
+            after = 0
+            while True:
+                # The previous parent ACK stays live while children are read.
+                # The page port admits the next whole fact before decoding it.
+                fact = context.journal.native_recovery_commit_page(context.fence, scope,
+                    after_sequence=after, bounds=_source_recovery_workspace_bounds(state, bounds),
+                    deadline=state['deadline'])
+                if fact is None:
+                    break
+                _source_recovery_put(state, live, 'fact', fact, bounds)
+                if (fact.get('action_id') != scope or type(fact.get('sequence')) is not int
+                        or fact['sequence'] <= after):
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Original source commit page changed scope or failed to advance')
+                after = fact['sequence']
+                if fact['status'] != 'acked':
+                    raise DataflowError('CAPACITY_PENDING', 'Original action or child scope still has an unconfirmed commit')
+                commit = fact['commit_id']
+                _source_recovery_put(state, state['acks'], commit, scope, bounds)
+                prepared = fact['prepared']
+                if type(prepared) is not dict or type(prepared.get('state')) is not dict:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Original ACK lost its prepared state')
+                for ref in prepared['state'].values():
+                    if type(ref) is not dict or not {'path', 'bytes', 'sha256'} <= ref.keys():
+                        raise DataflowError('INCOMPATIBLE_HISTORY', 'Original ACK lacks a complete private state identity')
+                    _source_recovery_put(state, state['states'], (commit, ref['path']),
+                        (ref['bytes'], ref['sha256']), bounds)
+                _source_recovery_publication(context, action_id, scope, fact, state, bounds)
+                if scope == action_id:
+                    live['latest'] = fact
+                del fact, prepared
+                # Loop variables can keep the old reference after its fact is
+                # released; retain the compact proof, not an uncharged carrier.
+                ref = None
+                live.pop('fact')
+        live.pop('scopes')
+        del scopes
+        generation = context.journal.recovery_generation(action_id,
+            bounds=_source_recovery_workspace_bounds(state, bounds), deadline=state['deadline'])
+        if generation is None:
+            state.pop('current_action')
+            del live
+            continue
+        _source_recovery_put(state, live, 'generation', generation, bounds)
+        from demiflow.execution.seal.sealed_plans import load_execution_plan
+        sealed = load_execution_plan(context.directory, action_id,
+            bounds=_source_recovery_workspace_bounds(state, bounds), deadline=state['deadline'],
+            purpose='confirmed_results')
+        _source_recovery_put(state, live, 'plan', sealed, bounds)
+        physical = sealed['physical']
+        image = _checkpoint_image_from_fact(context.journal, context.directory, action_id, live.get('latest'),
+            max_bytes=min(bounds.max_control_bytes, physical.bounds.max_control_bytes),
+            bounds=_source_recovery_workspace_bounds(state, bounds), expected_plan_id=physical.plan_id,
+            deadline=state['deadline'], run_identity={'run_id': context.ref.run_id})
+        _source_recovery_put(state, live, 'image', image, bounds)
+        if (image is None or image.commit_id != generation['confirmed_commit_id']
+                or image.cut.plan_revision != physical.plan_revision):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Recovery generation differs from the latest original sealed ACK')
+        from demiflow.execution.contracts.dataflow_codec import recovery_image_roots
+        material, evidence = recovery_image_roots(image,
+            bounds=_source_recovery_workspace_bounds(state, bounds))
+        _source_recovery_put(state, live, 'roots', (material, evidence), bounds)
+        # Only actual typed roots from the original ACK authorize retained
+        # material. Evidence is verified as bytes, never followed as a new root.
+        from demiflow.execution.storage.gc import material_closure_members
+        from demiflow.execution.storage.objects import readonly_run_store
+        from demiflow.execution.storage.reading import read_sealed_chunks
+        held = _source_recovery_admit(state, bounds, image, material, evidence)
+        remaining = bounds.max_resident_bytes // 16 - held
+        if remaining < 4096:
+            raise DataflowError('BUDGET_EXCEEDED', 'Source recovery has no remaining material proof workspace')
+        from dataclasses import fields
+        workspace = _source_recovery_workspace_bounds(state, bounds)
+        trace_bounds = replace(physical.bounds, **{field.name:
+            min(getattr(physical.bounds, field.name), getattr(workspace, field.name))
+            for field in fields(workspace)})
+        material_closure_members(context, trace_bounds, material)
+        for ref in evidence:
+            workspace = _source_recovery_workspace_bounds(state, bounds)
+            trace_bounds = replace(trace_bounds, timeout_ms=min(trace_bounds.timeout_ms, workspace.timeout_ms))
+            store = readonly_run_store(context.directory, store_id=ref.store_id, bounds=trace_bounds)
+            try:
+                for chunk in read_sealed_chunks(store, ref, media_type=ref.media_type,
+                        max_bytes=physical.bounds.max_control_bytes):
+                    _source_recovery_workspace_bounds(state, bounds, chunk)
+                    del chunk
+            finally:
+                store.close()
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        admit_workspace(512 + 512 * (len(material) + len(evidence)),
+                        _source_recovery_workspace_bounds(state, bounds))
+        roots = frozenset((role, ref.store_id, ref.digest, ref.key) for role, refs in
+                          (('material', material), ('evidence', evidence)) for ref in refs)
+        _source_recovery_put(state, state['generations'], action_id,
+            (image.commit_id, roots), bounds)
+        state.pop('current_action')
+        del generation, sealed, physical, image, material, evidence, roots, live
+
+
+def _source_recovery_closures(context, state, bounds):
+    """Follow recorded descriptor dependencies from authenticated ACK roles."""
+    for page in _source_recovery_pages(context, 'closures', bounds, retained=state, deadline=state['deadline']):
+        for row in page['items']:
+            op = row['operation_id']
+            compact = row['status'], row['closure_state'], row['closure_revision']
+            _source_recovery_put(state, state['closures'], op, compact, bounds, page)
+            generation = state['generations'].get(row['recovery_action_id'])
+            recovered = (generation is not None and row['recovery_commit_id'] == generation[0]
+                and (row['recovery_role'], row['store_id'], row['digest'], row['key']) in generation[1])
+            published = (row['store_id'], row['digest'], row['key']) in state['published'].get(row['owner'], ())
+            if recovered or published:
+                if compact[:2] != ('complete', 'live'):
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Authenticated recovery root lost its complete descriptor')
+                _source_recovery_put(state, state['adopted'], op, True, bounds, page)
+    for depth in range(bounds.max_depth + 1):
+        changed = False
+        for page in _source_recovery_pages(context, 'closure_dependencies', bounds, retained=state, deadline=state['deadline']):
+            for row in page['items']:
+                if row['operation_id'] not in state['adopted']:
+                    continue
+                child = row['dependency_id']
+                descriptor = state['closures'].get(child)
+                if descriptor is None or descriptor[1:] != ('live', row['dependency_revision']):
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Recovery descriptor dependency changed its original revision')
+                if child not in state['adopted']:
+                    _source_recovery_put(state, state['adopted'], child, True, bounds, page)
+                    changed = True
+        if not changed:
+            break
+    else:
+        raise DataflowError('BUDGET_EXCEEDED', 'Recovery descriptor dependencies exceed original depth')
+    for page in _source_recovery_pages(context, 'closure_members', bounds, retained=state, deadline=state['deadline']):
+        for row in page['items']:
+            if row['operation_id'] in state['adopted']:
+                owner = row['digest'], row['store_id'], row['key'], row['owner']
+                _source_recovery_put(state, state['owners'], owner, True, bounds, page)
+
+
+def assert_run_source_recovery(context, *, snapshot, bounds):
+    """Verify disposal or original ACK custody of every entry-time obligation.
+
+    The opaque snapshot must belong to this exclusive run entry. The method
+    reads current native commits, descriptors and physical-exit evidence; it
+    performs no cleanup, publication, retry, source grant or credit return.
+    Unresolved original ownership raises CAPACITY_PENDING. A failed inventory
+    snapshot raises its recorded error while separate confirmed reads remain
+    available. 01 alone opens its existing source authority after success.
+    """
+    _require_source_recovery_snapshot(context, snapshot)
+    context.assert_execution_control_ready()
+    state = dict(snapshot=(snapshot.run_id, snapshot.attempt, snapshot.fence, snapshot.action_ids, snapshot.entries),
+                 acks={}, states={}, generations={}, private_rows={}, private_refs={}, published={},
+                 closures={}, adopted={}, owners={}, scopes={},
+                 deadline=time.monotonic() + min(bounds.timeout_ms / 1000, max(0, context.deadline - time.time())))
+    _source_recovery_private_rows(context, state, bounds)
+    _source_recovery_commits(context, snapshot, state, bounds)
+    state['private_rows'].clear()
+    _source_recovery_closures(context, state, bounds)
+    # Remember only original identities. New metadata created after entry is
+    # not mistaken for a previous attempt's anonymous driver material.
+    original = {}
+    state['original'] = original
+    for kind, key, digest in snapshot.entries:
+        _source_recovery_put(state, original, (kind, key), digest, bounds)
+    for kind in _SOURCE_RECOVERY_KEYS:
+        for page in _source_recovery_pages(context, kind, bounds, retained=state, deadline=state['deadline']):
+            for row in page['items']:
+                key, digest = _source_recovery_identity(kind, row, bounds, retained=(state, page))
+                previous = original.get((kind, key))
+                if previous is None:
+                    continue
+                if digest != previous:
+                    raise DataflowError('FENCED', 'Original source obligation changed its immutable origin')
+                if not _source_recovery_disposed(context, kind, row, state, bounds, page):
+                    raise DataflowError('CAPACITY_PENDING', 'Original source recovery still owns unresolved ' + kind)
+
+
+def _source_recovery_disposed(context, kind, row, state, bounds, page):
+    if kind in ('captures', 'staging', 'gc'):
+        return False  # Original cleanup must actually retire these records.
+    if kind == 'closures':
+        return (row['operation_id'] in state['adopted']
+                or (row['status'], row['closure_state']) == ('released', 'retired'))
+    if kind == 'closure_dependencies':
+        return row['operation_id'] in state['adopted'] and row['dependency_id'] in state['adopted']
+    if kind == 'closure_members':
+        return row['operation_id'] in state['adopted']
+    if kind == 'owners':
+        key = row['digest'], row['store_id'], row['key'], row['owner']
+        return row['direct'] == 0 and key in state['owners']
+    if kind == 'scopes':
+        _source_recovery_put(state, state['scopes'], row['scope_id'], row['status'], bounds, page)
+        return row['status'] in ('closed', 'settled') and row['unused_bytes'] == 0
+    if kind == 'producers':
+        return row['status'] == 'retired' and state['scopes'].get(row['scope_id']) in ('closed', 'settled')
+    if kind == 'scope_members':
+        return (row['status'] == 'removed' or row['transferred'] == 1
+                and row['takeover_operation_id'] in state['adopted']
+                and row['takeover_commit_id'] in state['acks'])
+    if kind == 'scope_roots':
+        return state['scopes'].get(row['scope_id']) in ('closed', 'settled')
+    if kind == 'private_artifacts':
+        proof = state['states'].get((row['reference_commit_id'], row['path']))
+        # Protection controls collection, not whether the original ACK named
+        # these exact bytes. Retired old carriers may await actual collection;
+        # neither that flag nor an arbitrary private path grants admission.
+        if proof is None:
+            published = state['private_refs'].get(row['path'])
+            if published is None or published[0] != row['commit_id']:
+                return False
+            proof = published[1:]
+            if proof[0] != row['bytes']:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Original private publication changed its confirmed byte count')
+            # Publication may name native binary bytes. Authenticate those
+            # exact bytes without decoding a body or starting another budget.
+            from pathlib import Path
+            from demiflow.execution.storage.artifact_proof import verify_artifact
+            relative = Path(row['path'])
+            if relative.is_absolute() or '..' in relative.parts:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Original private publication escapes its run')
+            workspace = _source_recovery_workspace_bounds(state, bounds, page)
+            from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+            try:
+                result = verify_artifact(context, context.directory / relative, proof[0], proof[1],
+                    bounds=workspace, retained=0, deadline=state['deadline'])
+            except RecoveryContractError as error:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Original private publication digest differs') from error
+            if result is not None:
+                raise DataflowError('UNKNOWN_EFFECT', 'Original binary proof did not confirm successful verification')
+            # This also checks the original absolute cutoff after a cache hit.
+            _source_recovery_workspace_bounds(state, bounds, page)
+            return True
+        if proof[0] != row['bytes']:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Original private artifact changed its confirmed byte count')
+        _source_recovery_carrier(context.directory, dict(path=row['path'], bytes=proof[0], sha256=proof[1]),
+            max_bytes=bounds.max_state_bytes, bounds=_source_recovery_workspace_bounds(state, bounds, page),
+            deadline=state['deadline'])
+        return True
+    if kind == 'effects':
+        effect = _source_recovery_decode(row['document'], state, bounds, page)
+        return type(effect) is dict and effect.get('state') in ('confirmed', 'unsent')
+    if kind == 'workers':
+        worker = _source_recovery_decode(row['document'], state, bounds, page)
+        if type(worker) is not dict or not all(type(worker.get(key)) is str for key in ('fence', 'boot_id')):
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Original worker lost its physical birth identity')
+        from demiflow.execution.hosts.run_state import RunResourceState
+        return RunResourceState(context.journal).confirmed_work_exit(run_id=context.ref.run_id,
+            fence=worker['fence'], allocation_id=row['allocation_id'], boot_id=worker['boot_id'],
+            registered_boot=worker['boot_id'])
+    raise DataflowError('INTERNAL_PROTOCOL', 'Unknown original source recovery inventory kind')
 
 
 
@@ -149,6 +718,12 @@ def latest_checkpoint_image(journal, directory, action_id, *, max_bytes):
         for current in commits:
             if current['status'] == 'acked':
                 fact = current
+    return _checkpoint_image_from_fact(journal, directory, action_id, fact, max_bytes=max_bytes)
+
+
+def _checkpoint_image_from_fact(journal, directory, action_id, fact, *, max_bytes, bounds=None,
+                                expected_plan_id=None, deadline=None, run_identity=None):
+    """Interpret one already selected ACK without rescanning its journal."""
     if fact is None:
         return None
     if type(fact['prepared']) is not dict:
@@ -168,9 +743,14 @@ def latest_checkpoint_image(journal, directory, action_id, *, max_bytes):
             ref = {key: ref[key] for key in ('path', 'sha256', 'bytes')}
         # A journal-selected carrier is authoritative. Missing or corrupt bytes
         # cannot be reinterpreted as an action without a recognized checkpoint.
-        manifest = _read_carrier(directory, ref, max_bytes=max_bytes)
+        manifest = (_read_carrier(directory, ref, max_bytes=max_bytes) if bounds is None else
+            _source_recovery_carrier(directory, ref, bounds=bounds, deadline=deadline, max_bytes=max_bytes))
         if manifest.get('schema') in ('demiflow.dataflow_cut.v5', 'demiflow.dataflow_cut.v6'):
-            return _sealed_image(manifest, fact, journal.recovery_identity(), action_id, max_bytes)
+            if expected_plan_id is not None and manifest.get('plan_id') != expected_plan_id:
+                raise DataflowError('FENCED', 'Original ACK carrier differs from the sealed physical plan')
+            origin = journal.recovery_identity() if run_identity is None else run_identity
+            return _sealed_image(manifest, fact, origin, action_id, max_bytes,
+                                 bounds=bounds)
         if manifest.get("schema_version") == CHECKPOINT_MANIFEST_SCHEMA:
             if manifest.get('action_id') != action_id or manifest.get('run_id') != journal.recovery_identity()['run_id']:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Historical checkpoint belongs to another run or action')
@@ -178,7 +758,7 @@ def latest_checkpoint_image(journal, directory, action_id, *, max_bytes):
     return None
 
 
-def _sealed_image(carrier, fact, run_identity, action_id, max_bytes):
+def _sealed_image(carrier, fact, run_identity, action_id, max_bytes, *, bounds=None):
     """Decode only the ACKed image; material reclamation is not a history read."""
     from dataclasses import replace
     from demiflow.execution.contracts.dataflow_codec import decode_wire_document
@@ -201,7 +781,16 @@ def _sealed_image(carrier, fact, run_identity, action_id, max_bytes):
             or set(fact['receipts']) != set(fact['intent']['sinks'])
             or fact['commit_id'] != identity([carrier['run_id'], action_id, fact['sequence']])):
         raise DataflowError('CORRUPT_ARTIFACT', 'Historical image differs from its original ACK carrier')
-    bounds = replace(sealed_read_bounds(), max_control_bytes=max_bytes)
+    if bounds is None:
+        bounds = replace(sealed_read_bounds(), max_control_bytes=max_bytes)
+    else:
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        held = owned_control_memory((carrier, fact, run_identity), maximum=bounds.max_resident_bytes, unique=True)
+        remaining = bounds.max_resident_bytes - held
+        if remaining < 1:
+            raise DataflowError('BUDGET_EXCEEDED', 'Original ACK has no remaining image decode workspace')
+        bounds = replace(bounds, max_control_bytes=min(bounds.max_control_bytes, max_bytes),
+                         max_resident_bytes=remaining)
     try:
         image = decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=bounds)
     except DataflowError as exc:
@@ -361,12 +950,16 @@ def translate_native_checkpoint(binding: HistoricalBinding, *, store, bounds) ->
     return image
 
 def validate_resume_compatibility(binding: HistoricalBinding, *, current_runtime: str | None = None,
-                                  store) -> CapabilityReport:
+                                  store, bounds=None, retained=0) -> CapabilityReport:
     """Check original code/source/state/sink/cursor/recovery guarantees item by item.
 
     Returns a CapabilityReport listing concrete incompatibility reasons. Missing
     original code or an unfinished ``attempt_only`` run never fabricates a new
     graph; the report is unsupported and the original reference is preserved.
+    ``bounds`` is the caller's original read window; ``retained`` charges live
+    objects outside this binding. Both plan reads share that window while the
+    binding, decoded plan, raw frame and projection remain resident. This
+    read-only compatibility report does not authorize source leasing.
     """
     if not isinstance(binding, HistoricalBinding):
         raise _err("INVALID_CONTRACT", "validate_resume_compatibility requires a HistoricalBinding")
@@ -376,7 +969,14 @@ def validate_resume_compatibility(binding: HistoricalBinding, *, current_runtime
     domains = []
     profiles = []
     from demiflow.execution.seal.sealed_plans import sealed_read_bounds
-    read_bounds = sealed_read_bounds()
+    from dataclasses import replace
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    from demiflow.execution.contracts.record_codec import admit_workspace
+    read_bounds = sealed_read_bounds() if bounds is None else bounds
+    def held(*values):
+        size = owned_control_memory((binding, values), maximum=read_bounds.max_resident_bytes, unique=True)
+        admit_workspace(size, read_bounds, retained=retained)
+        return retained + size
     if not binding.compatible:
         reasons.append(binding.reason or "historical binding is marked incompatible")
         return CapabilityReport(supported=False, reasons=tuple(reasons), recovery="attempt_only",
@@ -395,17 +995,28 @@ def validate_resume_compatibility(binding: HistoricalBinding, *, current_runtime
     # Read the original plan to recover its declared recovery guarantee and domains.
     plan = None
     try:
-        plan = _store_read_json(store, binding.original_plan_ref, max_bytes=read_bounds.max_control_bytes)
+        plan = _store_read_json(store, binding.original_plan_ref, max_bytes=read_bounds.max_control_bytes,
+                               bounds=read_bounds, retained=held(reasons, domains, profiles))
     except DataflowError as exc:
         reasons.append("original sealed plan unreadable: " + exc.code)
     if plan is not None:
         if binding.schema_version in {DATAFLOW_SEALED_SCHEMA, TRAINING_SEAL_SCHEMA}:
             from demiflow.execution.contracts.dataflow_codec import (
                 decode_wire, compute_physical_digest, decode_physical_history_projection)
+            raw, physical, projection = None, None, None
             try:
+                # Account for both the JSON text and UTF-8 copy before creating
+                # either; the original document bound is independent of heap.
+                from demiflow.execution.contracts.control_memory import json_memory
+                admit_workspace(2 * json_memory(plan, maximum=read_bounds.max_resident_bytes),
+                                read_bounds, retained=held(plan, reasons, domains, profiles))
                 raw = json.dumps(plan, separators=(',', ':')).encode()
                 if plan.get('schema') in ('demiflow.runtime_wire.v3', 'demiflow.runtime_wire.v4'):
-                    decode_physical_history_projection(raw, bounds=read_bounds)
+                    remaining = read_bounds.max_resident_bytes - held(plan, raw, reasons, domains, profiles)
+                    if remaining < 1:
+                        raise DataflowError('BUDGET_EXCEEDED', 'Historical plan has no projection workspace')
+                    projection = decode_physical_history_projection(raw,
+                        bounds=replace(read_bounds, max_resident_bytes=remaining))
                     # The decoder authenticates the original closed payload.
                     # Metadata projection never constructs an executable plan.
                     from demiflow.resources.contracts import ResourceProfile
@@ -416,7 +1027,8 @@ def validate_resume_compatibility(binding: HistoricalBinding, *, current_runtime
                     reasons.append('historical physical wire has no verified current-runtime adapter; '
                                    'confirmed results remain readable, but computation requires a new run')
                 else:
-                    physical = decode_wire(raw, type_name='PhysicalDataflow', bounds=read_bounds)
+                    physical = decode_wire(raw, type_name='PhysicalDataflow', bounds=read_bounds,
+                                          retained=held(plan, raw, reasons, domains, profiles))
                     if physical.plan_id != compute_physical_digest(physical):
                         reasons.append('original sealed plan identity differs from history binding')
                     recovery = physical.recovery
@@ -425,8 +1037,9 @@ def validate_resume_compatibility(binding: HistoricalBinding, *, current_runtime
             except DataflowError as exc:
                 reasons.append("original physical plan invalid: " + exc.code)
             try:
-                pin = _store_read_json(store, binding.original_code_pin_ref,
-                                      max_bytes=read_bounds.max_control_bytes)
+                _store_read_json(store, binding.original_code_pin_ref,
+                    max_bytes=read_bounds.max_control_bytes, bounds=read_bounds,
+                    retained=held(plan, raw, physical, projection, reasons, domains, profiles))
             except DataflowError as exc:
                 reasons.append("original platform code pin unreadable: " + exc.code)
         else:
