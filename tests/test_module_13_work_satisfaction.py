@@ -91,3 +91,38 @@ def test_whole_close_without_authorization_never_becomes_new_success():
     assert satisfaction.validate(owner, old) is None
     with pytest.raises(DataflowError, match='lacks its original work satisfaction'):
         satisfaction.validate(owner, old, require=True)
+
+
+def test_multiple_local_limits_preserve_each_original_occurrence_and_cold_fact():
+    from demiflow.execution.contracts.dataflow_codec import encode_wire, decode_wire
+    from demiflow.execution.contracts.work_satisfaction import SCHEMA_V2
+    owner, _, value, _ = authorized(local=True)
+    graph = owner._boundary_graph()
+    first = graph.nodes[-1]
+    second = replace(first, occurrence_id=identity('second-local-limit'))
+    edge = replace(graph.edges[0], edge_id=identity('internal-limit-edge'),
+        producer=first.occurrence_id, consumer=second.occurrence_id)
+    graph = replace(graph, nodes=(*graph.nodes, second), edges=(*graph.edges, edge))
+    owner._boundary_graph = lambda **kw: graph
+    owner._physical = replace(owner._physical, stages=tuple(
+        replace(s, occurrences=(*s.occurrences, second.occurrence_id)) if s.stage_id == value.stage_id else s
+        for s in owner._physical.stages), chunk_policies={key:replace(policy,
+            occurrences=(*policy.occurrences, second.occurrence_id))
+            for key, policy in owner._physical.chunk_policies.items()})
+    facts = []
+    for node in (first, second):
+        facts.append(make_work_satisfaction(dict(schema=SCHEMA_V2,
+            action_id=value.action_id, plan_id=value.plan_id, plan_revision=value.plan_revision,
+            work_id=value.work_id, assignment_epoch=value.assignment_epoch, kind='local_limit',
+            occurrence_id=node.occurrence_id, limit=1, accepted_rows=1,
+            satisfied_ports=[dict(occurrence_id=node.occurrence_id, input_port='main')],
+            affected_inputs=[], boundary_frontier=dict(inputs=[], pending_inputs=[])), bounds=owner._physical.bounds))
+    facts = tuple(sorted(facts, key=lambda f: f['satisfaction_id']))
+    value = replace(value, schema='demiflow.work_completion.v4', work_satisfaction=None,
+                    work_satisfactions=facts, terminal_stop_digest=None)
+    assert satisfaction.validate(owner, value, require=True) == facts
+    cold = decode_wire(encode_wire(value, type_name='WorkCompletion', bounds=owner._physical.bounds),
+                       type_name='WorkCompletion', bounds=owner._physical.bounds)
+    assert satisfaction.validate(owner, cold, require=True) == facts
+    with pytest.raises(DataflowError, match='unique'):
+        replace(value, work_satisfactions=(facts[0], facts[0]))

@@ -60,9 +60,15 @@ def original_custody(tmp_path, monkeypatch, *, rows=2, count=2):
             sub.read_admitted(max_records=1, deadline_ms=1000)
             assert sub.poll_drained_work() == work.work_id
             custody = sub.output_custody(work.work_id)
+            completed = replace(next(iter(completions.values())), run_id=service._action.context.ref.run_id,
+                action_id=action, attempt=service._action.context.attempt, fence=service._fence,
+                work_id=work.work_id, chunk=chunk, sinks={'sink':ref}, completion_reason='chunk_exhausted',
+                terminal_stop_digest=None, participant_id=compute_participant_id(work.stage_id, work.partition_id, work_id=work.work_id))
             facts.append(MemoryRetirementFact(SCHEMA, action, physical.plan_id, physical.plan_revision,
                 policy.domain_id, chunk, work.work_id, source_work.work_id, 'source-allocation', 'source-boot',
-                1, 'original-source-owner', chunk.input_ref, custody, bounds=physical.bounds))
+                1, 'original-source-owner', chunk.input_ref, custody, terminal_work=work, terminal_completion=completed,
+                terminal_binding={key:getattr(completed,key) for key in ('allocation_id','boot_id','assignment_epoch')},
+                bounds=physical.bounds))
         frontier = ChunkFrontier('demiflow.chunk_frontier.v1', policy.domain_id, 0, count,
             (facts[-1].chunk.end_cursor,), (), {}, False, (), 0, (0, count), {})
         cut = CutRequest(identity('memory-cut'), 1, physical.plan_revision, 1,
@@ -255,7 +261,7 @@ def test_retirement_registration_rejects_unproven_source_or_window(tmp_path, mon
         elif fault == 'hole':
             facts = facts[1:]
         elif fault == 'stale_plan':
-            facts = tuple(replace(f, plan_revision=f.plan_revision+1) for f in facts)
+            cut = replace(cut, plan_revision=cut.plan_revision + 1)
         elif fault == 'active':
             fact = facts[0]; work, _ = retirement._work(owner, fact)
             cut = replace(cut, participants=(*cut.participants, compute_participant_id(work.stage_id,work.partition_id,work_id=work.work_id)),
@@ -276,4 +282,67 @@ def test_retirement_does_not_bridge_an_unsaved_source_gap(tmp_path, monkeypatch)
         pending.chunk_projection = replace(pending.chunk_projection, contributions=(value,))
         with pytest.raises(DataflowError, match='not adjacent'):
             retirement.plans(owner, pending)
-        assert all(sub.output_custody(f.terminal_work_id) is not None for f in facts)
+
+
+def test_two_retired_w1_members_and_partial_third_keep_one_original_prefix(tmp_path, monkeypatch):
+    """Real 12/14/15 bytes; received completion/source capture are explicit seams."""
+    from dataclasses import asdict
+    from demiflow.execution.contracts.dataflow_codec import _project_payload, encode_wire, decode_wire
+    from demiflow.execution.contracts.terminal_prefix import terminal_satisfaction_digest
+    from demiflow.execution.storage.reading import read_json_artifact
+    from output_v4_fixtures import write_rows
+    with original_custody(tmp_path, monkeypatch) as (owner, pending, sub, retired):
+        old = retired[-1]
+        chunk = replace(old.chunk, chunk_ordinal=2, start_cursor=old.chunk.end_cursor,
+            end_cursor=replace(old.chunk.end_cursor, next_sequence=6, offset={'index':6}))
+        work = replace(old.terminal_work, chunk=chunk,
+            work_id=compute_chunk_work_id(old.action_id, old.plan_revision, old.terminal_work.stage_id,
+                old.terminal_work.partition_id, chunk.domain_id, 0, 2))
+        ref = write_rows([{'x':20}, {'x':21}], action_id=old.action_id, sink_id='sink', work=work,
+            store=pending.publication_store, bounds=owner._physical.bounds)
+        manifest = read_json_artifact(pending.publication_store, ref,
+            max_bytes=owner._physical.bounds.max_control_bytes, bounds=owner._physical.bounds)
+        sub.append_publication(dict(work_id=work.work_id, chunk=_project_payload(chunk, 'WorkChunk',
+            bounds=owner._physical.bounds), manifest=manifest), work=work, action_id=old.action_id, sink_id='sink')
+        sub.read_admitted(max_records=2, deadline_ms=1000)
+        sub.mark_consumed(1)
+        owner._action = NS(action_id=old.action_id, context=owner._action.context,
+                           declaration={'kind':'take', 'arguments':{'limit':5}})
+        graph = owner._boundary_graph()
+        ranges = [dict(work_id=f.terminal_work_id, split_ordinal=0, chunk_ordinal=i,
+            last_in_split=False, start=0, end=2, total_rows=2,
+            data_ref=asdict(f.terminal_completion.sinks['sink'])) for i, f in enumerate(retired)]
+        ranges.append(dict(work_id=work.work_id, split_ordinal=0, chunk_ordinal=2,
+            last_in_split=False, start=0, end=1, total_rows=2, data_ref=asdict(ref)))
+        consumption = dict(schema='demiflow.terminal_consumption.v2', action_id=old.action_id,
+            plan_id=owner._physical.plan_id, plan_revision=old.plan_revision, cut_id=pending.request.cut_id,
+            domain_id=chunk.domain_id, sink_id='sink', terminal_id=graph.terminals[0],
+            action_kind='take', limit=5, accepted_rows=5, satisfied=True, ranges=ranges)
+        value = replace(old.terminal_completion, work_id=work.work_id, chunk=chunk, sinks={'sink':ref},
+            participant_id=compute_participant_id(work.stage_id, work.partition_id, work_id=work.work_id),
+            completion_reason='terminal_satisfied',
+            terminal_stop_digest=terminal_satisfaction_digest(consumption, bounds=owner._physical.bounds))
+        frontier = replace(pending.request.chunk_frontiers[chunk.domain_id], next_chunk_ordinal=3,
+            source_cursors=(chunk.end_cursor,), completed={work.work_id:value}, head_output_rows=1)
+        cut = replace(pending.request, participants=(*pending.request.participants, value.participant_id),
+            work_specs={**pending.request.work_specs, work.work_id:work},
+            work_assignments={**pending.request.work_assignments,work.work_id:(value.allocation_id,value.boot_id,value.assignment_epoch)},
+            handoff_completions={work.work_id:value}, chunk_frontiers={chunk.domain_id:frontier})
+        source, = pending.chunk_projection.contributions
+        source = replace(source, sources=(chunk.end_cursor,))
+        pending.request = cut
+        pending.chunk_projection = replace(pending.chunk_projection, request=cut,
+            completions={work.work_id:value}, contributions=(source,))
+        prefix, members, starts, ends = drained.qualify_terminal(owner, cut, {work.work_id:value}, consumption)
+        assert len(members) == 3 and prefix['schema'] == 'demiflow.terminal_prefix.v2'
+        assert [prefix['member_proofs'][item['work_id']]['kind'] for item in ranges] == ['retired','retired','current']
+        output = sub.prepare_drained_output(domain_id=chunk.domain_id, sink_id='sink',
+            start_cursors=starts, end_cursors=ends, completion='terminal_satisfied', cut_id=cut.cut_id,
+            confirmed_work={}, terminal_prefix=prefix)
+        assert output.row_count == 5
+        assert drained.validate(owner, output, cut, {work.work_id:value}, store=pending.publication_store) == {m.work_id for m, _ in members}
+        cold = decode_wire(encode_wire(output, type_name='DrainedDomainOutput', bounds=owner._physical.bounds),
+            type_name='DrainedDomainOutput', bounds=owner._physical.bounds)
+        assert drained.validate(owner, cold, cut, {work.work_id:value}, store=pending.publication_store,
+                                confirmed=True) == {m.work_id for m, _ in members}
+        assert all(sub.output_custody(f.terminal_work_id) is not None for f in retired)

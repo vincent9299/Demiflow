@@ -15,6 +15,20 @@ from demiflow.execution.contracts.terminal_prefix import terminal_satisfaction_d
 from test_d14_boundary_proof import fixture
 
 
+def prior_image(work_id, ref, *, extra=(), commit='old-commit', cut='old-cut'):
+    """Typed previous-ACK seam, with the actual owned metadata shape."""
+    from demiflow.execution.contracts.dataflow import RecoveryImage, CutContribution
+    request = CutRequest(identity(cut), 1, 1, 1, (), True,
+        schema='demiflow.dataflow_cut_request.v4', work_specs={}, work_assignments={},
+        chunk_frontiers={}, handoff_completions={})
+    contribution = CutContribution(identity('earlier-received-cut'), identity('prior-participant'),
+        'boot', (), {}, {}, (), (), {'sink':ref}, False,
+        schema='demiflow.dataflow_cut_contribution.v4', work_id=work_id,
+        allocation_id='allocation', assignment_epoch=1)
+    return RecoveryImage(identity(commit), request, (contribution,), {}, (),
+        schema='demiflow.dataflow_recovery_image.v5', material_roots=(ref,*extra))
+
+
 def setup():
     bounds,store,graph,physical,_,_,_=fixture()
     node=replace(graph.nodes[1],kind='terminal',kernel=replace(graph.nodes[1].kernel,configuration={'sink_id':'sink'}))
@@ -102,8 +116,7 @@ def test_nonzero_prefix_retains_only_needed_previous_ack_root(monkeypatch):
     prior=ArtifactRef(identity('prior-work-prefix'),1,'run',identity('prior-work-prefix'),
         'application/x-demiflow-sink-manifest-v3')
     unrelated=ArtifactRef(identity('unrelated'),1,'run',identity('unrelated'),'application/octet-stream')
-    old=NS(commit_id=identity('old-commit'),cut=NS(cut_id=identity('old-cut'),sequence=1),
-        contributions=(NS(work_id=key,sinks={'sink':prior}),),material_roots=(prior,unrelated))
+    old=prior_image(key,prior,extra=(unrelated,))
     owner._last_image=old
     prefix,facts,starts,ends=drained.qualify_terminal(owner,cut,completions,consumption)
     roots=terminal_prefix_roots(prefix)
@@ -119,7 +132,8 @@ def test_nonzero_prefix_retains_only_needed_previous_ack_root(monkeypatch):
     drained.validate(owner,output,cut,completions,store=owner._store)
     owner._last_image=None  # cold validation uses the exact embedded prior proof
     drained.validate(owner,output,cut,completions,store=owner._store,confirmed=True)
-    owner._last_image=replace_ns=NS(**vars(old));replace_ns.material_roots=(unrelated,)
+    owner._last_image=replace(old)
+    object.__setattr__(owner._last_image,'material_roots',(unrelated,))  # Deliberately corrupt the authenticated-ACK seam.
     with pytest.raises(DataflowError,match='previous ACK material roots'):
         drained.qualify_terminal(owner,cut,completions,consumption)
 
@@ -202,7 +216,7 @@ def test_native_terminal_preparation_and_cold_validation_use_the_same_actual_byt
         work=replace(work,work_id=key)
         bounds=owner._physical.bounds
         ref=write_rows([{'x':0},{'x':1},{'x':2}],action_id=action,sink_id='sink',work=work,store=store,bounds=bounds)
-        consumption.update(action_id=action,accepted_rows=prior_rows+1,limit=prior_rows+1)
+        consumption.update(schema='demiflow.terminal_consumption.v2',action_id=action,accepted_rows=prior_rows+1,limit=prior_rows+1)
         consumption['ranges'][0].update(work_id=key,start=prior_rows,end=prior_rows+1,total_rows=3,data_ref=asdict(ref))
         value=replace(old,action_id=action,work_id=key,
             participant_id=compute_participant_id(work.stage_id,work.partition_id,work_id=key),sinks={'sink':ref},
@@ -213,8 +227,7 @@ def test_native_terminal_preparation_and_cold_validation_use_the_same_actual_byt
             handoff_completions={key:value},chunk_frontiers={frontier.domain_id:frontier})
         if prior_rows:
             old_ref=write_rows([{'x':0}],action_id=action,sink_id='sink',work=work,store=store,bounds=bounds)
-            owner._last_image=NS(commit_id=identity('prior-ack'),cut=NS(cut_id=identity('prior-cut'),sequence=1),
-                contributions=(NS(work_id=key,sinks={'sink':old_ref}),),material_roots=(old_ref,))
+            owner._last_image=prior_image(key,old_ref,commit='prior-ack',cut='prior-cut')
         prefix,facts,starts,ends=drained.qualify_terminal(owner,cut,{key:value},consumption)
         root=_root(service,original_work,size=1<<20,suffix='terminal-prefix')
         root['cut_id']=cut.cut_id
@@ -240,10 +253,12 @@ def test_native_terminal_preparation_and_cold_validation_use_the_same_actual_byt
             # No surrogate verifier: wrong total extent is rejected by actual
             # 12 after 13 rechecks the original accepted/authorized range.
             changed=deepcopy(consumption);changed['ranges'][0]['total_rows']=4
-            from demiflow.execution.contracts.terminal_prefix import qualify_terminal_prefix
-            bad_prefix=qualify_terminal_prefix(changed,prior_ack=prefix['prior_ack'],
-                confirmed_work=prefix['confirmed_work'],bounds=bounds)
+            from demiflow.execution.contracts.terminal_prefix import qualify_terminal_prefix,terminal_member_proof
             bad_value=replace(value,terminal_stop_digest=terminal_satisfaction_digest(changed,bounds=bounds))
+            bad_members={key:terminal_member_proof(work,bad_value,kind='current',bounds=bounds,
+                terminal_binding={name:getattr(bad_value,name) for name in ('allocation_id','boot_id','assignment_epoch')})}
+            bad_prefix=qualify_terminal_prefix(changed,prior_ack=prefix['prior_ack'],
+                confirmed_work=prefix['confirmed_work'],member_proofs=bad_members,bounds=bounds)
             with pytest.raises(DataflowError,match='actual saved material'):
                 drained.validate(owner,replace(cold,terminal_prefix=bad_prefix),cut,{key:bad_value},store=store,confirmed=True)
         finally:

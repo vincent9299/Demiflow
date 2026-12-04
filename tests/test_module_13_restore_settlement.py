@@ -127,7 +127,8 @@ def test_index_accepts_original_source_carrier_after_verified_settlement():
     calls=[]
     def settled(fence,action,*,after,limit):
         calls.append((fence,action,after,limit));return (scope,),None
-    context=NS(ref=NS(run_id='run'),attempt=1,fence='fence',journal=NS(settled_artifact_scopes=settled),deadline=time.time()+60)
+    context=NS(ref=NS(run_id='run'),attempt=1,fence='fence',journal=NS(settled_artifact_scopes=settled),
+        deadline=time.time()+60,check_stop=lambda:None)
     owner,image,first,current=original(context.journal,context)
     scope=compute_chunk_allocation_scope_id('run','action',first.domain_id,0,0)
     stage=owner._physical.stages[0];split=first.source_cursors[0].split_id

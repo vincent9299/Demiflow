@@ -76,7 +76,7 @@ def validate(coordinator, output, cut, completions, *, store, confirmed=False):
     if type(output) is not DrainedDomainOutput or output.cut_id != cut.cut_id:
         _fail('Drained output differs from its original frozen cut')
     pending = getattr(coordinator, '_pending', {}).get(cut.cut_id)
-    if not confirmed and pending is not None and any(
+    if not confirmed and output.completion != 'terminal_satisfied' and pending is not None and any(
             (f.domain_id, f.output_custody['sink_id']) == (output.domain_id, output.sink_id)
             for f in pending.memory_retirements):
         from .memory_retirement import validate as validate_memory
@@ -102,10 +102,10 @@ def validate(coordinator, output, cut, completions, *, store, confirmed=False):
             _fail('Terminal output changed its exact accepted domain, sink or incremental range')
         facts, starts, ends = terminal_members(coordinator, cut, completions, prefix, confirmed=confirmed)
         if not confirmed:
-            from demiflow.execution.contracts.terminal_prefix import CONSUMPTION_SCHEMA
+            from demiflow.execution.contracts.terminal_prefix import CONSUMPTION_SCHEMA, CONSUMPTION_SCHEMA_V2
             raw = thaw_json(prefix)
             del raw['prior_ack'], raw['confirmed_work']
-            raw['schema'] = CONSUMPTION_SCHEMA
+            raw['schema'] = CONSUMPTION_SCHEMA_V2 if raw.pop('member_proofs', None) is not None else CONSUMPTION_SCHEMA
             expected, _, _, _ = qualify_terminal(coordinator, cut, completions, raw)
             if expected != prefix:
                 _fail('Terminal output changed its original previous ACK qualification')
@@ -161,7 +161,7 @@ def terminal_members(coordinator, cut, completions, prefix, *, confirmed=False):
     """Bind actual accepted output to the sealed take and original completed work."""
     from demiflow.execution.contracts.dataflow import ArtifactRef
     from demiflow.execution.contracts.terminal_prefix import (
-        validate_terminal_prefix_owner, validate_terminal_completion_stop, PREFIX_SCHEMA)
+        validate_terminal_prefix_owner, validate_terminal_completion_stop, PREFIX_SCHEMA, PREFIX_SCHEMA_V2)
     from demiflow.execution.contracts.terminal_prefix import freeze_terminal_prefix
     graph, bounds = coordinator._boundary_graph(), coordinator._physical.bounds
     prefix = freeze_terminal_prefix(prefix, bounds=bounds)
@@ -180,20 +180,21 @@ def terminal_members(coordinator, cut, completions, prefix, *, confirmed=False):
             or node.occurrence_id not in policy.occurrences):
         _fail('Terminal prefix differs from its original cut and domain')
     if confirmed:
-        if prefix['schema'] != PREFIX_SCHEMA:
+        if prefix['schema'] not in (PREFIX_SCHEMA, PREFIX_SCHEMA_V2):
             _fail('Confirmed terminal output lacks its original qualified prefix')
         prior = prefix['prior_ack']
         if prior is not None and prior['sequence'] >= cut.sequence:
             _fail('Terminal prefix invents a future or current ACK')
+    from .terminal_members import original_members
+    originals = original_members(coordinator, cut, completions, prefix, confirmed=confirmed)
     values, starts, ends, previous = [], {}, {}, None
     for item in prefix['ranges']:
-        value = completions.get(item['work_id'])
+        work, value, kind, _ = originals[item['work_id']]
         if (value is None or value.chunk is None or value.chunk.domain_id != policy.domain_id
                 or (value.chunk.split_ordinal, value.chunk.chunk_ordinal, value.chunk.last_in_split)
                    != (item['split_ordinal'], item['chunk_ordinal'], item['last_in_split'])
                 or value.sinks.get(prefix['sink_id']) != ArtifactRef(**item['data_ref'])):
             _fail('Terminal prefix lacks its exact original completed output')
-        work = cut.work_specs.get(value.work_id) or identity_work(value)
         stage = next((stage for stage in coordinator._physical.stages if stage.stage_id == work.stage_id), None)
         if stage is None or node.occurrence_id not in stage.occurrences or work.partition_id not in stage.partitions:
             _fail('Terminal range belongs to another original terminal work')
@@ -202,7 +203,7 @@ def terminal_members(coordinator, cut, completions, prefix, *, confirmed=False):
             _fail('Partial terminal prefix differs from the original unconsumed head')
         chunk = value.chunk
         if previous is None:
-            if (chunk.split_ordinal, chunk.chunk_ordinal) != frontier.released_position:
+            if kind == 'current' and (chunk.split_ordinal, chunk.chunk_ordinal) != frontier.released_position:
                 _fail('Terminal prefix skips the original unreleased source head')
         elif chunk.split_ordinal == previous.split_ordinal and chunk.start_cursor != previous.end_cursor:
             _fail('Terminal prefix changes its original consecutive source cursors')
@@ -219,18 +220,19 @@ def terminal_members(coordinator, cut, completions, prefix, *, confirmed=False):
                    or value.chunk is None and {cursor.split_id for cursor in value.sources} & set(policy.source_split_ids))
         if value.completion_reason == 'terminal_satisfied' and belongs:
             from .satisfaction import validate as validate_satisfaction
-            facts = getattr(value, 'work_satisfaction', None)
+            from .satisfaction import all_facts
+            facts = all_facts(value)
             validate_satisfaction(coordinator, value,
-                prefix=None if facts is not None and facts['kind'] == 'local_limit' else prefix)
+                prefix=None if facts and all(f['kind'] == 'local_limit' for f in facts) else prefix)
     return tuple(values), starts, ends
 
 
 def qualify_terminal(coordinator, cut, completions, consumption):
     from dataclasses import asdict
-    from demiflow.execution.contracts.terminal_prefix import qualify_terminal_prefix, CONSUMPTION_SCHEMA
+    from demiflow.execution.contracts.terminal_prefix import qualify_terminal_prefix, CONSUMPTION_SCHEMA, CONSUMPTION_SCHEMA_V2
     from demiflow.execution.contracts.terminal_prefix import freeze_terminal_prefix
     consumption = freeze_terminal_prefix(consumption, bounds=coordinator._physical.bounds)
-    if consumption['schema'] != CONSUMPTION_SCHEMA:
+    if consumption['schema'] not in (CONSUMPTION_SCHEMA, CONSUMPTION_SCHEMA_V2):
         _fail('New terminal preparation requires original consumption facts')
     facts, starts, ends = terminal_members(coordinator, cut, completions, consumption)
     previous = coordinator._last_image
@@ -239,8 +241,13 @@ def qualify_terminal(coordinator, cut, completions, consumption):
         _fail('Terminal prefix lacks its previous ACK material roots')
     prior = (None if previous is None else dict(commit_id=previous.commit_id,
         cut_id=previous.cut.cut_id, sequence=previous.cut.sequence))
+    from .terminal_members import original_members, member_proofs
+    originals = original_members(coordinator, cut, completions, consumption)
+    proofs = (member_proofs(originals, bounds=coordinator._physical.bounds)
+              if consumption['schema'] == CONSUMPTION_SCHEMA_V2 or any(v[2] == 'retired' for v in originals.values()) else None)
     return qualify_terminal_prefix(consumption, prior_ack=prior,
-        confirmed_work={key: asdict(ref) for key, ref in roots.items()}, bounds=coordinator._physical.bounds), facts, starts, ends
+        confirmed_work={key: asdict(ref) for key, ref in roots.items()}, bounds=coordinator._physical.bounds,
+        member_proofs=proofs), facts, starts, ends
 
 
 def validate_outputs(coordinator, cut, completions, outputs, *, store, confirmed=False):
@@ -259,14 +266,16 @@ def validate_outputs(coordinator, cut, completions, outputs, *, store, confirmed
         if value.completion_reason != 'terminal_satisfied':
             continue
         from .satisfaction import validate as validate_satisfaction
-        satisfaction = validate_satisfaction(coordinator, value)
-        if satisfaction is not None and satisfaction['kind'] == 'local_limit':
+        validate_satisfaction(coordinator, value)
+        from .satisfaction import all_facts
+        facts = all_facts(value)
+        if facts and all(f['kind'] == 'local_limit' for f in facts):
             continue  # Original work completion, never a whole-action take.
         from demiflow.execution.contracts.terminal_prefix import terminal_satisfaction_digest
         matches = [prefix for prefix in prefixes if (
-            satisfaction is not None and satisfaction['occurrence_id'] == prefix['terminal_id']
+            any(f['kind'] == 'action_take' and f['occurrence_id'] == prefix['terminal_id'] for f in facts)
             and (value.chunk is None or value.chunk.domain_id == prefix['domain_id'])) or (
-            satisfaction is None and value.terminal_stop_digest ==
+            not facts and value.terminal_stop_digest ==
             terminal_satisfaction_digest(prefix, bounds=coordinator._physical.bounds))]
         if len(matches) != 1:
             _fail('Early completion lacks its exact accepted terminal prefix')

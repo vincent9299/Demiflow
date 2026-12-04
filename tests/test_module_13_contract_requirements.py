@@ -131,7 +131,7 @@ def publication_fixture(monkeypatch, *, reused=False, damaged=False):
     def settle(sink, prepared, receipt, context):
         assert prepared is fact['prepared']['sinks'][sink.key]
         assert receipt is sink.receipt and context.commit_id == commit_id
-        assert set(fact['receipts']) == set(sinks)
+        assert sink.key in fact['receipts']
         assert fact['status'] == 'prepared'
         log.append(('settle', sink.key))
     monkeypatch.setattr(output, 'settle_publication_staging', settle, raising=False)
@@ -139,10 +139,10 @@ def publication_fixture(monkeypatch, *, reused=False, damaged=False):
 
 
 @pytest.mark.parametrize('reused', [False, True])
-def test_all_receipts_precede_public_settlement_and_commit(monkeypatch, reused):
+def test_each_original_atomic_settles_before_next_sink_and_final_commit(monkeypatch, reused):
     c, fact, sinks, log, _ = publication_fixture(monkeypatch, reused=reused)
     assert c._finish(fact, sinks, None)['status'] == 'acked'
-    assert log.index(('settle', 'first')) > log.index(('receipt', 'second'))
+    assert log.index(('receipt', 'first')) < log.index(('settle', 'first')) < log.index(('receipt', 'second'))
     assert log.index(('confirm', 'data_committed')) > log.index(('settle', 'second'))
     assert sum(x[0] == 'commit' for x in log) == (0 if reused else 2)
 
@@ -155,19 +155,21 @@ def test_settlement_failure_keeps_prepared_and_reuses_receipts_on_retry(monkeypa
     monkeypatch.setattr(output, 'settle_publication_staging', fail)
     with pytest.raises(OSError, match='settlement unavailable'):
         c._finish(fact, sinks, None)
-    assert fact['status'] == 'prepared' and set(fact['receipts']) == set(sinks)
+    assert fact['status'] == 'prepared' and set(fact['receipts']) == {'first'}
+    assert ('commit', 'second') not in log
     assert not any(x[0] == 'confirm' for x in log)
     monkeypatch.setattr(output, 'settle_publication_staging', settle)
     assert c._finish(fact, sinks, None)['status'] == 'acked'
     assert sum(x[0] == 'commit' for x in log) == 2
 
 
-def test_bad_receipt_never_settles_or_confirms(monkeypatch):
+def test_bad_receipt_never_settles_that_sink_or_confirms(monkeypatch):
     c, fact, sinks, log, _ = publication_fixture(monkeypatch, damaged=True)
     with pytest.raises(RecoveryContractError, match='another commit'):
         c._finish(fact, sinks, None)
     assert fact['status'] == 'prepared'
-    assert not any(x[0] in ('settle', 'confirm') for x in log)
+    assert ('settle', 'first') in log and ('settle', 'second') not in log
+    assert not any(x[0] == 'confirm' for x in log)
 
 
 @pytest.mark.parametrize('direct_verifier', [False, True], ids=['actual_run_port', 'actual_14_component'])

@@ -180,6 +180,9 @@ def project_candidate(coordinator, pending, *, store):
             _fail('saved capture differs from its original fixed boundary', 'FENCED')
         verified, digest = read_saved_boundary(value, work=work, graph=graph, physical=physical,
             store=store, bounds=bounds, completion=completed_value or cut.handoff_completions.get(work_id))
+        if completed_value is not None:
+            from .satisfaction import validate_boundary
+            validate_boundary(coordinator, completed_value, verified)
         if verified != local or digest != pending.boundary_digests[work_id]:
             _fail('original saved bytes or capture digest changed', 'FENCED')
         state = local['chunk_state']
@@ -536,6 +539,9 @@ def verify_confirmed_image(coordinator, image):
         boundary, digest = read_confirmed_chunk_boundary(value, image=image,
             graph=graph, physical=coordinator._physical,
             store=coordinator._store, bounds=bounds, completion=completed.get(value.work_id))
+        if value.work_id in completed:
+            from .satisfaction import validate_boundary
+            validate_boundary(coordinator, completed[value.work_id], boundary)
         boundaries[value.work_id], digests[value.work_id] = boundary, digest
     from .chunk_inheritance import read as read_handoff
     for key, ref in image.cut.handoff_completions.items():

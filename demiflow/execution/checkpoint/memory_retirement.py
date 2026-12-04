@@ -6,7 +6,7 @@ new completion, execution permission, source ACK or persistent retirement log.
 """
 from dataclasses import replace
 
-from demiflow.execution.contracts.dataflow import PartitionWork, thaw_json
+from demiflow.execution.contracts.dataflow import thaw_json
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
@@ -43,14 +43,32 @@ def _work(coordinator, fact, *, retained=()):
         manifest['partition_id'], fact.domain_id, fact.chunk.split_ordinal, fact.chunk.chunk_ordinal)
     if key != fact.terminal_work_id:
         _fail('custody changed its original terminal work')
-    work = PartitionWork('demiflow.partition_work.v1', key, stage.stage_id,
-        manifest['partition_id'], (), (fact.chunk.input_ref,), fact.chunk)
+    work = fact.terminal_work
+    if work is None or fact.terminal_completion is None or fact.terminal_binding is None:
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Retirement needs the actual original terminal work and completion')
+    completion = fact.terminal_completion
+    if (work.work_id != key or completion.work_id != key
+            or (completion.run_id, completion.action_id, completion.plan_id, completion.plan_revision) !=
+                (coordinator._action.context.ref.run_id, fact.action_id, fact.plan_id, fact.plan_revision)
+            or completion.attempt > coordinator._action.context.attempt
+            or any(getattr(completion, name) != value for name, value in fact.terminal_binding.items())):
+        _fail('terminal completion changed its original physical owner or sealed work')
     from demiflow.execution.contracts.chunk_work import validate_chunk_work
     validate_chunk_work(work, action_id=fact.action_id, plan_revision=fact.plan_revision,
         stages=coordinator._physical.stages, splits=coordinator._physical.splits,
         policies=coordinator._physical.chunk_policies, bounds=coordinator._physical.bounds)
     validate_work_manifest(manifest, action_id=fact.action_id, sink_id=fact.output_custody['sink_id'],
         expected_work=work, bounds=coordinator._physical.bounds)
+    from demiflow.execution.storage.reading import read_json_artifact
+    from demiflow.execution.outputs.manifests import MANIFEST_MEDIA
+    ref = completion.sinks.get(fact.output_custody['sink_id'])
+    if ref is None or ref.media_type != MANIFEST_MEDIA:
+        _fail('custody lacks its actual original completed manifest')
+    original = read_json_artifact(coordinator._store, ref,
+        max_bytes=available.max_control_bytes,
+        bounds=_workspace(coordinator, None, fact, retained, graph, manifest))
+    if original != manifest:
+        _fail('custody differs from its actual original completed manifest bytes')
     return work, manifest
 
 
@@ -207,8 +225,6 @@ def plans(coordinator, pending):
 
 def validate(coordinator, pending, output, *, store):
     """Compare 12's durable delta with the actual original custody manifests."""
-    from demiflow.execution.contracts.recovery_contract import document
-    from demiflow.execution.outputs.manifests import MANIFEST_MEDIA
     from demiflow.execution.outputs.drained_validation import verify
     from .drained import confirmed_work
     facts, starts, ends = _range(coordinator, pending, output.domain_id, output.sink_id)
@@ -221,17 +237,10 @@ def validate(coordinator, pending, output, *, store):
     for fact in facts:
         _workspace(coordinator, pending, facts, members, output)
         work, manifest = _work(coordinator, fact, retained=(facts, members, output))
-        # This is an unchanged copy of 12's original opaque manifest. Its
-        # format and material comparison remain in 12; no completion is minted.
-        from demiflow.execution.contracts.record_codec import admit_workspace
-        workspace = _workspace(coordinator, pending, facts, members, output, manifest)
-        from demiflow.execution.contracts.control_memory import owned_control_memory
-        admit_workspace(4 * owned_control_memory(manifest, maximum=workspace.max_resident_bytes) + 512, workspace)
-        raw = document(manifest, workspace.max_control_bytes)
-        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=MANIFEST_MEDIA)
+        ref = fact.terminal_completion.sinks[output.sink_id]
         coordinator._retain_pending_root(pending, ref, store=store)
         members.append((work, ref))
-        del raw, manifest
+        del manifest
     return verify(output, tuple(members), confirmed_work=confirmed_work(coordinator,
         {f.terminal_work_id for f in facts}, output.sink_id), store=store,
         bounds=_workspace(coordinator, pending, facts, members, output), action_id=coordinator._action.action_id)
@@ -328,7 +337,12 @@ def compact(coordinator, pending, projection):
     if not expected <= outputs.keys():
         _fail('candidate cannot omit retained unconfirmed output')
     for key in expected:
-        validate(coordinator, pending, outputs[key], store=pending.publication_store)
+        if outputs[key].completion == 'terminal_satisfied':
+            from .drained import validate as validate_drained
+            validate_drained(coordinator, outputs[key], projection.request, projection.completions,
+                             store=pending.publication_store)
+        else:
+            validate(coordinator, pending, outputs[key], store=pending.publication_store)
     retired = {(f.domain_id, *_position(f.chunk)): f.chunk for f in pending.memory_retirements}
     retained_projection = (projection.request, projection.contributions, projection.completions, projection.boundaries)
     boundaries, values = dict(projection.boundaries), []

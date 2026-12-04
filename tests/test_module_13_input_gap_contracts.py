@@ -59,11 +59,15 @@ def bare(physical, store):
     value = object.__new__(Coordinator)
     value._physical, value._store, value._last_image = physical, store, None
     value._pending = {}
+    # Explicit authenticated-ACK seam used by the projection component tests.
+    value._last_image_origin = ('run', 1, 'fence')
+    value.residency = None
     value._fence, value._closed, value._lock = 'fence', False, RLock()
     bindings = {}
     journal = NS(source_binding=lambda key: bindings.get(key),
         register_checkpoint_capture=lambda fence, **kw: bindings.setdefault(kw['capture_key'], deepcopy(kw['binding'])))
-    value._action = NS(action_id='action', context=NS(ref=NS(run_id='run'), attempt=1, fence='fence', journal=journal, deadline=time.time()+60))
+    value._action = NS(action_id='action', context=NS(ref=NS(run_id='run'), attempt=1, fence='fence',
+        journal=journal, deadline=time.time()+60, check_stop=lambda:None))
     return value, bindings
 
 
@@ -97,7 +101,7 @@ def test_whole_fixed_finite_input_and_remaining_boundary_are_verified(tmp_path):
             owner._validate_whole_input_boundary(work, dict(boundary, work_id='f' * 64))
 
 
-def gap_fixture(monkeypatch):
+def gap_fixture(monkeypatch, *, producer_rows=2):
     bounds, store, graph, physical, cut, works, boundaries = fixture()
     original=store
     store=FakeStore()
@@ -106,6 +110,21 @@ def gap_fixture(monkeypatch):
     pending = _PendingCut(cut)
     pending.storage_key = contract.checkpoint_storage_key('action', cut.cut_id)
     owner._pending = {cut.cut_id: pending}
+    if producer_rows != 2:
+        assert producer_rows == 3
+        for boundary in boundaries.values():
+            for entry in (*boundary['inputs'], *boundary['gaps']):
+                for block in entry['coverage'].get('blocks', ()):
+                    block.update(row_count=3,last_route_sequence=3)
+            for output in boundary['outputs']:
+                if output['blocks']:
+                    output.update(end_output=3,rows=3)
+                    for item in output['blocks']:
+                        item['block'].update(row_count=3,last_route_sequence=3,rows=[[0,3]])
+                output['output_id'] = contract.checkpoint_output_id(output,work_id=boundary['work_id'],bounds=bounds)
+        receiver = boundaries[works['c'].work_id]
+        receiver['gaps'][0]['downstream_boundary'] = contract.local_boundary_digest(**{key:receiver[key]
+            for key in ('cut_id','work_id','plan_revision','inputs','outputs','pending_inputs')},state_digests={},bounds=bounds)
     fixed = evidence(boundaries, cut, graph, bounds)
     consumer = works['c']; event = fixed[consumer.work_id]
     boundary = boundaries[consumer.work_id]

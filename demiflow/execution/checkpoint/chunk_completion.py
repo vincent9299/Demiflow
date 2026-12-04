@@ -8,7 +8,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 def is_source_completion(value):
     """Recognize the explicit carrier, without granting original-work authority."""
     from demiflow.execution.contracts.dataflow import WorkCompletion
-    return (type(value) is WorkCompletion and value.schema == 'demiflow.work_completion.v3'
+    return (type(value) is WorkCompletion and value.schema in ('demiflow.work_completion.v3', 'demiflow.work_completion.v4')
             and value.chunk is None and value.boundary_ref is not None
             and value.boundary_ref.media_type == 'application/vnd.demiflow.completed_source_boundary.v1')
 
@@ -27,7 +27,7 @@ def matches_completion_lane(value, contribution):
     if is_source_completion(value):
         return (contribution.schema == 'demiflow.dataflow_cut_contribution.v6'
                 and contribution.chunk is None and contribution.local_boundary_ref is not None)
-    full_whole = value.schema in ('demiflow.work_completion.v2', 'demiflow.work_completion.v3') and value.chunk is None
+    full_whole = value.schema in ('demiflow.work_completion.v2', 'demiflow.work_completion.v3', 'demiflow.work_completion.v4') and value.chunk is None
     return full_whole == (contribution.schema == 'demiflow.dataflow_cut_contribution.v7')
 
 

@@ -187,7 +187,6 @@ class CommitCoordinator:
             self.artifacts.read(reference)
         # Even confirmed receipts are inspected, so corruption cannot turn into
         # a silently skipped source prefix.
-        verified_receipts = {}
         for sink_id, sink in sinks.items():
             self.run.check_stop()
             guard = getattr(self.journal, 'publication_guard', self.journal.execution_guard)
@@ -228,19 +227,19 @@ class CommitCoordinator:
                         from demiflow.execution.contracts.recovery_contract import UnresolvedCommit
                         raise UnresolvedCommit('Sink publication returned without matching inspect evidence')
                 receipt = validate_receipt(receipt, context, sink_id)
-                verified_receipts[sink_id] = receipt
                 if publication_db is None:
                     with self.journal.execution_guard(self.run.fence) as db:
                         self.journal.publish_receipt(db, context.commit_id, sink_id, receipt)
                 else:
                     self.journal.publish_receipt(publication_db, context.commit_id, sink_id, receipt)
-            fault_point("after_sink_receipt", context.commit_id)
-        # Every publication call has returned; only its removed private staging
-        # registrations are eligible. Durable receipts and prepared data stay.
-        from demiflow.execution.outputs.sinks import settle_publication_staging
-        for sink_id, sink in sinks.items():
-            settle_publication_staging(sink, prepared['sinks'][sink_id],
-                                       verified_receipts[sink_id], context)
+                fault_point("after_sink_receipt", context.commit_id)
+                # The original publication lease covers the entire atomic
+                # temporary lifetime. An unsettled prior sink must prevent
+                # the next sink from creating another atomic temporary.
+                # On retry its recorded receipt is inspected and this same
+                # settlement is resumed, without repeating publication.
+                from demiflow.execution.outputs.sinks import settle_publication_staging
+                settle_publication_staging(sink, prepared['sinks'][sink_id], receipt, context)
         self.journal.confirm_commit(self.run.fence, context.commit_id,
             expected="prepared", status="data_committed")
         fault_point("after_data_committed", context.commit_id)

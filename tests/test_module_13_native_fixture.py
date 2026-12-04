@@ -49,7 +49,14 @@ def _bound_worker(tmp_path, *, partitions=('partition-1',), configure=None, occu
         work = PartitionWork('demiflow.partition_work.v1', compute_whole_work_id(action, 0, stage, partition),
                              stage, partition, (), ())
         service.register_worker(lease, (occurrence,), work=work, assignment_epoch=3)
-        client = WorkerJournalClient(transport=_Loopback(root, service), lease=lease, bounds=root._bounds, action_id=action)
+        from demiflow.execution.contracts.dataflow import WorkerAssignment, SealedExecution
+        from test_runtime_v3_c import make
+        stage_spec = make('StageSpec', stage_id=stage, occurrences=(identity(occurrence),), partitions=partitions)
+        assignment = WorkerAssignment('demiflow.dataflow_assignment.v3', run.ref.run_id, action,
+            run.attempt, run.fence, identity('fixture-plan'), 0, lease,
+            SealedExecution(grant, grant, (), grant, grant, (), grant), (stage_spec,), (), (), (), (), root._bounds)
+        client = WorkerJournalClient(transport=_Loopback(root, service), lease=lease, bounds=root._bounds,
+                                     action_id=action, assignment=assignment)
         client._grant_doc = {'run_id': run.ref.run_id, 'attempt': run.attempt, 'fence': run.fence,
                              'scope_id': 'scope-1', 'controller_epoch': run.attempt}
         view = client.bind_work(work, assignment_epoch=3)
