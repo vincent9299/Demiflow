@@ -928,11 +928,22 @@ class _EndpointBase:
         # durable frontier. ACK/receipt/lease traffic does not admit work and
         # must not repeatedly invalidate an otherwise current idle report.
         kind = command.get('kind')
-        if kind in ('data', 'finite_input', 'edge_eoi', 'input_drained'):
+        if kind == 'data':
             binding = getattr(self, '_work_binding', None)
             for key, capture in getattr(self, '_checkpoint_captures', {}).items():
-                if ((capture.work_id, capture.assignment_epoch) == binding
-                        and not self._capture_confirmations[key]['installed']):
+                # Selected material must be installed before its delivery.
+                # A business capture fixes its actual safe point on 09's
+                # original lock; ordinary traffic before that point remains
+                # in its processed/pending frontier and must keep progressing.
+                if (capture.role != 'material_only'
+                        or (capture.work_id, capture.assignment_epoch) != binding
+                        or self._capture_confirmations[key]['installed']):
+                    continue
+                gap = capture.gap_binding
+                if (all(command.get(name) == gap[name] for name in
+                        ('edge_id', 'producer_partition', 'target_partition', 'route_epoch'))
+                        and any(block['delivery_id'] == command.get('delivery_id')
+                                for block in gap['start_range']['blocks'])):
                     raise DataflowError('CAPACITY_PENDING', 'Input waits for its original capture installation', retryable=True)
         if getattr(self, '_stopping', False) and kind in (
                 'assign_work', 'data', 'finite_input', 'edge_eoi', 'input_drained',

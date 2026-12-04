@@ -19,13 +19,17 @@ def original_grant(endpoint, assignment, grant, raw):
             account = getattr(endpoint, '_control_residency', None)
             if account is None:
                 raise DataflowError('UNKNOWN_EFFECT', 'Physical binding lacks its original control account')
-            # Original grant, binding and the bounded neutral codec can coexist.
-            # Retain this admitted peak until actual retirement, including an
-            # unknown startup; no work release returns physical metadata credit.
-            held = account.acquire((1 << 20) + 64 * len(raw), lane='control')
+            # Admit the actual original grant and fixed binding shell now.
+            # The observed resource vector is unknown until K1; its exact
+            # neutral-format peak grows this same hold before any frozen copy.
+            from ..contracts.control_memory import owned_control_memory
+            size = 65536 + len(raw) + 4 * owned_control_memory(grant,
+                maximum=assignment.bounds.max_resident_bytes)
+            held = account.acquire(size, lane='control')
             if held is None:
                 raise DataflowError('CAPACITY_PENDING', 'Physical binding awaits original control credit', retryable=True)
             endpoint._binding_hold = held
+            endpoint._binding_grant_bytes = size
     previous = endpoint._original_grant
     if previous is not None and grant != previous:
         raise DataflowError('FENCED', 'Original resource grant changed after staging')
@@ -46,7 +50,7 @@ def bind_observation(endpoint, assignment, original, profile):
     grant = getattr(endpoint, '_original_grant', None)
     if grant is None or 'composition_id' not in grant:
         return  # Historical metadata is not promoted to an actual binding.
-    from ..contracts.physical_composition import validate_assignment_physical_binding
+    from ..contracts.physical_composition import validate_assignment_physical_binding, physical_binding_format_bound
     observed = original['observation']
     actual = observed['effective_resources']
     required = profile['requests']
@@ -66,11 +70,18 @@ def bind_observation(endpoint, assignment, original, profile):
         observation_revision=observed['observation_revision'], composition_id=grant['composition_id'],
         effective_resources=actual)
     held = endpoint._binding_hold
+    fee = physical_binding_format_bound(value, bounds=assignment.bounds)
+    from ..contracts.control_memory import owned_control_memory
+    previous = getattr(endpoint, '_physical_binding', None)
+    old_bytes = (0 if previous is None else owned_control_memory(previous,
+        maximum=assignment.bounds.max_resident_bytes))
+    required_bytes = endpoint._binding_grant_bytes + old_bytes + fee['peak_bytes']
+    if required_bytes > held.size and not held.grow(required_bytes - held.size):
+        raise DataflowError('CAPACITY_PENDING', 'Actual binding awaits original control credit', retryable=True)
     # 16 proves its full copy/codec peak before constructing the frozen value.
     # The validation ceiling is the actual held account, not global Bounds.
     admitted = replace(assignment.bounds, max_resident_bytes=min(assignment.bounds.max_resident_bytes, held.size))
     value = validate_assignment_physical_binding(value, assignment=assignment, bounds=admitted)
-    previous = getattr(endpoint, '_physical_binding', None)
     if previous is not None:
         # A fresh observation can advance while the same original admission is
         # retried. Preserve the original fact and its revision for equal replay.

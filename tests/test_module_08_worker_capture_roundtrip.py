@@ -72,6 +72,12 @@ def test_original_endpoint_waits_for_real_material_installation_and_retains_rele
                 endpoint.request_capture(f.wire)
             pending = endpoint._capture_confirmations[f.command.capture_id]
             assert not pending['installed'] and executor._checkpoint_handle is None
+            with pytest.raises(DataflowError, match='Input waits'):
+                endpoint._activity_command(dict(f.value, kind='data'))
+            # Only the selected original delivery needs that material saver.
+            # ACK/EOI and unrelated deliveries keep the original owner moving.
+            assert endpoint._activity_command(dict(f.value, kind='edge_eoi'))['kind']=='edge_eoi'
+            assert endpoint._activity_command(dict(f.value, kind='data', delivery_id='e'*64))['kind']=='data'
             deadline = pending['deadline']
         endpoint.request_capture(f.wire)
         key = f.command.capture_id

@@ -136,3 +136,22 @@ def test_real_small_run_recovery_uses_its_original_account(tmp_path):
         assert run._driver_control_budget.available()<4<<20
         assert not any(run._driver_control_budget.usage().values())
 
+
+
+def test_actual_binding_growth_refusal_keeps_original_grant_and_retries():
+    from demiflow.execution.hosts.physical_binding import original_grant,bind_observation,retire_binding
+    e,a,g,raw,o=binding_case()
+    original_grant(e,a,g,raw)
+    held=e._binding_hold
+    budget=held._budget
+    original_size=held.size
+    occupied=budget.acquire(('other-owner',),budget.capacities['control']-original_size)
+    with pytest.raises(DataflowError,match='Actual binding awaits'):
+        bind_observation(e,a,o,g['resource_profile'])
+    assert e._physical_binding is None and e._original_grant is g
+    assert e._binding_hold is held and held.size==original_size and not held.released
+    occupied.release()
+    bind_observation(e,a,o,g['resource_profile'])
+    assert held.size>original_size and e._physical_binding is not None
+    retire_binding(e)
+    assert held.released and not budget.usage()['control']
