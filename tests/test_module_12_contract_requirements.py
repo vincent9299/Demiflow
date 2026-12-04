@@ -230,18 +230,25 @@ def test_settlement_releases_only_removed_staging_of_the_same_publication(tmp_pa
     context, artifact, lance_sink, receipt = _settle_fixture(tmp_path, run)
     settle_publication_staging(artifact, {'ref': {}}, receipt('take'), context)
     assert run.released == ['commit-1.json.staging']
-    # A staging file that still exists is not a silent success: the ledger's own
-    # retryable error is raised, nothing is released, and the same call is repeated.
+    # A leftover staging file is really cleaned. While its removal fails nothing is
+    # settled and the same call is repeated; once it is gone the ledger releases it.
+    from pathlib import Path
     from demiflow.execution.contracts.recovery_contract import RecoveryContractError
     marker = lance_sink._marker(context)
     marker.parent.mkdir(parents=True)
     staging = marker.with_name(marker.name + '.staging')
     staging.write_bytes(b'x')
-    for _ in range(2):
-        with pytest.raises(RecoveryContractError, match='not removed'):
-            settle_publication_staging(lance_sink, {'path': 'p'}, receipt('lance'), context)
+    unlink = Path.unlink
+    with pytest.MonkeyPatch.context() as blocked:
+        blocked.setattr(Path, 'unlink', lambda path, *a, **k: (_ for _ in ()).throw(
+            OSError('original publication staging still owned')) if path == staging else unlink(path, *a, **k))
+        for _ in range(2):
+            with pytest.raises(OSError, match='still owned'):
+                settle_publication_staging(lance_sink, {'path': 'p'}, receipt('lance'), context)
     assert run.released == ['commit-1.json.staging'] and staging.exists()
-    staging.unlink()
+    settle_publication_staging(lance_sink, {'path': 'p'}, receipt('lance'), context)
+    assert run.released[-1] == 'commit-1.receipt.json.staging' and not staging.exists()
+    del run.released[-1]
     target = tmp_path / 'elsewhere'
     target.write_bytes(b'y')
     staging.symlink_to(target)

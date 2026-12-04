@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import os
 from collections.abc import Mapping
 from demiflow.data.datasink import Datasink, WriteContext
 from demiflow.execution.contracts.dataflow import ArtifactRef, DriverServices, KernelSpec
@@ -160,12 +161,12 @@ def settle_publication_staging(sink, prepared, receipt, context) -> None:
     """Settle this sink's own removed atomic staging after a confirmed publication.
 
     The same original prepared descriptor, receipt and context are checked
-    first. Then every managed staging registration of this publication is
-    settled through the original run ledger, which releases only a file that
-    really no longer exists. Returning means every such responsibility has
-    ended. A staging file that still exists, a symlink, or a release that does
-    not confirm raises the ledger's original retryable error: the prepared
-    descriptor and receipt are untouched and the same call is repeated. Nothing
+    first. Then every managed atomic temporary of this publication is really
+    cleaned: a leftover staging file is removed and its registration released
+    through the original run ledger. Returning means every such responsibility
+    has ended. A removal that fails, a symlink, or a release that does not
+    confirm raises the original error: the prepared descriptor and receipt are
+    untouched and the same call is repeated. Nothing
     is published or aborted, and no durable receipt or material is removed. A
     sink without managed temporaries is a no-op. Composite and owned targets
     are resolved here.
@@ -184,9 +185,21 @@ def settle_publication_staging(sink, prepared, receipt, context) -> None:
         run = getattr(participant, 'run', None)
         if run is None:
             run = participant._action.context
-        # The original ledger decides: it releases only a staging file that is
-        # really gone, and raises its own retryable error for one that still
-        # exists, is a symlink or cannot be settled. Nothing is skipped here.
+        if any(part.is_symlink() for part in (staging, *staging.parents)):
+            # Never followed or removed: this is not the file this sink wrote.
+            raise RecoveryContractError('Publication staging path contains a symlink')
+        if staging.exists():
+            # The receipt is confirmed, so this is only the leftover atomic
+            # temporary of this same publication. Its removal is the real
+            # cleanup; a removal that fails propagates and nothing is settled.
+            staging.unlink()
+            descriptor = os.open(staging.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        # The original ledger releases only a file that is really gone and
+        # raises its own retryable error otherwise. Nothing is skipped here.
         run.release_temporaries([staging])
 
 
