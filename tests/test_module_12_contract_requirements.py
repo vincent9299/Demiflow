@@ -505,11 +505,16 @@ def test_terminal_native_admission_reads_backing_through_the_public_projection()
 
 
 # -- M06-Q02-G-3 -------------------------------------------------------------------------------
-# Needs module 14's bind_engine_owned_content (and its 15/08 dependencies), absent from this tree.
+# Test-only contract stand-in at module 14's public ``bind_engine_owned_content(run, artifact_store,
+# *, action_id, resource, content_store, object_ref, fact, bounds)``. Expectation (second ruling
+# #direct-fixes, M06-Q02-G-3): one call per staged body with the original sealed action, namespace,
+# provider, ObjectRef, staging fact and bounds; it returns the typed run-owned ``ExternalContent``;
+# an unconfirmed registration raises. This is not real joint verification; the real chain is
+# test_real_chain_staged_object_is_registered_projected_published_and_reclaimed_last.
 
 def test_staged_material_is_bound_as_engine_owned_content_with_the_original_bounds(monkeypatch, tmp_path):
     import inspect
-    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.contracts.dataflow import DomainProof, ExternalContent
     from demiflow.execution.outputs import object_sink
     from demiflow.execution.storage import owned_content
     assert list(inspect.signature(object_sink.ObjectSink.stage_material).parameters) == ['self', 'raw', 'store', 'bounds']
@@ -517,7 +522,8 @@ def test_staged_material_is_bound_as_engine_owned_content_with_the_original_boun
     assert parameters['bounds'].default is inspect.Parameter.empty and parameters['bounds'].kind.name == 'KEYWORD_ONLY'
     calls = []
     digest = 'c' * 64
-    material = ArtifactRef(digest, 3, 'store', 'objects/' + digest, 'application/octet-stream')
+    material = ExternalContent('external_content', 'run_owned_sha256_v1', 'r',
+        {'uri': 'file:///x', 'sha256': digest}, 3, DomainProof('host', 'r', 'a' * 64, 'b' * 64, True), 'engine_owned')
 
     def bind(run, artifact_store, **options):
         calls.append((run, artifact_store, options))
@@ -539,7 +545,8 @@ def test_staged_material_is_bound_as_engine_owned_content_with_the_original_boun
     reply = sink.stage_material(b'abc', store='artifact-store', bounds=bounds)
     # The reply keeps its shape; the material is the typed reference 16 encodes.
     assert set(reply) == {'value', 'material_ref'} and reply['value'] == {'uri': 'file:///x', 'sha256': digest}
-    assert reply['material_ref']['digest'] == digest
+    assert (reply['material_ref']['provider'], reply['material_ref']['retention']) == ('run_owned_sha256_v1', 'engine_owned')
+    assert reply['material_ref']['object_ref']['sha256'] == digest and reply['material_ref']['size_bytes'] == 3
     (run, artifact_store, options), = calls
     assert (run, artifact_store) == ('run', 'artifact-store')
     assert options == dict(action_id='action', resource=sink.resource, content_store='content-store',
@@ -818,6 +825,89 @@ def test_a_cut_takes_only_its_own_range_and_later_accepted_output_does_not_block
 
 
 
+
+# -- M06-Q02-G-3/G-5 real chain (second ruling #direct-fixes) -----------------------------------
+# Real sealed action, module 14's real registration and projection, real commit and real last
+# holder release. Needs module 14's code and its sealed-action fixture; where this tree does not
+# carry them the test is recorded as not executed (the stand-in tests above do not replace it).
+
+def test_real_chain_staged_object_is_registered_projected_published_and_reclaimed_last(tmp_path):
+    fixture = pytest.importorskip('test_module_14_runtime_fixture')
+    from demiflow.execution.storage import owned_content
+    if not hasattr(owned_content, 'engine_owned_material_facts'):
+        pytest.skip('needs module 14 engine-owned content')
+    import lance
+    import pyarrow as pa
+    from demiflow import data
+    from demiflow.execution.checkpoint.commit import CommitCoordinator
+    from demiflow.execution.contracts.dataflow import ExternalContent
+    from demiflow.execution.contracts.dataflow_codec import decode_record_material_reference
+    from demiflow.execution.contracts.record_codec import encode_frame
+    from demiflow.execution.contracts.recovery_contract import SourcePosition
+    from demiflow.execution.outputs.block_sink import BlockSink
+    from demiflow.execution.outputs.lance_sink import LanceSink
+    from demiflow.execution.outputs.object_sink import (
+        ObjectRowsSink, object_rows_for_write_scope, write_scope_deadline)
+    from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA
+    from demiflow.lance.model import LanceWriteSpec
+    from test_write_object_commit import child
+
+    with fixture.prepared(tmp_path, data.range(1), options={'max_active_workers': 1}) as execution:
+        parent, store, bounds = execution._action, execution._store, execution._bounds
+        run = parent.context
+        owner = ObjectRowsSink(parent, rows_sink=BlockSink(parent), object_specs={str(tmp_path / 'assets'): 4096})
+        parent.object_sinks = owner.object_sinks
+
+        def staged(raw):
+            # G-3: the business body is staged and registered through 14's real engine-owned binding.
+            reply = owner.objects.stage_material(raw, store=store, bounds=bounds)
+            typed = decode_record_material_reference(reply['material_ref'])
+            assert type(typed) is ExternalContent
+            assert (typed.provider, typed.retention, typed.size_bytes) == ('run_owned_sha256_v1', 'engine_owned', len(raw))
+            frame = encode_frame(fixture.record({'object': reply['value']}, bounds, materials=(typed,)), bounds)
+            root = store.put(iter((frame,)), max_bytes=len(frame), media_type=MATERIAL_RECORDS_MEDIA)
+            sha = reply['value']['sha256']
+            return reply['value'], root, owner.objects.root / sha[:2] / sha
+        written, written_root, written_body = staged(b'object of the written row')
+        unwritten, unwritten_root, unwritten_body = staged(b'object no write published')
+
+        # G-5: the write scope hands over only its own typed root; 14 projects the registered fact.
+        scope = child(parent)
+        target = LanceWriteSpec(str(tmp_path / 'out.lance'), mode='create')
+        sink = object_rows_for_write_scope(parent, scope, LanceSink(scope, target), material_roots=(written_root,),
+                                           bounds=bounds, deadline=write_scope_deadline(run, bounds))
+        block = pa.Table.from_pylist([{'id': 0, 'object': written}])
+        fact = CommitCoordinator(scope).commit(1, outputs={'lance': (sink, iter((block,)))},
+                                               position=SourcePosition('input', 1))
+        prepared = fact['prepared']['sinks']['lance']
+        # Published: exactly the object of this scope's root, protected by this commit; not the other.
+        assert [item['sha256'] for item in prepared['objects']['objects']] == [written['sha256']]
+        assert fact['status'] == 'acked' and lance.dataset(target.uri).count_rows() == 1
+        with run.journal._connection() as db:
+            registered = db.execute('SELECT protected,reference_commit_id FROM runtime_artifacts WHERE path=?',
+                                    (prepared['objects']['objects'][0]['path'],)).fetchone()
+        assert registered == (1, fact['commit_id'])
+        # Two real holders of each typed root outlive the run.
+        first, last = (parent.action_id + '-' + letter * 32 for letter in ('a', 'b'))
+        for root in (written_root, unwritten_root):
+            for holder in (first, last):
+                assert store.retain_closure(root, owner=holder).present is True
+        journal = run.journal
+
+    # Last-copy reclamation after the run exited: only the last real holder ends a body.
+    charged = journal.storage_usage()
+    store.release_materialized_closure(unwritten_root, owner=first)
+    assert unwritten_body.exists() and journal.storage_usage() == charged
+    store.release_materialized_closure(unwritten_root, owner=last)
+    assert not unwritten_body.exists()
+    assert journal.storage_usage() == charged - len(b'object no write published')
+    # The object a confirmed write published stays readable for that publication.
+    store.release_materialized_closure(written_root, owner=first)
+    store.release_materialized_closure(written_root, owner=last)
+    assert written_body.read_bytes() == b'object of the written row'
+    assert lance.dataset(target.uri).to_table().to_pylist()[0]['object']['sha256'] == written['sha256']
+
+
 # -- M03-X05-memory-retirement x M13-DEPENDENCY-TERMINAL-PREFIX (second ruling #retired-prefix) --
 # 16's terminal prefix v2 with one original member proof per range. Runs against 16's real
 # contract module; recorded as not executed where this tree does not carry that version.
@@ -1074,3 +1164,85 @@ def test_reading_a_source_leaf_returns_the_original_records_not_terminal_identit
     with pytest.raises(DataflowError) as error:
         PublishedArrowRows(ref, rows=2, first=None, schema_ref=f.schema_ref, schemas=schemas)
     assert error.value.code == 'CORRUPT_ARTIFACT'
+
+
+def test_real_chain_source_leaf_accepted_by_09_and_14_is_read_back_with_05_identities(tmp_path):
+    """Real 05 cold Lance batch, 09's own acceptance, 14's retained and saved blocks, 12's reader.
+
+    Needs the real 05, 09, 14 and 16 code and their fixtures together; where this tree does not
+    carry them the test is recorded as not executed.
+    """
+    handoff = pytest.importorskip('test_module_09_native_source_handoff')
+    followthrough = pytest.importorskip('test_module_05_native_followthrough')
+    from dataclasses import asdict
+    from types import SimpleNamespace as NS
+    from demiflow.execution.contracts.record_codec import decode_document
+    from demiflow.execution.outputs.manifests import build_work_manifest
+    from demiflow.execution.outputs.replay import PublishedRecordReader
+    from demiflow.execution.sources.snapshots import open_source_reader
+    from demiflow.execution.storage.segments import RecordBlocks
+    from demiflow.execution.worker.arrow_output import native_source_records
+    from demiflow.execution.worker.native_sources import _accept_source_leaf
+    snapshot, split, services = handoff._lance(tmp_path, rows=3, batch_size=3)
+    openings = []
+
+    def read():
+        return open_source_reader(snapshot, split, cursor=None, services=services, register_opening=openings.append)
+    ordinary = read()
+    expected = followthrough.collect(ordinary)
+    ordinary.close()
+    reader = read()
+    blocks = RecordBlocks(services.store, services.bounds, 'p', check_stop=None)
+    published = None
+    try:
+        assert reader.supports_native_batches()
+        reader.next_arrow_batch(2, services.bounds.max_batch_bytes)
+        pending = reader.pending_native
+        values = pending.rows.to_pylist()              # the business rows of the source batch itself
+        records = native_source_records(pending, bounds=services.bounds, admit=lambda _: None)
+        runner = handoff.runner_for(reader, services, split)
+        runner._terminal_spec = NS(kind='take_all', configuration={'arguments': {'max_rows': 3}})
+        runner._terminal_rows = runner._terminal_bytes = 0
+        runner._terminal_schema_ref = None
+        runner._metrics = {split.source_id: {'rows_output': 0}, 'terminal': {'rows_output': 0, 'rows_input': 0}}
+        runner._dirty_metrics, runner._track_input_progress, runner._limit = set(), False, None
+        runner._set_terminal_columns = lambda value, **kw: None
+        runner._note_input = lambda *a: None
+        runner._terminal_blocks = blocks
+        runner._publish = lambda record: None
+        owner = NS(reader=reader, record=None, reservation=None, empty=False)
+        # 09's real acceptance: 12 labels the batch, 14 retains it, then the source rows are acknowledged.
+        assert list(_accept_source_leaf(runner, owner, pending, records, source=split.source_id,
+                                        terminal='terminal', remaining=[])) == [1, 1]
+        # 14 saves the retained leaf; 12 reads the saved output back.
+        key, = blocks.prepare_blocks()
+        tag, sealed, rows, size = blocks.seal_block(key)
+        assert rows == 2
+        work = runner._work_binding[0]
+        manifest = build_work_manifest(action_id='action-1', sink_id='sink', work=work,
+            partitions=[dict(partition_id='p', rows=rows, bytes=size, data_ref=asdict(sealed), block_partition=tag)],
+            columns=list(pending.rows.schema.names), schema_ref=runner._terminal_schema_ref,
+            non_mapping_values=False, bounds=services.bounds)
+        published = PublishedRecordReader({'manifest': manifest}, store=services.store, bounds=services.bounds)
+        got = []
+        while True:
+            try:
+                item = published.peek(check_workspace=lambda size: None)
+            except StopIteration:
+                break
+            raw, record_id, sequence, _ = item                 # the encoded original Record of an Arrow leaf
+            record = decode_document(raw, record_id=record_id, sequence=sequence, bounds=services.bounds)
+            got.append(record)
+            published.pop()
+        lineage = lambda record: (record.record_id, record.sequence, dict(record.source_position),
+                                  record.schema_ref, tuple(record.material_refs))
+        # The very Records 05's ordinary path produces: identity, sequence, position, schema, materials, value.
+        assert [lineage(record) for record in got] == [lineage(record) for record in expected[:2]]
+        assert [dict(record.inline) for record in got] == values
+    finally:
+        if published is not None:
+            published.close()
+        blocks.close()
+        reader.close()
+        for opening in reversed(openings):
+            opening.close()
