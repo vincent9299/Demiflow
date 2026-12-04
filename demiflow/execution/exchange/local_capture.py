@@ -33,7 +33,7 @@ def persist_completion_boundary(*, work, inputs, outputs, pending_inputs, gaps,
     return _put_verified(store, raw, media_type=COMPLETED_BOUNDARY_MEDIA)
 
 
-def persist_completed_source_boundary(*, work, domain_id, source_cursor, store, bounds):
+def persist_completed_source_boundary(*, work, domain_id, source_cursor, store, bounds, satisfaction_ids=()):
     """Save actual independent source EOF, without claiming ordinary output.
 
     09 supplies its original sealed domain and persisted cursor. The original
@@ -44,6 +44,7 @@ def persist_completed_source_boundary(*, work, domain_id, source_cursor, store, 
     from demiflow.execution.contracts.checkpoint import cursor_json
     from demiflow.execution.contracts.local_boundary import (
         COMPLETED_SOURCE_BOUNDARY_SCHEMA, COMPLETED_SOURCE_BOUNDARY_MEDIA,
+        COMPLETED_SOURCE_BOUNDARY_SCHEMA_V2, COMPLETED_SOURCE_BOUNDARY_MEDIA_V2,
         decode_completed_source_boundary)
     from demiflow.execution.contracts.recovery_contract import document
     from .dataflow_channels import _put_verified
@@ -51,10 +52,13 @@ def persist_completed_source_boundary(*, work, domain_id, source_cursor, store, 
             or type(source_cursor) is not SourceCursor
             or work.source_split_ids != (source_cursor.split_id,)):
         raise DataflowError('FENCED', 'Source EOF differs from its original independent work')
-    value = decode_completed_source_boundary(dict(schema=COMPLETED_SOURCE_BOUNDARY_SCHEMA,
-        work_id=work.work_id, domain_id=domain_id, source_cursor=cursor_json(source_cursor)), bounds=bounds)
+    stopped = bool(satisfaction_ids)
+    value = decode_completed_source_boundary(dict(
+        schema=COMPLETED_SOURCE_BOUNDARY_SCHEMA_V2 if stopped else COMPLETED_SOURCE_BOUNDARY_SCHEMA,
+        work_id=work.work_id, domain_id=domain_id, source_cursor=cursor_json(source_cursor),
+        **(dict(completion_reason='terminal_satisfied', satisfaction_ids=list(satisfaction_ids)) if stopped else {})), bounds=bounds)
     raw = document(thaw_json(value), min(bounds.max_state_bytes, bounds.max_control_bytes))
-    return _put_verified(store, raw, media_type=COMPLETED_SOURCE_BOUNDARY_MEDIA)
+    return _put_verified(store, raw, media_type=COMPLETED_SOURCE_BOUNDARY_MEDIA_V2 if stopped else COMPLETED_SOURCE_BOUNDARY_MEDIA)
 
 
 def _completed_source_boundary_facts(completion, *, work, physical, store, bounds):
@@ -67,10 +71,11 @@ def _completed_source_boundary_facts(completion, *, work, physical, store, bound
     from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
     from demiflow.execution.contracts.checkpoint import cursor_json
     from demiflow.execution.contracts.local_boundary import (
-        COMPLETED_SOURCE_BOUNDARY_MEDIA, decode_completed_source_boundary)
+        COMPLETED_SOURCE_BOUNDARY_MEDIA, COMPLETED_SOURCE_BOUNDARY_MEDIA_V2, COMPLETED_SOURCE_BOUNDARY_MEDIA_TYPES,
+        decode_completed_source_boundary, source_completion_satisfaction_ids)
     from .dataflow_channels import _completion_specs
     if (type(work) is not PartitionWork or type(completion) is not WorkCompletion
-            or completion.schema != WORK_COMPLETION_SCHEMA_V3 or work.chunk is not None
+            or completion.schema not in (WORK_COMPLETION_SCHEMA_V3, "demiflow.work_completion.v4", "demiflow.work_completion.v5") or work.chunk is not None
             or completion.chunk is not None or work.input_refs or len(completion.sources) != 1
             or work.source_split_ids != (completion.sources[0].split_id,)
             or (completion.work_id, completion.stage_id, completion.partition_id)
@@ -78,11 +83,14 @@ def _completed_source_boundary_facts(completion, *, work, physical, store, bound
             or work.work_id != compute_whole_work_id(completion.action_id, physical.plan_revision,
                                                      work.stage_id, work.partition_id)
             or completion.boundary_ref is None
-            or completion.boundary_ref.media_type != COMPLETED_SOURCE_BOUNDARY_MEDIA
-            or completion.completion_reason != 'source_exhausted' or not completion.sources[0].end_of_input
+            or completion.boundary_ref.media_type not in COMPLETED_SOURCE_BOUNDARY_MEDIA_TYPES
             or completion.operator_states or completion.channels or completion.buffers
             or completion.effects or completion.sinks):
         raise DataflowError('FENCED', 'Source completion differs from its original independent work')
+    stopped = completion.boundary_ref.media_type == COMPLETED_SOURCE_BOUNDARY_MEDIA_V2
+    ids = source_completion_satisfaction_ids(completion) if stopped else ()
+    if not stopped and (completion.completion_reason != 'source_exhausted' or not completion.sources[0].end_of_input):
+        raise DataflowError('FENCED', 'Historical source completion requires actual EOF')
     # Validate bounded physical membership before the first material read.
     if _completion_specs(completion, physical, bounds):
         raise DataflowError('FENCED', 'Source completion cannot own ordinary exchange channels')
@@ -100,18 +108,20 @@ def _completed_source_boundary_facts(completion, *, work, physical, store, bound
     if completion.boundary_ref.size_bytes > limit:
         raise DataflowError('BUDGET_EXCEEDED', 'Source boundary exceeds its original metadata window')
     value = decode_completed_source_boundary(b''.join(read_sealed_chunks(store,
-        completion.boundary_ref, media_type=COMPLETED_SOURCE_BOUNDARY_MEDIA, max_bytes=limit)), bounds=bounds)
+        completion.boundary_ref, media_type=completion.boundary_ref.media_type, max_bytes=limit)), bounds=bounds)
     if (value['work_id'] != work.work_id or value['domain_id'] != policy.domain_id
-            or thaw_json(value['source_cursor']) != cursor_json(completion.sources[0])):
+            or thaw_json(value['source_cursor']) != cursor_json(completion.sources[0])
+            or tuple(value.get('satisfaction_ids', ())) != ids
+            or (value['schema'].endswith('.v2')) != stopped):
         raise DataflowError('FENCED', 'Source boundary changes its original domain or actual EOF cursor')
     return value, policy
 
 
 def _source_completion(completion):
     from demiflow.execution.contracts.dataflow import WorkCompletion
-    from demiflow.execution.contracts.local_boundary import COMPLETED_SOURCE_BOUNDARY_MEDIA
+    from demiflow.execution.contracts.local_boundary import COMPLETED_SOURCE_BOUNDARY_MEDIA_TYPES
     return (type(completion) is WorkCompletion and completion.boundary_ref is not None
-            and completion.boundary_ref.media_type == COMPLETED_SOURCE_BOUNDARY_MEDIA)
+            and completion.boundary_ref.media_type in COMPLETED_SOURCE_BOUNDARY_MEDIA_TYPES)
 
 
 def _validate_completed_source_local(boundary, contribution, completion, *, work, physical, store, bounds):
@@ -159,7 +169,7 @@ def _completed_boundary_facts(completion, *, work, graph, physical, store, bound
     from .dataflow_channels import read_completion_frontiers, completion_has_exact_coverage, _completion_specs
     from .streams import exchange_stream_targets
     if (type(completion) is not WorkCompletion
-            or completion.schema not in (WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3)
+            or completion.schema not in (WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3, "demiflow.work_completion.v4", "demiflow.work_completion.v5")
             or work.chunk is not None or completion.chunk is not None
             or (completion.work_id, completion.stage_id, completion.partition_id)
                != (work.work_id, work.stage_id, work.partition_id)
@@ -224,16 +234,20 @@ def _completed_boundary_facts(completion, *, work, graph, physical, store, bound
         actual_inputs[key] = thaw_json(item['coverage'])
     expected_ports = {(edge.producer, edge.output_port) for edge in graph.edges
                       if edge.edge_id in specs and edge.producer in stage.occurrences}
-    expected_ports.update((node, 'main') for node in graph.terminals if node in stage.occurrences)
+    terminal_nodes = {node.occurrence_id for node in graph.nodes
+                      if node.kind == 'terminal' and node.occurrence_id in stage.occurrences}
+    expected_ports.update((node, 'main') for node in terminal_nodes)
     if {(item['occurrence_id'], item['output_port']) for item in value['outputs']} != expected_ports:
         raise DataflowError('FENCED', 'Natural boundary omits or adds an original logical output port')
     for output in value['outputs']:
         if output['partition_id'] != work.partition_id or output['occurrence_id'] not in stage.occurrences:
             raise DataflowError('FENCED', 'Natural output changes its original occurrence or partition')
-        if output['occurrence_id'] in graph.terminals and output['rows']:
+        if output['occurrence_id'] in terminal_nodes and (output['rows'] or output['data_ref'] is not None):
             from demiflow.execution.contracts.dataflow_codec import artifact_reference_from_fields
+            node = next(node for node in graph.nodes if node.occurrence_id == output['occurrence_id'])
+            sink_id = node.kernel.configuration.get('sink_id', node.kernel.kind)
             if (output['data_ref'] is None or artifact_reference_from_fields(dict(output['data_ref']))
-                    not in completion.sinks.values()):
+                    != completion.sinks.get(sink_id)):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Natural terminal output lacks its original completed sink material')
         for item in output['blocks']:
             spec = stream_identity(item['stream'], output=True, occurrence=output['occurrence_id'], port=output['output_port'])

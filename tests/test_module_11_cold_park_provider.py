@@ -9,7 +9,7 @@ from demiflow.execution.action_driver.durable_residency import DurableResidency
 from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
 from demiflow.execution.exchange.deliveries import DeliveryExchange
 from test_module_13_checkpoint_alignment import (
-    test_native_whole_v2_completion_uses_original_p_ack_and_recovery as run_original_case)
+    test_transaction_native_whole_v2_completion_uses_original_p_ack_and_recovery as run_original_case)
 
 
 def test_actual_resumed_entry_passes_original_custody_through_03_to_11(tmp_path, monkeypatch):
@@ -40,5 +40,5 @@ def test_actual_resumed_entry_passes_original_custody_through_03_to_11(tmp_path,
         observed.append(image)
 
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'assert_recovered_parked_custody', check_and_restore)
-    run_original_case(tmp_path, storage_bytes=None, register=False, residency_kind='durable')
+    run_original_case(tmp_path, monkeypatch, storage_bytes=None, register=False, residency_kind='durable', handoff=False)
     assert observed

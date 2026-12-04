@@ -102,3 +102,108 @@ def test_invalid_layout_does_not_destroy_the_writable_allocation(bounds):
     finally:
         writable.close()
         peer.close()
+
+
+def test_local_read_expiring_during_admission_keeps_original_body_for_retry(bounds, monkeypatch):
+    clock, released = [0.0], []
+    monkeypatch.setattr(transport.time, 'monotonic', lambda: clock[0])
+    a = transport.PeerBuffers(bounds=bounds, endpoint=endpoint('deadline-a'), serve=False)
+    b = transport.PeerBuffers(bounds=bounds, endpoint=endpoint('deadline-b'), serve=False)
+    a.bind_peer(b.endpoint, shared_allowed=True)
+    b.bind_peer(a.endpoint, shared_allowed=True)
+    row = record({'value': 7})
+    locator = a.put((row,), format='records', row_count=1, encoded_bytes=row.encoded_bytes,
+                    carriers=('local_channel',), deadline_ms=500)
+    def slow_admission(fn, *args, **kwargs):
+        clock[0] += 0.101
+        return fn(*args, **kwargs)
+    try:
+        with pytest.raises(DataflowError) as raised:
+            transport.read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b,
+                deadline_ms=100, on_released=lambda: released.append(True), frame_call=slow_admission)
+        assert raised.value.code == 'DEADLINE_EXCEEDED'
+        assert b.retained_bytes == 0 and not released
+        assert a.retained_bytes > 0 and not a._buffers[locator['key']].sending
+        borrowed = transport.read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b,
+            deadline_ms=100, on_released=lambda: released.append(True))
+        assert borrowed.body[0].inline['value'] == 7
+        borrowed.close()
+        assert b.drain_releases() == 1 and released == [True]
+    finally:
+        a.release(locator['key'])
+        b.close(); a.close()
+
+
+def test_fragmented_peer_read_spends_one_deadline(bounds, monkeypatch):
+    import hashlib
+    import struct
+    clock, timeouts = [0.0], []
+    monkeypatch.setattr(transport.time, 'monotonic', lambda: clock[0])
+    raw = b'original'
+    class FragmentedSocket:
+        wire = bytearray(struct.pack('!Q', len(raw)) + raw)
+        closed = False
+        def sendall(self, value):
+            pass
+        def settimeout(self, value):
+            timeouts.append(value)
+        def recv_into(self, destination, amount):
+            clock[0] += 0.02
+            destination[0] = self.wire.pop(0)
+            return 1
+        def close(self):
+            self.closed = True
+    peer = transport.PeerBuffers(bounds=bounds, endpoint=endpoint('fragmented'), serve=False)
+    from contextlib import nullcontext
+    sock = FragmentedSocket()
+    monkeypatch.setattr(peer, '_connection', lambda *args, **kwargs: ('original', sock, nullcontext(), 0))
+    locator = dict(key='original', body_bytes=len(raw), layout=None, sha256=hashlib.sha256(raw).hexdigest(),
+        producer=transport.endpoint_document(endpoint('sender')), tcp={'host': 'local', 'port': 1, 'token': 'original'})
+    try:
+        with pytest.raises(DataflowError) as raised:
+            peer._fetch(locator, carrier='tcp', reservation=object(), deadline=0.1)
+        assert raised.value.code == 'DEADLINE_EXCEEDED'
+        assert 0 < timeouts[-1] < timeouts[0] <= 0.1
+        assert clock[0] <= 0.12 and peer.retained_bytes == 0 and sock.closed
+        assert not peer._outgoing
+        trace = raised.value.__traceback__
+        while trace is not None:
+            if trace.tb_frame.f_code.co_name == '_read':
+                assert trace.tb_frame.f_locals['body'] is None
+            trace = trace.tb_next
+    finally:
+        peer.close()
+
+
+def test_expired_shared_verification_closes_mapping_and_descriptor_before_retry(bounds, monkeypatch):
+    from test_d11_transports import pair
+    if not transport.shared_memory_supported():
+        pytest.skip('sealed descriptor transport is unavailable')
+    a, b = pair(bounds, same_process=False, shared=True)
+    raw = b'original immutable shared body'
+    locator = a.put(raw, format='record_frames', row_count=1, encoded_bytes=len(raw),
+                    carriers=('shm',), deadline_ms=500)
+    clock, released = [0.0], []
+    monkeypatch.setattr(transport.time, 'monotonic', lambda: clock[0])
+    original_hash = transport._hash
+    def slow_hash(*args):
+        result = original_hash(*args)
+        clock[0] += 1
+        return result
+    monkeypatch.setattr(transport, '_hash', slow_hash)
+    files = b._files
+    try:
+        with pytest.raises(DataflowError) as raised:
+            transport.read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b,
+                deadline_ms=500, on_released=lambda: released.append(True))
+        assert raised.value.code == 'DEADLINE_EXCEEDED'
+        assert b.retained_bytes == 0 and b._files == files
+        assert not b._borrows and not b._receiving and not b._outgoing and not released
+        monkeypatch.setattr(transport, '_hash', original_hash)
+        borrowed = transport.read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b,
+            deadline_ms=500, on_released=lambda: released.append(True))
+        assert bytes(borrowed.body) == raw
+        borrowed.close()
+        assert b.drain_releases() == 1 and released == [True]
+    finally:
+        a.release(locator['key']); b.close(); a.close()

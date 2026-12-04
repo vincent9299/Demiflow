@@ -149,6 +149,7 @@ def original_source_bodies(tmp_path, *, mode='memory_incremental'):
         bounds = service._bounds
         snapshot, split, services = source_fixture(RangeSource(3), bounds=bounds)
         services.store = store
+        services.host_store_domains = (store.store_id,)
         work = replace(whole, source_split_ids=(split.split_id,))
         services.work = work
         services.assignment_epoch = 3
@@ -182,9 +183,10 @@ def original_source_bodies(tmp_path, *, mode='memory_incremental'):
         receiver.bind_peer(endpoint, shared_allowed=True)
         def put(records, **options):
             return producer.put(records, carriers=('local_channel',), deadline_ms=1000, **options)
-        reader = source.open_source_reader(snapshot, split, cursor=None, services=services,
-                                          chunk_policy=policy, put_peer=put)
+        openings = []
         try:
+            reader = source.open_source_reader(snapshot, split, cursor=None, services=services,
+                chunk_policy=policy, put_peer=put, register_opening=openings.append)
             chunks = []
             while True:
                 status, chunk, _ = reader.next_chunk(max_records=2, deadline_ms=1000)
@@ -194,7 +196,7 @@ def original_source_bodies(tmp_path, *, mode='memory_incremental'):
                 if chunk.last_in_split:
                     break
             cursor = chunks[-1].end_cursor
-            reader.close()  # Only the original physical peer still owns live bodies.
+            openings[0].close()  # Original opening retains both reader and chunk wrapper.
             ref = persist_completed_source_boundary(work=work, domain_id=domain, source_cursor=cursor,
                 store=store, bounds=bounds)
             done = make_completion(schema='demiflow.work_completion.v3', run_id=root['run_id'],
@@ -230,7 +232,8 @@ def original_source_bodies(tmp_path, *, mode='memory_incremental'):
                 args['cut'] = replace(request, chunk_frontiers={domain: frontier})
             yield done, args, chunks, producer, parent, service
         finally:
-            reader.close()
+            for opening in openings:
+                opening.close()
             receiver.close(cancelled=True)
             producer.close(cancelled=True)
             store.close()
@@ -325,3 +328,38 @@ def test_original_demand_projection_binds_publishers_before_any_peer_read(tmp_pa
         assert selected == (chunks[1],)
         assert not args['transport']._borrows
         assert all(chunk.input_ref.peer['key'] in producer._buffers for chunk in chunks)
+
+
+def test_actual_source_stop_carrier_authenticates_domain_cursor_and_authorization():
+    from test_module_13_downstream_satisfaction import scenario, r4_provider
+    from demiflow.execution.contracts.dataflow import SourceSplit, thaw_json
+    from demiflow.execution.contracts.recovery_contract import document
+    owner, cut, value, graph, fact, entry = scenario(r4_provider.__wrapped__())
+    physical, store = owner._physical, owner._store
+    bounds = physical.bounds
+    work = cut.work_specs[value.work_id]
+    source_id = entry['stream']['source_id']
+    source = make('SourceSnapshot',source_id=source_id)
+    split = SourceSplit(value.sources[0].split_id,source_id,{}, {'index':0},None,'local')
+    occurrences = tuple(n.occurrence_id for n in graph.nodes)
+    domain = compute_chunk_domain_id(graph.action_id,physical.plan_revision,occurrences,(split.split_id,))
+    policy = ChunkPolicy('demiflow.chunk-policy.v1',domain,occurrences,(split.split_id,),
+        2,bounds.max_resident_bytes,2,'memory_incremental',bounds.max_resident_bytes,0,
+        bounds.max_control_bytes,bounds.max_control_bytes,bounds.max_control_bytes)
+    physical = replace(physical,schema='demiflow.physical_dataflow.v7',sources=(source,),splits=(split,),
+        exchanges=tuple(replace(e,chunk_domain_id=domain,mode='memory_incremental') for e in physical.exchanges),
+        chunk_policies={domain:policy},checkpoint_storage_bytes=1024)
+    ref = persist_completed_source_boundary(work=work,domain_id=domain,source_cursor=value.sources[0],
+        satisfaction_ids=(fact['satisfaction_id'],),store=store,bounds=bounds)
+    value = replace(value,boundary_ref=ref)
+    kwargs = dict(work=work,physical=physical,store=store,bounds=bounds)
+    facts, actual = _completed_source_boundary_facts(value,**kwargs)
+    assert actual == policy and not facts['source_cursor']['end_of_input']
+    assert facts['satisfaction_ids'] == (fact['satisfaction_id'],)
+    for key, changed in [('domain_id','f'*64),('satisfaction_ids',['e'*64]),
+                         ('source_cursor',{**thaw_json(facts['source_cursor']),'end_of_input':True})]:
+        body=thaw_json(facts);body[key]=changed
+        raw=document(body)
+        altered=store.put(iter((raw,)),max_bytes=len(raw),media_type=local.COMPLETED_SOURCE_BOUNDARY_MEDIA_V2)
+        with pytest.raises(DataflowError):
+            _completed_source_boundary_facts(replace(value,boundary_ref=altered),**kwargs)

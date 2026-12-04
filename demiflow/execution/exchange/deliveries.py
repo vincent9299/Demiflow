@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 
 from ..contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import document, identity
@@ -31,29 +31,59 @@ class _Delivery:
     registration: str | None = None
     admission_notified: bool = False
     release_notified: bool = False
-    producer_identity: tuple | None = field(init=False)
-    receiver_identity: tuple | None = field(init=False)
+    producer_identity: tuple | None = None
+    receiver_identity: tuple | None = None
+    offer: dict | None = None
+    pending_whole: str | None = None
+    pending_ack: tuple | None = None
 
     def __post_init__(self):
-        self.producer_identity = _logical_identity(self.producer, self.producer_work)
-        self.receiver_identity = _logical_identity(self.receiver, self.receiver_work)
+        if self.producer_identity is None:
+            self.producer_identity = _logical_identity(self.producer, self.producer_work)
+        if self.receiver_identity is None:
+            self.receiver_identity = _logical_identity(self.receiver, self.receiver_work)
 
 
-def _logical_identity(endpoint, work=None):
+def _binding_snapshot(endpoint):
+    """Read one passive, coherent public host binding; never install transport."""
+    from ..contracts.dataflow import TransportEndpoint, _sha256
+    from ..contracts.recovery_contract import identifier
+    value = endpoint.binding_snapshot()
+    physical, work = value.worker_identity, value.work
+    if type(physical) is not tuple or len(physical) != 2 or type(value.work_started) is not bool:
+        raise DataflowError('FENCED', 'Endpoint snapshot lacks original physical facts')
+    for part in physical:
+        identifier(part)
+    if work is not None:
+        if type(work) is not tuple or len(work) != 3 or type(work[1]) is not int or not 0 < work[1] < 2**63:
+            raise DataflowError('FENCED', 'Endpoint snapshot lacks original logical facts')
+        _sha256(work[0], 'Endpoint original work')
+        identifier(work[2])
+    elif value.work_started:
+        raise DataflowError('FENCED', 'Endpoint cannot start an absent work')
+    installed = value.installed_transport
+    if installed is not None and (type(installed) is not TransportEndpoint
+            or (installed.allocation_id, installed.boot_id) != physical):
+        raise DataflowError('FENCED', 'Installed transport differs from original physical binding')
+    return value
+
+
+def _logical_identity(endpoint, work=None, *, snapshot=None):
     if endpoint is None:
         return None
-    if type(endpoint) is tuple:  # Neutral controller physical identity.
+    if type(endpoint) is tuple:
         return endpoint, None
-    identity_value = endpoint.logical_worker_identity
+    value = _binding_snapshot(endpoint) if snapshot is None else snapshot
     if work is not None:
         from ..contracts.dataflow import _sha256
         if type(work) is not tuple or len(work) != 2 or type(work[1]) is not int or not 0 < work[1] < 2**63:
             raise DataflowError('FENCED', 'Delivery requires the original work and assignment epoch')
         _sha256(work[0], 'Delivery original work')
-        return identity_value[0], work
-    if identity_value[1] is None:
+    elif value.work is None:
         raise DataflowError('FENCED', 'Delivery requires the original active logical work')
-    return identity_value
+    else:
+        work = value.work[:2]
+    return value.worker_identity, work
 
 
 def _ack_command(key, owner, **fields):
@@ -77,6 +107,7 @@ class DeliveryExchange:
         self._partition_stages = {part: stage for stage in physical.stages for part in stage.partitions}
         self._domains = {spec.chunk_domain_id for spec in physical.exchanges if spec.chunk_domain_id is not None}
         self._inflight = {}
+        self._whole_inputs = {}
         self._released_peers = {}
         self._receiver_status = {}
         self._peer_history_limit = bounds.max_pending_events
@@ -99,6 +130,7 @@ class DeliveryExchange:
         self.edge_eoi = set()
         self._output_stops = set()
         self.satisfied_inputs = set()  # Actual cut frontier proofs, not immediate events.
+        self._demand_evidence = {}  # Original authenticated closure facts, not an ACK or new ledger.
         self._satisfied_consumers = {}  # Immediate authenticated events, including internal edges.
         self._input_partitions = {edge: set(spec.consumer_partitions) for edge, spec in self._edges.items()}
         self._finite_completions = {}
@@ -178,8 +210,10 @@ class DeliveryExchange:
         if len(lanes | self._live_lanes()) > self._peer_history_limit:
             raise DataflowError('CAPACITY_PENDING', 'Old physical deliveries still own the next cohort window', retryable=True)
         proved = frozenset(checkpoint_work_ids)
-        if (not proved <= {work.work_id for work in works}
-                or proved and not physical.checkpoint_storage_bytes):
+        #03 supplies work IDs only after proving their original finite
+        #invocation windows. This declaration governs body/ACK custody; P is
+        #an optional disk reservation and cannot stand in for that proof.
+        if not proved <= {work.work_id for work in works}:
             raise DataflowError('FENCED', 'Checkpoint delivery ownership lacks original admitted work proof')
         input_partitions = {edge.edge_id: {part for stage in physical.stages
             if edge.consumer in stage.occurrences for part in stage.partitions} for edge in graph.edges}
@@ -210,11 +244,13 @@ class DeliveryExchange:
             physical_output=entry.physical_output, chunk_position=entry.chunk_position,
             domain_retained=entry.domain_retained, queue_state=entry.queue_state,
             queue_revision=entry.queue_revision, registration=entry.registration,
-            admission_notified=entry.admission_notified, release_notified=entry.release_notified)]))
+            admission_notified=entry.admission_notified, release_notified=entry.release_notified,
+            offer=entry.offer, pending_whole=entry.pending_whole, pending_ack=entry.pending_ack)]))
 
     def _control_metadata(self):
         """All live control descriptions share the original state allowance."""
         amount = sum(self._delivery_metadata(key, entry) for key, entry in self._inflight.items())
+        amount += sum(len(document(value['document'])) + 256 for value in self._whole_inputs.values())
         amount += sum(len(document([key, entry])) for key, entry in self._parked.items())
         amount += sum(len(document([key, proof])) for key, proof in self._park_proofs.items())
         amount += len(document([
@@ -228,6 +264,8 @@ class DeliveryExchange:
              for channel, members in self._finite_completions.items()],
             list(self._finite_acks.items()), sorted(self._finished_input_ports),
             [(channel, asdict(ref)) for channel, ref in self.finite_seals.items()]]))
+        from .demand_evidence import evidence_document
+        amount += sum(128 + len(document(evidence_document(v, bounds=self._bounds))) for v in self._demand_evidence.values())
         return amount
 
     def _check_control_growth(self, amount):
@@ -235,7 +273,8 @@ class DeliveryExchange:
             raise DataflowError('CAPACITY_PENDING', 'Exchange control descriptions share one state window', retryable=True)
 
     def _admit_delivery(self, payload, *, producer, receiver, edge, rows, peer,
-                        producer_work=None, receiver_work=None, chunk_position=None, parking=False):
+                        producer_work=None, receiver_work=None, chunk_position=None, parking=False,
+                        producer_identity=None, receiver_identity=None):
         lane = self._lane(payload)
         live = self._inflight.keys() | self._parked.keys()
         occupied = self._live_lanes()
@@ -248,7 +287,7 @@ class DeliveryExchange:
         if self._bounds is not None:
             candidate = _Delivery(producer, receiver, edge, peer, payload=dict(payload), row_count=rows,
                 producer_work=producer_work, receiver_work=receiver_work, chunk_position=chunk_position,
-                registration='f' * 64)
+                registration='f' * 64, producer_identity=producer_identity, receiver_identity=receiver_identity)
             amount = self._delivery_metadata(payload['delivery_id'], candidate)
             if parking:
                 amount += len(document([payload['delivery_id'], dict(payload=payload,
@@ -273,9 +312,10 @@ class DeliveryExchange:
             self._released_peers.pop(next(iter(self._released_peers)))
 
     @staticmethod
-    def _descriptor(payload, producer, receiver, *, producer_work=None, receiver_work=None, chunk_position=None):
-        return dict(payload=payload, producer=_logical_identity(producer, producer_work),
-                    receiver=_logical_identity(receiver, receiver_work), chunk_position=chunk_position)
+    def _descriptor(payload, producer, receiver, *, producer_work=None, receiver_work=None, chunk_position=None,
+                    producer_identity=None, receiver_identity=None):
+        return dict(payload=payload, producer=producer_identity if producer_identity is not None else _logical_identity(producer, producer_work),
+                    receiver=receiver_identity if receiver_identity is not None else _logical_identity(receiver, receiver_work), chunk_position=chunk_position)
 
     def _require_new(self, key, *, descriptor):
         fingerprint = identity(descriptor)
@@ -304,16 +344,18 @@ class DeliveryExchange:
 
     def terminal(self, key, producer, *, payload, work_id, assignment_epoch, receiver):
         block = validate_terminal_payload(payload)
-        if block is not None and block.peer is not None and endpoint_from_document(block.peer['producer']) != getattr(producer, '_transport_endpoint', None):
+        snapshot = _binding_snapshot(producer)
+        owner = _logical_identity(producer, snapshot=snapshot)
+        if block is not None and block.peer is not None and endpoint_from_document(block.peer['producer']) != snapshot.installed_transport:
             raise DataflowError('FENCED', 'terminal peer differs from observed original producer')
-        if key != payload['delivery_id'] or _logical_identity(producer)[1] != (work_id, assignment_epoch):
+        if key != payload['delivery_id'] or (owner[1] != (work_id, assignment_epoch) or snapshot.work[2] != payload['producer_partition']):
             raise DataflowError('FENCED', 'terminal differs from original producer work')
         if type(receiver) is not tuple or len(receiver) != 4 or receiver[0] != 'controller':
             raise DataflowError('INVALID_CONTRACT', 'terminal requires observed controller reader')
         if payload['producer_partition'] not in self._partition_stages:
             raise DataflowError('FENCED', 'terminal producer is outside its sealed plan')
         payload = self._payload_document(payload, block)
-        descriptor = self._descriptor(payload, producer, receiver)
+        descriptor = self._descriptor(payload, producer, receiver, producer_identity=owner)
         if not self._require_new(key, descriptor=descriptor):
             return
         rows = block.row_count if block is not None else payload['rows']
@@ -324,9 +366,9 @@ class DeliveryExchange:
         if rows and previous is not None and first <= previous:
             raise DataflowError('FENCED', 'terminal repeats an already observed original output range')
         self._admit_delivery(payload, producer=producer, receiver=receiver, edge='terminal',
-            rows=rows, peer=block is not None and block.peer is not None)
+            rows=rows, peer=block is not None and block.peer is not None, producer_identity=owner)
         self._inflight[key] = _Delivery(producer, receiver, 'terminal', block is not None and block.peer is not None,
-            payload=payload, row_count=rows, registration=identity(descriptor))
+            payload=payload, row_count=rows, registration=identity(descriptor), producer_identity=owner)
         if rows:
             self._target_last[tail_key] = last
 
@@ -340,7 +382,8 @@ class DeliveryExchange:
         """
         key = payload['delivery_id']
         block = validate_transfer_payload(payload)
-        if block.peer is not None and endpoint_from_document(block.peer['producer']) != getattr(producer, '_transport_endpoint', None):
+        snapshot = _binding_snapshot(producer)
+        if block.peer is not None and endpoint_from_document(block.peer['producer']) != snapshot.installed_transport:
             raise DataflowError('FENCED', 'block peer differs from observed original producer')
         if (spec is None or self._edges.get(spec.edge_id) != spec or bounds != self._bounds
                 or payload['producer_partition'] not in spec.producer_partitions
@@ -348,6 +391,13 @@ class DeliveryExchange:
                 or payload['edge_id'] != spec.edge_id or payload['route_epoch'] != spec.route_epoch):
             raise DataflowError('FENCED', 'delivery is outside physical channel membership')
         target = by_partition.get(payload['target_partition'])
+        target_snapshot = None if target is None else _binding_snapshot(target)
+        producer_owner = _logical_identity(producer, producer_work, snapshot=snapshot)
+        receiver_owner = _logical_identity(target, receiver_work, snapshot=target_snapshot)
+        if (producer_work is None and snapshot.work[2] != payload['producer_partition']
+                or target_snapshot is not None and target_snapshot.work is not None
+                and target_snapshot.work[2] != payload['target_partition']):
+            raise DataflowError('FENCED', 'Delivery partition differs from its original binding')
         if chunk_position is not None:
             from ..contracts.dataflow import _sha256
             if (dispatch or parking or target is None or spec.mode != 'memory_incremental'
@@ -355,7 +405,7 @@ class DeliveryExchange:
                     or chunk_position[0] != getattr(spec, 'chunk_domain_id', None)
                     or any(type(n) is not int or not 0 <= n < 2**63 for n in chunk_position[1:])
                     or producer_work is None or receiver_work is None
-                    or target.logical_worker_identity[1] not in (None, receiver_work)):
+                    or (None if target_snapshot.work is None else target_snapshot.work[:2]) not in (None, receiver_work)):
                 raise DataflowError('FENCED', 'Chunk route differs from its original reserved binding')
             _sha256(chunk_position[0], 'Delivery chunk domain')
         elif producer_work is not None or receiver_work is not None:
@@ -372,7 +422,8 @@ class DeliveryExchange:
             raise DataflowError('INVALID_CONTRACT', 'streaming consumer absent without durable park owner')
         payload = self._payload_document(payload, block)
         descriptor = self._descriptor(payload, producer, target, producer_work=producer_work,
-                                      receiver_work=receiver_work, chunk_position=chunk_position)
+                                      receiver_work=receiver_work, chunk_position=chunk_position,
+                                      producer_identity=producer_owner, receiver_identity=receiver_owner)
         if not self._require_new(key, descriptor=descriptor):
             return target
         output = (spec.edge_id, payload['producer_partition'])
@@ -389,7 +440,8 @@ class DeliveryExchange:
         self._admit_delivery(payload, producer=producer,
             receiver=target, edge=spec.edge_id, rows=block.row_count, peer=block.peer is not None,
             producer_work=producer_work, receiver_work=receiver_work, chunk_position=chunk_position,
-            parking=parking and spec.mode == 'durable_incremental')
+            parking=parking and spec.mode == 'durable_incremental',
+            producer_identity=producer_owner, receiver_identity=receiver_owner)
         parked = None
         if parking and spec.mode == 'durable_incremental':
             if block.artifact is None:
@@ -404,6 +456,7 @@ class DeliveryExchange:
             block.peer is not None, payload=payload, row_count=block.row_count,
             producer_work=producer_work, receiver_work=receiver_work, chunk_position=chunk_position,
             domain_retained=chunk_position is not None,
+            producer_identity=producer_owner, receiver_identity=receiver_owner,
             queue_state='direct' if chunk_position is not None else 'registered', registration=identity(descriptor))
         # A proved local window retains actual durable output independently of
         # its channel credit, using the same original physical delivery table.
@@ -440,10 +493,12 @@ class DeliveryExchange:
         for entry in entries:
             if entry.queue_state not in ('registered', 'deferred'):
                 continue
-            entry.queue_state = 'sent'
             work, epoch = receiver_identity[1]
-            return ((entry.receiver, dict(entry.payload, kind='data',
-                       work_id=work, assignment_epoch=epoch)),)
+            command = dict(entry.payload, kind='data', work_id=work, assignment_epoch=epoch)
+            if not entry.receiver.input_dispatch_ready(command):
+                return ()  # The original registered offer remains unsent.
+            entry.queue_state = 'sent'
+            return ((entry.receiver, command),)
         return ()
 
     def prepare_local_delivery(self, key):
@@ -458,10 +513,30 @@ class DeliveryExchange:
         target.send_business(command)
         return False
 
+    def dispatch_registered(self, delivery_id, *, receiver, work, assignment_epoch):
+        """Resume only this original registered offer after capture installation.
+
+        Return endpoint/command pairs for the caller's existing control pump.
+        An unknown send retries identical content; accepted or consumed inputs
+        are never queued again. This method creates no delivery or credit.
+        """
+        from .delivery_queries import dispatch_registered
+        return dispatch_registered(self, delivery_id, receiver=receiver,
+                                   work=work, assignment_epoch=assignment_epoch)
+
+    def gap_coverage(self, *, capture_id, stream, required, bounds):
+        """Project actual held/registered rows for 13's fixed required gap.
+
+        The returned immutable facts grant neither capture nor recovery rights;
+        available material still requires saving and actual adoption.
+        """
+        from .delivery_queries import gap_coverage
+        return gap_coverage(self, capture_id=capture_id, stream=stream, required=required, bounds=bounds)
+
     def receive_admission(self, payload, receiver, *, work_id, assignment_epoch):
         from ..contracts.transport import validate_transport_ack
         validate_transport_ack(payload)
-        owner = (receiver.logical_worker_identity[0], (work_id, assignment_epoch))
+        owner = (_binding_snapshot(receiver).worker_identity, (work_id, assignment_epoch))
         phase, revision = payload['phase'], payload['revision']
         capacity, blocked = self._receiver_status.get(owner, (0, 0))
         if phase == 'receiver_capacity':
@@ -497,27 +572,101 @@ class DeliveryExchange:
                 self._receiver_status[owner] = capacity, max(blocked, revision)
         return self._dispatch_receiver(owner)
 
-    def deliver_finite(self, spec, seal, by_partition):
+    def deliver_finite(self, spec, seal, by_partition, *, dispatch=True):
+        """Register one original finite delivery; optionally send its command.
+
+        With dispatch=False the receiver may be authorized but not started;
+        yield original delivery IDs without sending or creating a second ACK.
+        Whole pending work without an endpoint work yet uses bind_whole_inputs.
+        """
+        if type(dispatch) is not bool:
+            raise DataflowError('INVALID_CONTRACT', 'Finite dispatch flag must be boolean')
         self._finite_members(spec, seal)
         for partition in spec.consumer_partitions:
             target = by_partition.get(partition)
             key = identity([seal.digest, partition, 'scope-delivery'])
             if target is None:
                 continue
-            receiver = self._started_owner(target, (partition,))
+            snapshot = _binding_snapshot(target)
+            if (snapshot.installed_transport is None or snapshot.work is None
+                    or snapshot.work[2] != partition):
+                raise DataflowError('FENCED', 'Finite registration lacks its original receiver binding')
+            receiver = self._started_owner(target, (partition,)) if dispatch else _logical_identity(target, snapshot=snapshot)
             payload = {'kind': 'finite_input', 'edge_id': spec.edge_id,
                        'seal_ref': asdict(seal), 'delivery_id': key}
             descriptor = dict(payload=payload, producer=None, receiver=receiver)
             if not self._require_new(key, descriptor=descriptor):
+                if not dispatch:
+                    yield key
                 continue
-            candidate = _Delivery(None, target, None, registration=identity(descriptor))
+            candidate = _Delivery(None, target, None, registration=identity(descriptor),
+                receiver_identity=receiver, offer=payload, queue_state='sent' if dispatch else 'registered')
             if len(self._inflight.keys() | self._parked.keys()) >= self._peer_history_limit:
                 raise DataflowError('CAPACITY_PENDING', 'finite input shares the original delivery window', retryable=True)
             self._check_control_growth(self._delivery_metadata(key, candidate))
             self._inflight[key] = candidate
             self._trim_recent()
-            target.send_business(dict(payload, work_id=receiver[1][0], assignment_epoch=receiver[1][1]))
-            yield target
+            if dispatch:
+                target.send_business(dict(payload, work_id=receiver[1][0], assignment_epoch=receiver[1][1]))
+            yield target if dispatch else key
+
+    def bind_whole_inputs(self, work, *, receiver, assignment_epoch, parked_channels):
+        """Bind fixed refs after 15 authorization, before dispatch/work_started.
+
+        Return 16's original delivery mapping. No input command, ACK or resource
+        grant is emitted; failed/unknown dispatch retains the same registration.
+        """
+        from .whole_registration import bind_whole_inputs
+        return bind_whole_inputs(self, work, receiver=receiver,
+                                 assignment_epoch=assignment_epoch, parked_channels=parked_channels)
+
+    def activate_whole_inputs(self, registration, *, started_event):
+        """Activate only after 08 authenticates this exact original work_started.
+
+        Previously received original ACKs resume on this same ledger; duplicate
+        starts cannot send inputs or acknowledge a different work.
+        """
+        from .whole_registration import activate_whole_inputs
+        return activate_whole_inputs(self, registration, started_event=started_event)
+
+    def whole_input_refs(self, work, *, parked_channels=None):
+        """Project fixed whole inputs without sending or granting consumption.
+
+        Existing finite seals are complete. ``parked_channels`` must be 13's
+        original authenticated typed channel refs for this whole work;
+        bare parked payload refs cannot prove their channel or processed range.
+        03 freezes the returned refs before dispatch and suppresses duplicate
+        finite_input/redelivery for the same work. No state is retired here.
+        """
+        from .dataflow_channels import _project_whole_input_refs
+        refs = {} if parked_channels is None else dict(parked_channels)
+        from .dataflow_channels import _whole_input_specs
+        inputs = _whole_input_specs(work, self._physical, self._bounds)
+        for spec in inputs:
+            if spec.mode == 'finite_sealed':
+                seal = self.finite_seals.get(spec.channel_id)
+                if seal is not None:
+                    if spec.channel_id in refs and refs[spec.channel_id] != seal:
+                        raise DataflowError('FENCED', 'Whole input changes original finite seal')
+                    refs[spec.channel_id] = seal
+            elif spec.mode == 'durable_incremental' and spec.channel_id not in refs and any(
+                    not entry['consumed'] and entry['payload']['edge_id'] == spec.edge_id
+                    and entry['payload']['target_partition'] == work.partition_id for entry in self._parked.values()):
+                raise DataflowError('CAPACITY_PENDING', 'Parked whole input needs original typed channel custody')
+        projected, facts = _project_whole_input_refs(work, physical=self._physical, channel_refs=refs,
+                                                   store=self._store, bounds=self._bounds)
+        for key, entry in self._parked.items():
+            original = entry['payload']
+            if entry['consumed'] or original['target_partition'] != work.partition_id:
+                continue
+            candidate = next((payload for spec, _, complete, members in facts if not complete
+                              and spec.edge_id == original['edge_id'] for payload in members
+                              if payload['delivery_id'] == key), None)
+            if candidate is None:
+                raise DataflowError('CAPACITY_PENDING', 'Whole input omits an original parked delivery')
+            if candidate != original:
+                raise DataflowError('FENCED', 'Whole input changes original parked delivery material')
+        return projected
 
     def _finite_members(self, spec, seal):
         from .dataflow_channels import read_finite_seal_members
@@ -535,7 +684,7 @@ class DeliveryExchange:
             return saved == (endpoint, None) and work_id is None and assignment_epoch is None
         # The RPC owner already authenticated the event's original work; compare
         # that work against the saved binding, never the endpoint's new work.
-        physical = endpoint.logical_worker_identity[0]
+        physical = _binding_snapshot(endpoint).worker_identity
         return saved == (physical, (work_id, assignment_epoch))
 
     def acknowledge(self, key, receiver, *, work_id=None, assignment_epoch=None,
@@ -563,9 +712,18 @@ class DeliveryExchange:
             raise DataflowError('FENCED', 'ack is not from original consumer binding')
         if (type(consumed_rows) is not int or not entry.consumed_rows <= consumed_rows <= entry.row_count
                 or type(admitted) is not bool or type(released) is not bool
-                or (released or consumed_rows) and not admitted or entry.admitted and not admitted
+                or released and not admitted or entry.admitted and not admitted
                 or entry.released and not released):
             raise DataflowError('INVALID_CONTRACT', 'delivery acknowledgement is not a monotonic prefix')
+        if entry.pending_whole is not None:
+            previous = entry.pending_ack
+            if previous is not None and (consumed_rows < previous[0] or previous[1] and not admitted
+                                         or previous[2] and not released):
+                raise DataflowError('INVALID_CONTRACT', 'Pending whole ACK cannot regress its original prefix')
+            if previous is None:
+                self._check_control_growth(64)
+            entry.pending_ack = (consumed_rows, admitted, released)
+            return
         producer_exited = self._park_producer_exited(key, entry)
         delta = consumed_rows - entry.consumed_rows
         entry.consumed_rows = consumed_rows
@@ -637,6 +795,28 @@ class DeliveryExchange:
         if entry.chunk_position is not None:
             self._target_last.pop(('chunk', key), None)
         self._trim_recent()
+
+    def chunk_borrows_released(self, *, domain_id, position):
+        """Observe consumer borrow exits for one original memory chunk.
+
+        ``position`` is its (split_ordinal, chunk_ordinal). True means every
+        registered delivery at that position has its authenticated released
+        acknowledgement, including any retained capture/view borrow. Producer
+        custody may still remain. This passive query neither releases it nor
+        acknowledges source/output publication, returns W, or proves that an
+        undispatched chunk completed. 03 must also verify 12's consumed range
+        and all original work releases before retiring execution capacity.
+        """
+        from ..contracts.dataflow import _sha256
+        _sha256(domain_id, 'Delivery chunk domain')
+        policy = self._physical.chunk_policies.get(domain_id)
+        if policy is None or policy.handoff_mode != 'memory_incremental':
+            raise DataflowError('FENCED', 'Borrow exit query requires its original sealed memory domain')
+        if (type(position) is not tuple or len(position) != 2
+                or any(type(n) is not int or not 0 <= n < 2**63 for n in position)):
+            raise DataflowError('INVALID_CONTRACT', 'Borrow exit query requires its exact source position')
+        return not any(entry.chunk_position == (domain_id, *position) and not entry.released
+                       for entry in self._inflight.values())
 
     def can_cut(self, *, domain_id=None, position=None):
         """Query actual delivery release, never eligibility for active capture.
@@ -804,10 +984,12 @@ class DeliveryExchange:
                                 'work_id': owner[1][0], 'assignment_epoch': owner[1][1]})
 
     def _started_owner(self, endpoint, partitions):
+        snapshot = _binding_snapshot(endpoint)
         if (len(partitions) != 1 or next(iter(partitions)) not in self._partition_stages
-                or not getattr(endpoint, '_work_started', False)):
+                or not snapshot.work_started or snapshot.installed_transport is None
+                or snapshot.work is None or snapshot.work[2] != next(iter(partitions))):
             raise DataflowError('FENCED', 'Park binding requires one original started partition')
-        owner = _logical_identity(endpoint)
+        owner = _logical_identity(endpoint, snapshot=snapshot)
         from ..contracts.dataflow_codec import compute_whole_work_id
         stage = self._partition_stages[next(iter(partitions))]
         if self._admission_plan is not None and owner[1][0] != compute_whole_work_id(
@@ -839,7 +1021,7 @@ class DeliveryExchange:
         if returned:
             endpoint.send_business({'kind': 'resume', 'work_id': current[1][0], 'assignment_epoch': current[1][1]})
 
-    def _park_producer_exited(self, key, delivery):
+    def _park_producer_exited(self, key, delivery, *, snapshot=None):
         """Observe only the retained original endpoint's confirmed physical exit.
 
         This volatile fact neither acknowledges a lease nor survives a cold
@@ -855,8 +1037,8 @@ class DeliveryExchange:
         if delivery is None or delivery.producer is None:
             return False
         owner = delivery.producer_identity
-        if (owner != proof['producer_owner']
-                or delivery.producer.logical_worker_identity[0] != owner[0]):
+        snapshot = _binding_snapshot(delivery.producer) if snapshot is None else snapshot
+        if (owner != proof['producer_owner'] or snapshot.worker_identity != owner[0]):
             raise DataflowError('FENCED', 'Park exit differs from its original physical producer')
         closed = getattr(delivery.producer, 'closed', None)
         if not callable(closed) or closed() is not True:
@@ -875,23 +1057,30 @@ class DeliveryExchange:
             payload = entry['payload']
             target = by_partition.get(payload['target_partition'])
             if target is not None and not entry['consumed']:
+                receiver_owner = self._started_owner(target, (payload['target_partition'],))
                 prior = self._inflight.get(key)
-                if prior is not None and prior.receiver_identity == _logical_identity(target):
+                if prior is not None and prior.receiver_identity == receiver_owner:
                     continue  # Already dispatched to this exact live work.
                 # Per-edge progress counts only deliveries observed in this
                 # driver generation. Cold replay begins with an empty frontier.
-                producer_exited = self._park_producer_exited(key, prior)
+                producer_snapshot = (_binding_snapshot(prior.producer)
+                    if prior is not None and prior.producer is not None else None)
+                producer_exited = self._park_producer_exited(key, prior, snapshot=producer_snapshot)
                 original = (prior.producer if not producer_exited and prior is not None and prior.producer is not None
-                            and prior.producer.logical_worker_identity == prior.producer_identity else None)
-                descriptor = self._descriptor(payload, original, target)
+                            and producer_snapshot.work is not None
+                            and _logical_identity(prior.producer, snapshot=producer_snapshot) == prior.producer_identity else None)
+                producer_owner = prior.producer_identity if original is not None else None
+                descriptor = self._descriptor(payload, original, target,
+                    producer_identity=producer_owner, receiver_identity=receiver_owner)
                 proof = self._park_proofs.get(key)
                 if proof is not None:
-                    updated = dict(proof, consumer_owner=_logical_identity(target))
+                    updated = dict(proof, consumer_owner=receiver_owner)
                     self._check_control_growth(len(document([key, updated])) - len(document([key, proof])))
                     self._park_proofs[key] = updated
                 self._inflight[key] = _Delivery(original, target, payload['edge_id'], payload=copy.deepcopy(payload),
                     row_count=transfer_from_document(payload['block']).row_count if 'block' in payload else 1,
-                    registration=identity(descriptor))
+                    registration=identity(descriptor), producer_identity=producer_owner,
+                    receiver_identity=receiver_owner)
                 for actual, command in self._dispatch_receiver(self._inflight[key].receiver_identity):
                     actual.send_business(command)
                 yield target
@@ -1071,6 +1260,15 @@ class DeliveryExchange:
             if assert_recovered_custody(image, prior) is not None:
                 raise DataflowError('FENCED', 'Cold park custody requires the original completed assertion')
         restored = self._validated_parked(prior['deliveries'], confirmed_consumed=cold)
+        demand = None
+        if cold:
+            from .dataflow_channels import read_cut_demand_evidence
+            from .demand_evidence import merge_evidence
+            demand = merge_evidence(tuple(value for contribution in image.contributions
+                if (value := read_cut_demand_evidence(contribution, physical=self._physical,
+                    store=self._store, bounds=self._bounds, material_roots=image.material_roots)) is not None), bounds=self._bounds)
+        elif prior.get('demand_evidence') is not None:
+            raise DataflowError('FENCED', 'Cold demand proof needs its original authenticated image')
         sets = []
         for name, field in (('edge_eoi', 'producer_partitions'), ('satisfied_inputs', 'consumer_partitions')):
             values = prior[name]
@@ -1093,7 +1291,6 @@ class DeliveryExchange:
             satisfied.setdefault(edge_id, set()).add(consumer)
         amount = sum(len(document([key, value])) for key, value in restored.items())
         amount += len(document([sorted(values) for values in sets]))
-        amount += len(document([(edge, sorted(parts)) for edge, parts in satisfied.items()]))
         def cold_proof(entry):
             payload = entry['payload']
             ref = payload['block']['artifact'] if 'block' in payload else payload['ref']
@@ -1102,25 +1299,46 @@ class DeliveryExchange:
                     producer_cut=entry['producer_cut'], consumer_cut=entry['consumer_cut'], ref=dict(ref)))
         if cold:
             amount += sum(len(document([key, cold_proof(entry)])) for key, entry in restored.items())
+        demand_by_input = {}
+        if demand is not None:
+            from .demand_evidence import validate_sealed_evidence, evidence_document, validate_input_evidence
+            demand = validate_sealed_evidence(demand, physical=self._physical, bounds=self._bounds)
+            for entry in demand['demand_edges']:
+                stream = entry['stream']; pair = stream['edge_id'], stream['target_partition']
+                # Current-ACK typed demand rows carry their own proven
+                # closure, including retired chunks absent from whole parked
+                # tables. A legacy bool/set still supplies no such proof.
+                from .streams import exchange_stream_producers
+                direct = {row['stream']['producer_partition'] for row in demand['demand_edges']
+                          if (row['stream']['edge_id'], row['stream']['target_partition']) == pair}
+                if direct == set(exchange_stream_producers(self._edges[pair[0]], pair[1])):
+                    validate_input_evidence(demand, self._edges[pair[0]], pair[1])
+                    demand_by_input[pair] = demand
+                    satisfied.setdefault(pair[0], set()).add(pair[1])
+            amount += sum(128 + len(document(evidence_document(v, bounds=self._bounds))) for v in demand_by_input.values())
+        amount += len(document([(edge, sorted(parts)) for edge, parts in satisfied.items()]))
         self._check_control_growth(amount)
         proofs = {key: cold_proof(entry) for key, entry in restored.items()} if cold else {}
         self._parked = restored
         self._park_proofs = proofs
         self.edge_eoi, self.satisfied_inputs = sets
         self._satisfied_consumers = satisfied
+        self._demand_evidence = demand_by_input
         if cold:
             from ..contracts.dataflow import ArtifactRef
             for key, entry in tuple(restored.items()):
                 if entry['consumed']:
                     self._release_parked_material(key, ArtifactRef(**proofs[key]['cold_custody']['ref']))
 
-    def record_input_satisfied(self, edge_id, consumer):
-        if consumer not in self._input_partitions.get(edge_id, ()):
-            raise DataflowError('FENCED', 'Satisfied input differs from its original graph consumer')
-        if consumer in self._satisfied_consumers.get(edge_id, ()):
-            return
-        self._check_control_growth(len(document([edge_id, [consumer]])))
-        self._satisfied_consumers.setdefault(edge_id, set()).add(consumer)
+    def record_input_satisfied(self, edge_id, consumer, *, evidence=None):
+        """Record original authenticated closure; legacy closure alone grants no R4 proof."""
+        from .demand_evidence import record_input_satisfied
+        return record_input_satisfied(self, edge_id, consumer, evidence=evidence)
+
+    def output_demand_evidence(self, spec, producer):
+        """Project immutable origins and demands only for fully proven real consumers."""
+        from .demand_evidence import output_demand_evidence
+        return output_demand_evidence(self, spec, producer)
 
     def consumers_satisfied(self, edge_id, partitions):
         return set(partitions) <= self._satisfied_consumers.get(edge_id, set())

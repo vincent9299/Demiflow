@@ -16,8 +16,17 @@ from test_chunk_contract import chunk, policy
 from test_chunk_cut_contract import cut
 from test_chunk_input import setup_input, drain_all
 from test_chunk_physical_candidate import stage, edge
-from test_runtime_v3_record_materials import record
 from test_work_completion_contract import completion
+
+
+def record(row, bounds):
+    # Construct the same original Record directly. The unrelated historical
+    # test module imports the retired local_execution facade at collection.
+    import hashlib
+    from demiflow.execution.contracts.dataflow import Record
+    from demiflow.execution.contracts.record_codec import row_bytes
+    return Record(hashlib.sha256(b'id').hexdigest(), {}, None, row,
+                  row_bytes(row, max_bytes=bounds.max_row_bytes), 0)
 
 
 @contextmanager

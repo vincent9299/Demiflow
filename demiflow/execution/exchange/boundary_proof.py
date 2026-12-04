@@ -250,7 +250,7 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
         _fail('completed evidence must retain its original work membership', 'FENCED')
     modern_completed = {key for key, value in completed_evidence.items()
                         if type(value) is WorkCompletion and value.chunk is None
-                        and value.schema in ('demiflow.work_completion.v2', 'demiflow.work_completion.v3')}
+                        and value.schema in ('demiflow.work_completion.v2', 'demiflow.work_completion.v3', 'demiflow.work_completion.v4', 'demiflow.work_completion.v5')}
     if (not isinstance(boundaries, Mapping)
             or not (set(boundaries) & set(completed_evidence)) <= modern_completed
             or not set(cut.work_specs) <= set(boundaries) | set(completed_evidence)
@@ -552,7 +552,10 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
                 if (any(count != output['rows'] for count in counts) if spec.routing == 'broadcast'
                         else sum(counts) != output['rows']):
                     _fail('logical output omits or duplicates original routed members')
-            terminal = output['occurrence_id'] in graph.terminals
+            terminal = any(node.occurrence_id == output['occurrence_id'] and node.kind == 'terminal'
+                           for node in graph.nodes)
+            if terminal and output['output_port'] != 'main':
+                _fail('terminal output changes its original port', 'FENCED')
             if output['rows'] and not outgoing and not terminal:
                 _fail('nonzero boundary output has neither an actual exchange nor terminal')
             if terminal and output['rows']:
@@ -590,7 +593,17 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
     for key, end_output in finite_logical.items():
         result, spec = finite_results[key], specs[key[0]]
         counts = tuple(result.target_rows.values())
-        logical_rows = (counts[0] if counts else 0) if spec.routing == 'broadcast' else sum(counts)
+        if result.verified_frames is not None and result.verified_frames < result.total_frames:
+            # Unused tails were not decoded as consumed rows. The successful
+            # original producer's authenticated frame count still proves its
+            # logical output cardinality; broadcast writes one frame per target.
+            from .streams import exchange_stream_targets
+            targets = len(exchange_stream_targets(spec, key[1]))
+            if spec.routing == 'broadcast' and result.total_frames % targets:
+                _fail('finite producer count is not a complete original broadcast')
+            logical_rows = result.total_frames // targets if spec.routing == 'broadcast' else result.total_frames
+        else:
+            logical_rows = (counts[0] if counts else 0) if spec.routing == 'broadcast' else sum(counts)
         if end_output != logical_rows:
             _fail('logical output differs from actual finite manifest rows')
     prove_stream_ranges(produced, consumed, producer_prefixes, consumer_prefixes)

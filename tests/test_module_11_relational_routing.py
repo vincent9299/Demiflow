@@ -6,10 +6,10 @@ import pytest
 
 from demiflow.execution.contracts.dataflow import Distribution, thaw_record_value
 from demiflow.execution.contracts.relational_keys import group_key as encode_key
-from demiflow.execution.exchange.dataflow_channels import route_record, repartition_records
+from demiflow.execution.exchange.dataflow_channels import route_record
 from demiflow.execution.exchange.dataflow_state import RoutingCounters
 from demiflow.operators.relational import group_key_row
-from test_runtime_v3_x import make_bounds, make_record
+from test_runtime_v3_x import make_record
 from test_whole_channel_completion import _channel
 
 
@@ -49,18 +49,3 @@ def test_typed_record_route_keeps_strict_missing_key_and_original_ordinal():
     with pytest.raises(KeyError, match='k'):
         route_record(make_record({'value': 'missing'}), spec=channel, state=state, producer_partition='p')
     assert state.current_ordinal(channel.channel_id) == 0
-
-
-def test_repartition_iterator_uses_the_same_selected_relational_values():
-    channel, bounds = spec(), make_bounds()
-    rows = [{'value': 'missing'}, {'k': None}, {'k': True}, {'k': 1}]
-    records = [make_record(row, sequence=index) for index, row in enumerate(rows)]
-    iterator = repartition_records(iter(records), exchange=channel, bounds=bounds,
-        check_stop=lambda: None, input_size=lambda record: record.encoded_bytes,
-        read_row=lambda record: thaw_record_value(record.inline))
-    try:
-        results = list(iterator)
-    finally:
-        iterator.close()
-    assert [item.reader_id for item in results] == [target(row, channel) for row in rows]
-    assert all(item.record is record for item, record in zip(results, records))

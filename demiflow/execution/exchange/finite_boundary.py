@@ -23,8 +23,8 @@ def _fail(message, code='CORRUPT_ARTIFACT'):
 
 
 class _VerifiedReads:
-    def __init__(self, store):
-        self.store = store
+    def __init__(self, store, *, finish_leaf=False):
+        self.store, self.finish_leaf = store, finish_leaf
 
     def read(self, ref, *, max_bytes, chunk_bytes=None):
         if ref.size_bytes > max_bytes:
@@ -41,8 +41,20 @@ class _VerifiedReads:
             if count != ref.size_bytes or digest.hexdigest() != ref.digest:
                 _fail('artifact differs from its original content identity')
         finally:
-            close = getattr(source, 'close', None)
-            if close is not None: close()
+            # An authorized stop may end inside a physical leaf. Authenticate
+            # that already-open leaf without decoding its unused business rows;
+            # never open the following leaf merely to prove an unused suffix.
+            try:
+                if self.finish_leaf:
+                    for chunk in source:
+                        if type(chunk) is not bytes or count + len(chunk) > ref.size_bytes:
+                            _fail('artifact bytes exceed their original identity')
+                        count += len(chunk); digest.update(chunk)
+                    if count != ref.size_bytes or digest.hexdigest() != ref.digest:
+                        _fail('artifact differs from its original content identity')
+            finally:
+                close = getattr(source, 'close', None)
+                if close is not None: close()
 
 
 @dataclass(frozen=True)
@@ -52,9 +64,10 @@ class FiniteManifestProof:
     total_frames: int
     target_rows: Mapping
     selected_rows: Mapping
+    verified_frames: int | None = None
 
 
-def _finite_records(*, spec, producer_partition, manifest_ref, total_frames, store, bounds, frame_call=None, on_retained=None):
+def _finite_records(*, spec, producer_partition, manifest_ref, total_frames, store, bounds, frame_call=None, on_retained=None, stop_at=None):
     """Scan original finite frames, yielding (Record, global index, target)."""
     if (spec.mode != 'finite_sealed' or type(total_frames) is not int or total_frames < 0
             or total_frames > bounds.max_output_rows or type(manifest_ref) is not ArtifactRef):
@@ -62,7 +75,7 @@ def _finite_records(*, spec, producer_partition, manifest_ref, total_frames, sto
     targets = exchange_stream_targets(spec, producer_partition)
     if manifest_ref.media_type not in (FINITE_RECORDS_MEDIA, RECORDS_MEDIA, SEGMENTS_MEDIA):
         _fail('manifest uses an unrecognized finite representation')
-    verified = _VerifiedReads(store)
+    verified = _VerifiedReads(store, finish_leaf=stop_at is not None)
     index_bytes = [0]
     broadcast = None
     stream = None
@@ -84,6 +97,8 @@ def _finite_records(*, spec, producer_partition, manifest_ref, total_frames, sto
     from .dataflow_channels import _route_targets
     try:
         while True:
+            if stop_at is not None and frames >= stop_at:
+                break
             if spec.routing == 'broadcast' and frames % len(targets) == 0:
                 broadcast = None
             line = stream.readline(line_limit(bounds))
@@ -131,7 +146,8 @@ def _finite_records(*, spec, producer_partition, manifest_ref, total_frames, sto
             yield record, frames, expected
             frames += 1
             del record
-        if frames != total_frames or byte_count != size or spec.routing == 'broadcast' and frames % len(targets):
+        if (frames != (total_frames if stop_at is None else stop_at)
+                or stop_at is None and (byte_count != size or spec.routing == 'broadcast' and frames % len(targets))):
             _fail('manifest did not complete its exact original range')
     finally:
         stream.close()
@@ -160,10 +176,17 @@ def verify_finite_manifest(*, spec, producer_partition, manifest_ref, total_fram
         ranges[target] = normalized['ranges']
         if any(end > total_frames for _, end in ranges[target]):
             _fail('selection exceeds its original manifest frame count')
+    return _scan_finite_ranges(spec=spec, producer_partition=producer_partition, manifest_ref=manifest_ref,
+        total_frames=total_frames, ranges=ranges, store=store, bounds=bounds, frame_call=frame_call)
+
+
+def _scan_finite_ranges(*, spec, producer_partition, manifest_ref, total_frames, ranges, store, bounds,
+                        frame_call=None, stop_at=None):
+    targets = exchange_stream_targets(spec, producer_partition)
     counts = dict.fromkeys(targets, 0)
     selected = dict.fromkeys(targets, 0)
     records = _finite_records(spec=spec,producer_partition=producer_partition,manifest_ref=manifest_ref,
-        total_frames=total_frames,store=store,bounds=bounds,frame_call=frame_call)
+        total_frames=total_frames,store=store,bounds=bounds,frame_call=frame_call,stop_at=stop_at)
     try:
         for record, index, target in records:
             counts[target] += 1
@@ -171,7 +194,8 @@ def verify_finite_manifest(*, spec, producer_partition, manifest_ref, total_fram
             del record
     finally:
         records.close()
-    return FiniteManifestProof(manifest_ref,total_frames,MappingProxyType(counts),MappingProxyType(selected))
+    return FiniteManifestProof(manifest_ref,total_frames,MappingProxyType(counts),MappingProxyType(selected),
+        total_frames if stop_at is None else stop_at)
 
 
 def _verify_complete_members(members, *, spec, store, bounds, frame_call=None):
@@ -215,7 +239,7 @@ def project_finite_input_boundary(*, spec, producer_partition, target_partition,
 
 
 def project_finite_completion_coverage(*, spec, partition, channel_state,
-        consumed_positions=None, store, bounds, frame_call=None):
+        consumed_positions=None, store, bounds, frame_call=None, work_satisfactions=()):
     """Project actual full finite processing before WorkCompletion exists.
 
     The channel owner supplies its original successful producer completion or
@@ -259,23 +283,35 @@ def project_finite_completion_coverage(*, spec, partition, channel_state,
             position = consumed_positions[producer]
             if type(position) is not int or not 0 <= position <= total:
                 _fail('finite consumed cursor exceeds its original manifest', 'FENCED')
-            if position != total:
+            if position != total and not work_satisfactions:
                 _fail('finite input is adopted but not completely processed', 'CAPACITY_PENDING')
         for producer, member in by_producer.items():
             if producer in members and members[producer] != member:
                 _fail('one channel changes its original producer manifest', 'FENCED')
             members[producer] = member
         directions['inputs'] = [(producer, partition) for producer in reachable]
-    _verify_complete_members(members, spec=spec, store=store, bounds=bounds, frame_call=frame_call)
+    # Producer completion still proves its whole output. A satisfied consumer
+    # only authenticates the fixed seal/manifest metadata here; never reads its
+    # unused business tail to manufacture completion.
+    verify = {p: member for p, member in members.items() if p == partition or
+        consumed_positions is None or consumed_positions.get(p) == member.last_sequence + 1}
+    _verify_complete_members(verify, spec=spec, store=store, bounds=bounds, frame_call=frame_call)
     result = dict(inputs=[], outputs=[], prefix=dict(inputs=[], outputs=[], output_positions=[]))
     for direction, pairs in directions.items():
         for producer, target in pairs:
             member = members[producer]
             total = member.last_sequence + 1
-            result[direction].append(dict(stream=dict(kind='edge', edge_id=spec.edge_id,
-                producer_partition=producer, target_partition=target, route_epoch=spec.route_epoch),
-                coverage=dict(kind='finite', manifest_ref=asdict(member.manifest_ref),
-                              ranges=[[0, total]] if total else [])))
+            position = consumed_positions[producer] if direction == 'inputs' else total
+            stream = dict(kind='edge', edge_id=spec.edge_id, producer_partition=producer,
+                target_partition=target, route_epoch=spec.route_epoch)
+            result[direction].append(dict(stream=stream, coverage=dict(kind='finite',
+                manifest_ref=asdict(member.manifest_ref), ranges=[[0, position]] if position else [])))
+            if position != total:
+                from .finite_unused import authorization_for_tail
+                digest = authorization_for_tail(stream=stream, manifest_ref=asdict(member.manifest_ref),
+                    position=position, work_satisfactions=work_satisfactions, bounds=bounds)
+                result.setdefault('unused_inputs', []).append(dict(stream=stream, proof_digest=digest,
+                    coverage=dict(kind='finite', manifest_ref=asdict(member.manifest_ref), ranges=[[position, total]])))
     return validate_completion_coverage(result, spec=spec, partition=partition, bounds=bounds)
 
 
@@ -315,10 +351,23 @@ def project_completed_streams(completion, *, physical, store, bounds, frame_call
         spec = specs[channel]
         if selected is not None and not any(stream['edge_id'] == spec.edge_id for stream in selected):
             continue
-        if spec.mode != 'finite_sealed':
-            from .dataflow_channels import completion_has_exact_coverage
+        from .dataflow_channels import completion_has_exact_coverage
+        if spec.mode != 'finite_sealed' or completion_has_exact_coverage(doc):
             if not completion_has_exact_coverage(doc):
                 _fail('older completion lacks exact stream ranges','UNSUPPORTED_CAPABILITY')
+            if spec.mode == 'finite_sealed':
+                state = doc['channel_state']
+                members = {m.partition_id: m for m in channel_producer_completions(state)}
+                if selected is None and completion.partition_id in spec.consumer_partitions:
+                    unused = {contract.checkpoint_stream_id(v['stream']) for v in doc['exact_coverage'].get('unused_inputs', ())}
+                    full_producers = {v['stream']['producer_partition'] for v in doc['exact_coverage']['inputs']
+                        if contract.checkpoint_stream_id(v['stream']) not in unused}
+                    members.update((m.partition_id, m) for m in read_finite_seal_members(
+                        ArtifactRef(**state['seal_ref']), spec=spec, store=store, bounds=bounds, frame_call=actual_call)
+                        if m.partition_id in full_producers)
+                _verify_complete_members(members, spec=spec, store=store, bounds=bounds, frame_call=actual_call)
+            if selected is None and 'unused_inputs' in doc['exact_coverage']:
+                result.setdefault('unused_inputs', []).extend(doc['exact_coverage']['unused_inputs'])
             for direction in (('inputs','outputs') if selected is None else ('outputs',)):
                 result[direction].extend(item for item in doc['exact_coverage'][direction]
                     if selected is None or item['stream'] in selected)
@@ -361,7 +410,10 @@ def project_completed_streams(completion, *, physical, store, bounds, frame_call
     return MappingProxyType({direction: tuple(MappingProxyType(dict(
         stream=contract.decode_checkpoint_stream(item['stream'],bounds=bounds),
         coverage=contract.decode_checkpoint_coverage(item['coverage'],bounds=bounds))) for item in canonical[direction])
-        for direction in ('inputs','outputs')} | {'prefix': contract.decode_checkpoint_prefix(canonical['prefix'],bounds=bounds)})
+        for direction in ('inputs','outputs')} | {'prefix': contract.decode_checkpoint_prefix(canonical['prefix'],bounds=bounds)}
+        | ({'unused_inputs': tuple(MappingProxyType(dict(stream=contract.decode_checkpoint_stream(item['stream'], bounds=bounds),
+            coverage=contract.decode_checkpoint_coverage(item['coverage'], bounds=bounds), proof_digest=item['proof_digest']))
+            for item in canonical['unused_inputs'])} if 'unused_inputs' in canonical else {}))
 
 
 class FiniteBoundaryVerifier:
@@ -370,6 +422,7 @@ class FiniteBoundaryVerifier:
         self.specs = {spec.edge_id: spec for spec in specs if spec.mode == 'finite_sealed'}
         self.store, self.bounds = store, bounds
         self.producers, self.finished_consumers, self.coverages, self.pending = {}, {}, {}, {}
+        self.unused = {}
 
     def _admit_metadata(self):
         # Original candidate/window bounds apply to the proof too; no history
@@ -381,7 +434,7 @@ class FiniteBoundaryVerifier:
         member_fields = lambda member: (member.partition_id, member.generation, member.last_sequence, member.manifest_ref)
         closed = ([(key,member_fields(value)) for key,value in self.producers.items()],
             [(key,tuple(member_fields(member) for member in values.values()))
-                for key,values in self.finished_consumers.items()], self.coverages, self.pending)
+                for key,values in self.finished_consumers.items()], self.coverages, self.pending, self.unused)
         if metadata_bytes(closed) > min(self.bounds.max_control_bytes,self.bounds.max_resident_bytes):
             _fail('finite proof metadata exceeds original byte budget', 'BUDGET_EXCEEDED')
 
@@ -427,11 +480,11 @@ class FiniteBoundaryVerifier:
             if completion_has_exact_coverage(doc):
                 for item in doc['exact_coverage']['inputs']:
                     member = self.finished_consumers[spec.edge_id, completed.partition_id][item['stream']['producer_partition']]
-                    full = [[0, member.last_sequence + 1]] if member.last_sequence >= 0 else []
-                    if (item['coverage']['manifest_ref'] != {name: getattr(member.manifest_ref, name)
-                            for name in ('digest','size_bytes','store_id','key','media_type')}
-                            or item['coverage']['ranges'] != full):
-                        _fail('completed finite input differs from its original sealed manifest')
+                    from .finite_unused import validate_finite_completed_input
+                    position = validate_finite_completed_input(item, unused_inputs=doc['exact_coverage'].get('unused_inputs', ()),
+                        member=member, completion=completed, bounds=self.bounds)
+                    if position != member.last_sequence + 1:
+                        self.unused[spec.edge_id, member.partition_id, completed.partition_id] = position
         self._admit_metadata()
 
     def coverage(self, stream, coverage):
@@ -509,13 +562,22 @@ class FiniteBoundaryVerifier:
                     if (edge, target) in self.finished_consumers:
                         if self.finished_consumers[edge, target][producer] != original:
                             _fail('completed consumer seal differs from this original producer', 'FENCED')
-                        ref, ranges = original.manifest_ref, full
+                        position = self.unused.get((edge, producer, target), total)
+                        ref, ranges = original.manifest_ref, ([[0, position]] if position else [])
                     else:
                         ref, ranges = self.coverages.get((edge, producer, target), (None, None))
-                    if ref != original.manifest_ref or ranges != full:
+                    expected_position = self.unused.get((edge, producer, target), total)
+                    expected_ranges = [[0, expected_position]] if expected_position else []
+                    if ref != original.manifest_ref or ranges != expected_ranges:
                         _fail('finite producer has missing or changed consumer coverage')
                     selections[target] = ranges
-                results[edge, producer] = verify_finite_manifest(spec=spec, producer_partition=producer,
-                    manifest_ref=original.manifest_ref, total_frames=total, selections=selections,
-                    store=self.store, bounds=self.bounds)
+                # Only a full set of authenticated consumer authorizations can
+                # shorten this verification. An absent/shared live consumer still
+                # retains demand for the original complete manifest.
+                stops = [self.unused.get((edge, producer, target), total)
+                         for target in exchange_stream_targets(spec, producer)]
+                stop = max(stops, default=total)
+                results[edge, producer] = _scan_finite_ranges(spec=spec, producer_partition=producer,
+                    manifest_ref=original.manifest_ref, total_frames=total, ranges=selections,
+                    store=self.store, bounds=self.bounds, stop_at=stop if stop < total else None)
         return MappingProxyType(results)

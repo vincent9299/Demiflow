@@ -13,7 +13,7 @@ from ..contracts.recovery_contract import document
 
 def decode_completion_coverage(value, *, bounds):
     """Normalize the two closed lists using the original stream/range codecs."""
-    if not isinstance(value, Mapping) or set(value) != {'inputs', 'outputs', 'prefix'}:
+    if not isinstance(value, Mapping) or set(value) not in ({'inputs', 'outputs', 'prefix'}, {'inputs', 'outputs', 'prefix', 'unused_inputs'}):
         raise DataflowError('INVALID_CONTRACT', 'Completion requires closed exact input/output coverage')
     prefix = contract.decode_checkpoint_prefix(value['prefix'], bounds=bounds)
     result, blocks = {'prefix': thaw_json(prefix)}, set()
@@ -38,6 +38,9 @@ def decode_completion_coverage(value, *, bounds):
                 raise DataflowError('BUDGET_EXCEEDED', 'Completion exact blocks exceed their joint window')
             entries.append(dict(stream=thaw_json(stream), coverage=thaw_json(coverage)))
         result[direction] = sorted(entries, key=lambda item: contract.checkpoint_stream_id(item['stream']))
+    if 'unused_inputs' in value:
+        from .finite_unused import decode_unused_inputs
+        result['unused_inputs'] = decode_unused_inputs(value['unused_inputs'], inputs=result['inputs'], bounds=bounds)
     document(result, min(bounds.max_control_bytes, bounds.max_state_bytes))
     return result
 
@@ -53,6 +56,10 @@ def project_completion_coverage(value, *, specs, bounds):
             if spec is None:
                 raise DataflowError('FENCED', 'Completion coverage names an unowned channel')
             result[spec.channel_id][direction].append(item)
+    if 'unused_inputs' in value:
+        for spec in specs:
+            result[spec.channel_id]['unused_inputs'] = [item for item in value['unused_inputs']
+                if item['stream']['edge_id'] == spec.edge_id]
     for spec in specs:
         result[spec.channel_id]['prefix'] = {
             name: [item for item in value['prefix'][name] if item['stream']['edge_id'] == spec.edge_id]

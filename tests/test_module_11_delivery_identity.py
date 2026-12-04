@@ -26,6 +26,20 @@ class Endpoint:
         self.sent = []
         self.fail = None
 
+    def binding_snapshot(self):
+        from collections import namedtuple
+        from demiflow.execution.contracts.dataflow import TransportEndpoint
+        Snapshot = namedtuple('Snapshot', 'worker_identity installed_transport work work_started')
+        physical, work = self.logical_worker_identity
+        installed = getattr(self, '_transport_endpoint', TransportEndpoint(
+            physical[0], None, physical[1], 'host', 'process', 'domain',
+            ('local_channel', 'tcp'), ('records', 'record_frames')))
+        return Snapshot(physical, installed, None if work is None else (*work, self.partition),
+                        self._work_started if work is not None else False)
+
+    def input_dispatch_ready(self, command):
+        return True  # This transport fixture has no checkpoint capture.
+
     def send_business(self, command):
         if command['kind'] == self.fail:
             self.fail = None
@@ -590,6 +604,7 @@ def test_peer_credit_reader_release_and_actual_producer_release_remain_distinct(
     a.bind_peer(b.endpoint, shared_allowed=True)
     b.bind_peer(a.endpoint, shared_allowed=True)
     producer._transport_endpoint = a.endpoint
+    producer.logical_worker_identity = ((a.endpoint.allocation_id, a.endpoint.boot_id), producer.logical_worker_identity[1])
     value = record({'value': 1})
     locator = a.put((value,), format='records', row_count=1, encoded_bytes=value.encoded_bytes,
                     carriers=('local_channel',), deadline_ms=500)
