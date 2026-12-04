@@ -22,7 +22,12 @@ def _locked(method):
 class ResidentProjection:
     """Combine one owner's ordinary resident bytes and original native pins."""
     def __init__(self, owner, bounds, values):
-        self.owner, self.bounds, self.values = owner, bounds, values
+        # Projection/cache are part of this owner, not an additional owner
+        # of it. Keep actual old query pins via their finalizer below; the
+        # ordinary bound-method backedge must not await cyclic GC to retire.
+        self._owner_ref = weakref.ref(owner)
+        self._values_ref = weakref.WeakMethod(values)
+        self.bounds = bounds
         self.lock = threading.RLock()
         self.account = self.wakeup = None
         self.revision = 0
@@ -32,6 +37,19 @@ class ResidentProjection:
         self._retired = {}
         self._busy = False
         self._reservation = False
+
+    @property
+    def owner(self):
+        owner = self._owner_ref()
+        if owner is None:
+            raise DataflowError('FENCED', 'Resident projection owner has actually exited')
+        return owner
+
+    def values(self):
+        values = self._values_ref()
+        if values is None:
+            raise DataflowError('FENCED', 'Resident projection values have actually exited')
+        return values()
 
     @staticmethod
     def _metadata(holdings):
@@ -78,11 +96,11 @@ class ResidentProjection:
         self._retired[key] = (weakref.ref(old), old.holdings, self._metadata(old.holdings))
         #16's local immutable snapshot must support weak references: only the
         # actual last external pin can establish release of this older view.
-        weakref.finalize(old, self._released, key)
+        weakref.finalize(old, self._released, key, self.owner)
         self._cache = None
 
     @_locked
-    def _released(self, key):
+    def _released(self, key, original_owner):
         self._retired.pop(key, None)
         if self._busy:
             return
