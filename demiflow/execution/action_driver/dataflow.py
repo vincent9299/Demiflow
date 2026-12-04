@@ -1289,6 +1289,8 @@ class DataflowExecution:
                 compiled = self._compilation.admit_compiled(self._request, compiled, bounds=self._bounds)
             graph = stage_dataflow_programs(compiled, action=self._action, store=self._store,
                                             bounds=self._bounds, worker_mode=self._policy.worker_mode)
+            # 06 owns the authenticated program_loads projection. Preserve
+            # this exact staged graph for both physical compile passes/seal.
             snapshots, splits, source_declarations = [], [], []
             for declaration in compiled.declarations:
                 if declaration.source_spec is None:
@@ -1483,7 +1485,8 @@ class DataflowExecution:
         if graph.jobs:
             from .fit import FitDependencies
             self._fit = FitDependencies(action=self._action, services=self._services, graph=graph,
-                    physical=physical, sealed=sealed, scheduler=self._scheduler, check_stop=self._check_stop)
+                    physical=physical, sealed=sealed, scheduler=self._scheduler, check_stop=self._check_stop,
+                    deadline=self._began_at + self._bounds.timeout_ms / 1000)
             if self._graph_write is not None:
                 self._graph_write.retain_output = self._fit.retain_graph_output
                 self._graph_write.confirm_output = self._fit.confirm_graph_output

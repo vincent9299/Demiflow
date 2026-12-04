@@ -70,6 +70,8 @@ class GapHandoff:
                 registration = e._checkpoint.register_capture(c.cut.cut_id,
                     logical_unit=(work.stage_id, work.partition_id), works={receiver_id: work},
                     assignments={receiver_id: owner}, completed={}, role='material_only', gap_binding=binding)
+                if registration.native_binding['schema'] != 'demiflow.checkpoint_capture.v2':
+                    raise DataflowError('FENCED', 'New gap fragment requires its original range-qualified v2 binding')
                 deadline = self._remaining()
                 self._hold(registration.native_binding)
                 command = checkpoint_capture_command(None, capture_id=registration.capture_id,

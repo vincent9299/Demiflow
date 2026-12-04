@@ -78,6 +78,11 @@ def limits_case():
     owner=cut.work_assignments[work.work_id]
     sent=[]
     endpoint=NS(execution_view=lambda:NS(assignment=assignment),send_business=sent.append,flush_business=lambda:None)
+    def request_frontier(*,work_id,assignment_epoch,request_id):
+        from demiflow.execution.contracts.work_satisfaction import request_work_frontier
+        sent.append(request_work_frontier(run_id='run',allocation_id=owner[0],boot_id=owner[1],
+            work_id=work_id,assignment_epoch=assignment_epoch,request_id=request_id,bounds=b))
+    endpoint.request_work_frontier=request_frontier
     ex=NS(_cancelled=False,_publication_stopping=False,_state='running',_bounds=b,
         _physical=NS(plan_id=physical.plan_id,plan_revision=1,stages=(stage,),exchanges=physical.exchanges),
         _graph=NS(nodes=nodes,edges=(*graph.edges,*branches),sources=(),terminals=(terminal,)),
@@ -526,7 +531,8 @@ def test_whole_dispatch_authorizes_registers_sends_then_activates_exact_receipt(
     assert not sum(budget.usage().values())
 
 
-def test_two_gap_fragments_keep_distinct_registration_and_seal_only_actual_adoptions(monkeypatch):
+@pytest.mark.parametrize('native_version',['v2','v1'])
+def test_two_gap_fragments_keep_distinct_registration_and_seal_only_actual_adoptions(monkeypatch,native_version):
     """M03-X-dynamic-gap-installation: doubles at 08/11/13 and pending 16 decoder."""
     from copy import deepcopy
     from demiflow.execution.action_driver.gap_handoff import GapHandoff
@@ -554,7 +560,7 @@ def test_two_gap_fragments_keep_distinct_registration_and_seal_only_actual_adopt
         key=identity(['original-gap-range',gap_binding['start_range']])
         previous=registered.setdefault(key,gap_binding)
         assert previous==gap_binding
-        native=dict(schema='demiflow.checkpoint_capture.v1',cut_key=checkpoint_storage_key('action',cut_id),
+        native=dict(schema='demiflow.checkpoint_capture.'+native_version,cut_key=checkpoint_storage_key('action',cut_id),
             cut_id=cut_id,unit_id=checkpoint_logical_unit_id(plan_revision=physical.plan_revision,
                 stage_id=work.stage_id,partition_id=work.partition_id),
             plan_revision=physical.plan_revision,role=role,request_digest=identity(['request',gap_binding]),
@@ -597,6 +603,10 @@ def test_two_gap_fragments_keep_distinct_registration_and_seal_only_actual_adopt
         endpoint.adopt_checkpoint_gap=lambda value,**kw:receipt if value is command else pytest.fail('changed adoption')
         checkpoint.observe_gap_adopted=lambda event:adopted.add(key) if event is receipt else pytest.fail('synthetic ACK')
         handoff._adopt(fragment)
+    if native_version=='v1':
+        with pytest.raises(DataflowError,match='range-qualified v2'):advance()
+        assert not sent and not installed and not sealed
+        return
     with pytest.raises(DataflowError,match='CAPACITY_PENDING'):advance()
     first_key,=registered
     assert len(installed)==len(sent)==1 and not sealed

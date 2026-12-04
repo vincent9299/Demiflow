@@ -191,10 +191,13 @@ def request_terminal_frontier(ex, endpoint, work, epoch):
         work.work_id, epoch, ex._limit])
     command = request_work_frontier(run_id=ex._run_id(), allocation_id=allocation, boot_id=boot,
         work_id=work.work_id, assignment_epoch=epoch, request_id=request_id, bounds=ex._bounds)
-    ex._control_residency.reserve_retained(command, copies=3)
-    ex._terminal_frontier_requests.setdefault(work.work_id, dict(command=command, reply=None))
-    endpoint.send_business(dict(command))
-    endpoint.flush_business()
+    previous = ex._terminal_frontier_requests.get(work.work_id)
+    if previous is not None and previous['command'] != command:
+        raise DataflowError('FENCED', 'Frontier request changed its original work or demand')
+    if previous is None:
+        ex._control_residency.reserve_retained(command, copies=3)
+        ex._terminal_frontier_requests[work.work_id] = dict(command=command, reply=None)
+    endpoint.request_work_frontier(work_id=work.work_id, assignment_epoch=epoch, request_id=request_id)
 
 
 def accept_terminal_frontier(ex, event, endpoint):

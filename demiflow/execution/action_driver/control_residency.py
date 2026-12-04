@@ -155,6 +155,9 @@ class DriverControlResidency:
         self._frames, self._events, self._raw, self._auxiliary = {}, {}, {}, {}
         self._completion_reservations = {}
         self._completion_events = {}
+        from threading import RLock
+        self._completion_lock = RLock()
+        self._prepaid_returns = {}
         # id keys alone cannot own received values: a discarded event's id may
         # be reused before cleanup and overwrite an otherwise still live hold.
         self._received_values = {}
@@ -256,12 +259,14 @@ class DriverControlResidency:
 
     def retire_completion(self, work_id):
         """Return its original hold only after the pending DTO has been dropped."""
-        if work_id in self.execution._pending_completions or work_id in self._completion_events:
-            raise DataflowError('UNKNOWN_EFFECT', 'Pending completion still owns its original memory')
-        item = self._completion_reservations.get(work_id)
-        if item is not None:
-            item['hold'].release()
-            del self._completion_reservations[work_id]
+        with self._completion_lock:
+            if (work_id in self.execution._pending_completions or work_id in self._completion_events
+                    or any(loan.item['work'].work_id == work_id for loan in self._prepaid_returns.values())):
+                raise DataflowError('UNKNOWN_EFFECT', 'Pending completion still owns its original memory')
+            item = self._completion_reservations.get(work_id)
+            if item is not None:
+                item['hold'].release()
+                del self._completion_reservations[work_id]
 
     def frame_admission(self, endpoint):
         return _FrameAdmission(self, endpoint)
@@ -271,6 +276,9 @@ class DriverControlResidency:
         key = id(event)
         if key in self._events:
             return True
+        returned = self._borrow_return_event(event)
+        if returned is not None:
+            return returned
         borrowed = self._borrow_completion_event(event)
         if borrowed is not None:
             return borrowed
@@ -298,6 +306,10 @@ class DriverControlResidency:
         separate ingress owner until finish_event. Neither path demands a
         second completion grant while the original lane is fully prepaid.
         """
+        with self._completion_lock:
+            return self._borrow_completion_event_locked(event)
+
+    def _borrow_completion_event_locked(self, event):
         if event.kind != 'work_finished':
             return None
         item = self._completion_reservations.get(event.work_id)
@@ -308,6 +320,8 @@ class DriverControlResidency:
         existing = self._completion_events.get(event.work_id)
         if existing is not None:
             return existing is event
+        if any(loan.item is item for loan in self._prepaid_returns.values()):
+            return False
         size = 5 * owned_control_memory(event, maximum=item['peak'])
         pending = self.execution._pending_completions.get(event.work_id)
         if pending is not None:
@@ -316,6 +330,27 @@ class DriverControlResidency:
             raise DataflowError('BUDGET_EXCEEDED', 'Completion receipt exceeds its prepaid processing peak')
         self._completion_events[event.work_id] = event
         return True
+
+    def _borrow_return_event(self, event):
+        """Admit required cleanup before materializing on the original peak."""
+        if not control_completion(event.kind, event.payload):
+            return None
+        with self._completion_lock:
+            item = self._completion_reservations.get(event.work_id)
+            if item is None:
+                return None
+            if (event.allocation_id, event.boot_id, event.assignment_epoch) != (*item['owner'], item['epoch']):
+                raise DataflowError('FENCED', 'Return changed its prepaid original work owner')
+            if id(event) in self._prepaid_returns:
+                return True
+            from .prepaid_return import PrepaidReturn, return_room
+            size = 5 * owned_control_memory(event, maximum=item['peak']) + _reply_workspace(event.kind) + 8192
+            if size > item['peak']:
+                raise DataflowError('BUDGET_EXCEEDED', 'Return exceeds its original completion peak')
+            if size > return_room(self, item):
+                return False
+            self._prepaid_returns[id(event)] = PrepaidReturn(self, event, item, size)
+            return True
 
     def event_from_frame(self, frame, event):
         hold = self._frames.pop(id(frame), None)
@@ -350,6 +385,9 @@ class DriverControlResidency:
 
     def discard_event(self, event):
         """Drop only a consumed/refused receive copy, never an effect/exit fact."""
+        loan = self._prepaid_returns.get(id(event))
+        if loan is not None and not loan.claimed:
+            loan.release()
         hold = self._events.get(id(event))
         if hold is not None:
             hold.release()
@@ -410,6 +448,19 @@ class DriverControlResidency:
         self._received_values.pop(id(hold), None)
 
     def claim_event(self, event, *, size, lane, coexisting=()):
+        returned = self._borrow_return_event(event)
+        if returned is False:
+            return False
+        if returned is True:
+            loan = self._prepaid_returns[id(event)]
+            if lane != 'completion' or loan.claimed:
+                raise DataflowError('FENCED', 'Return changed its original processing owner')
+            if size > loan.size and not loan.grow(size - loan.size):
+                return False
+            if size < loan.size:
+                loan.shrink_to(size)
+            loan.claimed = True
+            return loan
         hold = self._events.get(id(event))
         if hold is None:
             return None
@@ -434,6 +485,9 @@ class DriverControlResidency:
         this handler needs to transfer its already admitted input into state.
         Actual returns retain their separate completion room.
         """
+        returned = self._borrow_return_event(event)
+        if returned is not None:
+            return returned
         borrowed = self._borrow_completion_event(event)
         if borrowed is not None:
             return borrowed
@@ -481,6 +535,9 @@ class DriverControlResidency:
     def event_port(self, event):
         """Current original input pays additional control-artifact materialization."""
         from demiflow.execution.journal.control_decode import ControlDecode
+        loan = self._prepaid_returns.get(id(event))
+        if loan is not None:
+            return ControlDecode(loan)
         hold = self._events.get(id(event))
         if hold is None and self._completion_events.get(event.work_id) is event:
             # WorkCompletion decoding itself uses its prepaid peak. Original
@@ -492,6 +549,9 @@ class DriverControlResidency:
         return ControlDecode(hold)
 
     def finish_event(self, event):
+        loan = self._prepaid_returns.get(id(event))
+        if loan is not None and not loan.claimed:
+            loan.release()
         frame_key = self._event_frames.get(id(event))
         if frame_key is not None:
             del self._frame_consumers[frame_key][id(event)], self._event_frames[id(event)]
@@ -517,6 +577,11 @@ class DriverControlResidency:
         """Called after the original queues/readers are dropped, not cancellation."""
         if self.execution is None:
             return
+        with self._completion_lock:
+            if any(loan.claimed for loan in self._prepaid_returns.values()):
+                raise DataflowError('UNKNOWN_EFFECT', 'Original return processor still owns completion memory')
+            for loan in tuple(self._prepaid_returns.values()):
+                loan.release()
         self.execution._polled_events.clear()
         for field in _RETAINED_FIELDS:
             if field in ('_publication_frontiers', '_capture_progress_frontiers', '_chunk_gc_cursor',

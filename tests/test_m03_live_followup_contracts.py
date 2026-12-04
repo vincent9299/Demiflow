@@ -30,5 +30,6 @@ def test_gap_saved_unknown_adoption_keeps_original_command_and_real_receipt(monk
     assert fragment['adopted'] is receipt[0]
     assert pending.gap_adopted[registration.capture_id] is receipt[0]
     assert handoff.observe(saved) and calls[2]==calls[0]
-    released=replace(saved,kind='checkpoint_released')
+    released=replace(saved,kind='checkpoint_released',
+        payload={key:saved.payload[key] for key in ('cut_id','capture_id')})
     assert handoff.observe(released) and handoff.all_released
