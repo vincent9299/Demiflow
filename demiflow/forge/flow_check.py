@@ -1130,7 +1130,8 @@ class FlowChecker:
         capability = check_action(kind, values)
         if not capability['supported']:
             self.fail('FL-07', capability['reason'], node, module,cause='unsupported')
-        callable_ports = {p['name']: p for p in sem['callable_ports']}
+        callable_ports = {tuple(p.get('path', (p['name'],))): p for p in sem['callable_ports']}
+        direct_callables = {path[0] for path in callable_ports if len(path) == 1}
         primary = next((p['name'] for p in callable_ports.values() if p['role'] == 'transform'), None)
         managed_selection = values.get('fn') if kind in ('map', 'map_batches') else None
         if not (isinstance(managed_selection, DeclaredValue) and managed_selection.type == scalar('model_selection')):
@@ -1138,7 +1139,7 @@ class FlowChecker:
         if managed_selection is not None:
             primary = None  # A model value is never an ordinary callable/actor.
         for name, value in values.items():
-            if name not in callable_ports and name != 'catch' and self._has_callback(value):
+            if name != 'catch' and self._has_undeclared_callback(value, (name,), callable_ports):
                 self.fail('OP-02', 'Callback is not a declared native callable port: ' + name, node, module)
         inputs = []
         if kind == 'embeddings' and not (isinstance(values.get('model'), DeclaredValue)
@@ -1670,33 +1671,50 @@ class FlowChecker:
             if kind == "materialize":
                 stream = False
         try:
-            for name, port in callable_ports.items():
+            for path, port in callable_ports.items():
                 if port['role'] != 'predicate':
                     continue
-                definition = values[name]
+                name = '.'.join(path)
+                definition = self._callable_value(values, path, node, module)
                 if definition is None and port['optional']:
                     continue
+                if not isinstance(definition, Definition):
+                    self.fail('OP-02', 'Predicate must resolve to a project function: ' + name, node, module)
                 callbacks[name] = {'module': definition.module, 'name': definition.node.name, 'line': definition.node.lineno}
+                # A nested native predicate can consume a raw result or fixed
+                # batch, not necessarily the public Dataset's input row. Its
+                # owner retains that value contract; the host proves the exact
+                # source function, synchronous bool return and call arity.
+                argument = ({**scalar('record'), 'fields': inputs[0].fields}
+                            if len(path) == 1 else scalar('unknown'))
+                if path == ('cache', 'when') and managed_selection is None:
+                    argument = {**scalar('record'), 'fields': inputs[0].fields}
+                elif path == ('cache', 'cache_when') and description is not None:
+                    argument = description['returns']
                 try:
-                    predicate = self.operators.describe(definition)
+                    predicate = (self.operators.describe(definition) if len(path) == 1
+                                 else self._nested_predicate(definition, argument))
                 except InspectionError as exc:
                     self._defer(exc)
                     opaque = True
                     continue
                 if predicate['class'] or predicate['async'] or not compatible(predicate['returns'], scalar('bool')):
                     self.fail('OP-02', 'Predicate must be a synchronous function returning bool', node, module)
-                actual = bind_parameters(predicate['parameters'], [{**scalar('record'), 'fields': inputs[0].fields}], {},
+                actual = bind_parameters(predicate['parameters'], [argument], {},
                                          defaults={k: literal_type(v) for k, v in predicate['defaults'].items()})
-                if not unknown_input and any(
+                if not unknown_input and argument['kind'] != 'unknown' and any(
                         not compatible(actual[p['name']], p['type']) for p in predicate['parameters'] if p['name'] in actual):
                     self.fail('FL-06', 'Predicate input conflicts with declared row', node, module)
                 try:
                     self.operators.check(predicate)
                 except InspectionError as exc:
                     self._defer(exc)
-                callable_facts.append({'name': name, 'role': port['role'], 'returns': predicate['returns'], 'async': False})
+                fact = {'name': port['name'], 'role': port['role'], 'returns': predicate['returns'], 'async': False}
+                if 'path' in port:
+                    fact['path'] = list(path)
+                callable_facts.append(fact)
             ordinary = {key: value for key, value in values.items()
-                        if key not in sem["datasets"] and key not in callable_ports}
+                        if key not in sem["datasets"] and key not in direct_callables}
             if managed_selection is not None:
                 from ..data.training import validate_model_call_options
                 validate_model_call_options(self._json_value(ordinary), scalar=kind == 'map', described_catch=True)
@@ -1936,6 +1954,55 @@ class FlowChecker:
         if isinstance(value, dict):
             return any(self._has_callback(v) for v in value.values())
         return False
+
+    def _has_undeclared_callback(self, value, path, ports):
+        """Accept only an exact native-declared leaf, never its whole mapping."""
+        if path in ports:
+            return False
+        if type(value) is dict:
+            return any(self._has_undeclared_callback(child, path + (key,), ports)
+                       for key, child in value.items())
+        if type(value) in (list, tuple):
+            return any(self._has_undeclared_callback(child, path + (index,), ports)
+                       for index, child in enumerate(value))
+        return self._has_callback(value)
+
+    def _callable_value(self, values, path, node, module):
+        """Extract a validated native path without importing a project value."""
+        value = values
+        for key in path:
+            if value is None:
+                return None
+            if type(value) is not dict:
+                self.fail('OP-02', 'Native callable path requires a mapping: ' + '.'.join(path), node, module)
+            value = value.get(key)
+        return value
+
+    def _nested_predicate(self, definition, argument):
+        """Check source against its native predicate contract, without invoking it.
+
+        Missing annotations use the declared argument and required bool result
+        as checking context. The original operator checker still has to prove
+        the actual body; unknown expressions remain unproven. No source AST,
+        function identity or runtime signature is rewritten.
+        """
+        node, module = definition.node, definition.module
+        if not isinstance(node, ast.FunctionDef):
+            self.fail('OP-02', 'Predicate must be a synchronous project function', node, module)
+        params = parameters(node)
+        default_values = defaults(node, self.tree, module)
+        actual = bind_parameters(params, [argument], {},
+                                 defaults={name: literal_type(value) for name, value in default_values.items()})
+        for parameter in params:
+            if parameter['kind'] in {'VAR_POSITIONAL', 'VAR_KEYWORD', 'POSITIONAL_ONLY'}:
+                self.fail('OP-02', 'Variadic/positional-only predicate parameters are unsupported', node, module)
+            annotation = parameter.pop('annotation')
+            parameter['type'] = (self.operators.annotation(annotation, module) if annotation is not None
+                                 else actual[parameter['name']])
+        return {'definition': definition, 'node': node, 'parameters': params, 'defaults': default_values,
+                'returns': self.operators.annotation(node.returns, module) if node.returns is not None else scalar('bool'),
+                'async': False, 'generator': any(isinstance(child, (ast.Yield, ast.YieldFrom)) for child in ast.walk(node)),
+                'class': None}
 
     def _value_type(self, value):
         if isinstance(value, RuntimeValue):

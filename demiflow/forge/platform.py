@@ -271,7 +271,9 @@ def _record(identifier, value, owner_module, root, limits, member_owner=None, *,
         if version == 2 and "format" in semantics:
             ports = semantics['callable_ports']
             semantics = {key: semantics[key] for key in ("format", "kind", "datasets", "effects", "execution")}
-            semantics['callable'] = ports[0]['name'] if len(ports) == 1 and ports[0]['role'] == 'transform' else None
+            transforms = [port for port in ports if port['role'] == 'transform'
+                          and tuple(port.get('path', (port['name'],))) == (port['name'],)]
+            semantics['callable'] = transforms[0]['name'] if len(transforms) == 1 else None
             semantics["format"] = "demiflow_api_flow_v1"
     return {
         "id": identifier, "kind": kind, "origin": origin,
@@ -386,7 +388,7 @@ def native_handlers(record):
     The enclosing inspection binds and rechecks the complete platform snapshot.
     """
     from functools import partial
-    from ..data.flow_contract import handler_identity
+    from ..data.flow_contract import handler_identity, validate_semantics
 
     root = Path(__file__).resolve().parents[1]
     origin = record["origin"]
@@ -404,7 +406,16 @@ def native_handlers(record):
         value = value.__func__
     if not (isinstance(value,types.FunctionType) or type(value) is type) or type(value) is type and record["native_semantics"].get("role")!="value":
         raise ForgeError("Native API has no function or pure declaration contract")
-    if vars(value).get("__demiflow_flow__") != record["native_semantics"]:
+    # The native owner canonicalizes optional callable paths. Catalog JSON
+    # encodes its tuples as arrays; compare the same validated declaration on
+    # both sides, never accept a caller-supplied path or handler as authority.
+    parameters = record['signature'].get('parameters', [])
+    try:
+        original = validate_semantics(vars(value).get('__demiflow_flow__'), parameters)
+        inspected = validate_semantics(record['native_semantics'], parameters)
+    except (TypeError, ValueError) as error:
+        raise ForgeError('Native callable declaration is invalid') from error
+    if original != inspected:
         raise ForgeError("Native declaration differs from the inspected catalogue")
     handlers = vars(value).get("__demiflow_flow_handlers__", {})
     if set(handlers) != {"normalize", "resource_references", "analyze"}:
