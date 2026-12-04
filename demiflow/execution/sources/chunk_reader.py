@@ -455,7 +455,14 @@ class SourceChunkReader:
 
     @property
     def native_holdings(self):
-        return () if self.reader._chunk_setup_pending else self.reader.native_holdings
+        """The wrapped reader's NativeHoldingSnapshot (empty until set up)."""
+        return self.reader.native_holdings
+
+    def bind_native_accounting(self, account, *, bounds):
+        self.reader.bind_native_accounting(account, bounds=bounds)
+
+    def bind_native_wakeup(self, wakeup):
+        self.reader.bind_native_wakeup(wakeup)
 
     @property
     def hydration_bytes(self):

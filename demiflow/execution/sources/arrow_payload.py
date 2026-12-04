@@ -243,6 +243,7 @@ def native_source_rows(batch, *, reader, extra_fields=()):
         row_memory = metadata_structure_bound(row_template)
         previous_block = reader._native_source_block
         previous_hold = reader._native_source_hold
+        block_hold = None
         try:
             for start in range(0, batch.num_rows, count):
                 reader._services.check_stop()
@@ -269,6 +270,11 @@ def native_source_rows(batch, *, reader, extra_fields=()):
                 layout = dict(schema='demiflow.buffer_layout.v1', records=records, values=current, buffers=spans)
                 validate_buffer_layout(layout, views, bounds=bounds, allow_unbound=True)
                 block = BufferBlock(layout, views, batch, backing)
+                # The block is a hold of this reader before any row of it is
+                # exposed; its workspace was admitted in the frame just above.
+                hold = reader._native_add(block, 'block', admitted=True)
+                reader._native_remove(block_hold)
+                block_hold = hold
                 reader._native_source_block = block
                 reader._native_source_hold = metadata + (0 if isinstance(reader, FileReader) else backing)
                 del current, records, layout
@@ -278,5 +284,6 @@ def native_source_rows(batch, *, reader, extra_fields=()):
         finally:
             reader._native_source_block = previous_block
             reader._native_source_hold = previous_hold
+            reader._native_remove(block_hold)
 
     return rows()

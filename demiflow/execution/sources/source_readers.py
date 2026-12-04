@@ -106,36 +106,6 @@ def _native_pending(reader, fragment_id, row_offset, start_sequence, rows):
         reader._snapshot.source_id, reader._split.split_id, reader._schema_ref, reader._material_refs)
 
 
-def _arrow_holding_facts(parent):
-    """BufferHoldingFacts for one live Arrow parent batch held by this reader.
-
-    Spans are the complete distinct backing ranges of its buffers (parents
-    followed, overlapping views merged); the reader charges that body itself.
-    """
-    from demiflow.execution.contracts.buffer_layout import BufferHoldingFacts
-    import pyarrow as pa
-    spans = set()
-    def visit(array):
-        for buffer in array.buffers():
-            while buffer is not None and isinstance(buffer, pa.Buffer) and buffer.parent is not None:
-                buffer = buffer.parent
-            if buffer is not None and buffer.size:
-                spans.add((buffer.address, buffer.address + buffer.size))
-        dictionary = getattr(array, 'dictionary', None)
-        if dictionary is not None:
-            visit(dictionary)
-    for column in parent.columns:
-        visit(column)
-    merged = []
-    for start, stop in sorted(spans):
-        if merged and start <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(stop, merged[-1][1]))
-        else:
-            merged.append((start, stop))
-    backing = sum(stop - start for start, stop in merged)
-    return BufferHoldingFacts(parent, id(parent), tuple(merged), backing, 0, backing)
-
-
 def _native_pending_records(reader, native, bounds):
     """Hydrate unconfirmed native rows into their original Record form."""
     from demiflow.execution.sources.arrow_payload import fallback_row
@@ -293,6 +263,12 @@ class _BaseReader:
         # Local monotonic revision of this reader's native holdings: accept,
         # slice handoff, acknowledgement and real release each advance it.
         self._native_revision = 0
+        # hold_id -> the live original parent (Arrow batch or BufferBlock).
+        self._native_holds = {}
+        self._native_hold_sequence = 0
+        self._native_parent_hold = None
+        self._native_account = None
+        self._native_wakeup = None
         self._lease_ref: ArtifactRef | None = None
         # _stopped: no further read/open/scope switch. _closed: physical
         # cleanup finished. A failed cleanup leaves _stopped without _closed,
@@ -352,21 +328,88 @@ class _BaseReader:
         """Live source/probe hydration objects, excluding native_holdings."""
         return self._hydration_bytes
 
+    # -- M09-M16-PUBLIC-BACKING-HOLDING-FACTS: 16 NativeHoldingSnapshot ------
     @property
-    def native_holdings(self) -> tuple:
-        """Original BufferHoldingFacts for every live native parent (remainders too)."""
-        from demiflow.execution.contracts.buffer_layout import buffer_block_holding_facts
-        facts, seen = [], set()
-        block = self._native_source_block
-        if block is not None:
-            facts.append(buffer_block_holding_facts(block))
-            seen.add(id(block))
-        scan = self._pinned_scan
-        for parent in (self._native_parent, None if scan is None else scan._current_parent):
-            if parent is not None and id(parent) not in seen:
-                seen.add(id(parent))
-                facts.append(_arrow_holding_facts(parent))
-        return tuple(facts)
+    def native_holdings(self):
+        """16 NativeHoldingSnapshot(revision, ((hold_id, BufferHoldingFacts), ...)).
+
+        Each live original parent (native batch remainder/slice parent, probe
+        batch, native source BufferBlock) is one hold for its actual borrow;
+        Arrow parents use 16 native_buffer_holding_facts (full body charge,
+        pinned), blocks the existing buffer_block_holding_facts. The revision
+        is this reader's local monotonic value, never compared across owners.
+        """
+        from demiflow.execution.contracts.buffer_layout import NativeHoldingSnapshot
+        return NativeHoldingSnapshot(self._native_revision, tuple(
+            (hold_id, self._native_facts(value)) for hold_id, value in self._native_holds.items()))
+
+    def _native_facts(self, value):
+        from demiflow.execution.contracts.buffer_layout import (
+            BufferBlock, buffer_block_holding_facts, native_buffer_holding_facts)
+        if type(value) is BufferBlock:
+            return buffer_block_holding_facts(value)
+        return native_buffer_holding_facts(value, bounds=self._services.bounds)
+
+    def bind_native_accounting(self, account, *, bounds) -> None:
+        """Bind account(owner, snapshot) of the original physical frame (09).
+
+        Additions are proposed through it before any reference is exposed and
+        a rejection changes no hold or revision; removals are reported after
+        the real release. Binding submits the current snapshot; None unbinds.
+        It creates no budget: the callback owns the cross-owner span union.
+        """
+        if (account is not None and not callable(account)) or bounds != self._services.bounds:
+            raise DataflowError('INVALID_CONTRACT', 'Native account requires original bounds and callback')
+        if account is not None:
+            account(self, self.native_holdings)
+        self._native_account = account
+
+    def bind_native_wakeup(self, wakeup) -> None:
+        """Bind the existing instance wakeup for actual local holding changes."""
+        if wakeup is not None and not callable(wakeup):
+            raise DataflowError('INVALID_CONTRACT', 'Native wakeup must be callable')
+        self._native_wakeup = wakeup
+
+    def _native_add(self, value, kind, *, admitted=False):
+        """Admit one new live parent before it is exposed; return its hold_id.
+
+        With a bound physical account, the proposed next snapshot is admitted
+        there (a rejection leaves this reader unchanged). Otherwise the full
+        parent goes through the original frame decode admission, unless the
+        caller already admitted it in that same frame.
+        """
+        from demiflow.execution.contracts.buffer_layout import NativeHoldingSnapshot
+        hold_id = 'source-%s-%d' % (kind, self._native_hold_sequence + 1)
+        facts = self._native_facts(value)
+        if self._native_account is not None:
+            current = self.native_holdings
+            self._native_account(self, NativeHoldingSnapshot(self._native_revision + 1,
+                                                             current.holdings + ((hold_id, facts),)))
+        elif not admitted:
+            self._admit_decode(facts.backing_bytes + facts.layout_bytes)
+        self._native_hold_sequence += 1
+        self._native_holds[hold_id] = value
+        self._native_revision += 1
+        self._native_notify(report=False)
+        return hold_id
+
+    def _native_remove(self, hold_id):
+        """Report one hold's real release (after it happened)."""
+        if hold_id is None or self._native_holds.pop(hold_id, None) is None:
+            return
+        self._native_revision += 1
+        self._native_notify()
+
+    def _native_changed(self):
+        """Slice handoff / acknowledgement: same parents, new local revision."""
+        self._native_revision += 1
+        self._native_notify()
+
+    def _native_notify(self, *, report=True):
+        if report and self._native_account is not None:
+            self._native_account(self, self.native_holdings)
+        if self._native_wakeup is not None:
+            self._native_wakeup()
 
     @property
     def retained_bytes(self):
@@ -420,7 +463,7 @@ class _BaseReader:
                 or not 0 < count <= native.row_count):
             raise DataflowError('INVALID_CONTRACT', 'Native acknowledgement exceeds the returned slice')
         self._native_pending = None if count == native.row_count else native.advanced(count)
-        self._native_revision += 1
+        self._native_changed()
         self._native_released()
 
     def _native_released(self) -> None:
@@ -771,8 +814,13 @@ class _BaseReader:
         self._pending_record = None
         self._native_pending = None
         self._native_batch_hold = 0
-        self._native_parent = None
+        self._native_parent = self._native_parent_hold = None
         self._hydration_bytes = 0
+        if self._native_holds:
+            # Cleanup finished: every original parent reference is released.
+            self._native_holds.clear()
+            self._native_revision += 1
+            self._native_notify()
         self._replay_pending.clear()
         self._pending = ()
         self._schema_ref = None
@@ -1690,16 +1738,15 @@ class LanceReader(_BaseReader):
             backing = parent.get_total_buffer_size()
             if backing > bounds.max_batch_bytes:
                 raise DataflowError('BUDGET_EXCEEDED', 'decoded scan batch exceeds retained buffer allowance')
-            # A new live parent is admitted through the original frame owner
-            # before any reference to it is exposed or counted as held.
-            self._admit_decode(backing)
             # Same schema the ordinary Record path stores for these rows
             # (09 Q4): established before the cursor moves or pending exists.
             self._schema_ref = self._schemas.put(parent.schema)
+            # A new live parent is admitted (physical account or original
+            # frame) before any reference to it is exposed or counted held.
+            self._native_parent_hold = self._native_add(parent, 'parent')
             self._batch_remainder, self._native_parent = item, parent
             self._batch_fetched = None
             self._native_batch_hold = backing
-            self._native_revision += 1
         fragment, offset, batch = self._batch_remainder
         size = min(max_rows, batch.num_rows, 65536, window)
         piece = batch.slice(0, size)
@@ -1728,7 +1775,7 @@ class LanceReader(_BaseReader):
         self._offset = {'version': self._version, 'fragment_id': fragment, 'row_offset': following}
         self._next_sequence = following_sequence
         self._native_pending = _native_pending(self, fragment, offset, start_sequence, piece)
-        self._native_revision += 1  # slice handed off
+        self._native_changed()  # slice handed off
         return piece
 
     def _native_released(self) -> None:
@@ -1736,7 +1783,8 @@ class LanceReader(_BaseReader):
                 and self._native_parent is not None):
             self._native_batch_hold = 0
             self._native_parent = None
-            self._native_revision += 1  # real release of the last parent reference
+            hold, self._native_parent_hold = self._native_parent_hold, None
+            self._native_remove(hold)  # real release of the last parent reference
 
     def _iter_rows(self) -> Iterator[tuple[int, int, Any]]:
         from dataclasses import replace
@@ -2405,7 +2453,7 @@ class PinnedKeyScan:
         self.count, self.chunk_bound = total, chunks
         self._replay = source_control_integer(reader._next_sequence, 'Pinned key replay sequence')
         self._pending = None
-        self._current_parent = None
+        self._current_parent = self._current_hold = None
         reader._pinned_scan = self
         self._scan = self._batches()
 
@@ -2435,7 +2483,9 @@ class PinnedKeyScan:
     def close(self):
         """Close the scan; pending/hydration holding is kept until it closed."""
         self._scan.close()
+        hold, self._current_hold = self._current_hold, None
         self._pending = self._admitted = self._current_parent = None
+        self.reader._native_remove(hold)
         self.reader._native_pending = None
         self.reader._hydration_bytes = 0
         if self.reader._pinned_scan is self:
@@ -2501,8 +2551,11 @@ class PinnedKeyScan:
             # Ordinary-path schema of the full sealed columns for this batch,
             # established before any probe slice or cursor move (09 Q4).
             self.reader._schema_ref = self.reader._schemas.put(batch.select(self.columns).schema)
-            self._current_parent = batch
-            self.reader._native_revision += 1
+            # The scanner workspace was admitted above; the live parent is now
+            # proposed as a hold before any projection or probe slice exists.
+            hold = self.reader._native_add(batch, 'probe', admitted=True)
+            self.reader._native_remove(self._current_hold)
+            self._current_parent, self._current_hold = batch, hold
             self._pending = (frag, start, batch, 0)
             new = frag, start, self._projection(batch)
         frag, start, batch, consumed = self._pending
@@ -2532,7 +2585,7 @@ class PinnedKeyScan:
             # an acknowledgement confirms their probe output.
             self.reader._native_pending = _native_pending(self.reader, frag, start + consumed,
                 self.reader._next_sequence, batch.select(self.columns).slice(consumed, n))
-            self.reader._native_revision += 1
+            self.reader._native_changed()
             self.reader._next_sequence = following_sequence
             self.reader._fragment_id, self.reader._row_offset = frag, following
             self.reader._offset = {'version': self.reader._version, 'fragment_id': frag,

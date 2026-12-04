@@ -124,7 +124,7 @@ def test_later_read_waits_for_actual_transfer_and_hold_released_at_end(tmp_path)
         assert reader.pending_native.start_sequence == 3
         reader.acknowledge_native_rows(2)
         assert reader.next_arrow_batch(3, services.bounds.max_batch_bytes) is None
-        assert reader.pending_native is None and reader.buffered_bytes == 0 and reader.native_holdings == ()
+        assert reader.pending_native is None and reader.buffered_bytes == 0 and reader.native_holdings.holdings == ()
     finally:
         reader.close()
 
@@ -143,17 +143,17 @@ def test_identity_at_and_native_holdings_follow_the_real_parent(tmp_path):
         assert [x.sequence for x in lineage] == [0, 1]
         with pytest.raises(DataflowError):
             native.identity_at(2)
-        holdings = reader.native_holdings
+        holdings = reader.native_holdings.holdings
         # One live parent (remainder and returned slice share it), charged once.
-        assert len(holdings) == 1 and holdings[0].backing_bytes > 0
-        assert holdings[0].backing_bytes == holdings[0].body_charge
+        assert len(holdings) == 1 and holdings[0][1].backing_bytes > 0
+        assert holdings[0][1].backing_bytes == holdings[0][1].body_charge
         assert reader.hydration_bytes == 0
         assert reader.retained_bytes >= reader.buffered_bytes > 0
         reader.acknowledge_native_rows(1)
         assert reader.pending_native.identity_at(0).record_id == expected[1].record_id
     finally:
         reader.close()
-    assert reader.native_holdings == ()
+    assert reader.native_holdings.holdings == ()
 
 
 def test_slice_never_exceeds_the_capturable_pending_window(tmp_path):
@@ -197,7 +197,7 @@ def test_probe_slice_is_pending_until_confirmed_and_captured_with_identity(tmp_p
         with pytest.raises(DataflowError) as caught:
             scan.advance(2, services.bounds.max_row_bytes)
         assert caught.value.code == 'CAPACITY_PENDING' and reader.read_sequence == 2
-        assert len(reader.native_holdings) == 1
+        assert len(reader.native_holdings.holdings) == 1
         reader.acknowledge_native_rows(2)  # the probe output actually transferred
         scan.advance(2, services.bounds.max_row_bytes)
         assert reader.pending_native.start_sequence == 2
@@ -262,7 +262,7 @@ def test_schema_store_failure_neither_moves_cursor_nor_exposes_pending(tmp_path)
         with pytest.raises(DataflowError, match='schema store refused'):
             reader.next_arrow_batch(2, services.bounds.max_batch_bytes)
         assert reader.read_sequence == 0 and reader.pending_native is None
-        assert reader.buffered_bytes == 0 and reader.native_holdings == ()
+        assert reader.buffered_bytes == 0 and reader.native_holdings.holdings == ()
         reader._schemas.put = put
         piece = reader.next_arrow_batch(2, services.bounds.max_batch_bytes)
         assert piece.num_rows == 2 and reader.pending_native.identity_at(0).schema_ref is not None
@@ -284,7 +284,7 @@ def test_new_parent_is_admitted_before_any_reference_is_exposed(tmp_path):
             reader.next_arrow_batch(2, services.bounds.max_batch_bytes)
         # Admission saw the full parent before it was held or exposed.
         assert seen and seen[0][0] > 0 and seen[0][1] == 0 and seen[0][2] is None
-        assert reader.read_sequence == 0 and reader.pending_native is None and reader.native_holdings == ()
+        assert reader.read_sequence == 0 and reader.pending_native is None and reader.native_holdings.holdings == ()
     finally:
         reader.bind_frame_call(None)
         reader.close()
@@ -320,6 +320,124 @@ def test_native_revision_advances_on_accept_handoff_ack_and_release(tmp_path):
         revisions.append(reader._native_revision)
         reader.acknowledge_native_rows(2)  # ack + real release of the last reference
         revisions.append(reader._native_revision)
-        assert revisions[0] < revisions[1] < revisions[2] and reader.native_holdings == ()
+        assert revisions[0] < revisions[1] < revisions[2] and reader.native_holdings.holdings == ()
     finally:
         reader.close()
+
+
+# -- M09-M16-PUBLIC-BACKING-HOLDING-FACTS (16 NativeHoldingSnapshot) ---------------
+# Contract double for 09 FrameWorkspace.account_native(provider, snapshot):
+# test-only, injected through the public bind_native_accounting boundary. It
+# admits proposed additions against a byte limit and observes removals.
+
+class AccountDouble:
+    """Test-only stand-in for the 09 physical account (decision #native-holdings)."""
+    def __init__(self, limit=None):
+        self.limit, self.calls, self.committed = limit, [], {}
+
+    def __call__(self, owner, snapshot):
+        from demiflow.execution.contracts.buffer_layout import NativeHoldingSnapshot
+        assert type(snapshot) is NativeHoldingSnapshot
+        previous = self.committed.get(id(owner))
+        if previous is not None and snapshot.revision <= previous.revision:
+            raise DataflowError('INVALID_CONTRACT', 'stale native revision')
+        size = sum(f.backing_bytes + f.layout_bytes for _, f in snapshot.holdings)
+        if self.limit is not None and size > self.limit:
+            raise DataflowError('CAPACITY_PENDING', 'native holding awaits workspace')
+        self.calls.append(snapshot)
+        self.committed[id(owner)] = snapshot
+
+
+def test_holdings_are_16_snapshots_admitted_before_exposure_and_released(tmp_path):
+    from demiflow.execution.contracts.buffer_layout import NativeHoldingSnapshot, native_buffer_holding_facts
+    snapshot, split, services = _lance(tmp_path, rows=5, batch_size=8)
+    reader = _open(snapshot, split, services)
+    account, wakes = AccountDouble(), []
+    try:
+        assert reader.supports_native_batches()
+        reader.bind_native_accounting(account, bounds=services.bounds)
+        reader.bind_native_wakeup(lambda: wakes.append(reader.native_holdings.revision))
+        assert account.calls[-1].holdings == ()  # binding submits the current snapshot
+        piece = reader.next_arrow_batch(3, services.bounds.max_batch_bytes)
+        current = reader.native_holdings
+        assert type(current) is NativeHoldingSnapshot and len(current.holdings) == 1
+        hold_id, facts = current.holdings[0]
+        # Real parent/layout facts of 16, pinned; full body charge.
+        assert facts == native_buffer_holding_facts(facts.block, bounds=services.bounds)
+        assert facts.body_charge == facts.backing_bytes > 0
+        # The parent was proposed (revision+1, with the hold) before exposure.
+        proposals = [s for s in account.calls if s.holdings]
+        assert proposals[0].holdings[0][0] == hold_id
+        reader.acknowledge_native_rows(3)
+        reader.next_arrow_batch(3, services.bounds.max_batch_bytes)
+        reader.acknowledge_native_rows(2)
+        assert reader.next_arrow_batch(3, services.bounds.max_batch_bytes) is None
+        assert reader.native_holdings.holdings == () and account.calls[-1].holdings == ()
+        revisions = [s.revision for s in account.calls]
+        assert revisions == sorted(set(revisions))  # strictly monotonic local revisions
+        assert wakes and wakes == sorted(wakes)
+    finally:
+        reader.close()
+
+
+def test_rejected_proposal_changes_no_hold_revision_or_cursor_and_retries(tmp_path):
+    snapshot, split, services = _lance(tmp_path, rows=4, batch_size=4)
+    reader = _open(snapshot, split, services)
+    try:
+        assert reader.supports_native_batches()
+        account = AccountDouble(limit=1)  # one byte short of any parent
+        reader.bind_native_accounting(account, bounds=services.bounds)
+        before = reader.native_holdings
+        with pytest.raises(DataflowError) as caught:
+            reader.next_arrow_batch(2, services.bounds.max_batch_bytes)
+        assert caught.value.code == 'CAPACITY_PENDING'
+        after = reader.native_holdings
+        assert after == before and reader.read_sequence == 0 and reader.pending_native is None
+        account.limit = None  # a real wake: workspace became available
+        piece = reader.next_arrow_batch(2, services.bounds.max_batch_bytes)
+        assert piece.num_rows == 2 and reader.native_holdings.revision > before.revision
+    finally:
+        reader.close()
+
+
+def test_probe_parent_is_a_hold_replaced_only_after_release(tmp_path):
+    snapshot, split, services = _lance(tmp_path, rows=6, batch_size=2)
+    reader = _open(snapshot, split, services)
+    scan = reader.pinned_keys('x', positions=True)
+    account = AccountDouble()
+    reader.bind_native_accounting(account, bounds=services.bounds)
+    try:
+        _, count, _ = scan.advance(2, services.bounds.max_row_bytes)
+        first = reader.native_holdings.holdings
+        assert count == 2 and len(first) == 1
+        reader.acknowledge_native_rows(2)
+        scan.advance(2, services.bounds.max_row_bytes)
+        second = reader.native_holdings.holdings
+        assert len(second) == 1 and second[0][0] != first[0][0]
+    finally:
+        scan.close()
+        reader.close()
+    assert reader.native_holdings.holdings == () and account.calls[-1].holdings == ()
+
+
+def test_close_failure_keeps_holdings_until_successful_retry(tmp_path):
+    snapshot, split, services = _lance(tmp_path, rows=4, batch_size=8)
+    reader = _open(snapshot, split, services)
+    account = AccountDouble()
+    reader.bind_native_accounting(account, bounds=services.bounds)
+    assert reader.supports_native_batches()
+    reader.next_arrow_batch(2, services.bounds.max_batch_bytes)
+    real = reader._batch_scan
+    class FailOnce:
+        failed = False
+        def close(self):
+            if not self.failed:
+                self.failed = True
+                raise OSError('scan close')
+            real.close()
+    reader._batch_scan = FailOnce()
+    with pytest.raises(OSError):
+        reader.close()
+    assert len(reader.native_holdings.holdings) == 1  # still held, still reported
+    reader.close()
+    assert reader.native_holdings.holdings == () and account.calls[-1].holdings == ()
