@@ -42,7 +42,7 @@ def test_full_dictionary_stream_bound_covers_real_writer_and_pins(batch):
     facts=native_buffer_holding_facts(batch,bounds=B)
     assert facts.block is batch and facts.body_charge==facts.backing_bytes
     assert proof['save_workspace_bytes']>=proof['sizing_workspace_bytes']+facts.backing_bytes+4*proof['storage_bytes']
-    assert NativeHoldingSnapshot(1,(('first',facts),)).holdings[0][1].block is batch
+    assert NativeHoldingSnapshot(1,(('first',facts),),non_native_retained_bytes=0).holdings[0][1].block is batch
     with pytest.raises(d.DataflowError):
         native_buffer_holding_facts(batch,bounds=replace(B,max_resident_bytes=facts.backing_bytes+2*facts.layout_bytes-1))
 
@@ -51,7 +51,7 @@ def test_original_parent_across_slices_and_unknown_owners_not_free():
     batch=native_cases()[1];a=batch.slice(0,1);b=batch.slice(2,1)
     left=native_buffer_holding_facts(a,bounds=B);right=native_buffer_holding_facts(b,bounds=B)
     assert left.parent_spans==right.parent_spans and left.body_charge==right.backing_bytes>0
-    with pytest.raises(d.DataflowError):NativeHoldingSnapshot(1,(('bad',replace(left,body_charge=0)),))
+    with pytest.raises(d.DataflowError):NativeHoldingSnapshot(1,(('bad',replace(left,body_charge=0)),),non_native_retained_bytes=0)
     with pytest.raises(d.DataflowError):native_buffer_holding_facts(object(),bounds=B)
 
 

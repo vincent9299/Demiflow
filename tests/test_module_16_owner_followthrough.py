@@ -113,8 +113,12 @@ def test_actual_host_observation_binding_agrees_with_neutral_assignment_gate():
     from test_module_16_unified_decisions import physical_pair, B
     physical,assignment,grant=physical_pair()
     binding=assignment.physical_binding
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    budget=ControlBudget(capacity_bytes=B.max_resident_bytes,completion_bytes=1)
+    held=budget.acquire(('original-binding',),contract.physical_binding_format_bound(binding,bounds=B)['peak_bytes'])
     endpoint=SimpleNamespace(_original_grant=grant,_scope_id=binding['scope_id'],
-        _allocation_id=binding['allocation_id'],_boot_id=binding['boot_id'],_physical_binding=None)
+        _allocation_id=binding['allocation_id'],_boot_id=binding['boot_id'],_physical_binding=None,
+        _binding_hold=held)
     observed=dict(spec_hash=binding['spec_hash'],observation=dict(
         effective_resources=thaw_json(binding['effective_resources']),observation_revision=1))
     bind_observation(endpoint,assignment,observed,grant['resource_profile'])
@@ -125,3 +129,6 @@ def test_actual_host_observation_binding_agrees_with_neutral_assignment_gate():
     delivered=replace(assignment,physical_binding=endpoint._physical_binding)
     assert contract.validate_physical_assignment(delivered,physical=physical,grant=grant,
         control_bytes=100,loading_bytes=100,bounds=B)['composition_id']==binding['composition_id']
+    from demiflow.execution.hosts.physical_binding import retire_binding
+    retire_binding(endpoint)
+    assert held.released and endpoint._binding_hold is None

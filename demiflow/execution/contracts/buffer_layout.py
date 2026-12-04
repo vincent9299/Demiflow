@@ -926,15 +926,29 @@ def describe_buffer_block(records: Sequence, *, bounds):
     return BufferBlock(layout, tuple(buffers), (tuple(records), tuple(owners)), resident)
 
 
+class _SnapshotPin:
+    # Python 3.10 compatible weak-reference slot. Owners account for query
+    # shells until their last real pin exits, using weakref.finalize.
+    __slots__ = ('__weakref__',)
+
+
 @dataclass(frozen=True, slots=True)
-class NativeHoldingSnapshot:
-    """One owner's monotonic local snapshot; each pair pins its real original body."""
+class NativeHoldingSnapshot(_SnapshotPin):
+    """One owner's complete monotonic local resident projection.
+
+    holdings pins original bodies; non_native_retained_bytes is the required
+    same-instant ordinary body/index/holder/pin cost not represented by those
+    facts. Either component changing requires a new revision. This immutable
+    process-local snapshot creates neither persistent state nor a resource grant.
+    """
     revision: int
     holdings: tuple[tuple[str, BufferHoldingFacts], ...]
+    non_native_retained_bytes: int
 
     def __post_init__(self):
         from .dataflow import _ident
         _int(self.revision, 'native holdings revision')
+        _int(self.non_native_retained_bytes, 'non-native retained bytes')
         if type(self.holdings) not in (tuple,list) or len(self.holdings)>65536:
             _fail('Native holdings must be a bounded snapshot')
         seen=set()

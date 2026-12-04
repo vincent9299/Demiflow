@@ -29,9 +29,9 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
     work_satisfactions_bytes array ceiling (including an empty array); its
     stable occurrence count comes from the original graph, not live samples.
     """
-    if completion_schema not in ('demiflow.work_completion.v3','demiflow.work_completion.v4'):
+    if completion_schema not in ('demiflow.work_completion.v3','demiflow.work_completion.v4','demiflow.work_completion.v5'):
         raise DataflowError('INVALID_CONTRACT','Unknown chunk completion proof version')
-    multi=completion_schema.endswith('.v4')
+    multi=completion_schema.endswith(('.v4','.v5'))
     if multi:
         if work_satisfaction_bytes:
             raise DataflowError('INVALID_CONTRACT','New completion cannot prove a historical single fact')
@@ -123,7 +123,7 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
         # Satisfaction-bearing completion/frontier use v11, one byte wider.
         # Other completion/frontier use v9; WorkChunk/PartitionWork keep v6.
         def framed(name, count):
-            version = (12 if multi else 11 if work_satisfaction_bytes else 9) if name in ('WorkCompletion', 'ChunkFrontier') else 6
+            version = (14 if completion_schema.endswith('.v5') else 12 if multi else 11 if work_satisfaction_bytes else 9) if name in ('WorkCompletion', 'ChunkFrontier') else 6
             return size(dict(schema=f'demiflow.runtime_wire.v{version}', type=name, payload=None)) - 4 + count
         result = dict(work_chunk=framed('WorkChunk', chunk_bytes),
                       partition_work=framed('PartitionWork', work_bytes),
@@ -162,7 +162,7 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
                        + policy.max_pending_chunks * slot_memory)
     for name, amount in (('work_chunk', chunk_memory), ('partition_work', work_memory),
                          ('work_completion', completion_memory), ('chunk_frontier', frontier_memory)):
-        result[name + '_memory'] = mem(dict(schema=('demiflow.runtime_wire.v12' if multi else 'demiflow.runtime_wire.v11') if work_satisfaction_bytes and name in ('work_completion','chunk_frontier') else 'demiflow.runtime_wire.v6', type=name, payload=None)) - none + amount
+        result[name + '_memory'] = mem(dict(schema=('demiflow.runtime_wire.v14' if completion_schema.endswith('.v5') else 'demiflow.runtime_wire.v12' if multi else 'demiflow.runtime_wire.v11') if work_satisfaction_bytes and name in ('work_completion','chunk_frontier') else 'demiflow.runtime_wire.v6', type=name, payload=None)) - none + amount
     result['resident_bytes'] = result['chunk_frontier_memory']
     return MappingProxyType(result)
 

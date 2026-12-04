@@ -10,6 +10,8 @@ output is allocated. Identity formulas (IDENTITY.md) live here exactly once:
 """
 from __future__ import annotations
 
+from types import MappingProxyType
+
 RECORDS_MEDIA = "application/x-demiflow-records-v3"
 MANIFEST_MEDIA = "application/x-demiflow-sink-manifest-v3"
 PUBLICATION_MEDIA = "application/x-demiflow-sink-publication-v3"
@@ -55,9 +57,10 @@ from .request_shares import (QuotaGrant, ShareWait, RequestIdentity, RequestShar
     RequestResourceDeclaration, RequestPolicyDeclaration, RequestBindings)
 
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
-from .dataflow import WORK_COMPLETION_SCHEMA_V4
+from .dataflow import WORK_COMPLETION_SCHEMA_V4, WORK_COMPLETION_SCHEMA_V5
 
-_WIRE_VERSIONS = {f"demiflow.runtime_wire.v{version}": version for version in range(3, 14)}
+_WIRE_VERSIONS = MappingProxyType({f"demiflow.runtime_wire.v{version}": version for version in range(3, 15)})
+RUNTIME_WIRE_SCHEMAS = frozenset(_WIRE_VERSIONS)
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _IDENT = re.compile(r"[A-Za-z0-9_.:\-]{1,128}\Z")
@@ -918,13 +921,13 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
         base['schema']='demiflow.physical_dataflow.v8'
         fields=_wire_fields(type_name,base,wire_schema=wire_schema)
         return tuple((name,('lit',payload['schema']) if name=='schema' else spec) for name,spec in fields)+(('control_layout',_JM),)
-    if type_name=='WorkCompletion' and payload.get('schema')==WORK_COMPLETION_SCHEMA_V4:
+    if type_name=='WorkCompletion' and payload.get('schema') in (WORK_COMPLETION_SCHEMA_V4,WORK_COMPLETION_SCHEMA_V5):
         base={k:v for k,v in payload.items() if k!='work_satisfactions'}
         base['schema']=WORK_COMPLETION_SCHEMA_V3
         if base.get('work_satisfaction') is not None:
             raise _err('New completion cannot carry a historical single fact')
         fields=_wire_fields(type_name,base,wire_schema=wire_schema)
-        return tuple((name,('lit',WORK_COMPLETION_SCHEMA_V4) if name=='schema' else spec) for name,spec in fields)+(('work_satisfactions',_J),)
+        return tuple((name,('lit',payload['schema']) if name=='schema' else spec) for name,spec in fields)+(('work_satisfactions',_J),)
     extension = {'PhysicalDataflow': 'physical_compositions', 'WorkerAssignment': 'physical_binding',
                  'WorkCompletion': 'work_satisfaction'}.get(type_name)
     if extension is not None and payload.get(extension) is not None:
@@ -1093,6 +1096,15 @@ def _source_window_completions(type_name, payload, _state=None):
         if _state[0] > _WIRE_MAX_NODES:
             raise _budget_err('Completion members exceed the original node bound')
         return value.values()
+    outputs = ((payload,) if type_name == 'DrainedDomainOutput' else
+               payload.get('drained_outputs', ()) if type_name == 'RecoveryImage' else ())
+    for output in outputs:
+        prefix = output.get('terminal_prefix')
+        if type(prefix) is dict and prefix.get('schema') == 'demiflow.terminal_prefix.v2':
+            for proof in members(prefix.get('member_proofs')):
+                frame = proof.get('completion')
+                if type(frame) is dict and frame.get('type') == 'WorkCompletion':
+                    yield from _source_window_completions('WorkCompletion', frame.get('payload'), _state)
     if (type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v5'
             and payload.get('kind') == 'work_finished' and type(payload.get('payload')) is dict):
         frame = payload['payload'].get('completion_wire')
@@ -1138,18 +1150,20 @@ def _check_runtime_value_budget(payload, type_name, bounds):
         from .work_satisfaction import validate_work_frontier_payload
         validate_work_frontier_payload(payload['payload'],work_id=payload['work_id'],bounds=bounds)
     for completion in _source_window_completions(type_name, payload):
-        if completion.get('schema')==WORK_COMPLETION_SCHEMA_V4:
+        if completion.get('schema') in (WORK_COMPLETION_SCHEMA_V4,WORK_COMPLETION_SCHEMA_V5):
             from .work_satisfaction import validate_work_completion_satisfactions
             validate_work_completion_satisfactions(completion,completion['work_satisfactions'],bounds=bounds)
         if completion.get('work_satisfaction') is not None:
             from .work_satisfaction import freeze_work_satisfaction
             freeze_work_satisfaction(completion['work_satisfaction'],bounds=bounds)
-        if completion.get('schema') in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4):
+        if completion.get('schema') in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4,WORK_COMPLETION_SCHEMA_V5):
             if len(completion['source_window_usage']) > bounds.max_pending_events:
                 raise _budget_err('Source usage exceeds original pending-event bound')
 
 
 def _frame_schema(type_name, payload):
+    if any(v.get('schema') == WORK_COMPLETION_SCHEMA_V5 for v in _source_window_completions(type_name, payload)):
+        return "demiflow.runtime_wire.v14"
     if (type_name == "ProgramLoadFacts"
             or type_name == "DataflowGraph" and payload.get("schema") == "demiflow.dataflow_graph.v5"
             or type_name == "WorkerAssignment" and (payload.get("restore_index") or {}).get("schema") == "demiflow.participant_restore_binding.v3"):
@@ -1800,22 +1814,22 @@ def _payload_participant(work):
 
 
 def _cross_workcompletion(p):
-    if p['schema']==WORK_COMPLETION_SCHEMA_V4:
+    if p['schema'] in (WORK_COMPLETION_SCHEMA_V4,WORK_COMPLETION_SCHEMA_V5):
         from .work_satisfaction import validate_work_completion_satisfactions
         validate_work_completion_satisfactions(p,p['work_satisfactions'])
     if p.get('work_satisfaction') is not None:
         from .work_satisfaction import validate_work_completion_satisfaction
         validate_work_completion_satisfaction(p,p['work_satisfaction'])
     if p.get('terminal_stop_digest') is not None and (
-            p['schema'] not in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4) or p['completion_reason'] != 'terminal_satisfied'):
+            p['schema'] not in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4,WORK_COMPLETION_SCHEMA_V5) or p['completion_reason'] != 'terminal_satisfied'):
         raise _err('Terminal stop proof requires its current completion and original reason')
     chunk = p.get('chunk')
     from .local_boundary import COMPLETED_SOURCE_BOUNDARY_MEDIA
-    source_boundary = (p['schema'] in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4)
+    source_boundary = (p['schema'] in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4,WORK_COMPLETION_SCHEMA_V5)
                        and p.get('boundary_ref') is not None
                        and p['boundary_ref']['media_type'] == COMPLETED_SOURCE_BOUNDARY_MEDIA)
     whole_boundary = (p['schema'] == WORK_COMPLETION_SCHEMA_V2
-                      or p['schema'] in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4) and chunk is None and not source_boundary)
+                      or p['schema'] in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4,WORK_COMPLETION_SCHEMA_V5) and chunk is None and not source_boundary)
     if whole_boundary:
         from .local_boundary import COMPLETED_BOUNDARY_MEDIA
         if chunk is not None or p['boundary_ref']['media_type'] != COMPLETED_BOUNDARY_MEDIA:

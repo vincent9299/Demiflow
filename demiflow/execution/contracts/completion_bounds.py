@@ -14,7 +14,7 @@ from .dataflow_errors import DataflowError
 COMPLETION_FIELDS = frozenset({'sources', 'operator_states', 'channels', 'buffers',
                              'effects', 'sinks', 'boundary_ref', 'source_window_usage', 'work_satisfaction'})
 COMPLETION_FIELDS_V4=(COMPLETION_FIELDS-{'work_satisfaction'})|{'work_satisfactions'}
-_SCHEMAS = {'demiflow.work_completion.v2', 'demiflow.work_completion.v3','demiflow.work_completion.v4'}
+_SCHEMAS = {'demiflow.work_completion.v2', 'demiflow.work_completion.v3','demiflow.work_completion.v4','demiflow.work_completion.v5'}
 
 
 @dataclass(frozen=True)
@@ -48,18 +48,18 @@ def _limits(limits, schema):
     from demiflow.resources.contracts import _plain_mapping
     if limits is None:
         return None
-    wanted=COMPLETION_FIELDS_V4 if schema.endswith('.v4') else COMPLETION_FIELDS
-    if schema.endswith('.v4') and limits is not None and 'work_satisfactions' not in limits:return None
+    wanted=COMPLETION_FIELDS_V4 if schema.endswith(('.v4','.v5')) else COMPLETION_FIELDS
+    if schema.endswith(('.v4','.v5')) and limits is not None and 'work_satisfactions' not in limits:return None
     if schema not in _SCHEMAS or _plain_mapping(limits) is None or set(limits) not in (wanted, wanted - {'work_satisfaction'}):
         raise DataflowError('INVALID_CONTRACT', 'Whole completion proof requires its exact version and all fields')
-    if not schema.endswith('.v4') and 'work_satisfaction' not in limits:
+    if not schema.endswith(('.v4','.v5')) and 'work_satisfaction' not in limits:
         limits = {**limits,'work_satisfaction':CompletionMemberLimit(0,0,0)}
     for value in limits.values():
         if value is not None and type(value) is not CompletionMemberLimit:
             raise DataflowError('INVALID_CONTRACT', 'Completion proof members must be finite format limits or unknown')
     if any(value is None for value in limits.values()):
         return None
-    if not schema.endswith('.v4') and (limits['work_satisfaction'].count > 1 or schema.endswith('.v2') and limits['work_satisfaction'].count):
+    if not schema.endswith(('.v4','.v5')) and (limits['work_satisfaction'].count > 1 or schema.endswith('.v2') and limits['work_satisfaction'].count):
         raise DataflowError('INVALID_CONTRACT','Work satisfaction requires one current completion member')
     if limits['boundary_ref'].count != 1:
         raise DataflowError('INVALID_CONTRACT', 'Whole completion requires exactly one original boundary')

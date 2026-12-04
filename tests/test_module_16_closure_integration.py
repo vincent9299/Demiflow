@@ -45,7 +45,18 @@ def test_real_five_row_prefix_decode_matches_proof_and_rejects_one_byte_short(tm
         observations.append(dict(proof, traced_allocation_peak=actual))
         return value
 
-    monkeypatch.setattr(wire, 'decode_wire', checked)
+    # 13 now reads the real ACK through StateArtifacts and the document port.
+    # Keep that actual cold decode under its reduced, live-owner window; the
+    # separate raw-parser probe still uses the original 1MiB fixture grant.
+    decode_document = wire.decode_wire_document
+    def checked_document(frame, *, type_name, bounds):
+        value = decode_document(frame, type_name=type_name, bounds=bounds)
+        if type_name == 'DrainedDomainOutput':
+            assert bounds.max_resident_bytes <= 1 << 20
+            assert checked(document(frame), type_name=type_name,
+                           bounds=replace(bounds,max_resident_bytes=1 << 20)) == value
+        return value
+    monkeypatch.setattr(wire, 'decode_wire_document', checked_document)
     test_two_retired_w1_members_and_partial_third_keep_one_original_prefix(tmp_path, monkeypatch)
     assert observations
     record_property('prefix_decode_proof', json.dumps(observations))

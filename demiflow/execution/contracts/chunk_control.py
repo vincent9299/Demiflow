@@ -40,10 +40,10 @@ def _reference(value, media, *, construct=True):
 
 def _inline(value, name):
     from .dataflow import thaw_json
-    from .dataflow_codec import _validate_payload, _frame_schema
+    from .dataflow_codec import _validate_payload, _frame_schema, RUNTIME_WIRE_SCHEMAS
     _fields(value, {'schema', 'type', 'payload'})
     if (value['type'] != name or type(value['schema']) is not str
-            or value['schema'] not in ('demiflow.runtime_wire.v6', 'demiflow.runtime_wire.v9')):
+            or value['schema'] not in RUNTIME_WIRE_SCHEMAS):
         _bad('Chunk inline material requires its original wire schema and type')
     payload = thaw_json(value['payload'])
     _validate_payload(payload, name, wire_schema=value['schema'])

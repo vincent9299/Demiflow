@@ -927,7 +927,10 @@ def codec_workspace_scope(callback):
 
     The original codec still computes and checks its actual peak. A Worker may
     atomically compose it with concurrent admitted use of that same grant.
-    The caller owns scope lifetime, including lazy iteration and real I/O.
+    callback(peak, retained, maximum, *, native_basis) receives a required
+    immutable tuple of original facts and their exact included formula terms.
+    Copies and ordinary metadata remain in peak minus those terms. The caller
+    owns scope lifetime, including lazy iteration, native pins and real I/O.
     """
     token = _codec_workspace_hook.set(callback)
     try:
@@ -936,14 +939,58 @@ def codec_workspace_scope(callback):
         _codec_workspace_hook.reset(token)
 
 
-def _admit(peak, maximum, *, retained=0):
-    if peak > maximum:
+def _native_basis(value, bounds, *, maximum=None):
+    """Project only actual BufferRowRef terms in the original native formula.
+
+    native_row_shape includes the complete backing and layout even for a
+    transport borrow. included_bytes describes that formula, not a new body
+    charge: the consumer unions the original facts (including their borrow).
+    Unknown ordinary/NumPy buffers retain their full existing codec charge.
+    A second copy or a second appearance in the formula is never discounted.
+    """
+    from types import MappingProxyType
+    from .buffer_layout import BufferRowRef, buffer_block_holding_facts
+    maximum = bounds.max_resident_bytes if maximum is None else maximum
+    result={}; pending=[(iter((value,)),0)]; count=0
+    while pending:
+        iterator,depth=pending[-1]
+        try:item=next(iterator)
+        except StopIteration:
+            pending.pop();continue
+        count+=1
+        if count>_MAX_NODES or depth>_MAX_DEPTH:
+            _frame_budget_error('native basis exceeds original record structure')
+        if type(item) is BufferRowRef:
+            block=item.block
+            if id(block) not in result:
+                if 128+1024*(len(result)+1)>maximum:
+                    _frame_budget_error('native basis metadata exceeds original resident window')
+                facts=buffer_block_holding_facts(block)
+                amount=block.resident_bytes+block._layout_resident_bytes
+                if amount:
+                    result[id(block)]=MappingProxyType(dict(facts=facts,included_bytes=amount))
+        elif isinstance(item,Mapping):
+            pending.append((iter(item.values()),depth+1))
+        elif type(item) in (list,tuple,_FrozenRowList,set,frozenset,_FrozenRowSet):
+            pending.append((iter(item),depth+1))
+    return tuple(result.values())
+
+
+def _admit(peak, maximum, *, retained=0, native_basis=()):
+    included=sum(item['included_bytes'] for item in native_basis)
+    if included>peak:
+        raise DataflowError('INVALID_CONTRACT','Native basis exceeds its original codec formula')
+    # Closed basis shells, pointer frontier and pinned facts coexist with the
+    # original codec formula. They are new metadata, never a native deduction.
+    peak += (128+1024*len(native_basis)) if native_basis else 0
+    hook = _codec_workspace_hook.get()
+    if (peak if hook is None else peak-included) > maximum:
         raise DataflowError('BUDGET_EXCEEDED',
             f'record frame codec workspace exceeds original resident budget ({peak} > {maximum})',
             context={'codec_workspace_bytes': peak, 'resident_limit_bytes': maximum})
-    hook = _codec_workspace_hook.get()
     if hook is not None:
-        hook(peak, retained, maximum)
+        hook(peak, retained, maximum, native_basis=native_basis)
+    return peak
 
 def admit_workspace(size, bounds, *, resident_bytes=None, retained=0):
     """Check a caller-owned reader/metadata peak against the original grant."""
@@ -1101,7 +1148,8 @@ def admit_row_copies(value, bounds, *, resident_bytes, retained=0):
     """Admit input and frozen copy; encoding workspace belongs to actual encoding."""
     _typed_shape(value, bounds.max_row_bytes, need='encoded')
     _, native, _ = _typed_shape(value, bounds.max_row_bytes, need='native')
-    _admit(retained + 2 * native, resident_limit(bounds, resident_bytes), retained=retained)
+    _admit(retained + 2 * native, resident_limit(bounds, resident_bytes), retained=retained,
+           native_basis=_native_basis(value,bounds,maximum=resident_limit(bounds,resident_bytes)))
     return native
 
 def admit_encoded_record(record, raw, bounds, *, resident_bytes=None, retained=0):
@@ -1111,7 +1159,8 @@ def admit_encoded_record(record, raw, bounds, *, resident_bytes=None, retained=0
     native = _record_native_bytes(record, bounds)
     native += record_material_resident_bytes(record)
     _, metadata = _json_shape(_record_metadata(record), bounds.max_control_bytes)
-    _admit(retained + native + metadata + len(raw) + 4096, resident_limit(bounds, resident_bytes), retained=retained)
+    _admit(retained + native + metadata + len(raw) + 4096, resident_limit(bounds, resident_bytes), retained=retained,
+           native_basis=_native_basis(record.inline,bounds,maximum=resident_limit(bounds,resident_bytes)))
 
 def encode_document(record, bounds, *, resident_bytes=None, payload_limit=None, retained=0):
 
@@ -1130,7 +1179,7 @@ def encode_document(record, bounds, *, resident_bytes=None, payload_limit=None, 
     # Existing row + tagged tree + encoded payload + joined document. Strings
     # in the tagged tree alias the immutable row; native charges them once.
     _admit(retained + native + tree + meta_memory + 2 * doc_size + 512,
-           resident_limit(bounds, resident_bytes), retained=retained)
+           resident_limit(bounds, resident_bytes), retained=retained, native_basis=_native_basis(record.inline,bounds,maximum=resident_limit(bounds,resident_bytes)))
     _validate_record(record)
     return _encode_record_document(record, max_bytes=document_limit(bounds),
                                     payload_max_bytes=maximum)
@@ -1313,6 +1362,7 @@ class _RecordFrameParts:
         workspace = self._native + len(self._raw) + self._metadata + 3 * size + 4096
         if not admit(workspace, record):
             return None
+        _admit(workspace, resident_limit(bounds, None), native_basis=_native_basis(record.inline,bounds))
         escaped = raw = None
         try:
             escaped = self._raw.replace(b'\\', b'\\\\').replace(b'"', b'\\"')
@@ -1360,7 +1410,8 @@ def frame_parts(record, bounds, *, resident_bytes=None, target=None, raw=None, r
     if size > line_limit(bounds): _frame_budget_error('record JSONL frame exceeds its frame bound')
     native = _record_native_bytes(record, bounds)
     native += record_material_resident_bytes(record)
-    _admit(retained + native + len(raw) + meta_memory + 4096, resident_limit(bounds, resident_bytes), retained=retained)
+    _admit(retained + native + len(raw) + meta_memory + 4096, resident_limit(bounds, resident_bytes), retained=retained,
+           native_basis=_native_basis(record.inline,bounds,maximum=resident_limit(bounds,resident_bytes)))
     suffix = b'",' + document(metadata, bounds.max_control_bytes)[1:] + (b'\n' if newline else b'')
     return size, _RecordFrameParts(record, bounds, raw, suffix, size, native, meta_memory)
 
@@ -1370,7 +1421,7 @@ def encode_frame(record, bounds, *, resident_bytes=None, target=None, retained=0
         # Fragments already own the measured body/metadata and encoded document.
         # Escaped pieces and the joined frame coexist until the iterator closes.
         _admit(retained + 3 * size + chunks._native + chunks._metadata + 4096,
-               resident_limit(bounds, resident_bytes), retained=retained)
+               resident_limit(bounds, resident_bytes), retained=retained, native_basis=_native_basis(record.inline,bounds,maximum=resident_limit(bounds,resident_bytes)))
         return b''.join(chunks)
     finally:
         chunks.close()

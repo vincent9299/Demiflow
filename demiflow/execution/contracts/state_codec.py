@@ -118,10 +118,11 @@ def measure(value, *, max_bytes, workspace_bytes):
     Return retained bytes and the peak workspace charged to this encoding.
     """
     import sys
-    from demiflow.execution.contracts.record_codec import _admit, _json_shape, _typed_shape, _record_metadata
+    from demiflow.execution.contracts.record_codec import _admit, _json_shape, _typed_shape, _record_metadata, _native_basis
     wire = len(b'["demiflow.kernel-state.v3",]')
     native = 0
     tree = 0
+    basis = {}
 
     def peak():
         # JSON may hold encoder chunks plus a four-byte Unicode result.
@@ -135,7 +136,7 @@ def measure(value, *, max_bytes, workspace_bytes):
         tree += temporary
         if wire > max_bytes:
             raise DataflowError('BUDGET_EXCEEDED', 'kernel image exceeds state byte budget')
-        _admit(peak(), workspace_bytes)
+        _admit(peak(), workspace_bytes, native_basis=tuple(basis.values()))
 
     def visit(item, depth):
         if depth > 64:
@@ -159,8 +160,11 @@ def measure(value, *, max_bytes, workspace_bytes):
             from demiflow.execution.contracts.record_codec import _string_size
             n, held, temporary = _typed_shape(item.inline, max_bytes)
             metadata, meta_held = _json_shape(_record_metadata(item), max_bytes)
+            for part in _native_basis(item.inline, None, maximum=workspace_bytes):
+                basis.setdefault(part['facts'].identity, part)
             _admit(native + tree + 10 * wire + held + temporary
-                                  + meta_held + 10 * (metadata + n) + 2048, workspace_bytes)
+                                  + meta_held + 10 * (metadata + n) + 2048, workspace_bytes,
+                   native_basis=tuple(basis.values()))
             raw = _encode_record_document(item, max_bytes=max_bytes).decode()
             add(len(b'["record",,,]') + _string_size(item.record_id)
                 + len(str(item.sequence)) + _string_size(raw), held + meta_held,
@@ -178,7 +182,7 @@ def measure(value, *, max_bytes, workspace_bytes):
             add(len(b'["value",]') + n, held, temporary + 96)
 
     visit(value, 0)
-    return native, peak()
+    return native, _admit(peak(), workspace_bytes, native_basis=tuple(basis.values()))
 
 
 def embedded_records_workspace_bound(template, *, max_bytes, record_count,

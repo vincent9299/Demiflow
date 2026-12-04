@@ -85,7 +85,7 @@ class _Parser:
             return self.string()
         if byte in (123, 91):
             if depth > self.maximum_depth:
-                raise DataflowError('BUDGET_EXCEEDED', 'Control document exceeds its original container depth')
+                raise DataflowError('BUDGET_EXCEEDED', 'Control document exceeds its original container depth budget')
             mapping = byte == 123
             end = 125 if mapping else 93
             self.containers += 256 if mapping else 128
@@ -102,7 +102,7 @@ class _Parser:
                         _invalid()
                     key = self.string()
                     if self.emit and key in result:
-                        raise DataflowError('INVALID_CONTRACT', 'Duplicate control document key')
+                        raise DataflowError('INVALID_CONTRACT', 'Control document has a duplicate key')
                     self.white()
                     if self.pos >= len(raw) or raw[self.pos] != 58:
                         _invalid()

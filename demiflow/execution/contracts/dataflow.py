@@ -1503,6 +1503,7 @@ WORK_COMPLETION_MEDIA = "application/x-demiflow-work-completion-v1"
 WORK_COMPLETION_SCHEMA_V2 = 'demiflow.work_completion.v2'
 WORK_COMPLETION_SCHEMA_V3 = 'demiflow.work_completion.v3'
 WORK_COMPLETION_SCHEMA_V4 = 'demiflow.work_completion.v4'
+WORK_COMPLETION_SCHEMA_V5 = 'demiflow.work_completion.v5'
 CUT_CONTRIBUTION_SCHEMA_V7 = 'demiflow.dataflow_cut_contribution.v7'
 RECOVERY_IMAGE_SCHEMA_V7 = 'demiflow.dataflow_recovery_image.v7'
 
@@ -1510,7 +1511,7 @@ RECOVERY_IMAGE_SCHEMA_V7 = 'demiflow.dataflow_recovery_image.v7'
 @dataclass(frozen=True)
 class WorkCompletion:
     """A finished logical work and its held evidence, never a commit receipt."""
-    schema: Literal["demiflow.work_completion.v1", "demiflow.work_completion.v2", "demiflow.work_completion.v3", "demiflow.work_completion.v4"]
+    schema: Literal["demiflow.work_completion.v1", "demiflow.work_completion.v2", "demiflow.work_completion.v3", "demiflow.work_completion.v4", "demiflow.work_completion.v5"]
     run_id: str
     action_id: str
     attempt: int
@@ -1539,18 +1540,18 @@ class WorkCompletion:
     work_satisfactions: tuple | None = None
 
     def __post_init__(self):
-        if self.schema not in ("demiflow.work_completion.v1", WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3, WORK_COMPLETION_SCHEMA_V4) or (self.chunk is not None and type(self.chunk) is not WorkChunk):
+        if self.schema not in ("demiflow.work_completion.v1", WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3, WORK_COMPLETION_SCHEMA_V4, WORK_COMPLETION_SCHEMA_V5) or (self.chunk is not None and type(self.chunk) is not WorkChunk):
             raise _err("WorkCompletion requires a supported schema and typed chunk")
-        if self.schema in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4):
+        if self.schema in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4,WORK_COMPLETION_SCHEMA_V5):
             from .execution_shares import freeze_source_window_usage
             object.__setattr__(self, 'source_window_usage', freeze_source_window_usage(self.source_window_usage))
         elif self.source_window_usage is not None:
             raise _err('Historical completion cannot infer source window usage')
         if self.terminal_stop_digest is not None:
             _sha256(self.terminal_stop_digest, 'WorkCompletion.terminal_stop_digest')
-            if self.schema not in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4) or self.completion_reason != 'terminal_satisfied':
+            if self.schema not in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4,WORK_COMPLETION_SCHEMA_V5) or self.completion_reason != 'terminal_satisfied':
                 raise _err('Terminal stop proof requires its current completion and original reason')
-        if self.schema==WORK_COMPLETION_SCHEMA_V4:
+        if self.schema in (WORK_COMPLETION_SCHEMA_V4,WORK_COMPLETION_SCHEMA_V5):
             if self.work_satisfaction is not None:
                 raise _err('New completion cannot carry the historical single fact')
             from .work_satisfaction import validate_work_completion_satisfactions
@@ -1562,11 +1563,11 @@ class WorkCompletion:
             object.__setattr__(self, 'work_satisfaction',
                 validate_work_completion_satisfaction(self, self.work_satisfaction))
         from .local_boundary import COMPLETED_SOURCE_BOUNDARY_MEDIA
-        source_boundary = (self.schema in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4)
+        source_boundary = (self.schema in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4,WORK_COMPLETION_SCHEMA_V5)
                            and type(self.boundary_ref) is ArtifactRef
                            and self.boundary_ref.media_type == COMPLETED_SOURCE_BOUNDARY_MEDIA)
         whole_boundary = (self.schema == WORK_COMPLETION_SCHEMA_V2
-                          or self.schema in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4) and self.chunk is None
+                          or self.schema in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4,WORK_COMPLETION_SCHEMA_V5) and self.chunk is None
                           and not source_boundary)
         if whole_boundary:
             from .local_boundary import COMPLETED_BOUNDARY_MEDIA
@@ -2926,7 +2927,16 @@ class RuntimeServices:
             if stage is None or (stage.work_buffer_bytes is not None
                     and self.bounds.max_resident_bytes > stage.work_buffer_bytes):
                 raise _err('RuntimeServices work exceeds its sealed work buffer')
-            if self.work.stage_id != lease.stage_id or self.work.partition_id not in lease.partition_ids:
+            if self.assignment.physical_binding is not None:
+                # 09 constructs these services only after authenticating the
+                # complete composition against the original plan and grant.
+                # Recheck the binding identity when making every private view.
+                from .physical_composition import validate_assignment_physical_binding
+                validate_assignment_physical_binding(self.assignment.physical_binding,
+                    assignment=self.assignment, bounds=sealed)
+                if self.work.partition_id not in stage.partitions:
+                    raise _err('RuntimeServices.work is outside its composed stage partitions')
+            elif self.work.stage_id != lease.stage_id or self.work.partition_id not in lease.partition_ids:
                 raise _err('RuntimeServices.work is outside the physical service range')
             if self.work.chunk is not None:
                 from .chunk_work import validate_chunk_work
