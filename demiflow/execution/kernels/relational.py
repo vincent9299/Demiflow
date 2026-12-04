@@ -270,10 +270,18 @@ def _ordered_group_rows(
         order, _ = measured_reducer_shares(memory or contract(spec), services.bounds.max_resident_bytes)
         window = measured_reducer_sort_window(services.bounds, order)
     runs = build_sort_runs(records, spec=spec, services=services, window=window, key_for_row=group_sort_key)
-    for record in merge_sort_runs(runs, spec=spec, services=services, window=window):
-        row = _materialize_row(record, store=services.store, bounds=services.bounds, assignment=getattr(services, 'assignment', None))
-        yield _group_key(row, on), row, record
-        del row, record
+    merged = merge_sort_runs(runs, spec=spec, services=services, window=window)
+    try:
+        for record in merged:
+            row = _materialize_row(record, store=services.store, bounds=services.bounds, assignment=getattr(services, 'assignment', None))
+            yield _group_key(row, on), row, record
+            del row, record
+    finally:
+        try:
+            merged.close()
+        finally:
+            from demiflow.execution.kernels.ordering import _release_runs
+            _release_runs(runs, services)
 
 
 
@@ -469,7 +477,8 @@ def batch_ordered_groups(ordered, *, spec, services, retained_limit=None):
             admit_workspace(incoming + 512, services.bounds, resident_bytes=limit,
                             retained=retained + metadata_bytes(materials))
             if base is None:
-                base = {field: row[field] for field in on}
+                from demiflow.operators.relational import group_key_row
+                base = group_key_row(row, on)
             base_bytes = typed_shape(base, services.bounds.max_row_bytes)[1]
             if len(batch) == max_rows:
                 out = _emit_batch(base, output, batch, index, False, occurrence, sequence, services, budget,

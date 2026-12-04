@@ -98,7 +98,7 @@ class PromptJournal:
             return True
 
     def response(self,request,record):immutable(self.paths(request)['response'],record)
-    def failed(self,request,error,elapsed=None):
+    def failed(self,request,error,elapsed):
         immutable(self.paths(request)['transport_error'], _failure_record(error, elapsed))
 
 

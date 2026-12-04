@@ -46,3 +46,44 @@ def test_actual_group_run_sort_preserves_rows_and_combines_only_equal_selected_k
         assert sorted(sorted(group) for group in groups) == [['bool'], ['int'], ['missing', 'null'], ['two']]
         assert sorted((record.sequence, row) for _, row, record in result) == list(enumerate(rows))
         store.close()
+
+
+@pytest.mark.parametrize('finish', ['complete', 'close', 'failure'])
+def test_group_output_null_keys_and_owned_sort_runs_cleanup(tmp_path, monkeypatch, finish):
+    from demiflow.execution.kernels import relational
+    from test_module_12_followthrough import _output_store
+    from test_runtime_v3_k import rec, rid, spec, rows_of
+    rows = [{'value': 'missing'}, {'k': None, 'value': 'null'}, {'k': 1, 'value': 'one'}]
+    with _output_store(tmp_path) as (run, store, _):
+        services = SimpleNamespace(store=store, bounds=store._bounds, check_stop=run.check_stop,
+                                   work=SimpleNamespace(work_id='original-work'))
+        created, released = [], []
+        put, release = store.put, store.release
+        def write(*args, **kwargs):
+            ref = put(*args, **kwargs)
+            created.append(ref)
+            return ref
+        def drop(ref, **kwargs):
+            released.append(ref)
+            return release(ref, **kwargs)
+        monkeypatch.setattr(store, 'put', write)
+        monkeypatch.setattr(store, 'release', drop)
+        records = (rec(row, record_id=rid(i), sequence=i) for i, row in enumerate(rows))
+        output = relational.emit_groups(records, spec=spec('groups', {'on': ['k'], 'max_rows': 1}), services=services)
+        try:
+            first = next(output)
+            assert rows_of([first]) == [{'k': 1, 'items': [rows[2]], 'group_index': 0, 'group_last': True}]
+            if finish == 'complete':
+                assert rows_of(list(output)) == [
+                    {'k': None, 'items': [rows[0]], 'group_index': 0, 'group_last': False},
+                    {'k': None, 'items': [rows[1]], 'group_index': 1, 'group_last': True}]
+            elif finish == 'failure':
+                def fail():
+                    raise TimeoutError('original work cancelled')
+                services.check_stop = fail
+                with pytest.raises(TimeoutError, match='original work cancelled'):
+                    list(output)
+        finally:
+            output.close()
+        assert created and set(created) <= set(released)
+        store.close()

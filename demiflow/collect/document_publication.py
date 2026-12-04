@@ -1,5 +1,6 @@
 """Document business publication inside the existing commit coordinator."""
 from dataclasses import asdict
+import os
 
 from demiflow.data.datasink import Datasink
 from demiflow.execution.contracts.dataflow import ArtifactRef, thaw_json, thaw_record_value
@@ -8,11 +9,12 @@ from demiflow.execution.contracts.recovery_contract import (
     RecoveryContractError, UnresolvedCommit, document, identity, validate_receipt,
 )
 from demiflow.execution.contracts.record_codec import (
-    admit_row_copies, admit_workspace, json_encoding_shape, row_bytes,
+    admit_row_copies, admit_workspace, json_encoding_shape, metadata_bytes, row_bytes,
 )
 from demiflow.execution.storage.record_leaf import ReservedRecordLeaf, read_record_leaf
 from .document_library_target import (
-    DocumentLibraryTarget, publish_document_batch, receipt_shape_bound, validate_document_receipt,
+    DocumentLibraryTarget, external_content_declarations, publish_document_batch,
+    receipt_shape_bound, validate_document_receipt,
 )
 from .documents import DocumentError
 
@@ -49,6 +51,60 @@ class DocumentPublicationSink(Datasink):
         self._receipt_leaf = None
         self._pins = {}
         self._dispatched = False
+        self._content_store = self._external_content = None
+
+    def bind_external_content(self, bind):
+        """Bind publication authority before preparation, leaving history reads cold.
+
+        The common publication adapter supplies ``bind(store)`` from its
+        original action, parent, occurrence and target. It returns the storage
+        module's narrow ``make_reference(ObjectRef, size)`` callback. The domain
+        adapter constructs only its exact declared content provider here; this
+        method neither obtains a write grant nor mutates a business index.
+        """
+        from demiflow.objects import LocalObjectStore
+        if self._context is not None or self._external_content is not None or not callable(bind):
+            raise DataflowError('FENCED', 'Document content binding is outside original preparation')
+        declaration, = external_content_declarations(self.target.recovery_identity())
+        content_store = LocalObjectStore(self.target.library.object_directory)
+        if content_store.recovery_identity() != declaration['store_identity']:
+            raise DataflowError('FENCED', 'Document content provider changed its sealed directory')
+        extra = json_encoding_shape(content_store.recovery_identity())[0]
+        self._admit(extra)
+        make_reference = bind(content_store)
+        if not callable(make_reference):
+            raise DataflowError('INVALID_CONTRACT', 'Document content binding has no original material maker')
+        self._control_bytes += extra
+        self._content_store, self._external_content = content_store, make_reference
+
+    def _receipt_materials(self, receipt, *, retained):
+        """Verify only the domain's two successful content references, then bind them."""
+        from demiflow.objects import ObjectRef, _local_object_reader, inspect_local_content
+        validate_document_receipt(receipt, self.target.max_receipt_bytes)
+        if receipt['status'] != 'ok':
+            return ()
+        if self._external_content is None:
+            raise DataflowError('FENCED', 'Document content has no original publication binding')
+        materials = ()
+        for key, maximum in (('document_ref', self.target.max_document_bytes),
+                             ('raw_ref', self.target.max_bytes)):
+            self.run.check_stop()
+            self._admit(retained + metadata_bytes(materials) + 65536)
+            reference = ObjectRef(**receipt[key])
+            # Observe the exact regular-file extent under the original root;
+            # the full original inspector authenticates hash/version next.
+            # Neither an arbitrary receipt URI nor this size authorizes access.
+            with self.store.file_slots(5):
+                with _local_object_reader(reference.uri, root=self._content_store.directory,
+                                          max_bytes=maximum) as stream:
+                    size = os.fstat(stream.fileno()).st_size
+                inspect_local_content(self._content_store, reference, expected_size=size,
+                                      check_stop=self.run.check_stop)
+            material = self._external_content(reference, size)
+            if material not in materials:
+                materials = (*materials, material)
+            self._admit(retained + metadata_bytes(materials))
+        return materials
 
     @property
     def retained_preparation_bytes(self):
@@ -75,6 +131,8 @@ class DocumentPublicationSink(Datasink):
         """Stage original document objects and typed prepared rows before publication."""
         if self._context is not None:
             raise RecoveryContractError('Document publication already owns its original input')
+        if self._external_content is None:
+            raise DataflowError('FENCED', 'Document preparation requires its original content binding')
         self._context = context
         prepared, retained, payload = [], 64, 0
         self._items = prepared
@@ -112,7 +170,7 @@ class DocumentPublicationSink(Datasink):
         with ReservedRecordLeaf(self.store, self.bounds, rows=self.rows, payload_bytes=payload,
                                 origin=context.commit_id, retained=self.retained_input + self._control_bytes + retained) as leaf:
             for item in prepared:
-                leaf.append(item)
+                leaf.append(item, material_refs=self._receipt_materials(item['receipt'], retained=retained))
             prepared_ref = leaf.seal()
             self._pin(prepared_ref, context, 'prepared')
         descriptor = dict(self._identity(context), prepared_ref=asdict(prepared_ref))
@@ -143,7 +201,8 @@ class DocumentPublicationSink(Datasink):
         self._receipt_leaf.retained = self.retained_input + self._control_bytes + retained
         for receipt in receipts:
             self.run.check_stop()
-            self._receipt_leaf.append(receipt)
+            self._receipt_leaf.append(receipt,
+                material_refs=self._receipt_materials(receipt, retained=retained))
         material = self._receipt_leaf.seal()
         # Until the original reliable receipt is saved this owner survives
         # close/UNKNOWN. GC cannot interpret a returned value as an ACK.

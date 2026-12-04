@@ -79,6 +79,12 @@ class _State:
     deadline = None
     response_class = None
     http_sequence = 0
+    child_requests = None
+
+
+def bind_child_requests(control):
+    """Bind the actual child sender once, on its original authenticated pipe."""
+    _State.child_requests = control
 
 
 def output_limit():
@@ -308,7 +314,7 @@ def _remaining(requested):
 
 
 def request(method, url, *, raise_for_httperror=True, allow_redirects=True, max_redirects=None, timeout=None,
-            **arguments):
+            response_bytes=None, **arguments):
     """Admitted HTTP exchange; returns the response with ``history``.
 
     ``verify``, ``impersonate``, ``curl_options`` and ``enable_http3`` choose the HTTP client; the other
@@ -323,6 +329,10 @@ def request(method, url, *, raise_for_httperror=True, allow_redirects=True, max_
         raise RuntimeError('Network disabled during source audit')
     if arguments.pop('stream', False):
         raise ValueError('Raw object streaming belongs to Dataset.fetch')
+    if response_bytes is None:
+        response_bytes = config['max_bytes']
+    if type(response_bytes) is not int or not 0 < response_bytes <= config['max_bytes']:
+        raise ValueError('HTTP response window exceeds original declaration')
     from curl_cffi.requests.exceptions import InvalidSchema
     network = _network()
     controlled = config.get('execution_policy') is not None
@@ -351,7 +361,7 @@ def request(method, url, *, raise_for_httperror=True, allow_redirects=True, max_
             nonlocal total, hop_bytes, too_large
             total += len(chunk)
             hop_bytes += len(chunk)
-            if total > config['max_bytes']:
+            if total > response_bytes:
                 too_large = True
                 return 0
             chunks.append(chunk)
@@ -390,11 +400,19 @@ def request(method, url, *, raise_for_httperror=True, allow_redirects=True, max_
                 **{k: v for k, v in headers.items() if k.lower() not in names}, **approved['credentials']}}
             if approved['proxy'] is not None:
                 actual_arguments['proxy'] = approved['proxy']
+        child = _State.child_requests
+        route = (None if child is None else child.submit(
+            child.prepare(grant.get('identity'), _State.deadline)).result())
+        permit = response = None
         started = time.monotonic()
         code = None
         try:
+            if route is not None:
+                while (permit := child.try_start(route)) is None:
+                    child.submit(child.ready(route)).result()
+            # No parent/control await between this child-local start and curl.
             response = client.request(method, url, **{**actual_arguments, 'allow_redirects': False,
-                                                      'content_callback': body, 'timeout': hop_timeout})
+                                                      'content_callback': body, 'timeout': _remaining(timeout)})
             code = response.status_code
             if too_large:
                 raise ResponseTooLarge()
@@ -410,6 +428,13 @@ def request(method, url, *, raise_for_httperror=True, allow_redirects=True, max_
                 raise ResponseTooLarge() from None
             raise
         finally:
+            # curl's non-stream request has drained its transport on return or
+            # raise. Explicit response close must also succeed before retirement.
+            if response is not None:
+                response.close()
+            if child is not None:
+                child.local_closed(permit)
+                child.submit(child.drained()).result()
             _State.send({'event': 'http_close', 'receipt': http_receipts[-1], **expected})
         location = response.headers.get('location')
         if not allow_redirects or code not in REDIRECT_CODES or not location:

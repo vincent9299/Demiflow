@@ -53,14 +53,39 @@ def snapshot_ready(state_owner, *, spec, pending=False):
             and recovery.row_local is True)
 
 
+def _shared_state_member(shared_adapter, shared_binding, occurrence, max_bytes):
+    """Validate the original local adapter/binding before any semantic hook."""
+    from collections.abc import Mapping
+    from .shared_cache_state import SharedCacheState
+    if shared_binding is None:
+        if shared_adapter is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Shared adapter requires its original binding')
+        return None
+    if (not isinstance(shared_binding, Mapping)
+            or occurrence not in shared_binding.get('members', ())
+            or shared_binding.get('owner') not in shared_binding['members']
+            or shared_binding.get('state_owner') not in shared_binding['members']):
+        raise DataflowError('INVALID_CONTRACT', 'Shared state requires its original member binding')
+    if shared_adapter is not None and (
+            type(shared_adapter) is not SharedCacheState or shared_adapter.binding != shared_binding
+            or shared_adapter.maximum is None or shared_adapter.maximum > max_bytes):
+        raise DataflowError('INVALID_CONTRACT', 'Shared state adapter or original window differs')
+    return shared_binding['state_owner']
+
+
 def freeze_state(state_owner, *, max_bytes, occurrence, resolve,
-                 function_slots, mark_restriction):
+                 function_slots, mark_restriction, shared_adapter=None, shared_binding=None):
     """Return the original bounded semantic image, invoking a hook only once.
 
     ``resolve`` runs on the owner's existing loop. The worker keeps the safe
     boundary until the returned value and its own progress are encoded together;
     a hook's mutable return value is not a detached background checkpoint.
     """
+    shared_owner = _shared_state_member(shared_adapter, shared_binding, occurrence, max_bytes)
+    if shared_owner is not None and occurrence != shared_owner:
+        return {'mode': 'shared_owner', 'owner': shared_owner}
+    if shared_adapter is not None:
+        return resolve(shared_adapter.snapshot())
     from demiflow.execution.compiler_support.operator_policy import classify_operator_state
     from demiflow.execution.kernels.operator_state import snapshot_auto_state
     policy = classify_operator_state(state_owner, phase='instance')
@@ -102,13 +127,20 @@ def validate_state_image(state_owner, state, *, spec, progressed):
 
 
 def restore_state(state_owner, value, *, max_bytes, occurrence, resolve,
-                  function_slots, task_rows=False):
+                  function_slots, task_rows=False, shared_adapter=None, shared_binding=None):
     """Restore only semantic state on the original owner after image validation.
 
     The caller admits simultaneous restore memory first and restores invocation
     ordinals and input/output windows separately. This port cannot restart work,
     reconstruct a bill, or turn an unsupported old state into a fresh run.
     """
+    shared_owner = _shared_state_member(shared_adapter, shared_binding, occurrence, max_bytes)
+    if shared_owner is not None and occurrence != shared_owner:
+        if value != {'mode': 'shared_owner', 'owner': shared_owner}:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Shared non-owner image differs')
+        return
+    if shared_adapter is not None:
+        return resolve(shared_adapter.restore(value))
     mode = value['mode']
     if mode == 'nonrecoverable':
         raise DataflowError('INCOMPATIBLE_HISTORY', 'actor state cannot resume: ' + value['reason'])

@@ -126,6 +126,8 @@ def _operation_facts(operation, *, describe_value):
                          batch_semantics=operation.batch_semantics, flush_interval=operation.flush_interval,
                          queue_depth=operation.queue_depth or operation.concurrency, catch=_catch_facts(operation.catch),
                          label=operation.label, hard_timeout=operation.hard_timeout, request_policy=operation.request_policy)
+        if getattr(operation, 'cache', None) is not None:
+            arguments['cache'] = describe_value(operation.cache)
     elif kind == "map_batches":
         arguments.update(batch_size=operation.batch_size, batch_format=operation.batch_format,
                          zero_copy_batch=operation.zero_copy_batch,
@@ -297,3 +299,69 @@ def prediction_consumer_supported(spec):
     # The existing prediction bridge binds model values to the batch callable;
     # invoke_batch then enforces the original model's input/output schemas.
     return permits_execution_adapter(spec.kind, spec.configuration.get('binding_adapter'), row_local=False)
+
+
+def operator_identity_facts(value, *, projection, describe_value):
+    """Stable original identity/capability projection, without runtime inputs."""
+    if projection == 'capability':
+        if describe_value is not None:
+            raise TypeError('Capability projection does not accept identity recursion')
+        return _operation_capability(value)
+    if projection not in {'operation_identity', 'value_identity'}:
+        raise ValueError('Unknown operator identity projection')
+    from demiflow.execution.seal.program_identity import describe
+    if describe_value is not describe:
+        raise TypeError('Identity projection requires the original neutral identity recursion')
+    return (_operation_facts(value, describe_value=describe_value)
+            if projection == 'operation_identity' else _value_identity(value))
+
+
+def operator_declaration_facts(operation, *, bounds, concurrency):
+    """Stable passive domain facts used by the compiler's one KernelSpec.
+
+    Byte fields are declared native capacities, excluding worker P/C/E and
+    code/state load. None is unknown, never a zero proof. instance_share_bytes
+    is a subset of resident_bytes; occurrence request/record buffers cannot be
+    shared. configuration and model_definition contain no live service owner.
+    """
+    from demiflow.execution.contracts.dataflow import Bounds
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.compiler_support.operator_policy import operator_lifecycle_facts
+    from .declaration_facts import (declaration_facts, collect_fixed_residency,
+        operator_instance_resident_bytes, declared_output_growth, fixed_batch_cache_predicates)
+    if (type(bounds) is not Bounds or type(concurrency) is not int
+            or not 0 < concurrency < 2**63):
+        raise DataflowError('INVALID_CONTRACT', 'Operator facts need original bounds and concurrency')
+    facts = declaration_facts(operation, bounds=bounds, concurrency=concurrency)
+    declaration = facts['declaration']
+    callable_spec = getattr(operation, 'callable', None)
+    target = callable_spec.target if type(callable_spec) is ops.CallableSpec else None
+    from .dataflow_model_factory import CacheFactory, PromptFactory, RoutedPromptFactory, EmbeddingFactory
+    deferred = declaration is not None and declaration.target in (CacheFactory, PromptFactory, RoutedPromptFactory, EmbeddingFactory)
+    deferred = deferred or fixed_batch_cache_predicates(callable_spec) is not None
+    lifecycle = operator_lifecycle_facts(target, after_construct=deferred)
+    native = collect_fixed_residency(operation, concurrency=concurrency)
+    share = operator_instance_resident_bytes(operation)
+    # A zero from the historical optional native projection says "no known
+    # allocation", not that an arbitrary Python callback has zero residency.
+    known = native > 0
+    total = native + facts['additional_instance_bytes'] if known else None
+    share = share if known else None
+    per_call = (native - share + concurrency - 1) // concurrency if known else None
+    from .model_declaration_facts import model_definition
+    model = model_definition(operation, declaration=declaration)
+    variant = facts['variant']
+    from .process_lifecycle import declaration_requirements
+    children = declaration_requirements(declaration, bounds=bounds)
+    children = None if children is None else [dict(item) for item in children]
+    configuration = dict(variant.configuration) if variant is not None else {}
+    configuration['process_lifecycle'] = children
+    if model is not None:
+        model['configuration']['process_lifecycle'] = children
+    return {**facts, 'schema': 'demiflow.operator_declaration_facts.v1',
+        'domain': facts['model'] or (variant.name if variant is not None else None),
+        'configuration': configuration, 'process_lifecycle': children,
+        'resident_bytes': total, 'instance_share_bytes': share,
+        'call_workspace_bytes': per_call,
+        'output_growth_bytes': declared_output_growth(operation, row_bytes=bounds.max_row_bytes),
+        'model_definition': model, 'lifecycle': lifecycle}

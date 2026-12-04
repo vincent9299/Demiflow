@@ -53,7 +53,7 @@ class ModelRequestSender:
                         if len(selected) > 32:
                             raise DataflowError('BUDGET_EXCEEDED', 'Explicit HTTP route exceeds 32 selected resources')
             access = SenderRequestAccess(check_active,
-                partial(journal.request_quota_shares, self.occurrence), journal.return_quota_shares)
+                partial(journal.request_quota_shares, self.occurrence), journal.return_quota_shares, lambda command: journal.cancel_quota_wait(command))
             route = HttpRequestRoute(control, access, self.reference, keys=keys, adaptive=True,
                                      select_resources=self.select_resources)
             if control is not None:

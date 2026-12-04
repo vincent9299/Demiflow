@@ -18,7 +18,7 @@ class RemoteImageStore(BoundImageWriter):
         ref = self.store.put(iter((raw,)), max_bytes=self.maximum, media_type='application/octet-stream')
         request = {'image_ref': asdict(ref)}
         result = self.journal._rpc(self.journal._command('stage_image', request))
-        from demiflow.execution.contracts.dataflow_codec import artifact_reference_from_fields
+        from demiflow.execution.contracts.dataflow_codec import decode_record_material_reference
         from .material_result import add_material
-        add_material(artifact_reference_from_fields(result['material_ref']))
+        add_material(decode_record_material_reference(result['material_ref']))
         return result['value']

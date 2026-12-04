@@ -40,6 +40,47 @@ _PROTOCOL_DESCRIPTORS = (
     types.WrapperDescriptorType, types.MethodWrapperType, types.MethodDescriptorType,
     types.BuiltinFunctionType, types.BuiltinMethodType, types.GetSetDescriptorType,
 )
+_ABSENT_ATTRIBUTE = object()
+
+
+def _has_type(value, kinds):
+    return any(type(value) is kind for kind in kinds)
+
+
+def _class_fields(cls):
+    # Calling the builtin descriptor also bypasses custom metaclass access.
+    return type.__dict__['__dict__'].__get__(cls)
+
+
+def _class_mro(cls):
+    return type.__dict__['__mro__'].__get__(cls)
+
+
+def _class_attribute(cls, name, default=None):
+    for base in _class_mro(cls):
+        fields = _class_fields(base)
+        if name in fields:
+            return fields[name]
+    return default
+
+
+def _passive_attribute(owner, name):
+    """Inspect actual class/instance storage without binding any descriptor."""
+    if issubclass(type(owner), type):
+        return _class_attribute(owner, name)
+    cls = type(owner)
+    declared = _class_attribute(cls, name, _ABSENT_ATTRIBUTE)
+    if declared is not _ABSENT_ATTRIBUTE and any(
+            _class_attribute(type(declared), hook, _ABSENT_ATTRIBUTE) is not _ABSENT_ATTRIBUTE
+            for hook in ('__set__', '__delete__')):
+        return declared
+    dictionary = _class_attribute(cls, '__dict__')
+    if (type(dictionary) is types.GetSetDescriptorType and dictionary.__name__ == '__dict__'
+            and any(dictionary.__objclass__ is base for base in _class_mro(cls))):
+        fields = dictionary.__get__(owner, cls)
+        if name in fields:
+            return fields[name]
+    return None if declared is _ABSENT_ATTRIBUTE else declared
 
 
 @dataclass(frozen=True)
@@ -77,10 +118,17 @@ def _json_fields(value, maximum):
         if kind is dict:
             if len(item) > 16384 or any(type(k) is not str for k in item):
                 return False, "auto_json state keys must be bounded strings"
+            size += sum(len(key) for key in item)
+            if size > maximum:
+                return False, "auto_json state exceeds byte budget"
+            if nodes + len(pending) + len(item) > 65536:
+                return False, "auto_json state exceeds structural budget"
             pending.extend((v, depth + 1) for v in item.values())
         elif kind is list:
             if len(item) > 16384:
                 return False, "auto_json state collection exceeds budget"
+            if nodes + len(pending) + len(item) > 65536:
+                return False, "auto_json state exceeds structural budget"
             pending.extend((v, depth + 1) for v in item)
         elif kind is float:
             if not math.isfinite(item):
@@ -89,40 +137,42 @@ def _json_fields(value, maximum):
             size += len(item)
             if size > maximum:
                 return False, "auto_json state exceeds byte budget"
-        elif kind not in (int, bool, type(None)):
-            return False, "auto_json state must be strict JSON, not " + kind.__name__
+        elif not _has_type(item, (int, bool, type(None))):
+            return False, "auto_json state must be strict JSON, not " + type.__dict__['__name__'].__get__(kind)
     return True, None
 
 
 def _auto_json_eligible(owner):
     """Decide plain-data adaptability from type structure, without probing code."""
     cls = type(owner)
-    if inspect.getattr_static(cls, '__getattribute__') is not object.__getattribute__:
+    if _class_attribute(cls, '__getattribute__') is not object.__getattribute__:
         return False, "custom __getattribute__ requires a native state adapter"
-    classes = type.__getattribute__(cls, '__mro__')
-    if not any(isinstance(type.__getattribute__(k, '__dict__').get("__dict__"), types.GetSetDescriptorType)
-               for k in classes):
+    classes = _class_mro(cls)
+    dictionary = _class_attribute(cls, '__dict__')
+    # The first MRO entry is the descriptor vars(owner) will actually use.
+    # A subclass property can hide a perfectly ordinary base-instance dict.
+    if (type(dictionary) is not types.GetSetDescriptorType or dictionary.__name__ != '__dict__'
+            or not any(dictionary.__objclass__ is base for base in classes)):
         return False, "auto_json requires a plain __dict__ instance; slots are unsupported"
     for klass in classes:
-        for name, attr in type.__getattribute__(klass, '__dict__').items():
+        for name, attr in _class_fields(klass).items():
             if name in ("__dict__", "__weakref__"):
                 continue
-            if isinstance(attr, property):
+            if issubclass(type(attr), property):
                 return False, "property descriptors require a native state adapter"
-            if isinstance(attr, types.MemberDescriptorType):
+            if type(attr) is types.MemberDescriptorType:
                 return False, "slots require a native state adapter"
-            if isinstance(attr, _PROTOCOL_DESCRIPTORS) or inspect.isfunction(attr) \
-                    or isinstance(attr, (classmethod, staticmethod)):
+            if _has_type(attr, (*_PROTOCOL_DESCRIPTORS, types.FunctionType, classmethod, staticmethod)):
                 continue
             attr_type = type(attr)
-            if any(inspect.getattr_static(attr_type, name, None) is not None for name in ("__set__", "__delete__")):
+            if any(_class_attribute(attr_type, name) is not None for name in ("__set__", "__delete__")):
                 return False, "custom data descriptors require a native state adapter"
     return _json_fields(vars(owner), MAX_DOCUMENT_BYTES)
 
 
 def _declared_state_method(owner, name):
-    method = inspect.getattr_static(owner, name, None)
-    if type(method) in (classmethod, staticmethod):
+    method = _passive_attribute(owner, name)
+    if _has_type(method, (classmethod, staticmethod)):
         method = method.__func__
     return callable(method)
 
@@ -133,19 +183,17 @@ def classify_operator_state(target, *, phase, ownership="none"):
         raise RecoveryContractError("unknown state classification phase: " + str(phase))
     if ownership not in _OWNERSHIP:
         raise RecoveryContractError("unknown state ownership: " + str(ownership))
-    if inspect.isfunction(target) or inspect.isbuiltin(target):
+    if _has_type(target, (types.FunctionType, types.BuiltinFunctionType)):
         return StatePolicy("function", "none", False, None)
-    if inspect.isclass(target):
+    if issubclass(type(target), type):
         # Factory blueprint: the platform's deferred adaptation is available, but
         # the real instance is still verified after construction. Never built here.
         return StatePolicy("factory", _resolved_ownership("factory", ownership), True, None)
-    owner = target.__self__ if inspect.ismethod(target) else target
-    if phase == 'declaration':
-        snapshot = _declared_state_method(owner, 'snapshot_state')
-        restore = _declared_state_method(owner, 'restore_state')
-    else:
-        snapshot = callable(getattr(owner, "snapshot_state", None))
-        restore = callable(getattr(owner, "restore_state", None))
+    owner = target.__self__ if type(target) is types.MethodType else target
+    # Instance revalidation is still a capability query. Actual hook access
+    # belongs to the later snapshot/restore invocation on the owner's loop.
+    snapshot = _declared_state_method(owner, 'snapshot_state')
+    restore = _declared_state_method(owner, 'restore_state')
     if snapshot and restore:
         return StatePolicy("hooks", _resolved_ownership("hooks", ownership), True, None)
     if snapshot != restore:
@@ -166,7 +214,7 @@ def function_fields(function):
     Mutable module globals and nested callable state do not belong to this task.
     They require an explicit state owner; claiming they restore would be false.
     """
-    if not inspect.isfunction(function):
+    if type(function) is not types.FunctionType:
         return {}, None
     result = {}
     for name, cell in zip(function.__code__.co_freevars, function.__closure__ or ()):
@@ -191,9 +239,9 @@ def function_fields(function):
             fields[name] = value
         elif name in written_cells:
             return {}, 'task function rebinds a non-JSON closure cell: ' + name
-        elif type(value) in immutable or inspect.isclass(value) or type(value) is ModuleType:
+        elif _has_type(value, immutable) or issubclass(type(value), type) or type(value) is ModuleType:
             continue  # Sealed immutable dependency, never overwritten by restore.
-        elif inspect.isfunction(value) and not value.__closure__ and not value.__defaults__ and not value.__dict__:
+        elif type(value) is types.FunctionType and not value.__closure__ and not value.__defaults__ and not value.__dict__:
             continue
         else:
             return {}, 'task function captures state without a data-only adapter: ' + name
@@ -201,13 +249,13 @@ def function_fields(function):
              if instruction.opname in {'LOAD_GLOBAL', 'STORE_GLOBAL', 'DELETE_GLOBAL'}}
     for name in names:
         value = function.__globals__.get(name)
-        if type(value) in (dict, list, set) or any(instruction.opname in {'STORE_GLOBAL', 'DELETE_GLOBAL'}
+        if _has_type(value, (dict, list, set)) or any(instruction.opname in {'STORE_GLOBAL', 'DELETE_GLOBAL'}
                 and instruction.argval == name for instruction in instructions):
             return {}, 'task function uses mutable module-global state: ' + name
     return fields, None
 
 def function_has_state(function):
-    if not inspect.isfunction(function):
+    if type(function) is not types.FunctionType:
         return False
     fields, reason = function_fields(function)
     return bool(reason or function.__closure__ or function.__defaults__ or function.__kwdefaults__ or function.__dict__)
@@ -232,11 +280,11 @@ def _resident_slots(target, *, call_args=(), call_kwargs=None, task_private=Fals
         function = function.func
         if len(partials) > 32:
             return {}, {}, 'function partial nesting exceeds structural budget'
-    if inspect.isbuiltin(function) and not partials and not call_args and not call_kwargs:
+    if type(function) is types.BuiltinFunctionType and not partials and not call_args and not call_kwargs:
         owner = function.__self__
         return ({}, {}, None) if owner is None or type(owner) is types.ModuleType else (
             {}, {}, 'bound builtin owns unadapted external state')
-    if not inspect.isfunction(function):
+    if type(function) is not types.FunctionType:
         return {}, {}, 'function state requires a plain function declaration'
     if (function.__defaults__ is not None and type(function.__defaults__) is not tuple
             or function.__kwdefaults__ is not None and type(function.__kwdefaults__) is not dict
@@ -246,14 +294,14 @@ def _resident_slots(target, *, call_args=(), call_kwargs=None, task_private=Fals
     def dependency(value, depth=0):
         if depth > 16:
             return False
-        if type(value) in (str, bytes, int, float, bool, type(None), PurePath,
-                           PurePosixPath, PureWindowsPath, PosixPath, WindowsPath):
+        if _has_type(value, (str, bytes, int, float, bool, type(None), PurePath,
+                           PurePosixPath, PureWindowsPath, PosixPath, WindowsPath)):
             return True
-        if type(value) is types.ModuleType or inspect.isclass(value):
+        if type(value) is types.ModuleType or issubclass(type(value), type):
             return not task_private
-        if inspect.isbuiltin(value):
+        if type(value) is types.BuiltinFunctionType:
             return value.__self__ is None or type(value.__self__) is types.ModuleType
-        if inspect.isfunction(value):
+        if type(value) is types.FunctionType:
             # Immutable default values are part of a sealed declaration, e.g.
             # task_message(..., pool='default'). They do not make its caller
             # own mutable helper state. Mutable defaults/closures/attributes
@@ -276,7 +324,7 @@ def _resident_slots(target, *, call_args=(), call_kwargs=None, task_private=Fals
             from demiflow.operators.request_client import RequestClient
             if type(value) is RequestClient:
                 return None  # Explicit resource, rebound before use; never checkpoint live HTTP state.
-        mutable = type(value) in (list, dict)
+        mutable = _has_type(value, (list, dict))
         if not (mutable or written or attribute):
             if dependency(value):
                 return None
@@ -290,7 +338,7 @@ def _resident_slots(target, *, call_args=(), call_kwargs=None, task_private=Fals
         pending = [value]
         while pending:
             item = pending.pop()
-            if type(item) in (list, dict):
+            if _has_type(item, (list, dict)):
                 if id(item) in seen:
                     return 'function state has aliased mutable data; declare a state adapter'
                 seen.add(id(item))
@@ -385,11 +433,11 @@ def function_residency_kind(function, *, call_args=(), call_kwargs=None):
 def callback_state_owner(value):
     """Return the semantic callback owner without constructing or invoking it."""
     import functools
-    while isinstance(value, functools.partial):
+    while type(value) is functools.partial:
         if vars(value):
             raise TypeError('Callback partial with mutable wrapper attributes needs an explicit adapter')
         value = value.func
-    return value.__self__ if inspect.ismethod(value) else value
+    return value.__self__ if type(value) is types.MethodType else value
 
 
 def callback_state_policy(value, *, call_args=(), call_kwargs=None):
@@ -415,7 +463,7 @@ def callback_state_policy(value, *, call_args=(), call_kwargs=None):
     # Reuse the existing function call-binding admission without serializing an
     # actor into a new state format. Immutable partial bindings remain usable.
     partial = value
-    while isinstance(partial, functools.partial):
+    while type(partial) is functools.partial:
         if function_residency_kind(lambda: None, call_args=partial.args,
                                    call_kwargs=partial.keywords) != 'none':
             return owner, 'nonrecoverable', 'Callback partial actor has unadapted bound argument state'
@@ -455,28 +503,28 @@ def owned_factory_declaration(spec):
     if spec is None or not spec.is_class:
         return False
     immutable = (str, bytes, int, float, bool, type(None))
-    classes = type.__getattribute__(spec.target, '__mro__')
+    classes = _class_mro(spec.target)
     if len(classes) > 32:
         return False
     visited = 0
     for cls in classes:
         if cls is object:
             continue
-        fields = type.__getattribute__(cls, '__dict__')
+        fields = _class_fields(cls)
         visited += len(fields)
         if visited > 1024:
             return False
         for name, value in fields.items():
             if name in {'__dict__', '__weakref__', '__module__', '__doc__', '__qualname__'}:
                 continue
-            if type(value) in (classmethod, staticmethod):
+            if _has_type(value, (classmethod, staticmethod)):
                 value = value.__func__
             if type(value) is types.FunctionType:
                 args, kwargs = (spec.constructor_args, spec.constructor_kwargs) if name in {'__new__', '__init__'} else (
                     (spec.call_args, spec.call_kwargs) if name == '__call__' else ((), {}))
                 if function_residency_kind(value, call_args=args, call_kwargs=kwargs) != 'none':
                     return False
-            elif type(value) not in immutable:
+            elif not _has_type(value, immutable):
                 return False
     return True
 
@@ -489,9 +537,9 @@ def task_has_measurable_state(declaration):
     if type(target) is FunctionType:
         return task_uses_function_slots(declaration)
     if (type(target) is not type
-            or inspect.getattr_static(target, '__getattribute__') is not object.__getattribute__
-            or inspect.getattr_static(target, '__new__') is not object.__new__
-            or any(inspect.getattr_static(target, name, None) is not None for name in
+            or _class_attribute(target, '__getattribute__') is not object.__getattribute__
+            or _class_attribute(target, '__new__') is not object.__new__
+            or any(_class_attribute(target, name) is not None for name in
                    ('snapshot_state', 'restore_state', '__demiflow_snapshot__', '__demiflow_restore__',
                     '__slots__', '__getattr__'))):
         return False
@@ -524,12 +572,9 @@ def _callable_path(target):
     return module + "." + qualname
 
 def _lifecycle_facts(target):
-    kind = "actor" if inspect.isclass(target) or not inspect.isfunction(target) else "fn"
-    if inspect.ismethod(target):
-        kind = "actor"
-    owner = target if inspect.isclass(target) else (
-        target.__self__ if inspect.ismethod(target) else (
-            target if kind == "actor" else None))
+    kind = "fn" if type(target) is types.FunctionType else "actor"
+    owner = target.__self__ if type(target) is types.MethodType else (
+        target if kind == "actor" else None)
     hooks = {}
     for name in ("astart", "astop", "aclose"):
         hooks[name] = owner is not None and _declared_state_method(owner, name)
@@ -537,14 +582,14 @@ def _lifecycle_facts(target):
 
 def _adapter_present(target):
     owner = target
-    if inspect.isfunction(owner):
+    if type(owner) is types.FunctionType:
         return False
     # A class is a factory blueprint: adapter_present means the platform's
     # deferred adaptation is available, not that an instance was verified. The
     # real instance is the mandatory check after construction (never built here).
-    if inspect.isclass(owner):
+    if issubclass(type(owner), type):
         return True
-    if inspect.ismethod(owner):
+    if type(owner) is types.MethodType:
         owner = owner.__self__
     return _declared_state_method(owner, "snapshot_state") and _declared_state_method(owner, "restore_state")
 
@@ -624,3 +669,25 @@ def compile_operator_spec(callable_spec, *, logical_node_id, occurrence_id,
     }
     value["spec_id"] = operator_contract.spec_id(value)
     return operator_contract.validate_operator_spec(value)
+
+
+def operator_lifecycle_facts(target, *, after_construct=False):
+    """Inspect the actual semantic owner without binding a descriptor or hook.
+
+    A factory/managed adapter whose resulting type is not yet known has an
+    explicit deferred fact. The worker rechecks it after its one construction.
+    Function attributes never become actor lifecycle hooks.
+    """
+    names = ('start', 'astart', 'astop', 'close', 'aclose')
+    owner = target.__self__ if type(target) is types.MethodType else target
+    if (issubclass(type(owner), type)
+            and (type(owner) is not type or _class_attribute(owner, '__new__') is not object.__new__)):
+        after_construct = True
+    if after_construct:
+        hooks = dict.fromkeys(names)
+    elif owner is None or type(owner) in (types.FunctionType, types.BuiltinFunctionType):
+        hooks = dict.fromkeys(names, False)
+    else:
+        hooks = {name: _declared_state_method(owner, name) for name in names}
+    return {'schema': 'demiflow.operator_lifecycle.v1',
+            'resolution': 'after_construct' if after_construct else 'static', 'hooks': hooks}

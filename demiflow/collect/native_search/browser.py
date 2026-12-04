@@ -1,10 +1,8 @@
-"""Optional, worker-owned Chromium rendering with bounded HTTP admission.
+"""Bounded rendering with HTTP delivered by the original managed sender.
 
-One page and one admitted HTTP exchange per worker. CDP pauses *each* request,
-including redirects, before it is sent. The existing parent owns global/host
-permits. Images/fonts/media, service workers, downloads and off-policy hosts
-are excluded. Byte/RSS guards observe delivery and are not hard socket/heap
-limits; request/page/result bounds and the parent deadline remain independent.
+CDP never authorizes Chromium to send HTTP(S). The engine starts this renderer
+inside 08's deny_external_v1 process tree; each intercepted hop is sent by a
+separate original HTTP child and fulfilled with its real response.
 """
 from __future__ import annotations
 
@@ -13,7 +11,7 @@ import math
 import os
 import re
 import time
-from urllib.parse import urlsplit, unquote
+from urllib.parse import urlsplit
 
 
 DEFAULTS = dict(max_requests=48, max_total_bytes=8*1024*1024,
@@ -63,6 +61,8 @@ class BrowserTransport:
     def __init__(self, config, send, receive):
         self.config, self.send, self.receive = config, send, receive
         self.options = browser_options(config.get('browser', {}))
+        from .browser_cache import BrowserCache
+        self.cache = BrowserCache(maximum=self.options['max_total_bytes'], entries=self.options['max_requests'])
         self.loop = asyncio.new_event_loop()
         self.pw = self.browser = self.context = None
         self.queries = 0
@@ -79,6 +79,7 @@ class BrowserTransport:
         if self.context is not None and (key != self.context_key or self.queries >= self.options['max_context_queries']):
             await self.context.close()
             self.context = None
+            self.cache.clear()
         if self.pw is None:
             try:
                 from playwright.async_api import async_playwright
@@ -113,20 +114,12 @@ class BrowserTransport:
         if self.context is None:
             options = dict(service_workers='block', accept_downloads=False,
                            locale='en-US' if language == 'all' else language)
-            if proxy:
-                p = urlsplit(proxy)
-                if p.scheme not in ('http', 'https') or not p.hostname:
-                    raise BrowserFailure('configuration_error', 'Browser requires an HTTP(S) proxy or CONNECT relay')
-                options['proxy'] = {'server':f'{p.scheme}://{p.hostname}:{p.port or 80}'}
-                # Auth is handled on our CDP session below, scoped to a Proxy
-                # challenge. Playwright's generic HTTP credentials can also
-                # answer origin challenges, which must not receive this secret.
             self.context = await self.browser.new_context(**options)
-            # Dedicated workers/websockets use targets outside this page's CDP
-            # network session. Explicitly disable them rather than silently
-            # bypassing parent admission and byte accounting.
-            await self.context.add_init_script("""for (const name of ['Worker','SharedWorker','WebSocket']) {
-                Object.defineProperty(globalThis,name,{value:class {constructor(){throw new DOMException('Disabled by search transport policy','NotSupportedError')}},configurable:false});
+            # Workers and websockets are unsupported search channels. The
+            # original init-script policy is complemented by paused descendant
+            # targets below; neither replaces the host's network isolation.
+            await self.context.add_init_script("""for (const name of ['Worker','SharedWorker','WebSocket','RTCPeerConnection','webkitRTCPeerConnection','WebTransport']) {
+                Object.defineProperty(globalThis,name,{value:class {constructor(){globalThis.__demiflowUnsupported?.(name);throw new DOMException('Disabled by search transport policy','NotSupportedError')}},configurable:false});
             }""")
             self.context_key, self.queries = key, 0
 
@@ -147,168 +140,165 @@ class BrowserTransport:
             self._drop_tmp_alias()
 
     async def _fetch(self, url, proxy, language, allowed_hosts, ready_script):
-        from .worker_network import http_receipts
+        from .browser_http import exchange
+        from .browser_targets import BrowserTargets
+        from demiflow.execution.contracts.recovery_contract import document
+        import base64
+
         await self.start(proxy, language)
         self.queries += 1
         page = await self.context.new_page()
-        async def popup(p):
-            await p.close()
-        page.on('popup', popup)
-        async def dialog(d):
-            await d.dismiss()
-        page.on('dialog', dialog)
-        cdp = await self.context.new_cdp_session(page)
-        main_frame = (await cdp.send('Page.getFrameTree'))['frameTree']['frame']['id']
-        lock = asyncio.Semaphore(1)
-        tasks = set()
-        active = {}
-        failure = None
-        metrics = {'requests':0, 'blocked':0, 'decoded_bytes':0, 'rss_peak_bytes':0,
-                   'context_query':self.queries, 'browser_version':self.browser.version}
+        tasks, failure, closing = set(), None, False
+        lock = asyncio.Lock()
+        sequence = redirects = intercepted = 0
+        metrics = dict(requests=0, cache_hits=0, blocked=0, decoded_bytes=0, rss_peak_bytes=0,
+                       context_query=self.queries, browser_version=self.browser.version)
         main_status = None
-        redirects = 0
-        auth_attempts = set()
-        proxy_parts = urlsplit(proxy) if proxy else None
 
         def fail(status, reason):
             nonlocal failure
             if failure is None:
-                failure = BrowserFailure(status, reason)
+                failure = BrowserFailure(status, reason, metrics)
 
-        async def command(name, value):
+        await page.expose_binding('__demiflowUnsupported', lambda source, channel:
+            fail('unsupported_channel', 'Search does not support '+channel))
+
+        async def popup(value):
+            fail('unsupported_channel', 'Search does not admit another browser page')
+            await value.close()
+        page.on('popup', popup)
+        page.on('dialog', lambda value: value.dismiss())
+        root = await self.context.new_cdp_session(page)
+        main_frame = (await root.send('Page.getFrameTree'))['frameTree']['frame']['id']
+        cdp = BrowserTargets(root, maximum=self.options['max_requests'], failed=fail)
+
+        async def reject(request_id):
             try:
-                return await cdp.send(name, value)
+                await cdp.send('Fetch.failRequest', dict(requestId=request_id, errorReason='BlockedByClient'))
             except Exception:
-                return None
-
-        def close(network_id, *, code=None):
-            item = active.pop(network_id, None)
-            if item is None:
-                return
-            receipt = {'host':item['host'], 'method':item['method'],
-                       'http_status':code if code is not None else item['status'],
-                       'bytes':item['bytes'], 'elapsed_s':time.monotonic()-item['started'],
-                       'retry_after':item.get('retry_after')}
-            http_receipts.append(receipt)
-            self.send({'event':'http_close', 'receipt':receipt})
-            lock.release()
+                pass  # The original page/process close still has to finish.
 
         async def paused(event):
-            nonlocal main_status, redirects
-            request_id = event['requestId']
-            network_id = event.get('networkId', request_id)
-            request = event['request']
-            p = urlsplit(request['url'])
-            if 'responseStatusCode' in event or 'responseErrorReason' in event:
-                item = active.get(network_id)
-                if item:
-                    item['status'] = event.get('responseStatusCode')
-                    headers = {h['name'].lower():h['value'] for h in event.get('responseHeaders', [])}
-                    item['retry_after'] = headers.get('retry-after')
-                    if event.get('resourceType') == 'Document': main_status = item['status']
-                    length = headers.get('content-length', '')
-                    if length.isdigit() and int(length) > self.options['max_total_bytes']-metrics['decoded_bytes']:
-                        fail('response_too_large', 'Browser response Content-Length exceeds remaining byte budget')
-                    if item['status'] in (301,302,303,307,308):
-                        redirects += 1
-                        if redirects > self.config['max_redirects']:
-                            fail('redirect_limit', 'Browser redirect budget exceeded')
-                        close(network_id)
-                if failure:
-                    await command('Fetch.failRequest', {'requestId':request_id, 'errorReason':'Aborted'})
-                else:
-                    await command('Fetch.continueResponse', {'requestId':request_id})
+            nonlocal main_status, sequence, redirects, intercepted
+            request_id, request = event['requestId'], event['request']
+            parsed = urlsplit(request['url'])
+            if parsed.scheme in ('blob', 'data', 'about'):
+                # Local data carries no external request and consumes no permit.
+                await cdp.send('Fetch.continueRequest', dict(requestId=request_id))
                 return
-            if (failure or p.scheme not in ('http','https') or p.username or
-                not any(p.hostname == h or (p.hostname or '').endswith('.'+h) for h in allowed_hosts) or
-                event.get('resourceType') not in {'Document','Script','XHR','Fetch','Stylesheet'} or
-                (event.get('resourceType') == 'Document' and event.get('frameId') != main_frame)):
+            if (closing or failure or parsed.scheme not in ('http','https') or parsed.username
+                    or not any(parsed.hostname == host or (parsed.hostname or '').endswith('.'+host)
+                               for host in allowed_hosts)
+                    or event.get('resourceType') not in {'Document','Script','XHR','Fetch','Stylesheet'}):
                 metrics['blocked'] += 1
-                await command('Fetch.failRequest', {'requestId':request_id, 'errorReason':'BlockedByClient'})
+                await reject(request_id)
                 return
-            # Chromium emits another Request-stage event with a NEW Fetch ID
-            # and the SAME Network ID after CONNECT proxy authentication. It
-            # is still the admitted exchange, not a second request waiting for
-            # its own semaphore. Re-acquiring here deadlocks HTTPS navigation.
-            if network_id in active:
-                item = active[network_id]
-                item['auth_restarts'] = item.get('auth_restarts', 0) + 1
-                if item['auth_restarts'] > 1:
-                    fail('authentication_error', 'Repeated proxy authentication restart')
-                    await command('Fetch.failRequest', {'requestId':request_id, 'errorReason':'Aborted'})
-                else:
-                    metrics['auth_restarts'] = metrics.get('auth_restarts', 0) + 1
-                    await command('Fetch.continueRequest', {'requestId':request_id})
-                return
-            if metrics['requests'] >= self.options['max_requests']:
+            if intercepted >= self.options['max_requests']:
                 fail('request_budget', 'Browser subrequest budget exceeded')
-                await command('Fetch.failRequest', {'requestId':request_id, 'errorReason':'Aborted'})
+                await reject(request_id)
                 return
-            metrics['requests'] += 1  # reserve before waiting; pending tasks are bounded
-            await lock.acquire()
-            if failure:
-                lock.release()
-                await command('Fetch.failRequest', {'requestId':request_id, 'errorReason':'Aborted'})
-                return
-            self.send({'event':'http_open', 'host':p.hostname, 'method':request['method']})
-            grant = await asyncio.to_thread(self.receive)
-            if grant.get('event') != 'http_grant':
-                raise RuntimeError('Invalid browser HTTP admission')
-            active[network_id] = {'host':p.hostname, 'method':request['method'], 'status':None,
-                                  'bytes':0, 'started':time.monotonic()}
-            await command('Fetch.continueRequest', {'requestId':request_id})
+            intercepted += 1
+            async with lock:
+                if closing or failure:
+                    await reject(request_id)
+                    return
+                maximum = min(self.config['max_bytes'], self.options['max_total_bytes']-metrics['decoded_bytes'])
+                if maximum <= 0:
+                    fail('response_too_large', 'Browser response window exhausted')
+                    await reject(request_id)
+                    return
+                body = None
+                if request.get('hasPostData'):
+                    entries = request.get('postDataEntries')
+                    if entries is not None and all(set(entry) == {'bytes'} for entry in entries):
+                        document(entries, self.config['max_bytes'])
+                        body = base64.b64encode(b''.join(base64.b64decode(entry['bytes'], validate=True)
+                                                       for entry in entries)).decode('ascii')
+                    elif 'postData' in request and not request.get('postDataEntries'):
+                        # CDP's textual body is exact UTF-8. Uploaded file
+                        # entries without bytes cannot be reconstructed here.
+                        document(request['postData'], self.config['max_bytes'])
+                        body = base64.b64encode(request['postData'].encode()).decode('ascii')
+                    else:
+                        fail('unsupported_channel', 'Browser request body is not available in its original window')
+                        await reject(request_id)
+                        return
+                value = dict(url=request['url'], method=request['method'],
+                             headers=request.get('headers', {}), body=body, max_bytes=maximum)
+                document(value, self.config['max_bytes'])
+                key = self.cache.key(value)
+                response = self.cache.get(key)
+                if response is not None:
+                    metrics['cache_hits'] += 1
+                else:
+                    if self.cache.requires_cached(value):
+                        raise BrowserFailure('cache_miss', 'Browser requested a missing local-only response')
+                    metrics['requests'] += 1
+                    if self.config.get('isolated_browser'):
+                        sequence += 1
+                        self.send(dict(event='browser_http', sequence=sequence, request=value))
+                        response = await asyncio.to_thread(self.receive)
+                        if response.get('event') != 'browser_http_result' or response.get('sequence') != sequence:
+                            raise RuntimeError('Browser hop lacks its original sender response')
+                        if response.get('error') is not None:
+                            raise BrowserFailure(**response['error'])
+                        response = response['value']
+                    else:
+                        # Standalone search retains its ordinary worker. Managed
+                        # engine callers always use the two-child isolated bridge.
+                        response = await asyncio.to_thread(exchange, value, config=self.config)
+                    self.cache.put(key, response)
+                if type(response.get('bytes')) is not int or response['bytes'] < 0:
+                    raise RuntimeError('Browser sender supplied an invalid response size')
+                if response['bytes'] > maximum:
+                    raise BrowserFailure('response_too_large', 'Browser response exceeds its remaining original window')
+                metrics['decoded_bytes'] += response['bytes']
+                code = response['responseCode']
+                if code in (301,302,303,307,308):
+                    redirects += 1
+                    if redirects > self.config['max_redirects']:
+                        fail('redirect_limit', 'Browser redirect budget exceeded')
+                        await reject(request_id)
+                        return
+                if event.get('resourceType') == 'Document' and event.get('frameId') == main_frame:
+                    main_status = code
+                await cdp.send('Fetch.fulfillRequest', dict(requestId=request_id,
+                    **{key: response[key] for key in ('responseCode','responseHeaders','body')}))
+                if code in (401, 407):
+                    fail('authentication_error', 'HTTP sender received an authentication challenge')
 
         def schedule(event):
-            # Avoid an unbounded task for rejected requests: terminate page load
-            # once the finite pending window is consumed.
-            if len(tasks) >= self.options['max_requests']*2+8:
-                fail('request_budget', 'Browser pending-event budget exceeded')
+            if len(tasks) >= self.options['max_requests'] + 8:
+                fail('request_budget', 'Browser pending request window exceeded')
                 return
             task = asyncio.create_task(paused(event))
             tasks.add(task)
-            def done(t):
-                tasks.discard(t)
-                if not t.cancelled() and t.exception():
-                    fail('browser_error', 'Browser admission callback failed')
+            def done(value):
+                tasks.discard(value)
+                if not value.cancelled() and value.exception():
+                    from .errors import classify
+                    error = value.exception()
+                    status = error.status if isinstance(error, BrowserFailure) else classify(error)
+                    fail(status, 'Browser sender exchange did not complete')
             task.add_done_callback(done)
 
         async def authenticate(event):
-            # Enabling Fetch on our CDP session also makes it responsible for
-            # authentication. Never send proxy credentials to an origin server.
-            challenge = event['authChallenge']
-            origin = urlsplit(challenge.get('origin', ''))
-            key = event['requestId']
-            match = (proxy_parts is not None and proxy_parts.username is not None
-                     and challenge.get('source') == 'Proxy'
-                     and origin.hostname == proxy_parts.hostname
-                     and (origin.port or 80) == (proxy_parts.port or 80))
-            if match and key not in auth_attempts and len(auth_attempts) < self.options['max_requests']:
-                auth_attempts.add(key)
-                response = {'response':'ProvideCredentials', 'username':unquote(proxy_parts.username),
-                            'password':unquote(proxy_parts.password or '')}
-            else:
-                response = {'response':'CancelAuth'}
-                fail('authentication_error', 'Proxy authentication failed' if challenge.get('source') == 'Proxy'
-                     else 'Origin authentication is not configured')
-            await command('Fetch.continueWithAuth', {'requestId':key, 'authChallengeResponse':response})
-
-        def data(event):
-            size = event.get('dataLength', 0)
-            metrics['decoded_bytes'] += size
-            if event['requestId'] in active:
-                active[event['requestId']]['bytes'] += size
-            if metrics['decoded_bytes'] > self.options['max_total_bytes']:
-                fail('response_too_large', 'Browser observed decoded bytes exceeded budget')
+            # Proxy authentication belongs to the actual HTTP sender, never
+            # the disconnected renderer. No automatic origin credential retry.
+            await cdp.send('Fetch.continueWithAuth', dict(requestId=event['requestId'],
+                authChallengeResponse=dict(response='CancelAuth')))
+            fail('authentication_error', 'Origin authentication requires a declared HTTP credential')
 
         async def guard():
             import psutil
             parent = psutil.Process(os.getpid())
             while True:
                 try:
-                    rss = sum(p.memory_info().rss for p in [parent, *parent.children(recursive=True)] if p.is_running())
+                    rss = sum(proc.memory_info().rss for proc in [parent, *parent.children(recursive=True)]
+                              if proc.is_running())
                     metrics['rss_peak_bytes'] = max(metrics['rss_peak_bytes'], rss)
                     if rss > self.options['max_rss_bytes']:
-                        fail('resource_limit', 'Browser worker process-tree RSS exceeded budget')
+                        fail('resource_limit', 'Browser process tree exceeded its original memory reservation')
                 except psutil.NoSuchProcess:
                     pass
                 if failure:
@@ -318,43 +308,49 @@ class BrowserTransport:
 
         cdp.on('Fetch.requestPaused', schedule)
         cdp.on('Fetch.authRequired', authenticate)
-        cdp.on('Network.dataReceived', data)
-        cdp.on('Network.loadingFinished', lambda e: close(e['requestId']))
-        cdp.on('Network.loadingFailed', lambda e: close(e['requestId']))
-        await cdp.send('Network.enable', {'maxTotalBufferSize':1048576, 'maxResourceBufferSize':262144})
-        await cdp.send('Network.setCacheDisabled', {'cacheDisabled':True})
-        await cdp.send('Fetch.enable', {'handleAuthRequests':True, 'patterns':[{'urlPattern':'*','requestStage':'Request'},
-                                                   {'urlPattern':'*','requestStage':'Response'}]})
+        cdp.on('Network.webSocketCreated', lambda event:
+               fail('unsupported_channel', 'WebSocket is outside the HTTP browser transport'))
+        await cdp.send('Network.enable', dict(maxTotalBufferSize=1048576, maxResourceBufferSize=262144))
+        await cdp.send('Fetch.enable', dict(handleAuthRequests=True,
+            patterns=[dict(urlPattern='*', requestStage='Request')]))
+        await cdp.start()
         watcher = asyncio.create_task(guard())
-        value = None
         try:
             navigation = await page.goto(url, wait_until='domcontentloaded', timeout=self.config['timeout_s']*1000)
-            if main_status is None and navigation is not None: main_status = navigation.status
-            try:
-                if main_status is not None and main_status < 400:
+            if main_status is None and navigation is not None:
+                main_status = navigation.status
+            if main_status is not None and main_status < 400:
+                try:
                     await page.wait_for_function(ready_script, timeout=self.options['ready_timeout_s']*1000)
-            except Exception:
-                if failure: raise failure
+                except Exception:
+                    if failure:
+                        raise failure
             content = await page.evaluate("max => {const s=document.documentElement.outerHTML; return new TextEncoder().encode(s).length<=max ? s : null}", self.config['max_bytes'])
             if content is None:
-                raise BrowserFailure('response_too_large', 'Rendered DOM exceeds byte budget')
-            value = {'html':content, 'url':page.url, 'status_code':main_status, 'metrics':metrics}
-        except BrowserFailure as exc:
-            exc.metrics = metrics
-            raise
-        except Exception as exc:
+                raise BrowserFailure('response_too_large', 'Rendered DOM exceeds byte budget', metrics)
             if failure:
-                failure.metrics = metrics
                 raise failure
-            code = re.search(r'net::[A-Z_]+', str(exc))
-            reason = 'Browser navigation did not complete'+(': '+code.group(0) if code else '')
-            raise BrowserFailure('network_error', reason, metrics) from None
+            value = dict(html=content, url=page.url, status_code=main_status, metrics=metrics)
+        except BrowserFailure:
+            raise
+        except Exception as error:
+            if failure:
+                raise failure
+            code = re.search(r'net::[A-Z_]+', str(error))
+            raise BrowserFailure('network_error', 'Browser navigation did not complete' +
+                (': '+code.group(0) if code else ''), metrics) from None
         finally:
+            closing = True
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
-            await page.close()
-            for task in list(tasks): task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            for key in list(active): close(key)
-        if failure: raise failure
+            try:
+                # Stop admitting new hops and drain actual sender responses
+                # before tearing down their CDP destinations. Page readiness
+                # alone cannot turn pending background failures into success.
+                await asyncio.gather(*tuple(tasks), return_exceptions=True)
+                await page.close()
+            finally:
+                await cdp.close()
+        if failure:
+            raise failure
         return value

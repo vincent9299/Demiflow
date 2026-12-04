@@ -4,6 +4,7 @@ from dataclasses import asdict, replace
 import pytest
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.record_codec import codec_workspace_scope, metadata_bytes
 from demiflow.execution.storage.gc import _Trace
 from demiflow.execution.storage.record_leaf import ReservedRecordLeaf, read_record_leaf
 from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA, RECORDS_MEDIA
@@ -63,4 +64,63 @@ def test_partial_frame_failure_fences_receipt_append_and_publication(tmp_path, m
             with pytest.raises(DataflowError, match='incomplete original append'):
                 leaf.seal()
         assert consumed(run) == 0 and not list(store._objects.iterdir())
+        store.close()
+
+
+def test_selected_material_stays_charged_through_remaining_leaf_authentication(tmp_path):
+    with store_fixture(tmp_path) as (run, store, _):
+        bounds = bounds_for(store)
+        material = put(store, b'selected actual material')
+        with ReservedRecordLeaf(store, bounds, rows=2, payload_bytes=8192, origin='receipt') as leaf:
+            leaf.append({'selected': True}, material_refs=(material,))
+            leaf.append({'selected': False})
+            ref = leaf.seal()
+        charged = consumed(run)
+        selected = ()
+        observed = []
+        reader = read_record_leaf(store, bounds, ref, rows=2, origin='receipt',
+            check_stop=lambda: None, retained=137, retained_extra=lambda: metadata_bytes(selected))
+        with codec_workspace_scope(lambda peak, retained, maximum: observed.append((peak, retained, maximum))):
+            first = next(reader)
+            selected = first.material_refs
+            del first
+            observed.clear()
+            assert next(reader).inline['selected'] is False
+            assert observed and all(retained >= 137 + metadata_bytes(selected) for _, retained, _ in observed)
+            with pytest.raises(StopIteration):
+                next(reader)  # Includes the original artifact checksum and complete member count.
+        assert selected == (material,) and consumed(run) == charged
+        store.close()
+
+
+def test_growing_retained_selection_stops_next_buffered_record_before_decode(tmp_path):
+    with store_fixture(tmp_path) as (run, store, _):
+        bounds = bounds_for(store)
+        with ReservedRecordLeaf(store, bounds, rows=2, payload_bytes=128, origin='receipt') as leaf:
+            leaf.append({'i': 0})
+            leaf.append({'i': 1})
+            ref = leaf.seal()
+        extra = 0
+        reader = read_record_leaf(store, bounds, ref, rows=2, origin='receipt',
+            check_stop=lambda: None, retained_extra=lambda: extra)
+        assert next(reader).inline['i'] == 0
+        extra = bounds.max_resident_bytes
+        with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+            next(reader)
+        # A rejected transient read does not delete or rewrite the original leaf.
+        assert [r.inline['i'] for r in read_record_leaf(store, bounds, ref,
+            rows=2, origin='receipt', check_stop=lambda: None)] == [0, 1]
+        store.close()
+
+
+@pytest.mark.parametrize('extra', [True, -1, 1.5, None])
+def test_retained_selection_requires_actual_nonnegative_integer(tmp_path, extra):
+    with store_fixture(tmp_path) as (_, store, _):
+        bounds = bounds_for(store)
+        with ReservedRecordLeaf(store, bounds, rows=1, payload_bytes=128, origin='receipt') as leaf:
+            leaf.append({'i': 0})
+            ref = leaf.seal()
+        with pytest.raises(DataflowError, match='nonnegative integer'):
+            list(read_record_leaf(store, bounds, ref, rows=1, origin='receipt',
+                check_stop=lambda: None, retained_extra=lambda: extra))
         store.close()

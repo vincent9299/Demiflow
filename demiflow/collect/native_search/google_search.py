@@ -113,7 +113,12 @@ def run(query, parameters, source, config, send, receive):
                            impersonate='chrome', raise_for_httperror=False)
             page = {'html':response.text, 'url':str(response.url), 'status_code':response.status_code}
         else:
-            if _browser is None: _browser = BrowserTransport(config, send, receive)
+            if _browser is None:
+                if config.get('execution_session') is not None:
+                    from .browser_http import BrowserClient
+                    _browser = BrowserClient(config, send, receive)
+                else:
+                    _browser = BrowserTransport(config, send, receive)
             outgoing = config['outgoing'].get('proxies', {})
             proxy = outgoing.get('all://') or outgoing.get('https://')
             allowed = [urlsplit(url).hostname, 'google.com', 'gstatic.com', 'googleusercontent.com']

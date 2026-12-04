@@ -6,7 +6,7 @@ import pytest
 
 from demiflow.embeddings.payload import prepare
 from demiflow.embeddings.runtime import EmbeddingActor
-from test_embeddings import server
+from test_module_10_embedding_http import server
 
 
 def actor(server, **options):

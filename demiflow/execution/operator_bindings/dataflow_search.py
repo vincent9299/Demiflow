@@ -56,7 +56,7 @@ class NativeSearchCall:
         if self.services is None or self.create_task is None:
             raise DataflowError('FENCED', 'Search lacks its ordinary worker binding')
         effects = SearchEffects(self.services, self.occurrence, self.projection,
-                                request_policy_ref=self.actor.request_policy_ref)
+                                request_policy_ref=self.actor.request_policy_ref, create_task=self.create_task)
         try:
             await effects.start()
         except BaseException:

@@ -24,9 +24,9 @@ class OperatorAdapter:
     admits: Callable | None = None
     finish: Callable | None = None
     restore_finish: Callable | None = None
+    requires_instance: bool = False
+    program_key: str | None = None
 
-
-_DEFAULT_ADAPTER = OperatorAdapter()
 
 
 def bind_explicit_resources(declaration, *, spec, services, occurrence):
@@ -43,30 +43,38 @@ def bind_explicit_resources(declaration, *, spec, services, occurrence):
 def resolve_operator_adapter(spec: KernelSpec) -> OperatorAdapter:
     """Resolve the trusted lifecycle implementation for this sealed adapter."""
     from demiflow.execution.contracts.dataflow_kinds import (
-        PROMPT_WORK_ADAPTER, binding_adapter_for, permits_execution_adapter,
+        PROMPT_WORK_ADAPTER, binding_adapter_for, permits_execution_adapter, kinds_with,
     )
 
     adapter = spec.configuration.get('binding_adapter')
     if not permits_execution_adapter(spec.kind, adapter, row_local=False):
         from demiflow.execution.contracts.dataflow_errors import DataflowError
         raise DataflowError('INVALID_CONTRACT', 'Unknown sealed operator adapter or version')
+    # Instance need is a semantic fact, independent of whether its program
+    # happened to be loaded. Builtins and unselected writes have no callback.
+    required = spec.kind in kinds_with('instance') or (
+        spec.kind == 'WriteOp' and bool(spec.configuration.get('write_selection')))
+    key = spec.configuration.get('program')
+    if key is None and spec.implementation_ref is not None:
+        key = spec.implementation_ref.key
+    facts = dict(requires_instance=required, program_key=key if required else None)
     prompt = binding_adapter_for('prompt', PROMPT_WORK_ADAPTER)
     if adapter == prompt:
         from demiflow.execution.operator_bindings.dataflow_model_journal import (
             detach_prompt_work, rebind_prompt_work,
         )
         from demiflow.execution.operator_bindings.dataflow_model_factory import prompt_residency_declared
-        return OperatorAdapter(detach_prompt_work, rebind_prompt_work, prompt_residency_declared)
+        return OperatorAdapter(detach_prompt_work, rebind_prompt_work, prompt_residency_declared, **facts)
     if spec.kind == 'embedding' and adapter == binding_adapter_for('embedding', 'detachable_http'):
         from demiflow.execution.operator_bindings.dataflow_model_journal import (
             detach_embedding_work, rebind_embedding_work,
         )
         from demiflow.execution.operator_bindings.dataflow_model_factory import embedding_residency_declared
-        return OperatorAdapter(detach_embedding_work, rebind_embedding_work, embedding_residency_declared)
+        return OperatorAdapter(detach_embedding_work, rebind_embedding_work, embedding_residency_declared, **facts)
     if spec.kind == 'WriteOp':
         from demiflow.execution.kernels.dataflow import finish_kernel, restore_finish_cursor
-        return OperatorAdapter(finish=finish_kernel, restore_finish=restore_finish_cursor)
-    return _DEFAULT_ADAPTER
+        return OperatorAdapter(finish=finish_kernel, restore_finish=restore_finish_cursor, **facts)
+    return OperatorAdapter(**facts)
 
 
 def bind_tasks(target, *, create_task):
@@ -149,6 +157,10 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
         instance.bind_state(state_binding(), services.bounds.max_state_bytes)
 
     if isinstance(instance, CacheCall):
+        from demiflow.data.result_cache import CachedFixedBatch
+        if type(instance) is CachedFixedBatch:
+            from demiflow.execution.contracts.dataflow import stage_resident_bytes
+            instance.bind_runtime_window(services.bounds, stage_resident_bytes(services.assignment))
         state = state_binding()
         restriction = instance.validate_runtime_state(state.parallelism)
         if restriction is not None:

@@ -9,6 +9,7 @@ from demiflow.collect.session import WebSession
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.worker.row_scope import RowScope, current_row_scope, set_row_scope
 from test_native_search_runtime import engines, server
+from test_module_08_guarded_process import original
 
 
 def session(tmp_path, engines):
@@ -84,35 +85,34 @@ async def test_cancelled_queue_waiter_retains_actual_task_and_original_row_scope
     runtime = SearchRuntime(Actor(), Effects(), maximum=1, create_task=asyncio.create_task)
     await runtime.start()
     scope = RowScope('original-input')
-    set_row_scope(scope)
-    try:
-        waiter = asyncio.create_task(runtime.call({'id': 1}))
-        await entered.wait()
-        waiter.cancel()
-        await asyncio.sleep(0)
-        assert not waiter.done()
-        assert not runtime.task.done()
-        finish.set()
-        with pytest.raises(asyncio.CancelledError):
-            await waiter
-        await runtime.close()
-        assert rows == [scope]
-        assert len(owners) == 2 and owners[0] is owners[1]
-    finally:
-        set_row_scope(None)
-        finish.set()
-        await runtime.close()
+    with set_row_scope(scope):
+        try:
+            waiter = asyncio.create_task(runtime.call({'id': 1}))
+            await entered.wait()
+            waiter.cancel()
+            await asyncio.sleep(0)
+            assert not waiter.done()
+            assert not runtime.task.done()
+            finish.set()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            await runtime.close()
+            assert rows == [scope]
+            assert len(owners) == 2 and owners[0] is owners[1]
+        finally:
+            finish.set()
+            await runtime.close()
 
 
 @pytest.mark.asyncio
-async def test_lost_child_retains_unknown_usage_in_original_budget(tmp_path, engines, server):
+async def test_lost_child_retains_unknown_usage_in_original_budget(tmp_path, engines, server, original):
     from types import SimpleNamespace
     from demiflow.collect import FetchPolicy
     from demiflow.collect.operators import SearchWeb
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.journal.resource_budget import ResourceBudgetDeclaration
     from demiflow.execution.operator_bindings.dataflow_search import NativeSearchCall, budget_projection
-    from test_resource_budget_native_request import engine, ACTION, NODE
+    from test_module_10_search_budget_fixture import engine, ACTION, NODE
     from test_runtime_v3_native_rpc_replay import interrupted_run
 
     actor = SearchWeb('queries', 'found', session(tmp_path, engines), None, 5, 1)
@@ -120,34 +120,49 @@ async def test_lost_child_retains_unknown_usage_in_original_budget(tmp_path, eng
     declaration = ResourceBudgetDeclaration(**projection)
     with interrupted_run(tmp_path / 'run') as run, engine(run, FetchPolicy(), declaration=declaration) as setup:
         _, client, _, _, _, bounds, _ = setup
-        services = SimpleNamespace(assignment=SimpleNamespace(action_id=ACTION),
-                                   journal=client, check_stop=run.check_stop, bounds=bounds)
+        # The cumulative budget is the original real15 ledger. Physical-child
+        # authentication is an explicit fixture; 08 still owns the real tree.
+        class Journal:
+            bind_child_request_scope = original.journal.bind_child_request_scope
+            def __getattr__(self, name): return getattr(client, name)
+        original.journal.drained = True
+        from demiflow.execution.contracts.request_shares import RequestBindings
+        services = SimpleNamespace(assignment=SimpleNamespace(action_id=ACTION, run_id=run.ref.run_id, stages=()),
+            journal=Journal(), check_stop=run.check_stop, bounds=bounds, request_control=None,
+            request_bindings=RequestBindings({}, {}, {}),
+            processes=SimpleNamespace(operator=lambda occurrence: original.control))
         call = NativeSearchCall(actor)
         actor = call.actor
         call.bind(services, NODE, projection, request_policy_ref=None)
         call.bind_tasks(asyncio.create_task)
         await call.astart()
-        set_row_scope(RowScope('lost-child-input'))
-        try:
-            pending = asyncio.create_task(call({'queries': [{'query': 'hang'}]}))
-            async with asyncio.timeout(10):
-                while not server[1]:
-                    await asyncio.sleep(.01)
-            process = actor.session.native.workers[0].process
-            process.kill()
-            with pytest.raises(DataflowError, match='without confirmed actual usage'):
-                await pending
-            assert process.returncode is not None
-            assert len(server[1]) == 1
-            with run.journal._connection() as db:
-                attempt, = db.execute('SELECT requests,granted,finalized,disk_bytes,disk_closed FROM runtime_raw_attempts').fetchall()
-            assert attempt == (1, projection['max_transfer_bytes'], 0, 0, 1)
-            assert run.journal.budget_consumed('requests') == 1
-            assert run.journal.budget_consumed('raw_wire_bytes') == projection['max_transfer_bytes']
-        finally:
-            set_row_scope(None)
-            await call.astop()
-            await call.aclose()
+        with set_row_scope(RowScope('lost-child-input')):
+            try:
+                pending = asyncio.create_task(call({'queries': [{'query': 'hang'}]}))
+                async with asyncio.timeout(10):
+                    while not server[1]:
+                        if pending.done():
+                            await pending
+                        await asyncio.sleep(0.01)
+                process = actor.session.native.workers[0].process
+                import os, signal
+                assert process.pid == process.birth.command['pid']
+                os.kill(process.pid, signal.SIGKILL)
+                with pytest.raises(DataflowError, match='without confirmed actual usage'):
+                    await pending
+                assert process.returncode is not None
+                assert len(server[1]) == 1
+                with run.journal._connection() as db:
+                    attempt, = db.execute('SELECT requests,granted,finalized,disk_bytes,disk_closed FROM runtime_raw_attempts').fetchall()
+                assert attempt == (1, projection['max_transfer_bytes'], 0, 0, 1)
+                assert run.journal.budget_consumed('requests') == 1
+                assert run.journal.budget_consumed('raw_wire_bytes') == projection['max_transfer_bytes']
+            finally:
+                if not pending.done():
+                    pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+                await call.astop()
+                await call.aclose()
         assert actor.session.native is None
 
 
@@ -205,22 +220,21 @@ async def test_row_failure_traceback_cleanup_cannot_close_the_live_service_task(
             await self.effects.close()
     runtime = SearchRuntime(Actor(), Effects(), maximum=1, create_task=asyncio.create_task)
     await runtime.start()
-    set_row_scope(RowScope('failed-input'))
-    try:
+    with set_row_scope(RowScope('failed-input')):
         try:
-            await runtime.call({})
-        except ValueError as error:
-            traceback.clear_frames(error.__traceback__)
-            if chain is not None:
-                cause = getattr(error, chain)
-                assert str(cause) == 'retained-source-failure'
-                traceback.clear_frames(cause.__traceback__)
-        else:
-            pytest.fail('missing row failure')
-        assert runtime.started and not runtime.task.done()
-        async with asyncio.timeout(2):
+            try:
+                await runtime.call({})
+            except ValueError as error:
+                traceback.clear_frames(error.__traceback__)
+                if chain is not None:
+                    cause = getattr(error, chain)
+                    assert str(cause) == 'retained-source-failure'
+                    traceback.clear_frames(cause.__traceback__)
+            else:
+                pytest.fail('missing row failure')
+            assert runtime.started and (not runtime.task.done())
+            async with asyncio.timeout(2):
+                await runtime.close()
+            assert closed == [runtime.task] and runtime.task.done()
+        finally:
             await runtime.close()
-        assert closed == [runtime.task] and runtime.task.done()
-    finally:
-        set_row_scope(None)
-        await runtime.close()

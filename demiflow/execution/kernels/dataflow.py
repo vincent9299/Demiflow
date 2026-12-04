@@ -126,12 +126,12 @@ def _output_record(
         else:
             admit_row_copies(row, services.bounds, resident_bytes=stage_resident_bytes(getattr(services, 'assignment', None)), retained=retained)
     from demiflow.execution.contracts.record_codec import _typed_shape
-    from demiflow.execution.contracts.dataflow_codec import _thaw_json
+    from demiflow.execution.contracts.dataflow import thaw_json
     # Construct and freeze through the original validating constructor first.
     # This local shell cannot escape until its exact immutable body is measured.
     output = Record(
         record_id=record_id,
-        source_position=_thaw_json(source_position),
+        source_position=thaw_json(source_position),
         payload_ref=None,
         inline=row,
         encoded_bytes=0,
@@ -258,13 +258,9 @@ class _ScopedIterator:
         return self
 
     def _run(self, function):
-        from demiflow.execution.worker.row_scope import current_row_scope, set_row_scope
-        previous = current_row_scope()
-        set_row_scope(self.scope)
-        try:
+        from demiflow.execution.worker.row_scope import set_row_scope
+        with set_row_scope(self.scope):
             return function()
-        finally:
-            set_row_scope(previous)
 
     def __next__(self):
         return self._run(self.iterator.__next__)
@@ -276,12 +272,10 @@ class _ScopedIterator:
 
 
 def _invoke_scoped(instance, value, records, spec, *, scope=None):
-    from demiflow.execution.worker.row_scope import current_row_scope, set_row_scope
+    from demiflow.execution.worker.row_scope import set_row_scope
     from demiflow.execution.operator_bindings.work import bind_invocation
-    previous = current_row_scope()
     scope = scope or _invocation_scope(instance, records, spec)
-    set_row_scope(scope)
-    try:
+    with set_row_scope(scope):
         bind_invocation(instance, record_ids=scope.record_ids, ordinal=scope.ordinal)
         if spec.configuration.get('material_output'):
             from demiflow.execution.operator_bindings.material_result import invoke_material_result
@@ -289,8 +283,6 @@ def _invoke_scoped(instance, value, records, spec, *, scope=None):
         else:
             result = invoke_callback(instance, value)
         return _ScopedIterator(result, scope) if isinstance(result, Iterator) else result
-    finally:
-        set_row_scope(previous)
 
 
 def _business_miss(exc, cfg):
@@ -488,16 +480,21 @@ def invoke_unary(
             return
         if result is None:
             return
-        rows = (result,) if isinstance(result, Mapping) else result
+        rows = iter((result,)) if isinstance(result, Mapping) else iter(result)
         budget = _OutputBudget(spec, services)
-        for index, out_row in enumerate(rows):
-            _check_stop(services)
-            from demiflow.operators.arrow_batches import async_map_row
-            out_row = async_map_row(out_row)
-            child = record.record_id if index == 0 else _hash_id([RECORD_DOMAIN, record.record_id, _occurrence(spec), index])
-            out = output_record(child, position, out_row, sequence, services, material_refs=materials)
-            budget.charge(out)
-            yield out
+        try:
+            for index, out_row in enumerate(rows):
+                _check_stop(services)
+                from demiflow.operators.arrow_batches import async_map_row
+                out_row = async_map_row(out_row)
+                child = record.record_id if index == 0 else _hash_id([RECORD_DOMAIN, record.record_id, _occurrence(spec), index])
+                out = output_record(child, position, out_row, sequence, services, material_refs=materials)
+                budget.charge(out)
+                yield out
+        finally:
+            close = getattr(rows, 'close', None)
+            if close is not None:
+                close()
     elif kind == "SelectColumnsOp":
         columns = tuple(_cfg(spec, "columns"))
         from demiflow.operators.relational import select_columns

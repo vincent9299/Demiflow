@@ -25,7 +25,8 @@ def sender(state):
         returned.append(command)
         return result
     access = SenderRequestAccess(lambda: None,
-        lambda command: state.dispatch_authenticated(original, command), release)
+        lambda command: state.dispatch_authenticated(original, command), release,
+        lambda command: state.dispatch_authenticated(original, command))
     identity = RequestIdentity('request-policy', None, None, 'target', None)
     return control, access, (identity, state.keys.matching(identity)), original, returned
 
@@ -79,7 +80,7 @@ async def test_cancelled_acquire_keeps_true_late_reply_then_returns_revoked_new_
     def check():
         if not active:
             raise DataflowError('FENCED', 'original work revoked')
-    access = SenderRequestAccess(check, acquire, access.release)
+    access = SenderRequestAccess(check, acquire, access.release, access.cancel_wait)
     control.attach(desired_concurrency=2)
     pending = asyncio.create_task(control.wait_ready(access, route, asyncio.get_running_loop().time()+5))
     try:
@@ -120,7 +121,7 @@ async def test_early_reclaim_matches_actual_inflight_acquisition_only():
             control.reclaim(RequestShareReclaim(state.quota_epoch, grant.grant_id, ('concurrency',)))
         return reply
     control.attach()
-    access = SenderRequestAccess(access.check_active, acquire, access.release)
+    access = SenderRequestAccess(access.check_active, acquire, access.release, access.cancel_wait)
     pending = asyncio.create_task(control.wait_ready(access, route, asyncio.get_running_loop().time()+5))
     try:
         await until(lambda: bool(returned))
@@ -154,7 +155,7 @@ async def test_early_reclaim_for_another_grant_fences_after_true_reply():
         control.reclaim(RequestShareReclaim(state.quota_epoch, '100', ('concurrency',)))
         return reply
     control.attach()
-    access = SenderRequestAccess(access.check_active, acquire, access.release)
+    access = SenderRequestAccess(access.check_active, acquire, access.release, access.cancel_wait)
     with pytest.raises(DataflowError, match='authority was not confirmed'):
         await control.wait_ready(access, route, asyncio.get_running_loop().time()+2)
     assert 'actual acquired grants' in str(control._failed)
