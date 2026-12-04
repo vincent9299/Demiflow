@@ -134,7 +134,7 @@ def test_finite_consumed_cursor_and_eoi_wait_for_original_recursive_handoff(tmp_
 @pytest.mark.parametrize('count,restored', [(0, 0), (1, 0), (4, 2)])
 def test_chunk_original_validation_and_restored_prefix_remain_bounded(tmp_path, count, restored):
     from test_chunk_input import setup_input
-    from test_runtime_v3_record_materials import record
+    from test_module_09_record_fixture import record
     from demiflow.execution.contracts.dataflow_codec import RECORDS_MEDIA
     from demiflow.execution.storage.segments import SegmentForest
     with store_fixture(tmp_path) as (_, store, _):

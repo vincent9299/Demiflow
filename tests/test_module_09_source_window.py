@@ -168,8 +168,9 @@ def test_actual_pinned_probe_charges_all_source_rows_once(tmp_path, matches, sou
     expected_bytes = sum(record.encoded_bytes for record in records)
     reader = source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=source_openings.append)
     scan = reader.pinned_keys('k', positions=True)
-    runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
-    runner.bounds = services.bounds
+    from test_module_09_native_source_handoff import runner_for
+    import time
+    runner = runner_for(reader, services, split)
     runner._source_window = SourceWindowUse(bounds=services.bounds, admit=lambda size: None)
     runner._source_window.install(SourceWindowGrant('1', 4, expected_bytes))
     runner._join_probe = (split.split_id, 'build-edge', 'join', scan)
@@ -184,16 +185,22 @@ def test_actual_pinned_probe_charges_all_source_rows_once(tmp_path, matches, sou
     def accept(occurrence, record):
         outputs.append(record)
         runner._metrics[occurrence]['rows_output'] += 1
-    runner._output = accept
+        yield 1
+    runner._output_steps = accept
     try:
-        assert runner._advance_join_probe(snapshot.source_id, split.split_id)
+        assert runner._advance_join_probe(snapshot.source_id, split.split_id,
+            max_records=4, deadline=time.monotonic()+2)
+        while runner._active_input_handoff is not None:
+            runner._advance_input_handoff(max_records=4, deadline=time.monotonic()+2)
         assert [dict(record.inline) for record in outputs] == [
             dict(record.inline) for record in records if record.inline['k'] in matches]
         usage, = runner._source_window.freeze()
         assert (usage.consumed_rows, usage.consumed_bytes) == (4, expected_bytes)
-        assert reader._next_sequence == 4
+        assert reader.read_sequence == 4
         assert runner._metrics[snapshot.source_id]['rows_output'] == 4
     finally:
+        if runner._active_input_handoff is not None:
+            runner._active_input_handoff.close()
         scan.close()
         source_openings[-1].close()
 

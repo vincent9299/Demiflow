@@ -424,6 +424,8 @@ class _InputHandoff:
         self.reservation = self.record = None
         self.record_bytes = 0
         self.empty = True
+        self.native_records = ()
+        self.native_bytes = 0
         self.done = self.closed = False
         self.iterator = factory(self)
 
@@ -438,7 +440,10 @@ class _InputHandoff:
 
     @property
     def retained_bytes(self):
-        return 0 if self.closed else 4096 + self.extra_record_bytes
+        # A batch owns all of its row descriptors already. A hydrated probe
+        # record is a separate root alongside the key batch and match indices.
+        extra = 0 if self.native_records else self.extra_record_bytes
+        return 0 if self.closed else 4096 + self.native_bytes + extra
 
     def close(self):
         if self.closed:
@@ -1112,6 +1117,8 @@ class WorkerGraphRunner:
                     raise DataflowError('CORRUPT_ARTIFACT', 'finite spool restore size differs')
                 self._finite_buffer(spec).restore({'rows': value['count'], 'bytes': size,
                     'partitions': [{'data_ref': value['ref'], 'rows': value['count'], 'bytes': size}]})
+        from .whole_inputs import install_whole_inputs
+        install_whole_inputs(self)
         for edge_id in self._closed_inputs:
             edge = next(e for e in self.e._graph.edges if e.edge_id == edge_id)
             self._send('eoi', {'scope': 'input_satisfied', 'edge_id': edge_id,
@@ -1486,6 +1493,8 @@ class WorkerGraphRunner:
                 ref = ArtifactRef(**command.get('seal_ref', {}))
             except (TypeError, ValueError) as error:
                 raise DataflowError('INVALID_CONTRACT', 'Finite input control requires its original seal') from error
+            from .whole_inputs import require_finite_input
+            require_finite_input(self.services, spec, ref)
             if command.get('delivery_id') != identity([ref.digest, self.partition, 'scope-delivery']):
                 raise DataflowError('FENCED', 'Finite delivery changed its original seal identity')
         elif (type(command.get('producer_partition')) is not str
@@ -1499,6 +1508,9 @@ class WorkerGraphRunner:
         if not isinstance(command, Mapping) or type(command.get('kind')) is not str:
             raise DataflowError('INVALID_CONTRACT', 'Business command needs its original kind')
         kind = command['kind']
+        if kind == 'terminal_satisfied':
+            from .terminal_stop import receive_terminal_stop
+            return receive_terminal_stop(self, command)
         if kind == 'cut':
             raise DataflowError('FENCED', 'A new boundary requires its original registered checkpoint_capture')
         if kind not in {'data', 'deliver_local', 'finite_input', 'edge_eoi', 'input_drained',
@@ -1696,6 +1708,7 @@ class WorkerGraphRunner:
             self._wake_generation += 1
             self._condition.notify_all()
         self._send('ack', receipt)
+        return receipt
 
     def _run(self):
         try:
@@ -1969,9 +1982,8 @@ class WorkerGraphRunner:
             frames.close()
         return processed
 
-    def _advance_join_probe(self, source, split_id):
-        """Only confirmed non-matches may skip the usual finite input port."""
-        from demiflow.operators.relational import matching_indices
+    def _advance_join_probe(self, source, split_id, *, max_records, deadline):
+        """Resume the original probe one actually transferred row at a time."""
         _, _, join, scan = self._join_probe
         if self._join_probe_values is None:
             kernel = self.e._kernels[(join, self.partition)]
@@ -1979,37 +1991,92 @@ class WorkerGraphRunner:
             if self._join_probe_values is None:
                 scan.close()
                 self._join_probe = None
-                return False
-        rows = self._source_quantum if self._source_overlap else self._source_quantum - self._source_rows_since_cut
+                return None
         available_rows, available_bytes = self._source_window.available()
-        rows = min(rows, available_rows)
-        size = min(self.bounds.max_batch_bytes, available_bytes)
-        step = scan.next_probe(rows, size)
+        rows = min(max_records, available_rows, self._source_quantum if self._source_overlap else
+                   self._source_quantum - self._source_rows_since_cut)
+        window = self._checkpoint_window
+        if window is not None:
+            rows = min(rows, window.spec.admission_units)
+        if rows <= 0 or available_bytes <= 0 or time.monotonic() >= deadline:
+            return 0
+        reservations = self._reserve_checkpoint_entry((source, None), rows=rows)
+        if window is not None and reservations is None:
+            return 0
+        try:
+            self._start_input_handoff(self._source_readers[split_id], source,
+                lambda owner: self._probe_steps(owner, source, split_id, join, scan, rows, reservations))
+        except BaseException:
+            for reservation in reversed(reservations or ()):
+                window.undo_empty(reservation)
+            raise
+        return self._advance_input_handoff(max_records=max_records, deadline=deadline)
+
+    def _probe_steps(self, owner, source, split_id, join, scan, maximum, reservations):
+        remaining = list(reservations or ())
+        try:
+            yield from self._probe_rows(owner, source, split_id, join, scan, maximum, remaining)
+        finally:
+            for reservation in reversed(remaining):
+                self._checkpoint_window.undo_empty(reservation)
+
+    def _probe_rows(self, owner, source, split_id, join, scan, maximum, remaining):
+        from demiflow.operators.relational import matching_indices
+        from demiflow.execution.pipeline.run_context import source_run_scope
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        rows = self._source_quantum if self._source_overlap else self._source_quantum-self._source_rows_since_cut
+        available_rows, available_bytes = self._source_window.available()
+        rows = min(rows, available_rows, maximum)
+        if rows <= 0 or available_bytes <= 0:
+            return 0
+        with source_run_scope(self.e._source_run):
+            step = scan.next_probe(rows, min(self.bounds.max_batch_bytes, available_bytes))
         if step is None:
             self._finish_source_split(split_id, source)
-            return True
+            return 1
         item, count, charged = step
-        if count:
-            fragment, offset, batch = item
-            matched = matching_indices(batch.column(0), self._join_probe_values)
-            # 05 measured the entire accepted source slice, including negative
-            # probe rows. Hydrating positives does not accept them a second time.
-            self._source_window.accept_slice(count, charged)
-            self._frame_metadata_bytes = None
-            self._next_metric(source, 'rows_output', count)
-            if self._track_input_progress:
-                self._next_metric(join, 'rows_input', count)
-            for record in scan.matched_records(fragment, offset, batch, matched):
-                self._output(source, record)
-            self._metrics[source]['rows_output'] = self._next_metric(source, 'rows_output', count-len(matched))
-            self._note_input(join, count-len(matched))
-            self._dirty_metrics.update((source, join))
-            self._source_rows_since_cut += count
+        if not count:
+            return 1  # A bounded original replay advance, without a new row.
+        fragment, offset, batch = item
+        matched = matching_indices(batch.column(0), self._join_probe_values)
+        owner.native_bytes = batch.get_total_buffer_size() + matched.get_total_buffer_size()
+        self._frame_call(admit_workspace, 0, self.bounds)
+        self._source_window.accept_slice(count, charged)
+        self._frame_metadata_bytes = None
+        self._next_metric(source, 'rows_output', count)
+        if self._track_input_progress:
+            self._next_metric(join, 'rows_input', count)
+        records = scan.matched_records(fragment, offset, batch, matched)
+        cursor = 0
+        try:
+            from .checkpoint_window import growth_scope
+            for index in range(count):
+                reservation = remaining.pop(0) if remaining else None
+                owner.reservation, owner.empty = reservation, False
+                if cursor < len(matched) and matched[cursor].as_py() == index:
+                    owner.retain(next(records))
+                    self._frame_call(admit_workspace, 0, self.bounds)
+                    with growth_scope(reservation):
+                        yield from self._output_steps(source, owner.record)
+                    owner.record = None
+                    owner.record_bytes = 0
+                    cursor += 1
+                else:
+                    self._metrics[source]['rows_output'] = self._next_metric(source, 'rows_output', 1)
+                    self._note_input(join, 1)
+                    self._dirty_metrics.update((source, join))
+                owner.reader.acknowledge_native_rows(1)
+                if reservation is not None:
+                    reservation.release()
+                    owner.reservation = None
+                self._source_rows_since_cut += 1
+                yield 1
+        finally:
+            records.close()
+            owner.native_bytes = 0
         if not self._source_overlap and self._source_rows_since_cut >= self._source_quantum:
-            self._source_checkpoint_paused = True
-            self._paused = True
+            self._source_checkpoint_paused = self._paused = True
             self._flush_metrics()
-        return True
 
     def _accept_arrow_result(self, terminal_occurrence, batch, *, positions, producer,
                              source_split, version):
@@ -2077,9 +2144,10 @@ class WorkerGraphRunner:
                         raise DataflowError('DEADLINE_EXCEEDED', 'terminal Arrow delivery credit deadline')
                     self._condition.wait(.01)
             self.services.check_stop()
-            self._frame_call(admit_workspace, packed.get_total_buffer_size() + 2 * size + 65536, self.bounds)
+            self._frame_call(admit_workspace, packed.get_total_buffer_size()
+                + (65536 if native is not None else 2 * size + 65536), self.bounds)
             first = self._terminal_rows
-            ref = self._terminal_blocks.append_arrow_batch(packed)
+            ref = self._terminal_blocks.append_arrow_batch(packed, durable=native is None)
             self._terminal_rows, self._terminal_bytes = self._terminal_blocks.rows, self._terminal_blocks.bytes
             if native is None:
                 delivery = self.e._next_operation_id('terminal')
@@ -2090,8 +2158,8 @@ class WorkerGraphRunner:
                     'schema_ref': _artifact_json(self._terminal_schema_ref)})
                 self._terminal_delivery_sequence = first + count
             else:
-                # The durable leaf owns the checkpoint/result root; live
-                # consumption borrows these same calculated Arrow buffers.
+                # The original blocks owner holds this native prefix for
+                # capture; live output borrows those same calculated buffers.
                 self._arrow_output_metadata_bytes = 0
                 self._arrow_output_records, self._arrow_output_owner = native, packed
                 offset, prefix = 0, len(native)
@@ -2339,6 +2407,10 @@ class WorkerGraphRunner:
             replayed = bool(count)
             if self._active_input_handoff is not None:
                 return WorkerStep(processed, not bool(processed), False, ())
+        if remaining() and not self._paused and not self._cut and self._sealed_cut is None:
+            from .whole_inputs import advance_whole_inputs
+            if advance_whole_inputs(self):
+                processed += 1
         # Complete already admitted finite work before reading another source
         # row, with the same remaining quantum and absolute deadline.
         if (remaining() and self._sealed_cut is None and not (self._paused and self._idle_sent)
@@ -2374,9 +2446,17 @@ class WorkerGraphRunner:
                 if self._join_probe is not None and split_id == self._join_probe[0]:
                     if self._join_probe[1] not in self._finished_ports:
                         continue
-                    if self._advance_join_probe(source, split_id):
-                        processed += 1
+                    probe = self._advance_join_probe(source, split_id,
+                        max_records=max_records-processed, deadline=deadline)
+                    if probe is not None:
+                        processed += probe
                         break
+                from .native_sources import advance_native_source
+                native = advance_native_source(self, source, split_id, reader,
+                    max_records=max_records-processed, deadline=deadline)
+                if native is not None:
+                    processed += native
+                    break
                 reservation = self._reserve_checkpoint_entry((source, None))
                 if self._checkpoint_window is not None and reservation is None:
                     break
@@ -2454,6 +2534,9 @@ class WorkerGraphRunner:
         return WorkerStep(processed=processed, blocked=not bool(processed), end_of_input=done, events=())
 
     def _whole_drained(self):
+        from .whole_inputs import whole_inputs_pending
+        if whole_inputs_pending(self):
+            return False
         if (getattr(self, '_delivery_blocks', None) or getattr(self, '_active_delivery', None) is not None
                 or getattr(self, '_active_kernel', None) is not None
                 or getattr(self, '_active_graph', None) is not None
@@ -2484,12 +2567,22 @@ class WorkerGraphRunner:
                 and all(kernel.checkpoint_ready and not kernel.pending_calls for kernel in self.e._kernels.values()))
 
     def _completion_reason(self):
-        if self._work_binding is not None and self._work_binding[0].chunk is not None:
-            return 'terminal_satisfied' if self._closed_inputs or self._closed_outputs else 'chunk_exhausted'
-        if (self._closed_inputs or self._closed_outputs
-                or any(not reader.end_of_input for reader in self._source_readers.values())):
+        from .whole_inputs import whole_inputs_pending
+        if whole_inputs_pending(self):
+            return None
+        # Local pruning is not proof that the action's actual terminal demand
+        # was fulfilled. Keep the original work pending until explicit authority
+        # arrives; never turn cancellation or unread input into successful EOF.
+        early = (self._closed_inputs or self._closed_outputs
+            or any(not reader.end_of_input for reader in self._source_readers.values()))
+        if early:
+            from .terminal_stop import terminal_stop_for_completion
+            if getattr(self, '_terminal_stop', None) is None:
+                return None
+            terminal_stop_for_completion(self, 'terminal_satisfied')
             return 'terminal_satisfied'
-        return 'source_exhausted'
+        return ('chunk_exhausted' if self._work_binding is not None
+                and self._work_binding[0].chunk is not None else 'source_exhausted')
 
     def _chunk_input_admitted(self, delivery):
         # The original physical table owns the body independently of this
@@ -2663,7 +2756,7 @@ class WorkerGraphRunner:
             from demiflow.execution.kernels.operator import OperatorKernel
             cached, fallback = {}, []
             for key, kernel in self.e._kernels.items():
-                if (type(kernel) is OperatorKernel and not kernel._measured_task
+                if (type(kernel) is OperatorKernel and not kernel._measured_task and kernel._calls is None
                         and key[0] not in getattr(self, '_region_members', ())):
                     cached[key[0]] = [kernel, kernel.retained_resident_bytes]
                 else:
@@ -3622,6 +3715,8 @@ class WorkerGraphRunner:
         payload = {key: value for key, value in command.items()
                    if key not in ('kind', 'work_id', 'assignment_epoch', 'activity_generation')}
         block = validate_transfer_payload(payload)
+        from .whole_inputs import validate_fixed_payload
+        validate_fixed_payload(self, payload)
         self._active_input_values = (command, payload, block)
         self._frame_metadata_bytes = None
         self._frame_call(admit_workspace, 0, self.bounds)
@@ -3738,13 +3833,17 @@ class WorkerGraphRunner:
                 owner.record = record
                 owner.record_bytes = self._peer.pending_record_bytes((record,))
                 self._frame_call(admit_workspace, 0, self.bounds)
-                if memory or consumed is None:
+                from .whole_inputs import fixed_row_progress
+                already_processed, progress = ((False, None) if memory else fixed_row_progress(self, payload, count))
+                if (memory or consumed is None) and not already_processed:
                     if reservations is None:
                         yield from self._push_steps(edge.consumer, edge.input_port, record)
                     else:
                         from .checkpoint_window import growth_scope
                         with growth_scope(reservations[count]):
                             yield from self._push_steps(edge.consumer, edge.input_port, record)
+                    if progress is not None:
+                        self._record_recovered_input(*progress)
                 count += 1
                 logical_bytes += record.encoded_bytes
                 # The last row also verifies the decoder's actual EOF before
@@ -3807,6 +3906,13 @@ class WorkerGraphRunner:
             value = dict(stream=dict(kind='edge', **stream), block=descriptor)
             table = self._checkpoint_output_blocks
         else:
+            from ..exchange.boundary_prefix import covered_by_prefix, prefix_maps
+            from ..contracts.local_boundary import checkpoint_stream_id
+            stream = dict(kind='edge', **{name: payload[name] for name in
+                ('edge_id', 'producer_partition', 'target_partition', 'route_epoch')})
+            if covered_by_prefix(descriptor, prefix_maps(self._checkpoint_prefix)['inputs'].get(
+                    checkpoint_stream_id(stream))):
+                return  # The same authenticated prefix already owns this count.
             key = (payload['edge_id'], payload['producer_partition'])
             value, table = descriptor, self._checkpoint_input_blocks
         values = table.setdefault(key, {})
@@ -4568,6 +4674,12 @@ class WorkerGraphRunner:
         self.e._finite_services.check_stop()
         spec = self._exchange[command['edge_id']]
         ref = ArtifactRef(**command['seal_ref'])
+        self._adopt_finite_input(spec, ref)
+        self._ack_finite_delivery(command['delivery_id'])
+
+    def _adopt_finite_input(self, spec, ref):
+        from .whole_inputs import require_finite_input
+        require_finite_input(self.services, spec, ref)
         edge = next(e for e in self.e._graph.edges if e.edge_id == spec.edge_id)
         kernel = self.e._kernels.get((edge.consumer, self.partition))
         if kernel is not None and kernel.accepts_finite_reference(edge.input_port):
@@ -4598,14 +4710,12 @@ class WorkerGraphRunner:
                     self._dirty_metrics.add(edge.consumer)
                 self._edge_eoi(spec.edge_id, entry['producer'])
             self.e._finite_services.check_stop()
-            self._ack_finite_delivery(command['delivery_id'])
             return
         # ACK adopts immutable, fully authenticated references. Consumption
         # proceeds in bounded steps; its cursor shares the original worker cut.
         self._finite_input.adopt(spec.edge_id, ref)
         self.e._finite_services.check_stop()
         self.e._channels.set_seal(spec.channel_id, ref)
-        self._ack_finite_delivery(command['delivery_id'])
 
     def _ack_finite_delivery(self, delivery_id):
         if delivery_id not in self._finite_delivery_acks:
@@ -4811,6 +4921,8 @@ class WorkerGraphRunner:
                 raise failures[0]
             if failures:
                 raise BaseExceptionGroup('Original runner roots have not all closed', failures)
+            from .terminal_stop import release_terminal_stop
+            release_terminal_stop(self)
             self._completion_capture = None
             self._closed_locally = True
         finally:

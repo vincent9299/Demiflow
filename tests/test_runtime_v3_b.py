@@ -105,7 +105,8 @@ def worker_env(tmp_path, *, rows=None, queue_depth=None):
             try:
                 host = next(host for host in execution._services.hosts if host.host_id == lease.host_id)
                 services = make_runtime_services(assignment, transport=transport, cache=tmp_path / 'services-cache',
-                                                 host_source_domains=host.source_domains)
+                                                 host_source_domains=host.source_domains,
+                                                 host_store_domains=host.store_domains)
             finally:
                 driver.journal_service.register_worker(lease, stage.occurrences, business_enabled=False)
             mailbox = ControlMailbox(bounds=services.bounds, check_stop=services.check_stop)
@@ -210,7 +211,8 @@ def _start(worker):
         other.delivery_endpoint = SimpleNamespace(
             logical_worker_identity=((assignment.lease.allocation_id, assignment.lease.boot_id),
                                      (work.work_id, other.epoch)),
-            _transport_endpoint=endpoint, send_business=current.receive)
+            _transport_endpoint=endpoint, send_business=current.receive,
+            binding_snapshot=lambda current=current, endpoint=endpoint: _binding_snapshot(current, endpoint))
         from demiflow.execution.hosts.configuration import driver_control_raw_window
         control = execution._control_residency.budget.capacities
         policy = execution._policy
@@ -237,6 +239,15 @@ def _start(worker):
                 command = {'kind': 'bind_transport', 'operation_id': identity(['test-route', body]), **body}
                 producer.worker.receive(command)
                 receiver.worker.receive(command)
+
+
+def _binding_snapshot(worker, endpoint):
+    from demiflow.execution.contracts.transport import EndpointBindingSnapshot
+    with worker._control_lock:
+        binding = worker._work_binding
+        return EndpointBindingSnapshot((endpoint.allocation_id, endpoint.boot_id), endpoint,
+            None if binding is None else (binding[0].work_id, binding[1], binding[0].partition_id),
+            binding is not None and worker._work_started_event is not None)
 
 
 def _send(worker, command):
@@ -292,6 +303,7 @@ def _launch(item, tmp_path, *, cache=True):
     config = {'assignment': item.assignment, 'transport': item.transport,
               'host_id': item.assignment.lease.host_id,
               'source_domains': list(item.services.host_source_domains),
+              'store_domains': list(item.services.host_store_domains),
               'store_id': item.transport.store.store_id,
               'reclamation_binding': thaw_json(item.transport.store.reclamation_binding),
               'mailbox': ControlMailbox(bounds=item.services.bounds, check_stop=item.services.check_stop),

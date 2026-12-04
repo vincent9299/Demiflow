@@ -396,6 +396,8 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
     from demiflow.execution.kernels.operator import kernel_image_bound, measured_finite_capture
     from demiflow.execution.sources.source_readers import capture_source_state
     from demiflow.execution.contracts.record_codec import metadata_bytes
+    from .terminal_stop import terminal_stop_for_completion
+    terminal_stop_for_completion(runner, reason)
     e, bounds = runner.e, runner.bounds
     work, _ = runner._work_binding
     from .completion_budget import validate_completion_members
@@ -474,6 +476,9 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
     else:
         inputs, outputs, finite_gaps, prefix = capture_boundary_facts(runner, sources=sources,
             state_ids=images, chunk_mode=False, prefix=runner._checkpoint_prefix)
+        if reason == 'terminal_satisfied':
+            from .terminal_stop import validate_satisfaction_boundary
+            validate_satisfaction_boundary(runner, inputs)
         if finite_gaps:
             raise DataflowError('CAPACITY_PENDING', 'Natural whole completion still has original unread finite ranges')
         exact = runner.checkpoint_exchange_coverage()
@@ -506,6 +511,8 @@ def persist_work_completion(runner, capture):
     from demiflow.execution.sources.source_readers import persist_source_state
     from demiflow.execution.exchange.dataflow_channels import snapshot_channels
     from demiflow.execution.exchange.local_capture import persist_completion_boundary
+    from .terminal_stop import terminal_stop_for_completion
+    terminal_stop_for_completion(runner, capture.reason)
     work, epoch = capture.work_binding
     if capture.work_binding != runner._work_binding:
         raise DataflowError('FENCED', 'Natural completion changed its original frozen work')
@@ -565,6 +572,8 @@ def persist_work_completion(runner, capture):
         saved['boundary_ref'] = persist_completion_boundary(work=work, inputs=inputs, outputs=outputs,
             pending_inputs=[], gaps=[], prefix=thaw_json(capture.prefix), state_ids=sorted(capture.images),
             store=store, bounds=bounds)
+    from .terminal_stop import terminal_stop_for_completion, validate_terminal_completion, completion_satisfaction
+    terminal_stop = terminal_stop_for_completion(runner, capture.reason)
     completion = WorkCompletion(schema=WORK_COMPLETION_SCHEMA_V3, run_id=assignment.run_id,
         action_id=assignment.action_id, attempt=assignment.attempt, fence=assignment.fence, plan_id=assignment.plan_id,
         plan_revision=assignment.plan_revision, stage_id=work.stage_id, partition_id=work.partition_id,
@@ -574,7 +583,10 @@ def persist_work_completion(runner, capture):
         channels={channel: {'kind':'whole_frontier', 'state_ref':artifact_reference_fields(ref)}
                   for channel, ref in refs.items()}, buffers=buffers, effects=capture.effects,
         sinks=saved['sinks'], completion_reason=capture.reason, boundary_ref=saved['boundary_ref'],
-        source_window_usage=capture.source_window_usage)
+        source_window_usage=capture.source_window_usage,
+        terminal_stop_digest=None if terminal_stop is None else terminal_stop['satisfaction_digest'],
+        work_satisfaction=completion_satisfaction(terminal_stop))
+    validate_terminal_completion(runner, completion)
     validate_work_completion_limits(completion, runner.e._completion_limits, bounds=bounds)
     from demiflow.execution.contracts.control_memory import owned_control_memory
     completion_memory = owned_control_memory(completion, maximum=bounds.max_resident_bytes,

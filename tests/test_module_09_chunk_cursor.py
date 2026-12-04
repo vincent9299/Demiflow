@@ -18,7 +18,7 @@ def test_durable_cursor_roundtrip_keeps_empty_single_and_partial_inputs(tmp_path
     from demiflow.execution.contracts.dataflow_codec import RECORDS_MEDIA
     from demiflow.execution.contracts.record_codec import encode_frame
     from demiflow.execution.storage.segments import SegmentForest
-    from test_runtime_v3_record_materials import record
+    from test_module_09_record_fixture import record
     with store_fixture(tmp_path) as (_, store, _):
         forest = SegmentForest(store=store, bounds=store._bounds)
         for index in range(count):

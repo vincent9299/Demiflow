@@ -126,7 +126,9 @@ def test_finite_control_authenticates_original_manifest_delivery_before_reading(
         seal, _, _ = make_seal(services, spec)
         runner, _ = finite_runner(store)
         runner.partition = 'c0'
-        runner._work_binding = (replace(runner._work_binding[0], partition_id='c0'), 1)
+        runner._work_binding = (replace(runner._work_binding[0], partition_id='c0', input_refs=(seal,)), 1)
+        runner.services = services
+        runner.services.work = runner._work_binding[0]
         runner.e._input_specs = (spec,)
         runner.e._node_specs = {'consumer': NS()}
         runner.e._graph = NS(edges=(NS(edge_id=spec.edge_id, producer='upstream', consumer='consumer'),))

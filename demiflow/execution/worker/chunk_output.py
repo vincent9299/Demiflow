@@ -268,6 +268,8 @@ def capture_chunk_completion(runner, *, reason):
     if (work.chunk is None or runner._thread is not threading.current_thread()
             or reason != runner._drained_reason or reason not in {'chunk_exhausted', 'terminal_satisfied'}):
         raise DataflowError('FENCED', 'Chunk completion differs from its original drained work')
+    from .terminal_stop import terminal_stop_for_completion, validate_terminal_completion, completion_satisfaction
+    terminal_stop = terminal_stop_for_completion(runner, reason)
     with runner._condition:
         if runner._pending_completion_ref is not None:
             return runner._pending_completion_ref
@@ -292,7 +294,10 @@ def capture_chunk_completion(runner, *, reason):
         allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=epoch,
         sources=(), operator_states={}, channels=channels, buffers=(), effects=(),
         sinks=sinks, completion_reason=reason, chunk=work.chunk,
-        source_window_usage=runner._source_window.freeze())
+        source_window_usage=runner._source_window.freeze(),
+        terminal_stop_digest=None if terminal_stop is None else terminal_stop['satisfaction_digest'],
+        work_satisfaction=completion_satisfaction(terminal_stop))
+    validate_terminal_completion(runner, completion)
     from demiflow.execution.contracts.control_memory import owned_control_memory
     from demiflow.execution.contracts.record_codec import admit_workspace
     held = owned_control_memory(completion, maximum=runner.bounds.max_resident_bytes,

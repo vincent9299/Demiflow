@@ -118,7 +118,7 @@ def test_output_parent_retains_real_scratch_prefix_until_failed_close_retries(tm
     from demiflow.execution.storage import block_capture
     from demiflow.execution.storage.segments import RecordBlocks
     from demiflow.execution.contracts.record_codec import encode_frame
-    from test_runtime_v3_record_materials import record
+    from test_module_09_record_fixture import record
     from test_runtime_v3_artifact_accounting import store_fixture, consumed
     with store_fixture(tmp_path) as (run, store, port):
         blocks = RecordBlocks(store, port._bounds, 'partition', check_stop=None, partitioned=False)

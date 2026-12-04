@@ -121,7 +121,7 @@ def test_actual_fused_shared_group_keeps_progress_and_original_callback_bound(tm
     from demiflow import data
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.pipeline.execution_config import ExecutionConfig
-    from test_execution_control_sdk import observed, scalar, assert_lifetimes
+    from test_module_09_callback_fixture import observed, scalar, assert_lifetimes
     path = str(tmp_path / 'calls.jsonl')
     def expand(record):
         with observed(path, 'A'):
@@ -133,7 +133,8 @@ def test_actual_fused_shared_group_keeps_progress_and_original_callback_bound(tm
                 memory_bytes=256*1024**2, node_groups={'chain': limit}),
             limits={'timeout_s': 15, 'checkpoint_rows': 1000,
                     'max_row_bytes': 4096, 'max_batch_bytes': 4096,
-                    'max_state_bytes': 1024**2, 'max_control_bytes': 4*1024**2,
+                    # Positive runs declare full completion capacity before preparation.
+                    'max_state_bytes': 32*1024**2, 'max_control_bytes': 64*1024**2,
                     'max_scratch_bytes': 64*1024**2}):
         dataset = (data.range(2).flat_map(expand, concurrency_group='chain') if generator
                    else data.range(8).map(scalar(path, 'A'), concurrency_group='chain'))

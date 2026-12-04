@@ -13,7 +13,7 @@ from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
 from demiflow.execution.worker.transport import WorkerTransport
 from test_chunk_source_reader import memory_source
 from test_chunk_assignment import assignment
-from test_runtime_v3_record_materials import record
+from test_module_09_record_fixture import record
 from test_runtime_v3_x import make_bounds
 
 

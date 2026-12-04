@@ -40,7 +40,8 @@ def test_actual_whole_completion_binds_its_original_state_and_terminal(tmp_path,
             execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread'),
             limits={'timeout_s': 10, 'checkpoint_rows': 1000,
                     'max_row_bytes': 4096, 'max_batch_bytes': 4096,
-                    'max_state_bytes': 1024**2, 'max_control_bytes': 4*1024**2,
+                    # Positive runs declare full completion capacity before preparation.
+                    'max_state_bytes': 32*1024**2, 'max_control_bytes': 64*1024**2,
                     'max_scratch_bytes': 64*1024**2}):
         assert data.range(count).map(identity_row, concurrency=1, node_concurrency=1).take_all(
             max_rows=8, max_bytes=65536) == [{'id': i} for i in range(count)]

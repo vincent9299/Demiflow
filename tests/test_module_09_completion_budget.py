@@ -32,7 +32,7 @@ def test_same_complete_graph_proves_all_stage_members_and_refuses_unknown_before
             work = work_for(g, p, stage)
             limits, proof = admit_work_completion(g, p, stage=stage, work=work, memory_bytes=p.bounds.max_resident_bytes)
             assert set(limits) == {'sources','operator_states','channels','buffers','effects','sinks',
-                                   'boundary_ref','source_window_usage'}
+                                   'boundary_ref','source_window_usage','work_satisfaction'}
             assert limits['sources'].count == len(work.source_split_ids)
             assert limits['boundary_ref'].count == 1
             assert limits['effects'].count == 0

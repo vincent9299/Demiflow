@@ -185,7 +185,7 @@ def test_source_already_accepted_material_is_saved_by_its_actual_publisher(tmp_p
 def test_partial_output_snapshot_keeps_only_the_fixed_original_prefix(tmp_path):
     from demiflow.execution.worker.chunk_snapshot import capture_output, persist_output
     from demiflow.execution.contracts.dataflow import clone_record
-    from test_runtime_v3_record_materials import record
+    from test_module_09_record_fixture import record
     with store_fixture(tmp_path) as (_, store, _):
         from test_runtime_v3_x import make_bounds
         bounds = make_bounds()

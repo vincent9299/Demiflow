@@ -127,7 +127,8 @@ def test_actual_limit_finishes_after_its_last_original_output(tmp_path, monkeypa
             execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread'),
             limits={'timeout_s': 10, 'checkpoint_rows': 1000,
                     'max_row_bytes': 4096, 'max_batch_bytes': 4096,
-                    'max_state_bytes': 1024**2, 'max_control_bytes': 4*1024**2,
+                    # Positive runs declare full completion capacity before preparation.
+                    'max_state_bytes': 32*1024**2, 'max_control_bytes': 64*1024**2,
                     'max_scratch_bytes': 64*1024**2}):
         assert data.range(6).map(identity_row, concurrency=1, node_concurrency=1).limit(2).take_all(
             max_rows=8, max_bytes=65536) == [{'id': 0}, {'id': 1}]

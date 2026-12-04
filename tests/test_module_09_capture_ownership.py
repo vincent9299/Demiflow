@@ -133,7 +133,7 @@ def test_partial_capture_preserves_primary_failure_and_original_failed_roots(mon
 
 
 def test_runner_exit_keeps_failed_capture_and_closes_business_roots_once():
-    from test_direct_callback_close_boundary import direct_runner
+    from test_module_09_direct_fixture import direct_runner
     runner, worker, release, _, closed = direct_runner()
     runner._dirty_metrics = set()
     release.set()

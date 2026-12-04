@@ -86,6 +86,7 @@ class DataflowWorkerExecutor:
         self._instance_store = services.store
         self._assembling_runner = None
         self._instance_pool = OperatorInstancePool()
+        self._process_owner = None
         self._execution_slots = None
         self._execution_ports = {}
         self._execution_dirty = threading.Event()
@@ -346,6 +347,9 @@ class DataflowWorkerExecutor:
                 if any(sealed_stages.get(stage.stage_id) != stage for stage in assignment.stages):
                     raise _dataflow_error("CODE_MISMATCH", "worker stage differs from its sealed physical plan")
                 self._validate_sealed_inputs(assignment, graph, physical)
+                from ..contracts.dataflow_kinds import kinds_with, require_native_work_identity
+                if any(node.kernel.kind in kinds_with('instance') for node in graph.nodes):
+                    require_native_work_identity(physical, assignment=assignment)
                 programs = self._services.programs
                 owned = {occurrence for stage in assignment.stages for occurrence in stage.occurrences}
                 if set(programs) != set(pin["programs"]).intersection(owned):
@@ -358,6 +362,11 @@ class DataflowWorkerExecutor:
                 self._instance_services = self._services = self._services.with_source_snapshots(snapshots)
                 self._prepare_execution_slots(assignment, graph)
                 self._prepare_transport(assignment)
+                from ..hosts.managed_http_child import bind_instance_processes
+                self._process_owner = bind_instance_processes(assignment=assignment,
+                    constants=self._instance_services.constants, journal=self._instance_services.journal,
+                    check_stop=self._instance_services.check_stop, file_slots=self._instance_store.file_slots,
+                    control_memory=self._frame_workspace.hold_child_control)
             except BaseException:
                 self._state = 'load_failed'
                 raise
@@ -613,15 +622,17 @@ class DataflowWorkerExecutor:
         self._cache = None
 
     # ---- B003 restore ----
-    def restore(self, image=None) -> None:
-        """Mark physical readiness. A work consumes its certified restore reference."""
+    def restore(self, image=None, *, restore_index=None):
+        """Install the physical metadata index; never construct business state."""
         with self._control_lock:
-            if self._state != 'loaded':
-                raise _dataflow_error("INVALID_CONTRACT", "restore requires a loaded executor",
-                                      context={"state": self._state})
+            if self._state not in ('loaded', 'restored') or self._work_binding is not None:
+                raise _dataflow_error('FENCED', 'Physical Restore requires its idle loaded instance')
             if image is not None:
-                raise _dataflow_error('INCOMPATIBLE_HISTORY', 'Whole action recovery requires a logical work reference')
+                raise _dataflow_error('INCOMPATIBLE_HISTORY', 'Business recovery requires a logical work reference')
+            from .restore_index import install_restore_index
+            result = install_restore_index(self, restore_index)
             self._state = 'restored'
+            return result
 
     def _restore_work(self, ref, *, work):
         from demiflow.execution.contracts.dataflow import ArtifactRef
@@ -635,6 +646,8 @@ class DataflowWorkerExecutor:
                 or self._work_binding != (work, services.assignment_epoch)
                 or services.work != work):
             raise _dataflow_error('FENCED', 'Restore lacks its current registered work reference')
+        from .restore_index import require_indexed_work
+        require_indexed_work(self, work, ref)
         if ref.media_type == MEDIA and self.assignment.schema not in (
                 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
             raise _dataflow_error('FENCED', 'Chunk restore lacks its current registered work reference')
@@ -733,6 +746,8 @@ class DataflowWorkerExecutor:
                                       context={"state": self._state})
         self._check_finite_stop()
         self._check_grant()
+        from .whole_inputs import prepare_whole_inputs
+        prepare_whole_inputs(self)
         facts = self._services.journal.read_action(self.assignment.action_id)
         # Pure finite scans observe executor cancellation. Callable/native
         # persistence keeps its original service and admitted-effect drain.
@@ -893,7 +908,7 @@ class DataflowWorkerExecutor:
             expected = compute_whole_work_id(assignment.action_id, assignment.plan_revision,
                                              assignment.lease.stage_id, work.partition_id)
             if (work.work_id != expected or work.stage_id != assignment.lease.stage_id
-                    or work.partition_id not in assignment.lease.partition_ids or work.input_refs):
+                    or work.partition_id not in assignment.lease.partition_ids):
                 raise _dataflow_error('FENCED', 'Work dispatch exceeds its sealed whole-partition assignment')
         restore = command.get('restore_ref')
         if restore is not None:
@@ -987,8 +1002,8 @@ class DataflowWorkerExecutor:
                     self.assignment.action_id, policy.domain_id, work.chunk.split_ordinal,
                     work.chunk.chunk_ordinal), bounds=parent.bounds)
         from ..hosts.managed_http_child import bind_work_processes
-        processes = bind_work_processes(assignment=self.assignment, work=work, assignment_epoch=epoch,
-            constants=parent.constants, journal=journal, check_stop=parent.check_stop)
+        processes = bind_work_processes(instance_owner=self._process_owner,
+            work=work, assignment_epoch=epoch)
         import weakref
         executor = weakref.ref(self)
         def output_buffer(size_bytes, *, alignment, deadline_ms):
@@ -1870,6 +1885,9 @@ class DataflowWorkerExecutor:
             self._channels = None
             del self._runner, self._source_run, self._finite_services
             self._services = self._instance_services
+            self._process_owner.poll_retired()
+            from .whole_inputs import release_whole_inputs
+            release_whole_inputs(self)
             self._work_binding = self._accepted_completion = None
             self._last_released = (accepted, event, receipt) if chunk_work else (accepted, event)
             self._last_released_work = binding[0]
@@ -2230,6 +2248,10 @@ class DataflowWorkerExecutor:
                 self._state = 'cleanup_failed'
             raise
         else:
+            from .whole_inputs import release_whole_inputs
+            release_whole_inputs(self)
+            from .restore_index import release_restore_index
+            release_restore_index(self)
             diagnostics = getattr(self._instance_services, 'diagnostics', None)
             if diagnostics is not None:
                 diagnostics.buffer.close()
@@ -2322,6 +2344,16 @@ class DataflowWorkerExecutor:
                 errors.append(exc)
             else:
                 self._pool_close_failure = None
+        if not self._kernels and self._pool_close_failure is None and self._process_owner is not None:
+            try:
+                import asyncio
+                if time.monotonic() >= deadline:
+                    raise _dataflow_error('DEADLINE_EXCEEDED', 'Original child cleanup deadline expired')
+                asyncio.run(self._process_owner.close(shutdown_timeout_s=deadline-time.monotonic()))
+            except BaseException as exc:
+                errors.append(exc)
+            else:
+                self._process_owner = None
         try:
             self._close_sources(deadline=deadline)
             if business is not None:

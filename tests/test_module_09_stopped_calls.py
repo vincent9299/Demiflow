@@ -108,7 +108,8 @@ def test_actual_limit_closes_unbounded_generator_before_node_finished(tmp_path, 
                 memory_bytes=256*1024**2, node_groups={'chain': 2}),
             limits={'timeout_s': 10, 'checkpoint_rows': 1000,
                     'max_row_bytes': 4096, 'max_batch_bytes': 4096,
-                    'max_state_bytes': 1024**2, 'max_control_bytes': 4*1024**2,
+                    # Positive runs declare full completion capacity before preparation.
+                    'max_state_bytes': 32*1024**2, 'max_control_bytes': 64*1024**2,
                     'max_scratch_bytes': 64*1024**2}):
         assert data.range(1).flat_map(expand, concurrency_group='chain').limit(2).take_all(
             max_rows=3, max_bytes=65536) == [{'id': 0}, {'id': 1}]

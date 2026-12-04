@@ -41,7 +41,9 @@ def test_launch_cannot_erase_authenticated_binding_before_executor_or_cache(tmp_
                 lambda *args, **kwargs: pytest.fail('unverified binding reached service construction'))
             config = {'assignment': item.assignment, 'transport': item.transport,
                       'store_id': item.transport.store.store_id, 'cache': str(cache),
-                      'reclamation_binding': None}
+                      'reclamation_binding': None, 'host_id': item.assignment.lease.host_id,
+                      'source_domains': list(item.services.host_source_domains),
+                      'store_domains': list(item.services.host_store_domains)}
             with pytest.raises(DataflowError, match='FENCED'):
                 _build_v3_executor(config, control=item.transport, peer_bind_host='127.0.0.1')
             assert not cache.exists()
@@ -51,7 +53,7 @@ def test_launch_cannot_erase_authenticated_binding_before_executor_or_cache(tmp_
 def test_real_host_launch_carries_provider_binding_through_worker_exit(tmp_path, monkeypatch, mode):
     from demiflow import data
     from demiflow.execution.pipeline.run_context import RunContext
-    from demiflow.execution.pipeline.local_kernel import local_execution
+    from demiflow.execution.pipeline.run_context import ExecutionConfig
     from demiflow.execution.hosts.capacity import local_capacity_domain
     from demiflow.execution.hosts.endpoints import _EndpointBase
     from test_host_domain_proofs import declaration
@@ -66,6 +68,6 @@ def test_real_host_launch_carries_provider_binding_through_worker_exit(tmp_path,
         return result
     monkeypatch.setattr(_EndpointBase, '_build_launch', launch)
     with local_capacity_domain(str(tmp_path / 'capacity'), store_capabilities=declaration(tmp_path)):
-        with RunContext.start(tmp_path / 'run'), local_execution(workers=2, worker_mode=mode):
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode=mode)):
             result = data.range(3).map(lambda row: {'value': row['id'] + 1}).take_all(max_rows=3, max_bytes=4096)
     assert result == [{'value': 1}, {'value': 2}, {'value': 3}] and launched

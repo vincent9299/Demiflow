@@ -165,6 +165,60 @@ def invoke_callback(instance, value):
     return completion.returned(result) if completion is not None else result
 
 
+class _CallHoldings:
+    """One incremental parent/layout index for all actual invocation roots.
+
+    Inputs survive callback/descendant exit. Producer, queued and delivered
+    outputs have distinct root identities, while their native parents are
+    counted once. This projects ownership; it creates no memory grant.
+    Caller serializes mutations with the original invocation lock.
+    """
+    def __init__(self, bounds, limit):
+        from .operator import _SpoolHolding
+        self.bounds, self.limit = bounds, limit
+        self.index = _SpoolHolding(bounds)
+        self.roots = {}
+
+    @property
+    def size(self):
+        return self.index.size + 256 * len(self.roots) if self.roots else 0
+
+    def replace(self, key, records, *, actual_output=False):
+        records = tuple(records)
+        old = self.roots.get(key, ())
+        if len(old) == len(records) and all(a is b for a, b in zip(old, records)):
+            return
+        changed = []
+        try:
+            for remove, values in ((True, old), (False, records)):
+                for record in values:
+                    _, update = self.index.prepare(record, remove=remove)
+                    self.index.commit(update)
+                    changed.append((record, remove))
+            count = len(self.roots) - bool(old) + bool(records)
+            size = self.index.size + 256 * count if count else 0
+            if size > self.limit and not actual_output:
+                raise DataflowError('BUDGET_EXCEEDED', 'Invocation native holdings exceed original physical window')
+        except BaseException:
+            for record, remove in reversed(changed):
+                _, update = self.index.prepare(record, remove=not remove)
+                self.index.commit(update)
+            raise
+        if records:
+            self.roots[key] = records
+        else:
+            self.roots.pop(key, None)
+        # A returned output already exists. Keep its actual owner even when a
+        # producer violated its declared bound; close, not the error, retires it.
+        if size > self.limit and actual_output:
+            raise DataflowError('BUDGET_EXCEEDED', 'Actual invocation output exceeds original physical window')
+
+    def retire(self, slot):
+        for key in tuple(self.roots):
+            if key[1] == slot:
+                self.replace(key, ())
+
+
 class ConcurrentCalls:
     """At most N inputs, N single-record outputs, and N active calls.
 
@@ -176,7 +230,8 @@ class ConcurrentCalls:
     waits for earlier calls to finish; the window always holds one call on its own.
     """
     def __init__(self, count, *, check_stop, byte_limit=None, output_reserve=0,
-                 execution_slots=None, occurrence_id=None, ordered=False, snapshot_pending=False):
+                 execution_slots=None, occurrence_id=None, ordered=False, snapshot_pending=False,
+                 bounds=None, resident_limit=None):
         if (type(count) is not int or not 0 < count < 2**63
                 or type(ordered) is not bool or type(snapshot_pending) is not bool
                 or byte_limit is not None and (type(byte_limit) is not int or not 0 < byte_limit < 2**63)
@@ -195,6 +250,12 @@ class ConcurrentCalls:
         self.ordered = ordered
         self._call_states = {}
         self._call_lock = threading.RLock()
+        self._output_condition = threading.Condition(self._call_lock)
+        self._output_pending = {}
+        if (bounds is None) != (resident_limit is None) or resident_limit is not None and (
+                type(resident_limit) is not int or not 0 < resident_limit <= bounds.max_resident_bytes):
+            raise DataflowError('INVALID_CONTRACT', 'Invocation holdings require their original physical bound')
+        self._holdings = None if bounds is None else _CallHoldings(bounds, resident_limit)
         self._business_active = set()
         self._output_waits = 0
         self._output_stopped = False
@@ -206,6 +267,51 @@ class ConcurrentCalls:
         self.jobs = deque()
         self.stop = threading.Event()
         self.pool = ThreadPoolExecutor(max_workers=count, thread_name_prefix='demiflow-kernel-call')
+
+    @property
+    def retained_bytes(self):
+        with self._call_lock:
+            return 0 if self._holdings is None else self._holdings.size
+
+    def _hold_input(self, slot, value):
+        if self._holdings is not None:
+            with self._call_lock:
+                self._holdings.replace(('input', slot), value if type(value) is tuple else (value,))
+
+    def _hold_output(self, slot, value):
+        if self._holdings is not None and isinstance(value, tuple) and value[0] == 'row':
+            with self._call_lock:
+                self._holdings.replace(('producer', slot), (value[1],), actual_output=True)
+                self._holdings.replace(('output', slot, id(value)), (value[1],), actual_output=True)
+
+    def _release_output(self, slot, value):
+        if isinstance(value, tuple) and value[0] == 'row':
+            with self._output_condition:
+                if self._holdings is not None:
+                    self._holdings.replace(('output', slot, id(value)), ())
+                if self._output_pending.get(slot) == id(value):
+                    self._output_pending.pop(slot)
+                    self._output_condition.notify_all()
+
+    def _send_output(self, slot, output, value):
+        self._hold_output(slot, value)
+        row = isinstance(value, tuple) and value[0] == 'row'
+        if row:
+            with self._output_condition:
+                self._output_pending[slot] = id(value)
+        while not self.stop.is_set():
+            try:
+                output.put(value, timeout=.05)
+                if row:
+                    with self._output_condition:
+                        while self._output_pending.get(slot) == id(value) and not self.stop.is_set():
+                            self._output_condition.wait(.05)
+                return
+            except queue.Full:
+                pass
+        self._release_output(slot, value)
+        if isinstance(value, tuple) and value[0] == 'error':
+            self._retain_stop_error(slot, value[1])
 
     @property
     def pending(self):
@@ -301,6 +407,9 @@ class ConcurrentCalls:
             self._launch(slot, compute, input=input, scope=scope_value, emitted=0)
         except BaseException as primary:
             if not any(job[0] == slot for job in self.jobs):
+                if self._holdings is not None:
+                    with self._call_lock:
+                        self._holdings.retire(slot)
                 self.slots.appendleft(slot)
                 growth = self._growth_jobs.pop(slot, None)
                 if growth is not None:
@@ -318,6 +427,7 @@ class ConcurrentCalls:
     def _launch(self, slot, compute, *, input, scope, emitted, ordinal=None):
         if type(scope) is tuple:
             scope, ordinal = scope
+        self._hold_input(slot, input)
         growth = GROWTH_RESERVATION.get()
         if growth is not None:
             self._growth_jobs[slot] = (growth, growth.hold(snapshot_safe=self.snapshot_pending))
@@ -329,14 +439,7 @@ class ConcurrentCalls:
                     **({} if ordinal is None else {'ordinal': ordinal})}
         future = Future()
         def send(value):
-            while not self.stop.is_set():
-                try:
-                    output.put(value, timeout=.05)
-                    return
-                except queue.Full:
-                    pass
-            if isinstance(value, tuple) and value[0] == 'error':
-                self._retain_stop_error(slot, value[1])
+            self._send_output(slot, output, value)
         def run():
             if not future.set_running_or_notify_cancel():
                 return
@@ -522,14 +625,7 @@ class ConcurrentCalls:
         emitted = metadata['emitted']
 
         def send(value):
-            while not self.stop.is_set():
-                try:
-                    output.put(value, timeout=.05)
-                    return
-                except queue.Full:
-                    pass
-            if isinstance(value, tuple) and value[0] == 'error':
-                self._retain_stop_error(slot, value[1])
+            self._send_output(slot, output, value)
 
         try:
             if growth is not None:
@@ -604,10 +700,17 @@ class ConcurrentCalls:
             raise DataflowError('CORRUPT_ARTIFACT', 'Invalid pending invocation byte charge') from error
         if self.byte_limit is not None and charge > self.byte_limit:
             raise DataflowError('BUDGET_EXCEEDED', 'pending call inputs exceed their sealed worker window')
+        if self._holdings is not None:
+            candidate = _CallHoldings(self._holdings.bounds, self._holdings.limit)
+            for item in images:
+                value = item['input']
+                candidate.replace(('input', item['slot']), value if type(value) is tuple else (value,))
     def restore(self, images, *, slots, compute, defer=False):
         self._validate_restore(images, slots=slots)
         self.slots = deque(slots)
         if defer and images:
+            for item in images:
+                self._hold_input(item['slot'], item['input'])
             self._deferred_restore = (list(images), compute)
             return
         self._restoring = True
@@ -665,6 +768,10 @@ class ConcurrentCalls:
                     continue
                 available = True
                 if value is _END:
+                    if not future.done():
+                        output.put_nowait(_END)
+                        available = False
+                        continue
                     try:
                         self._close_job_iterator(slot, metadata)
                     except BaseException:
@@ -699,6 +806,8 @@ class ConcurrentCalls:
                             self.bytes_in_flight -= self._charges.pop(slot)
                         self.slots.append(slot)
                         self._growth_jobs.pop(slot, None)
+                        if self._holdings is not None:
+                            self._holdings.retire(slot)
                     self._report_demand()
                     # Refill released capacity before blocking on another call.
                     return
@@ -719,8 +828,11 @@ class ConcurrentCalls:
                 # The job, not whichever input happens to drive poll(), owns
                 # all fused downstream output qualification for this result.
                 growth = self._growth_jobs.get(slot, (None, None))[0]
-                with growth_scope(growth):
-                    yield value[1]
+                try:
+                    with growth_scope(growth):
+                        yield value[1]
+                finally:
+                    self._release_output(slot, value)
                 if emitted >= max_records:
                     return
             if not available:
@@ -856,7 +968,12 @@ class ConcurrentCalls:
             self.jobs.clear()
             self._call_states.clear()
             self._charges.clear()
+            self._output_pending.clear()
+            self._output_condition.notify_all()
             self._deferred_restore = None
+            if self._holdings is not None:
+                for key in tuple(self._holdings.roots):
+                    self._holdings.replace(key, ())
             if nonblocking:
                 # The original slots are free only after every actual owner
                 # exited; a final state image retains valid slot membership.

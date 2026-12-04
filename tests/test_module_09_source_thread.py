@@ -35,7 +35,7 @@ def test_sql_open_read_suspend_and_retry_cleanup_use_original_thread(tmp_path, m
     services = RuntimeServices(store=store, journal=NS(), bounds=bounds,
         assignment=make_assignment('act', bounds), clock_ms=lambda: 0, check_stop=lambda: None,
         constants={}, programs={snapshot.source_id: LoadedProgram('source', plan, 'a' * 64)},
-        host_source_domains=('test-source-domain',), host_store_domains=('fake',))
+        host_source_domains=('test-source-domain',), host_store_domains=(store.store_id,))
     log, errors, rows = [], [], []
     failures = [fail_close]
     class Cursor(sqlite3.Cursor):

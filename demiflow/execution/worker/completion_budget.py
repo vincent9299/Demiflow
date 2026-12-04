@@ -10,7 +10,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
 def work_completion_member_limits(graph, physical, *, stage, work):
-    """Prove all eight member fields from the complete original sealed plan.
+    """Prove all original member fields from the complete original sealed plan.
 
     Unknown source cursor grammar returns None. The original stage, partition
     and assigned splits remain explicit; a stage allow-list is not a work.
@@ -31,15 +31,17 @@ def work_completion_member_limits(graph, physical, *, stage, work):
         raise DataflowError('FENCED', 'Completion proof needs its original whole stage and work')
     return _member_limits(graph, stages=physical.stages, exchanges=physical.exchanges,
         sources=physical.sources, splits=physical.splits, bounds=bounds, stage=stage,
-        partition=work.partition_id, source_split_ids=work.source_split_ids)
+        partition=work.partition_id, source_split_ids=work.source_split_ids,
+        policy=physical.policy, chunk_policies=physical.chunk_policies)
 
 
 def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
-                   partition, source_split_ids=None):
+                   partition, source_split_ids=None, policy=None, chunk_policies=None, snapshot=None):
     """Pure member grammar shared by candidate capture and sealed admission."""
     from demiflow.execution.contracts.completion_bounds import CompletionMemberLimit as Limit
     from demiflow.execution.contracts.execution_shares import source_window_usage_bounds
     from demiflow.execution.sources.chunk_metadata import source_chunk_metadata_bounds, source_control_memory_bound
+    all_splits = splits
     nodes = {node.occurrence_id: node for node in graph.nodes}
     owners = {occ: value.stage_id for value in stages for occ in value.occurrences}
     # A fixed training value with no row output is not a row participant.
@@ -103,7 +105,27 @@ def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
     # limits cover any legal returned ref, including multiple channel roots.
     ref_wire, ref_nodes = 12 * (1024 + 256) + 128 + 64 + 19 + 256, 32
     mapping_wire = ref_wire + 12 * 256 + 16
+    satisfaction = Limit(0, 0, 0)
+    if any(node.kernel.kind in ('LimitOp', 'take') for node in graph.nodes):
+        # The satisfaction frontier is a strict projection of the same actual
+        # LocalBoundary, plus its closed identity/limit/digest and port list.
+        # Use that producer's full format proof, not a measured happy path.
+        if snapshot is None:
+            if policy is None:
+                return None
+            from .checkpoint_budget import work_snapshot_bounds
+            values = work_snapshot_bounds(graph, stages, exchanges=exchanges, splits=all_splits,
+                sources=sources, policy=policy, bounds=bounds, chunk_policies=chunk_policies)
+            snapshot = None if values is None else values.get(stage.stage_id)
+        if snapshot is None or snapshot.local_bytes <= 0 or snapshot.local_memory <= 0:
+            return None
+        # Each port also occurs in the original boundary; two complete copies
+        # cover the projection and affected_inputs. A 4096-byte/128-node shell
+        # bounds all fixed identifiers, field names and int63 scalars.
+        satisfaction = Limit(1, 4096 + 2 * snapshot.local_bytes,
+                             128 + 2 * (snapshot.local_memory // 16))
     limits = dict(
+        work_satisfaction=satisfaction,
         sources=Limit(len(splits), source_wire, source_nodes),
         operator_states=Limit(sum(node.kind not in {'source', 'terminal'} for node in local), mapping_wire, 36),
         channels=Limit(len(specs), mapping_wire + 96, 48),

@@ -117,15 +117,20 @@ def test_v7_keeps_original_transport_tail_checks():
 def test_executor_reads_registered_v7_frontier_through_original_workspace(tmp_path):
     from demiflow.execution.contracts.dataflow import CutContribution
     from demiflow.execution.contracts.dataflow_codec import compute_participant_id, encode_wire
-    from test_whole_work_release import _worker
+    from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+    from test_runtime_v3_c import make
     with store_fixture(tmp_path) as (run, store, port):
-        executor, _, _, _, _, _, _, _ = _worker(run, store, port)
-        executor._runner._dirty_metrics = set()
         from demiflow.execution.worker.mailbox import ControlMailbox
-        executor._mailbox = ControlMailbox(bounds=store._bounds, check_stop=lambda: None)
-        work, epoch = executor._work_binding
-        executor._services.work, executor._services.assignment_epoch = work, epoch
-        executor._services.assignment = executor.assignment
+        work, epoch = make('PartitionWork'), 1
+        assignment = make('WorkerAssignment', bounds=store._bounds)
+        services = SimpleNamespace(bounds=store._bounds, store=store, assignment=assignment,
+            work=work, assignment_epoch=epoch, check_stop=lambda: None, journal=SimpleNamespace())
+        executor = DataflowWorkerExecutor(services=services,
+            mailbox=ControlMailbox(bounds=store._bounds, check_stop=lambda: None))
+        executor.assignment = assignment
+        executor._work_binding = (work, epoch)
+        from demiflow.execution.exchange.dataflow_transport import PeerBuffers
+        executor._peer = PeerBuffers(bounds=store._bounds, serve=False)
         try:
             value = frontier()
             value['schema'] = 'demiflow.worker-frontier.v7'
@@ -142,13 +147,31 @@ def test_executor_reads_registered_v7_frontier_through_original_workspace(tmp_pa
                 schema='demiflow.dataflow_cut_contribution.v4')
             raw = encode_wire(contribution, type_name='CutContribution', bounds=store._bounds)
             ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/x-demiflow-cut-contribution-v4')
+            from dataclasses import asdict
+            from demiflow.execution.contracts.restore_index import encode_restore_index, restore_index_binding, MEDIA
+            from demiflow.execution.contracts.dataflow_codec import wire_digest
+            index = dict(schema='demiflow.participant_restore_index.v1', run_id=assignment.run_id,
+                action_id=assignment.action_id, plan_id=assignment.plan_id, plan_revision=assignment.plan_revision,
+                commit_id=identity('original commit'), image_ref=asdict(make('ArtifactRef',
+                    media_type='application/x-demiflow-recovery-image-v3')), members=[dict(
+                    participant_id=contribution.participant_id, work_id=work.work_id, stage_id=work.stage_id,
+                    partition_id=work.partition_id, work_digest=wire_digest(work,'PartitionWork',store._bounds),
+                    restore_ref=asdict(ref))])
+            raw = encode_restore_index(index,bounds=store._bounds)
+            index_ref = store.put(iter((raw,)),max_bytes=len(raw),media_type=MEDIA)
+            binding = restore_index_binding(index,index_ref=index_ref,bounds=store._bounds)
+            executor.assignment = replace(assignment,restore_index=binding)
+            services.journal.check_restore_index = lambda value: None  # Authority supplied explicitly by this component fixture.
+            from demiflow.execution.worker.restore_index import install_restore_index
+            install_restore_index(executor,binding)
             executor._work_restore_ref = ref
             workspace = executor._frame_workspace
-            assert workspace.hold_queue(workspace.limit - 1)
+            occupied = workspace.query() - 1
+            assert workspace.hold_queue(occupied)
             with pytest.raises(DataflowError, match='Physical codec'):
                 executor._restore_work(ref, work=work)
             assert executor._restore_contribution is None
-            workspace.release_queue(workspace.limit - 1)
+            workspace.release_queue(occupied)
             executor._restore_work(ref, work=work)
             assert executor._restore_contribution == contribution
             assert workspace._business_depth == 0 and workspace._business_peak == 0
@@ -214,7 +237,11 @@ def test_actual_failed_business_thread_creation_remains_cleanable(tmp_path, monk
             with pytest.raises(AssertionError):
                 _start(item.worker)
         assert item.worker._state == 'failed'
-        assert item.worker._runner._thread is None
+        # The original business thread now owns construction itself. If its
+        # start fails, no reader, kernel or runner may have been constructed.
+        assert item.worker._business_owner is None
+        assert getattr(item.worker, '_runner', None) is None
+        assert not item.worker._readers and not item.worker._kernels and not item.worker._source_openings
         assert item.worker._work_started_event is None
         item.worker.close()
-        assert item.worker._closed and item.worker._runner._closed_locally
+        assert item.worker._closed

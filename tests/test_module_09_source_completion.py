@@ -10,7 +10,8 @@ from demiflow.execution.contracts.local_boundary import decode_completed_source_
 from demiflow.execution.exchange.dataflow_state import ChannelSetState
 from demiflow.execution.worker.source_chunks import SourceWindowUse
 from demiflow.execution.worker.snapshot import capture_completion_state, persist_work_completion
-from test_chunk_source_reader import memory_source
+from test_module_09_source_fixture import memory_source
+from test_runtime_v3_x import make_bounds
 from test_runtime_v3_artifact_accounting import store_fixture
 
 
@@ -19,7 +20,10 @@ def test_actual_source_cursor_and_usage_survive_completion_without_ordinary_outp
     from demiflow.execution.exchange import local_capture
     monkeypatch.setattr(local_capture, 'persist_completion_boundary',
         lambda **kwargs: pytest.fail('Source EOF cannot invent ordinary input/output facts'))
-    with store_fixture(tmp_path) as (run, store, port), memory_source(count) as (reader, peer):
+    # Original declared positive capacity includes the full completion format.
+    declared = make_bounds(max_row_bytes=128, max_resident_bytes=32 << 20,
+                           max_control_bytes=16 << 20, max_state_bytes=16 << 20)
+    with store_fixture(tmp_path) as (run, store, port), memory_source(count, bounds=declared, store=store) as (reader, peer):
         bounds = reader.services.bounds
         use = SourceWindowUse(bounds=bounds, admit=lambda size: None)
         use.install(SourceWindowGrant('1', 2, 256))
@@ -51,7 +55,7 @@ def test_actual_source_cursor_and_usage_survive_completion_without_ordinary_outp
             kwargs.pop('_frame_retained', None)
             return function(*args, **kwargs)
         runner = NS(e=executor, bounds=bounds, services=services, _work_binding=(work, 1),
-            _source_readers={reader.split.split_id: reader},
+            _source_readers={reader.split.split_id: reader}, _terminal_spec=None,
             _checkpoint_exact=True, _checkpoint_replay=None, _checkpoint_window=None,
             _source_window=use, _frame_call=frame_call)
         captured = capture_completion_state(runner, reason='source_exhausted',

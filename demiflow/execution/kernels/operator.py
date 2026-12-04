@@ -1310,6 +1310,9 @@ class OperatorKernel:
                         byte_limit = credit + (reserve or 0) + grant - minimum
                     self._calls = ConcurrentCalls(self._concurrency, check_stop=self._services.check_stop,
                                                   byte_limit=byte_limit, output_reserve=reserve or 0,
+                                                  bounds=self._services.bounds,
+                                                  resident_limit=min(kernel_working_bytes(self._spec),
+                                                      self._services.bounds.max_resident_bytes),
                                                   execution_slots=execution_slots,
                                                   occurrence_id=self._occurrence,
                                                   ordered=self._spec.configuration.get('ordered_output', False),
@@ -2125,6 +2128,7 @@ class OperatorKernel:
             finite_bytes += (self._recovery_rows.inputs.retained_resident_bytes
                              + self._recovery_rows.outputs.retained_resident_bytes)
         return (finite_bytes + self._reducer_retained_bytes + self._order_retained_bytes + batch_bytes + group_bytes
+                + (0 if self._calls is None else self._calls.retained_bytes)
                 + (self._task_state_bytes() if self._measured_task else 0))
 
     def retain_reducer_peers(self, size: int) -> None:

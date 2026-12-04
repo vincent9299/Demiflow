@@ -279,8 +279,9 @@ class WorkerRuntime:
             self.state = next_worker_state(self.state, "VERIFIED")
             return {"kind": "Verified", "state": self.state}
         if kind == "Restore":
-            self.state = next_worker_state(self.state, "RESTORING")
-            checksums = self._restore(payload["state_refs"])
+            if self.state != "RESTORING":
+                self.state = next_worker_state(self.state, "RESTORING")
+            checksums = self._restore(payload.get("state_refs", []), restore_index=payload.get("restore_index"))
             self.state = next_worker_state(self.state, "READY")
             return {"kind": "Restored", "state": self.state, "state_checksums": checksums}
         if kind == "Activate":
@@ -341,13 +342,12 @@ class WorkerRuntime:
         # Load and hash original sealed refs and installed programs, without a DB.
         self._v3_ensure_executor()
 
-    def _restore(self, state_refs):
+    def _restore(self, state_refs, *, restore_index=None):
         config = self._v3_config
         from ..contracts.dataflow_errors import DataflowError
         if state_refs or set(config) & {'recovery_image', 'recovery_image_wire', 'recovery_image_ref'}:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Physical restore cannot open business recovery material')
-        self._v3_ensure_executor().restore()
-        return []
+        return list(self._v3_ensure_executor().restore(restore_index=restore_index))
 
     def _activate(self, payload, now_ms):
         if self.grant is None:
@@ -1506,6 +1506,25 @@ class WorkerJournalClient:
     def check_grant(self) -> None:
         self.check_lease()
         self._request("check_grant", identity(["check-grant-v3", self._lease.boot_id]), {})
+
+    def check_restore_index(self, binding):
+        """Authenticate the one physical index purpose through the original RPC."""
+        from ..contracts.restore_index import freeze_restore_index_binding
+        from ..contracts.dataflow import thaw_json
+        from ..contracts.dataflow_codec import worker_rpc_id
+        if self._work_binding is not None or self._root._active_work is not None:
+            raise DataflowError('FENCED', 'Index loading cannot use business work authority')
+        value = freeze_restore_index_binding(binding, bounds=self._bounds)
+        if self._grant_assignment is None or value != self._grant_assignment.restore_index:
+            raise DataflowError('FENCED', 'Index loading differs from the original assignment')
+        self.check_lease()
+        grant = self._grant()
+        payload = dict(purpose='restore_index', restore_index=thaw_json(value))
+        operation = worker_rpc_id(run_id=grant['run_id'], action_id=self._action_id,
+            attempt=grant['attempt'], fence=grant['fence'], allocation_id=self._lease.allocation_id,
+            boot_id=self._lease.boot_id, work_id=None, assignment_epoch=None,
+            kind='check_grant', payload=payload)
+        self._request('check_grant', operation, payload)
 
     def check_lease(self):
         if self._lease.expires_at_ms <= int(time.time() * 1000):

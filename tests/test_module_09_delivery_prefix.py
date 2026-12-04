@@ -26,20 +26,21 @@ def test_original_block_failure_reports_consumed_prefix_without_admission(tmp_pa
                 break
         assert command is not None, 'original source never flushed its multi-row block'
         runner = consumer.worker._runner
-        original, accepted = runner._push, []
+        original, accepted = runner._push_steps, []
         primary = ValueError('second original callback failed')
         def push(*args):
             if accepted:
                 raise primary
-            original(*args)
             accepted.append(args[-1].record_id)
-        monkeypatch.setattr(runner, '_push', push)
+            yield from original(*args)
+        monkeypatch.setattr(runner, '_push_steps', push)
         _send(consumer.worker, command)
         _events(consumer)
         assert consumer.worker.step(max_records=1, deadline_ms=50).processed == 1
         assert runner._active_delivery is not None and len(accepted) == 1
         with pytest.raises(ValueError) as error:
-            consumer.worker.step(max_records=1, deadline_ms=50)
+            for _ in range(3 * command['block']['row_count']):
+                consumer.worker.step(max_records=1, deadline_ms=50)
         assert error.value is primary and len(accepted) == 1
         acknowledgements = [event.payload for event in _events(consumer)
             if event.kind == 'ack' and event.payload.get('phase') == 'consumer']

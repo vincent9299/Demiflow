@@ -15,7 +15,8 @@ def host_for(item, cache):
                          if value.host_id == item.assignment.lease.host_id)
     host._v3_config = dict(assignment=item.assignment, transport=item.transport,
         store_id=item.transport.store.store_id, reclamation_binding=item.transport.store.reclamation_binding,
-        cache=str(cache), host_id=item.assignment.lease.host_id, source_domains=list(physical_host.source_domains))
+        cache=str(cache), host_id=item.assignment.lease.host_id, source_domains=list(physical_host.source_domains),
+        store_domains=list(physical_host.store_domains))
     return host
 
 

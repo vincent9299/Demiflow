@@ -22,7 +22,7 @@ from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
 from demiflow.execution.worker.transport import WorkerTransport
 from test_chunk_contract import chunk, policy
 from test_chunk_physical_candidate import stage, edge
-from test_runtime_v3_record_materials import record
+from test_module_09_record_fixture import record
 from test_runtime_v3_x import make_bounds
 from test_runtime_v3_artifact_accounting import store_fixture
 
@@ -70,6 +70,12 @@ def setup_input(refs, *, store=None, bounds=None, mode='memory_incremental', pee
         return fn(*args, resident_bytes=bounds.max_resident_bytes, retained=retained, **kwargs)
     runner._frame_call = frame_call
     runner._transfer_records = WorkerGraphRunner._transfer_records.__get__(runner)
+    from test_module_09_input_quantum import bind_original_handoff
+    bind_original_handoff(runner)
+    def push_steps(occurrence, port, record):
+        runner._push(occurrence, port, record)
+        yield from ()
+    runner._push_steps = push_steps
     runner._finite_input = FiniteInputDrain(runner)
     if peer is not None:
         executor._transport = WorkerTransport(executor, peer)
@@ -119,8 +125,19 @@ def test_durable_actual_upstream_rows_and_partial_restore_do_not_use_source_coun
         assert before + [r.inline['id'] for r in restored.records] == list(range(count))
         assert [r.sequence for r in restored.records] == list(range(7+len(before), 7+count))
         assert not runner._finished_inputs and not restored._finished_inputs
-        with pytest.raises(DataflowError, match='versioned checkpoint'):
-            rd.snapshot()
+        from demiflow.execution.contracts.chunk_boundary import INPUT_SCHEMA
+        snapshot = rd.snapshot()
+        assert snapshot['schema'] == INPUT_SCHEMA
+        assert snapshot['work_id'] == work.work_id
+        assert snapshot['member_index'] == 1 and snapshot['frame_position'] == 0
+        resumed = setup_input((root,), store=store, bounds=bounds, mode='durable_incremental')
+        resumed._finite_input.restore(snapshot)
+        drain_all(resumed._finite_input)
+        assert not resumed.records
+        resumed._finite_input.close()
+        rejected = setup_input((root,), store=store, bounds=bounds, mode='durable_incremental')
+        with pytest.raises(DataflowError, match='Unknown original chunk input cursor'):
+            rejected._finite_input.restore(dict(snapshot, schema='unversioned'))
         rd.close()
         with pytest.raises(DataflowError, match='actual upstream'):
             setup_input((root,), store=store, bounds=bounds, mode='durable_incremental')._finite_input.adopt_chunk(
@@ -264,7 +281,7 @@ def test_memory_count_mismatch_is_rejected_before_callbacks_or_admission():
     with actual_peer_input() as (runner, producer, receiver, block, route):
         bad = replace(block, row_count=2)
         runner.services.work = replace(runner.services.work, input_refs=(bad,))
-        runner._work_binding = (runner.services.work, 3)
+        runner._work_binding = runner.e._work_binding = (runner.services.work, 3)
         key = (runner.services.work.work_id, 3, route['edge_id'], producer.endpoint.identity)
         runner.e._transport_inputs[key] = (route, producer.endpoint, True)
         runner._finite_input.adopt_chunk(runner.services.work)

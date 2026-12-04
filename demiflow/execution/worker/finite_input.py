@@ -115,6 +115,8 @@ class FiniteInputDrain:
             raise DataflowError('FENCED', 'Whole finite input cannot replace an original chunk reader')
         runner = self.runner
         _, spec = self._edge(edge_id)
+        from .whole_inputs import require_finite_input
+        require_finite_input(self._services, spec, seal_ref)
         old = self._states.get(edge_id)
         if old is not None:
             if old['seal_ref'] != _artifact_json(seal_ref):
@@ -668,6 +670,8 @@ def validate_borrowed_entry(services, entry):
             or work is None or entry['target'] != work.partition_id
             or entry['target'] not in spec.consumer_partitions):
         raise DataflowError('FENCED', 'borrowed finite input differs from assignment')
+    from .whole_inputs import require_finite_input
+    require_finite_input(services, spec, entry['seal_ref'])
     if entry['total_bytes'] > min(spec.storage_bytes, services.bounds.max_spill_bytes):
         _fail('borrowed finite byte counts exceed original input bound')
     return spec

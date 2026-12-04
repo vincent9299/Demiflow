@@ -1256,7 +1256,7 @@ def _whole_capture_component(graph, stages, stage, *, exchanges, sources, splits
     from demiflow.execution.contracts.record_codec import _json_shape
     proofs = [work_completion_format_bound(_member_limits(graph, stages=stages,
         exchanges=exchanges, sources=sources, splits=splits, bounds=bounds, stage=stage,
-        partition=partition)) for partition in stage.partitions]
+        partition=partition, policy=policy, snapshot=snapshot)) for partition in stage.partitions]
     if snapshot is None or any(proof is None for proof in proofs):
         return None
     owners = {occ: value.stage_id for value in stages for occ in value.occurrences}
