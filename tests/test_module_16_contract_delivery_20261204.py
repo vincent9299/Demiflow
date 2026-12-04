@@ -570,13 +570,13 @@ def test_physical_restore_index_roundtrip_exact_work_and_k3():
     work = make('PartitionWork')
     image_ref = make('ArtifactRef', media_type='application/x-demiflow-recovery-image-v3')
     restore = make('ArtifactRef', key='work-restore')
-    value = dict(schema=index.SCHEMA, run_id='run', action_id='action', plan_id='a'*64,
+    value = dict(schema=index.LEGACY_SCHEMA, run_id='run', action_id='action', plan_id='a'*64,
         plan_revision=1, commit_id='b'*64, image_ref=asdict(image_ref), members=[dict(
             participant_id=wire.compute_participant_id(work.stage_id, work.partition_id),
             work_id=work.work_id, stage_id=work.stage_id, partition_id=work.partition_id,
             work_digest=wire.wire_digest(work, 'PartitionWork', bounds()), restore_ref=asdict(restore))])
     raw = index.encode_restore_index(value, bounds=bounds())
-    ref = make('ArtifactRef', digest=hashlib.sha256(raw).hexdigest(), size_bytes=len(raw), media_type=index.MEDIA)
+    ref = make('ArtifactRef', digest=hashlib.sha256(raw).hexdigest(), size_bytes=len(raw), media_type=index.LEGACY_MEDIA)
     binding = index.restore_index_binding(value, index_ref=ref, bounds=bounds())
     loaded = index.decode_restore_index(raw, binding=binding, bounds=bounds())
     index.validate_indexed_work_restore(loaded, work=work, restore_ref=restore, action_id='action',

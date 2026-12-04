@@ -875,7 +875,10 @@ def validate_child_inventory_member(member, *, allocation_id):
         validate_child_process_fact_fields(proof)
         if proof['schema'] != 'demiflow.child_process_exit.v1' or proof['intent_id'] != member['intent_id']:
             raise ResourceError('FENCED', 'Child inventory exit differs from original intent')
-        if (birth is None) != (proof['kind'] == 'never_spawned'):
+        # A missing durable birth ACK is not proof of never-spawned.
+        # For birth=None/tree_exited, 08 still verifies the referenced physical
+        # birth and the complete unit inventory before 15 can retire its hold.
+        if birth is not None and proof['kind'] == 'never_spawned':
             raise ResourceError('FENCED', 'Child exit does not match its actual birth state')
         if birth is not None and proof['birth_digest'] != hashlib.sha256(document(birth, 8192)).hexdigest():
             raise ResourceError('FENCED', 'Child exit differs from original physical birth digest')

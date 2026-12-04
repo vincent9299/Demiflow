@@ -10,7 +10,9 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
                           input_refs, channels, buffers, effects, sinks, bounds,
                           source_cursor_memory=None, transfer_memory=None,
                           source_window_grants=0, work_satisfaction_bytes=0,
-                          work_satisfaction_memory=None):
+                          work_satisfaction_memory=None,
+                          completion_schema='demiflow.work_completion.v3',
+                          work_satisfactions_bytes=None, work_satisfactions_memory=None):
     """Bound all five W roles using source/transport owner-proved field widths.
 
     Returns encoded maxima for WorkChunk, PartitionWork, WorkCompletion and
@@ -23,7 +25,24 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
     work_satisfaction_bytes=0 proves that the new optional member is absent;
     callers that can stop work must supply its complete finite maximum. None
     means unknown and produces no proof. Actual samples are not maxima.
+    v4 callers must supply completion_schema and the complete required
+    work_satisfactions_bytes array ceiling (including an empty array); its
+    stable occurrence count comes from the original graph, not live samples.
     """
+    if completion_schema not in ('demiflow.work_completion.v3','demiflow.work_completion.v4'):
+        raise DataflowError('INVALID_CONTRACT','Unknown chunk completion proof version')
+    multi=completion_schema.endswith('.v4')
+    if multi:
+        if work_satisfaction_bytes:
+            raise DataflowError('INVALID_CONTRACT','New completion cannot prove a historical single fact')
+        if work_satisfactions_bytes is None:return None
+        if type(work_satisfactions_bytes) is not int or work_satisfactions_bytes<2:
+            raise DataflowError('INVALID_CONTRACT','The required satisfaction array needs its full proven width')
+        work_satisfaction_bytes=work_satisfactions_bytes
+        work_satisfaction_memory=work_satisfactions_memory
+    elif work_satisfactions_bytes is not None or work_satisfactions_memory is not None:
+        raise DataflowError('INVALID_CONTRACT','Historical completion cannot acquire a multi-Limit proof')
+    satisfaction_key='work_satisfactions' if multi else 'work_satisfaction'
     if type(policy) is not ChunkPolicy:
         raise DataflowError('INVALID_CONTRACT', 'Chunk metadata needs a typed candidate policy')
     if work_satisfaction_bytes is None:
@@ -69,7 +88,7 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
         output = dict(kind='chunk_output', root_ref=None, rows=maximum,
             encoded_bytes=maximum, domain_id='f' * 64, split_ordinal=maximum, chunk_ordinal=maximum)
         output_bytes = size(output) - 4 + material
-        completion = dict(schema='demiflow.work_completion.v3',
+        completion = dict(schema=completion_schema,
             run_id='r' * 128, action_id='a' * 128, attempt=maximum, fence='f' * 128,
             plan_id='f' * 64, plan_revision=maximum, stage_id='s' * 128,
             partition_id='p' * 128, work_id='f' * 64, participant_id='f' * 64,
@@ -85,8 +104,8 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
             + channels * (output_bytes - 4) + (buffers + effects + sinks) * (reference - 4)
             + usage['encoded_bytes'] - size([]) + reference - 4)
         if work_satisfaction_bytes:
-            completion['work_satisfaction'] = None
-            completion_bytes += size({'work_satisfaction': None}) - 5 + work_satisfaction_bytes
+            completion[satisfaction_key] = None
+            completion_bytes += size({satisfaction_key: None}) - 5 + work_satisfaction_bytes
         frontier = dict(schema='demiflow.chunk_frontier.v1', domain_id='f' * 64,
             next_split_ordinal=maximum, next_chunk_ordinal=maximum,
             source_cursors=[None] * len(policy.source_split_ids), ready_work=[], completed={},
@@ -104,7 +123,7 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
         # Satisfaction-bearing completion/frontier use v11, one byte wider.
         # Other completion/frontier use v9; WorkChunk/PartitionWork keep v6.
         def framed(name, count):
-            version = (11 if work_satisfaction_bytes else 9) if name in ('WorkCompletion', 'ChunkFrontier') else 6
+            version = (12 if multi else 11 if work_satisfaction_bytes else 9) if name in ('WorkCompletion', 'ChunkFrontier') else 6
             return size(dict(schema=f'demiflow.runtime_wire.v{version}', type=name, payload=None)) - 4 + count
         result = dict(work_chunk=framed('WorkChunk', chunk_bytes),
                       partition_work=framed('PartitionWork', work_bytes),
@@ -143,7 +162,7 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
                        + policy.max_pending_chunks * slot_memory)
     for name, amount in (('work_chunk', chunk_memory), ('partition_work', work_memory),
                          ('work_completion', completion_memory), ('chunk_frontier', frontier_memory)):
-        result[name + '_memory'] = mem(dict(schema='demiflow.runtime_wire.v11' if work_satisfaction_bytes and name in ('work_completion','chunk_frontier') else 'demiflow.runtime_wire.v6', type=name, payload=None)) - none + amount
+        result[name + '_memory'] = mem(dict(schema=('demiflow.runtime_wire.v12' if multi else 'demiflow.runtime_wire.v11') if work_satisfaction_bytes and name in ('work_completion','chunk_frontier') else 'demiflow.runtime_wire.v6', type=name, payload=None)) - none + amount
     result['resident_bytes'] = result['chunk_frontier_memory']
     return MappingProxyType(result)
 

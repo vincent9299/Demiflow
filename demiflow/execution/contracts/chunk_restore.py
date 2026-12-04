@@ -74,3 +74,38 @@ def decode_chunk_restore(raw, *, work, bounds):
     frontier = None if value['source_frontier'] is None else typed(value['source_frontier'], 'ChunkFrontier')
     _validate(contribution, frontier, work)
     return contribution, frontier
+
+
+def cut_contribution_roots(value, *, bounds):
+    """All typed v4/v5/v6/v7 contribution refs, with no business JSON root guessing."""
+    from .dataflow_codec import wire_artifact_roots, _project_payload, _frame_schema
+    from .bounded_values import copied, decoded
+    if type(value) is CutContribution:
+        payload=_project_payload(value,'CutContribution',bounds=bounds)
+        frame=dict(schema=_frame_schema('CutContribution',payload),type='CutContribution',payload=payload)
+    else:
+        frame=decoded(value,bounds=bounds) if type(value) is bytes else copied(value,bounds=bounds)
+    return wire_artifact_roots(frame,type_name='CutContribution',bounds=bounds)
+
+
+def chunk_work_restore_roots(value, *, bounds):
+    """Root the real chunk carrier, including its independently frozen source window."""
+    from .bounded_values import copied, decoded
+    from .dataflow_codec import wire_artifact_roots
+    from .dataflow import canonical_recovery_roots
+    value=decoded(value,bounds=bounds) if type(value) is bytes else copied(value,bounds=bounds)
+    if type(value) is not dict or set(value)!={'schema','contribution','source_frontier'} or value['schema']!=SCHEMA:
+        raise DataflowError('INVALID_CONTRACT','Unknown original chunk restore carrier')
+    contribution=decode_wire_document(value['contribution'],type_name='CutContribution',bounds=bounds)
+    if contribution.schema!='demiflow.dataflow_cut_contribution.v6':
+        raise DataflowError('INVALID_CONTRACT','Chunk restore requires the original v6 contribution')
+    if contribution.completion_ref is not None or contribution.local_boundary_ref is None or contribution.chunk is None and value['source_frontier'] is None:
+        raise DataflowError('FENCED','Restore carrier lacks its original active boundary or source window')
+    roots=list(cut_contribution_roots(value['contribution'],bounds=bounds))
+    if value['source_frontier'] is not None:
+        frontier=decode_wire_document(value['source_frontier'],type_name='ChunkFrontier',bounds=bounds)
+        if contribution.chunk is not None or tuple(cursor for cursor in frontier.source_cursors
+            if cursor.split_id in {c.split_id for c in contribution.sources})!=contribution.sources:
+            raise DataflowError('FENCED','Source frontier changed the original contribution cursor window')
+        roots.extend(wire_artifact_roots(value['source_frontier'],type_name='ChunkFrontier',bounds=bounds))
+    return canonical_recovery_roots(roots,())[0]

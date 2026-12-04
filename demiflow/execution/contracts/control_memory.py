@@ -206,13 +206,15 @@ def owned_control_memory(value, *, maximum, unique=False, retained_only=False):
     from .source_native import SourceNativeIdentity
     from .whole_finite_input import WholeFiniteSeal
     from .memory_retirement import MemoryRetirementFact
+    from .whole_registration import WholeInputRegistration
+    from .kernel_spill import KernelSpillScope
     from .worker_process import ChildProcessBirth, ChildExitProof, ProcessIORequirements
     from demiflow.secrets import Secret
     allowed = {entry[0] for entry in _WIRE_TYPES.values()} | {
         ResourceProfile, RequestBudgetDeclaration, ExternalContent, Secret,
         SourceWindowGrant, SourceWindowUsage,
         CompletionMemberLimit, CompletionFormatBound, SourceNativeIdentity,
-        WholeFiniteSeal, MemoryRetirementFact, ChildProcessBirth, ChildExitProof, ProcessIORequirements,
+        WholeFiniteSeal, MemoryRetirementFact, WholeInputRegistration, KernelSpillScope, ChildProcessBirth, ChildExitProof, ProcessIORequirements,
     }
     nodes = 0
     if type(unique) is not bool:

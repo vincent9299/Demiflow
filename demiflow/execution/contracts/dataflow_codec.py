@@ -55,7 +55,9 @@ from .request_shares import (QuotaGrant, ShareWait, RequestIdentity, RequestShar
     RequestResourceDeclaration, RequestPolicyDeclaration, RequestBindings)
 
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
-_WIRE_VERSIONS = {f"demiflow.runtime_wire.v{version}": version for version in range(3, 12)}
+from .dataflow import WORK_COMPLETION_SCHEMA_V4
+
+_WIRE_VERSIONS = {f"demiflow.runtime_wire.v{version}": version for version in range(3, 13)}
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _IDENT = re.compile(r"[A-Za-z0-9_.:\-]{1,128}\Z")
@@ -78,7 +80,7 @@ _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown
 _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknown", "unsent"})
 _EVENT_KINDS = frozenset({
     "ready", "progress", "cut", "effect", "artifact", "reserve", "read_action",
-    "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "work_started", "work_finished", "work_released", "work_satisfaction",
+    "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "work_started", "work_finished", "work_released", "work_satisfaction", "work_frontier",
 }) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS | CHILD_PROCESS_EVENTS
 from .checkpoint_kinds import CHECKPOINT_EVENTS
 _EVENT_KINDS |= CHECKPOINT_EVENTS
@@ -893,6 +895,20 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
             schema, extra = _V4_FIELDS[type_name]
             return (('schema', ('lit', schema)), *original[1:], *extra)
         return original
+    if type_name=='ArtifactCommand' and payload.get('kernel_scope') is not None:
+        return (*original,('kernel_scope',_JM))
+    if type_name=='PhysicalDataflow' and payload.get('schema')=='demiflow.physical_dataflow.v9':
+        base={k:v for k,v in payload.items() if k!='control_layout'}
+        base['schema']='demiflow.physical_dataflow.v8'
+        fields=_wire_fields(type_name,base,wire_schema=wire_schema)
+        return tuple((name,('lit',payload['schema']) if name=='schema' else spec) for name,spec in fields)+(('control_layout',_JM),)
+    if type_name=='WorkCompletion' and payload.get('schema')==WORK_COMPLETION_SCHEMA_V4:
+        base={k:v for k,v in payload.items() if k!='work_satisfactions'}
+        base['schema']=WORK_COMPLETION_SCHEMA_V3
+        if base.get('work_satisfaction') is not None:
+            raise _err('New completion cannot carry a historical single fact')
+        fields=_wire_fields(type_name,base,wire_schema=wire_schema)
+        return tuple((name,('lit',WORK_COMPLETION_SCHEMA_V4) if name=='schema' else spec) for name,spec in fields)+(('work_satisfactions',_J),)
     extension = {'PhysicalDataflow': 'physical_compositions', 'WorkerAssignment': 'physical_binding',
                  'WorkCompletion': 'work_satisfaction'}.get(type_name)
     if extension is not None and payload.get(extension) is not None:
@@ -948,7 +964,7 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
         domains = ((('source_domains', _STRS), ('online_reclamation_domains', _STRS))
                    if 'source_domains' in payload or 'online_reclamation_domains' in payload else ())
         shared = (('shared_memory', _B),) if 'shared_memory' in payload else ()
-        return (*original, *domains, *shared)
+        return (*original, *domains, *shared, *(((('browser_network', ('lit','isolated_http_v1')),)) if payload.get('browser_network') is not None else ()))
     if type_name == 'DomainProof' and any(key in payload for key in (
             'online_reclamation', 'reclamation_protocol', 'root_identity', 'capability_digest')):
         return (*original, ('online_reclamation', _B), ('reclamation_protocol', _OI),
@@ -985,10 +1001,10 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
                              (('capture_cohort', _STRS),) if payload['schema'] in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') else ()) + (
                              (('track_input_progress', _B),) if payload['schema'] in ('demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') else ()) + (
                              (('request_bindings', _dto('RequestBindings')),) if payload['schema'] == 'demiflow.dataflow_assignment.v10' else ())
-    if type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8'):
+    if type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8','demiflow.physical_dataflow.v9'):
         fields = (('schema', ('lit', payload['schema'])), *original[1:],
                   ('jobs', _dtos('FitJobStage')), ('value_edges', _dtos('ValueEdge')),
-                  ('chunk_policies', ('dtomap', 'ChunkPolicy') if payload['schema'] in ('demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8') else _JM))
+                  ('chunk_policies', ('dtomap', 'ChunkPolicy') if payload['schema'] in ('demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8','demiflow.physical_dataflow.v9') else _JM))
         return fields + ((('checkpoint_storage_bytes', _oi(1, maximum=CONTROL_INT_MAX)),) if payload['schema'] == 'demiflow.physical_dataflow.v8' else ()) + ((('checkpoint_storage_bytes', _i(1, maximum=CONTROL_INT_MAX)),) if payload['schema'] in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7') else ())
     if type_name == 'ReadyWork' and 'work' in payload:
         if payload['work'] is None:
@@ -1094,17 +1110,39 @@ def _check_runtime_value_budget(payload, type_name, bounds):
         decode_checkpoint_input_boundary(payload['payload']['input_boundary'], bounds=bounds)
     if type_name == 'WorkerEvent' and payload.get('kind') == 'work_satisfaction':
         from .work_satisfaction import freeze_work_satisfaction
-        freeze_work_satisfaction(payload['payload'],bounds=bounds)
+        from .work_satisfaction import validate_work_satisfaction_report
+        validate_work_satisfaction_report(payload['payload'],work_id=payload['work_id'],assignment_epoch=payload['assignment_epoch'],plan_revision=payload['plan_revision'],bounds=bounds)
+    if type_name=='WorkerEvent' and payload.get('kind')=='work_frontier':
+        from .work_satisfaction import validate_work_frontier_payload
+        validate_work_frontier_payload(payload['payload'],work_id=payload['work_id'],bounds=bounds)
     for completion in _source_window_completions(type_name, payload):
+        if completion.get('schema')==WORK_COMPLETION_SCHEMA_V4:
+            from .work_satisfaction import validate_work_completion_satisfactions
+            validate_work_completion_satisfactions(completion,completion['work_satisfactions'],bounds=bounds)
         if completion.get('work_satisfaction') is not None:
             from .work_satisfaction import freeze_work_satisfaction
             freeze_work_satisfaction(completion['work_satisfaction'],bounds=bounds)
-        if completion.get('schema') == WORK_COMPLETION_SCHEMA_V3:
+        if completion.get('schema') in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4):
             if len(completion['source_window_usage']) > bounds.max_pending_events:
                 raise _budget_err('Source usage exceeds original pending-event bound')
 
 
 def _frame_schema(type_name, payload):
+    if (type_name=='ArtifactCommand' and payload.get('kernel_scope') is not None
+            or type_name=='WorkerEvent' and payload.get('kind')=='artifact'
+            and (payload.get('payload') or {}).get('kernel_scope') is not None):
+        return 'demiflow.runtime_wire.v12'
+    if (type_name=='WorkerAssignment' and (payload.get('restore_index') or {}).get('schema')=='demiflow.participant_restore_binding.v2'
+            or type_name=='DrainedDomainOutput' and (payload.get('terminal_prefix') or {}).get('schema')=='demiflow.terminal_prefix.v2'
+            or type_name=='RecoveryImage' and any((v.get('terminal_prefix') or {}).get('schema')=='demiflow.terminal_prefix.v2' for v in payload.get('drained_outputs',()))):
+        return 'demiflow.runtime_wire.v12'
+    if (type_name=='PhysicalDataflow' and payload.get('schema')=='demiflow.physical_dataflow.v9'
+            or type_name=='HostDescriptor' and payload.get('browser_network') is not None
+            or type_name=='WorkerEvent' and (payload.get('kind')=='work_frontier'
+                or payload.get('kind')=='work_satisfaction' and payload.get('payload',{}).get('schema')=='demiflow.work_satisfaction_report.v2')
+            or any(v.get('schema')==WORK_COMPLETION_SCHEMA_V4 for v in _source_window_completions(type_name,payload))):
+        return 'demiflow.runtime_wire.v12'
+
     if (type_name == 'WorkerEvent' and payload.get('kind') == 'work_satisfaction'
             or type_name == 'PhysicalDataflow' and payload.get('physical_compositions') is not None
             or type_name == 'WorkerAssignment' and payload.get('physical_binding') is not None
@@ -1144,7 +1182,7 @@ def _frame_schema(type_name, payload):
             or type_name == 'ExchangeSpec' and 'distribution' in payload
             or type_name == 'WorkerAssignment' and any('output_distributions' in stage for stage in payload['stages'])):
         return 'demiflow.runtime_wire.v6'
-    if (type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8')
+    if (type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8','demiflow.physical_dataflow.v9')
             or type_name == 'HostDescriptor' and any(key in payload for key in (
                 'source_domains', 'online_reclamation_domains', 'shared_memory'))
             or type_name == 'ExchangeSpec' and 'chunk_domain_id' in payload
@@ -1394,6 +1432,9 @@ def _cross_sourcepoll(p):
 def _cross_workerevent(p):
     from .dataflow import _validate_worker_event_binding
     _validate_worker_event_binding(p['schema'], p['kind'], p['payload'])
+    if p['kind']=='work_frontier':
+        from .work_satisfaction import validate_work_frontier_payload
+        validate_work_frontier_payload(p['payload'],work_id=p.get('work_id'))
     if p['kind'] == 'work_satisfaction':
         from .work_satisfaction import validate_work_satisfaction_report
         validate_work_satisfaction_report(p['payload'],work_id=p.get('work_id'),
@@ -1493,6 +1534,12 @@ def _cross_controlreply(p):
 
 def _cross_artifactcommand(p):
     kind = p['kind']
+    if p.get('kernel_scope') is not None:
+        from .kernel_spill import freeze_kernel_spill_scope
+        from .bounded_values import limits
+        if kind not in {'begin_staging','prepare_staging','grow_staging','settle_staging','release_staging'}:
+            raise _err('Kernel spill attribution is limited to original staging commands')
+        freeze_kernel_spill_scope(p['kernel_scope'],bounds=limits())
     if p.get('transfer_operation_id') is not None and kind != 'retire_scope':
         raise _err('Artifact transfer is limited to producer retirement')
     if (p.get('checkpoint_id') is None) != (p.get('checkpoint_capture_id') is None):
@@ -1601,6 +1648,9 @@ def _cross_graph(p):
 
 
 def _cross_physical(p):
+    if p.get('schema')=='demiflow.physical_dataflow.v9':
+        from .control_layout import freeze_control_layout
+        freeze_control_layout(p['control_layout'],bounds=_construct_payload(p['bounds'],'Bounds'))
     if p.get('physical_compositions') is not None:
         from types import SimpleNamespace
         from .physical_composition import freeze_physical_compositions
@@ -1612,14 +1662,14 @@ def _cross_physical(p):
             and bool(jobs) != (schema == 'demiflow.physical_dataflow.v4')):
         raise _err('Value ports require their original physical training format')
     policies = p.get('chunk_policies', {})
-    if policies and schema not in ('demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8'):
+    if policies and schema not in ('demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8','demiflow.physical_dataflow.v9'):
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk policies require the D14 execution chain')
     storage = p.get('checkpoint_storage_bytes')
-    if schema in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7') or schema == 'demiflow.physical_dataflow.v8' and storage is not None:
+    if schema in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7') or schema in ('demiflow.physical_dataflow.v8','demiflow.physical_dataflow.v9') and storage is not None:
         _check_int(storage, 'Physical checkpoint storage', 1, p['bounds']['max_spill_bytes'])
     elif storage is not None:
         raise _err('Checkpoint storage proof requires its explicit physical schema')
-    if schema == 'demiflow.physical_dataflow.v8' and (
+    if schema in ('demiflow.physical_dataflow.v8','demiflow.physical_dataflow.v9') and (
             any(stage.get('output_distributions') is None for stage in p['stages'])
             or any(edge.get('distribution') is None for edge in p['exchanges'])):
         raise _err('Current physical plans require explicit resource and distribution proofs')
@@ -1688,19 +1738,22 @@ def _payload_participant(work):
 
 
 def _cross_workcompletion(p):
+    if p['schema']==WORK_COMPLETION_SCHEMA_V4:
+        from .work_satisfaction import validate_work_completion_satisfactions
+        validate_work_completion_satisfactions(p,p['work_satisfactions'])
     if p.get('work_satisfaction') is not None:
         from .work_satisfaction import validate_work_completion_satisfaction
         validate_work_completion_satisfaction(p,p['work_satisfaction'])
     if p.get('terminal_stop_digest') is not None and (
-            p['schema'] != WORK_COMPLETION_SCHEMA_V3 or p['completion_reason'] != 'terminal_satisfied'):
+            p['schema'] not in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4) or p['completion_reason'] != 'terminal_satisfied'):
         raise _err('Terminal stop proof requires its current completion and original reason')
     chunk = p.get('chunk')
     from .local_boundary import COMPLETED_SOURCE_BOUNDARY_MEDIA
-    source_boundary = (p['schema'] == WORK_COMPLETION_SCHEMA_V3
+    source_boundary = (p['schema'] in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4)
                        and p.get('boundary_ref') is not None
                        and p['boundary_ref']['media_type'] == COMPLETED_SOURCE_BOUNDARY_MEDIA)
     whole_boundary = (p['schema'] == WORK_COMPLETION_SCHEMA_V2
-                      or p['schema'] == WORK_COMPLETION_SCHEMA_V3 and chunk is None and not source_boundary)
+                      or p['schema'] in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4) and chunk is None and not source_boundary)
     if whole_boundary:
         from .local_boundary import COMPLETED_BOUNDARY_MEDIA
         if chunk is not None or p['boundary_ref']['media_type'] != COMPLETED_BOUNDARY_MEDIA:
@@ -2585,10 +2638,12 @@ class _Projection:
                 raise _err('native row views require an explicit buffer layout or record document')
         # Only field-selection facts are read. Never copy an unbounded __dict__.
         shape = vars(value)
-        if ((type_name == 'PhysicalDataflow' and value.physical_compositions is not None)
+        if ((type_name == 'PhysicalDataflow' and (value.physical_compositions is not None or value.control_layout is not None))
                 or (type_name == 'WorkerAssignment' and value.physical_binding is not None)
-                or (type_name == 'WorkCompletion' and value.work_satisfaction is not None)
-                or (type_name == 'WorkerEvent' and value.kind == 'work_satisfaction')):
+                or (type_name == 'WorkCompletion' and (value.work_satisfaction is not None or value.work_satisfactions is not None))
+                or (type_name == 'ArtifactCommand' and value.kernel_scope is not None)
+                or (type_name == 'WorkerEvent' and (value.kind in ('work_satisfaction','work_frontier')
+                    or value.kind=='artifact' and (value.payload or {}).get('kernel_scope') is not None))):
             self.requires_peak_admission = True
         if type_name == 'ExchangeSpec':
             shape = {'distribution': value.distribution}
@@ -2599,6 +2654,7 @@ class _Projection:
                      if value.source_domains or value.online_reclamation_domains}
             if value.shared_memory:
                 shape['shared_memory'] = True
+            if value.browser_network is not None:shape['browser_network']=value.browser_network
         if type_name == 'DomainProof' and not value.online_reclamation:
             shape = {}
         fields = _wire_fields(type_name, shape, wire_schema=wire_schema)
@@ -3088,7 +3144,7 @@ def wire_artifact_roots(frame: dict, *, type_name: str, bounds: Bounds) -> tuple
     owner separately authenticates reachability, physical versions and holds.
     """
     _check_bounds(bounds)
-    if type_name not in ('DataflowGraph', 'PhysicalDataflow', 'WorkerAssignment'):
+    if type_name not in ('DataflowGraph', 'PhysicalDataflow', 'WorkerAssignment','CutContribution','WorkCompletion','PartitionWork','ChunkFrontier'):
         raise _err('Unsupported artifact root wire carrier')
     if type(frame) is not dict:
         raise _err('Artifact root projection requires the original closed wire frame')
@@ -3115,6 +3171,23 @@ def wire_artifact_roots(frame: dict, *, type_name: str, bounds: Bounds) -> tuple
             raise _err('Artifact root projection contains conflicting original identities')
 
     def visit(value, name):
+        if name == 'WorkCompletion':
+            from .work_satisfaction import work_satisfaction_roots
+            for facts in ((value['work_satisfaction'],) if value.get('work_satisfaction') is not None else value.get('work_satisfactions',())):
+                for ref in work_satisfaction_roots(facts,bounds=bounds):
+                    record(artifact_reference_fields(ref))
+        if name in ('WorkCompletion','CutContribution'):
+            for channel in value.get('channels',{}).values():
+                if name=='CutContribution':
+                    _validate_payload(channel,'ArtifactRef');record(channel)
+                elif channel['kind']=='whole_frontier':
+                    record(channel['state_ref'])
+                else:
+                    root=channel['root_ref']
+                    if root['type']=='ArtifactRef':record(root['payload'])
+                    else:raise _err('Persistent completion cannot root a live transport locator')
+        if name == 'WorkerAssignment' and value.get('restore_index') is not None:
+            record(value['restore_index']['index_ref']);record(value['restore_index']['image_ref'])
         if name == 'WorkerAssignment' and value.get('physical_binding') is not None:
             record(value['physical_binding']['grant_ref'])
         if name == 'ArtifactRef':
@@ -3193,8 +3266,10 @@ def _identity_project(value):
             and not (isinstance(value, (PhysicalDataflow, WorkerAssignment)) and field.name == 'native_call_schema'
                      and value.native_call_schema is None)
             and not (isinstance(value, (PhysicalDataflow, WorkerAssignment, WorkCompletion))
-                     and field.name in {'physical_compositions','physical_binding','work_satisfaction'}
+                     and field.name in {'physical_compositions','physical_binding','work_satisfaction','work_satisfactions','control_layout'}
                      and getattr(value,field.name) is None)
+            and not (isinstance(value, ArtifactCommand) and field.name=='kernel_scope' and value.kernel_scope is None)
+            and not (isinstance(value, HostDescriptor) and field.name=='browser_network' and value.browser_network is None)
             and not (isinstance(value, WorkerAssignment) and field.name == "native_limits"
                      and value.native_limits is None)
             and not (isinstance(value, WorkerAssignment) and field.name in {'exchange_shared_min_bytes', 'chunk_policies'}
@@ -3208,9 +3283,9 @@ def _identity_project(value):
             and not (isinstance(value, (WorkerAssignment, RecoveryImage)) and field.name == "model_bindings"
                      and value.model_bindings is None)
             and not (isinstance(value, (PhysicalDataflow, DataflowGraph)) and field.name in {"jobs", "value_edges"}
-                     and not value.jobs and value.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8'))
+                     and not value.jobs and value.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8','demiflow.physical_dataflow.v9'))
             and not (isinstance(value, PhysicalDataflow) and field.name == 'chunk_policies'
-                     and value.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8'))
+                     and value.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8','demiflow.physical_dataflow.v9'))
             and not (isinstance(value, PhysicalDataflow) and field.name == 'checkpoint_storage_bytes'
                      and value.checkpoint_storage_bytes is None)
             and not (isinstance(value, ResidencyPlan) and field.name in {'execution_progress', 'execution_group_progress'}
@@ -3276,7 +3351,7 @@ def compute_physical_digest(physical: PhysicalDataflow) -> str:
         for field in dataclasses.fields(physical)
         if field.name != "plan_id" and (physical.jobs or field.name not in {"jobs", "value_edges"})
         and not (field.name == 'checkpoint_storage_bytes' and physical.checkpoint_storage_bytes is None)
-        and not (field.name in {'native_call_schema','physical_compositions'} and getattr(physical,field.name) is None)
+        and not (field.name in {'native_call_schema','physical_compositions','control_layout'} and getattr(physical,field.name) is None)
     }
     return _canonical_sha(["dataflow-physical-v4" if physical.jobs else "dataflow-physical-v3", projection])
 
@@ -3511,11 +3586,13 @@ def _artifact_command_fields(payload, *, work_wire):
     allowed = required | {"ref", "size_bytes"}
     if work_wire:
         required = allowed = allowed | _ARTIFACT_SCOPE_FIELDS
+        allowed = allowed | {'kernel_scope'}
     if type(payload) is not dict or not required <= payload.keys() <= allowed:
         raise _err("Artifact command fields are not closed for this work wire")
     fields = dict(operation_id=payload['operation_id'], kind=payload['kind'],
                   ref=payload.get('ref'), owner=payload['owner'], size_bytes=payload.get('size_bytes', 0),
                   **{name: payload.get(name) for name in _ARTIFACT_SCOPE_FIELDS})
+    if payload.get('kernel_scope') is not None:fields['kernel_scope']=payload['kernel_scope']
     _validate_payload(fields, 'ArtifactCommand')
     return fields
 

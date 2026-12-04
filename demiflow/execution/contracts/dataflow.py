@@ -51,6 +51,9 @@ from .execution_shares import (
 TERMINAL_WORKSPACE = 'demiflow.terminal_workspace.v1'
 
 if TYPE_CHECKING:
+    from .whole_registration import WholeInputRegistration
+    from .kernel_spill import KernelSpillScope
+    from .buffer_layout import NativeHoldingSnapshot
     from demiflow.data.datasink import Datasink
     from demiflow.data.datasource import Datasource, ReadTask
     from demiflow.data.plan import CallableSpec, LogicalPlan
@@ -95,7 +98,7 @@ JOURNAL_EVENT_KINDS = frozenset({
     "restrict_recovery", "native_request",
 }) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS | CHILD_PROCESS_EVENTS
 _EVENT_KINDS = JOURNAL_EVENT_KINDS | frozenset({
-    "ready", "work_started", "work_finished", "work_released", "work_satisfaction", "progress", "cut", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure",
+    "ready", "work_started", "work_finished", "work_released", "work_satisfaction", "work_frontier", "progress", "cut", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure",
 })
 from .checkpoint_kinds import CHECKPOINT_EVENTS
 _EVENT_KINDS |= CHECKPOINT_EVENTS
@@ -640,7 +643,7 @@ def _value_ports(owner, job_type, schema_name):
             raise _err(name + " has incorrect member type")
         object.__setattr__(owner, name, tuple(value))
     expected_schema = schema_name + (".v4" if owner.jobs else ".v3")
-    current_physical = schema_name == 'demiflow.physical_dataflow' and owner.schema in (schema_name + '.v5', schema_name + '.v6', schema_name + '.v7', schema_name + '.v8')
+    current_physical = schema_name == 'demiflow.physical_dataflow' and owner.schema in (schema_name + '.v5', schema_name + '.v6', schema_name + '.v7', schema_name + '.v8', schema_name + '.v9')
     if (owner.schema != expected_schema and not current_physical) or bool(owner.jobs) != bool(owner.value_edges):
         raise _err("value ports require a training graph and its original format")
 
@@ -1150,7 +1153,7 @@ class FiniteScope:
 
 @dataclass(frozen=True)
 class PhysicalDataflow:
-    schema: Literal["demiflow.physical_dataflow.v3", "demiflow.physical_dataflow.v4", "demiflow.physical_dataflow.v5", "demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v7", "demiflow.physical_dataflow.v8"]
+    schema: Literal["demiflow.physical_dataflow.v3", "demiflow.physical_dataflow.v4", "demiflow.physical_dataflow.v5", "demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v7", "demiflow.physical_dataflow.v8", "demiflow.physical_dataflow.v9"]
     dag_id: str
     plan_id: str
     plan_revision: int
@@ -1172,8 +1175,14 @@ class PhysicalDataflow:
     checkpoint_storage_bytes: int | None = None
     native_call_schema: str | None = None
     physical_compositions: Mapping[str, Json] | None = None
+    control_layout: Mapping[str, Json] | None = None
 
     def __post_init__(self):
+        if self.schema=='demiflow.physical_dataflow.v9':
+            from .control_layout import freeze_control_layout
+            object.__setattr__(self,'control_layout',freeze_control_layout(self.control_layout,bounds=self.bounds))
+        elif self.control_layout is not None:
+            raise _err('New control layout requires physical format v9')
         from .dataflow_kinds import validate_native_call_schema
         validate_native_call_schema(self.native_call_schema)
         if self.native_call_schema is not None and self.schema in ('demiflow.physical_dataflow.v3', 'demiflow.physical_dataflow.v4'):
@@ -1181,7 +1190,7 @@ class PhysicalDataflow:
         _value_ports(self, FitJobStage, "demiflow.physical_dataflow")
         if not isinstance(self.chunk_policies, _RuntimeMapping):
             raise _err('PhysicalDataflow.chunk_policies must be a mapping')
-        if self.chunk_policies and self.schema not in ('demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8'):
+        if self.chunk_policies and self.schema not in ('demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8','demiflow.physical_dataflow.v9'):
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk policies require the D14 execution chain')
         for key, policy in self.chunk_policies.items():
             if not isinstance(policy, ChunkPolicy) or key != policy.domain_id:
@@ -1195,7 +1204,7 @@ class PhysicalDataflow:
         if not isinstance(self.residency, ResidencyPlan):
             raise _err("PhysicalDataflow.residency must be a ResidencyPlan")
         if ((self.residency.execution_progress or self.residency.execution_group_progress)
-                and self.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8')):
+                and self.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8','demiflow.physical_dataflow.v9')):
             raise _err('Execution progress requires the current physical schema')
         object.__setattr__(self, "scopes", _tuple(self.scopes, "PhysicalDataflow.scopes", lambda v, l: _is_scope(v, l)))
         object.__setattr__(self, "sources", _tuple(self.sources, "PhysicalDataflow.sources", lambda v, l: _is_snapshot(v, l)))
@@ -1205,12 +1214,12 @@ class PhysicalDataflow:
         if not isinstance(self.bounds, Bounds):
             raise _err("PhysicalDataflow.bounds must be a Bounds")
         if self.schema in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7') or (
-                self.schema == 'demiflow.physical_dataflow.v8' and self.checkpoint_storage_bytes is not None):
+                self.schema in ('demiflow.physical_dataflow.v8','demiflow.physical_dataflow.v9') and self.checkpoint_storage_bytes is not None):
             _int(self.checkpoint_storage_bytes, 'PhysicalDataflow.checkpoint_storage_bytes',
                  minimum=1, maximum=self.bounds.max_spill_bytes)
         elif self.checkpoint_storage_bytes is not None:
             raise _err('Checkpoint storage proof requires its explicit physical schema')
-        if self.schema == 'demiflow.physical_dataflow.v8' and (
+        if self.schema in ('demiflow.physical_dataflow.v8','demiflow.physical_dataflow.v9') and (
                 any(stage.output_distributions is None for stage in self.stages)
                 or any(exchange.distribution is None for exchange in self.exchanges)):
             raise _err('Current physical plans require explicit stage resource and distribution proofs')
@@ -1465,6 +1474,7 @@ WORK_CHUNK_MEDIA = "application/x-demiflow-work-chunk-v1"
 WORK_COMPLETION_MEDIA = "application/x-demiflow-work-completion-v1"
 WORK_COMPLETION_SCHEMA_V2 = 'demiflow.work_completion.v2'
 WORK_COMPLETION_SCHEMA_V3 = 'demiflow.work_completion.v3'
+WORK_COMPLETION_SCHEMA_V4 = 'demiflow.work_completion.v4'
 CUT_CONTRIBUTION_SCHEMA_V7 = 'demiflow.dataflow_cut_contribution.v7'
 RECOVERY_IMAGE_SCHEMA_V7 = 'demiflow.dataflow_recovery_image.v7'
 
@@ -1472,7 +1482,7 @@ RECOVERY_IMAGE_SCHEMA_V7 = 'demiflow.dataflow_recovery_image.v7'
 @dataclass(frozen=True)
 class WorkCompletion:
     """A finished logical work and its held evidence, never a commit receipt."""
-    schema: Literal["demiflow.work_completion.v1", "demiflow.work_completion.v2", "demiflow.work_completion.v3"]
+    schema: Literal["demiflow.work_completion.v1", "demiflow.work_completion.v2", "demiflow.work_completion.v3", "demiflow.work_completion.v4"]
     run_id: str
     action_id: str
     attempt: int
@@ -1498,29 +1508,37 @@ class WorkCompletion:
     source_window_usage: tuple | None = None
     terminal_stop_digest: str | None = None
     work_satisfaction: Mapping[str, Json] | None = None
+    work_satisfactions: tuple | None = None
 
     def __post_init__(self):
-        if self.schema not in ("demiflow.work_completion.v1", WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3) or (self.chunk is not None and type(self.chunk) is not WorkChunk):
+        if self.schema not in ("demiflow.work_completion.v1", WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3, WORK_COMPLETION_SCHEMA_V4) or (self.chunk is not None and type(self.chunk) is not WorkChunk):
             raise _err("WorkCompletion requires a supported schema and typed chunk")
-        if self.schema == WORK_COMPLETION_SCHEMA_V3:
+        if self.schema in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4):
             from .execution_shares import freeze_source_window_usage
             object.__setattr__(self, 'source_window_usage', freeze_source_window_usage(self.source_window_usage))
         elif self.source_window_usage is not None:
             raise _err('Historical completion cannot infer source window usage')
         if self.terminal_stop_digest is not None:
             _sha256(self.terminal_stop_digest, 'WorkCompletion.terminal_stop_digest')
-            if self.schema != WORK_COMPLETION_SCHEMA_V3 or self.completion_reason != 'terminal_satisfied':
+            if self.schema not in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4) or self.completion_reason != 'terminal_satisfied':
                 raise _err('Terminal stop proof requires its current completion and original reason')
+        if self.schema==WORK_COMPLETION_SCHEMA_V4:
+            if self.work_satisfaction is not None:
+                raise _err('New completion cannot carry the historical single fact')
+            from .work_satisfaction import validate_work_completion_satisfactions
+            object.__setattr__(self,'work_satisfactions',validate_work_completion_satisfactions(self,self.work_satisfactions))
+        elif self.work_satisfactions is not None:
+            raise _err('Historical completion cannot acquire a satisfaction set')
         if self.work_satisfaction is not None:
             from .work_satisfaction import validate_work_completion_satisfaction
             object.__setattr__(self, 'work_satisfaction',
                 validate_work_completion_satisfaction(self, self.work_satisfaction))
         from .local_boundary import COMPLETED_SOURCE_BOUNDARY_MEDIA
-        source_boundary = (self.schema == WORK_COMPLETION_SCHEMA_V3
+        source_boundary = (self.schema in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4)
                            and type(self.boundary_ref) is ArtifactRef
                            and self.boundary_ref.media_type == COMPLETED_SOURCE_BOUNDARY_MEDIA)
         whole_boundary = (self.schema == WORK_COMPLETION_SCHEMA_V2
-                          or self.schema == WORK_COMPLETION_SCHEMA_V3 and self.chunk is None
+                          or self.schema in (WORK_COMPLETION_SCHEMA_V3,WORK_COMPLETION_SCHEMA_V4) and self.chunk is None
                           and not source_boundary)
         if whole_boundary:
             from .local_boundary import COMPLETED_BOUNDARY_MEDIA
@@ -2251,7 +2269,7 @@ def _validate_worker_event_binding(schema, kind, payload):
 @dataclass(frozen=True)
 class WorkerEvent:
     schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5", "demiflow.dataflow_event.v6", "demiflow.dataflow_event.v7", "demiflow.dataflow_event.v8"]
-    kind: Literal["ready", "work_started", "work_finished", "work_released", "work_satisfaction", "chunk_ready", "progress", "cut", "effect", "artifact", "reserve", "read_action", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
+    kind: Literal["ready", "work_started", "work_finished", "work_released", "work_satisfaction", "work_frontier", "chunk_ready", "progress", "cut", "effect", "artifact", "reserve", "read_action", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
     operation_id: str
     run_id: str
     attempt: int
@@ -2304,6 +2322,9 @@ class WorkerEvent:
             validate_event_transport(self.kind, self.payload, work_id=self.work_id,
                                      assignment_epoch=self.assignment_epoch)
         _validate_worker_event_binding(self.schema, self.kind, self.payload)
+        if self.kind == 'work_frontier':
+            from .work_satisfaction import validate_work_frontier_payload
+            validate_work_frontier_payload(self.payload,work_id=self.work_id)
         if self.kind == 'work_satisfaction':
             from .work_satisfaction import validate_work_satisfaction_report
             validate_work_satisfaction_report(self.payload,work_id=self.work_id,
@@ -2458,8 +2479,11 @@ class HostDescriptor:
     source_domains: tuple[str, ...] = ()
     online_reclamation_domains: tuple[str, ...] = ()
     shared_memory: bool = False
+    browser_network: str | None = None
 
     def __post_init__(self):
+        if self.browser_network not in (None,'isolated_http_v1'):
+            raise _err('Unknown browser host capability')
         _bool(self.shared_memory, "HostDescriptor.shared_memory")
         _ident(self.host_id, "HostDescriptor.host_id")
         _enum(self.provider, "HostDescriptor.provider", WORKER_PROVIDERS)
@@ -3015,6 +3039,7 @@ class ArtifactCommand:
     transfer_operation_id: str | None = None
     checkpoint_id: str | None = None
     checkpoint_capture_id: str | None = None
+    kernel_scope: Mapping[str, Json] | None = None
 
     def __post_init__(self):
         _sha256(self.operation_id, "ArtifactCommand.operation_id")
@@ -3035,6 +3060,12 @@ class ArtifactCommand:
             _sha256(self.checkpoint_capture_id, "ArtifactCommand.checkpoint_capture_id")
             if self.kind not in {"begin_staging", "prepare_staging", "grow_staging", "settle_staging", "release_staging"}:
                 raise _err("Artifact checkpoints are limited to registered staging commands")
+        if self.kernel_scope is not None:
+            from .kernel_spill import freeze_kernel_spill_scope
+            from .bounded_values import limits
+            if self.kind not in {"begin_staging", "prepare_staging", "grow_staging", "settle_staging", "release_staging"}:
+                raise _err("Kernel spill attribution is limited to original staging commands")
+            object.__setattr__(self, "kernel_scope", freeze_kernel_spill_scope(self.kernel_scope,bounds=limits()))
         if self.scope_proposal is not None:
             proposal = _json_map(thaw_json(self.scope_proposal), "ArtifactCommand.scope_proposal")
             if (self.kind != "begin_staging" or self.allocation_scope_id is None
@@ -3593,8 +3624,19 @@ class ArtifactStore(Protocol):
     def file_window(self, *, maximum: int) -> ArtifactFileWindow:
         """Read original file costs/free slots under the caller's finite bound."""
         ...
-    def scratch(self, *, max_bytes: int, max_io_bytes: int) -> Any: ...
-    def put(self, chunks: Iterator[bytes], *, max_bytes: int, media_type: str) -> ArtifactRef: ...
+    def for_kernel_spill(self, scope: KernelSpillScope | Mapping, *, bounds: Bounds) -> ArtifactStore:
+        """Borrow the same store under original sealed attribution; create no quota."""
+        ...
+    def spill_usage(self, *, bounds: Bounds, deadline: float) -> Mapping[str, int]:
+        """Query original deduplicated charges and overlapping holding categories."""
+        ...
+    def scratch(self, *, max_bytes: int, max_io_bytes: int, operation_id: str | None = None) -> Any:
+        """Use one original reservation; kernel views require a stable operation_id."""
+        ...
+    def put(self, chunks: Iterator[bytes], *, max_bytes: int, media_type: str,
+            operation_id: str | None = None) -> ArtifactRef:
+        """Persist with the same original operation on unknown-effect retries."""
+        ...
     def read(self, ref: ArtifactRef, *, max_bytes: int, chunk_bytes: int | None = None) -> Iterator[bytes]: ...
     def read_into(self, ref: ArtifactRef, destination: bytearray) -> None: ...
     def inspect(self, ref: ArtifactRef) -> bool: ...
@@ -3609,8 +3651,8 @@ class SourceReader(Protocol):
         """Borrow original unacknowledged batch/probe slice; never a consumption ACK."""
         ...
     @property
-    def native_holdings(self) -> tuple:
-        """Original BufferHoldingFacts for all live native parents, including remainders."""
+    def native_holdings(self) -> NativeHoldingSnapshot:
+        """Original revision and pinned parent/layout facts, including remainders."""
         ...
     @property
     def hydration_bytes(self) -> int:
@@ -3726,18 +3768,21 @@ class HostEndpoint(Protocol):
         """Start the admitted instance shell within the same remaining deadline."""
         ...
     def assign_work(self, work: PartitionWork, *, assignment_epoch: int,
-                    restore_ref: ArtifactRef | None = None) -> None:
-        """Send one exact logical dispatch; only work_started proves admission."""
+                    restore_ref: ArtifactRef | None = None, whole_inputs: WholeInputRegistration | Mapping | None = None) -> None:
+        """Send original pending WholeInputRegistration with one exact dispatch; only work_started proves admission."""
         ...
     def poll(self, *, max_events: int, deadline_ms: int) -> tuple[WorkerEvent, ...]: ...
     def request_cut(self, request: CutRequest) -> None: ...
     def request_capture(self, command: Mapping[str, Json]) -> None: ...
-    def adopt_checkpoint_gap(self, command: Mapping[str, Json], *, deadline_ms: int) -> None:
+    def adopt_checkpoint_gap(self, command: Mapping[str, Json], *, deadline_ms: int) -> WorkerEvent:
         """Wait for the original business handle's actual gap-adopted ACK.
 
         An unknown response retains the original capture and first deadline;
         enqueue/flush alone does not acknowledge adoption.
         """
+        ...
+    def request_work_frontier(self, work_id: str, assignment_epoch: int, request_id: str) -> None:
+        """Request the same common boundary on retry; its actual event arrives via poll."""
         ...
     def send_checkpoint_frontier(self, command: Mapping[str, Json]) -> None: ...
     def acknowledge_checkpoint_release(self, event: WorkerEvent) -> None: ...

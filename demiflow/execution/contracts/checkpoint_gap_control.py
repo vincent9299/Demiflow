@@ -215,3 +215,38 @@ def decode_checkpoint_saver_set(value, *, bounds):
     if keys != sorted(set(keys)) or len(keys) > bounds.max_pending_events:
         raise DataflowError('INVALID_CONTRACT', 'Saver set exceeds its original canonical member bound')
     return _freeze(value)
+
+
+def freeze_gap_coverage(value, *, bounds):
+    """11's passive material/registration query, using original range grammar.
+
+    available is not saved or adopted. 13 independently authenticates required,
+    saver results and actual adopted WorkerEvents before confirming its cut.
+    """
+    from .bounded_values import copied
+    from .local_boundary import _fields,_digest,_stream,_coverage,_Budget,_freeze
+    from .dataflow_errors import DataflowError
+    value=copied(value,bounds=bounds)
+    _fields(value,{'capture_id','stream','required','available','registered','uncovered','deliveries'})
+    _digest(value['capture_id']);stream=_stream(value['stream']);budget=_Budget(bounds)
+    def coverage(v):
+        actual=_coverage(v,budget)
+        if actual!=v or not (v['kind']==stream['kind'] or stream['kind']=='edge' and v['kind']=='finite'):
+            raise DataflowError('FENCED','Gap query changed its canonical original stream ranges')
+    for key in ('required','available','registered','uncovered'):coverage(value[key])
+    from .local_boundary import _contains, _intersects, _union_coverages
+    required,available,registered,uncovered=(value[k] for k in
+        ('required','available','registered','uncovered'))
+    if (not _contains(required,available) or not _contains(available,registered)
+            or _intersects(available,uncovered)
+            or _union_coverages([available,uncovered],required['kind'])!=required):
+        raise DataflowError('FENCED','Gap query changed required minus available or registered coverage')
+    seen=set()
+    for item in budget.items(value['deliveries']):
+        _fields(item,{'delivery_id','coverage'});_digest(item['delivery_id']);coverage(item['coverage'])
+        if (item['delivery_id'] in seen or not _contains(available,item['coverage'])
+                or item['coverage']['kind']=='edge' and any(
+                    block['delivery_id']!=item['delivery_id'] for block in item['coverage']['blocks'])):
+            raise DataflowError('FENCED','Gap query changed its original delivery coverage')
+        seen.add(item['delivery_id'])
+    return _freeze(value)

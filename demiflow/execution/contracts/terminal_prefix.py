@@ -16,6 +16,8 @@ def _id(value):
 SATISFACTION_SCHEMA = 'demiflow.terminal_satisfaction.v1'
 CONSUMPTION_SCHEMA = 'demiflow.terminal_consumption.v1'
 PREFIX_SCHEMA = 'demiflow.terminal_prefix.v1'
+PREFIX_SCHEMA_V2 = 'demiflow.terminal_prefix.v2'
+CONSUMPTION_SCHEMA_V2 = 'demiflow.terminal_consumption.v2'
 _BASE = {'schema', 'action_id', 'plan_id', 'plan_revision', 'domain_id', 'sink_id',
          'terminal_id', 'action_kind', 'limit', 'accepted_rows', 'satisfied', 'ranges'}
 _RANGE = {'work_id', 'split_ordinal', 'chunk_ordinal', 'last_in_split', 'start', 'end', 'total_rows', 'data_ref'}
@@ -33,7 +35,9 @@ def validate_terminal_prefix_shape(value):
     from .dataflow_codec import _validate_payload
     schema = value.get('schema') if type(value) is dict else None
     extra = (set() if schema == SATISFACTION_SCHEMA else {'cut_id'} if schema == CONSUMPTION_SCHEMA
-             else {'cut_id', 'prior_ack', 'confirmed_work'} if schema == PREFIX_SCHEMA else None)
+             else {'cut_id'} if schema == CONSUMPTION_SCHEMA_V2
+             else {'cut_id', 'prior_ack', 'confirmed_work'} if schema == PREFIX_SCHEMA
+             else {'cut_id','prior_ack','confirmed_work','member_proofs'} if schema==PREFIX_SCHEMA_V2 else None)
     if extra is None:
         raise DataflowError('INVALID_CONTRACT', 'Unknown terminal consumption proof version')
     _fields(value, _BASE | extra)
@@ -59,7 +63,7 @@ def validate_terminal_prefix_shape(value):
                 or item['work_id'] in seen):
             raise DataflowError('INVALID_CONTRACT', 'Terminal proof changed or duplicated an original work range')
         _validate_payload(item['data_ref'], 'ArtifactRef')
-        if item['data_ref']['media_type'] != 'application/x-demiflow-sink-manifest-v3':
+        if item['data_ref']['media_type'] not in ('application/x-demiflow-sink-manifest-v3','application/x-demiflow-sink-manifest-v4'):
             raise DataflowError('INVALID_CONTRACT', 'Terminal range requires its original work output material')
         if previous is not None:
             position = (item['split_ordinal'], item['chunk_ordinal'])
@@ -74,7 +78,7 @@ def validate_terminal_prefix_shape(value):
         rows += item['end'] - item['start']
     if rows > value['accepted_rows']:
         raise DataflowError('FENCED', 'Terminal cut prefix exceeds actual accepted output')
-    if schema == PREFIX_SCHEMA:
+    if schema in (PREFIX_SCHEMA,PREFIX_SCHEMA_V2):
         prior, confirmed = value['prior_ack'], value['confirmed_work']
         if type(confirmed) is not dict or not set(confirmed) <= seen:
             raise DataflowError('FENCED', 'Confirmed prefix names work outside the original accepted window')
@@ -88,28 +92,48 @@ def validate_terminal_prefix_shape(value):
                 raise DataflowError('FENCED', 'Prior ACK cannot be the current unconfirmed cut')
         for ref in confirmed.values():
             _validate_payload(ref, 'ArtifactRef')
-            if ref['media_type'] != 'application/x-demiflow-sink-manifest-v3':
+            if ref['media_type'] not in ('application/x-demiflow-sink-manifest-v3','application/x-demiflow-sink-manifest-v4'):
                 raise DataflowError('INVALID_CONTRACT', 'Prior prefix requires its original work material')
         if any(item['start'] and item['work_id'] not in confirmed for item in value['ranges']):
             raise DataflowError('FENCED', 'A nonzero work prefix requires its authenticated prior root')
+    if schema==PREFIX_SCHEMA_V2:
+        proofs=value['member_proofs']
+        if type(proofs) is not dict or set(proofs)!=seen:
+            raise DataflowError('FENCED','Terminal prefix needs original proof for every current/retired range')
+        for item in value['ranges']:
+            proof=validate_terminal_member_proof(proofs[item['work_id']])
+            work,completion=proof['work']['payload'],proof['completion']['payload']
+            chunk=work.get('chunk')
+            if chunk is None or any(chunk[k]!=item[k] for k in ('split_ordinal','chunk_ordinal','last_in_split')) or chunk['domain_id']!=value['domain_id']:
+                raise DataflowError('FENCED','Terminal member changed original source coordinates')
+            if any(completion[k]!=value[k] for k in ('action_id','plan_id','plan_revision')) or work['work_id']!=item['work_id']:
+                raise DataflowError('FENCED','Terminal member belongs to another action or work')
+            if proof['kind']=='retired' and item['end']!=item['total_rows']:
+                raise DataflowError('FENCED','Retired W must retain its completely consumed output')
+            if completion['sinks'].get(value['sink_id'])!=item['data_ref']:
+                raise DataflowError('FENCED','Terminal range changed its real completion output material')
     return value
 
 
 def freeze_terminal_prefix(value, *, bounds=None):
     """Bound before copying and freeze the original fact; perform no IO."""
-    value = _copy(value, bounds)
+    from .bounded_values import copied_metadata
+    value = copied_metadata(value, bounds=bounds)
     validate_terminal_prefix_shape(value)
     if bounds is not None and len(value['ranges']) > bounds.max_pending_events:
         raise DataflowError('BUDGET_EXCEEDED', 'Terminal prefix exceeds its original work window')
     return _freeze(value)
 
 
-def qualify_terminal_prefix(consumption, *, prior_ack, confirmed_work, bounds):
+def qualify_terminal_prefix(consumption, *, prior_ack, confirmed_work, bounds, member_proofs=None):
     """13 calls after authenticating the same previous ACK, including no ACK."""
     value = _copy(freeze_terminal_prefix(consumption, bounds=bounds), bounds)
-    if value['schema'] != CONSUMPTION_SCHEMA:
+    if value['schema'] not in (CONSUMPTION_SCHEMA,CONSUMPTION_SCHEMA_V2):
         raise DataflowError('INVALID_CONTRACT', 'Cut prefix requires the original cut consumption facts')
-    value.update(schema=PREFIX_SCHEMA, prior_ack=prior_ack, confirmed_work=confirmed_work)
+    if value['schema']==CONSUMPTION_SCHEMA_V2 and member_proofs is None:
+        raise DataflowError('FENCED','New terminal material requires original member proofs')
+    value.update(schema=PREFIX_SCHEMA if member_proofs is None else PREFIX_SCHEMA_V2, prior_ack=prior_ack, confirmed_work=confirmed_work)
+    if member_proofs is not None:value['member_proofs']=member_proofs
     return freeze_terminal_prefix(value, bounds=bounds)
 
 
@@ -133,7 +157,7 @@ def validate_drained_terminal_prefix(prefix, *, schema, completion, cut_id, doma
             raise DataflowError('INVALID_CONTRACT', 'Ordinary drained prefix cannot carry terminal stop authority')
         return
     validate_terminal_prefix_shape(prefix)
-    if (prefix['schema'] != PREFIX_SCHEMA or (prefix['cut_id'], prefix['domain_id'], prefix['sink_id']) !=
+    if (prefix['schema'] not in (PREFIX_SCHEMA,PREFIX_SCHEMA_V2) or (prefix['cut_id'], prefix['domain_id'], prefix['sink_id']) !=
             (cut_id, domain_id, sink_id) or sum(r['end'] - r['start'] for r in prefix['ranges']) != row_count):
         raise DataflowError('FENCED', 'Terminal prefix differs from its original drained output')
 
@@ -142,7 +166,15 @@ def terminal_prefix_root_values(prefix):
     """Original passive refs, also usable by pure wire validation without DTOs."""
     if prefix is None:
         return ()
-    return (*(item['data_ref'] for item in prefix['ranges']), *prefix['confirmed_work'].values())
+    refs=[*(item['data_ref'] for item in prefix['ranges']),*prefix['confirmed_work'].values()]
+    if prefix['schema']==PREFIX_SCHEMA_V2:
+        from .dataflow_codec import wire_artifact_roots,artifact_reference_fields
+        from .bounded_values import limits,copied
+        for member in prefix['member_proofs'].values():
+            for key,kind in (('work','PartitionWork'),('completion','WorkCompletion')):
+                refs.extend(artifact_reference_fields(r) for r in wire_artifact_roots(copied(member[key]),
+                    type_name=kind,bounds=limits()))
+    return tuple(refs)
 
 
 def terminal_prefix_roots(prefix):
@@ -200,7 +232,7 @@ def terminal_satisfied_command(satisfaction, *, run_id, allocation_id, boot_id, 
 
 
 def decode_terminal_satisfied_command(value, *, bounds):
-    if type(value) in (dict, MappingProxyType) and value.get('schema') == 'demiflow.terminal_satisfied_control.v2':
+    if type(value) in (dict, MappingProxyType) and value.get('schema') in ('demiflow.terminal_satisfied_control.v2','demiflow.terminal_satisfied_control.v3'):
         from .work_satisfaction import decode_work_satisfied_command
         return decode_work_satisfied_command(value, bounds=bounds)
     value = _copy(value, bounds)
@@ -229,7 +261,7 @@ def validate_terminal_stop_owner(command, *, assignment, work, assignment_epoch,
             or (facts['action_id'], facts['plan_id'], facts['plan_revision']) !=
                 (assignment.action_id, assignment.plan_id, assignment.plan_revision)):
         raise DataflowError('FENCED', 'Terminal stop belongs to another physical or logical work')
-    if command['schema'] == 'demiflow.terminal_satisfied_control.v2':
+    if command['schema'] in ('demiflow.terminal_satisfied_control.v2','demiflow.terminal_satisfied_control.v3'):
         from .work_satisfaction import validate_work_satisfaction_owner
         validate_work_satisfaction_owner(facts,assignment=assignment,work=work,
             assignment_epoch=assignment_epoch,bounds=bounds)
@@ -238,6 +270,13 @@ def validate_terminal_stop_owner(command, *, assignment, work, assignment_epoch,
 
 def validate_terminal_completion_stop(completion, satisfaction, *, bounds):
     """09/13 link the exact completion to the original stop, including cold proof."""
+    if type(satisfaction) in (dict,MappingProxyType) and satisfaction.get('schema')=='demiflow.work_satisfaction.v2':
+        from .work_satisfaction import freeze_work_satisfaction,validate_work_completion_satisfactions
+        facts=freeze_work_satisfaction(satisfaction,bounds=bounds)
+        values=validate_work_completion_satisfactions(completion,completion.work_satisfactions,bounds=bounds)
+        if facts not in values:
+            raise DataflowError('FENCED','Completion omitted or changed the original authorization')
+        return facts
     if type(satisfaction) in (dict, MappingProxyType) and satisfaction.get('schema') == 'demiflow.work_satisfaction.v1':
         from .work_satisfaction import validate_work_completion_satisfaction
         value = validate_work_completion_satisfaction(completion,satisfaction,bounds=bounds)
@@ -251,3 +290,60 @@ def validate_terminal_completion_stop(completion, satisfaction, *, bounds):
             or completion.terminal_stop_digest is None
             or completion.terminal_stop_digest != terminal_satisfaction_digest(satisfaction, bounds=bounds)):
         raise DataflowError('FENCED', 'Terminal completion lacks its original satisfaction authorization')
+
+
+def validate_terminal_member_proof(value, *, bounds=None):
+    """Check persistent original metadata; 13 authenticates its live event/ACK."""
+    from .bounded_values import copied_metadata,limits
+    from .dataflow_codec import decode_wire_document
+    b=limits(bounds);value=copied_metadata(value,bounds=b)
+    _fields(value,{'work','completion','terminal_binding','kind'})
+    if value['kind'] not in ('current','retired'):
+        raise DataflowError('INVALID_CONTRACT','Unknown terminal member kind')
+    work=decode_wire_document(value['work'],type_name='PartitionWork',bounds=b)
+    completion=decode_wire_document(value['completion'],type_name='WorkCompletion',bounds=b)
+    binding=value['terminal_binding'];_fields(binding,{'allocation_id','boot_id','assignment_epoch'})
+    for key in ('allocation_id','boot_id'):_id(binding[key])
+    _uint(binding['assignment_epoch'],positive=True)
+    if (completion.work_id!=work.work_id or completion.stage_id!=work.stage_id
+            or completion.partition_id!=work.partition_id or completion.chunk!=work.chunk
+            or any(getattr(completion,k)!=v for k,v in binding.items())):
+        raise DataflowError('FENCED','Terminal completion differs from its real work/birth/epoch')
+    return _freeze(value)
+
+
+def terminal_member_proof(work, completion, *, terminal_binding, kind, bounds):
+    """Project the actual typed work and received completion without new authority."""
+    from .dataflow_codec import _project_payload,_frame_schema
+    from .control_memory import owned_control_memory
+    from .bounded_values import copied_metadata
+    binding=validate_terminal_member_identity(work,completion,terminal_binding=terminal_binding,bounds=bounds)
+    if kind not in ('current','retired'):
+        raise DataflowError('INVALID_CONTRACT','Unknown terminal member kind')
+    # Admit both projections and frozen copies before constructing either.
+    owned=owned_control_memory((work,completion,binding),maximum=bounds.max_resident_bytes)
+    if 6*owned>bounds.max_resident_bytes:
+        raise DataflowError('BUDGET_EXCEEDED','Terminal member projection exceeds original workspace')
+    def frame(value,name):
+        payload=_project_payload(value,name,bounds=bounds)
+        return dict(schema=_frame_schema(name,payload),type=name,payload=payload)
+    value=dict(work=frame(work,'PartitionWork'),completion=frame(completion,'WorkCompletion'),
+               terminal_binding=binding,kind=kind)
+    return _freeze(copied_metadata(value,bounds=bounds))
+
+
+def validate_terminal_member_identity(work,completion,*,terminal_binding,bounds):
+    """Pure original typed identity check without serializing a local retirement."""
+    from .dataflow import PartitionWork,WorkCompletion
+    from .bounded_values import copied_metadata
+    if type(work) is not PartitionWork or type(completion) is not WorkCompletion:
+        raise DataflowError('INVALID_CONTRACT','Terminal proof requires the actual typed work/completion')
+    binding=copied_metadata(terminal_binding,bounds=bounds)
+    _fields(binding,{'allocation_id','boot_id','assignment_epoch'})
+    for k in ('allocation_id','boot_id'):_id(binding[k])
+    _uint(binding['assignment_epoch'],positive=True)
+    if (completion.work_id!=work.work_id or completion.stage_id!=work.stage_id
+            or completion.partition_id!=work.partition_id or completion.chunk!=work.chunk
+            or any(getattr(completion,k)!=v for k,v in binding.items())):
+        raise DataflowError('FENCED','Terminal completion differs from its real work/birth/epoch')
+    return _freeze(binding)

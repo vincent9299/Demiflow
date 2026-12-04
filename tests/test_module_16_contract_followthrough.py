@@ -142,7 +142,7 @@ def test_restore_index_roots_preserve_only_valid_original_image_and_work_refs():
     member=dict(participant_id=wire.compute_participant_id(work.stage_id,work.partition_id),
         work_id=work.work_id,stage_id=work.stage_id,partition_id=work.partition_id,
         work_digest=wire.wire_digest(work,'PartitionWork',bounds()),restore_ref=asdict(restore_ref))
-    value=dict(schema=index.SCHEMA,run_id='run',action_id='action',plan_id='a'*64,
+    value=dict(schema=index.LEGACY_SCHEMA,run_id='run',action_id='action',plan_id='a'*64,
         plan_revision=1,commit_id='b'*64,image_ref=asdict(image_ref),members=[member])
     assert set(index.restore_index_roots(value,bounds=bounds()))=={image_ref,restore_ref}
     assert index.restore_index_roots(dict(value,members=[]),bounds=bounds())==(image_ref,)

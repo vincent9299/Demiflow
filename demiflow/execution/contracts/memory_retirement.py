@@ -6,7 +6,8 @@ from .dataflow_errors import DataflowError
 from .bounded_values import copied, limits
 from .local_boundary import _freeze
 
-SCHEMA = 'demiflow.memory_retirement.v1'
+LEGACY_SCHEMA = 'demiflow.memory_retirement.v1'
+SCHEMA = 'demiflow.memory_retirement.v2'
 _CUSTODY = {'work_id','domain_id','chunk','source','sink_id','total_rows','consumed_range',
             'read_rows','end_of_output','complete','manifest','held','prepared'}
 
@@ -35,6 +36,9 @@ class MemoryRetirementFact:
     source_owner: str
     source_ref: object
     output_custody: object
+    terminal_work: object = None
+    terminal_completion: object = None
+    terminal_binding: object = None
     bounds: InitVar[object] = None
 
     def __post_init__(self, bounds):
@@ -46,7 +50,7 @@ class MemoryRetirementFact:
         peak = 6 * owned_control_memory(self, maximum=b.max_resident_bytes)
         if peak > b.max_resident_bytes:
             raise DataflowError('BUDGET_EXCEEDED', 'Memory retirement copy exceeds its original control workspace')
-        if self.schema != SCHEMA or type(self.chunk) is not WorkChunk:
+        if self.schema not in (SCHEMA,LEGACY_SCHEMA) or type(self.chunk) is not WorkChunk:
             raise DataflowError('INVALID_CONTRACT', 'Retirement requires its original typed chunk/version')
         for name in ('action_id','allocation_id','boot_id','source_owner'): _ident(getattr(self,name),name)
         for name in ('plan_id','domain_id','terminal_work_id','source_work_id'): _sha256(getattr(self,name),name)
@@ -54,6 +58,19 @@ class MemoryRetirementFact:
         _int(self.assignment_epoch,'assignment_epoch',minimum=1,maximum=2**63-1)
         if self.domain_id != self.chunk.domain_id or self.source_ref is not None and type(self.source_ref) is not ArtifactRef:
             raise DataflowError('FENCED', 'Retirement changed original source/domain material')
+        if self.schema==SCHEMA:
+            from .terminal_prefix import validate_terminal_member_identity
+            binding=validate_terminal_member_identity(self.terminal_work,self.terminal_completion,
+                terminal_binding=self.terminal_binding,bounds=b)
+            terminal=self.terminal_completion
+            if (self.terminal_work.work_id!=self.terminal_work_id or terminal.action_id!=self.action_id
+                    or terminal.plan_id!=self.plan_id or terminal.plan_revision!=self.plan_revision
+                    or self.terminal_work.chunk is None or any(getattr(self.terminal_work.chunk,k)!=getattr(self.chunk,k)
+                    for k in ('domain_id','split_ordinal','chunk_ordinal','start_cursor','end_cursor','last_in_split'))):
+                raise DataflowError('FENCED','Retirement terminal evidence changed original source coordinates')
+            object.__setattr__(self,'terminal_binding',binding)
+        elif any(v is not None for v in (self.terminal_work,self.terminal_completion,self.terminal_binding)):
+            raise DataflowError('INVALID_CONTRACT','Legacy retirement cannot acquire new terminal evidence')
         custody = self.output_custody
         if _plain_mapping(custody) is None or set(custody) != _CUSTODY:
             raise DataflowError('INVALID_CONTRACT', 'Retirement needs the complete original output_custody result')

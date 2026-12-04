@@ -302,7 +302,7 @@ class OwnedProcessControl(Protocol):
         """Read and verify this operator's original optional device grant."""
         ...
 
-    def spawn(self, command, *, cwd, env, shutdown_timeout_s, resource_fds=()):
+    def spawn(self, command, *, cwd, env, shutdown_timeout_s, resource_fds=(), network_policy=None):
         """Start one command tree under the original unit and current work grant."""
         ...
 
@@ -311,7 +311,7 @@ class OwnedProcessControl(Protocol):
         ...
 
     async def spawn_ipc(self, command, *, cwd, env, shutdown_timeout_s,
-                        limit: int, deadline: float) -> GuardedProcess:
+                        limit: int, deadline: float, network_policy=None) -> GuardedProcess:
         """Open bounded command IPC after durable birth ACK within this deadline."""
         ...
 

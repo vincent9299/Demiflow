@@ -924,3 +924,143 @@ def describe_buffer_block(records: Sequence, *, bounds):
     resident = (retained_buffer_bytes(tuple(view for index, view in enumerate(buffers) if index not in inherited_backings))
                 + sum(inherited_owners.values()))
     return BufferBlock(layout, tuple(buffers), (tuple(records), tuple(owners)), resident)
+
+
+@dataclass(frozen=True, slots=True)
+class NativeHoldingSnapshot:
+    """One owner's monotonic local snapshot; each pair pins its real original body."""
+    revision: int
+    holdings: tuple[tuple[str, BufferHoldingFacts], ...]
+
+    def __post_init__(self):
+        from .dataflow import _ident
+        _int(self.revision, 'native holdings revision')
+        if type(self.holdings) not in (tuple,list) or len(self.holdings)>65536:
+            _fail('Native holdings must be a bounded snapshot')
+        seen=set()
+        for pair in self.holdings:
+            if type(pair) not in (tuple,list) or len(pair)!=2 or type(pair[1]) is not BufferHoldingFacts:
+                _fail('Native holdings require original hold_id and pinned facts')
+            key,facts=pair;_ident(key,'native hold_id')
+            if key in seen: _fail('Native snapshot repeats a hold_id')
+            seen.add(key)
+            # Only producers of actual native/transport facts establish zero charge.
+            actual=(buffer_block_holding_facts(facts.block) if type(facts.block) is BufferBlock
+                    else native_buffer_holding_facts(facts.block, bounds=_native_default_bounds(facts)))
+            if facts != actual: _fail('Native snapshot changed original backing facts')
+        object.__setattr__(self,'holdings',tuple(tuple(p) for p in self.holdings))
+
+
+def _native_default_bounds(facts=None):
+    from dataclasses import replace
+    from .bounded_values import limits
+    b=limits()
+    if facts is None:return b
+    for key in ('backing_bytes','layout_bytes','body_charge'):_int(getattr(facts,key),key)
+    # Constructor verifies an already admitted local fact, not a new quota.
+    # The actual owner/frame continues to use its explicit original Bounds.
+    return replace(b,max_nodes=65536,max_control_bytes=max(b.max_control_bytes,facts.layout_bytes),
+        max_resident_bytes=max(b.max_resident_bytes,min(2**63-1,4*(facts.backing_bytes+facts.layout_bytes))))
+
+
+def _native_arrays(value, *, bounds):
+    """Walk Arrow structure only, retaining field paths including dictionary IDs."""
+    import pyarrow as pa
+    if type(value) is pa.RecordBatch:
+        if value.num_columns>bounds.max_nodes: _fail('Too many native columns',budget=True)
+        pending=[(value.column(i),0) for i in reversed(range(value.num_columns))]
+    elif isinstance(value,pa.Array):
+        pending=[(value,0)]
+    else:
+        _fail('Native facts require an original Arrow RecordBatch or Array')
+    count=0
+    while pending:
+        array,depth=pending.pop();count+=1
+        if depth>bounds.max_depth or count>bounds.max_nodes:
+            _fail('Native layout exceeds original structural limits',budget=True)
+        yield array
+        kind=array.type
+        if pa.types.is_dictionary(kind): children=(array.indices,array.dictionary)
+        elif pa.types.is_struct(kind) or pa.types.is_union(kind):
+            children=tuple(array.field(i) for i in range(kind.num_fields))
+        elif pa.types.is_map(kind): children=(array.keys,array.items)
+        elif (pa.types.is_list(kind) or pa.types.is_large_list(kind) or pa.types.is_fixed_size_list(kind)
+              or pa.types.is_list_view(kind) or pa.types.is_large_list_view(kind)): children=(array.values,)
+        elif pa.types.is_run_end_encoded(kind): children=(array.run_ends,array.values)
+        elif isinstance(kind,pa.BaseExtensionType): children=(array.storage,)
+        else: children=()
+        if len(pending)+len(children)>bounds.max_nodes: _fail('Native layout frontier exceeds bounds',budget=True)
+        pending.extend((child,depth+1) for child in reversed(children))
+
+
+def native_buffer_holding_facts(value, *, bounds):
+    """Pure parent/layout query with a pin; unknown owners always pay the full body.
+
+    No row hydration, native copy, IPC encoding, consumer quota or ACK occurs.
+    The full parent ranges, including dictionaries and slice parents, are used.
+    """
+    import pyarrow as pa
+    arrays=list(_native_arrays(value,bounds=bounds))
+    # The structure frontier is bounded before Arrow creates flattened descriptors.
+    buffers=[]
+    for array in arrays:
+        for buf in array.buffers():
+            if buf is not None: buffers.append(buf)
+            if len(buffers)>bounds.max_nodes*8: _fail('Native buffers exceed structural bounds',budget=True)
+    spans=_retained_buffer_spans(buffers)
+    backing=sum(stop-start for start,stop in spans)
+    metadata=1024+2048*len(arrays)+256*len(buffers)+128*len(spans)
+    if type(value) is pa.RecordBatch:
+        # Schema metadata stays pinned by the batch, even with an empty body.
+        metadata+=_native_schema_size_bound(value.schema,bounds=bounds)
+    peak=backing+2*metadata
+    if peak>=2**63 or peak>bounds.max_resident_bytes:
+        _fail('Native holding/query exceeds original resident window',budget=True)
+    return BufferHoldingFacts(value,id(value),spans,backing,metadata,backing)
+
+
+def _native_schema_size_bound(schema, *, bounds):
+    """Conservative metadata allocation bound before schema.serialize."""
+    import pyarrow as pa
+    pending=[(f,0) for f in schema];nodes=0;size=1024
+    def meta(values):
+        if values is None:return 0
+        if len(values)>bounds.max_nodes:_fail('Too many Arrow metadata keys',budget=True)
+        return sum(64+4*(len(k)+len(v)) for k,v in values.items())
+    size+=meta(schema.metadata)
+    while pending:
+        field,depth=pending.pop();nodes+=1
+        if nodes>bounds.max_nodes or depth>bounds.max_depth:_fail('Arrow schema exceeds structural bounds',budget=True)
+        size+=1024+4*len(field.name)+meta(field.metadata)
+        kind=field.type
+        if pa.types.is_timestamp(kind) and kind.tz is not None:size+=4*len(kind.tz)
+        # Dictionary value types are part of the serialized schema as well.
+        if pa.types.is_dictionary(kind):
+            pending.extend(((pa.field('dictionary',kind.value_type),depth+1),(pa.field('index',kind.index_type),depth+1)))
+        elif isinstance(kind,pa.BaseExtensionType):
+            _fail('Extension schema has no closed native serialization proof')
+        else:
+            pending.extend((kind.field(i),depth+1) for i in range(kind.num_fields))
+        if size>bounds.max_control_bytes or 4*size>bounds.max_resident_bytes:
+            _fail('Arrow schema serialization exceeds original metadata workspace',budget=True)
+    if size>bounds.max_control_bytes or 4*size>bounds.max_resident_bytes:
+        _fail('Arrow schema serialization exceeds original metadata workspace',budget=True)
+    return size
+
+
+def native_ipc_storage_bound(batch, *, bounds):
+    """Return the original fixed-writer proof; see native_ipc for its options."""
+    from .native_ipc import native_ipc_storage_bound as query
+    return query(batch,bounds=bounds)
+
+
+def freeze_forest_metadata_facts(value, *, bounds):
+    """Pure original forest counters; no root copy or mutation capability."""
+    from .bounded_values import copied
+    from .local_boundary import _fields,_uint,_freeze
+    value=copied(value,bounds=bounds)
+    _fields(value,{'revision','root_count','metadata_bytes'})
+    for item in value.values():_uint(item)
+    if value['root_count']>bounds.max_pending_events or value['metadata_bytes']>bounds.max_resident_bytes:
+        _fail('Forest metadata exceeds the original bounded owner',budget=True)
+    return _freeze(value)
