@@ -638,6 +638,18 @@ class _Trace:
         self.check()
         if depth > min(64, self.bounds.max_depth):
             raise UnprovenGC('Root nesting exceeds trace budget')
+        if carrier == 'application/x-demiflow-participant-restore-index-v1':
+            from ..contracts.record_codec import json_encoding_shape, admit_workspace
+            from ..contracts.restore_index import restore_index_roots
+            # The original raw/decode and retained trace coexist with16's
+            # mutable/frozen projections and canonical reference containers.
+            tree, encoded, _ = json_encoding_shape(value, max_bytes=self.bounds.max_control_bytes)
+            admit_workspace(6 * tree + 4 * encoded, self.bounds,
+                            resident_bytes=self.bounds.max_resident_bytes // 2)
+            for ref in restore_index_roots(value, bounds=self.bounds):
+                self.check()
+                self.add(ref)
+            return
         if carrier == 'application/vnd.demiflow.source-manifest.v3':
             from demiflow.execution.sources.snapshots import source_manifest_material_refs
             for ref in source_manifest_material_refs(value, bounds=self.bounds):
@@ -1049,6 +1061,11 @@ class _Trace:
                 elif media == OWNED_CONTENT_MEDIA:
                     inspect_owned_content(self.journal, ref,
                         self.decode(self.read_control_material(store, ref)), check=self.check)
+                elif media == 'application/x-demiflow-participant-restore-index-v1':
+                    # Full original checksum/EOF precedes the16 closed grammar.
+                    # Index access never grants permission to read work state.
+                    self.value(self.decode(self.read_control_material(store, ref)),
+                               carrier=media, store_id=ref.store_id)
                 elif media == WORK_CHUNK_MEDIA:
                     from ..contracts.dataflow_codec import decode_wire
                     raw = self.read_control_material(store, ref)
@@ -1390,7 +1407,7 @@ def _collect(journal, fence, *, bounds, max_objects=64, deadline=None, checkpoin
         _check_time(deadline)
         with _exclusive(journal, fence, checkpoint=checkpoint):
             if checkpoint is not None:
-                from demiflow.execution.journal.checkpoint_gc import require_ready, require_retired_object, retired_object_page
+                from demiflow.execution.journal.checkpoint_gc import retired_object_page
                 from .staging import recover_staging
                 # Existing owner-inode reconciliation may settle actually
                 # closed scratch. Every still-live/UNKNOWN unlisted owner
@@ -1401,9 +1418,9 @@ def _collect(journal, fence, *, bounds, max_objects=64, deadline=None, checkpoin
                     pause_id=checkpoint[1], bounds=bounds, staging=True)
             for item in journal.dataflow_gc_intents():
                 if checkpoint is not None:
-                    with journal.execution_guard(fence) as db:
-                        purpose = require_ready(db, fence, checkpoint[0], checkpoint[1], bounds)
-                        require_retired_object(db, purpose, store_id=item['store_id'], digest=item['digest'], charge_id=item['charge_id'])
+                    journal.validate_checkpoint_retired_object(fence,
+                        action_id=checkpoint[0], pause_id=checkpoint[1], bounds=bounds,
+                        store_id=item['store_id'], digest=item['digest'], charge_id=item['charge_id'])
                 options = {'bounds': bounds} if item.get('mode', 'run_exclusive') == 'chunk_object' else {}
                 result['bytes'] += _reconcile(journal, fence, item, deadline=deadline, **options)
                 result['removed'] += 1
