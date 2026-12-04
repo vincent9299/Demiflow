@@ -52,8 +52,19 @@ def native_holdings(peer, *, bounds, query=True):
         # Query shells and layout copies are admitted before pins escape. No
         # body is copied. 09 merges these spans inside the same FrameWorkspace.
         metadata = 1024 + 2048 * count
+        admit_workspace(metadata, bounds)
+        # Cached BufferBlocks already own their frozen layout. Hold the exact
+        # objects through this query so the sizing proof and construction use
+        # the same cache entries, even if another external pin disappears.
+        cached_values = {}
+        for entry in (*peer._buffers.values(), *peer._borrows.values(), *peer._allocations.values()):
+            previous = getattr(entry, 'snapshot_weak', None)
+            previous = None if previous is None else previous()
+            if previous is not None:
+                cached_values[id(entry)] = previous
         metadata += sum(8 * metadata_structure_bound(entry.layout) for entry in
-                        (*peer._buffers.values(), *peer._borrows.values()) if entry.layout is not None)
+                        (*peer._buffers.values(), *peer._borrows.values())
+                        if entry.layout is not None and id(entry) not in cached_values)
         from .peer_residual import full_residency
         if metadata + full_residency(peer) > bounds.max_resident_bytes:
             raise DataflowError('CAPACITY_PENDING', 'Native query workspace exceeds original resident grant')
@@ -87,8 +98,7 @@ def native_holdings(peer, *, bounds, query=True):
                 values=values, buffers=[dict(length=v.nbytes, alignment=1) for v in views])
             return BufferBlock(layout, views, owner, retained_buffer_bytes(views))
         def cached(name, entry):
-            value = getattr(entry, 'snapshot_weak', None)
-            value = None if value is None else value()
+            value = cached_values.get(id(entry))
             if value is None:
                 return False
             result.append((name, buffer_block_holding_facts(value)))

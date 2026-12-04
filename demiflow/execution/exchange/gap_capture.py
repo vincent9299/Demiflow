@@ -530,6 +530,34 @@ class GapCapture:
             self._metadata += size
             self._retained_metadata += metadata_bytes(payload) + metadata_bytes(descriptor) + 256
 
+    def supply_selected(self, target):
+        """Retain this cut's actual bodies for a later registered selection.
+
+        The caller authenticates the target capture registration. This local
+        port transfers only another hold of already retained original bodies;
+        it grants no delivery, business callback, ACK or storage authority.
+        """
+        if (type(target) is not GapCapture or target is self or target._selected is None
+                or target._capture_admission is None
+                or (self.cut_id, self.work_id, self.assignment_epoch, self.stream, self.downstream_boundary)
+                != (target.cut_id, target.work_id, target.assignment_epoch, target.stream, target.downstream_boundary)):
+            _fail('FENCED', 'Selected material differs from its original retained cut/stream')
+        with self._lock:
+            self._open()
+            for entry in self._entries.values():
+                if not target._needed(entry.descriptor):
+                    continue
+                # The target's bound physical handle admits descriptor copies
+                # before either the new borrow or its metadata escapes.
+                target._admit_metadata_copy((entry.payload, entry.descriptor['rows']))
+                hold = None if entry.hold is None else entry.hold.retain()
+                try:
+                    target.adopt(entry.payload, hold, rows=entry.descriptor['rows'])
+                except BaseException:
+                    if hold is not None:
+                        hold.close()
+                    raise
+
     def set_frontier(self, output_frontier):
         """Fix the original producer's authenticated captured output descriptors."""
         self._admit_metadata_copy(output_frontier)

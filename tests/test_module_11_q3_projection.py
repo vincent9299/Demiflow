@@ -201,3 +201,30 @@ def test_native_owner_keeps_ordinary_record_roots_in_residual(bounds):
     snapshot=a.native_holdings(bounds=bounds)
     assert snapshot.non_native_retained_bytes>len(ordinary.inline['description'])
     del snapshot;gc.collect();a.release(locator['key']);a.close();b.close()
+
+
+def test_cached_native_projection_reuses_original_frozen_layout_with_small_query_workspace(bounds):
+    from demiflow.execution.contracts.dataflow import describe_buffer_block
+    from demiflow.execution.contracts.record_codec import codec_workspace_scope
+    a, b = pair(bounds, shared=True)
+    row = record({('field-' + str(i)): np.arange(2) for i in range(48)})
+    block = describe_buffer_block((row,), bounds=bounds)
+    locator = a.put(block, format='buffer_views', row_count=1, encoded_bytes=row.encoded_bytes,
+        carriers=('local_channel',), deadline_ms=500)
+    accepted = []
+    def query_workspace(peak, retained, maximum, *, native_basis):
+        # The existing layout and full native parent remain held by the peer.
+        # The second query needs just fresh facts/index shells, not another
+        # thaw/freeze of all 48 original field descriptors.
+        assert peak <= 8192
+        accepted.append(peak)
+    with codec_workspace_scope(query_workspace):
+        snapshot = a.native_holdings(bounds=bounds)
+    assert accepted and len(snapshot.holdings) == 1
+    assert snapshot.holdings[0][1].block is a._buffers[locator['key']].snapshot_value
+    assert snapshot.holdings[0][1].backing_bytes == block.resident_bytes
+    del snapshot
+    gc.collect()
+    a.release(locator['key'])
+    a.close()
+    b.close()

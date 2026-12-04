@@ -845,12 +845,23 @@ class PeerBuffers:
                 if before_publish is not None:
                     before_publish(locator)
                 return locator
-            except BaseException:
+            except BaseException as error:
                 entry.retiring = True
                 entry.snapshot_value = None
                 if not entry.snapshot_pins:
                     self._release_stored(key, entry)
                 self._holding_changed()  # Includes an unknown shared allocation that remains held.
+                # The original body/credit remain on the caller's stack, but
+                # this attempted publication has actually exited. Checkpoint
+                # memory can now be released without re-running business code.
+                context = error.context if isinstance(error, DataflowError) else {}
+                peak, limit = context.get('codec_workspace_bytes'), context.get('resident_limit_bytes')
+                checkpoint = context.get('checkpoint_workspace_bytes', 0)
+                if (key not in self._buffers and isinstance(error, DataflowError)
+                        and error.code == 'BUDGET_EXCEEDED' and checkpoint
+                        and type(peak) is int and type(limit) is int and peak - checkpoint <= limit):
+                    raise DataflowError('CAPACITY_PENDING', 'Publication awaits original checkpoint memory',
+                        retryable=True, context={'transport_publication_pending': True}) from error
                 raise
 
     def _native_output(self, views, layout):
