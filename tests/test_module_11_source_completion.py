@@ -328,3 +328,38 @@ def test_original_demand_projection_binds_publishers_before_any_peer_read(tmp_pa
         assert selected == (chunks[1],)
         assert not args['transport']._borrows
         assert all(chunk.input_ref.peer['key'] in producer._buffers for chunk in chunks)
+
+
+def test_actual_source_stop_carrier_authenticates_domain_cursor_and_authorization():
+    from test_module_13_downstream_satisfaction import scenario, r4_provider
+    from demiflow.execution.contracts.dataflow import SourceSplit, thaw_json
+    from demiflow.execution.contracts.recovery_contract import document
+    owner, cut, value, graph, fact, entry = scenario(r4_provider.__wrapped__())
+    physical, store = owner._physical, owner._store
+    bounds = physical.bounds
+    work = cut.work_specs[value.work_id]
+    source_id = entry['stream']['source_id']
+    source = make('SourceSnapshot',source_id=source_id)
+    split = SourceSplit(value.sources[0].split_id,source_id,{}, {'index':0},None,'local')
+    occurrences = tuple(n.occurrence_id for n in graph.nodes)
+    domain = compute_chunk_domain_id(graph.action_id,physical.plan_revision,occurrences,(split.split_id,))
+    policy = ChunkPolicy('demiflow.chunk-policy.v1',domain,occurrences,(split.split_id,),
+        2,bounds.max_resident_bytes,2,'memory_incremental',bounds.max_resident_bytes,0,
+        bounds.max_control_bytes,bounds.max_control_bytes,bounds.max_control_bytes)
+    physical = replace(physical,schema='demiflow.physical_dataflow.v7',sources=(source,),splits=(split,),
+        exchanges=tuple(replace(e,chunk_domain_id=domain,mode='memory_incremental') for e in physical.exchanges),
+        chunk_policies={domain:policy},checkpoint_storage_bytes=1024)
+    ref = persist_completed_source_boundary(work=work,domain_id=domain,source_cursor=value.sources[0],
+        satisfaction_ids=(fact['satisfaction_id'],),store=store,bounds=bounds)
+    value = replace(value,boundary_ref=ref)
+    kwargs = dict(work=work,physical=physical,store=store,bounds=bounds)
+    facts, actual = _completed_source_boundary_facts(value,**kwargs)
+    assert actual == policy and not facts['source_cursor']['end_of_input']
+    assert facts['satisfaction_ids'] == (fact['satisfaction_id'],)
+    for key, changed in [('domain_id','f'*64),('satisfaction_ids',['e'*64]),
+                         ('source_cursor',{**thaw_json(facts['source_cursor']),'end_of_input':True})]:
+        body=thaw_json(facts);body[key]=changed
+        raw=document(body)
+        altered=store.put(iter((raw,)),max_bytes=len(raw),media_type=local.COMPLETED_SOURCE_BOUNDARY_MEDIA_V2)
+        with pytest.raises(DataflowError):
+            _completed_source_boundary_facts(replace(value,boundary_ref=altered),**kwargs)

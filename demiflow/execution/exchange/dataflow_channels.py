@@ -1252,12 +1252,17 @@ def _completion_specs(completion, physical, bounds):
         policy = policies[0] if len(policies) == 1 else None
         if (completion.chunk is not None or source is None or policy is None or split is None
                 or split.source_id != source.source_id or split.split_id not in policy.source_split_ids
-                or completion.completion_reason != 'source_exhausted'
+                or completion.completion_reason not in ('source_exhausted', 'terminal_satisfied')
                 or completion.operator_states or completion.buffers or completion.effects or completion.sinks
                 or any(spec.chunk_domain_id != policy.domain_id or spec.mode != policy.handoff_mode
                        or partition not in spec.producer_partitions
                        or stage_partitions.intersection(spec.consumer_partitions) for spec in specs.values())):
             _fail('FENCED', 'Domain source completion differs from its independent sealed source work')
+        if completion.completion_reason == 'terminal_satisfied':
+            from ..contracts.local_boundary import COMPLETED_SOURCE_BOUNDARY_MEDIA_V2, source_completion_satisfaction_ids
+            if completion.boundary_ref is None or completion.boundary_ref.media_type != COMPLETED_SOURCE_BOUNDARY_MEDIA_V2:
+                _fail('FENCED', 'Stopped domain source requires its explicit current source boundary')
+            source_completion_satisfaction_ids(completion)
         specs = {}
     if specs.keys() != completion.channels.keys():
         _fail("CORRUPT_ARTIFACT", "channel completion must cover every owned input and output")

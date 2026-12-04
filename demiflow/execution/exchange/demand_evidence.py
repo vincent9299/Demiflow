@@ -259,3 +259,35 @@ def public_evidence(value, *, bounds):
     for edge in value['demand_edges']: edge['consumer_work'] = edge['consumer_work']['payload']
     from ..contracts.dataflow import _freeze_json
     return _freeze_json(value, 'DemandEvidence')
+
+
+def demand_evidence_format_bound(*, satisfaction_limit, copies=1):
+    """Bound channel-v8 copies of a complete original v3 satisfaction set.
+
+    Evidence retains a subset of those fields. Each original work gains only
+    the16 wire envelope (schema/type/payload). There cannot be more works than
+    value nodes in the supplied complete grammar. The same node/string and
+    six-copy ceilings as16 completion_bounds cover merge, wire projection,
+    validation, mutable parse, freeze and traversal. Copies counts original
+    channel documents, never a new demand ledger or resource grant.
+    """
+    from ..contracts.completion_bounds import CompletionMemberLimit
+    from ..contracts.dataflow_codec import RUNTIME_WIRE_SCHEMAS
+    if satisfaction_limit is None:
+        return None
+    if type(satisfaction_limit) is not CompletionMemberLimit or type(copies) is not int or copies < 0:
+        raise DataflowError('INVALID_CONTRACT', 'Demand proof needs a complete member limit and channel count')
+    if not satisfaction_limit.count or not copies:
+        return MappingProxyType(dict(channel_bytes=0, retained_bytes=0, peak_bytes=0))
+    # Removing the null placeholder leaves exactly the outer work envelope.
+    envelope=max(len(json.dumps(dict(schema=schema,type='PartitionWork',payload=None),
+        separators=(',',':')).encode())-4 for schema in RUNTIME_WIRE_SCHEMAS)
+    count=satisfaction_limit.count
+    wire=256+count*(satisfaction_limit.encoded_bytes+envelope*satisfaction_limit.nodes)
+    nodes=32+count*4*satisfaction_limit.nodes
+    if nodes>65536 or max(wire,copies*wire)>=2**63:
+        return None
+    resident=2048*nodes+8*wire
+    peak=(copies+5)*resident+4*wire
+    if peak>=2**63:return None
+    return MappingProxyType(dict(channel_bytes=copies*wire,retained_bytes=copies*resident,peak_bytes=peak))

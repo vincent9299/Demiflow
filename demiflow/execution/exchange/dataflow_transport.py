@@ -780,8 +780,10 @@ class PeerBuffers:
                     self._lock.notify_all()
                 self._wake()
 
-    def put(self, data, *, format, row_count, encoded_bytes, carriers, deadline_ms):
+    def put(self, data, *, format, row_count, encoded_bytes, carriers, deadline_ms, before_publish=None):
         _deadline(deadline_ms)
+        if before_publish is not None and not callable(before_publish):
+            _fail('INVALID_CONTRACT', 'Publication admission must be callable')
         if self.endpoint is None:
             _fail('FENCED', 'body publication precedes observed endpoint binding')
         if type(row_count) is not int or row_count < 0 or type(encoded_bytes) is not int or encoded_bytes < 0:
@@ -839,7 +841,10 @@ class PeerBuffers:
                         entry.offers = tuple(c for c in offers if c != 'shm')
                 self._holding_changed()
                 self._account_native()
-                return self._locator(key, entry)
+                locator = self._locator(key, entry)
+                if before_publish is not None:
+                    before_publish(locator)
+                return locator
             except BaseException:
                 entry.retiring = True
                 entry.snapshot_value = None
