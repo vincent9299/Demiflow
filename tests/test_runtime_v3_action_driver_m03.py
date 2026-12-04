@@ -10,7 +10,7 @@ from demiflow import data
 from demiflow.execution.action_driver import dataflow as driver
 from demiflow.execution.action_driver.fit import FitDependencies
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.pipeline.local_kernel import local_execution
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from demiflow.execution.pipeline.run_context import RunContext
 
 
@@ -35,6 +35,11 @@ class EndpointDouble(SimpleNamespace):
         return SimpleNamespace(work_started=getattr(self, '_work_started', False),
             installed_transport=getattr(self, '_transport_endpoint', None))
 
+    def retire_receive_buffers(self, *, deadline_ms):
+        assert deadline_ms > 0
+        getattr(self, '_events', deque()).clear()
+
+
 
 @contextmanager
 def prepared(tmp_path, dataset, *, limits=None, options=None):
@@ -43,11 +48,12 @@ def prepared(tmp_path, dataset, *, limits=None, options=None):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.action_driver.services import make_driver_services
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
-    from test_runtime_v3_real_seams import PreparationOnly
+    class PreparationOnly(Exception):
+        pass
     with pytest.raises(PreparationOnly):
         with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2,
-                'max_scratch_bytes': 64 * 1024**2, 'max_state_bytes': 1024**2,
-                'max_control_bytes': 1024**2, 'max_row_bytes': 4096, 'max_batch_bytes': 4096,
+                'max_scratch_bytes': 256 * 1024**2, 'max_state_bytes': 16 * 1024**2,
+                'max_control_bytes': 64 * 1024**2, 'max_row_bytes': 4096, 'max_batch_bytes': 4096,
                 **(limits or {})}) as run:
             declaration = declare_action_v3(dataset._source, dataset._plan, kind='take_all',
                 arguments={'max_rows': 100, 'max_bytes': 1048576}, sink_declaration=None)
@@ -129,7 +135,7 @@ def test_external_prepare_failure_prevents_start_and_closes_original_services(tm
     monkeypatch.setattr(owned_content, 'prepare_external_bindings', rejected)
     monkeypatch.setattr(driver.DataflowExecution, 'start', unexpected_start)
     with pytest.raises(DataflowError, match='original external proof rejected'):
-        with RunContext.start(tmp_path / 'run'), local_execution():
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(memory_bytes=256 << 20)):
             data.range(1).take_all(max_rows=1, max_bytes=4096)
     services, = acquired
     assert services.journal_service.physically_stopped()
@@ -583,7 +589,7 @@ def test_constructor_failure_closes_both_real_service_owners(tmp_path, monkeypat
     monkeypatch.setattr(driver, 'make_driver_services', services)
     monkeypatch.setattr(driver, 'DataflowExecution', broken_constructor)
     with pytest.raises(ValueError, match='construction-failed') as caught:
-        with RunContext.start(tmp_path / 'run'), local_execution():
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(memory_bytes=256 << 20)):
             data.from_items([{'n': 1}]).take_all(max_rows=10, max_bytes=1024)
     assert closed == ['journal', 'store']
     assert acquired[0].journal_service.physically_stopped()
@@ -610,7 +616,7 @@ def test_prepare_failure_still_closes_independent_owners(tmp_path, monkeypatch):
 
     monkeypatch.setattr(driver.DataflowExecution, 'prepare', prepare)
     with pytest.raises(ValueError, match='prepare-failed') as caught:
-        with RunContext.start(tmp_path / 'run'), local_execution():
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(memory_bytes=256 << 20)):
             data.from_items([{'n': 1}]).take_all(max_rows=10, max_bytes=1024)
     attempt = ['publication', 'storage-pause', 'fit-drain', 'fit-release']
     assert visited[:4] == attempt and len(visited) % 4 == 0
@@ -637,7 +643,7 @@ def test_real_write_replay_preflights_before_startup_and_parent_recovery(tmp_pat
         pass
 
     with pytest.raises(InterruptedAfterWrite):
-        with RunContext.start(tmp_path / 'run') as run, local_execution():
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(memory_bytes=256 << 20)) as run:
             ref = run.ref
             execute()
             original = run.journal.execution_commits('action-1')
@@ -667,11 +673,11 @@ def test_real_write_replay_preflights_before_startup_and_parent_recovery(tmp_pat
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', parent)
     if reject:
         with pytest.raises(DataflowError, match='original write still unresolved'):
-            with RunContext.resume(ref) as run, local_execution():
+            with RunContext.resume(ref) as run:
                 execute()
         assert observed == ['preflight']
     else:
-        with RunContext.resume(ref) as run, local_execution():
+        with RunContext.resume(ref) as run:
             execute()
         assert observed == ['preflight', 'startup', 'parent-recovery']
     assert (tmp_path / 'result.json').read_bytes() == written
@@ -1095,7 +1101,7 @@ def test_service_assembly_cleanup_keeps_primary_and_closes_store_when_error_cann
     monkeypatch.setattr(services, 'DriverJournalService', make_journal)
     monkeypatch.setattr(services, 'DriverServices', reject_services)
     with pytest.raises(ValueError) as caught:
-        with RunContext.start(tmp_path / 'run'), local_execution():
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(memory_bytes=256 << 20)):
             data.range(1).take_all(max_rows=1, max_bytes=4096)
     assert caught.value is primary
     assert closed == ['journal', 'store']
@@ -2888,7 +2894,7 @@ def test_original_admitted_deployment_is_passed_explicitly_to_resource_assembly(
     monkeypatch.setattr(services, 'driver_resources', assemble_resources)
     monkeypatch.setattr(driver.DataflowExecution, 'start', stop)
     with pytest.raises(ValueError) as caught:
-        with RunContext.start(tmp_path / 'run'), local_execution():
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(memory_bytes=256 << 20)):
             data.range(1).take_all(max_rows=1, max_bytes=4096)
     assert caught.value is primary
     assert len(assembled) == 1 and all(value is assembled[0] for value in admitted)
