@@ -395,7 +395,10 @@ def test_independent_chunk_source_reader_excludes_only_its_original_domain_chann
     done = completion(items, None, schema='demiflow.work_completion.v1', sources=(cursor,))
     if fault == 'ordinary-output':
         extra = replace(spec, edge_id=sha('ordinary-edge'), channel_id='ordinary', chunk_domain_id=None)
-        physical = replace(physical, exchanges=(spec, extra))
+        with pytest.raises(DataflowError):
+            # The current physical codec rejects this invalid domain earlier.
+            replace(physical, exchanges=(spec, extra))
+        return
     elif fault == 'input':
         physical = replace(physical, exchanges=(replace(spec, producer_partitions=('c',),
                                                         consumer_partitions=(work.partition_id,)),))

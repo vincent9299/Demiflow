@@ -33,6 +33,9 @@ class _Delivery:
     release_notified: bool = False
     producer_identity: tuple | None = None
     receiver_identity: tuple | None = None
+    offer: dict | None = None
+    pending_whole: str | None = None
+    pending_ack: tuple | None = None
 
     def __post_init__(self):
         if self.producer_identity is None:
@@ -104,6 +107,7 @@ class DeliveryExchange:
         self._partition_stages = {part: stage for stage in physical.stages for part in stage.partitions}
         self._domains = {spec.chunk_domain_id for spec in physical.exchanges if spec.chunk_domain_id is not None}
         self._inflight = {}
+        self._whole_inputs = {}
         self._released_peers = {}
         self._receiver_status = {}
         self._peer_history_limit = bounds.max_pending_events
@@ -237,11 +241,13 @@ class DeliveryExchange:
             physical_output=entry.physical_output, chunk_position=entry.chunk_position,
             domain_retained=entry.domain_retained, queue_state=entry.queue_state,
             queue_revision=entry.queue_revision, registration=entry.registration,
-            admission_notified=entry.admission_notified, release_notified=entry.release_notified)]))
+            admission_notified=entry.admission_notified, release_notified=entry.release_notified,
+            offer=entry.offer, pending_whole=entry.pending_whole, pending_ack=entry.pending_ack)]))
 
     def _control_metadata(self):
         """All live control descriptions share the original state allowance."""
         amount = sum(self._delivery_metadata(key, entry) for key, entry in self._inflight.items())
+        amount += sum(len(document(value['document'])) + 256 for value in self._whole_inputs.values())
         amount += sum(len(document([key, entry])) for key, entry in self._parked.items())
         amount += sum(len(document([key, proof])) for key, proof in self._park_proofs.items())
         amount += len(document([
@@ -500,6 +506,26 @@ class DeliveryExchange:
         target.send_business(command)
         return False
 
+    def dispatch_registered(self, delivery_id, *, receiver, work, assignment_epoch):
+        """Resume only this original registered offer after capture installation.
+
+        Return endpoint/command pairs for the caller's existing control pump.
+        An unknown send retries identical content; accepted or consumed inputs
+        are never queued again. This method creates no delivery or credit.
+        """
+        from .delivery_queries import dispatch_registered
+        return dispatch_registered(self, delivery_id, receiver=receiver,
+                                   work=work, assignment_epoch=assignment_epoch)
+
+    def gap_coverage(self, *, capture_id, stream, required, bounds):
+        """Project actual held/registered rows for 13's fixed required gap.
+
+        The returned immutable facts grant neither capture nor recovery rights;
+        available material still requires saving and actual adoption.
+        """
+        from .delivery_queries import gap_coverage
+        return gap_coverage(self, capture_id=capture_id, stream=stream, required=required, bounds=bounds)
+
     def receive_admission(self, payload, receiver, *, work_id, assignment_epoch):
         from ..contracts.transport import validate_transport_ack
         validate_transport_ack(payload)
@@ -539,27 +565,62 @@ class DeliveryExchange:
                 self._receiver_status[owner] = capacity, max(blocked, revision)
         return self._dispatch_receiver(owner)
 
-    def deliver_finite(self, spec, seal, by_partition):
+    def deliver_finite(self, spec, seal, by_partition, *, dispatch=True):
+        """Register one original finite delivery; optionally send its command.
+
+        With dispatch=False the receiver may be authorized but not started;
+        yield original delivery IDs without sending or creating a second ACK.
+        Whole pending work without an endpoint work yet uses bind_whole_inputs.
+        """
+        if type(dispatch) is not bool:
+            raise DataflowError('INVALID_CONTRACT', 'Finite dispatch flag must be boolean')
         self._finite_members(spec, seal)
         for partition in spec.consumer_partitions:
             target = by_partition.get(partition)
             key = identity([seal.digest, partition, 'scope-delivery'])
             if target is None:
                 continue
-            receiver = self._started_owner(target, (partition,))
+            snapshot = _binding_snapshot(target)
+            if (snapshot.installed_transport is None or snapshot.work is None
+                    or snapshot.work[2] != partition):
+                raise DataflowError('FENCED', 'Finite registration lacks its original receiver binding')
+            receiver = self._started_owner(target, (partition,)) if dispatch else _logical_identity(target, snapshot=snapshot)
             payload = {'kind': 'finite_input', 'edge_id': spec.edge_id,
                        'seal_ref': asdict(seal), 'delivery_id': key}
             descriptor = dict(payload=payload, producer=None, receiver=receiver)
             if not self._require_new(key, descriptor=descriptor):
+                if not dispatch:
+                    yield key
                 continue
-            candidate = _Delivery(None, target, None, registration=identity(descriptor), receiver_identity=receiver)
+            candidate = _Delivery(None, target, None, registration=identity(descriptor),
+                receiver_identity=receiver, offer=payload, queue_state='sent' if dispatch else 'registered')
             if len(self._inflight.keys() | self._parked.keys()) >= self._peer_history_limit:
                 raise DataflowError('CAPACITY_PENDING', 'finite input shares the original delivery window', retryable=True)
             self._check_control_growth(self._delivery_metadata(key, candidate))
             self._inflight[key] = candidate
             self._trim_recent()
-            target.send_business(dict(payload, work_id=receiver[1][0], assignment_epoch=receiver[1][1]))
-            yield target
+            if dispatch:
+                target.send_business(dict(payload, work_id=receiver[1][0], assignment_epoch=receiver[1][1]))
+            yield target if dispatch else key
+
+    def bind_whole_inputs(self, work, *, receiver, assignment_epoch, parked_channels):
+        """Bind fixed refs after 15 authorization, before dispatch/work_started.
+
+        Return 16's original delivery mapping. No input command, ACK or resource
+        grant is emitted; failed/unknown dispatch retains the same registration.
+        """
+        from .whole_registration import bind_whole_inputs
+        return bind_whole_inputs(self, work, receiver=receiver,
+                                 assignment_epoch=assignment_epoch, parked_channels=parked_channels)
+
+    def activate_whole_inputs(self, registration, *, started_event):
+        """Activate only after 08 authenticates this exact original work_started.
+
+        Previously received original ACKs resume on this same ledger; duplicate
+        starts cannot send inputs or acknowledge a different work.
+        """
+        from .whole_registration import activate_whole_inputs
+        return activate_whole_inputs(self, registration, started_event=started_event)
 
     def whole_input_refs(self, work, *, parked_channels=None):
         """Project fixed whole inputs without sending or granting consumption.
@@ -647,6 +708,15 @@ class DeliveryExchange:
                 or released and not admitted or entry.admitted and not admitted
                 or entry.released and not released):
             raise DataflowError('INVALID_CONTRACT', 'delivery acknowledgement is not a monotonic prefix')
+        if entry.pending_whole is not None:
+            previous = entry.pending_ack
+            if previous is not None and (consumed_rows < previous[0] or previous[1] and not admitted
+                                         or previous[2] and not released):
+                raise DataflowError('INVALID_CONTRACT', 'Pending whole ACK cannot regress its original prefix')
+            if previous is None:
+                self._check_control_growth(64)
+            entry.pending_ack = (consumed_rows, admitted, released)
+            return
         producer_exited = self._park_producer_exited(key, entry)
         delta = consumed_rows - entry.consumed_rows
         entry.consumed_rows = consumed_rows

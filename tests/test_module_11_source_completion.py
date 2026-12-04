@@ -149,6 +149,7 @@ def original_source_bodies(tmp_path, *, mode='memory_incremental'):
         bounds = service._bounds
         snapshot, split, services = source_fixture(RangeSource(3), bounds=bounds)
         services.store = store
+        services.host_store_domains = (store.store_id,)
         work = replace(whole, source_split_ids=(split.split_id,))
         services.work = work
         services.assignment_epoch = 3
