@@ -55,8 +55,14 @@ def _held_carrier(directory, name, check, *, missing_reason='corrupt_artifact'):
 
 
 def read_plan_artifact(directory, ref, *, max_bytes: int, deadline: float | None = None,
-                       check_read=None) -> dict:
-    """Bounded, run-relative, symlink-refusing, digest-gated carrier read."""
+                       check_read=None, decode_admit=None) -> dict:
+    """Bounded, run-relative, symlink-refusing, digest-gated carrier read.
+
+    A trusted caller may admit the actual authenticated bytearray through
+    ``decode_admit(raw)`` before JSON allocates its tree. The callback only
+    observes these bytes; it cannot replace the original carrier or identity.
+    Reading storage and caller-retained values remain that caller's owners.
+    """
     _validate_artifact_ref(ref, "artifact")
     _require(type(max_bytes) is int and max_bytes >= 0,
              "invalid_contract", "max_bytes must be a nonnegative int")
@@ -64,6 +70,8 @@ def read_plan_artifact(directory, ref, *, max_bytes: int, deadline: float | None
              "invalid_contract", "deadline must be a finite monotonic timestamp")
     _require(check_read is None or callable(check_read),
              "invalid_contract", "check_read must be callable")
+    _require(decode_admit is None or callable(decode_admit),
+             "invalid_contract", "decode_admit must be callable")
     def check():
         if check_read is not None:
             check_read()
@@ -96,6 +104,9 @@ def read_plan_artifact(directory, ref, *, max_bytes: int, deadline: float | None
     if digest.hexdigest() != ref["sha256"]:
         raise PlanContractError("corrupt_artifact", "artifact carrier digest differs")
     check()
+    if decode_admit is not None:
+        decode_admit(raw)
+        check()
     try:
         value = json.loads(raw)
     except ValueError:
