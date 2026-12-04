@@ -42,6 +42,9 @@ def initialize(ex):
 def _restore_domains(ex, image):
     """Restore bounded positions from 13's exact ACK, without old physical owners."""
     completed = ex._checkpoint.confirmed_chunk_completions(image)
+    members = ex._checkpoint.recovery_members(image, bounds=ex._bounds,
+        deadline=time.monotonic() + ex._bounds.timeout_ms / 1000)
+    _hold(ex, members, copies=2)
     for domain, frontier in image.chunk_frontiers.items():
         state = ex._chunk_domains[domain]
         state.update(source_cursors={cursor.split_id: cursor for cursor in frontier.source_cursors},
@@ -50,6 +53,15 @@ def _restore_domains(ex, image):
             source_closed=all(cursor.end_of_input for cursor in frontier.source_cursors), finished=frontier.finished)
         works = [work for work in image.cut.work_specs.values() if work.chunk is not None and work.chunk.domain_id == domain]
         works.extend(work for work in frontier.ready_work if work.chunk.domain_id == domain)
+        for member in members:
+            original = member['work']
+            if original.chunk is None or original.chunk.domain_id != domain:
+                continue
+            same = [work for work in works if work.work_id == original.work_id]
+            if any(work != original for work in same):
+                raise DataflowError('FENCED', 'Chunk recovery changed its authenticated original member')
+            if not same:
+                works.append(original)
         from demiflow.execution.checkpoint.chunk_inheritance import identity_work
         works.extend(identity_work(completed[key]) for key in (*frontier.completed, *frontier.retained_deliveries)
                      if key not in image.cut.work_specs)
@@ -112,16 +124,25 @@ def _scope_store(ex, chunk):
     return ex._store.scoped(scope, bounds=ex._bounds)
 
 
-def _decode(ex, event, *, name):
+def _decode(ex, event, *, name, completion_work=None):
     from demiflow.execution.contracts.chunk_control import decode_chunk_event
     value = decode_chunk_event(event, bounds=ex._bounds)
     if type(value) is ArtifactRef:
+        if completion_work is not None:
+            ex._control_residency.check_completion(completion_work,
+                owner=(event.allocation_id, event.boot_id, event.assignment_epoch), encoded_bytes=value.size_bytes)
+            raw = b''.join(ex._store.read(value, max_bytes=ex._bounds.max_control_bytes))
+            return decode_wire(raw, type_name=name, bounds=ex._bounds), value
         port = ex._control_residency.event_port(event) if ex._control_residency is not None else None
         if port is not None:
             port.reserve_raw(value.size_bytes)
         raw = b''.join(ex._store.read(value, max_bytes=ex._bounds.max_control_bytes))
         return (decode_wire if port is None else port.decode_wire)(raw, type_name=name, bounds=ex._bounds), value
-    return value, sha256(encode_wire(value, type_name=name, bounds=ex._bounds)).hexdigest()
+    raw = encode_wire(value, type_name=name, bounds=ex._bounds)
+    if completion_work is not None:
+        ex._control_residency.check_completion(completion_work,
+            owner=(event.allocation_id, event.boot_id, event.assignment_epoch), encoded_bytes=len(raw))
+    return value, sha256(raw).hexdigest()
 
 
 def _work(ex, chunk, *, previous_stage, producer_partition, root):
@@ -356,7 +377,9 @@ def dispatch_ready(ex, ready, *, frontiers, startup_deadline):
         return False
     ex._activate(lease, stage, deadline_ms=_startup_remaining(startup_deadline))
     endpoint = ex._endpoints[lease.allocation_id]
-    ex._dispatch_work(lease, stage, work, chunk_frontiers=frontiers, startup_deadline=startup_deadline)
+    if ex._dispatch_work(lease, stage, work, chunk_frontiers=frontiers, startup_deadline=startup_deadline) is False:
+        ex._scheduler.enqueue(ready)
+        return False
     selected_state['active'][position] = entry
     del selected_state['ready'][position]
     ex._await_work_starts((work.work_id,), deadline=startup_deadline)
@@ -610,6 +633,8 @@ def _retire_confirmed_durable(ex, domain_id):
         for key in members:
             work = ex._works.pop(key)
             ex._pending_completions.pop(key, None)
+            if ex._control_residency is not None:
+                ex._control_residency.retire_completion(key)
             ex._phase_work_assignments.pop(key, None)
             ex._work_restore_refs.pop(key, None)
             ex._started_works.discard(key)
@@ -686,12 +711,21 @@ def _retire_confirmed_memory(ex, domain_id):
                     or entry['chunk'].start_cursor.split_id not in source.source_split_ids):
                 raise DataflowError('FENCED', 'Memory retirement changed its original source work')
             try:
-                _hold(ex, (custody, entry['chunk'], original, members), copies=8)
+                terminal = entry['completion']
+                terminal_work = ex._works[terminal.work_id]
+                terminal_owner = ex._phase_work_assignments[terminal.work_id]
+                if ex._pending_completions[terminal.work_id]['completion'] != terminal:
+                    raise DataflowError('FENCED', 'Retirement changed its actual terminal completion')
+                terminal_binding = dict(zip(('allocation_id', 'boot_id', 'assignment_epoch'), terminal_owner))
+                _hold(ex, (custody, entry['chunk'], original, members, terminal_work, terminal,
+                           terminal_binding), copies=8)
                 from ..contracts.memory_retirement import MemoryRetirementFact, SCHEMA
                 fact = MemoryRetirementFact(SCHEMA, ex._action.action_id, ex._physical.plan_id,
                     ex._physical.plan_revision, domain_id, entry['chunk'], entry['completion'].work_id,
                     source_id, *owner, entry['source_hold'],
-                    entry['source_ref'] if type(entry['source_ref']) is ArtifactRef else None, custody, bounds=ex._bounds)
+                    entry['source_ref'] if type(entry['source_ref']) is ArtifactRef else None, custody,
+                    terminal_work=terminal_work, terminal_completion=terminal,
+                    terminal_binding=terminal_binding, bounds=ex._bounds)
                 # These are original holders transferred from the retiring work
                 # maps, not new completion or source authority. No root is dropped.
                 slot = dict(fact=fact, chunk=entry['chunk'], work=entry['work'], completion=entry['completion'],
@@ -723,6 +757,8 @@ def _retire_confirmed_memory(ex, domain_id):
         for key in members:
             work = ex._works.pop(key)
             ex._pending_completions.pop(key)
+            if ex._control_residency is not None:
+                ex._control_residency.retire_completion(key)
             ex._phase_work_assignments.pop(key)
             ex._work_restore_refs.pop(key, None)
             ex._started_works.discard(key)
@@ -827,6 +863,8 @@ def _retire_acked_memory(ex, domain_id):
         for key in members:
             ex._works.pop(key)
             ex._pending_completions.pop(key)
+            if ex._control_residency is not None:
+                ex._control_residency.retire_completion(key)
             ex._phase_work_assignments.pop(key)
             ex._work_restore_refs.pop(key, None)
             ex._started_works.discard(key)
@@ -884,7 +922,7 @@ def accept_completion(ex, event):
             or event.work_id not in ex._started_works):
         raise DataflowError('FENCED', 'Chunk completion lacks its actual original dispatched finish')
     if work.chunk is not None:
-        value, ref = _decode(ex, event, name='WorkCompletion')
+        value, ref = _decode(ex, event, name='WorkCompletion', completion_work=work)
         domain = work.chunk.domain_id
     else:
         domain, = (domain for domain, state in ex._chunk_domains.items() if work.stage_id == state['stages'][0])
@@ -948,8 +986,8 @@ def accept_completion(ex, event):
         if work.chunk is not None and type(ref) is ArtifactRef:
             item['transfer_operation_id'] = reply.operation_id
     ex._pending_completions[work.work_id] = item
+    ex._control_residency.adopt_completion(work.work_id)
     if work.chunk is None:
-        ex._control_residency.adopt_completion(work.work_id)
         state['source_closed'] = all(cursor.end_of_input for cursor in state['source_cursors'].values())
         ex._checkpoint.observe_source_eoi(value.sources)
     elif ex._cut is None:

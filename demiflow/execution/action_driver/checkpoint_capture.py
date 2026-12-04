@@ -46,6 +46,8 @@ class CaptureRound:
         self.completed = {}
         self.inline_completed = {}
         self.saver_requests = {}
+        from .gap_handoff import GapHandoff
+        self.gaps = GapHandoff(self)
         self.completion_frontiers = dict(getattr(execution._restore_image, 'completed_work', {}))
         self.completion_frontiers.update(completed)
         self.sent = set()
@@ -108,7 +110,7 @@ class CaptureRound:
                 self.captured, self.saved, self.released, self.boundary_digests, self.input_boundaries,
                 self.completed, self.inline_completed, self.saver_requests,
                 self.completion_frontiers, self.sent, self.registered,
-                self.anchor_by_work, self.groups, self.work_order, self.downstream)
+                self.anchor_by_work, self.groups, self.work_order, self.downstream, self.gaps.control_state())
 
     def _register(self, anchor):
         """Freeze this unit only when its downstream boundary is available."""
@@ -177,6 +179,8 @@ class CaptureRound:
         e = self.execution
         if e._cancelled or e._publication_stopping:
             return  # Late original receipts must not admit another local save.
+        for receiver_id, producer_id in tuple(self.gaps.waiting):
+            self._forward(receiver_id, producer_id)
         for work_id, event in self.completed.items():
             if work_id in self.saved:
                 if work_id not in self.released:
@@ -254,6 +258,9 @@ class CaptureRound:
 
     def observe(self, event):
         e = self.execution
+        if self.gaps.observe(event):
+            self.advance()
+            return
         registration = self.registrations.get(event.work_id)
         if (registration is None or event.payload['cut_id'] != self.cut.cut_id
                 or event.payload['capture_id'] != registration.capture_id):
@@ -352,23 +359,21 @@ class CaptureRound:
                     else {'output_frontier': thaw_json(self.captured[producer_id])})
         boundary = self.input_boundaries.get(receiver_id)
         if boundary is not None:
-            from ..contracts.local_boundary import checkpoint_stream_id
-            # Current whole cuts retain their dispatch gate. Their existing
-            # business handle saves the gap; no successor material saver may
-            # be inferred. 13 checks this empty set against its actual registry
-            # and refuses closure if any saver remains registered/unadopted.
-            saver_sets = [dict(schema='demiflow.checkpoint_saver_set.v1',
-                stream=thaw_json(item['stream']), boundary_digest=self.boundary_digests[receiver_id],
-                members=[], closed=True) for item in boundary['streams']
-                if item['stream']['producer_partition'] == partition
-                and any(edge.edge_id == item['stream']['edge_id'] for edge in edges)]
-            saver_sets.sort(key=lambda item: checkpoint_stream_id(item['stream']))
-            e._checkpoint.seal_gap_savers(self.cut.cut_id, work_id=receiver_id, saver_sets=saver_sets)
+            try:
+                saver_sets = self.gaps.saver_sets(receiver_id, partition, edges)
+            except DataflowError as error:
+                if error.code not in ('CAPACITY_PENDING', 'UNKNOWN_EFFECT'):
+                    raise
+                self.gaps._hold((receiver_id, producer_id))
+                self.gaps.waiting.add((receiver_id, producer_id))
+                return
             frontier.update(schema='demiflow.checkpoint_frontier_control.v2', saver_sets=saver_sets)
         e._endpoints[allocation].send_checkpoint_frontier(dict(kind='checkpoint_frontier',
             cut_id=self.cut.cut_id, capture_id=self.registrations[receiver_id].capture_id,
             work_id=receiver_id, assignment_epoch=epoch, **frontier))
+        self.gaps.waiting.discard((receiver_id, producer_id))
 
     @property
     def all_released(self):
-        return self.registered == self.groups.keys() and self.released == self.registrations.keys()
+        return (self.registered == self.groups.keys() and self.released == self.registrations.keys()
+                and self.gaps.all_released and not self.gaps.waiting)

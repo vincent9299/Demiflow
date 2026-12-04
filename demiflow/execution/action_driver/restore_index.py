@@ -1,10 +1,33 @@
 """Original 13-verified physical restore projection and its material lifetime."""
+import time
 from ..contracts.dataflow_errors import DataflowError
+
+
+def member_work(ex, candidate):
+    """Select the unchanged work, including input refs, from 13's ACK set."""
+    image = ex._restore_image
+    state = ex._restore_indexes.get(image.commit_id)
+    if state is not None:
+        if state['image'] is not image:
+            raise DataflowError('FENCED', 'Restore work changed its original authenticated generation')
+        members = state['members']
+    else:
+        members = ex._checkpoint.recovery_members(image, bounds=ex._bounds,
+            deadline=time.monotonic() + ex._bounds.timeout_ms / 1000)
+        ex._control_residency.reserve_retained(members, copies=2)
+    for member in members:
+        work = member['work']
+        if work.work_id == candidate.work_id:
+            if (work.stage_id, work.partition_id, work.source_split_ids, work.chunk) != (
+                    candidate.stage_id, candidate.partition_id, candidate.source_split_ids, candidate.chunk):
+                raise DataflowError('FENCED', 'Restore work changed its original sealed coordinates')
+            return work
+    return None
 
 
 def prepare(ex):
     image = ex._restore_image
-    if image is None or image.cut.final or not image.resume_work_ids:
+    if image is None or image.cut.final:
         return None
     states = ex._restore_indexes
     existing = states.get(image.commit_id)
@@ -22,11 +45,17 @@ def prepare(ex):
     # Reserve before encoding or creating the full per-work mapping. The same
     # original driver writer protects every intermediate carrier on failure.
     ex._control_residency.reserve_retained(image, copies=6)
+    members = ex._checkpoint.recovery_members(image, bounds=ex._bounds,
+        deadline=time.monotonic() + ex._bounds.timeout_ms / 1000)
+    if not members:
+        return None
     refs = {}
     stages = {stage.stage_id: stage for stage in ex._physical.stages}
-    for key in image.resume_work_ids:
-        work = image.cut.work_specs[key]
-        refs[key] = ex._prepare_work_restore(work, stages[work.stage_id], refresh=True)
+    for member in members:
+        work = member['work']
+        key = work.work_id
+        refs[key] = ex._prepare_work_restore(work, stages[work.stage_id], refresh=True,
+            recovery_member=member)
         if refs[key] is None:
             raise DataflowError('FENCED', 'Verified resume work lost its original restore carrier')
     raw = encode_wire(image, type_name='RecoveryImage', bounds=ex._bounds)
@@ -39,7 +68,7 @@ def prepare(ex):
     index_ref = ex._store.put(iter((raw,)), max_bytes=ex._bounds.max_control_bytes, media_type=MEDIA)
     binding = restore_index_binding(index, index_ref=index_ref, bounds=ex._bounds)
     owner = identity(['driver-physical-restore', ex._action.action_id, ex._attempt(), image.commit_id])
-    state = dict(image=image, image_ref=image_ref, refs=refs, index=index,
+    state = dict(image=image, image_ref=image_ref, refs=refs, index=index, members=members,
                  index_ref=index_ref, binding=binding, owner=owner, held=False, loading=set())
     ex._control_residency.reserve_retained(state)
     states[image.commit_id] = state  # Keep the original owner even if retain is ambiguous.
