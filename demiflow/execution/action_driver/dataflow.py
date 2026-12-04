@@ -668,6 +668,7 @@ class DataflowExecution:
             plan_id=self._physical.plan_id, plan_revision=self._physical.plan_revision,
             lease=lease, sealed=self._sealed, stages=(stage,), inputs=inputs, outputs=outputs,
             source_splits=splits, restore_refs=restore_refs, bounds=self._bounds,
+            native_call_schema=self._physical.native_call_schema,
             native_limits=self._native_limits,
             exchange_shared_min_bytes=self.services.exchange_shared_min_bytes)
 

@@ -960,8 +960,14 @@ def test_whole_completion_can_share_original_pending_map_with_inline_chunk():
         holds.append((original, owner))
         return SimpleNamespace(present=True, charged_bytes=0)
 
+    from test_runtime_v3_c import make
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
+    from demiflow.execution.scheduler.control_budget import ControlBudget
     execution = object.__new__(driver.DataflowExecution)
-    execution._bounds, execution._control_residency = bounds, None
+    for field in _RETAINED_FIELDS:
+        setattr(execution, field, None if field in ('_chunk_gc_cursor', '_observation_labels', '_terminal_satisfaction') else {})
+    execution._polled_events = deque()
+    execution._bounds = bounds
     execution._works = {work.work_id: work}
     execution._chunk_domains = {}
     execution._phase_work_assignments = {work.work_id: (value.allocation_id, value.boot_id, value.assignment_epoch)}
@@ -975,14 +981,29 @@ def test_whole_completion_can_share_original_pending_map_with_inline_chunk():
     execution._store = SimpleNamespace(read=lambda original, **kw: iter((raw,)), retain_closure=retain)
     execution._cut = None
     execution._send_completion_accepted = accepted.append
-    event = SimpleNamespace(work_id=work.work_id, allocation_id=value.allocation_id,
-        boot_id=value.boot_id, assignment_epoch=value.assignment_epoch, payload_ref=ref)
+    stage = physical.stages[0]
+    execution._graph = make('DataflowGraph', action_id=value.action_id, dag_id=physical.dag_id,
+        nodes=(make('GraphNode', occurrence_id=stage.occurrences[0], kind='transform',
+                    kernel=make('KernelSpec', kind='map', state='none')),), sources=(), edges=(), value_edges=())
+    budget = ControlBudget(capacity_bytes=16 << 20, completion_bytes=8 << 20, ingress_bytes=1 << 20)
+    residency = execution._control_residency = DriverControlResidency(execution, budget)
+    lease = SimpleNamespace(allocation_id=value.allocation_id, boot_id=value.boot_id)
+    residency.reserve_completion(work, lease, graph=execution._graph, physical=physical, stage=stage)
+    residency.bind_completion(work, owner=execution._phase_work_assignments[work.work_id])
+    event = make('WorkerEvent', schema='demiflow.dataflow_event.v4', kind='work_finished',
+        work_id=work.work_id, allocation_id=value.allocation_id, boot_id=value.boot_id,
+        assignment_epoch=value.assignment_epoch, payload_ref=ref)
+    assert residency.admit_event(event)
     execution._accept_work_completion(event)
     execution._accept_work_completion(event)
     assert execution._pending_completions['original-other-domain'] is inline
     assert execution._pending_completions[work.work_id]['completion'] == value
     assert len(holds) == 1 and holds[0][0] == ref
     assert accepted == [work.work_id, work.work_id]
+
+    residency.finish_event(event)
+    residency.close()
+    assert not any(budget.usage().values())
 
 
 def test_late_completion_after_actual_release_does_not_reenter_source_grants_or_worker():
