@@ -3,15 +3,44 @@ from demiflow.data.dataset import Dataset
 from demiflow.data.plan import LogicalPlan
 from demiflow.data.sources import ItemsSource
 from demiflow.execution.scheduler.residency import finite_phases, value_predecessors
-from test_training_dataflow_plan import capture, place, recipe
+from test_training_dataflow_plan import capture, recipe
+
+
+def placed(dataset):
+    """Use actual declared source snapshots for the mandatory completion proof."""
+    from types import SimpleNamespace
+    from demiflow.execution.contracts.dataflow import ArtifactRef, HostDescriptor
+    from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits
+    from demiflow.planning.dataflow_place import compile_physical_dataflow
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    from test_runtime_v3_s import FakeStore
+    compiled = capture(dataset)
+    graph = compiled.graph
+    policy, bounds = resolve_runtime_policy({}, {}, provider='local')
+    store = FakeStore()
+    snapshots, splits = [], []
+    for declaration in compiled.declarations:
+        if declaration.source_spec is None:
+            continue
+        snapshot = snapshot_source(declaration.source_spec,
+            action=SimpleNamespace(action_id=graph.action_id), store=store,
+            bounds=bounds, source_id=declaration.occurrence_id, policy=policy)
+        snapshots.append(snapshot)
+        splits.extend(plan_source_splits(snapshot, declaration.source_spec,
+            target_partitions=1, bounds=bounds, required_domain='local'))
+    host = HostDescriptor('node', 'local', 'test', (policy.store_id,),
+        {'cpu': 64, 'memory_bytes': 1 << 46}, (), source_domains=('local',))
+    physical = compile_physical_dataflow(graph, tuple(snapshots), tuple(splits), policy=policy,
+        hosts=(host,), bounds=bounds, constants_ref=ArtifactRef('a' * 64, 1, 'local', 'a', 'application/json'),
+        source_domains={source: 'local' for source in graph.sources})
+    return graph, physical
 
 
 def test_independent_prediction_rows_can_stream_after_exact_model_dependency():
     owner = object()
     train = Dataset(ItemsSource(({'x': 'train'},)), LogicalPlan(), owner)
     holdout = Dataset(ItemsSource(({'x': 'holdout'},)), LogicalPlan(), owner)
-    graph = capture(holdout.map_batches(train.fit(recipe=recipe()).select(steps=[2]))).graph
-    physical = place(graph)
+    graph, physical = placed(holdout.map_batches(train.fit(recipe=recipe()).select(steps=[2])))
     prediction = next(n.occurrence_id for n in graph.nodes if 'predict_step' in n.kernel.configuration)
     incident = {e.edge_id for e in graph.edges if prediction in (e.producer, e.consumer)}
     assert all(e.mode == 'memory_incremental' for e in physical.exchanges if e.edge_id in incident)
@@ -24,8 +53,7 @@ def test_independent_prediction_rows_can_stream_after_exact_model_dependency():
 def test_shared_training_source_cannot_wait_for_its_own_model_in_memory_cohort():
     owner = object()
     train = Dataset(ItemsSource(({'x': 'train'},)), LogicalPlan(), owner)
-    graph = capture(train.map_batches(train.fit(recipe=recipe()).select(steps=[2]))).graph
-    physical = place(graph)
+    graph, physical = placed(train.map_batches(train.fit(recipe=recipe()).select(steps=[2])))
     prediction = next(n.occurrence_id for n in graph.nodes if 'predict_step' in n.kernel.configuration)
     incoming = {e.edge_id for e in graph.edges if e.consumer == prediction}
     outgoing = {e.edge_id for e in graph.edges if e.producer == prediction}
@@ -43,8 +71,7 @@ def test_model_relaxation_preserves_ordered_branch_material_and_full_cohort_prog
     fit = train.fit(recipe=recipe())
     first = holdout.map_batches(fit.select(steps=[2]))
     second = holdout.map_batches(fit.select(steps=[4]))
-    graph = capture(first.union(second, ordered=True)).graph
-    physical = place(graph)
+    graph, physical = placed(first.union(second, ordered=True))
     required = _ordered_union_material_edges(graph, physical.sources)
     ordered = [e for e in physical.exchanges if e.edge_id in required]
     assert ordered and all(e.mode == 'finite_sealed' for e in ordered)

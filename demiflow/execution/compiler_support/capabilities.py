@@ -77,6 +77,19 @@ def checkpoint_business_minimum(*, bounds):
     return completion_business_minimum(bounds=bounds)
 
 
+def whole_completion_bound(graph, physical, *, stage, work):
+    """Compose the original member and format owners without creating a hold.
+
+    The work is an immutable declaration from the same original plan. This
+    query neither authorizes its inputs nor constructs any execution service.
+    Unknown members remain unknown through the format proof.
+    """
+    from demiflow.execution.worker.checkpoint_budget import work_completion_member_limits
+    from demiflow.execution.contracts.control_memory import work_completion_format_bound
+    return work_completion_format_bound(work_completion_member_limits(
+        graph, physical, stage=stage, work=work))
+
+
 def check_action(kind, arguments=None):
     """Shared declaration/runtime gate; no alternate checkpoint execution path."""
     arguments = arguments or {}

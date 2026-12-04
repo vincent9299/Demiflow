@@ -108,6 +108,52 @@ def test_sort_floor_contains_the_actual_algorithm_window_without_enlarging_bound
                             bounds=replace(bounds, max_resident_bytes=floor - 1))
 
 
+def test_real_sort_storage_proof_survives_fusion_and_reaches_selected_candidate():
+    from types import SimpleNamespace
+    from demiflow.data.plan import LogicalPlan, SortOp
+    from demiflow.data.sources import RangeSource
+    from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
+    from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits
+    from demiflow.planning.dataflow_compile import lower_action
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    from demiflow.planning.dataflow_budget import complete_input_residency
+    policy, bounds = resolve_runtime_policy({}, {}, provider='local')
+    # A declared roomy batch window admits the original finite sort proof.
+    # Compiler selection must not grow this bound or the kernel's request.
+    bounds = replace(bounds, max_batch_bytes=256 << 20, max_resident_bytes=2 << 30)
+    source = RangeSource(3)
+    action = CompileAction(kind='run', source=source, plan=LogicalPlan((SortOp(('id',)),)),
+                           arguments={}, action_id='sort-spill')
+    graph = lower_action(action, bounds=bounds, inputs=CompileInputs()).graph
+    snapshot = snapshot_source(source, action=SimpleNamespace(action_id=action.action_id),
+        store=None, bounds=bounds, source_id=graph.sources[0], policy=policy)
+    splits = plan_source_splits(snapshot, source, target_partitions=1, bounds=bounds, required_domain='local')
+    hosts = (HostDescriptor('host', 'local', 'test', (policy.store_id,),
+        {'cpu': 64, 'memory_bytes': 1 << 46}, ('process',), source_domains=('local',)),)
+    args = dict(policy=policy, bounds=bounds, hosts=hosts,
+        constants_ref=ArtifactRef('a' * 64, 1, 'local', 'a', 'application/json'),
+        source_domains={graph.sources[0]: 'local'})
+    baseline = _compile_whole_physical(graph, (snapshot,), splits, **args)
+    physical = _compile_physical(graph, (snapshot,), splits, **args)
+    occurrence, = (node.occurrence_id for node in graph.nodes if node.kernel.kind == 'SortOp')
+    stage, = (stage for stage in physical.stages if occurrence in stage.occurrences)
+    assert stage.occurrences == (occurrence,)
+    proof = complete_input_residency(graph, occurrence, stage, (snapshot,), splits, bounds=bounds, policy=policy)
+    assert proof is not None and proof['storage_bytes'] > 0
+    assert dict(stage.kernel_spill_bytes) == {occurrence: proof['storage_bytes']}
+    incoming = {edge.edge_id for edge in graph.edges if edge.consumer == occurrence}
+    assert all(edge.mode == 'memory_incremental' for edge in physical.exchanges if edge.edge_id in incoming)
+    assert physical.residency.required_spill_bytes == proof['storage_bytes']
+    assert physical.residency.required_spill_bytes < baseline.residency.required_spill_bytes
+    assert physical.bounds == bounds and physical.splits == splits
+    validate_physical_dataflow(graph, physical, progress_bound=False)
+    forged_stage = replace(stage, kernel_spill_bytes={occurrence: proof['storage_bytes'] - 1})
+    forged = replace(physical, stages=tuple(forged_stage if value == stage else value for value in physical.stages))
+    forged = replace(forged, plan_id=compute_physical_digest(forged))
+    with pytest.raises(DataflowError, match='complete residency proof'):
+        validate_physical_dataflow(graph, forged, progress_bound=False)
+
+
 @pytest.mark.parametrize('partitions', [1, 4])
 def test_real_finite_memory_repartition_keeps_every_original_row(tmp_path, partitions):
     from demiflow import data

@@ -6,7 +6,6 @@ from dataclasses import replace
 
 from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds, InputPort, KernelSpec, thaw_json
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.planning.dataflow_budget import _model_profile
 
 
@@ -17,12 +16,11 @@ def _model(operation, facts, *, program_ref, bounds):
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Operator has no complete passive model definition')
     kind, state, role = definition['kind'], definition['state'], definition['resource_role']
     config = thaw_json(definition['configuration'])
-    # This is the compiler's new declaration identity, over the complete
-    # normalized configuration. Program identity still uses the original 06
-    # recursion through operator_identity_facts; historical seals are untouched.
-    if 'node_id' not in config:
-        config['node_id'] = (identity(['routed-prompt', config]) if facts['model'] == 'routed_prompt'
-                             else getattr(operation, 'node_id', None) or identity(['model-node', kind, config]))
+    # The domain owner preserves the original identity's calculation point,
+    # including routed children. Rehashing the final settings here would
+    # silently change model/cache identity when a factory adds its settings.
+    if not isinstance(config.get('node_id'), str) or not config['node_id']:
+        raise DataflowError('INVALID_CONTRACT', 'Passive model definition lacks its original node identity')
     profile = _model_profile(role, bounds, config.get('concurrency', 1), state, operation=operation)
     devices = config.get('managed_http_devices')
     if devices:

@@ -653,7 +653,7 @@ class _Capture:
                   program_ref: ArtifactRef | None) -> int:
         self._check_node_budget()
         if kind in {'transform', 'relational'} and 'execution_contract' not in kernel.configuration:
-            kernel = _with_operator_facts(kernel)
+            raise _error('INVALID_CONTRACT', 'Captured operator lacks its original passive execution facts')
         index = len(self.nodes)
         occurrence = _hash(["dataflow-occurrence-v3", self.action_id, index])
         configuration = _plain(kernel.configuration)
@@ -780,6 +780,12 @@ class _Capture:
             configuration.update(bulk_key_hydration=True, lance_key_source=self.nodes[child_indices[0][0]].occurrence_id,
                                  payload_columns=list(fixed_exclusion[1]))
             kernel = replace(kernel, configuration=configuration)
+        # Relational sources bypass compile_kernel_spec but still need the
+        # same owner facts. In particular their native adapter has a lifecycle;
+        # an empty compiler-made contract cannot stand in for that projection.
+        from demiflow.execution.compiler_support.dataflow_native import describe_operator
+        facts = describe_operator(source, bounds=self.bounds)
+        kernel = _with_operator_facts(kernel, operation=source, facts=facts, bounds=self.bounds)
         index = self._add_node("relational", kernel, semantic, {}, code_identity, None)
         self._remember_codec_window(index)
         if reducer is not None:

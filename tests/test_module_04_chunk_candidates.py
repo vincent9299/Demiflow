@@ -6,7 +6,7 @@ import pytest
 
 from demiflow import data
 from demiflow.planning import dataflow_chunks, dataflow_place
-from test_checkpoint_work_window import prepared
+from test_module_04_runtime_fixtures import prepared
 from test_chunk_physical_candidate import LIMITS
 
 

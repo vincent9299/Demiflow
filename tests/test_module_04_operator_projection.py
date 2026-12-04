@@ -26,6 +26,9 @@ def test_actual_domain_projection_reaches_unique_kernel(tmp_path, case, kind):
     assert all(config[key] == value for key, value in definition['configuration'].items())
     assert node.kernel.state == definition['state']
     assert config['node_id'] and config['execution_contract']['lifecycle'] == facts['lifecycle']
+    assert config['node_id'] == definition['configuration']['node_id']
+    for route in config.get('routes', {}).values():
+        assert route['node_id']  # Original child model identity also survives.
     declaration, = (item for item in compiled.declarations if item.occurrence_id == node.occurrence_id)
     assert declaration.callable_spec is not None
     if config.get('managed_http_devices'):
@@ -45,3 +48,44 @@ def test_projection_unknown_native_bytes_cannot_replace_original_udf_grant():
     assert facts['resident_bytes'] is None and facts['instance_share_bytes'] is None
     assert default_profile(operation, bounds=bounds).requests['memory_bytes'] >= (
         bounds.max_batch_bytes + bounds.max_row_bytes)
+
+
+@pytest.mark.parametrize('kind', ['fetch', 'receipt', 'ordinary'])
+def test_original_native_read_roots_reach_sealed_kernel(tmp_path, kind):
+    from demiflow import data
+    from demiflow.collect import FetchPolicy, LocalSource, ReadDocumentReceipt
+    from demiflow.data.plan import CallableSpec, MapOp
+    from demiflow.execution.contracts.recovery_contract import RunRef
+    from demiflow.execution.compiler_support.dataflow_native import describe_operator
+    from demiflow.planning.dataflow_compile import compile_kernel_spec
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    _, bounds = resolve_runtime_policy({}, {}, provider='local')
+    root = str(tmp_path / 'original')
+    if kind == 'fetch':
+        operation = data.range(1).map_fetch(policy=FetchPolicy(local=LocalSource(root)),
+                                            concurrency=1)._plan.operations[-1]
+    elif kind == 'receipt':
+        operation = MapOp(CallableSpec.create(ReadDocumentReceipt(column='receipt', output='value',
+            run_ref=RunRef(root, 'original-run'))))
+    else:
+        operation = MapOp(CallableSpec.create(lambda row: row))
+    facts = describe_operator(operation, bounds=bounds)
+    expected = () if kind == 'ordinary' else (root,)
+    assert facts['local_read_roots'] == expected
+    kernel = compile_kernel_spec(operation, program_ref=None, bounds=bounds)
+    assert tuple(kernel.configuration.get('local_read_roots', ())) == expected
+
+
+@pytest.mark.parametrize('case', ['join', 'union', 'exclude_keys', 'fit_predict'])
+def test_relational_source_uses_owner_lifecycle_before_program_staging(tmp_path, case):
+    from compile_contract_corpus import Context
+    from test_dataflow_configuration import lower_case
+    from demiflow.execution.contracts.operator_execution import require_execution_contract
+    compiled, _, _, _ = lower_case(case, Context(tmp_path))
+    relational = [node for node in compiled.graph.nodes if node.kind == 'relational']
+    assert relational
+    require_execution_contract(compiled.graph, historical=False)
+    for node in relational:
+        lifecycle = node.kernel.configuration['execution_contract']['lifecycle']
+        assert lifecycle['resolution'] == 'static'
+        assert set(lifecycle['hooks'].values()) == {False}

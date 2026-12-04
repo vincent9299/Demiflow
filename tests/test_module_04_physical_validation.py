@@ -58,7 +58,9 @@ def test_control_and_simultaneous_memory_are_rechecked(plans):
                                      declared=physical.residency.control_reserved_bytes).reserved(group)
     assert required + reserved <= physical.bounds.max_resident_bytes
     changed = replace(physical, bounds=replace(physical.bounds, max_resident_bytes=required + reserved - 1))
-    with pytest.raises(DataflowError, match='resident|memory'):
+    # The lower RAM ceiling also changes the original C component. Rejecting
+    # its stale sealed composition is stronger than reaching the cohort check.
+    with pytest.raises(DataflowError, match='resident|memory|C/O/S/H composition'):
         validate(graph, changed)
 
 

@@ -1,7 +1,7 @@
 """Compiler capture queries keep the original sealed source format evidence."""
 from demiflow import data
 from demiflow.execution.compiler_support.capabilities import checkpoint_capture_memory
-from test_checkpoint_work_window import prepared
+from test_module_04_runtime_fixtures import prepared
 
 
 def test_native_capture_uses_original_snapshots_after_source_is_gone(tmp_path):

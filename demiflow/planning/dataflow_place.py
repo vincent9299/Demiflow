@@ -968,7 +968,58 @@ def _check_bounds(bounds: Bounds) -> None:
             raise _error("BUDGET_EXCEEDED", "bounds field must be a positive int (0 never means unlimited)", field=name)
 
 
-def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow, *, progress_bound: bool = True) -> None:
+def validate_whole_completion_bounds(graph, physical):
+    """Prove mandatory whole-work formats inside the original sealed grants.
+
+    C excludes publication, driver operations and checkpoint H. This checks
+    the enclosing capacity only; the driver's original ControlBudget still
+    admits and retains each actual completion in its own completion lane.
+    Candidate search calls this only after choosing the full physical layout,
+    so a discarded whole candidate cannot veto a proved chunk alternative.
+    """
+    from demiflow.execution.compiler_support.capabilities import whole_completion_bound
+    from demiflow.execution.contracts.dataflow import PartitionWork, stage_work_buffer_bytes
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+    from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
+    reservation = PublicationReservation(graph, physical.stages, physical.bounds,
+        declared=physical.residency.control_reserved_bytes,
+        checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes)
+    control = reservation.base - reservation.operation_bytes
+    chunk_members = {occ for chunk in physical.chunk_policies.values() for occ in chunk.occurrences}
+    sources = {node.occurrence_id for node in graph.nodes if node.kind == 'source'}
+    source_splits = {source: tuple(split.split_id for split in physical.splits
+                                  if split.source_id == source) for source in sources}
+    for stage in physical.stages:
+        if chunk_members.intersection(stage.occurrences) and not sources.intersection(stage.occurrences):
+            continue  # Row chunks use their complete chunk-format proof.
+        # A chunk domain's source reader still has its original whole work
+        # and final cursor/EOI completion. Its consumer chunks cannot replace
+        # that mandatory format or lend it coordinator H.
+        for index, partition in enumerate(stage.partitions):
+            originals = tuple(split for occurrence in stage.occurrences if occurrence in sources
+                for offset, split in enumerate(source_splits[occurrence])
+                if offset % len(stage.partitions) == index)
+            work = PartitionWork('demiflow.partition_work.v1',
+                compute_whole_work_id(graph.action_id, physical.plan_revision, stage.stage_id, partition),
+                stage.stage_id, partition, originals, ())
+            proof = whole_completion_bound(graph, physical, stage=stage, work=work)
+            if proof is None:
+                raise _error('UNSUPPORTED_CAPABILITY', 'Whole completion has no complete original member/format proof',
+                             stage_id=stage.stage_id, partition_id=partition)
+            workspace = stage_work_buffer_bytes(physical, work=work)
+            if workspace is None:
+                raise _error('UNSUPPORTED_CAPABILITY', 'Whole completion has no original work workspace',
+                             stage_id=stage.stage_id)
+            if (proof.encoded_bytes > min(physical.bounds.max_control_bytes, physical.bounds.max_state_bytes)
+                    or proof.peak_bytes > min(control, workspace, physical.bounds.max_resident_bytes)):
+                raise _error('RESOURCE_INFEASIBLE', 'Whole completion exceeds its original control or work workspace',
+                    stage_id=stage.stage_id, partition_id=partition,
+                    encoded_bytes=proof.encoded_bytes, peak_bytes=proof.peak_bytes,
+                    control_bytes=control, work_bytes=workspace)
+
+
+def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow, *, progress_bound: bool = True,
+                               completion_bound: bool = True) -> None:
     _validate_execution_terminals(graph)
     if physical.schema not in ("demiflow.physical_dataflow.v8", "demiflow.physical_dataflow.v7", "demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v5",
                               "demiflow.physical_dataflow.v4" if graph.jobs else "demiflow.physical_dataflow.v3"):
@@ -1261,6 +1312,8 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
         raise _error("INVALID_CONTRACT", "physical plan lacks constants_ref")
     if compute_physical_digest(physical) != physical.plan_id:
         raise _error("INVALID_CONTRACT", "plan_id does not match the canonical physical projection")
+    if completion_bound and physical.schema == 'demiflow.physical_dataflow.v8':
+        validate_whole_completion_bounds(graph, physical)
 
 
 def _refine_source_partitions(
@@ -1746,7 +1799,7 @@ def _restricted_transport_selection(graph, snapshots, splits, *, policy, hosts, 
     physical = replace(physical, exchanges=exchanges, plan_id='0' * 64)
     physical = replace(physical, plan_id=compute_physical_digest(physical))
     try:
-        validate_physical_dataflow(graph, physical, progress_bound=False)
+        validate_physical_dataflow(graph, physical, progress_bound=False, completion_bound=False)
     except DataflowError as invalid:
         error.add_note('transport: restricted selection is not provable: ' + str(invalid))
         raise error from invalid
@@ -1766,6 +1819,7 @@ def _bind_execution_progress(graph, physical, *, node_groups):
         ExecutionLimits(maximum, group=group)
     derived = _derive_execution_progress(graph, physical, node_groups=node_groups)
     if derived is None:
+        validate_physical_dataflow(graph, physical)
         return physical
     progress, group_progress = derived
     residency = replace(physical.residency, execution_progress=progress, execution_group_progress=group_progress)
@@ -2146,7 +2200,11 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         stages = fuse_relational_regions(graph, stages, policy=policy, bounds=bounds, hosts=hosts,
                                         snapshots=snapshots if _allow_specialized_relations else (), source_domains=source_domains)
         from .dataflow_finite_fusion import fuse_finite_suffix
-        stages = fuse_finite_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
+        # A proved direct-input kernel needs its original independent grant
+        # and spill share. Compare that complete candidate with the ordinary
+        # fused layout instead of fusing away the only proved alternative.
+        stages = fuse_finite_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts,
+                                   source_domains=source_domains, preserve_occurrences=finite_memory)
     stages = select_fusion_groups(graph, stages, policy=policy, source_domains=source_domains, hosts=hosts)
     from .dataflow_graph_adapter import specialize_graph_stages, specialize_graph_exchanges
     stages = specialize_graph_stages(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
@@ -2358,7 +2416,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         constants_ref=constants_ref,
     )
     physical = replace(physical, plan_id=compute_physical_digest(physical))
-    validate_physical_dataflow(graph, physical, progress_bound=False)
+    validate_physical_dataflow(graph, physical, progress_bound=False, completion_bound=False)
     if graph.jobs:
         from .dataflow_training import validate_training_inputs
         validate_training_inputs(graph, physical, bounds=bounds)

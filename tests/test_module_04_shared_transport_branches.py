@@ -18,11 +18,31 @@ from demiflow.operator_llm.parser import parse_prompt_pack
 from demiflow.planning.dataflow_compile import lower_action
 from demiflow.planning.dataflow_place import compile_physical_dataflow, validate_physical_dataflow
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
-from test_runtime_v3_native_execution import PACK
 from test_runtime_v3_s import FakeStore
 
+# Passive prompt text; importing the execution suite would start its retired fixture.
+PACK = '''
+schema_version: demiflow_prompt_pack_v2
+prompts:
+  enrich:
+    version: v1
+    model:
+      name: local-fixture
+      transport: openai_compatible
+      base_url_env: DF_V3_NATIVE_TEST_URL
+      api_key_env: DF_V3_NATIVE_TEST_KEY
+    schema_retries: 0
+    response_schema:
+      type: object
+      additionalProperties: false
+      required: [result]
+      properties:
+        result: {type: string}
+    template: '{{ payload | json }}'
+'''
 
-def compile_branches(root, *, memory, shared=True):
+
+def compile_branches(root, *, memory, shared=True, inspect_rejected=False):
     for name, size in [('large', 1 << 20), ('small', 1)]:
         (root / name).write_bytes(b'x' * size)
     dataset = data.read_binary_files(str(root / 'large')).limit(1).union(
@@ -48,18 +68,35 @@ def compile_branches(root, *, memory, shared=True):
     host = HostDescriptor('host', 'local', 'test', (policy.store_id,),
         {'cpu_millis': 64000, 'memory_bytes': 1 << 40}, ('process',),
         source_domains=('local',), shared_memory=shared)
-    physical = compile_physical_dataflow(graph, tuple(snapshots), tuple(splits), policy=policy,
-        bounds=bounds, hosts=(host,), constants_ref=ArtifactRef('a' * 64, 1, policy.store_id, 'a', 'application/json'),
-        source_domains={occ: 'local' for occ in graph.sources})
+    def compile():
+        return compile_physical_dataflow(graph, tuple(snapshots), tuple(splits), policy=policy,
+            bounds=bounds, hosts=(host,), constants_ref=ArtifactRef('a' * 64, 1, policy.store_id, 'a', 'application/json'),
+            source_domains={occ: 'local' for occ in graph.sources})
+    if not inspect_rejected:
+        return graph, compile()
+    # Keep the original tight transport counterexamples. Their enclosing C
+    # cannot hold the new mandatory completion peak: public compile must fail.
+    # Observe its selected placement before that gate without bypassing it.
+    from demiflow.planning import dataflow_place
+    selected = []
+    original = dataflow_place._bind_execution_progress
+    def bind(graph, physical, **kwargs):
+        selected.append(physical)
+        return original(graph, physical, **kwargs)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dataflow_place, '_bind_execution_progress', bind)
+        with pytest.raises(DataflowError, match='Whole completion exceeds'):
+            compile()
+    physical, = selected
     assert physical.sources == tuple(snapshots) and physical.splits == tuple(splits)
     assert physical.bounds == bounds
-    validate_physical_dataflow(graph, physical)
+    validate_physical_dataflow(graph, physical, completion_bound=False)
     return graph, physical
 
 
 @pytest.mark.parametrize('memory', [39_000_000, 40_000_000])
 def test_only_branch_using_native_window_requires_shared_transport(tmp_path, memory):
-    graph, physical = compile_branches(tmp_path, memory=memory)
+    graph, physical = compile_branches(tmp_path, memory=memory, inspect_rejected=True)
     by_id = {edge.edge_id: edge for edge in physical.exchanges}
     nodes = {node.occurrence_id: node for node in graph.nodes}
     source_routes = {
@@ -73,7 +110,7 @@ def test_only_branch_using_native_window_requires_shared_transport(tmp_path, mem
 
 
 def test_roomy_original_universal_plan_keeps_precedence(tmp_path):
-    _, physical = compile_branches(tmp_path, memory=41_000_000)
+    _, physical = compile_branches(tmp_path, memory=41_000_000, inspect_rejected=True)
     assert {edge.transport_requirement for edge in physical.exchanges} == {'any'}
 
 

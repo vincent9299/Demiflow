@@ -178,6 +178,12 @@ def capture_predict(capture, operation, holdout, path):
     semantic = {"kind": "union", "inputs": len(branches), "ordered": False}
     union = KernelSpec("union", None, semantic, ports, "none", "pure", "cpu",
                        default_profile(None, bounds=capture.bounds), capture.bounds.max_row_bytes, False)
+    from .dataflow_compile import _with_operator_facts
+    from demiflow.execution.compiler_support.dataflow_native import describe_operator
+    # The synthetic union has no user callable, but its native adapter still
+    # receives the same owner's explicit no-hook lifecycle projection.
+    union = _with_operator_facts(union, facts=describe_operator(None, bounds=capture.bounds),
+                                 bounds=capture.bounds)
     index = capture._add_node("relational", union, semantic, {}, {}, None)
     capture._remember_codec_window(index)
     for i, branch in enumerate(branches):

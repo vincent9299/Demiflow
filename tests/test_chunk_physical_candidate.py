@@ -12,7 +12,7 @@ from demiflow.planning.dataflow_place import solve_residency
 from demiflow.resources.contracts import ResourceProfile
 from test_chunk_contract import policy
 from test_chunk_checkpoint_bounds import candidate
-from test_checkpoint_work_window import prepared, identity_row
+from test_module_04_runtime_fixtures import prepared, identity_row
 from test_runtime_v3_x import make_bounds
 from demiflow.planning.dataflow_chunks import _compile_chunk_candidate
 from demiflow.planning.dataflow_place import validate_physical_dataflow, plan_chunk_work
