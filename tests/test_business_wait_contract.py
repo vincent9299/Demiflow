@@ -9,9 +9,14 @@ from demiflow.execution.contracts.dataflow_codec import encode_wire, decode_wire
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.operator_execution import business_wait_mode
 from demiflow.planning.dataflow_policy import PREFLIGHT_BOUNDS
-from test_unified_operator_execution import _kernel
-from test_runtime_v3_finite_checkpoint_wait import _driver, _wait, _runner
+from demiflow.planning.dataflow_compile import compile_kernel_spec
+from test_module_09_wait_fixture import _driver, _wait, _runner
 from test_runtime_v3_inflight_calls import row
+
+
+def _kernel(dataset):
+    operation = dataset._plan.operations[-1]
+    return compile_kernel_spec(operation, program_ref=None, bounds=PREFLIGHT_BOUNDS)
 
 
 @pytest.fixture
@@ -61,7 +66,7 @@ def test_optional_capability_survives_codec_and_old_absence_grants_nothing(promp
 def test_private_cli_and_mutable_calls_declare_wait_independent_of_pending(tmp_path, monkeypatch):
     from demiflow.execution.operator_bindings.dataflow_model_factory import PromptFactory, EmbeddingFactory
     from demiflow.operator_llm.parser import parse_prompt_pack
-    from test_runtime_v3_native_execution import PACK
+    from test_module_09_callback_fixture import PACK
     from demiflow.embeddings import EmbeddingModel
     def forbidden(*args, **kwargs):
         pytest.fail('passive declaration constructed an invocation owner')
@@ -150,8 +155,12 @@ def test_real_concurrent_callback_wait_excludes_output_and_share_queues(controll
                 return None
             self.held += 1
             return object()
-        def notify_demand(self, *args):
-            pass
+        def set_demand(self, occurrence, *, reason, desired):
+            assert occurrence == 'call' and 0 <= desired <= 1
+            self.reason, self.desired = reason, desired
+        def callbacks_idle(self, occurrence):
+            assert occurrence == 'call'
+            return self.held == 0
         def finish(self, permit):
             self.held -= 1
     slots = Slots() if controlled else None
@@ -244,10 +253,13 @@ def test_cancel_does_not_hide_an_original_iterator_that_failed_to_close():
 def test_concurrent_business_failure_keeps_cause_when_iterator_close_also_fails():
     from demiflow.execution.kernels.concurrent_calls import ConcurrentCalls
     failure = ValueError('original concurrent business failure')
+    cleanup_allowed = [False]
     class Broken:
         def __iter__(self): return self
         def __next__(self): raise failure
-        def close(self): raise RuntimeError('concurrent iterator close failed')
+        def close(self):
+            if not cleanup_allowed[0]:
+                raise RuntimeError('concurrent iterator close failed')
     calls = ConcurrentCalls(1, check_stop=lambda: None)
     try:
         with pytest.raises(ValueError) as caught:
@@ -257,5 +269,10 @@ def test_concurrent_business_failure_keeps_cause_when_iterator_close_also_fails(
         assert caught.value is failure
         assert any('concurrent iterator close failed' in note for note in failure.__notes__)
         assert not calls.business_active
+        with pytest.raises(RuntimeError, match='concurrent iterator close failed'):
+            calls.close(timeout=3)
+        assert calls.jobs  # The same original input/iterator still owes cleanup.
     finally:
+        cleanup_allowed[0] = True
         calls.close(timeout=3)
+    assert not calls.jobs

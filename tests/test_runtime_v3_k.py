@@ -363,7 +363,7 @@ def services(**kw):
 
 
 def spec(kind, configuration=None, inputs=None, **kw):
-    cfg = {"occurrence_id": "occ-" + kind}
+    cfg = {"occurrence_id": rid("occ-" + kind)}
     cfg.update(configuration or {})
     values = dict(implementation_ref=None, state="none", effect="pure", resource_role="cpu",
                   profile=ResourceProfile(requests={"cpu_millis": 1000, "memory_bytes": 8 << 20}),
@@ -415,6 +415,7 @@ def program(value, kind="callable"):
 # K001 make_kernel
 # ---------------------------------------------------------------------------
 def test_k001():
+    from test_module_09_kernel_work_binding import bound_services as services
     svc = services()
     for kind in ("MapOp", "join", "reduce", "groups", "union", "SortOp", "AggregateOp", "RepartitionOp"):
         kernel = kdf.make_kernel(spec(kind), services=svc, partition_id="p0")
@@ -447,7 +448,7 @@ def test_k002():
     out = list(kdf.invoke_unary(s, rec({"v": 2}, record_id=rid("parent")),
                                 instance=lambda r: [{"i": i} for i in range(r["v"])], services=svc))
     assert rows_of(out) == [{"i": 0}, {"i": 1}]
-    assert out[0].record_id == kdf._hash_id([kdf.RECORD_DOMAIN, rid("parent"), "occ-FlatMapOp", 0])
+    assert out[0].record_id == kdf._hash_id([kdf.RECORD_DOMAIN, rid("parent"), s.configuration['occurrence_id'], 0])
 
     # flat_map amplification fails on the output budget, never truncates.
     s = spec("FlatMapOp", output_bound_bytes=10 ** 9)
@@ -649,39 +650,72 @@ def test_k011():
 
 
 # ---------------------------------------------------------------------------
-# K012 repartition_records
+# K012 original Worker routing and the registered operator implementation
 # ---------------------------------------------------------------------------
 def test_k012():
-    from demiflow.execution.exchange.dataflow_channels import repartition_records
-    from demiflow.execution.storage.streams import materialize_row as _materialize_row
-    from demiflow.execution.contracts.record_codec import input_row_bytes as _input_row_bytes
+    from types import SimpleNamespace as NS
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    from demiflow.execution.exchange.dataflow_state import RoutingCounters
+    from demiflow.execution.contracts.dataflow_kinds import kind_records
+    from demiflow.execution.kernels.block_partition import partition_records
+    from importlib import import_module
+
+    module, name = kind_records()['RepartitionOp'].operator[1].split(':')
+    assert getattr(import_module(module), name) is partition_records
     svc = services()
-    binding = dict(bounds=svc.bounds, check_stop=svc.check_stop,
-        input_size=_input_row_bytes, read_row=lambda record: _materialize_row(record, store=svc.store, bounds=svc.bounds, assignment=getattr(svc, 'assignment', None)))
-    records = [rec({"k": "a", "i": i}, record_id=rid(f"r{i}"), sequence=i) for i in range(6)]
+    records = [rec({'k': 'a', 'i': i}, record_id=rid(f'r{i}'), sequence=i) for i in range(6)]
 
-    def exchange(routing, **kw):
-        return ExchangeSpec("c", "e", ("p0",), ("c0", "c1", "c2"), routing=routing, **kw)
+    def worker(routing, *, values=None, **kw):
+        spec = ExchangeSpec('c', 'e', ('p0',), ('c0', 'c1', 'c2'), routing=routing, **kw)
+        runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+        runner.services, runner.bounds, runner.partition = svc, svc.bounds, 'p0'
+        runner._direct_collection = runner._work_binding = None
+        runner._metrics, runner._dirty_metrics = {'producer': {'rows_output': 0}}, set()
+        edge = NS(edge_id=spec.edge_id, consumer='remote')
+        runner._outgoing, runner._exchange = {'producer': (edge,)}, {spec.edge_id: spec}
+        runner._closed_outputs = set()
+        routing_state = RoutingCounters(values={spec.channel_id: 0} if values is None else values,
+                                        route_epoch=spec.route_epoch)
+        runner.e = NS(_node_specs={}, _channels=NS(routing=routing_state))
+        # This test isolates the production routing stack; storage and the
+        # separately tested shared frame admission have no work in this seam.
+        runner._frame_call = lambda function, *args, **kwargs: function(*args, **kwargs)
+        published = []
+        runner._publish = lambda record, **kwargs: published.append((record, kwargs))
+        def send(rows):
+            before = len(published)
+            for record in rows:
+                assert list(runner._route_output_steps('producer', record, None)) == []
+            return published[before:]
+        return spec, routing_state, send
 
-    hashed = list(repartition_records(iter(records), exchange=exchange("hash", keys=("k",)), **binding))
-    again = list(repartition_records(iter(records), exchange=exchange("hash", keys=("k",)), **binding))
-    assert [r.reader_id for r in hashed] == [r.reader_id for r in again]  # stable hash
+    _, _, hashed = worker('hash', keys=('k',))
+    _, _, again = worker('hash', keys=('k',))
+    assert [p['target'] for _, p in hashed(records)] == [p['target'] for _, p in again(records)]
 
-    reb = repartition_records(iter(records), exchange=exchange("rebalance"), **binding)
-    first = list(reb)
-    assert [r.reader_id for r in first] == ["c0", "c1", "c2", "c0", "c1", "c2"]
-    assert reb.ordinal == 6
-    reb.restore_ordinal(1)
-    nxt = next(repartition_records(iter([rec({"k": "a"}, record_id=rid("x"))]), exchange=exchange("rebalance"), **binding))
-    assert nxt.reader_id in ("c0", "c1", "c2")
+    spec, counters, rebalance = worker('rebalance')
+    first = rebalance(records[:4])
+    assert [p['target'] for _, p in first] == ['c0', 'c1', 'c2', 'c0']
+    assert [p['route_sequence'] for _, p in first] == [0, 1, 2, 3]
+    assert counters.values() == {spec.channel_id: 4}
+    _, restored, resumed = worker('rebalance', values=counters.values())
+    suffix = resumed(records[4:])
+    assert [p['target'] for _, p in suffix] == ['c1', 'c2']
+    assert [p['route_sequence'] for _, p in suffix] == [4, 5]
+    assert restored.values() == {spec.channel_id: 6}
+    assert counters.values() == {spec.channel_id: 4}  # a frozen original cursor
 
-    bc = list(repartition_records(iter(records[:1]), exchange=exchange("broadcast"), **binding))
-    assert len(bc) == 3
-    assert len({r.delivery_id for r in bc}) == 3  # per-reader delivery identity
+    _, _, broadcast = worker('broadcast')
+    copies = broadcast(records[:1])
+    assert [p['target'] for _, p in copies] == ['c0', 'c1', 'c2']
+    assert len({p['delivery'] for _, p in copies}) == 3
+    assert {p['route_sequence'] for _, p in copies} == {0}
+    assert all(record is records[0] for record, _ in copies)
 
-    tgt = list(repartition_records(iter([rec({"t": "c1"}, record_id=rid("t0"))]),
-                                    exchange=exchange("target", keys=("t",)), **binding))
-    assert tgt[0].reader_id == "c1"
+    _, _, target = worker('target', keys=('t',))
+    assert target([rec({'t': 'c1'}, record_id=rid('t0'))])[0][1]['target'] == 'c1'
+    with pytest.raises(DataflowError):
+        target([rec({'t': 'outside'}, record_id=rid('invalid'))])
 
 
 # ---------------------------------------------------------------------------
@@ -713,6 +747,7 @@ def test_k013():
 
 
 def test_k014():
+    from test_module_09_kernel_work_binding import bound_services as services
     from demiflow.data.aggregate import Mean, Std
     result = aggregate_values((Mean('v'), Std('v')), [{'v': v} for v in range(1, 7)])
     assert result['mean(v)'] == pytest.approx(3.5)
@@ -738,6 +773,7 @@ def test_k015():
 # K016 OperatorKernel.__init__
 # ---------------------------------------------------------------------------
 def test_k016():
+    from test_module_09_kernel_work_binding import bound_services as services
     svc = services()
     kernel = OperatorKernel(spec("MapOp"), services=svc, partition_id="p0")
     assert kernel._instance is None and not kernel._started
@@ -751,6 +787,7 @@ def test_k016():
 # K017 start
 # ---------------------------------------------------------------------------
 def test_k017():
+    from test_module_09_kernel_work_binding import bound_services as services
     calls = []
 
     class Fn:
@@ -786,6 +823,7 @@ def test_k017():
 # K018 push
 # ---------------------------------------------------------------------------
 def test_k018():
+    from test_module_09_kernel_work_binding import bound_services as services
     svc = services(programs={"fn": program(lambda r: {"v": r["v"] + 1})})
     s = spec("MapOp", {"program": "fn"}, inputs=[InputPort("input", "incremental")])
     kernel = OperatorKernel(s, services=svc, partition_id="p0")
@@ -809,8 +847,9 @@ def test_k018():
 # K019 finish
 # ---------------------------------------------------------------------------
 def test_k019():
+    from test_module_09_kernel_work_binding import bound_services as services
     from demiflow.data.aggregate import Count
-    svc = services(programs={'occ-AggregateOp': program((Count(),), 'aggregate')})
+    svc = services(programs={rid('occ-AggregateOp'): program((Count(),), 'aggregate')})
     s = spec('AggregateOp', {'aggregate_names': ['count()']},
              inputs=[InputPort('main', 'finite_complete')])
     kernel = OperatorKernel(s, services=svc, partition_id='p0')
@@ -831,6 +870,7 @@ def test_k019():
 # K020 snapshot
 # ---------------------------------------------------------------------------
 def test_k020():
+    from test_module_09_kernel_work_binding import bound_services as services
     svc = services(programs={"fn": program(lambda b: [{"v": r["v"]} for r in b])})
     s = spec("MapBatchesOp", {"program": "fn", "batch_size": 4, "batch_format": "rows"}, inputs=[InputPort("input", "incremental")])
     kernel = OperatorKernel(s, services=svc, partition_id="p0")
@@ -852,6 +892,7 @@ def test_k020():
 # K021 restore
 # ---------------------------------------------------------------------------
 def test_k021():
+    from test_module_09_kernel_work_binding import bound_services as services
     svc = services(programs={"fn": program(lambda r: {"v": r["v"] + 1})})
     s = spec("MapOp", {"program": "fn"}, inputs=[InputPort("input", "incremental")], state="auto_json")
     kernel = OperatorKernel(s, services=svc, partition_id="p0")
@@ -861,6 +902,8 @@ def test_k021():
     ref = svc.store.put(iter((raw,)), max_bytes=len(raw), media_type='application/x-demiflow-kernel-image-v3')
 
     restored = OperatorKernel(s, services=svc, partition_id="p0")
+    from test_module_09_restore_authorization import authenticated_contribution
+    restored._bind_restore(ref, contribution=authenticated_contribution(restored, ref))
     restored.restore(ref)
     restored.start()
     assert restored._emitted == 1  # output cursor restored
@@ -871,7 +914,11 @@ def test_k021():
     assert exc.value.code == "INCOMPATIBLE_HISTORY"
 
     # Route / partition change is rejected.
-    other = OperatorKernel(s, services=svc, partition_id="p1")
+    from dataclasses import replace
+    other_svc = services(store=svc.store, programs=svc.programs)
+    other_svc.work = replace(svc.work, work_id="b"*64, partition_id="p1")
+    other = OperatorKernel(s, services=other_svc, partition_id="p1")
+    other._bind_restore(ref, contribution=authenticated_contribution(other, ref))
     with pytest.raises(DataflowError) as exc:
         other.restore(ref)
     assert exc.value.code == "INCOMPATIBLE_HISTORY"
@@ -881,6 +928,7 @@ def test_k021():
 # K022 close
 # ---------------------------------------------------------------------------
 def test_k022():
+    from test_module_09_kernel_work_binding import bound_services as services
     closed = []
 
     class Fn:

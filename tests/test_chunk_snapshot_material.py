@@ -7,18 +7,53 @@ import pytest
 from demiflow.execution.contracts.dataflow import ArtifactRef
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.worker.chunk_snapshot import capture_input, persist_input, save_records
-from test_chunk_input import actual_peer_input, drain_all, setup_input
+from contextlib import contextmanager
+from test_chunk_input import actual_peer_input as _actual_peer_input, drain_all, setup_input as _setup_input
+from test_module_09_input_quantum import bind_original_handoff
+
+
+def _bind_original_consumer(runner):
+    bind_original_handoff(runner)
+    def push(*args):
+        runner._push(*args)
+        yield from ()  # This fixture's original terminal collects without fanout.
+    runner._push_steps = push
+    return runner
+
+
+@contextmanager
+def actual_peer_input(*args, **kwargs):
+    with _actual_peer_input(*args, **kwargs) as values:
+        _bind_original_consumer(values[0])
+        yield values
+
+
+def setup_input(*args, **kwargs):
+    return _bind_original_consumer(_setup_input(*args, **kwargs))
 from test_runtime_v3_artifact_accounting import store_fixture
 
 
 def handle_for(runner, store):
     def frame_call(function, *args, retained=0, _frame_retained=0, **kwargs):
         return function(*args, resident_bytes=runner.bounds.max_resident_bytes,
-                        retained=retained + max(0, _frame_retained), **kwargs)
-    return NS(work=runner.services.work,
+                        retained=retained + max(0, _frame_retained) + (1024 if handle.save_roots else 0), **kwargs)
+    handle = NS(work=runner.services.work, save_roots=[], workspace=None,
         services=NS(store=store, bounds=runner.bounds, assignment=None, check_stop=lambda: None),
-        physical=NS(policy=NS(store_id=store.store_id), exchanges=()), graph=NS(nodes=()),
+        physical=NS(policy=NS(store_id=store.store_id), exchanges=(), sources=(), splits=()), graph=NS(nodes=()),
         frame_call=frame_call, check_deadline=lambda: None)
+    return handle
+
+
+def advance_to_first_record(runner):
+    # Physical verification consumes the original bounded steps before any
+    # business row. Preserve this test's actual partial processed boundary.
+    drain = runner._finite_input
+    for _ in range(drain._chunk.members[0]['rows'] + 2):
+        drain.step(max_records=1, deadline_ms=100)
+        if runner.records:
+            break
+    assert len(runner.records) == 1
+    assert drain.chunk_snapshot() == dict(member=0, position=1)
 
 
 @pytest.mark.parametrize('format', ['records', 'buffer_views', 'record_frames'])
@@ -29,8 +64,8 @@ def test_actual_borrow_capture_saves_full_original_input_after_business_reader_a
         drain.adopt_chunk(runner.services.work)
         key = (runner.services.work.work_id, 3, route['edge_id'], producer.endpoint.identity)
         runner.e._transport_inputs[key] = (route, producer.endpoint, True)
-        drain.step(max_records=1, deadline_ms=100)
-        frozen = capture_input(drain._chunk)
+        advance_to_first_record(runner)
+        frozen = capture_input(drain._chunk, capture_roots=[])
         assert (frozen.member, frozen.read_position, frozen.processed_position) == (0, 1, 1)
         try:
             drain_all(drain)
@@ -64,11 +99,11 @@ def test_capture_cannot_read_unopened_peer_or_capture_another_work():
         drain = runner._finite_input
         drain.adopt_chunk(runner.services.work)
         with pytest.raises(DataflowError, match='actual original borrow'):
-            capture_input(drain._chunk)
+            capture_input(drain._chunk, capture_roots=[])
         assert not receiver._borrows and not runner.e.events
         runner._work_binding = (replace(runner.services.work, work_id='f' * 64), 3)
         with pytest.raises(DataflowError, match='work owner'):
-            capture_input(drain._chunk)
+            capture_input(drain._chunk, capture_roots=[])
         assert not receiver._borrows
 
 
@@ -78,7 +113,7 @@ def test_saver_rejects_physical_frame_growth_without_changing_declared_chunk_lim
         drain.adopt_chunk(runner.services.work)
         key = (runner.services.work.work_id, 3, route['edge_id'], producer.endpoint.identity)
         runner.e._transport_inputs[key] = (route, producer.endpoint, True)
-        drain.step(max_records=1, deadline_ms=100)
+        advance_to_first_record(runner)
         row, = runner.records
         with pytest.raises(DataflowError, match='reliable frame bound'):
             save_records((row,), rows=1, logical_bytes=row.encoded_bytes,
@@ -103,8 +138,10 @@ def test_source_already_accepted_material_is_saved_by_its_actual_publisher(tmp_p
         runner.services = NS(work=source)
         e = runner.e
         e.assignment = NS(lease=NS(allocation_id='source', boot_id='source-boot',
-                                   stage_id=source.stage_id, partition_ids=(source.partition_id,)))
-        e._physical = NS(chunk_policies={reader.policy.domain_id: reader.policy})
+                                   stage_id='original-birth-stage', partition_ids=('birth-partition',)),
+                          stages=(NS(stage_id=source.stage_id, partitions=(source.partition_id,)),))
+        e._physical = NS(chunk_policies={reader.policy.domain_id: reader.policy},
+                         checkpoint_storage_bytes=reader.services.bounds.max_spill_bytes)
         advance_source_chunk(runner, reader.split.source_id, reader.split.split_id,
                              reader, max_records=1, deadline_ms=10)
         chunk = reader._ready[0][0]
@@ -114,7 +151,7 @@ def test_source_already_accepted_material_is_saved_by_its_actual_publisher(tmp_p
             'map-stage', 'map', chunk.domain_id, 0, 0), 'map-stage', 'map', (), (chunk.input_ref,), chunk)
         request = cut(source, child, work_assignments={source.work_id: ('source', 'source-boot', 1),
                                                        child.work_id: ('other', 'other-boot', 2)})
-        frozen = capture_source_retained(e, work=source, epoch=1, cut=request)
+        frozen = capture_source_retained(e, work=source, epoch=1, cut=request, capture_roots=[])
         try:
             assert frozen.chunks == (chunk,) and peer._buffers[chunk.input_ref.peer['key']].sending == 1
             handle = handle_for(runner, store)
@@ -129,7 +166,7 @@ def test_source_already_accepted_material_is_saved_by_its_actual_publisher(tmp_p
             assert reader.consumed_through == -1 and not reader._ready
             assert peer._buffers[chunk.input_ref.peer['key']].sending == 1
             with pytest.raises(DataflowError, match='physical owner'):
-                capture_source_retained(e, work=source, epoch=2, cut=request)
+                capture_source_retained(e, work=source, epoch=2, cut=request, capture_roots=[])
             restored = setup_input((saved.input_ref,), store=store, bounds=runner.bounds)
             restored._finite_input.adopt_chunk(restored.services.work)
             try:
@@ -149,16 +186,16 @@ def test_source_already_accepted_material_is_saved_by_its_actual_publisher(tmp_p
 def test_partial_output_snapshot_keeps_only_the_fixed_original_prefix(tmp_path):
     from demiflow.execution.worker.chunk_snapshot import capture_output, persist_output
     from demiflow.execution.contracts.dataflow import clone_record
-    from test_runtime_v3_record_materials import record
+    from test_module_09_record_fixture import record
     with store_fixture(tmp_path) as (_, store, _):
         from test_runtime_v3_x import make_bounds
         bounds = make_bounds()
         rows = tuple(clone_record(record({'id': i}, bounds), sequence=i) for i in range(3))
-        runner = NS(bounds=bounds, services=NS(work=NS(partition_id='p')))
+        runner = NS(bounds=bounds, services=NS(work=NS(partition_id='p')), e=NS())
         output = NS(_closed=False, _sealed=None, _blocks=None, _held=1024,
                     rows=2, bytes=sum(r.encoded_bytes for r in rows[:2]), records=rows[:2],
                     max_frame_bytes=bounds.max_batch_bytes, runner=runner)
-        capture = capture_output(output)
+        capture = capture_output(output, capture_roots=[])
         output.records = rows
         output.rows = 3
         saved = persist_output(capture, handle=handle_for(runner, store))
@@ -188,8 +225,8 @@ def test_original_saver_writes_v3_body_and_authenticates_the_same_fixed_progress
         drain.adopt_chunk(work)
         key = (work.work_id, 3, route['edge_id'], producer.endpoint.identity)
         runner.e._transport_inputs[key] = (route, producer.endpoint, True)
-        drain.step(max_records=1, deadline_ms=100)
-        frozen = capture_input(drain._chunk)
+        advance_to_first_record(runner)
+        frozen = capture_input(drain._chunk, capture_roots=[])
         request = cut(work, work_assignments={work.work_id: ('allocation', 'boot', 3)})
         command = CheckpointCaptureCommand(request, 'c' * 64, 'business', work.work_id, 3, 5000, None)
         progress = captured_progress(work, input_capture=frozen, output_capture=None,
@@ -201,7 +238,7 @@ def test_original_saver_writes_v3_body_and_authenticates_the_same_fixed_progress
         services = NS(store=store, bounds=runner.bounds, check_stop=lambda: None,
                       assignment=NS(stages=(), lease=NS(allocation_id='allocation', boot_id='boot')))
         physical = NS(plan_revision=0, policy=NS(store_id=store.store_id),
-                      exchanges=(), stages=runner.e._physical.stages)
+                      exchanges=(), sources=(), splits=(), stages=runner.e._physical.stages)
         handle = SnapshotHandle(command, work, services, time.monotonic()+5, digest, (), (), {}, (),
             ChannelSetState((), bounds=runner.bounds), b'{}', None, None, None, False, (), (),
             frozen.retained_bytes, prefix=prefix, physical=physical, graph=NS(nodes=()),

@@ -1,5 +1,5 @@
 """Worker-local shared actor ownership authenticated by the original graph."""
-from demiflow.execution.contracts.dataflow import shared_binding
+from demiflow.execution.contracts.dataflow import PartitionWork, shared_binding
 from demiflow.execution.operator_bindings.dataflow_model_factory import operator_owner_facts, shared_operator_state
 
 
@@ -103,7 +103,8 @@ class SharedActor:
         if not self.active and self.base is not None:
             self.base.close(deadline=deadline)
 
-    def restoring(self, occurrence, state):
+    def validate_restore(self, occurrence, state):
+        """Check membership before hooks; a failed hook retains retry ownership."""
         if occurrence in self.restored or not isinstance(state, Mapping):
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Shared actor restore membership is missing or duplicated')
         if occurrence == self.binding['state_owner']:
@@ -111,20 +112,28 @@ class SharedActor:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Shared actor authority image is absent')
         elif state != {'mode': 'shared_owner', 'owner': self.binding['state_owner']}:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Shared actor alias differs from its sealed authority')
-        self.restored.add(occurrence)
         return occurrence == self.binding['state_owner']
 
+    def restoring(self, occurrence, state):
+        owner = self.validate_restore(occurrence, state)
+        self.restored.add(occurrence)
+        return owner
 
-def shared_actors(specs, programs, assignment, *, graph=None, work=None):
+
+def shared_actors(specs, programs, assignment, *, graph=None, work: PartitionWork):
+    """Bind only the explicit current work's sealed shared actor group."""
+    if type(work) is not PartitionWork:
+        raise DataflowError('INVALID_CONTRACT', 'Shared actors require their original work and sealed composition')
+    stage = next((stage for stage in assignment.stages if stage.stage_id == work.stage_id), None)
+    if (stage is None or work.partition_id not in stage.partitions
+            or not set(specs) <= set(stage.occurrences)):
+        raise DataflowError('INVALID_CONTRACT', 'Shared actor specs differ from their sealed work stage')
     groups = {}
-    allowed = assignment.lease.partition_ids
-    current_partition = work.partition_id if work is not None else allowed[0] if len(allowed) == 1 else None
     for occ, spec in specs.items():
         binding = shared_binding(spec.configuration, occ)
         if binding is None:
             continue
-        if (not set(binding['members']) <= set(specs) or current_partition not in allowed
-                or work is not None and work.stage_id != assignment.lease.stage_id):
+        if not set(binding['members']) <= set(specs):
             raise DataflowError('INVALID_CONTRACT', 'Shared actor group is split between worker owners')
         owner, auxiliary = operator_owner_facts(programs[occ].value)
         if spec.configuration.get('shared_auxiliary_state', False) != auxiliary:

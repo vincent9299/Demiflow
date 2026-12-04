@@ -54,6 +54,7 @@ def bundle_host():
     endpoint, _, _ = host_case()
     # Original host fixture's protocol scope, not a new capture permission.
     endpoint._scope_id = 'scope'
+    endpoint._capture_confirmations = {}
     first, second = work(), work(chunk(1))
     a = endpoint._assignment
     values = {w.work_id: done(w.chunk, allocation_id=a.lease.allocation_id,

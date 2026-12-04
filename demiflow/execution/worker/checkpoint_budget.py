@@ -75,7 +75,7 @@ class WorkCheckpointWindow:
     capture_limits: object = None
 
 
-_SCALAR_KINDS = frozenset({'union', 'MapOp', 'BoundMapOp', 'FlatMapOp', 'FilterOp', 'SelectColumnsOp',
+_SCALAR_KINDS = frozenset({'union', 'MapOp', 'BoundMapOp', 'FlatMapOp', 'FilterOp', 'LimitOp', 'SelectColumnsOp',
                          'DropColumnsOp', 'RenameColumnsOp', 'RandomSampleOp'})
 
 
@@ -150,6 +150,125 @@ def _closed_row_sizes(*, bounds, policy, block_partition=False, finite_target=No
                 3 * frame + native + 4096,
                 3 * layout_tree + 1024 + bounds.max_row_bytes)
     return frame, body, codec, layout_bound
+
+
+def closed_record_sizes(*, bounds, policy, block_partition=False, finite_target=None, material_refs=0):
+    """Public closed-format proof; this query neither opens IO nor grants memory."""
+    return _closed_row_sizes(bounds=bounds, policy=policy, block_partition=block_partition,
+                             finite_target=finite_target, material_refs=material_refs)
+
+
+def _native_source_formats(graph, *, sources, splits, bounds):
+    """Ask the source owner about every original non-inline source split."""
+    from demiflow.execution.sources.chunk_metadata import (
+        source_native_layout_bound, source_chunk_metadata_bounds,
+        source_control_memory_bound,
+    )
+    snapshots = {source.source_id: source for source in sources}
+    if len(snapshots) != len(sources):
+        return None
+    facts = {}
+    for node in graph.nodes:
+        if node.kind != 'source' or node.kernel.kind in {'range', 'items', 'materialized'}:
+            continue
+        source = snapshots.get(node.occurrence_id)
+        members = [split for split in splits if split.source_id == node.occurrence_id]
+        if source is None or not members:
+            return None
+        for split in members:
+            layout = source_native_layout_bound(source, split, bounds=bounds)
+            metadata = source_chunk_metadata_bounds(source, split, bounds=bounds)
+            control = source_control_memory_bound(source, split, bounds=bounds)
+            if layout is None or metadata is None or control is None or split.split_id in facts:
+                return None
+            facts[split.split_id] = (layout, metadata, control)
+    return facts
+
+
+def source_frame_storage_bound(*, source_record_metadata_bytes, bounds):
+    """Complete source F0; the metadata limit is an explicit sealed fact."""
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    if type(source_record_metadata_bytes) is not int or not 0 <= source_record_metadata_bytes <= bounds.max_control_bytes:
+        raise DataflowError('INVALID_CONTRACT', 'Source F0 requires its explicit sealed metadata bound')
+    from demiflow.execution.contracts.record_codec import frame_storage_bound, _json_shape
+    outer = _json_shape(dict(record_id='f' * 64, sequence=2**63 - 1), bounds.max_control_bytes)[0]
+    return frame_storage_bound(1, bounds.max_row_bytes, bounds=bounds,
+        metadata_bytes=source_record_metadata_bytes, outer_metadata_bytes=outer)
+
+
+def checkpoint_row_format_bound(graph, *, exchanges, sources, splits, policy, bounds,
+                                source_record_metadata_bytes=None):
+    """Compose one complete source/scalar row's capture and reliable formats.
+
+    Return frame bytes, retained body bytes, codec workspace and native layout
+    ceilings, or None when the original sealed source has no closed proof.
+    Each selected native row conservatively owns its complete parent and
+    layout. Current reader/decoder state coexists with saved and restored
+    frames; logical row bytes never stand in for the parent allocation.
+    This passive query opens no source and grants no material capacity.
+    """
+    from demiflow.execution.contracts.buffer_layout import FrozenRowLayoutBound
+    from demiflow.execution.contracts.record_codec import (
+        frame_storage_bound, json_metadata_memory_bound, frozen_payload_memory_bound,
+    )
+    facts = _native_source_formats(graph, sources=sources, splits=splits, bounds=bounds)
+    if facts is None:
+        return None
+    options = _row_shape_options(graph, exchanges)
+    frame, body, codec, layout = _closed_row_sizes(bounds=bounds, policy=policy, **options)
+    # Inline sources also retain their complete provenance, even though they
+    # have no native parent layout. The smaller scalar metadata is not F0.
+    from demiflow.execution.sources.chunk_metadata import source_chunk_metadata_bounds
+    source_map = {source.source_id: source for source in sources}
+    metadata_bounds = [source_chunk_metadata_bounds(source_map[split.source_id], split, bounds=bounds)
+                       for split in splits if split.source_id in source_map]
+    if (any(split.source_id not in source_map for split in splits)
+            or any(value is None for value in metadata_bounds)):
+        return None
+    required_metadata = max((value[1] for value in metadata_bounds), default=0)
+    if source_record_metadata_bytes is None:
+        source_record_metadata_bytes = required_metadata
+    if (type(source_record_metadata_bytes) is not int
+            or not required_metadata <= source_record_metadata_bytes <= bounds.max_control_bytes):
+        return None
+    source_frame = source_frame_storage_bound(
+        source_record_metadata_bytes=source_record_metadata_bytes, bounds=bounds)
+    source_memory = json_metadata_memory_bound(source_record_metadata_bytes)
+    decoded, tree = frozen_payload_memory_bound(bounds.max_row_bytes)
+    frame = max(frame, source_frame)
+    body = max(body, decoded + source_memory + 256, source_frame + 256)
+    codec = max(codec, 3 * source_frame + decoded + tree + source_memory + 4096)
+    scalar = _closed_record_metadata(policy=policy, block_partition=options['block_partition'],
+                                    material_refs=options['material_refs'])
+    scalar_bytes = len(document(scalar, bounds.max_control_bytes))
+    outer = dict(record_id='f' * 64, sequence=2**63 - 1)
+    if options['finite_target'] is not None:
+        outer['target'] = options['finite_target']
+    outer_bytes = len(document(outer, bounds.max_control_bytes))
+    for native, (_, source_metadata), _ in facts.values():
+        # Source provenance survives scalar adapters; their added task/block
+        # sidecars coexist. The original codec enforces the control ceiling.
+        metadata_wire = min(bounds.max_control_bytes, source_metadata + scalar_bytes)
+        metadata_memory = json_metadata_memory_bound(metadata_wire)
+        source_frame = frame_storage_bound(1, bounds.max_row_bytes, bounds=bounds,
+            metadata_bytes=metadata_wire, outer_metadata_bytes=outer_bytes)
+        source_layout = FrozenRowLayoutBound(
+            min(bounds.max_control_bytes, native.encoded_bytes + metadata_wire),
+            native.metadata_bytes + metadata_memory, native.backing_bytes)
+        frame = max(frame, source_frame)
+        body = max(body, decoded + metadata_memory + 256,
+            native.backing_bytes + source_layout.metadata_bytes + 3 * source_layout.encoded_bytes + 512)
+        # Original current reader and one decoder/layout construction may
+        # overlap the capture's held parents. A reliable frame additionally
+        # owns the typed decoded row and its encoding tree until save returns.
+        codec = max(codec, 2 * (native.backing_bytes + native.metadata_bytes)
+            + 3 * metadata_memory + decoded + tree + 3 * source_frame + 1024)
+        layout = FrozenRowLayoutBound(max(layout.encoded_bytes, source_layout.encoded_bytes),
+            max(layout.metadata_bytes, source_layout.metadata_bytes),
+            max(layout.backing_bytes, source_layout.backing_bytes))
+    if max(frame, body, codec, layout.encoded_bytes, layout.metadata_bytes, layout.backing_bytes) >= 2**63:
+        return None
+    return frame, body, codec, layout
 
 
 def _capture_stage_ids(graph, stages, exchanges):
@@ -232,6 +351,64 @@ def checkpoint_capture_cohort(graph, physical, active_partitions):
     return tuple(sorted(members))
 
 
+def _chunk_policies(graph, stages, exchanges, splits, *, bounds, chunk_policy, chunk_policies):
+    """Normalize candidate domains against the complete original graph.
+
+    This checks structural applicability only; the compiler still proves the
+    domain identity and replay independence before sealing the candidate.
+    """
+    from collections.abc import Mapping
+    from demiflow.execution.contracts.dataflow import ChunkPolicy
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    if chunk_policy is not None and chunk_policies is not None:
+        raise DataflowError('INVALID_CONTRACT', 'Supply either chunk_policy or chunk_policies')
+    if chunk_policy is not None:
+        if type(chunk_policy) is not ChunkPolicy:
+            return None
+        chunk_policies = {chunk_policy.domain_id: chunk_policy}
+    if chunk_policies is None:
+        return {}
+    if not isinstance(chunk_policies, Mapping) or len(chunk_policies) > bounds.max_nodes:
+        return None
+    nodes = {node.occurrence_id for node in graph.nodes}
+    owners, split_owners = {}, {}
+    result = {}
+    for domain, candidate in chunk_policies.items():
+        if (type(candidate) is not ChunkPolicy or domain != candidate.domain_id
+                or not set(candidate.occurrences) <= nodes
+                or candidate.max_rows > bounds.max_pending_events):
+            return None
+        for occurrence in candidate.occurrences:
+            if occurrence in owners:
+                return None
+            owners[occurrence] = domain
+        selected = tuple(split.split_id for split in splits if split.source_id in candidate.occurrences)
+        if not selected or selected != candidate.source_split_ids:
+            return None
+        for split in selected:
+            if split in split_owners:
+                return None
+            split_owners[split] = domain
+        result[domain] = candidate
+    for stage in stages:
+        memberships = {owners.get(occurrence) for occurrence in stage.occurrences}
+        if len(memberships) != 1:
+            return None
+    specs = {spec.edge_id: spec for spec in exchanges}
+    for edge in graph.edges:
+        producer, consumer = owners.get(edge.producer), owners.get(edge.consumer)
+        if producer != consumer:
+            return None  # No independent replay proof for a crossing domain.
+        spec = specs.get(edge.edge_id)
+        if spec is not None and producer is not None:
+            if (spec.mode != result[producer].handoff_mode
+                    or spec.chunk_domain_id not in (None, producer)):
+                return None
+        elif spec is not None and spec.chunk_domain_id is not None:
+            return None
+    return result
+
+
 def _chunk_stage_admission_units(graph, stages, chunk_policy, bounds):
     """Propagate complete worst-case input cardinality through a linear domain.
 
@@ -241,13 +418,18 @@ def _chunk_stage_admission_units(graph, stages, chunk_policy, bounds):
     """
     from demiflow.execution.kernels.dataflow import invocation_output_bound
     from demiflow.execution.kernels.operator import pure_fixed_batch_image
-    nodes = {node.occurrence_id: node for node in graph.nodes}
+    nodes = {node.occurrence_id: node for node in graph.nodes
+             if node.occurrence_id in chunk_policy.occurrences}
     owners = {occ: stage.stage_id for stage in stages for occ in stage.occurrences}
-    sources = [node for node in graph.nodes if node.kind == 'source']
-    if len(sources) != 1 or set(owners) != set(nodes):
+    sources = [node for node in nodes.values() if node.kind == 'source']
+    if len(sources) != 1 or not set(nodes) <= owners.keys():
         return None
     incoming, outgoing = {}, {}
     for edge in graph.edges:
+        if edge.producer not in nodes and edge.consumer not in nodes:
+            continue
+        if edge.producer not in nodes or edge.consumer not in nodes:
+            return None
         if edge.consumer in incoming or edge.producer in outgoing:
             return None
         incoming[edge.consumer], outgoing[edge.producer] = edge, edge
@@ -301,7 +483,7 @@ def pending_capture_limits(graph, stages, bounds):
         ingress=quota, codec=16 * quota))
 
 
-def _finite_entry_counts(graph, *, bounds):
+def _finite_entry_counts(graph, *, bounds, stages=()):
     """Upper entry counts from sealed source extents and whole-call bounds.
 
     This does not read a source or infer its width from a sample. Unknown
@@ -314,6 +496,7 @@ def _finite_entry_counts(graph, *, bounds):
     for edge in graph.edges:
         parents[edge.consumer].append(edge.producer)
     outputs, inputs, visiting = {}, {}, set()
+    partitions = {occ: len(stage.partitions) for stage in stages for occ in stage.occurrences}
     def count(occ):
         if occ in outputs:
             return outputs[occ]
@@ -337,15 +520,24 @@ def _finite_entry_counts(graph, *, bounds):
             # batch/timer flushes. Keeping the full vector is conservative for
             # partial batches and arbitrary bounded-many adapters alike.
             value = None if incoming is None or bound is None else incoming * bound[0]
+            if node.kernel.kind == 'LimitOp' and occ in partitions:
+                # One whole work per logical partition owns this local Limit.
+                # Chunk works may restart the operator, so their caller omits
+                # this whole-stage proof. Neither case truncates real inputs.
+                limit = node.kernel.configuration.get('limit')
+                if type(limit) is int and 0 <= limit < 2**63:
+                    extent = limit * partitions[occ]
+                    value = extent if value is None else min(value, extent)
         visiting.remove(occ)
         outputs[occ] = value if value is None or value < 2**63 else None
         return outputs[occ]
     for occ in nodes:
         count(occ)
-    return inputs
+    return inputs, outputs
 
 
-def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds, chunk_policy=None):
+def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
+                            chunk_policy=None, chunk_policies=None, sources=()):
     """Derive the same hard window from sealed facts for planning and execution.
 
     Every row entry includes its complete bounded generator and fused output
@@ -364,24 +556,29 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
     """
     from demiflow.execution.kernels.dataflow import invocation_output_bound
     from demiflow.execution.kernels.operator import pure_fixed_batch_image
-    if chunk_policy is not None:
-        from demiflow.execution.contracts.dataflow import ChunkPolicy
-        if type(chunk_policy) is not ChunkPolicy:
-            return None
-        if (set(chunk_policy.occurrences) != {node.occurrence_id for node in graph.nodes}
-                or tuple(chunk_policy.source_split_ids) != tuple(split.split_id for split in splits)
-                or chunk_policy.max_rows > bounds.max_pending_events
-                or any(spec.mode != chunk_policy.handoff_mode for spec in exchanges)):
-            return None
+    policies = _chunk_policies(graph, stages, exchanges, splits, bounds=bounds,
+        chunk_policy=chunk_policy, chunk_policies=chunk_policies)
+    if policies is None:
+        return None
+    if policies and (len(sources) != len(graph.sources)
+            or {source.source_id for source in sources} != set(graph.sources)):
+        return None
     if graph.jobs or len(stages) < 2:
         return None
-    dynamic = pending_capture_limits(graph, stages, bounds) if chunk_policy is None else None
-    finite_counts = _finite_entry_counts(graph, bounds=bounds) if dynamic is not None else {}
-    nodes = {node.occurrence_id: node for node in graph.nodes}
-    chunk_units = (None if chunk_policy is None else
-                   _chunk_stage_admission_units(graph, stages, chunk_policy, bounds))
-    if chunk_policy is not None and chunk_units is None:
+    dynamic = pending_capture_limits(graph, stages, bounds)
+    finite_counts, finite_outputs = _finite_entry_counts(graph, bounds=bounds,
+        stages=() if policies else stages)
+    native_sources = _native_source_formats(graph, sources=sources, splits=splits, bounds=bounds)
+    if native_sources is None:
         return None
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    chunk_units, chunk_occurrences = {}, set()
+    for candidate in policies.values():
+        domain_units = _chunk_stage_admission_units(graph, stages, candidate, bounds)
+        if domain_units is None or chunk_units.keys() & domain_units.keys():
+            return None
+        chunk_units.update(domain_units)
+        chunk_occurrences.update(candidate.occurrences)
     owners = {occ: stage for stage in stages for occ in stage.occurrences}
     if set(owners) != set(nodes):
         return None
@@ -393,7 +590,8 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
             if spec.kind == 'materialized':
                 if type(material_bound) is not int or material_bound not in (0, MAX_RECORD_MATERIAL_REFS):
                     return None
-            elif spec.kind not in {'range', 'items'}:
+            elif spec.kind not in {'range', 'items'} and not any(
+                    split.source_id == node.occurrence_id and split.split_id in native_sources for split in splits):
                 return None
         elif node.kind == 'terminal':
             if spec.kind not in {'take', 'take_all', 'count', 'materialize', 'iter_rows', 'iter_batches', 'run'}:
@@ -408,7 +606,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
                     or spec.configuration.get('shuffle')):
                 return None
         elif pending_image_capability(spec) is not None:
-            if chunk_policy is not None:
+            if node.occurrence_id in chunk_occurrences:
                 return None  # Pending independent calls do not prove chunk replay independence.
         elif (dynamic is not None and invocation_output_bound(spec, bounds=bounds) is not None
                 and all(port.requirement == 'incremental' for port in spec.inputs)):
@@ -424,7 +622,8 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
               or spec.configuration.get('batch_size') not in (None, 1) and not pure_fixed_batch_image(spec)
               or any(port.requirement != 'incremental' for port in spec.inputs)):
             return None
-    if any(any(type(v) is not int or not 0 <= v < 2**63 for v in split.locator.values()) for split in splits):
+    if any(split.split_id not in native_sources and any(
+            type(v) is not int or not 0 <= v < 2**63 for v in split.locator.values()) for split in splits):
         return None
     ex = {item.edge_id: item for item in exchanges}
     cross = {edge.edge_id: edge for edge in graph.edges
@@ -502,13 +701,12 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
         # reduce that overlap; they never grow to satisfy this preference.
         # Partition owners divide the stage's original overlap window. Extra
         # logical partitions do not duplicate that window per physical Worker.
-        requested = (2 * policy.checkpoint_rows // len(stage.partitions)
-                     if chunk_policy is None else chunk_units[stage.stage_id])
+        requested = chunk_units.get(stage.stage_id, 2 * policy.checkpoint_rows // len(stage.partitions))
         size = min(requested,
             64 // max(1, deliveries),
             bounds.max_pending_events // max(1, 2 * deliveries),
             bounds.max_pending_events // max(1, per_entry))
-        if dynamic is not None:
+        if stage.stage_id not in chunk_units:
             counts = [finite_counts.get(occ) for occ, _ in roots]
             if all(value is not None for value in counts):
                 # Keep one real final-flush entry per batching root. This is
@@ -516,13 +714,16 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
                 finish_entries = sum(checkpoint_batch_rows(nodes[occ].kernel) is not None
                                      for occ, _ in roots)
                 size = min(size, max(1, sum(counts) + finish_entries))
-        if size < 1 or chunk_policy is not None and size != requested:
+        if size < 1 or stage.stage_id in chunk_units and size != requested:
             return None  # A whole candidate chunk cannot be silently truncated.
         entries[stage.stage_id] = MappingProxyType(values)
         units[stage.stage_id], descriptors[stage.stage_id] = size, size * per_entry
     try:
-        frame, body, _, layout = _closed_row_sizes(bounds=bounds, policy=policy,
-            **_row_shape_options(graph, exchanges))
+        row_format = checkpoint_row_format_bound(graph, exchanges=exchanges, sources=sources,
+            splits=splits, policy=policy, bounds=bounds)
+        if row_format is None:
+            return None
+        frame, body, _, layout = row_format
     except (ValueError, OverflowError, RecoveryContractError):
         return None
     result = {}
@@ -547,6 +748,13 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
             count *= peers
             payload = max(sum(value.payload_bytes for value in entry.outputs if value.edge_id == key)
                           for entry in entries[producer.stage_id].values()) * units[producer.stage_id] * peers
+            extent = finite_outputs.get(edge.producer)
+            if extent is not None:
+                # Old-gap and current-window rows belong to the SAME finite
+                # source extent. Broadcast can send that extent to each target,
+                # but no target can receive it twice as new logical deliveries.
+                count = min(count, max(1, extent))
+                payload = min(payload, count * bounds.max_row_bytes)
             descriptor = _block_description(output=False, spec=ex[key], partition=max(stage.partitions, key=len))
             from demiflow.execution.exchange.gap_capture import checkpoint_transfer_metadata_bound
             _, payload_metadata = checkpoint_transfer_metadata_bound(spec=ex[key], store_id=policy.store_id,
@@ -569,7 +777,8 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
         if metadata > bounds.max_control_bytes or sum(v.descriptor_limit for v in incoming.values()) > bounds.max_pending_events:
             return None
         result[stage.stage_id] = WorkCheckpointWindow(stage.stage_id, units[stage.stage_id],
-            entries[stage.stage_id], descriptors[stage.stage_id], metadata, MappingProxyType(incoming), dynamic)
+            entries[stage.stage_id], descriptors[stage.stage_id], metadata, MappingProxyType(incoming),
+            None if stage.stage_id in chunk_units else dynamic)
         # Partial batch membership may retain original peer roots. A batch
         # larger than the proved upstream body window needs ordinary execution;
         # a receipt cannot free those roots or grant extra publication space.
@@ -581,11 +790,14 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
     return MappingProxyType(result)
 
 
-def checkpoint_kernel_image_bounds(graph, stage, *, exchanges, policy, bounds, stages=None):
+def checkpoint_kernel_image_bounds(graph, stage, *, exchanges, policy, bounds, stages=None, sources=(), splits=()):
     """Combine 10's original image format with the proved closed Record layout."""
     from demiflow.execution.kernels.operator import kernel_image_bound
-    frame, _, _, _ = _closed_row_sizes(bounds=bounds, policy=policy,
-        **_row_shape_options(graph, exchanges))
+    row_format = checkpoint_row_format_bound(graph, exchanges=exchanges, sources=sources,
+        splits=splits, policy=policy, bounds=bounds)
+    if row_format is None:
+        raise RecoveryContractError('Original source has no closed checkpoint row format')
+    frame, _, _, _ = row_format
     # state_codec's Record fragment and record_frames both escape the same
     # document once. The frame's named record_id/sequence envelope is larger
     # than the fragment's positional record tag/id/sequence envelope.
@@ -599,14 +811,17 @@ def checkpoint_kernel_image_bounds(graph, stage, *, exchanges, policy, bounds, s
             for occ in stage.occurrences if nodes[occ].kind not in {'source', 'terminal'}}
 
 
-def checkpoint_kernel_capture_workspace(graph, stage, *, exchanges, policy, bounds, stages=None):
+def checkpoint_kernel_capture_workspace(graph, stage, *, exchanges, policy, bounds, stages=None, sources=(), splits=()):
     """The largest sequential original image encoding, beside all retained images."""
     from demiflow.execution.kernels.operator import kernel_capture_workspace_bound
     dynamic = pending_capture_limits(graph, stages or (stage,), bounds)
     if dynamic is not None:
         return dynamic['codec']
-    frame, body, codec, _ = _closed_row_sizes(bounds=bounds, policy=policy,
-        **_row_shape_options(graph, exchanges))
+    row_format = checkpoint_row_format_bound(graph, exchanges=exchanges, sources=sources,
+        splits=splits, policy=policy, bounds=bounds)
+    if row_format is None:
+        raise RecoveryContractError('Original source has no closed checkpoint row format')
+    frame, body, codec, _ = row_format
     nodes = {node.occurrence_id: node for node in graph.nodes}
     return max((kernel_capture_workspace_bound(nodes[occ].kernel, bounds=bounds,
         buffered_record_bytes=frame, buffered_record_memory_bytes=body + codec)
@@ -689,9 +904,13 @@ class WorkSnapshotBound:
     channel_bytes: int
     gap_bytes: int
     memory: CheckpointMemory
+    local_memory: int = 0
+    satisfaction_frontier_bytes: int | None = None
+    satisfaction_frontier_nodes: int | None = None
 
 
-def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, chunk_policy=None):
+def _base_work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds,
+                         chunk_policy=None, chunk_policies=None, sources=()):
     """Compose original owner formats for the enforced scalar work windows.
 
     Unknown whole-call/image/material shapes return no proof. Every descriptor
@@ -709,7 +928,8 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
     from demiflow.execution.exchange.gap_capture import checkpoint_gap_template
     from demiflow.execution.storage.block_capture import forest_seal_storage_bound
     windows = checkpoint_work_windows(graph, stages, exchanges=exchanges,
-        splits=splits, policy=policy, bounds=bounds, chunk_policy=chunk_policy)
+        splits=splits, policy=policy, bounds=bounds, chunk_policy=chunk_policy,
+        chunk_policies=chunk_policies, sources=sources)
     if windows is None:
         return None
     nodes = {node.occurrence_id: node for node in graph.nodes}
@@ -719,8 +939,12 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
     maximum = 2**63 - 1
     reference = dict(store_id=policy.store_id, key='f' * 64, digest='f' * 64,
         size_bytes=maximum, media_type='\U0010ffff' * 256)
-    frame, _, codec, _ = _closed_row_sizes(bounds=bounds, policy=policy,
-        **_row_shape_options(graph, exchanges))
+    row_format = checkpoint_row_format_bound(graph, exchanges=exchanges, sources=sources,
+        splits=splits, policy=policy, bounds=bounds)
+    native_sources = _native_source_formats(graph, sources=sources, splits=splits, bounds=bounds)
+    if row_format is None or native_sources is None:
+        return None
+    frame, _, codec, _ = row_format
     members = {}
     for stage in stages:
         if stage.stage_id not in windows:
@@ -731,14 +955,14 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
             kernels = [node for node in local_nodes if node.kind not in {'source', 'terminal'}]
             state_ids = [node.occurrence_id for node in kernels]
             images = sum(checkpoint_kernel_image_bounds(graph, stage, exchanges=exchanges,
-                policy=policy, bounds=bounds, stages=stages).values())
+                policy=policy, bounds=bounds, stages=stages, sources=sources, splits=splits).values())
             packed = images + len(kernels) * (_HEADER_BYTES + len(_MAGIC) + 3)
             incoming = [edge for edge in cross.values() if owners[edge.consumer] == stage.stage_id]
             outgoing = [edge for edge in cross.values() if owners[edge.producer] == stage.stage_id]
             inputs, pending, gaps, channels = [], [], [], []
             finite_reads = {}
             prefix = dict(inputs=[], outputs=[], output_positions=[])
-            source_bytes = 0
+            source_bytes = source_cursor_wire = source_cursor_memory = source_cursor_nodes = 0
             for node in local_nodes:
                 if node.kind != 'source':
                     continue
@@ -746,7 +970,25 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
                     value for value in splits if value.source_id == node.occurrence_id)
                     if stage.partitions[index % len(stage.partitions)] == partition]
                 for split in assigned_splits:
-                    offset = {'next' if node.kernel.kind == 'range' else 'index': maximum}
+                    native = native_sources.get(split.split_id)
+                    if native is None:
+                        offset = {'next' if node.kernel.kind == 'range' else 'index': maximum}
+                    else:
+                        # The source owner bounds its complete cursor grammar.
+                        # This shell contributes only common fields; add the
+                        # complete original wire/tree maxima below, not a
+                        # guessed native offset schema.
+                        offset = {}
+                        source_cursor_wire += native[1][0]
+                        source_cursor_memory += native[2]
+                        from ..sources.chunk_metadata import source_control_node_bound
+                        cursor_nodes = source_control_node_bound(
+                            next(source for source in sources if source.source_id == split.source_id),
+                            split, bounds=bounds)
+                        if cursor_nodes is None:
+                            return None
+                        source_cursor_nodes += cursor_nodes
+                        source_bytes += native[2]
                     cursor = dict(split_id='f' * 64, offset=offset, next_sequence=maximum,
                                   end_of_input=False, lease_ref=None, pending_refs=[])
                     inputs.append(dict(input_id='f' * 64,
@@ -784,7 +1026,8 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
                     # the aggregate ingress cap; do not repeat that whole cap
                     # for every producer stream.
                     gap = checkpoint_gap_template(stream,
-                        blocks=ingress.descriptor_limit // len(producers), reference=reference)
+                        blocks=ingress.descriptor_limit // len(producers),
+                        reference={**reference, 'media_type': RECORD_FRAMES_MEDIA_TYPE})
                     gaps.append(gap)
                     port = dict(occurrence_id=edge.consumer, input_port=edge.input_port)
                     pending.append(dict(input_id='f' * 64, port=port, stream=stream,
@@ -869,7 +1112,23 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
                                    for channel in channels)
             except (ValueError, OverflowError, RecoveryContractError):
                 return None
-            local_memory = _frozen_size(local)
+            local_wire += source_cursor_wire
+            if local_wire > min(bounds.max_state_bytes, bounds.max_control_bytes):
+                return None
+            local_memory = _frozen_size(local) + source_cursor_memory
+            # R4 transports only processed/pending inputs, not the complete
+            # LocalBoundary's outputs, gaps, prefix or kernel state. Count the
+            # maximal original input grammar, including every repeated node.
+            satisfaction_frontier = dict(inputs=inputs, pending_inputs=pending)
+            satisfaction_frontier_bytes = len(document(satisfaction_frontier,
+                min(bounds.max_state_bytes, bounds.max_control_bytes))) + source_cursor_wire
+            def json_nodes(value):
+                if isinstance(value, dict):
+                    return 1 + sum(json_nodes(child) for child in value.values())
+                if isinstance(value, (list, tuple)):
+                    return 1 + sum(json_nodes(child) for child in value)
+                return 1
+            satisfaction_frontier_nodes = json_nodes(satisfaction_frontier) + source_cursor_nodes
             channel_memory = metadata_bytes(channels)
             dynamic = window.capture_limits
             forest = dynamic['forest'] if dynamic is not None else bounds.max_state_bytes
@@ -883,7 +1142,7 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
             gap_metadata = sum(len(exchange_stream_producers(specs[edge.edge_id], partition))
                 for edge in incoming if specs[edge.edge_id].mode != 'finite_sealed') * bounds.max_control_bytes
             encoding = checkpoint_kernel_capture_workspace(graph, stage, exchanges=exchanges,
-                policy=policy, bounds=bounds, stages=stages)
+                policy=policy, bounds=bounds, stages=stages, sources=sources, splits=splits)
             restored_metadata = metadata_bytes(('f' * 64, maximum,
                 {edge.edge_id: [maximum, maximum, maximum] for edge in outgoing}))
             if dynamic is not None:
@@ -928,7 +1187,8 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
                 + window.ingress[edge.edge_id].rows * frame_overhead for edge in incoming
                 if specs[edge.edge_id].mode == 'memory_incremental')
             members[stage.stage_id, partition] = WorkSnapshotBound(packed + frontier_wire, local_wire,
-                channel_wire, gap_bytes, CheckpointMemory(captured, saving))
+                channel_wire, gap_bytes, CheckpointMemory(captured, saving), local_memory,
+                satisfaction_frontier_bytes, satisfaction_frontier_nodes)
     result = {}
     for stage in stages:
         values = [members[stage.stage_id, partition] for partition in stage.partitions
@@ -938,7 +1198,45 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
                 *(max(getattr(value, field) for value in values)
                   for field in ('state_bytes', 'local_bytes', 'channel_bytes', 'gap_bytes')),
                 CheckpointMemory(max(value.memory.capture_bytes for value in values),
-                                 max(value.memory.save_bytes for value in values)))
+                                 max(value.memory.save_bytes for value in values)),
+                max(value.local_memory for value in values),
+                max(value.satisfaction_frontier_bytes for value in values),
+                max(value.satisfaction_frontier_nodes for value in values))
+    return MappingProxyType(result)
+
+
+def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds,
+                         chunk_policy=None, chunk_policies=None, sources=()):
+    """Compose original work state and all possible channel-v8 demand proofs.
+
+    Frontier shape is independent of channel evidence. Derive it first, then
+    add11's complete demand carrier cost without recursively growing its own
+    proof. Every original channel can retain the full authenticated flat table.
+    """
+    base = _base_work_snapshot_bounds(graph, stages, exchanges=exchanges, splits=splits,
+        policy=policy, bounds=bounds, chunk_policy=chunk_policy, chunk_policies=chunk_policies, sources=sources)
+    if base is None or not exchanges or not any(n.kernel.kind == 'LimitOp' for n in graph.nodes):
+        return base
+    from .completion_budget import _satisfaction_member_limit
+    from ..exchange.demand_evidence import demand_evidence_format_bound
+    policies = _chunk_policies(graph, stages, exchanges, splits, bounds=bounds,
+        chunk_policy=chunk_policy, chunk_policies=chunk_policies)
+    edges = {e.edge_id:e for e in graph.edges}
+    result = {}
+    for stage in stages:
+        original = base.get(stage.stage_id)
+        if original is None:return None
+        limit = _satisfaction_member_limit(graph, stages=stages, exchanges=exchanges,
+            sources=sources, splits=splits, bounds=bounds, stage=stage, policy=policy,
+            chunk_policies=policies, _snapshots=base)
+        copies=sum(edges[spec.edge_id].producer in stage.occurrences or
+                   edges[spec.edge_id].consumer in stage.occurrences for spec in exchanges)
+        demand=demand_evidence_format_bound(satisfaction_limit=limit,copies=copies)
+        if demand is None:return None
+        result[stage.stage_id]=replace(original,
+            channel_bytes=original.channel_bytes+demand['channel_bytes'],
+            memory=CheckpointMemory(original.memory.capture_bytes+demand['peak_bytes'],
+                original.memory.save_bytes+demand['peak_bytes']))
     return MappingProxyType(result)
 
 
@@ -1057,113 +1355,319 @@ class ChunkSnapshotOverhead:
     stage_retained_bytes: tuple[tuple[str, int], ...]
     stage_capture_memory: tuple[tuple[str, CheckpointMemory], ...]
     local_bytes: int
+    domains: object = None
+    whole_units: object = None
+
+
+def _whole_capture_component(graph, stages, stage, *, exchanges, sources, splits,
+                             policy, bounds, snapshot, chunk_policies=None):
+    """Original whole-member grammar, without another global cut or grant."""
+    from .completion_budget import _member_limits
+    from demiflow.execution.contracts.completion_bounds import work_completion_format_bound
+    from demiflow.execution.contracts.record_codec import _json_shape
+    proofs = [work_completion_format_bound(_member_limits(graph, stages=stages,
+        exchanges=exchanges, sources=sources, splits=splits, bounds=bounds, stage=stage,
+        partition=partition, policy=policy, snapshot=snapshot, chunk_policies=chunk_policies), schema='demiflow.work_completion.v5')
+        for partition in stage.partitions]
+    if snapshot is None or any(proof is None for proof in proofs):
+        return None
+    owners = {occ: value.stage_id for value in stages for occ in value.occurrences}
+    inputs = [spec for spec in exchanges if any(edge.edge_id == spec.edge_id
+        and owners[edge.consumer] == stage.stage_id for edge in graph.edges)]
+    # A finite input has one seal. Durable channel evidence may contain several
+    # original carriers; 11 enforces only the shared pending-event ceiling.
+    refs = (bounds.max_pending_events if any(spec.mode == 'durable_incremental' for spec in inputs)
+            else sum(spec.mode == 'finite_sealed' for spec in inputs))
+    maximum = 2**63 - 1
+    ref = dict(store_id='s' * 128, key='\U0010ffff' * 1024, digest='f' * 64,
+        size_bytes=maximum, media_type='\U0010ffff' * 256)
+    assigned = max(sum(split.source_id in stage.occurrences
+        and stage.partitions[index % len(stage.partitions)] == partition
+        for source in graph.sources for index, split in enumerate(s for s in splits if s.source_id == source))
+        for partition in stage.partitions)
+    work = dict(schema='demiflow.partition_work.v1', work_id='f' * 64, stage_id=stage.stage_id,
+        partition_id=max(stage.partitions, key=lambda value: _json_shape(value, bounds.max_control_bytes)[0]), chunk=None,
+        input_refs=[ref] * refs, source_split_ids=['f' * 64] * assigned)
+    wire, _ = _json_shape(work, bounds.max_control_bytes)
+    memory = _frozen_size(work)
+    return MappingProxyType(dict(count=len(stage.partitions), partition_work_bytes=wire,
+        partition_work_memory=memory, work_completion_bytes=max(proof.encoded_bytes for proof in proofs),
+        work_completion_memory=max(proof.decoded_resident_bytes for proof in proofs),
+        local_bytes=snapshot.local_bytes, local_memory=snapshot.local_memory))
 
 
 def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
-                            policy, bounds, chunk_policy):
-    """Compose source, transport and v6 W-role formats for a candidate domain.
+                            policy, bounds, chunk_policy=None, chunk_policies=None):
+    """Prove one complete cut, with distinct domain W and outside whole units.
 
-    Unknown shapes return no proof. This query neither admits work nor creates
-    a capture registration. C1 must prove the complete independent linear domain
-    and the solver must account for these coordinator/domain bytes exactly once.
+    Top-level byte fields are full-graph totals. ``domains`` retains the
+    original per-domain quantities for the compiler's individual constraints;
+    ``whole_units`` retains outside whole format components. No partial graph,
+    live source, new budget, or guessed sharing participates in the proof.
     """
-    from demiflow.execution.contracts.chunk_bounds import chunk_metadata_bounds, chunk_capture_metadata_bounds
+    from demiflow.execution.contracts.chunk_bounds import (chunk_metadata_bounds,
+        chunk_capture_metadata_component, compose_capture_metadata_bounds)
     from demiflow.execution.sources.source_readers import source_chunk_metadata_bounds
+    from demiflow.execution.sources.chunk_metadata import source_control_memory_bound
     from demiflow.execution.exchange.gap_capture import checkpoint_transfer_metadata_bound
     from demiflow.execution.storage.segments import chunk_storage_bound
     from demiflow.execution.contracts.dataflow_errors import DataflowError
+    policies = _chunk_policies(graph, stages, exchanges, splits, bounds=bounds,
+        chunk_policy=chunk_policy, chunk_policies=chunk_policies)
+    if not policies:
+        return None
     windows = checkpoint_work_windows(graph, stages, exchanges=exchanges, splits=splits,
-                                      policy=policy, bounds=bounds, chunk_policy=chunk_policy)
+        policy=policy, bounds=bounds, chunk_policies=policies, sources=sources)
     if windows is None or set(windows) != {stage.stage_id for stage in stages}:
         return None
     source_map = {source.source_id: source for source in sources}
-    if set(source_map) != {node.occurrence_id for node in graph.nodes if node.kind == 'source'}:
+    if len(source_map) != len(sources) or set(source_map) != set(graph.sources):
         return None
     try:
-        source_bounds = [source_chunk_metadata_bounds(source_map[split.source_id], split, bounds=bounds)
-                         for split in splits]
-        if not source_bounds or any(value is None for value in source_bounds):
+        row_format = checkpoint_row_format_bound(graph, exchanges=exchanges, sources=sources,
+            splits=splits, policy=policy, bounds=bounds)
+        if row_format is None:
             return None
-        from demiflow.execution.sources.chunk_metadata import source_control_memory_bound
-        source_memory = [source_control_memory_bound(source_map[split.source_id], split, bounds=bounds)
-                         for split in splits]
-        if any(value is None for value in source_memory):
-            return None
-        cursor_bytes = max(value[0] for value in source_bounds)
-        if cursor_bytes > chunk_policy.source_cursor_metadata_bytes:
-            return None
-        if max(value[1] for value in source_bounds) > chunk_policy.source_record_metadata_bytes:
-            return None
-        frame, body, codec, layout = _closed_row_sizes(bounds=bounds, policy=policy,
-                                                       **_row_shape_options(graph, exchanges))
-        # Source, every actual boundary output, and terminal publication may
-        # coexist. Count complete invocation vectors, including fused expansion.
-        row_totals = [chunk_policy.max_rows]
-        stage_rows = {}
-        for stage_id, window in windows.items():
-            produced = window.admission_units * max(
-                entry.terminal_rows + sum(item.rows for item in entry.outputs)
-                for entry in window.entries.values())
-            stage_rows[stage_id] = produced
-            row_totals.append(produced)
-        source_stage = next(stage.stage_id for stage in stages if graph.sources[0] in stage.occurrences)
-        stage_rows[source_stage] += chunk_policy.max_rows
-        input_bytes = chunk_policy.max_rows * max(frame, body, layout.encoded_bytes + layout.backing_bytes)
-        if input_bytes > chunk_policy.max_input_bytes:
-            return None
-        block_rows = max(row_totals)
-        # SourceChunkReader and ChunkOutput publish records, not native-layout
-        # descriptors. Backing owners remain fully counted in the body proof.
-        transfers = [checkpoint_transfer_metadata_bound(spec=spec, store_id=policy.store_id,
-            row_count=block_rows) for spec in exchanges]
-        transfer_bytes, transfer_memory = max(v[0] for v in transfers), max(v[1] for v in transfers)
-        metadata = chunk_metadata_bounds(chunk_policy, source_cursor_bytes=cursor_bytes,
-            transfer_bytes=transfer_bytes, input_refs=1, channels=1,
-            buffers=0, effects=0, sinks=1, bounds=bounds,
-            source_cursor_memory=max(source_memory), transfer_memory=transfer_memory)
-        if metadata is None:
-            return None
-        if max(metadata[key] for key in ('work_chunk', 'partition_work', 'work_completion')) > chunk_policy.max_chunk_metadata_bytes:
-            return None
-        capture_metadata = chunk_capture_metadata_bounds(metadata,
-            work_units=sum(len(stage.partitions) for stage in stages),
-            source_units=len(next(stage for stage in stages if stage.stage_id == source_stage).partitions),
-            window=chunk_policy.max_pending_chunks, input_refs=1, bounds=bounds)
-        if capture_metadata is None:
-            return None
-        per_chunk_body = sum(row_totals) * body
-        if per_chunk_body > chunk_policy.max_chunk_resident_bytes:
-            return None
-        owned = 0
-        if chunk_policy.handoff_mode == 'durable_incremental':
-            owned = chunk_storage_bound(payload_bytes=sum(row_totals) * frame,
-                record_count=sum(row_totals), bounds=bounds)
-            if owned > chunk_policy.max_chunk_spill_bytes:
+        frame, body, codec, layout = row_format
+        domains, components, stage_domains = {}, {}, {}
+        edges = {edge.edge_id: edge for edge in graph.edges}
+        for domain, cp in policies.items():
+            local_stages = tuple(stage for stage in stages if set(stage.occurrences) <= set(cp.occurrences))
+            local_splits = tuple(split for split in splits if split.split_id in cp.source_split_ids)
+            source_bounds = [source_chunk_metadata_bounds(source_map[split.source_id], split, bounds=bounds)
+                             for split in local_splits]
+            source_memory = [source_control_memory_bound(source_map[split.source_id], split, bounds=bounds)
+                             for split in local_splits]
+            if (not source_bounds or any(value is None for value in (*source_bounds, *source_memory))
+                    or max(value[0] for value in source_bounds) > cp.source_cursor_metadata_bytes
+                    or max(value[1] for value in source_bounds) > cp.source_record_metadata_bytes):
                 return None
-        count = 2 * sum(row_totals) * chunk_policy.max_pending_chunks
-        if count >= 2**63:
+            input_frame = source_frame_storage_bound(
+                source_record_metadata_bytes=cp.source_record_metadata_bytes, bounds=bounds)
+            domain_format = checkpoint_row_format_bound(graph, exchanges=exchanges, sources=sources,
+                splits=splits, policy=policy, bounds=bounds,
+                source_record_metadata_bytes=max(cp.source_record_metadata_bytes,
+                    max(source_chunk_metadata_bounds(source_map[split.source_id], split, bounds=bounds)[1]
+                        for split in splits)))
+            if domain_format is None:
+                return None
+            domain_frame, domain_body, domain_codec, domain_layout = domain_format
+            stage_rows = {stage.stage_id: windows[stage.stage_id].admission_units * max(
+                entry.terminal_rows + sum(item.rows for item in entry.outputs)
+                for entry in windows[stage.stage_id].entries.values()) for stage in local_stages}
+            source_stages = [stage for stage in local_stages if set(stage.occurrences) & set(graph.sources)]
+            # Each domain has one ordered source owner; independent sources
+            # require independent policies, never an inferred shared W.
+            if len(source_stages) != 1:
+                return None
+            row_totals = [cp.max_rows, *stage_rows.values()]
+            stage_rows[source_stages[0].stage_id] += cp.max_rows
+            input_bytes = cp.max_rows * (bounds.max_row_bytes
+                if cp.handoff_mode == 'memory_incremental' else input_frame)
+            if input_bytes > cp.max_input_bytes:
+                return None
+            transfers = [checkpoint_transfer_metadata_bound(spec=spec, store_id=policy.store_id,
+                row_count=max(row_totals), layout_bytes=max(row_totals) * domain_layout.encoded_bytes,
+                layout_memory=max(row_totals) * domain_layout.metadata_bytes) for spec in exchanges
+                if edges[spec.edge_id].producer in cp.occurrences]
+            if not transfers or any(value is None for value in transfers):
+                return None
+            # Include each possible target's full v2/v3 provenance grammar,
+            # including downstream origins and every original consumer edge.
+            from .completion_budget import satisfaction_member_limit
+            satisfaction_limits = [satisfaction_member_limit(graph, stages=stages,
+                exchanges=exchanges, sources=sources, splits=splits, bounds=bounds,
+                stage=stage, policy=policy, chunk_policies=policies) for stage in local_stages]
+            if any(value is None for value in satisfaction_limits):
+                return None
+            satisfaction_bytes = max(2 + value.count * (value.encoded_bytes + 1) for value in satisfaction_limits)
+            satisfaction_memory = max(64 + value.count * (2048 * value.nodes + 8 * value.encoded_bytes)
+                                      for value in satisfaction_limits)
+            metadata = chunk_metadata_bounds(cp, source_cursor_bytes=max(value[0] for value in source_bounds),
+                transfer_bytes=max(value[0] for value in transfers),
+                input_refs=max(1, max(sum(edges[spec.edge_id].consumer in stage.occurrences for spec in exchanges) for stage in local_stages)),
+                channels=max(sum(edges[spec.edge_id].producer in stage.occurrences for spec in exchanges) for stage in local_stages),
+                buffers=0, effects=0, sinks=max(sum(node.kind == 'terminal' and node.occurrence_id in stage.occurrences for node in graph.nodes) for stage in local_stages), bounds=bounds,
+                source_cursor_memory=max(source_memory), transfer_memory=max(value[1] for value in transfers),
+                completion_schema='demiflow.work_completion.v5',
+                work_satisfactions_bytes=satisfaction_bytes, work_satisfactions_memory=satisfaction_memory)
+            if metadata is None:
+                return None
+            descriptor = max(metadata[key] for key in ('work_chunk', 'partition_work', 'work_completion'))
+            if descriptor > cp.max_chunk_metadata_bytes:
+                return None
+            component = chunk_capture_metadata_component(metadata,
+                work_units=sum(len(stage.partitions) for stage in local_stages),
+                source_units=len(source_stages[0].partitions), window=cp.max_pending_chunks,
+                input_refs=1, bounds=bounds)
+            if component is None:
+                return None
+            resident = sum(row_totals) * domain_body
+            owned = (chunk_storage_bound(payload_bytes=sum(row_totals) * domain_frame,
+                record_count=sum(row_totals), bounds=bounds) if cp.handoff_mode == 'durable_incremental' else 0)
+            count = 2 * sum(row_totals) * cp.max_pending_chunks
+            if count >= 2**63:
+                return None
+            material = (chunk_storage_bound(payload_bytes=count * domain_frame, record_count=count, bounds=bounds)
+                        if cp.handoff_mode == 'memory_incremental' else 0)
+            if (resident > cp.max_chunk_resident_bytes or owned > cp.max_chunk_spill_bytes
+                    or material > bounds.max_spill_bytes):
+                return None
+            components[domain] = component
+            stage_domains.update((stage.stage_id, domain) for stage in local_stages)
+            domains[domain] = dict(frontier_bytes=metadata['chunk_frontier'], material_bytes=material,
+                input_bytes=input_bytes, chunk_resident_bytes=resident, chunk_spill_bytes=owned,
+                chunk_metadata_bytes=descriptor, stage_retained_bytes=tuple(
+                    (stage_id, rows * domain_body) for stage_id, rows in stage_rows.items()),
+                stage_capture_memory=tuple((stage.stage_id, CheckpointMemory(
+                    cp.max_pending_chunks * (stage_rows[stage.stage_id] + max(row_totals)) * domain_body,
+                    2 * domain_frame + domain_codec)) for stage in local_stages), local_bytes=component['all_local_bytes'])
+        outside = [stage for stage in stages if stage.stage_id not in stage_domains]
+        snapshots = (work_snapshot_bounds(graph, stages, exchanges=exchanges, splits=splits,
+            policy=policy, bounds=bounds, chunk_policies=policies, sources=sources) if outside else {})
+        if snapshots is None:
             return None
-        # A memory cut may preserve a nonempty window; it needs reliable source,
-        # pending and handoff bodies. Durable mode keeps only existing refs.
-        material = (chunk_storage_bound(payload_bytes=count * frame, record_count=count, bounds=bounds)
-                    if chunk_policy.handoff_mode == 'memory_incremental' else 0)
-        # This is additional cut material under P, not a business chunk scope.
-        # The original RecordBlocks format includes every actual frame/index/put
-        # scratch. It is queried for reliable saver output, never memory business storage.
-        if material >= 2**63 or material > bounds.max_spill_bytes:
+        whole = {stage.stage_id: _whole_capture_component(graph, stages, stage,
+            exchanges=exchanges, sources=sources, splits=splits, policy=policy, bounds=bounds,
+            snapshot=snapshots.get(stage.stage_id), chunk_policies=policies) for stage in outside}
+        composed = compose_capture_metadata_bounds(components, whole_units=whole, bounds=bounds)
+        if composed is None:
             return None
-        # Coordinator retains metadata only. Each actual physical unit separately
-        # holds its global context and local W descriptors plus owned capture bodies.
-        captured = capture_metadata['coordinator_memory']
-        saving = 4 * captured + 2 * capture_metadata['global_cut_bytes']
-        unit_memory = tuple((stage.stage_id, CheckpointMemory(
-            capture_metadata['unit_capture_memory'] +
-                chunk_policy.max_pending_chunks * (stage_rows[stage.stage_id] + max(row_totals)) * body,
-            capture_metadata['unit_save_memory'] + 2 * frame + codec)) for stage in stages)
-        return ChunkSnapshotOverhead(metadata['chunk_frontier'], material,
-            CheckpointMemory(captured, saving), input_bytes, per_chunk_body, owned,
-            max(metadata[key] for key in ('work_chunk', 'partition_work', 'work_completion')),
-            tuple((stage_id, rows * body) for stage_id, rows in stage_rows.items()),
-            unit_memory, capture_metadata['all_local_bytes'])
+        unit_memory, retained = [], []
+        for domain, value in domains.items():
+            unit = composed['domains'][domain]
+            value['stage_capture_memory'] = tuple((stage_id, CheckpointMemory(
+                memory.capture_bytes + unit['unit_capture_memory'],
+                memory.save_bytes + unit['unit_save_memory']))
+                for stage_id, memory in value['stage_capture_memory'])
+            unit_memory.extend(value['stage_capture_memory'])
+            retained.extend(value['stage_retained_bytes'])
+            value['memory'] = CheckpointMemory(components[domain]['coordinator_local_memory'],
+                components[domain]['unit_save_memory'])
+            domains[domain] = ChunkSnapshotOverhead(**value)
+        for stage in outside:
+            value = composed['whole_units'][stage.stage_id]
+            unit_memory.append((stage.stage_id, CheckpointMemory(value['unit_capture_memory'], value['unit_save_memory'])))
+            retained.append((stage.stage_id, 0))
+        totals = {name: sum(getattr(value, name) for value in domains.values()) for name in
+            ('material_bytes', 'input_bytes', 'chunk_resident_bytes', 'chunk_spill_bytes', 'chunk_metadata_bytes')}
+        if (totals['material_bytes'] > bounds.max_spill_bytes
+                or any(value >= 2**63 for value in totals.values())):
+            return None
+        captured = composed['coordinator_memory']
+        return ChunkSnapshotOverhead(frontier_bytes=composed['global_cut_bytes'], **totals,
+            memory=CheckpointMemory(captured, 4 * captured + 2 * composed['global_cut_bytes']),
+            stage_retained_bytes=tuple(retained), stage_capture_memory=tuple(unit_memory),
+            local_bytes=composed['all_local_bytes'], domains=MappingProxyType(domains),
+            whole_units=MappingProxyType(whole))
     except (DataflowError, ValueError, OverflowError, RecoveryContractError, KeyError):
         return None
+
+
+# Complete mandatory whole handoff proof, shared by04/03 and live09.
+from .completion_budget import work_completion_member_limits, admit_work_completion
+
+
+# Public original owner query used by 04; implementation is beside its actual
+# Worker binding consumer, not duplicated in the compiler.
+from .physical_composition import physical_instance_overhead
+
+
+def chunk_completion_bound(graph, physical, *, stage):
+    """Public pure v5 chunk handoff proof, including full codec coexistence.
+
+    Invalid identities are errors; an unavailable owner format is None. The
+    source-head work remains a whole completion. Independent chunk kernels
+    have no persisted operator images/effects; unsupported state has no proof.
+    """
+    from ..contracts.dataflow import DataflowGraph, PhysicalDataflow, StageSpec
+    from ..contracts.dataflow_errors import DataflowError
+    from ..contracts.completion_bounds import CompletionFormatBound
+    from ..contracts.chunk_bounds import chunk_metadata_bounds
+    from ..sources.chunk_metadata import source_chunk_metadata_bounds, source_control_memory_bound
+    from ..exchange.gap_capture import checkpoint_transfer_metadata_bound
+    from .completion_budget import satisfaction_member_limit
+    if (type(graph) is not DataflowGraph or type(physical) is not PhysicalDataflow or type(stage) is not StageSpec
+            or stage not in physical.stages or graph.dag_id != physical.dag_id):
+        raise DataflowError('FENCED', 'Chunk completion requires its exact sealed graph and stage')
+    policies = _chunk_policies(graph, physical.stages, physical.exchanges, physical.splits,
+        bounds=physical.bounds, chunk_policy=None, chunk_policies=physical.chunk_policies)
+    if policies is None:
+        raise DataflowError('INVALID_CONTRACT', 'Chunk completion has malformed original domain membership')
+    matches = [cp for cp in policies.values() if set(stage.occurrences) <= set(cp.occurrences)]
+    if len(matches) != 1:
+        raise DataflowError('FENCED', 'Chunk completion stage has no unique original domain')
+    cp, bounds = matches[0], physical.bounds
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    if any(occ not in nodes for occ in stage.occurrences):
+        raise DataflowError('FENCED', 'Chunk completion stage changed original occurrences')
+    local = [nodes[occ] for occ in stage.occurrences]
+    if any(node.kind == 'source' or node.kernel.state != 'none' or node.kernel.effect != 'pure'
+           for node in local if node.kind != 'terminal'):
+        return None
+    sources = {source.source_id: source for source in physical.sources}
+    splits = [split for split in physical.splits if split.split_id in cp.source_split_ids]
+    if len(splits) != len(cp.source_split_ids) or any(split.source_id not in sources for split in splits):
+        raise DataflowError('FENCED', 'Chunk completion changed original source membership')
+    cursors = [source_chunk_metadata_bounds(sources[s.source_id], s, bounds=bounds) for s in splits]
+    memory = [source_control_memory_bound(sources[s.source_id], s, bounds=bounds) for s in splits]
+    if not cursors or any(value is None for value in (*cursors, *memory)):
+        return None
+    edges = {edge.edge_id: edge for edge in graph.edges}
+    if any(spec.edge_id not in edges for spec in physical.exchanges):
+        raise DataflowError('FENCED', 'Chunk completion has a foreign exchange')
+    specs = [spec for spec in physical.exchanges if edges[spec.edge_id].producer in cp.occurrences]
+    windows = checkpoint_work_windows(graph, physical.stages, exchanges=physical.exchanges,
+        splits=physical.splits, sources=physical.sources, policy=physical.policy, bounds=bounds,
+        chunk_policies=policies)
+    if windows is None or stage.stage_id not in windows:
+        return None
+    row_limit = max([cp.max_rows, *(windows[s.stage_id].admission_units * max(
+        (entry.terminal_rows + sum(out.rows for out in entry.outputs) for entry in windows[s.stage_id].entries.values()), default=0)
+        for s in physical.stages if set(s.occurrences) <= set(cp.occurrences))])
+    row_format = checkpoint_row_format_bound(graph, exchanges=physical.exchanges,
+        sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=bounds)
+    if row_format is None:
+        return None
+    layout = row_format[3]
+    transfers = [checkpoint_transfer_metadata_bound(spec=spec, store_id=physical.policy.store_id,
+        row_count=row_limit, layout_bytes=row_limit * layout.encoded_bytes,
+        layout_memory=row_limit * layout.metadata_bytes) for spec in specs]
+    if not transfers or any(value is None for value in transfers):
+        return None
+    satisfaction = satisfaction_member_limit(graph, stages=physical.stages, exchanges=physical.exchanges,
+        sources=physical.sources, splits=physical.splits, bounds=bounds, stage=stage,
+        policy=physical.policy, chunk_policies=policies)
+    if satisfaction is None:
+        return None
+    sat_wire = 2 + satisfaction.count * (satisfaction.encoded_bytes + 1)
+    sat_memory = 64 + satisfaction.count * (2048 * satisfaction.nodes + 8 * satisfaction.encoded_bytes)
+    inputs = [spec for spec in specs if edges[spec.edge_id].consumer in stage.occurrences]
+    outputs = [spec for spec in specs if edges[spec.edge_id].producer in stage.occurrences]
+    metadata = chunk_metadata_bounds(cp, source_cursor_bytes=max(value[0] for value in cursors),
+        source_cursor_memory=max(memory), transfer_bytes=max(value[0] for value in transfers),
+        transfer_memory=max(value[1] for value in transfers), input_refs=max(1, len(inputs)),
+        channels=len(outputs), buffers=0, effects=0, sinks=sum(node.kind == 'terminal' for node in local),
+        source_window_grants=0, bounds=bounds, completion_schema='demiflow.work_completion.v5',
+        work_satisfactions_bytes=sat_wire, work_satisfactions_memory=sat_memory)
+    if metadata is None:
+        return None
+    encoded, resident = metadata['work_completion'], metadata['work_completion_memory']
+    # Same real codec layers as16's whole proof: DTO/projection/validation/
+    # parse/freeze/traversal and four simultaneous encoded representations.
+    peak = 6 * resident + 4 * encoded
+    if peak >= 2**63:
+        return None
+    return CompletionFormatBound(encoded, resident, peak, peak)
+
+
+def admit_chunk_completion(graph, physical, *, stage, memory_bytes):
+    """Validate the same public proof before work opens any real business IO."""
+    from ..contracts.dataflow_errors import DataflowError
+    proof = chunk_completion_bound(graph, physical, stage=stage)
+    if proof is None:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk completion has no complete original member proof')
+    if (proof.encoded_bytes > min(physical.bounds.max_control_bytes, physical.bounds.max_state_bytes)
+            or proof.peak_bytes > min(memory_bytes, physical.bounds.max_resident_bytes)):
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Chunk completion cannot fit its original control and physical workspace')
+    return proof

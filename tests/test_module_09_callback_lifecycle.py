@@ -187,6 +187,67 @@ def test_resident_instance_service_survives_original_work_detach():
         instance.close()
 
 
+@pytest.mark.parametrize('failure_at', ['semantic', 'resources'])
+def test_failed_resident_rebind_keeps_new_cleanup_authority(failure_at):
+    import time
+    first, second, third = services(), services(), services()
+    first.work, second.work, third.work = 'first', 'second', 'third'
+    events = []
+    failure = ValueError('partial original rebind')
+    class Resources:
+        def bind_tasks(self, *, create_task):
+            self.create_task = create_task
+        async def astart(self):
+            pass
+        async def aclose(self):
+            events.append(('resource_close', instance.services))
+        async def detach_work(self, *, deadline):
+            events.append(('resource_detach', instance.services))
+        async def rebind_work(self, current, *, deadline):
+            events.append(('resource_bind', current))
+            if current is second and failure_at == 'resources':
+                raise failure
+    actor = lambda value: value
+    instance = AsyncInstance(actor, first, resident=True, resources=Resources())
+    reject_detach = [True]
+    async def detach(target, *, deadline):
+        assert target is actor
+        events.append(('semantic_detach', instance.services))
+        if instance.services is second and reject_detach[0]:
+            reject_detach[0] = False
+            raise RuntimeError('original detach still pending')
+    def bind(target):
+        assert target is actor
+        events.append(('semantic_bind', second))
+        if failure_at == 'semantic':
+            raise failure
+    instance.start()
+    try:
+        instance.detach_work(detach, deadline=time.monotonic() + 1)
+        original_loop = instance.loop
+        with pytest.raises(ValueError) as caught:
+            instance.rebind_work(second, bind, deadline=time.monotonic() + 1)
+        assert caught.value is failure
+        assert instance.services is second and not instance._work_open
+        with pytest.raises(DataflowError):
+            instance(4)
+        with pytest.raises(DataflowError, match='Previous operator work'):
+            instance.rebind_work(third, lambda target: None, deadline=time.monotonic() + 1)
+        with pytest.raises(RuntimeError, match='detach still pending'):
+            instance.detach_work(detach, deadline=time.monotonic() + 1)
+        assert instance.services is second and not instance._work_detached
+        assert ('resource_detach', second) not in events
+        instance.detach_work(detach, deadline=time.monotonic() + 1)
+        assert events.count(('semantic_detach', second)) == 2
+        assert events.count(('resource_detach', second)) == 1
+        assert instance.services is None
+        instance.rebind_work(third, lambda target: None, deadline=time.monotonic() + 1)
+        assert instance.loop is original_loop and instance(4) == 4
+        instance.detach_work(detach, deadline=time.monotonic() + 1)
+    finally:
+        instance.close()
+
+
 def test_abandoned_cross_thread_waiter_retains_its_actual_late_cleanup_failure():
     import time
     release, entered = threading.Event(), threading.Event()

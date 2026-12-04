@@ -115,6 +115,8 @@ class FiniteInputDrain:
             raise DataflowError('FENCED', 'Whole finite input cannot replace an original chunk reader')
         runner = self.runner
         _, spec = self._edge(edge_id)
+        from .whole_inputs import require_finite_input
+        require_finite_input(self._services, spec, seal_ref)
         old = self._states.get(edge_id)
         if old is not None:
             if old['seal_ref'] != _artifact_json(seal_ref):
@@ -160,6 +162,32 @@ class FiniteInputDrain:
         if (self._chunk is not None or self._states or self._entries or self._stream is not None
                 or self._active is not None or self._active_entry is not None):
             raise DataflowError('FENCED', 'Finite restore cannot replace a live input owner')
+        from demiflow.execution.contracts.chunk_boundary import INPUT_SCHEMA
+        if type(value) is dict and 'schema' in value:
+            from demiflow.execution.contracts.dataflow import PartitionWork
+            work = getattr(self._services, 'work', None)
+            if (value.get('schema') != INPUT_SCHEMA or set(value) != {
+                    'schema', 'work_id', 'input_refs', 'member_index', 'frame_position'}):
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown original chunk input cursor')
+            if (type(work) is not PartitionWork or work.chunk is None
+                    or value['work_id'] != work.work_id
+                    or any(type(ref) is not ArtifactRef for ref in work.input_refs)
+                    or type(value['input_refs']) is not list
+                    or len(value['input_refs']) != len(work.input_refs)):
+                raise DataflowError('FENCED', 'Chunk restore differs from its reliable current-work roots')
+            try:
+                refs = tuple(ArtifactRef(**ref) for ref in value['input_refs'])
+            except (TypeError, ValueError) as error:
+                raise DataflowError('FENCED', 'Chunk cursor has an invalid reliable input reference') from error
+            if refs != work.input_refs:
+                raise DataflowError('FENCED', 'Chunk restore differs from its reliable current-work roots')
+            if any(type(value[name]) is not int or not 0 <= value[name] < 2**63
+                   for name in ('member_index', 'frame_position')):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Chunk cursor is not a nonnegative int63')
+            document(value, self.runner.bounds.max_state_bytes)
+            self.adopt_chunk(work, restored_member=value['member_index'],
+                             restored_position=value['frame_position'])
+            return
         if type(value) is not dict or len(value) > self.runner.bounds.max_edges:
             raise DataflowError('FENCED', 'invalid finite read frontier')
         candidate = FiniteInputDrain(self.runner, services=self._services)
@@ -178,7 +206,22 @@ class FiniteInputDrain:
 
     def snapshot(self):
         if self._chunk is not None:
-            raise DataflowError('INVALID_CONTRACT', 'Chunk cursor requires its explicitly versioned checkpoint projection')
+            from demiflow.execution.contracts.chunk_boundary import INPUT_SCHEMA
+            from demiflow.execution.contracts.dataflow import TransferBlock
+            from demiflow.execution.contracts.transport import transfer_document
+            chunk = self._chunk
+            value = dict(schema=INPUT_SCHEMA, work_id=chunk.work.work_id,
+                input_refs=[transfer_document(ref, bounds=self.runner.bounds)
+                    if type(ref) is TransferBlock else _artifact_json(ref) for ref in chunk.work.input_refs],
+                member_index=chunk.member, frame_position=chunk.position)
+            if any(type(value[name]) is not int or not 0 <= value[name] < 2**63
+                   for name in ('member_index', 'frame_position')):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Chunk cursor is not a nonnegative int63')
+            # Live peers here are only immutable descriptions. The existing
+            # SnapshotHandle retains actual bodies and its saver substitutes
+            # reliable roots; restore never adopts a historical peer handle.
+            document(value, self.runner.bounds.max_state_bytes)
+            return value
         return {edge: {'seal_ref': dict(state['seal_ref']), 'positions': dict(state['positions'])}
                 for edge, state in self._states.items()}
 
@@ -289,14 +332,19 @@ class FiniteInputDrain:
                     return edge_id, entry
         return None
 
-    def step(self, *, max_records, deadline_ms):
+    def step(self, *, max_records, deadline_ms, _deadline=None):
         if (type(max_records) is not int or not 0 < max_records < 2**63
                 or type(deadline_ms) is not int or not 0 < deadline_ms < 2**63):
             raise DataflowError('INVALID_CONTRACT', 'Finite input step requires positive bounded records and deadline')
-        if self._chunk is not None:
-            return self._chunk.step(max_records=max_records, deadline_ms=deadline_ms)
+        deadline = time.monotonic() + deadline_ms / 1000 if _deadline is None else _deadline
         runner = self.runner
-        deadline = time.monotonic() + deadline_ms / 1000
+        active = getattr(runner, '_active_input_handoff', None)
+        if active is not None:
+            if active.reader is not self and active.reader is not self._chunk:
+                raise DataflowError('CAPACITY_PENDING', 'Another original input still owns its handoff')
+            return runner._advance_input_handoff(max_records=max_records, deadline=deadline)
+        if self._chunk is not None:
+            return self._chunk.step(max_records=max_records, deadline_ms=deadline_ms, _deadline=deadline)
         processed = 0
         while processed < max_records and time.monotonic() < deadline:
             if runner._cut is not None or runner._paused and not runner._park_requested:
@@ -330,9 +378,12 @@ class FiniteInputDrain:
                     runner.bounds, resident_bytes=stage_resident_bytes(getattr(runner.services, 'assignment', None)),
                     check_workspace=lambda size: self._frame_call(admit_workspace, size,
                         runner.bounds, _frame_reader_growth=True))
-            if not self._step_frame(edge, entry, position):
+            runner._start_input_handoff(self, edge.consumer,
+                lambda owner: self._step_frame(owner, edge, entry, position))
+            count = runner._advance_input_handoff(max_records=max_records-processed, deadline=deadline)
+            processed += count
+            if runner._active_input_handoff is not None or not count:
                 break
-            processed += 1
             if runner._park_requested:
                 pending = self._next_member()
                 if pending is not None:
@@ -340,56 +391,49 @@ class FiniteInputDrain:
                     runner._park_finish_pending = runner._park_can_output(following.consumer)
         return processed
 
-    def _step_frame(self, edge, entry, position):
+    def _step_frame(self, owner, edge, entry, position):
         runner = self.runner
         window = getattr(runner, '_checkpoint_window', None)
-        reservation = (runner._reserve_checkpoint_entry((edge.consumer, edge.input_port))
+        reservation = owner.reservation = (runner._reserve_checkpoint_entry((edge.consumer, edge.input_port))
                        if window is not None else None)
         if window is not None and reservation is None:
-            return False
-        used = False
-        try:
-            # Reserve before reading/decoding the next possible business row.
-            # Foreign frames and a restored prefix consume no business unit.
-            line = self._stream.readline(line_limit(runner.bounds))
-            if not line:
-                if self._scanned != entry['total_rows']:
-                    raise DataflowError('CORRUPT_ARTIFACT', 'finite producer row count differs from seal')
-                self.close()
-                runner._edge_eoi(edge.edge_id, entry['producer'])
-                return True
-            raw, item = self._frame_call(decode_frame, line, runner.bounds, finite=True)
-            del line
-            self._scanned += 1
-            if self._scanned > entry['total_rows']:
+            return 0
+        # Reserve before reading/decoding the next possible business row.
+        # Foreign frames and a restored prefix consume no business unit.
+        line = self._stream.readline(line_limit(runner.bounds))
+        if not line:
+            if self._scanned != entry['total_rows']:
+                raise DataflowError('CORRUPT_ARTIFACT', 'finite producer row count differs from seal')
+            self.close()
+            runner._edge_eoi(edge.edge_id, entry['producer'])
+            return 1
+        raw, item = self._frame_call(decode_frame, line, runner.bounds, finite=True)
+        del line
+        self._scanned += 1
+        if self._scanned > entry['total_rows']:
+            raise DataflowError('CORRUPT_ARTIFACT', 'finite producer exceeds sealed row count')
+        advancing = self._scanned > position[entry['producer']]
+        record = None
+        if advancing and item['target'] == runner.partition:
+            record = self._frame_call(decode_document, raw,
+                record_id=item['record_id'], sequence=item['sequence'], bounds=runner.bounds)
+        del raw, item
+        if record is not None:
+            from demiflow.execution.worker.checkpoint_window import growth_scope
+            self._services.check_stop()
+            owner.retain(record)
+            owner.empty = False
+            with growth_scope(reservation):
+                yield from runner._push_steps(edge.consumer, edge.input_port, record)
+            del record
+        if advancing:
+            position[entry['producer']] = self._scanned
+        if self._scanned == entry['total_rows']:
+            if self._stream.readline(line_limit(runner.bounds)):
                 raise DataflowError('CORRUPT_ARTIFACT', 'finite producer exceeds sealed row count')
-            advancing = self._scanned > position[entry['producer']]
-            record = None
-            if advancing and item['target'] == runner.partition:
-                record = self._frame_call(decode_document, raw,
-                    record_id=item['record_id'], sequence=item['sequence'], bounds=runner.bounds)
-            del raw, item
-            if record is not None:
-                from demiflow.execution.worker.checkpoint_window import growth_scope
-                self._services.check_stop()
-                used = True
-                with growth_scope(reservation):
-                    runner._push(edge.consumer, edge.input_port, record)
-                del record
-            if advancing:
-                position[entry['producer']] = self._scanned
-            if self._scanned == entry['total_rows']:
-                if self._stream.readline(line_limit(runner.bounds)):
-                    raise DataflowError('CORRUPT_ARTIFACT', 'finite producer exceeds sealed row count')
-                self.close()
-                runner._edge_eoi(edge.edge_id, entry['producer'])
-            return True
-        finally:
-            if reservation is not None:
-                if used:
-                    reservation.release()
-                else:
-                    window.undo_empty(reservation)
+            self.close()
+            runner._edge_eoi(edge.edge_id, entry['producer'])
+        return 1
 
     def close(self):
         if self._chunk is not None:
@@ -626,6 +670,8 @@ def validate_borrowed_entry(services, entry):
             or work is None or entry['target'] != work.partition_id
             or entry['target'] not in spec.consumer_partitions):
         raise DataflowError('FENCED', 'borrowed finite input differs from assignment')
+    from .whole_inputs import require_finite_input
+    require_finite_input(services, spec, entry['seal_ref'])
     if entry['total_bytes'] > min(spec.storage_bytes, services.bounds.max_spill_bytes):
         _fail('borrowed finite byte counts exceed original input bound')
     return spec

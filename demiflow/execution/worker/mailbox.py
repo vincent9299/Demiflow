@@ -151,6 +151,7 @@ class ControlMailbox:
         False transfers no responsibility: the original bounded sender must
         retain the event's facts and retry from its existing service thread.
         """
+        _wire_digest(event, 'WorkerEvent', self._bounds)
         with self._condition:
             if self._closed:
                 raise DataflowError('CANCELLED', 'control mailbox closed')
@@ -164,36 +165,54 @@ class ControlMailbox:
             return True
 
     def take_transport_acks(self, *, max_bytes: int) -> tuple[dict, ...]:
-        """Transfer only unsent cleanup ACKs into the original close receipt.
+        """Transfer unsent cleanup ACKs through the original close handoff."""
+        return self._take_close_events(max_bytes=max_bytes, max_events=self._max,
+                                       include_progress=False)['final_transport_acks']
 
-        The IO pump uses the same lock, so an ACK belongs either to that pump
-        or to this bounded receipt, never both. A refused handoff leaves the
-        outbox untouched for a later drain/close retry.
+    def take_final_observations(self, *, max_bytes: int, max_events: int) -> dict:
+        """Transfer original queued progress and cleanup ACKs to one receipt.
+
+        The IO pump uses the same lock, so an event belongs either to that
+        pump or to the receipt. Refusal leaves the whole outbox unchanged.
+        This does not create observations or wait for diagnostic samples.
         """
+        return self._take_close_events(max_bytes=max_bytes, max_events=max_events,
+                                       include_progress=True)
+
+    def _take_close_events(self, *, max_bytes, max_events, include_progress):
         import json
         from demiflow.execution.contracts.dataflow_codec import encode_wire
 
         if type(max_bytes) is not int:
             raise DataflowError('BUDGET_EXCEEDED', 'Final transport receipt has no metadata room')
+        if type(max_events) is not int or max_events < 0:
+            raise DataflowError('BUDGET_EXCEEDED', 'Final observations have no event room')
         maximum = min(max_bytes, self._bounds.max_control_bytes)
         with self._condition:
             if self._closed:
                 raise DataflowError('UNKNOWN_EFFECT', 'Cleanup mailbox closed before ACK handoff')
-            values, retained, size = [], deque(), 2
+            values = {'final_progress': [], 'final_transport_acks': []}
+            retained, count = deque(), 0
+            size = len(json.dumps(values, separators=(',', ':')).encode()) if include_progress else 2
             for event in self._outbox:
-                if (event.kind != 'ack' or event.payload is None
-                        or event.payload.get('phase') not in ('consumer', 'producer_released')):
+                if include_progress and event.kind == 'progress':
+                    target = values['final_progress']
+                elif (event.kind == 'ack' and event.payload is not None
+                        and event.payload.get('phase') in ('consumer', 'producer_released')):
+                    target = values['final_transport_acks']
+                else:
                     retained.append(event)
                     continue
                 value = json.loads(encode_wire(event, type_name='WorkerEvent', bounds=self._bounds))['payload']
                 size += len(json.dumps(value, sort_keys=True, separators=(',', ':'),
-                                       ensure_ascii=False).encode()) + bool(values)
-                if size > maximum:
-                    raise DataflowError('BUDGET_EXCEEDED', 'Final transport ACKs exceed close receipt bound')
-                values.append(value)
+                                       ensure_ascii=False).encode()) + bool(target)
+                count += 1
+                if size > maximum or count > min(max_events, self._max):
+                    raise DataflowError('BUDGET_EXCEEDED', 'Final observations exceed close receipt bound')
+                target.append(value)
             self._outbox = retained
             self._condition.notify_all()
-            return tuple(values)
+            return {key: tuple(items) for key, items in values.items()}
 
     def deliver(self, reply: "ControlReply") -> None:
         digest = _wire_digest(reply, "ControlReply", self._bounds)

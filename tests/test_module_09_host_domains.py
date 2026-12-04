@@ -13,7 +13,7 @@ def test_launch_domain_fencing_precedes_cache_and_service_construction(tmp_path,
     store = NS(store_id='original', reclamation_binding=None)
     cache = tmp_path / 'unused'
     config = dict(assignment=original, transport=NS(store=store), store_id=store.store_id,
-                  reclamation_binding=None, cache=str(cache), host_id=original.lease.host_id)
+                  reclamation_binding=None, cache=str(cache), host_id=original.lease.host_id, store_domains=['original'])
     monkeypatch.setattr(runtime, 'make_runtime_services',
                         lambda *a, **k: pytest.fail('invalid host facts reached service construction'))
     candidates = [dict(config, source_domains=()), dict(config, source_domains=['x', 'x']),
@@ -38,11 +38,15 @@ def test_launch_preserves_exact_domain_tuple_and_original_peer_address(tmp_path,
     monkeypatch.setattr(runtime, 'make_runtime_services', factory)
     config = dict(assignment=original, transport=NS(store=store), store_id=store.store_id,
                   reclamation_binding=None, cache=str(tmp_path / 'cache'),
-                  host_id=original.lease.host_id, source_domains=domains)
+                  host_id=original.lease.host_id, source_domains=domains, store_domains=['original'])
+    retained = []
     with pytest.raises(StopConstruction):
-        runtime._build_v3_executor(config, control=None, peer_bind_host='127.0.0.8')
+        runtime._build_v3_executor(config, control=None, peer_bind_host='127.0.0.8',
+            retain_build=retained.append, retain_executor=retained.append)
+    assert len(retained) == 1 and not retained[0].assembling and not retained[0].pending
     assert observed[0][0] is original
     assert observed[0][1]['host_source_domains'] == tuple(domains)
+    assert observed[0][1]['host_store_domains'] == ('original',)
     assert observed[0][1]['peer_bind_host'] == '127.0.0.8'
 
 
@@ -51,7 +55,7 @@ def test_direct_service_factory_requires_domains_before_transport_use(tmp_path):
     for invalid in ([], ('x', 'x'), ('z', 'a'), (False,)):
         with pytest.raises(DataflowError):
             runtime.make_runtime_services(original, transport=object(), cache=tmp_path,
-                                          host_source_domains=invalid)
+                                          host_source_domains=invalid, host_store_domains=('original',))
     with pytest.raises(TypeError, match='host_source_domains'):
         runtime.make_runtime_services(original, transport=object(), cache=tmp_path)
 
@@ -73,7 +77,7 @@ def test_actual_runtime_keeps_failed_load_owner_until_original_store_closes(tmp_
     owner._control, owner._peer_bind_host = None, '127.0.0.1'
     owner._v3_config = dict(assignment=original, transport=NS(store=store), store_id=store.store_id,
         reclamation_binding=None, cache=str(tmp_path / 'cache'),
-        host_id=original.lease.host_id, source_domains=[])
+        host_id=original.lease.host_id, source_domains=[], store_domains=['original'])
     monkeypatch.setattr(runtime, 'make_runtime_services', lambda *a, **k: services)
     monkeypatch.setattr(DataflowWorkerExecutor, '_validate_assignment', lambda *a: None)
     primary = RuntimeError('original sealed image failed')
@@ -177,8 +181,22 @@ def test_progress_overflow_cannot_publish_or_consume_another_input():
     runner._direct_collection = None
     runner._dirty_metrics = set()
     with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
-        runner._output('node', object())
+        next(runner._route_output_steps('node', object(), None))
     with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
         runner._note_input('node', 1)
     assert runner._metrics['node'] == {'rows_input': 2**63 - 1, 'rows_output': 2**63 - 1}
     assert not runner._dirty_metrics
+
+
+@pytest.mark.parametrize('domains', [None, (), ['z', 'a'], ['original', 'original'], [True], []])
+def test_launch_store_domains_are_explicit_original_and_checked_before_cache(tmp_path, monkeypatch, domains):
+    original, _ = assignment()
+    store = NS(store_id='original', reclamation_binding=None)
+    cache = tmp_path / 'never-created'
+    config = dict(assignment=original, transport=NS(store=store), store_id='original',
+        reclamation_binding=None, cache=str(cache), host_id=original.lease.host_id,
+        source_domains=[], store_domains=domains)
+    monkeypatch.setattr(runtime, 'make_runtime_services', lambda *a, **k: pytest.fail('invalid domain reached IO'))
+    with pytest.raises(DataflowError):
+        runtime._build_v3_executor(config, control=None, peer_bind_host='127.0.0.1')
+    assert not cache.exists()

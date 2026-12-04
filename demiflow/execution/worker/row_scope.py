@@ -1,5 +1,6 @@
 """Invocation identity and material dependencies, never business-row fields."""
 from contextvars import ContextVar
+from contextlib import contextmanager
 from dataclasses import dataclass
 from demiflow.execution.contracts.recovery_contract import identity
 
@@ -28,5 +29,16 @@ def current_row_scope():
     return _CURRENT.get()
 
 
+@contextmanager
 def set_row_scope(scope):
-    _CURRENT.set(scope)
+    """Bind one invocation and restore the exact parent even on cancellation."""
+    token = _CURRENT.set(scope)
+    try:
+        yield scope
+    finally:
+        _CURRENT.reset(token)
+
+
+def clear_service_row_scope():
+    """Clear only the copied Context used to start an instance service task."""
+    _CURRENT.set(None)

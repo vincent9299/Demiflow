@@ -4,11 +4,98 @@ Capturing retains only real current holders. Saving uses the same cut-scoped
 store and complete frame bounds; neither operation invokes an algorithm,
 advances a business cursor, acknowledges a delivery or releases the domain W.
 """
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
+from contextlib import contextmanager
 
 from demiflow.execution.contracts.dataflow import ArtifactRef, TransferBlock
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes, frame_parts
+
+
+class _SaveRoots:
+    """Three bounded temporary owners in the original single save call."""
+    def __init__(self):
+        # Parts, input iterator, forest writer. No per-record history survives.
+        self.slots = [None, None, None]
+
+    def own(self, index, value):
+        if self.slots[index] is not None:
+            raise DataflowError('FENCED', 'Original save slot has not closed')
+        self.slots[index] = value
+        return value
+
+    def close_one(self, index):
+        value = self.slots[index]
+        if value is not None:
+            close = getattr(value, 'close', None)
+            if close is not None:
+                close()
+            self.slots[index] = None
+
+    def close(self):
+        failures = []
+        for index in range(len(self.slots)):
+            try:
+                self.close_one(index)
+            except BaseException as error:
+                failures.append(error)
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup('Original temporary save roots have not all closed', failures)
+
+
+def close_save_roots(handle):
+    roots = getattr(handle, 'save_roots', ())
+    # There is only one synchronous writer at a time. A failed one remains
+    # registered and prevents another temporary owner set from accumulating.
+    for owner in tuple(roots):
+        owner.close()
+        roots.remove(owner)
+    workspace = getattr(handle, 'workspace', None)
+    if workspace is not None:
+        workspace.release_save_roots(handle.command.capture_id)
+
+
+@contextmanager
+def save_owners(handle):
+    if handle.save_roots:
+        raise DataflowError('FENCED', 'Original temporary save cleanup is still pending')
+    # Fixed owner/list/slot metadata is admitted before constructing them.
+    # The same save peak stays charged if any actual resource fails to close.
+    handle.frame_call(admit_workspace, 1024, handle.services.bounds)
+    owner = _SaveRoots()
+    handle.save_roots.append(owner)
+    try:
+        yield owner
+    except BaseException as primary:
+        try:
+            owner.close()
+        except BaseException as cleanup:
+            primary.add_note(f'Original temporary save cleanup remains pending: {cleanup!r}')
+        else:
+            handle.save_roots.remove(owner)
+        raise
+    else:
+        owner.close()
+        handle.save_roots.remove(owner)
+
+
+def _close_holds(capture):
+    failures = []
+    for hold in capture.holds:
+        if hold is None or id(hold) in capture.closed_holds:
+            continue
+        try:
+            hold.close()
+        except BaseException as error:
+            failures.append(error)
+        else:
+            capture.closed_holds.add(id(hold))
+    if len(failures) == 1:
+        raise failures[0]
+    if failures:
+        raise BaseExceptionGroup('Original chunk capture holds have not all closed', failures)
 
 
 @dataclass(frozen=True)
@@ -20,15 +107,14 @@ class CapturedChunkInput:
     processed_position: int
     holds: tuple
     retained_bytes: int
+    closed_holds: set = field(default_factory=set, compare=False, repr=False)
 
     def close(self):
-        for hold in self.holds:
-            if hold is not None:
-                hold.close()
+        _close_holds(self)
 
 
-def capture_input(reader):
-    """Retain at the original business boundary; never perform transport I/O."""
+def capture_input(reader, *, capture_roots):
+    """Retain at the business boundary under the caller's original cleanup list."""
     from demiflow.execution.contracts.chunk_boundary import work_identity
     runner, work = reader.drain.runner, reader.work
     if runner._work_binding != (work, runner.services.assignment_epoch):
@@ -46,20 +132,23 @@ def capture_input(reader):
     if any(type(ref) is TransferBlock and not reader._borrowed.matches_peer(ref.peer)
            for ref in work.input_refs):
         raise DataflowError('FENCED', 'Captured borrow differs from its original input identity')
-    retained = metadata_bytes(work_identity(work)) + 256 + sum(
-        reader._borrowed.held_bytes
-        for ref in work.input_refs if type(ref) is TransferBlock)
+    workspace = getattr(runner.e, '_frame_workspace', None)
+    if workspace is not None:
+        workspace.provider_extra_bytes(runner._peer)
+    retained = metadata_bytes(work_identity(work)) + 256 + (0 if workspace is not None else sum(
+        reader._borrowed.held_bytes for ref in work.input_refs if type(ref) is TransferBlock))
     runner._frame_call(admit_workspace, retained, runner.bounds)
-    holds = []
-    try:
-        for ref in work.input_refs:
-            holds.append(reader._borrowed.retain() if type(ref) is TransferBlock else None)
-        return CapturedChunkInput(work, member, scanned, reader.position, tuple(holds), retained)
-    except BaseException:
-        for hold in holds:
-            if hold is not None:
-                hold.close()
-        raise
+    holds = [None] * len(work.input_refs)
+    capture = CapturedChunkInput(work, member, scanned, reader.position, holds, retained)
+    capture_roots.append(capture)
+    # During construction only the original parent cleanup can see this
+    # mutable slot list. Install each real hold before the next acquisition;
+    # publish immutable membership only after all acquisitions succeed.
+    for index, ref in enumerate(work.input_refs):
+        if type(ref) is TransferBlock:
+            holds[index] = reader._borrowed.retain()
+    object.__setattr__(capture, 'holds', tuple(holds))
+    return capture
 
 
 @dataclass(frozen=True)
@@ -71,48 +160,69 @@ class CapturedChunkOutput:
     blocks: object
     maximum_frame_bytes: int
     retained_bytes: int
+    holding: object = field(default=None, compare=False, repr=False)
 
     def close(self):
         if self.blocks is not None:
             self.blocks.close()
+        object.__setattr__(self, 'records', ())
+        if self.holding is not None:
+            self.holding.clear()
 
 
-def capture_output(output):
-    """Freeze the current work's actual output prefix without sealing its work."""
+def capture_output(output, *, capture_roots):
+    """Freeze output under the original parent cleanup without sealing work."""
     from demiflow.execution.storage.block_capture import capture_record_blocks
     if output._closed or output._sealed is not None:
         raise DataflowError('CAPACITY_PENDING', 'Finished chunk belongs to its original completion capture')
-    blocks = (None if output._blocks is None else
-              capture_record_blocks(output._blocks, bounds=output.runner.bounds))
-    retained = output._held + 256 if blocks is None else blocks.retained_bytes
-    return CapturedChunkOutput(output.rows, output.bytes, output.records, blocks,
-                               output.max_frame_bytes, retained)
+    workspace = getattr(output.runner.e, '_frame_workspace', None)
+    capture = CapturedChunkOutput(output.rows, output.bytes, output.records, None,
+                                  output.max_frame_bytes, output._held + 256)
+    capture_roots.append(capture)
+    if output._blocks is not None:
+        blocks = capture_record_blocks(output._blocks, bounds=output.runner.bounds)
+        object.__setattr__(capture, 'blocks', blocks)
+        charge = blocks.retained_bytes if workspace is None else workspace.provider_extra_bytes(blocks)
+        object.__setattr__(capture, 'retained_bytes', charge + 256)
+    elif workspace is not None:
+        from demiflow.execution.kernels.operator import _SpoolHolding
+        holding = _SpoolHolding(output.runner.bounds, workspace)
+        object.__setattr__(capture, 'holding', holding)
+        for record in capture.records:
+            _, update = holding.prepare(record)
+            holding.commit(update)
+        object.__setattr__(capture, 'retained_bytes', holding.physical_size + 256 + 8 * len(capture.records))
+    return capture
 
 
 def save_records(records, *, rows, logical_bytes, handle, maximum_frame_bytes):
     """Save actual rows in the original forest writer and settle its real tail."""
     from demiflow.execution.storage.segments import RecordBlocks
     services, bounds = handle.services, handle.services.bounds
-    blocks = RecordBlocks(services.store, bounds, handle.work.partition_id,
-        assignment=services.assignment, check_stop=services.check_stop, partitioned=False,
-        frame_call=handle.frame_call, metadata_accounted=False, reconcile_tail=True)
-    count = logical = encoded = 0
-    iterator = iter(records)
-    try:
+    workspace = getattr(handle, 'workspace', None)
+    with save_owners(handle) as owner:
+        blocks = owner.own(2, RecordBlocks(services.store, bounds, handle.work.partition_id,
+            assignment=services.assignment, check_stop=services.check_stop, partitioned=False,
+            frame_call=handle.frame_call, metadata_accounted=workspace is not None, reconcile_tail=True))
+        if workspace is not None:
+            from functools import partial
+            blocks.bind_native_accounting(partial(workspace.account_native, bounds=bounds), bounds=bounds)
+        count = logical = encoded = 0
+        iterator = owner.own(1, iter(records))
         for record in iterator:
             handle.check_deadline()
             count += 1
             logical += record.encoded_bytes
             if count > rows or logical > logical_bytes:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Captured chunk body exceeds its original declaration')
-            size, parts = handle.frame_call(frame_parts, record, bounds, retained=blocks.retained_bytes)
-            try:
-                if encoded + size > maximum_frame_bytes:
-                    raise DataflowError('BUDGET_EXCEEDED', 'Captured chunk exceeds its sealed reliable frame bound')
-                blocks.append_parts(record, parts, size=size)
-                encoded += size
-            finally:
-                parts.close()
+            retained = blocks.retained_bytes if workspace is None else workspace.provider_extra_bytes(blocks)
+            size, parts = handle.frame_call(frame_parts, record, bounds, retained=retained)
+            owner.own(0, parts)
+            if encoded + size > maximum_frame_bytes:
+                raise DataflowError('BUDGET_EXCEEDED', 'Captured chunk exceeds its sealed reliable frame bound')
+            blocks.append_parts(record, parts, size=size)
+            encoded += size
+            owner.close_one(0)
         record = None
         if (count, logical) != (rows, logical_bytes):
             raise DataflowError('CORRUPT_ARTIFACT', 'Captured chunk body omits original rows or bytes')
@@ -123,12 +233,6 @@ def save_records(records, *, rows, logical_bytes, handle, maximum_frame_bytes):
         if (actual_rows, actual_bytes) != (count, encoded):
             raise DataflowError('CORRUPT_ARTIFACT', 'Captured material differs from its actual forest')
         return ref, actual_rows, actual_bytes
-    finally:
-        record = None
-        close = getattr(iterator, 'close', None)
-        if close is not None:
-            close()
-        blocks.close()
 
 
 def persist_input(capture, *, handle):
@@ -136,10 +240,13 @@ def persist_input(capture, *, handle):
     from demiflow.execution.contracts.chunk_boundary import INPUT_SCHEMA
     from demiflow.execution.contracts.dataflow_codec import wire_digest
     from demiflow.execution.exchange.gap_capture import borrowed_records
-    from .checkpoint_budget import _closed_row_sizes, _row_shape_options
+    from .checkpoint_budget import checkpoint_row_format_bound
     bounds, physical = handle.services.bounds, handle.physical
-    frame = _closed_row_sizes(bounds=bounds, policy=physical.policy,
-        **_row_shape_options(handle.graph, physical.exchanges))[0]
+    row_format = checkpoint_row_format_bound(handle.graph, exchanges=physical.exchanges,
+        sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=bounds)
+    if row_format is None:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk input has no original reliable frame proof')
+    frame = row_format[0]
     refs, origins = [], []
     for original, hold in zip(capture.work.input_refs, capture.holds):
         handle.check_deadline()
@@ -170,17 +277,15 @@ def persist_output(capture, *, handle):
     else:
         from demiflow.execution.storage.block_capture import restore_record_blocks
         from demiflow.execution.storage.segments import RecordBlocks
-        blocks = restore_record_blocks(capture.blocks, services=handle.services,
-            frame_call=handle.frame_call, blocks_type=RecordBlocks)
-        try:
+        with save_owners(handle) as owner:
+            blocks = owner.own(2, restore_record_blocks(capture.blocks, services=handle.services,
+                frame_call=handle.frame_call, blocks_type=RecordBlocks))
             keys = blocks.prepare_blocks()
             if len(keys) != 1:
                 raise DataflowError('FENCED', 'Partial output changed its original independent layout')
             _, ref, rows, size = blocks.seal_block(keys[0])
             if (rows, size) != (capture.rows, capture.logical_bytes):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Partial output changed after its fixed boundary')
-        finally:
-            blocks.close()
     if rows != capture.rows or size > capture.maximum_frame_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Saved output exceeded its original whole-work frame proof')
     return dict(root_ref=asdict(ref), rows=rows, encoded_bytes=size)
@@ -192,14 +297,13 @@ class CapturedSourceRetained:
     chunks: tuple
     holds: tuple
     retained_bytes: int
+    closed_holds: set = field(default_factory=set, compare=False, repr=False)
 
     def close(self):
-        for hold in self.holds:
-            if hold is not None:
-                hold.close()
+        _close_holds(self)
 
 
-def capture_source_retained(executor, *, work, epoch, cut, excluded=()):
+def capture_source_retained(executor, *, work, epoch, cut, capture_roots, excluded=()):
     """Use the global cut as demand only; borrow solely this source's outputs.
 
     The caller has already authenticated this work's original capture binding.
@@ -212,10 +316,10 @@ def capture_source_retained(executor, *, work, epoch, cut, excluded=()):
     if cut.schema != CUT_SCHEMA or cut.work_specs.get(work.work_id) != work or work.chunk is not None:
         raise DataflowError('FENCED', 'Retained source capture requires its original whole source work')
     assignment, physical = executor.assignment, executor._physical
+    from .physical_composition import original_work_stage
+    original_work_stage(assignment, work)
     if (cut.work_assignments.get(work.work_id) !=
-            (assignment.lease.allocation_id, assignment.lease.boot_id, epoch)
-            or work.stage_id != assignment.lease.stage_id
-            or work.partition_id not in assignment.lease.partition_ids):
+            (assignment.lease.allocation_id, assignment.lease.boot_id, epoch)):
         raise DataflowError('FENCED', 'Source material demand cannot change its physical owner')
     bounds = executor._instance_services.bounds
     own_splits = set(work.source_split_ids)
@@ -260,20 +364,22 @@ def capture_source_retained(executor, *, work, epoch, cut, excluded=()):
     for chunk in chunks:
         wire_digest(chunk, 'WorkChunk', bounds)
         retained += metadata_bytes(_project_payload(chunk, 'WorkChunk', bounds=bounds)) + 256
-    holds = []
-    try:
-        for chunk in chunks:
-            root = chunk.input_ref
-            hold = (executor._transport.capture_published(root, owner=(work.work_id, epoch))
-                    if type(root) is TransferBlock else None)
-            holds.append(hold)
-            retained += hold.held_bytes if hold is not None else 0
-        return CapturedSourceRetained(chunks, tuple(holds), retained)
-    except BaseException:
-        for hold in holds:
-            if hold is not None:
-                hold.close()
-        raise
+    holds = [None] * len(chunks)
+    capture = CapturedSourceRetained(chunks, holds, retained)
+    capture_roots.append(capture)
+    for index, chunk in enumerate(chunks):
+        root = chunk.input_ref
+        if type(root) is TransferBlock:
+            hold = executor._transport.capture_published(root, owner=(work.work_id, epoch))
+            holds[index] = hold
+            workspace = getattr(executor, '_frame_workspace', None)
+            if workspace is None:
+                retained += hold.held_bytes
+            else:
+                workspace.provider_extra_bytes(executor._peer)
+            object.__setattr__(capture, 'retained_bytes', retained)
+    object.__setattr__(capture, 'holds', tuple(holds))
+    return capture
 
 
 def source_material_limit(handle):

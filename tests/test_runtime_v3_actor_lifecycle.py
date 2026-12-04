@@ -1,5 +1,5 @@
 """Real actor owners, bounded cancellation, and stop-before-close ordering."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
 import asyncio
 import functools
 import os
@@ -49,7 +49,7 @@ class SyncActor(PlainActor):
 def test_public_plain_actor_owner_is_the_lifecycle_owner(tmp_path, form):
     path = tmp_path / "events"
     actor = (SyncActor if form in {"class", "args"} else PlainActor)(path)
-    with _local_execution():
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig()):
         ds = data.from_items([{"n": 1}, {"n": 2}])
         if form == "class":
             ds = ds.map(SyncActor, fn_constructor_args=[str(path)])

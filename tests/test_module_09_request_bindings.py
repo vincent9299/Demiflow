@@ -118,7 +118,8 @@ def test_runtime_services_install_the_same_explicit_noquota_stage_bindings(tmp_p
         assignment = assignment_v10(item, bindings)
         with _program_loading(item):
             services = make_runtime_services(assignment, transport=item.transport, cache=tmp_path / 'v10-cache',
-                                            host_source_domains=item.services.host_source_domains)
+                                            host_source_domains=item.services.host_source_domains,
+                                            host_store_domains=item.services.host_store_domains)
         try:
             assert services.request_bindings is bindings and services.request_control is None
             assert services.journal._sender_bindings is bindings
@@ -132,7 +133,9 @@ def test_load_uses_neutral_assignment_version_and_required_bindings():
     from test_chunk_assignment import assignment
     from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
     historical, _ = assignment()
-    historical = replace(historical, attempt=1)
+    stage = historical.stages[0]
+    historical = replace(historical, attempt=1, lease=replace(historical.lease,
+        stage_id=stage.stage_id, partition_ids=stage.partitions))
     current = replace(historical, schema='demiflow.dataflow_assignment.v10',
                       request_bindings=RequestBindings({}, {}, {}))
     worker = DataflowWorkerExecutor.__new__(DataflowWorkerExecutor)
@@ -152,7 +155,9 @@ def test_load_rejects_changed_original_services_before_sealed_read(monkeypatch):
     from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
     from demiflow.execution.seal import plan
     original, _ = assignment()
+    stage = original.stages[0]
     original = replace(original, schema='demiflow.dataflow_assignment.v10', attempt=1,
+                       lease=replace(original.lease, stage_id=stage.stage_id, partition_ids=stage.partitions),
                        request_bindings=RequestBindings({}, {}, {}))
     worker = DataflowWorkerExecutor.__new__(DataflowWorkerExecutor)
     worker._state = 'constructed'

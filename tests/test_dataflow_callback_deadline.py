@@ -21,7 +21,7 @@ def services(timeout_ms=2000):
     return RuntimeServices(store=FakeStore(), journal=None, bounds=bounds,
         assignment=make_assignment('callback-deadline', bounds),
         clock_ms=lambda: int(time.monotonic() * 1000), check_stop=lambda: None,
-        constants={}, programs={})
+        constants={}, programs={}, host_source_domains=(), host_store_domains=('fake',))
 
 
 @pytest.mark.parametrize('kind', ['row', 'batch'])

@@ -5,6 +5,7 @@ from demiflow.execution.contracts import state_codec
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.kernels.operator import IMAGE_VERSION
 from test_module_09_kernel_cleanup import kernel_for
+from test_module_09_restore_authorization import bind_original
 
 
 def full_image_kernel():
@@ -29,6 +30,7 @@ def test_full_image_invalid_position_cannot_change_original_kernel(field, invali
         raw = state_codec.dumps(image, max_bytes=kernel._services.bounds.max_state_bytes)
         ref = kernel._services.store.put(iter((raw,)), max_bytes=len(raw),
             media_type='application/x-demiflow-kernel-image-v3')
+        bind_original(kernel, ref)
         before = kernel._image, kernel._restored, kernel._emitted, kernel._batch_ordinal
         with pytest.raises(DataflowError, match='cursor'):
             kernel.restore(ref)

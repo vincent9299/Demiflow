@@ -64,6 +64,9 @@ def memory_port(*, memory=1024 * 1024, spill=False, segment_rows=2):
     from demiflow.execution.kernels.operator import _SpoolPort
     service = services(bounds=replace(resolve_runtime_policy({}, {}, provider='local')[1],
                                      max_resident_bytes=8 * 1024 * 1024))
+    if spill:
+        from test_module_09_contract_doubles import spill_services
+        service=spill_services(service.store,service.bounds,service.bounds.max_spill_bytes)
     return _SpoolPort('main', service, segment_rows, memory_bytes=memory, allow_spill=spill)
 
 
@@ -143,6 +146,39 @@ def test_ordering_reader_still_rejects_its_new_durable_decode_before_read(monkey
         next(records)
 
 
+def test_ordering_limit_only_narrows_conversion_and_keeps_memory_records(monkeypatch):
+    from test_runtime_v3_k import rec
+    port = memory_port(spill=True)
+    record = rec({'body': 'x' * 16000})
+    port.push(record)
+    before = port.retained_resident_bytes
+    monkeypatch.setattr(port._services.store, 'put', lambda *a, **k: pytest.fail('narrowing wrote'))
+    port.limit_order_segments(4096)
+    port.limit_order_segments(16384)
+    assert port._order_write_window == 4096 and port.retained_resident_bytes == before
+    assert list(port.records()) == [record]
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        port._flush(persist=True)
+    assert port.count == 1 and list(port.records()) == [record]
+    assert not port._services.store.objects and port._bytes == 0
+    for maximum in (True, 0, -1, 2**63):
+        with pytest.raises(DataflowError, match='INVALID_CONTRACT'):
+            port.limit_order_segments(maximum)
+
+
+def test_ordering_accepted_conversion_uses_original_narrowed_window():
+    from test_runtime_v3_k import rec
+    port = memory_port(spill=True)
+    values = [rec({'value': n}, sequence=n) for n in range(3)]
+    port.limit_order_segments(65536)
+    for record in values:
+        port.push(record)
+    port.finish()
+    port._flush(persist=True)
+    assert list(port.records()) == values and port.count == 3
+    assert port._bytes > 0 and port._order_write_window == 65536
+
+
 def test_memory_snapshot_is_independent_and_invalid_restore_is_transactional(monkeypatch):
     from test_runtime_v3_k import rec
     port = memory_port()
@@ -213,6 +249,7 @@ def test_explicit_spill_preserves_order_and_partial_failure_keeps_original_segme
 def test_native_rows_charge_original_body_once_and_release_only_own_references():
     from test_runtime_v3_k import rec
     from demiflow.execution.contracts.dataflow import BufferRowRef, describe_buffer_block, clone_record
+    from demiflow.execution.contracts.buffer_layout import buffer_block_holding_facts
     port = memory_port(segment_rows=1)
     original = tuple(rec({'body': b'x' * 20000}, sequence=index) for index in range(3))
     block = describe_buffer_block(original, bounds=port._services.bounds)
@@ -221,7 +258,7 @@ def test_native_rows_charge_original_body_once_and_release_only_own_references()
     first = port.retained_resident_bytes
     port.push(values[1]); port.push(values[2])
     assert port.retained_resident_bytes - first < block.resident_bytes
-    assert port._holding.blocks[(id(block), id(block.owner))][1] == 3
+    assert port._holding.blocks[buffer_block_holding_facts(block).identity][1] == 3
     port.release()
     assert not port._holding.blocks and not port._refs
     assert values[1].inline['body'] == b'x' * 20000

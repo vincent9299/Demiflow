@@ -26,6 +26,23 @@ class _CallbackWork:
     def __init__(self, completion=None):
         self.tasks = set()
         self.completion = completion
+        self.active = True
+        self.loop = self.deadline = self.work_owner = self.services = None
+
+
+def current_callback_deadline():
+    """Read this live invocation's fixed deadline, including copied contexts."""
+    owner = _CALLBACK_WORK.get()
+    if owner is None:
+        if CALLBACK_DEADLINE.get() is not None:
+            raise DataflowError('FENCED', 'Callback deadline has no original owner')
+        return None
+    if (not owner.active or owner.loop is None or owner.deadline is None
+            or owner.work_owner.services is not owner.services):
+        raise DataflowError('FENCED', 'Callback context has retired from its original work')
+    if owner.loop.time() >= owner.deadline:
+        raise CallbackDeadlineExceeded()
+    return owner.deadline
 
 
 def _owned_task(loop, coroutine, *, context=None):
@@ -69,23 +86,45 @@ class _AsyncWorkPool(concurrent.futures.ThreadPoolExecutor):
         release = owner.completion.hold() if owner is not None and owner.completion is not None else None
         if owner is None:
             owner = _SERVICE_WORK.get()
-        try:
-            future = super().submit(copy_context().run, fn, *args, **kwargs)
-        except BaseException:
-            if release is not None:
-                release()
-            raise
-        from ...resources.capacity import track_owned_thread
-        for thread in tuple(self._threads):
-            track_owned_thread(thread)
+        # ThreadPoolExecutor can enqueue work and then fail to start a thread.
+        # Register the original completion first, so that failure can cancel
+        # an unstarted callback without releasing a callback already running.
+        future = concurrent.futures.Future()
+        pending = [copy_context(), fn, args, kwargs]
         with self._active_lock:
             self._active[future] = owner
         def done(completed):
+            # A cancelled queue item must no longer retain the old input or
+            # work Context while waiting for a physical pool thread to dequeue.
+            pending.clear()
             with self._active_lock:
                 self._active.pop(completed, None)
         future.add_done_callback(done)
         if release is not None:
             future.add_done_callback(release)
+        def run():
+            if not future.set_running_or_notify_cancel():
+                return
+            try:
+                context, function, positional, keywords = pending
+                result = context.run(function, *positional, **keywords)
+            except BaseException as error:
+                future.set_exception(error)
+            else:
+                future.set_result(result)
+        from ...resources.capacity import track_owned_thread
+        try:
+            super().submit(run)
+        except BaseException as primary:
+            future.cancel()  # A real running callback keeps its original hold.
+            for thread in tuple(self._threads):
+                try:
+                    track_owned_thread(thread)
+                except BaseException as error:
+                    primary.add_note(f'Original async thread registration failed: {error!r}')
+            raise
+        for thread in tuple(self._threads):
+            track_owned_thread(thread)
         return future
 
     def pending_for(self, owner):
@@ -128,6 +167,7 @@ class AsyncInstance:
         self._resources_detached = False
         self._work_tasks = set()
         self._callback_work = set()
+        self._active_callbacks = set()  # Physical owner includes shared views.
         self.timeout = services.bounds.timeout_ms / 1000
         self.callback_timeout = timeout
         self.loop = None
@@ -151,6 +191,8 @@ class AsyncInstance:
         self.validation_args = ()
         self.validation_kwargs = {}
         self._observe_lifecycle = lifecycle
+        self._lifecycle_contract = None
+        self._lifecycle_hooks = None
         if lifecycle is not None:
             lifecycle('created', True)
         if resources is not None:
@@ -287,12 +329,16 @@ class AsyncInstance:
         owner = _CallbackWork(completion)
         work_owner = self if work_owner is None else work_owner
         work_owner._callback_work.add(owner)
+        self._active_callbacks.add(owner)
         token = _CALLBACK_WORK.set(owner)
         if deadline is None:
             deadline = time.monotonic() + self.timeout
-        deadline_token = CALLBACK_DEADLINE.set(asyncio.get_running_loop().time() +
+        owner.loop = asyncio.get_running_loop()
+        owner.work_owner, owner.services = work_owner, work_owner.services
+        owner.deadline = owner.loop.time() + (
             min(max(0, deadline - time.monotonic()), timeout) if timeout is not None
-            else asyncio.get_running_loop().time() + max(0, deadline - time.monotonic()))
+            else max(0, deadline - time.monotonic()))
+        deadline_token = CALLBACK_DEADLINE.set(owner.deadline)
         cleanup = True
         call = None
         try:
@@ -349,14 +395,65 @@ class AsyncInstance:
                         else:
                             await asyncio.sleep(.01)
             finally:
+                owner.active = False
                 if not any(not task.done() for task in owner.tasks) and not self._async_work.pending_for(owner):
                     work_owner._callback_work.discard(owner)
+                    self._active_callbacks.discard(owner)
                 CALLBACK_DEADLINE.reset(deadline_token)
                 _CALLBACK_WORK.reset(token)
 
     def _cancellation_reason(self):
         from demiflow.execution.contracts.control_errors import cooperative_stop_error
         return cooperative_stop_error(self._stop_reason)
+
+    def bind_lifecycle(self, facts):
+        """Verify the sealed hooks on the actual adapted owner, before start."""
+        if self._shared is not None:
+            return self._shared.base.bind_lifecycle(facts)
+        if facts is None:
+            if self._lifecycle_contract is not None:
+                raise DataflowError('FENCED', 'Shared lifecycle lost its original sealed facts')
+            return  # Historical seals retain their original astart semantics.
+        from collections.abc import Mapping
+        names = {'start', 'astart', 'astop', 'close', 'aclose'}
+        if (not isinstance(facts, Mapping) or set(facts) != {'schema', 'resolution', 'hooks'}
+                or facts['schema'] != 'demiflow.operator_lifecycle.v1'
+                or facts['resolution'] not in ('static', 'after_construct')
+                or not isinstance(facts['hooks'], Mapping) or set(facts['hooks']) != names
+                or any(type(value) is not bool and not (value is None and
+                    facts['resolution'] == 'after_construct') for value in facts['hooks'].values())):
+            raise DataflowError('INVALID_CONTRACT', 'Invalid original operator lifecycle facts')
+        if self._lifecycle_contract is not None:
+            if facts != self._lifecycle_contract:
+                raise DataflowError('FENCED', 'Shared lifecycle differs from its original owner')
+            return
+        if self._started:
+            raise DataflowError('FENCED', 'Lifecycle cannot change after original start')
+        hooks = {}
+        for name in names:
+            # A plain function's arbitrary attributes are not actor hooks.
+            hook = None if inspect.isroutine(self.owner) else getattr(self.owner, name, None)
+            actual = callable(hook)
+            expected = facts['hooks'][name]
+            if expected is not None and actual is not expected:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Constructed owner differs from sealed lifecycle: ' + name)
+            if actual:
+                hooks[name] = hook
+        self._lifecycle_contract, self._lifecycle_hooks = facts, hooks
+
+    def _hook(self, *names):
+        for name in names:
+            value = (getattr(self.owner, name, None) if self._lifecycle_hooks is None
+                     else self._lifecycle_hooks.get(name))
+            if value is not None:
+                return value
+        return None
+
+    async def _invoke_lifecycle(self, hook):
+        result = hook()
+        if inspect.isawaitable(result):
+            return await result
+        return result
 
     def start(self):
         if self._shared is not None:
@@ -367,7 +464,7 @@ class AsyncInstance:
             return
         # Even a partially failed start is owned and cleaned exactly once.
         self._started = True
-        hook = getattr(self.owner, "astart", None)
+        hook = self._hook('astart', 'start') if self._lifecycle_hooks is not None else self._hook('astart')
         if hook is not None or self.resources is not None:
             async def start_owner():
                 started = asyncio.Event()
@@ -434,14 +531,14 @@ class AsyncInstance:
             coroutine.close()
             raise DataflowError('INVALID_CONTRACT', 'Service task requires its started, open owner loop')
         from .concurrent_calls import INVOCATION_SCOPE, _CALL_COMPLETION
-        from ..worker.row_scope import set_row_scope
+        from ..worker.row_scope import clear_service_row_scope
         context = copy_context()
         context.run(_CALLBACK_WORK.set, None)
         context.run(_SERVICE_WORK.set, self)
         context.run(CALLBACK_DEADLINE.set, None)
         context.run(INVOCATION_SCOPE.set, None)
         context.run(_CALL_COMPLETION.set, None)
-        context.run(set_row_scope, None)
+        context.run(clear_service_row_scope)
         return self.loop.create_task(coroutine, context=context)
 
     def _service_done(self, task):
@@ -527,13 +624,16 @@ class AsyncInstance:
                 await self.resources.rebind_work(services, deadline=deadline)
 
         timeout = self._remaining(deadline)
-        self.resolve(install(), closing=True, timeout=timeout)
+        # Binding hooks can partially install this work before raising. Keep
+        # that exact cleanup authority before entering them; the previous
+        # work's successful detach cannot discharge the new binding.
         self.services = services
         self.timeout = services.bounds.timeout_ms / 1000
-        self._work_open = True
         self._work_detached = False
         self._adapter_detached = False
         self._resources_detached = False
+        self.resolve(install(), closing=True, timeout=timeout)
+        self._work_open = True
 
     def _remaining(self, deadline):
         if deadline is None:
@@ -566,6 +666,34 @@ class AsyncInstance:
         if self.loop is None:
             return
         async def cancel_pending():
+            if self._cancellation_reason() is not None:
+                # Only invocation roots receive the cooperative reason. Their
+                # admitted effects may be shielded descendants; a broad cancel
+                # would interrupt recording an already-paid response.
+                self._cancel_cooperative_tasks()
+                while True:
+                    pending = {task for task in self._tasks if not task.done()}
+                    threads = False
+                    fixed_deadline = deadline
+                    for owner in tuple(self._active_callbacks):
+                        live = {task for task in owner.tasks if not task.done()}
+                        thread_live = self._async_work.pending_for(owner)
+                        if not live and not thread_live:
+                            self._active_callbacks.discard(owner)
+                            continue
+                        pending.update(live)
+                        threads = threads or thread_live
+                        original = time.monotonic() + owner.deadline - owner.loop.time()
+                        fixed_deadline = original if fixed_deadline is None else min(fixed_deadline, original)
+                    if not pending and not threads:
+                        break
+                    if fixed_deadline is not None and time.monotonic() >= fixed_deadline:
+                        raise DataflowError('DEADLINE_EXCEEDED',
+                            'Admitted callback work has not drained within its original deadline')
+                    if pending:
+                        await asyncio.wait(pending, timeout=.01)
+                    else:
+                        await asyncio.sleep(.01)
             tasks = (asyncio.all_tasks() if background else set(self._tasks))
             tasks.discard(asyncio.current_task())
             tasks.discard(self._owner_task)
@@ -598,14 +726,14 @@ class AsyncInstance:
         self._drain(deadline=deadline)
         first_error = None
         try:
-            hook = getattr(self.owner, "astop", None)
+            hook = self._hook('astop')
             if not self._stop_called:
                 self._stop_called = True
                 completed = False
                 try:
                     if hook is not None:
                         timeout = self._remaining(deadline)
-                        self.resolve(hook(), closing=True, timeout=timeout)
+                        self.resolve(self._invoke_lifecycle(hook), closing=True, timeout=timeout)
                     completed = True
                 except BaseException as exc:
                     first_error = exc
@@ -617,13 +745,13 @@ class AsyncInstance:
             self._drain(background=True, deadline=deadline)
             if self._async_work is not None:
                 self._async_work.drain(self._remaining(deadline), exclude_service=self)
-            hook = getattr(self.owner, "aclose", None) or getattr(self.owner, "close", None)
+            hook = self._hook('aclose', 'close')
             if not self._close_called:
                 completed = False
                 try:
                     if hook is not None:
                         timeout = self._remaining(deadline)
-                        self.resolve(hook(), closing=True, timeout=timeout)
+                        self.resolve(self._invoke_lifecycle(hook), closing=True, timeout=timeout)
                     completed = True
                     self._close_called = True
                 except BaseException as exc:

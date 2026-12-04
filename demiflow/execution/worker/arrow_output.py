@@ -16,6 +16,35 @@ def native_arrow_records(packed, *, schema_ref, bounds, admit):
     batch = pa.RecordBatch.from_struct_array(packed.column(0))
     positions = pa.RecordBatch.from_struct_array(packed.column(1))
     lineage = json.loads(packed.schema.metadata[b'demiflow.result.positions.v1'])
+    def make_record(index, row, size):
+        position = {name: column[index].as_py() for name, column in zip(positions.schema.names, positions.columns)}
+        position['version'] = lineage['version']
+        source = identity([lineage['source'], lineage['split'], position])
+        return Record(identity([lineage['occurrence'], source]), position, None, row,
+            size, lineage['sequence'] + index, schema_ref)
+    return _native_batch_records(batch, owner=packed, bounds=bounds, admit=admit, make_record=make_record)
+
+
+def native_source_records(pending, *, bounds, admit):
+    """Keep 05's ordinary Record identity over its original native slice."""
+    from demiflow.execution.contracts.dataflow import Record
+    def make_record(index, row, size):
+        original = pending.identity_at(index)
+        if original.schema_ref is None:
+            from demiflow.execution.contracts.dataflow_errors import DataflowError
+            raise DataflowError('UNSUPPORTED_CAPABILITY',
+                'Native source has no original ordinary Record schema identity')
+        return Record(original.record_id, original.source_position, None, row, size,
+            original.sequence, original.schema_ref, material_refs=original.material_refs)
+    return _native_batch_records(pending.rows, owner=pending.rows, bounds=bounds,
+                                 admit=admit, make_record=make_record)
+
+
+def _native_batch_records(batch, *, owner, bounds, admit, make_record):
+    import pyarrow as pa
+    from demiflow.execution.contracts.buffer_layout import BufferBlock, BufferRowRef, retained_buffer_bytes
+    from demiflow.execution.contracts.record_schema import encode
+    from demiflow.execution.contracts.record_codec import _typed_shape
     arrays, schemas = [], {}
 
     def supported(array):
@@ -40,7 +69,7 @@ def native_arrow_records(packed, *, schema_ref, bounds, admit):
         return None  # Existing durable reader supports this non-native Arrow type.
     # Bound the finite layout and Record shells before constructing them. Full
     # parent buffers remain pinned even when this batch is a small slice.
-    backing = packed.get_total_buffer_size()
+    backing = owner.get_total_buffer_size()
     metadata = (8192 + sum(1024 + 8 * len(schemas[array.type]) for array in arrays)
                 + batch.num_rows * (2048 + sum(512 + 8 * len(name) for name in batch.schema.names)))
     admit(backing + 3 * metadata)
@@ -78,14 +107,10 @@ def native_arrow_records(packed, *, schema_ref, bounds, admit):
         rows.append({'value_index': len(values) - 1})
     layout = dict(schema='demiflow.buffer_layout.v1', records=rows, values=values, buffers=spans)
     views = tuple(buffers)
-    block = BufferBlock(layout, views, packed, max(backing, retained_buffer_bytes(views)))
+    block = BufferBlock(layout, views, owner, max(backing, retained_buffer_bytes(views)))
     result = []
     for index in range(batch.num_rows):
-        position = {name: column[index].as_py() for name, column in zip(positions.schema.names, positions.columns)}
-        position['version'] = lineage['version']
-        source = identity([lineage['source'], lineage['split'], position])
         row = BufferRowRef(block, index)
         size = _typed_shape(row, bounds.max_row_bytes, need='encoded')[0]
-        result.append(Record(identity([lineage['occurrence'], source]), position, None, row,
-            size, lineage['sequence'] + index, schema_ref))
+        result.append(make_record(index, row, size))
     return tuple(result)

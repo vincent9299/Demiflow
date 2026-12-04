@@ -1,6 +1,6 @@
 from demiflow.execution.contracts.dataflow import thaw_record_value
 """Explicit shuffle seeds keep the same value order across native actions."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
 from collections import Counter
 from dataclasses import replace
 import hashlib
@@ -16,7 +16,7 @@ ROWS = [{'a': i % 3, 'b': i, 'v': float(i)} for i in range(30)]
 
 @pytest.mark.parametrize('reuse_shuffle', [False, True])
 def test_explicit_seed_repeats_the_original_thirty_row_order(tmp_path, reuse_shuffle):
-    with RunContext.start(tmp_path / 'run'), _local_execution():
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig()):
         source = data.from_items(ROWS)
         shuffled = source.random_shuffle(seed=7)
         first = shuffled.take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -30,7 +30,7 @@ def test_seed_repeats_union_flatmap_multiplicity_despite_input_order(tmp_path):
     def expand(row):
         return [{'v': row['id'] % 5}, {'v': row['id'] % 5}]
 
-    with RunContext.start(tmp_path / 'run'), _local_execution(workers=2, partitions=3):
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, partitions=3)):
         source = data.range(30).flat_map(expand)
         first = source.union(source).random_shuffle(seed=7, num_blocks=2).take_all(max_rows=1_000_000, max_bytes=1024**3)
         alternate = data.from_items([{'v': i % 5} for i in reversed(range(30)) for _ in range(4)])
@@ -521,7 +521,7 @@ def test_original_nonfinal_cut_resumes_the_same_seeded_order(tmp_path, monkeypat
         return data.from_items(ROWS).random_shuffle(seed=7, num_blocks=2)
     limits = {'memory_bytes': 32 << 20, 'max_row_bytes': 4096, 'max_batch_bytes': 1 << 20,
               'checkpoint_interval_ms': 60000, 'checkpoint_rows': 5}
-    with RunContext.start(tmp_path / 'expected', limits=limits), _local_execution():
+    with RunContext.start(tmp_path / 'expected', limits=limits, execution=ExecutionConfig()):
         expected = dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
     cuts = []
     finish_publication = DataflowExecution._finish_publication
@@ -534,13 +534,13 @@ def test_original_nonfinal_cut_resumes_the_same_seeded_order(tmp_path, monkeypat
             cuts.append(image.commit_id)
             raise Interrupted()
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'recover', limits=limits) as run, _local_execution():
+        with RunContext.start(tmp_path / 'recover', limits=limits, execution=ExecutionConfig()) as run:
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_finish_publication', interrupt)
                 dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(cuts) == 1
-    with RunContext.resume(ref) as run, _local_execution():
+    with RunContext.resume(ref, execution=ExecutionConfig()) as run:
         original_seal = run.journal.source_binding('action-1-dataflow-sealed')
         with monkeypatch.context() as patch:
             patch.setattr(execution_module, 'lower_action', lambda *a, **k: pytest.fail('recovery recompiled the graph'))

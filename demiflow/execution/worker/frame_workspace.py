@@ -13,16 +13,186 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 class FrameWorkspace:
     def __init__(self, limit, wake):
         self.limit, self._wake = limit, wake
-        self._lock = threading.Lock()
+        self.business_limit = limit
+        self._lock = threading.RLock()
         self._business = self._business_peak = self._save_peak = 0
         self._capture = {}
         self._business_depth = 0
         self._queued = 0
+        self._child_control = 0
+        self.fixed_control_limit = None
+        self._fixed_child_control = 0
         self._generation = 0
+        self._save_active = False
+        self._save_retained_by = None
+        from .native_holding import NativeHoldings
+        self._native = NativeHoldings()
+        self._native_providers = {}
+        self._native_sequence = 0
+        self._codec_basis = {'business': {}, 'save': {}}
+        self._business_failed = False
 
     def _used(self):
         return (max(self._business, self._business_peak) + sum(self._capture.values())
-                + self._save_peak + self._queued)
+                + self._save_peak + self._queued + self._child_control + self._native_total())
+
+    def register_native_owner(self, owner, *, bounds):
+        """Register an original physical lifetime before its first exposed hold."""
+        with self._lock:
+            if self._used() + 512 > self.limit:
+                raise self._native_capacity_pending(self._used() + 512)
+            self._native.register(owner, bounds)
+
+    def _native_capacity_pending(self, needed):
+        """Describe only proven removable checkpoint overlap, under the lock."""
+        checkpoint = sum(self._capture.values()) + self._save_peak
+        return DataflowError('CAPACITY_PENDING', 'Native holding awaits original physical workspace',
+            retryable=bool(checkpoint and needed - checkpoint <= self.limit),
+            context={'native_workspace_bytes': needed, 'resident_limit_bytes': self.limit,
+                     'checkpoint_workspace_bytes': checkpoint})
+
+    def update_native_holdings(self, owner, snapshot, *, actual=False):
+        """Admit proposed additions before exposure; report removals after exit.
+
+        A rejected update changes no owner, revision or pin. Callers retain
+        their old snapshot and may retry the same proposal after a real wake.
+        """
+        with self._lock:
+            update = self._native.prepare(owner, snapshot)
+            if update is None:
+                return self._used() > self.limit
+            basis = tuple({**self._codec_basis['business'], **self._codec_basis['save']}.values())
+            needed = self._used() - self._native_total() + self._native.admission_size(update, basis)
+            exceeded = needed > self.limit
+            if exceeded and not actual:
+                raise self._native_capacity_pending(needed)
+            self._native.commit(update)
+            self._generation += 1
+        self._wake('native')
+        return exceeded
+
+    def retire_native_owner(self, owner):
+        with self._lock:
+            self._native.unregister(owner)
+            self._generation += 1
+        self._wake('native')
+
+    @property
+    def native_bytes(self):
+        with self._lock:
+            return self._native.size
+
+    def account_native(self, provider, snapshot, *, bounds, actual=False):
+        """Original14/11/05 callback; never poll their private mutable holders.
+
+        A provider keeps its own body roots. The weak local registration and
+        metadata index must not become an extra pin preventing final release.
+        Captures inherit this callback and register as their own original owner.
+        """
+        import weakref
+        key = id(provider)
+        created = False
+        with self._lock:
+            entry = self._native_providers.get(key)
+            if entry is None:
+                self._native_sequence += 1
+                token = 'physical-native-' + str(self._native_sequence)
+                owner_ref = weakref.ref(provider, lambda ref: self._native_provider_exited(key, ref))
+                if actual:
+                    # A callback may violate its output declaration. Account
+                    # its already existing root until actual close; this is
+                    # observation, never permission to expose that output.
+                    self._native.register(token, bounds)
+                else:
+                    self.register_native_owner(token, bounds=bounds)
+                self._native_providers[key] = (owner_ref, token)
+                created = True
+            else:
+                owner_ref, token = entry
+                if owner_ref() is not provider:
+                    raise DataflowError('FENCED', 'Native registration changed its original provider')
+        try:
+            return self.update_native_holdings(token, snapshot, actual=actual)
+        except BaseException:
+            with self._lock:
+                if created:
+                    self._native.unregister(token)
+                    self._native_providers.pop(key)
+            raise
+
+    def _native_provider_exited(self, key, ref):
+        with self._lock:
+            entry = self._native_providers.get(key)
+            if entry is None or entry[0] is not ref:
+                return
+            token = entry[1]
+            # Object disappearance is not proof of last borrow exit. Only a
+            # body-free original snapshot may retire its ordinary metadata.
+            if self._native.owners[token][1]:
+                return
+            self._native.owner_exited(token)
+            self._native_providers.pop(key)
+            self._generation += 1
+        self._wake('native')
+
+    def provider_extra_bytes(self, provider):
+        """A complete registered snapshot already owns body AND residual.
+
+        No arithmetic against another module's historical retained property
+        is valid. Local domains keep their separately proved charges outside
+        these provider snapshots.
+        """
+        with self._lock:
+            entry = self._native_providers.get(id(provider))
+            if entry is None or entry[0]() is not provider:
+                raise DataflowError('FENCED', 'Provider has no original complete holding snapshot')
+            return 0
+
+    def provider_bytes(self, provider):
+        """Public complete charge for wait diagnostics, never a release credit."""
+        with self._lock:
+            entry = self._native_providers.get(id(provider))
+            if entry is None or entry[0]() is not provider:
+                raise DataflowError('FENCED', 'Provider has no original complete holding snapshot')
+            _, values, _, residual = self._native.owners[entry[1]]
+            return residual + sum(value[3] + value[4] for value in values.values())
+
+    def _native_total(self, candidate=None):
+        values = dict(self._codec_basis['business'])
+        values.update(self._codec_basis['save'])
+        if candidate is not None:
+            values.update(candidate)
+        return self._native.composed_size(values.values())
+
+    @contextmanager
+    def hold_child_control(self, size_bytes, *, owner):
+        """Hold original IPC memory until the process owner has really closed it.
+
+        The returned single-use context owns the release, including exceptional
+        cleanup. It survives work rebinds just like this physical workspace.
+        """
+        if type(size_bytes) is not int or not 0 <= size_bytes < 2**63 or not owner:
+            raise DataflowError('INVALID_CONTRACT', 'Child control needs bounded bytes and its original owner')
+        with self._lock:
+            fixed = self.fixed_control_limit is not None
+            if fixed:
+                if self._fixed_child_control + size_bytes > self.fixed_control_limit:
+                    raise DataflowError('CAPACITY_PENDING', 'Child control exceeds its original fixed composition inventory')
+                self._fixed_child_control += size_bytes
+            else:
+                if self._used() + size_bytes > self.limit:
+                    raise DataflowError('CAPACITY_PENDING', 'Child control awaits original physical workspace')
+                self._child_control += size_bytes
+        try:
+            yield
+        finally:
+            with self._lock:
+                if fixed:
+                    self._fixed_child_control -= size_bytes
+                else:
+                    self._child_control -= size_bytes
+                self._generation += 1
+            self._wake('child_control')
 
     def queue_capacity(self):
         with self._lock:
@@ -57,9 +227,11 @@ class FrameWorkspace:
             return max(0, self.limit - self._used())
 
     def observe_business(self, retained):
+        if type(retained) is not int or not 0 <= retained < 2**63:
+            raise DataflowError('INVALID_CONTRACT', 'Business holding requires its complete nonnegative charge')
         with self._lock:
             released = retained < self._business
-            self._business = max(0, retained)
+            self._business = retained
             if released:
                 self._generation += 1
         if released:
@@ -86,36 +258,61 @@ class FrameWorkspace:
         with self._lock:
             return self._save_peak > 0 or bool(self._capture)
 
-    def claim(self, owner, peak, retained=0, maximum=None):
+    def claim(self, owner, peak, retained=0, maximum=None, *, native_basis=()):
         """Actual codec peak, atomically composed with the other active owner.
 
         Business peak already includes its observed retained bytes. Save peak
         subtracts only this registered immutable capture, never live business.
         A rejected saving growth retains its earlier claim until real unwind.
         """
+        from collections.abc import Mapping
+        from demiflow.execution.contracts.buffer_layout import BufferHoldingFacts
+        if (owner not in self._codec_basis or type(native_basis) is not tuple
+                or any(type(value) is not int or not 0 <= value < 2**63 for value in (peak, retained))):
+            raise DataflowError('INVALID_CONTRACT', 'Codec requires its closed original basis and peak')
+        basis, included = {}, 0
+        for item in native_basis:
+            if (not isinstance(item, Mapping) or set(item) != {'facts', 'included_bytes'}
+                    or type(item['facts']) is not BufferHoldingFacts
+                    or type(item['included_bytes']) is not int or not 0 < item['included_bytes'] < 2**63):
+                raise DataflowError('INVALID_CONTRACT', 'Invalid original codec native basis')
+            facts = item['facts']
+            if facts.identity in basis or item['included_bytes'] > facts.backing_bytes + facts.layout_bytes:
+                raise DataflowError('INVALID_CONTRACT', 'Codec basis duplicates or exceeds its original native holding')
+            basis[facts.identity] = facts
+            included += item['included_bytes']
+        if included > peak:
+            raise DataflowError('INVALID_CONTRACT', 'Codec basis exceeds its actual measured peak')
+        peak -= included
         with self._lock:
             captured = sum(self._capture.values())
+            native = self._native_total(basis)
             if owner == 'business':
                 proposed = max(self._business_peak, peak)
-                used = max(self._business, proposed) + captured + self._save_peak + self._queued
+                used = (max(self._business, proposed) + captured + self._save_peak
+                        + self._queued + self._child_control + native)
                 if used > self.limit:
                     raise DataflowError('BUDGET_EXCEEDED', 'Physical codec waits for original checkpoint memory',
                         context={'codec_workspace_bytes': used, 'resident_limit_bytes': self.limit,
                                  'checkpoint_workspace_bytes': captured + self._save_peak,
-                                 'queued_workspace_bytes': self._queued})
+                                 'queued_workspace_bytes': self._queued,
+                                 'child_control_workspace_bytes': self._child_control})
                 self._business_peak = proposed
             elif owner == 'save':
                 # Only a codec explicitly supplied this immutable capture in
                 # its retained input may subtract it. A direct codec with no
                 # retained input still owns its entire measured temporary peak.
-                proposed = max(self._save_peak, max(0, peak - min(captured, retained)))
-                used = max(self._business, self._business_peak) + captured + proposed + self._queued
+                credit = min(captured, retained)
+                if credit > peak:
+                    raise DataflowError('INVALID_CONTRACT', 'Capture credit overlaps the native codec basis')
+                proposed = max(self._save_peak, peak - credit)
+                used = (max(self._business, self._business_peak) + captured + proposed
+                        + self._queued + self._child_control + native)
                 if used > self.limit:
                     raise DataflowError('CAPACITY_PENDING', 'Checkpoint codec awaits original physical workspace',
                         context={'checkpoint_memory_pending': True})
                 self._save_peak = proposed
-            else:
-                raise DataflowError('INVALID_CONTRACT', 'Unknown local frame owner')
+            self._codec_basis[owner].update(basis)
 
     @contextmanager
     def business_scope(self):
@@ -126,7 +323,7 @@ class FrameWorkspace:
         try:
             # Frame/manifest generators run after _frame_call returns. Keep
             # their actual admissions inside the original business lifetime.
-            with codec_workspace_scope(lambda peak, retained, maximum: self.claim('business', peak, retained, maximum)):
+            with codec_workspace_scope(lambda peak, retained, maximum, *, native_basis: self.claim('business', peak, retained, maximum, native_basis=native_basis)):
                 yield
         except BaseException:
             failed = True
@@ -134,22 +331,77 @@ class FrameWorkspace:
         finally:
             with self._lock:
                 self._business_depth -= 1
-                released = not failed and not self._business_depth and self._business_peak > self._business
-                if not failed and not self._business_depth:
+                self._business_failed |= failed
+                released = not self._business_failed and not self._business_depth and (self._business_peak > self._business or bool(self._codec_basis['business']))
+                if not self._business_failed and not self._business_depth:
                     self._business_peak = 0
+                    self._codec_basis['business'].clear()
                     if released:
                         self._generation += 1
             if released:
                 self._wake('business')
 
     @contextmanager
-    def save_scope(self):
+    def save_scope(self, *, key=None, retained_roots=None):
         from demiflow.execution.contracts.record_codec import codec_workspace_scope
+        if retained_roots is not None and key is None:
+            raise DataflowError('INVALID_CONTRACT', 'Saving roots require their original capture identity')
+        with self._lock:
+            if self._save_active or self._save_retained_by is not None:
+                raise DataflowError('CAPACITY_PENDING', 'Original save resources have not exited')
+            self._save_active = True
         try:
-            with codec_workspace_scope(lambda peak, retained, maximum: self.claim('save', peak, retained, maximum)):
+            with codec_workspace_scope(lambda peak, retained, maximum, *, native_basis: self.claim('save', peak, retained, maximum, native_basis=native_basis)):
                 yield
         finally:
+            pending = retained_roots is not None and retained_roots()
             with self._lock:
-                self._save_peak = 0
-                self._generation += 1
-            self._wake('save')
+                self._save_active = False
+                if pending:
+                    self._save_retained_by = key
+                else:
+                    self._save_peak = 0
+                    self._codec_basis['save'].clear()
+                    self._generation += 1
+            if not pending:
+                self._wake('save')
+
+    def release_save_roots(self, key):
+        """Return the original save peak only after its retained owners close."""
+        with self._lock:
+            if self._save_retained_by is None:
+                return
+            if self._save_active or self._save_retained_by != key:
+                raise DataflowError('FENCED', 'Save cleanup differs from its original capture')
+            self._save_peak = 0
+            self._codec_basis['save'].clear()
+            self._save_retained_by = None
+            self._generation += 1
+        self._wake('save')
+
+    def release_business_roots(self):
+        """Physical close calls this only after all business/save owners exit."""
+        with self._lock:
+            if self._business_depth or self._save_active or self._save_retained_by is not None:
+                raise DataflowError('FENCED', 'Codec scopes still own original physical roots')
+            self._codec_basis['business'].clear()
+            self._business_failed = False
+            self._business = self._business_peak = 0
+            self._generation += 1
+        self._wake('business')
+
+
+def original_growth_peak(function, args, retained):
+    """14's explicit replacement credit names the old base IN this peak.
+
+    Its complete snapshot owns that base now. Remove only this declared copy
+    from the integer growth proposal, never from unrelated business holdings
+    and never by subtracting native facts from an old retained total.
+    """
+    if retained >= 0:
+        return args, retained
+    from demiflow.execution.contracts.record_codec import admit_workspace
+    if (function is not admit_workspace or not args or type(args[0]) is not int
+            or type(retained) is not int or not 0 <= -retained <= args[0]):
+        raise DataflowError('INVALID_CONTRACT', 'Replacement credit needs its explicit original growth peak')
+    return (args[0] + retained, *args[1:]), 0

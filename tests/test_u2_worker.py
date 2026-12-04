@@ -274,10 +274,9 @@ def test_grant_ref_mismatch_rejected(env):
 
 @pytest.mark.parametrize('worker_mode', ['thread', 'process'])
 def test_current_hosts_run_sdk_actions_under_one_original_run(tmp_path, worker_mode):
-    from demiflow.execution.pipeline.local_kernel import local_execution
+    from demiflow.execution.pipeline.run_context import ExecutionConfig
     from demiflow.lance import LanceWriteSpec
-    with RunContext.start(tmp_path / 'run') as run, local_execution(
-            workers=1, worker_mode=worker_mode, partitions=1):
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=1, worker_mode=worker_mode, partitions=1)) as run:
         assert data.range(3).select_columns(['id']).take_all(max_rows=3, max_bytes=4096) == [
             {'id': 0}, {'id': 1}, {'id': 2}]
         result = data.range(2).write(LanceWriteSpec(str(tmp_path / 'out.lance'), mode='create'), mode='create').run()

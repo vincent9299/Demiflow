@@ -40,6 +40,10 @@ class SourceWindowUse:
 
     def install(self, grant):
         """Adopt a validated original grant without reopening any old use."""
+        self._install_prepared(self._prepare_install(grant))
+
+    def _prepare_install(self, grant):
+        """Validate and admit the candidate without changing source permission."""
         from demiflow.execution.contracts.execution_shares import (
             SourceWindowGrant, SourceWindowUsage, encode_source_window_grant,
         )
@@ -63,8 +67,13 @@ class SourceWindowUse:
             raise DataflowError('BUDGET_EXCEEDED', 'Source grant facts exceed their original metadata bound')
         uses = dict(self._uses, **{grant.grant_id: SourceWindowUsage(grant, 0, 0)})
         self._admit(self._memory(uses, self._cuts, current=grant.grant_id, last=int(grant.grant_id)))
-        self._uses = uses
-        self._current, self._last = grant.grant_id, int(grant.grant_id)
+        return uses, grant.grant_id, int(grant.grant_id)
+
+    def _install_prepared(self, candidate):
+        # The original runner step lock excludes another install/accept/freeze
+        # between prepare and adopt. This final transfer cannot call a provider.
+        if candidate is not None:
+            self._uses, self._current, self._last = candidate
 
     def available(self):
         """Return remaining original row/byte amounts; absence grants nothing."""
@@ -223,7 +232,7 @@ def receive_source_chunk(runner, command):
     if (command.get('work_id'), command.get('assignment_epoch')) != (work.work_id, epoch):
         raise DataflowError('FENCED', 'Source chunk command belongs to another original work epoch')
     decoded = decode_source_chunk_command(command, bounds=runner.bounds)
-    readers = tuple(reader for reader in runner.e._readers.values() if type(reader) is SourceChunkReader)
+    readers = tuple(reader for reader in runner._source_readers.values() if type(reader) is SourceChunkReader)
     if len(readers) != 1 or work.chunk is not None:
         raise DataflowError('FENCED', 'Source chunk command requires its original independent reader')
     reader, = readers
@@ -251,10 +260,7 @@ def receive_source_chunk(runner, command):
             if previous[1] != accepted:
                 raise DataflowError('FENCED', 'Repeated source acceptance changed original custody')
             return
-    found = [(ordinal, item[0]) for ordinal, item in reader._ready.items() if item[1] == decoded]
-    if len(found) != 1:
-        raise DataflowError('FENCED', 'Source acceptance lacks its exact original ready material')
-    ordinal, chunk = found[0]
+    ordinal, chunk = reader.ready_chunk(decoded)
     if len(receipts) >= reader.policy.max_pending_chunks + 1:
         raise DataflowError('BUDGET_EXCEEDED', 'Source acceptance receipts exceed their original W')
     from demiflow.execution.contracts.record_codec import metadata_bytes, admit_workspace
@@ -266,7 +272,7 @@ def receive_source_chunk(runner, command):
         scope = compute_chunk_allocation_scope_id(assignment.run_id, assignment.action_id,
             chunk.domain_id, chunk.split_ordinal, chunk.chunk_ordinal)
         receipt = command['transfer_operation_id']
-        owner = reader._owner()
+        owner = reader.owner_identity
         operation = identity(['source-chunk-retire-v1', scope, work.work_id, epoch, receipt])
         reply = runner.services.journal.artifact(ArtifactCommand(operation, 'retire_scope', None, owner, 0,
             allocation_scope_id=scope, transfer_operation_id=receipt))
@@ -296,13 +302,13 @@ def advance_source_chunk(runner, source, split_id, reader, *, max_records, deadl
     if type(reader) is not SourceChunkReader:
         raise DataflowError('INVALID_CONTRACT', 'Chunk source requires its original source reader')
     from demiflow.execution.pipeline.run_context import source_run_scope
-    before = reader.reader._next_sequence
+    before = reader.read_sequence
     with source_run_scope(runner.e._source_run):
         status, chunk, _ = reader.next_chunk(max_records=max_records,
             deadline_ms=reader.services.clock_ms() + deadline_ms,
             before_source_read=runner._before_source_read,
             after_source_accept=runner._after_source_accept)
-    count = reader.reader._next_sequence - before
+    count = reader.read_sequence - before
     if count:
         runner._metrics[source]['rows_output'] = runner._next_metric(source, 'rows_output', count)
         runner._dirty_metrics.add(source)
@@ -329,9 +335,9 @@ def capture_source_completion(runner, *, reason):
         raise DataflowError('FENCED', 'Chunk source completion lacks its actual original EOF')
     if runner._pending_completion_ref is not None:
         return runner._pending_completion_ref
-    readers = tuple(runner.e._readers.values())
+    readers = tuple(runner._source_readers.values())
     if (len(readers) != 1 or type(readers[0]) is not SourceChunkReader
-            or readers[0]._ready or readers[0]._rows or not readers[0]._source_eof):
+            or not readers[0].input_exhausted):
         raise DataflowError('CAPACITY_PENDING', 'Original source still owns building or unaccepted ready material')
     # This is the same natural capture/completion writer as an ordinary whole
     # work. Domain chunks carry their output custody separately; they are not

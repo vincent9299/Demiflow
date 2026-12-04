@@ -3,7 +3,7 @@
 Only the control transport is in-process. Seals, assignments, codecs, kernels,
 artifact grants and cleanup use their original implementation.
 """
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
 from demiflow.execution.contracts.dataflow import stage_resident_bytes
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -188,8 +188,7 @@ def test_real_dataset_cancel_interrupts_finite_authentication_and_releases_worke
     monkeypatch.setattr(finite, '_decode_record_document', observe_decode)
     monkeypatch.setattr(DataflowWorkerExecutor, 'cancel', observe_cancel)
     with pytest.raises(RecoveryContractError, match='Execution cancellation requested'):
-        with RunContext.start(tmp_path/'run', limits={'timeout_s': 30}) as run, \
-                _local_execution(workers=4, worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30}, execution=ExecutionConfig(workers=4, worker_mode='thread')) as run:
             rows = [{'key': n, 'value': str(n)} for n in range(32)]
             dataset = data.from_items(rows).join(data.from_items(rows), on='key')
             with ThreadPoolExecutor(1) as pool:

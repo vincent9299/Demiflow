@@ -44,14 +44,11 @@ def test_input_waits_before_callback_and_only_original_captured_receipt_reopens_
 @pytest.mark.parametrize('controlled', [False, True])
 def test_queued_scalar_result_keeps_original_growth_until_downstream_handoff(controlled):
     returned, release_output = threading.Event(), threading.Event()
-    class Slots:
-        generation = 1
-        def try_begin(self, occurrence): return object()
-        def finish(self, permit): returned.set()
-        def notify_demand(self, *args): pass
+    from test_execution_slots_runtime import slots, OCCURRENCE
+    owner, _ = slots()
     w = window(1)
     calls = ConcurrentCalls(1, check_stop=lambda: None,
-        execution_slots=Slots() if controlled else None, occurrence_id='node')
+        execution_slots=owner if controlled else None, occurrence_id=OCCURRENCE)
     reservation = w.reserve(('source', None))
     outputs = []
     def compute(slot):
@@ -80,13 +77,10 @@ def test_queued_scalar_result_keeps_original_growth_until_downstream_handoff(con
 
 
 def test_actual_child_outlives_result_end_without_freeing_growth():
-    class Slots:
-        generation = 1
-        def try_begin(self, occurrence): return object()
-        def finish(self, permit): pass
-        def notify_demand(self, *args): pass
+    from test_execution_slots_runtime import slots, OCCURRENCE, wait_until
+    owner, _ = slots()
     w, child_releases = window(1), []
-    calls = ConcurrentCalls(1, check_stop=lambda: None, execution_slots=Slots(), occurrence_id='node')
+    calls = ConcurrentCalls(1, check_stop=lambda: None, execution_slots=owner, occurrence_id=OCCURRENCE)
     reservation = w.reserve(('source', None))
     def compute(slot):
         child_releases.append(_CALL_COMPLETION.get().hold())
@@ -95,10 +89,13 @@ def test_actual_child_outlives_result_end_without_freeing_growth():
         with growth_scope(reservation):
             list(calls.submit(compute, scope=lambda slot: 'a' * 64, input=row(0)))
         reservation.release()
-        list(calls.finish())
-        assert not calls.pending and w.active == 1
+        wait_until(lambda: bool(child_releases))
+        list(calls.poll(wait_for=True))
+        # EOF of the outer callback cannot retire its actual child/input owner.
+        assert calls.pending and w.active == 1 and not owner.callbacks_idle(OCCURRENCE)
         child_releases.pop()()
-        assert w.active == 0
+        list(calls.finish())
+        assert not calls.pending and w.active == 0 and owner.callbacks_idle(OCCURRENCE)
     finally:
         for release in child_releases: release()
         calls.close(timeout=3)

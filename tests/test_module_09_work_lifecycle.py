@@ -107,7 +107,7 @@ def test_notification_byte_limit_is_checked_before_outbox_admission():
 
 
 def test_direct_input_readiness_rechecked_under_business_lock():
-    from test_direct_callback_close_boundary import direct_runner
+    from test_module_09_direct_fixture import direct_runner
     runner, worker, release, _, _ = direct_runner()
     release.set()
     worker.join(1)
