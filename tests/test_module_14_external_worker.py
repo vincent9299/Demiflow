@@ -18,7 +18,9 @@ def test_actual_worker_authenticates_sealed_external_reader_before_material_outp
     body = b'original external worker material'
     reference = LocalObjectStore(root, store_id='external').put(body)
     dataset = data.from_items([{'ref': asdict(reference)}]).map(external_reader(root))
-    with prepared(tmp_path, dataset, limits={'max_control_bytes': 8 << 20,
+    # All three original whole-completion proofs coexist (about 25 MiB).
+    # C is capped by memory/8, so both finite limits must admit that lane.
+    with prepared(tmp_path, dataset, limits={'max_control_bytes': 128 << 20, 'memory_bytes': 1 << 30,
             'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
             options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': worker_mode}) as ex:
         ex.start()
@@ -66,7 +68,7 @@ def test_real_worker_rejects_changed_external_binding_before_business_read(tmp_p
     monkeypatch.setattr(owned_content, 'bind_external_content', changed)
     monkeypatch.setattr(demiflow.objects, '_read_bound_local_object',
                         lambda *a, **kw: pytest.fail('Changed original binding reached business content read'))
-    with prepared(tmp_path, dataset, limits={'max_control_bytes': 8 << 20,
+    with prepared(tmp_path, dataset, limits={'max_control_bytes': 128 << 20, 'memory_bytes': 1 << 30,
             'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
             options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': 'thread'}) as ex:
         with pytest.raises(DataflowError, match='original work occurrence|exact sealed provider declaration'):

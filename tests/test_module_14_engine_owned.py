@@ -1,8 +1,8 @@
 """Physical proofs for the original run-owned object provider.
 
-These component checks use real sealed actions, original object registrations
-and actual host observations. They do not claim the final holder retirement
-chain is complete before the journal provider and production caller land.
+These checks use real sealed actions, original object registrations and actual
+host observations. The materialized release cases keep two real holders across
+run exit and exercise the journal's authority and all physical phases together.
 """
 from contextlib import contextmanager
 from dataclasses import asdict, replace
@@ -61,6 +61,65 @@ def test_original_registered_body_keeps_actual_descriptors_and_charge(tmp_path):
             assert execution._action.context.journal.storage_usage() == before
         assert execution._store.open_file_slots == slots
         assert execution._action.context.journal.storage_usage() == before
+
+
+@pytest.mark.parametrize('interrupted', [None, 'after_prepare', 'after_rename', 'after_quarantine', 'after_unlink'])
+def test_last_materialized_holder_after_run_exit_reclaims_actual_body_and_retries(tmp_path, monkeypatch, interrupted):
+    from demiflow.errors import ExecutionConflict
+    from demiflow.execution.contracts.record_codec import encode_frame
+    from demiflow.execution.storage import owned_content
+    from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA
+    from test_module_14_runtime_fixture import record
+
+    with original_body(tmp_path) as (execution, sink, raw, original, binding):
+        run, store = execution._action.context, execution._store
+        typed = owned_content.bind_engine_owned_content(run, store,
+            action_id=execution._action.action_id, resource=sink.resource, content_store=sink.store,
+            object_ref=ObjectRef(**dict(original.object_ref)), fact=binding['fact'], bounds=execution._bounds)
+        body_path = sink.root / typed.object_ref['sha256'][:2] / typed.object_ref['sha256']
+        frame = encode_frame(record({'v': 1}, execution._bounds, materials=(typed,)), execution._bounds)
+        root = store.put(iter((frame,)), max_bytes=len(frame), media_type=MATERIAL_RECORDS_MEDIA)
+        first, last = (execution._action.action_id + '-' + value * 32 for value in ('a', 'b'))
+        assert store.retain_closure(root, owner=first).present is True
+        assert store.retain_closure(root, owner=last).present is True
+        journal, fence, bounds = run.journal, run.fence, execution._bounds
+
+    with pytest.raises(ExecutionConflict):
+        journal.check_execution_owner(fence)
+    charged, slots = journal.storage_usage(), store.open_file_slots
+    finished = []
+    original_finish = journal.finish_engine_owned_reclamation
+    def finish(fence, reference, **kwargs):
+        assert fence is None and kwargs['materialized_release'] is not None
+        result = original_finish(fence, reference, **kwargs)
+        # Observe the definitive receipt while the original closure is still
+        # retiring. Its membership is removed only after this call returns.
+        status = journal.engine_owned_reclamation_status(reference,
+            retiring_closure=kwargs['retiring_closure'], bounds=kwargs['bounds'])
+        assert status['done'] is True
+        finished.append(result)
+        return result
+    monkeypatch.setattr(journal, 'finish_engine_owned_reclamation', finish)
+    store.release_materialized_closure(root, owner=first)
+    assert body_path.read_bytes() == raw and journal.storage_usage() == charged and not finished
+    if interrupted is not None:
+        def fail(phase, operation):
+            if phase == interrupted:
+                raise OSError('original reclamation interrupted at ' + phase)
+        with monkeypatch.context() as patch:
+            patch.setattr(owned_content, '_owned_reclamation_fault', fail)
+            with pytest.raises(OSError, match=interrupted):
+                store.release_materialized_closure(root, owner=last)
+        assert journal.storage_usage() == charged
+        assert store.open_file_slots == slots
+    store.release_materialized_closure(root, owner=last)
+    assert not body_path.exists()
+    assert journal.storage_usage() == charged - len(raw)
+    assert finished == [len(raw)]
+    assert journal.artifact_owners(root, limit=8)[0] == ()
+    assert store.open_file_slots == slots
+    store.release_materialized_closure(root, owner=last)
+    assert journal.storage_usage() == charged - len(raw)
 
 
 @pytest.mark.parametrize('changed', ['body', 'root'])
