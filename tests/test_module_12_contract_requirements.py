@@ -554,6 +554,32 @@ def test_staged_material_is_bound_as_engine_owned_content_with_the_original_boun
     assert error.value.code == 'UNKNOWN_EFFECT' and len(recorded) == 2
 
 
+
+def test_settlement_of_an_object_wrapped_file_sink_uses_the_receipt_of_its_row_sink(tmp_path):
+    """Found with 13's real caller: the wrapper's placeholder identity is not the receipt's sink."""
+    import pyarrow as pa
+    from demiflow.execution.checkpoint.commit import CommitCoordinator
+    from demiflow.execution.contracts.recovery_contract import SourcePosition
+    from demiflow.execution.outputs.file_sink import FileSink, FileWriteTarget
+    from demiflow.execution.outputs.sinks import settle_publication_staging
+    from test_write_object_commit import original_parent, child, write_scope
+    with original_parent(tmp_path) as (run, parent, owner, first, _):
+        scope = child(parent)
+        target = FileWriteTarget('json', str(tmp_path / 'out.json'))
+        sink = write_scope(parent, scope, FileSink(scope, target, mode='create'), [first])
+        block = pa.Table.from_pylist([{'id': 0, 'nested': [first]}])
+        fact = CommitCoordinator(scope).commit(1, outputs={'file': (sink, iter((block,)))},
+                                               position=SourcePosition('input', 1))
+        context = CommitCoordinator(scope)._context(fact['commit_id'])
+        receipt = fact['receipts']['file']
+        assert receipt['sink_id'] == 'file' and sink.sink_id != 'file'
+        settle_publication_staging(sink, fact['prepared']['sinks']['file'], receipt, context)
+        settle_publication_staging(sink, fact['prepared']['sinks']['file'], receipt, context)   # repeatable
+        # A receipt of another sink is still refused.
+        with pytest.raises(Exception):
+            settle_publication_staging(sink, fact['prepared']['sinks']['file'], dict(receipt, sink_id='lance'), context)
+
+
 # -- M13-DEPENDENCY-TERMINAL-PREFIX-3 ------------------------------------------------------
 # Uses module 16's terminal prefix structures; skipped where this tree does not carry them.
 

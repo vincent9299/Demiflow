@@ -23,9 +23,134 @@ from demiflow.planning.dataflow_policy import resolve_runtime_policy
 from _publication_consumer_fixtures import protocol_action
 
 
+class OwnedMaterialFacts:
+    """Test-only contract stand-in for module 14's public
+    ``engine_owned_material_facts(journal, roots, *, bounds, deadline)``.
+
+    Original item: M06-Q02-G-5, CONTRACT-DECISIONS-FOLLOWUP-20261204 #native-holdings.
+    Expectation: for exactly the typed material roots a write scope hands over, return the frozen
+    registered facts ``{'action_id', 'resource', 'fact'}`` of the run-owned objects those roots
+    depend on; no row or URI-shaped business value is searched, an unknown root is an error, an
+    empty root set has no facts, and the read grants no owner, deletion authority or credit.
+    It replaces only that provider call so that module 12's own custody, receipt and recovery
+    behaviour is exercised. Passing here is not real joint verification with module 14.
+    """
+    def __init__(self):
+        self.roots, self.limits, self.calls = {}, {}, []
+
+    def root(self, parent, refs, *, resident):
+        """A typed root whose registered dependencies are these original object references."""
+        from demiflow.execution.contracts.dataflow import ArtifactRef
+        from demiflow.execution.storage.object_resources import object_name
+        facts = []
+        for ref in refs:
+            sha = ref['sha256']
+            store = next(iter(parent.object_sinks.values()))
+            path = store.root / sha[:2] / sha
+            facts.append(dict(action_id=parent.action_id, resource=store.resource,
+                fact=dict(path=object_name(store.resource, path), bytes=path.stat().st_size, sha256=sha)))
+        digest = hashlib.sha256(repr((len(self.roots), [ref['sha256'] for ref in refs])).encode()).hexdigest()
+        root = ArtifactRef(digest, 1, 'run', 'objects/' + digest, 'application/x-demiflow-record-block')
+        self.roots[root], self.limits[root] = tuple(facts), resident
+        return root
+
+    def __call__(self, journal, roots, *, bounds, deadline):
+        from demiflow.execution.contracts.dataflow import _freeze_json
+        assert type(deadline) in (int, float)
+        self.calls.append(bounds.max_resident_bytes)
+        result = []
+        for root in roots:
+            if root not in self.roots:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Cannot verify the original owned material closure')
+            # The caller reserved its own collection workspace before this read.
+            assert bounds.max_resident_bytes < self.limits[root]
+            result.extend(_freeze_json(fact, 'Original owned object material fact') for fact in self.roots[root])
+        return tuple(result)
+
+
+_OWNED_FACTS = []
+
+
+@contextmanager
+def owned_material_stand_in():
+    """Install the stand-in at module 14's public boundary for one fixture's lifetime."""
+    import demiflow.execution.storage.owned_content as provider
+    missing = object()
+    previous = getattr(provider, 'engine_owned_material_facts', missing)
+    facts = OwnedMaterialFacts()
+    provider.engine_owned_material_facts = facts
+    _OWNED_FACTS.append(facts)
+    try:
+        yield facts
+    finally:
+        _OWNED_FACTS.pop()
+        if previous is missing:
+            del provider.engine_owned_material_facts
+        else:
+            provider.engine_owned_material_facts = previous
+
+
+@contextmanager
+def external_publication_stand_in():
+    """Test-only contract stand-in for module 14's public ``bind_external_publication_content(
+    content_store, *, action, parent_action_id, occurrence, target_identity, artifact_store, bounds)``.
+
+    Original item: 12 material batch publication binding (design 12-outputs, external content of an
+    approved material target; provider module 14, sealed-action lookup by module 15).
+    Expectation: called once per real preparation with the exact declared content store, the original
+    scope, parent, occurrence and target; it returns ``make_reference(ObjectRef, size_bytes)`` whose
+    result is the typed ``ExternalContent`` of that store. The real provider needs a sealed dataflow
+    action, which this protocol-action fixture does not have. Passing here is not real joint
+    verification with modules 14/15.
+    """
+    from dataclasses import asdict
+    import demiflow.execution.storage.owned_content as provider
+    from demiflow.execution.contracts.dataflow import DomainProof, ExternalContent
+    from demiflow.objects import LocalObjectStore, ObjectRef, local_content_declaration
+    calls = []
+
+    def bind(content_store, *, action, parent_action_id, occurrence, target_identity, artifact_store, bounds):
+        assert type(content_store) is LocalObjectStore
+        original = local_content_declaration(content_store,
+            dict(root=str(content_store.directory), relocations=(), layout='sha256_prefix2'))
+        calls.append((action.action_id, parent_action_id, occurrence))
+        proof = DomainProof('host', original['store_identity']['store_id'], 'c' * 64, 'd' * 64, True)
+
+        def make_reference(object_ref, size_bytes):
+            assert type(object_ref) is ObjectRef and type(size_bytes) is int
+            return ExternalContent('external_content', original['provider'], proof.store_id,
+                                   asdict(object_ref), size_bytes, proof, original['retention'])
+        return make_reference
+    missing = object()
+    previous = getattr(provider, 'bind_external_publication_content', missing)
+    provider.bind_external_publication_content = bind
+    try:
+        yield calls
+    finally:
+        if previous is missing:
+            del provider.bind_external_publication_content
+        else:
+            provider.bind_external_publication_content = previous
+
+
+def owned_root(parent, refs, *, bounds=None):
+    limits = bounds or bounds_for(parent)
+    return _OWNED_FACTS[-1].root(parent, refs, resident=limits.max_resident_bytes)
+
+
+def write_scope(parent, scope, rows, refs, *, bounds=None, **options):
+    """A new write scope over one typed root that depends on ``refs``; ``None`` hands over no root."""
+    from demiflow.execution.outputs.object_sink import write_scope_deadline
+    limits = bounds or bounds_for(parent)
+    roots = () if refs is None else (owned_root(parent, refs, bounds=limits),)
+    return object_rows_for_write_scope(parent, scope, rows, material_roots=roots, bounds=limits,
+        deadline=write_scope_deadline(parent.context, limits), **options)
+
+
 @contextmanager
 def original_parent(path, *, unfinished=False):
-    with (pytest.raises(RecoveryContractError, match='Run has unconfirmed') if unfinished else nullcontext()), \
+    with owned_material_stand_in(), \
+            (pytest.raises(RecoveryContractError, match='Run has unconfirmed') if unfinished else nullcontext()), \
             RunContext.start(path / 'run') as run:
         with protocol_action(run) as parent:
             owner = ObjectRowsSink(parent, rows_sink=BlockSink(parent),
@@ -52,17 +177,11 @@ def child(parent, ordinal=0):
 
 def publication(parent, scope, target, refs, *, callback=False, bounds=None):
     rows = (resolve_native_target(scope, target,
-                write_options={'mode': 'write', 'commit_scope': 'whole', 'request_policy': None})
+                write_options={'mode': 'append', 'commit_scope': 'whole', 'request_policy': None})
             if callback else LanceSink(scope, target))
     block = pa.Table.from_pylist([{'id': i, 'nested': [ref]} for i, ref in enumerate(refs)])
-    limits = bounds or bounds_for(parent)
-    called = []
-    def source(scan_bounds):
-        assert scan_bounds.max_resident_bytes < limits.max_resident_bytes
-        called.append(scan_bounds.max_resident_bytes)
-        yield block
-    sink = object_rows_for_write_scope(parent, scope, rows, blocks_factory=source, bounds=limits)
-    return sink, block, called
+    sink = write_scope(parent, scope, rows, refs, bounds=bounds)
+    return sink, block, _OWNED_FACTS[-1].calls
 
 
 def commit(scope, sink, block):
@@ -72,7 +191,7 @@ def commit(scope, sink, block):
 
 def rebuild(parent, scope, target, fact, *, callback=False):
     rows = (resolve_native_target(scope, target,
-                write_options={'mode': 'write', 'commit_scope': 'whole', 'request_policy': None})
+                write_options={'mode': 'append', 'commit_scope': 'whole', 'request_policy': None})
             if callback else LanceSink(scope, target))
     return object_rows_for_write_scope(parent, scope, rows,
         prepared=fact['prepared']['sinks'][rows.sink_id], status=fact['status'])
@@ -239,8 +358,7 @@ def test_legacy_ack_keeps_shape_but_unconfirmed_cannot_gain_current_objects(tmp_
             object_rows_for_write_scope(parent, scope, native,
                 prepared=fact['prepared']['sinks']['lance'], status='prepared')
         with pytest.raises(UnresolvedCommit, match='lacks prepared object evidence'):
-            object_rows_for_write_scope(parent, scope, native,
-                blocks_factory=lambda bounds: iter(()), bounds=bounds_for(parent), status='pending')
+            write_scope(parent, scope, native, None, status='pending')
 
 
 def test_reference_scan_reserves_space_before_opening_input(tmp_path):
@@ -271,8 +389,7 @@ def test_empty_selection_has_no_row_effect_to_mistake_for_early_publication(tmp_
     with original_parent(tmp_path) as (run, parent, owner, first, _):
         scope = child(parent)
         rows = NoEffectSink(scope, 'selection')
-        sink = object_rows_for_write_scope(parent, scope, rows,
-            blocks_factory=lambda bounds: iter(()), bounds=bounds_for(parent))
+        sink = write_scope(parent, scope, rows, None)
         fact = commit(scope, sink, pa.table({'id': pa.array([], type=pa.int64())}))
         assert fact['receipts']['selection']['data'] == {
             'no_effect': {'reason': 'empty_selection'}, 'reference': None}
@@ -280,7 +397,7 @@ def test_empty_selection_has_no_row_effect_to_mistake_for_early_publication(tmp_
 
 
 def test_declared_but_unused_object_root_does_not_block_ordinary_error_rows(tmp_path):
-    with RunContext.start(tmp_path / 'run') as run:
+    with owned_material_stand_in(), RunContext.start(tmp_path / 'run') as run:
         with protocol_action(run) as parent:
             owner = ObjectRowsSink(parent, rows_sink=BlockSink(parent),
                 object_specs={str(tmp_path / 'assets'): 4096})
@@ -290,8 +407,7 @@ def test_declared_but_unused_object_root_does_not_block_ordinary_error_rows(tmp_
             target = LanceWriteSpec(str(tmp_path / 'errors.lance'), mode='create')
             block = pa.table({'error': ['no object was received']})
             native = LanceSink(scope, target)
-            sink = object_rows_for_write_scope(parent, scope, native,
-                blocks_factory=lambda bounds: iter((block,)), bounds=bounds_for(parent))
+            sink = write_scope(parent, scope, native, [])
             fact = commit(scope, sink, block)
             assert fact['prepared']['sinks']['lance']['objects']['objects'] == []
             assert lance.dataset(target.uri).to_table().to_pylist() == [{'error': 'no object was received'}]
@@ -303,7 +419,7 @@ def test_material_finish_reads_original_object_envelope_before_returning_native_
     from demiflow.execution.storage.staging import DriverArtifactPort
     from demiflow.execution.storage.objects import RunArtifactStore
     from test_document_write_target import target, text_request
-    with original_parent(tmp_path) as (run, parent, owner, first, _):
+    with external_publication_stand_in() as bound, original_parent(tmp_path) as (run, parent, owner, first, _):
         policy, bounds = resolve_runtime_policy({}, run.limits, provider='local')
         bounds = replace(bounds, max_resident_bytes=128 * 1024**2)
         port = DriverArtifactPort(parent, bounds=bounds)
@@ -312,8 +428,9 @@ def test_material_finish_reads_original_object_envelope_before_returning_native_
         declared = target(tmp_path)
         def scope_for(index, *, reference=None, previous=None):
             key = identity([parent.action_id, 'material-fixture', index])
-            declaration = dict(schema='demiflow.write.v1', sink_id='documents',
+            declaration = dict(schema='demiflow.write.v1', node_id='documents', sink_id='documents',
                 target=declared.recovery_identity(), request_key=identity(index),
+                write_options={'mode': 'append', 'commit_scope': 'batch', 'request_policy': None},
                 reference=reference, batch=dict(rows=1 if index == 0 else 0, selected=None, finish=index > 0),
                 no_effect=None if index == 0 else dict(reason='finish',
                     previous_scope_key=previous.action_id, previous_commit_id=original['commit_id'],
@@ -324,8 +441,7 @@ def test_material_finish_reads_original_object_envelope_before_returning_native_
         rows = MaterialBatchSink(scope, scope.declaration, store=store, bounds=bounds,
                                  parent_action_id=parent.action_id)
         values = [{'request': text_request(), 'object': first}]
-        sink = object_rows_for_write_scope(parent, scope, rows,
-            blocks_factory=lambda read_bounds: iter((pa.Table.from_pylist(values),)), bounds=bounds)
+        sink = write_scope(parent, scope, rows, [first], bounds=bounds)
         try:
             original = CommitCoordinator(scope).commit(1, outputs={'documents': (sink, iter(values))},
                                                        position=SourcePosition('material', 1))

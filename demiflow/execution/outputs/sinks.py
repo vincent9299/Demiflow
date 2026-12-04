@@ -157,6 +157,29 @@ def _staging_participants(sink):
     return [sink] if type(sink) in (BlockSink, LanceSink, ObjectSink, _DataflowArtifactSink) else []
 
 
+def _declared_sink_ids(sink):
+    """Every identity this sink's own receipts may carry; empty when it declares none.
+
+    A wrapper answers with its row sink's identity and with the identity it
+    was given itself, but never with its placeholder for a row sink that has
+    none. A file sink's receipts always name ``file``.
+    """
+    from .target_residency import OwnedTarget
+    from .object_sink import ObjectRowsSink
+    from .file_sink import FileSink
+    if type(sink) is OwnedTarget:
+        return _declared_sink_ids(sink.native)
+    if type(sink) is ObjectRowsSink:
+        found = _declared_sink_ids(sink.rows)
+        if getattr(sink.rows, 'sink_id', None) is not None or sink.sink_id != 'output':
+            found = found | {sink.sink_id}
+        return found
+    if type(sink) is FileSink:
+        return {'file'}
+    declared = getattr(sink, 'sink_id', None) or getattr(sink, '_sink_id', None)
+    return set() if declared is None else {declared}
+
+
 def settle_publication_staging(sink, prepared, receipt, context) -> None:
     """Settle this sink's own removed atomic staging after a confirmed publication.
 
@@ -176,8 +199,8 @@ def settle_publication_staging(sink, prepared, receipt, context) -> None:
         raise DataflowError('INVALID_CONTRACT', 'Staging settlement requires the original prepared descriptor')
     sink_id = receipt.get('sink_id') if isinstance(receipt, Mapping) else None
     validate_receipt(dict(receipt) if isinstance(receipt, Mapping) else receipt, context, sink_id)
-    declared = getattr(sink, 'sink_id', None) or getattr(sink, '_sink_id', None)
-    if declared is not None and declared != sink_id:
+    declared = _declared_sink_ids(sink)
+    if declared and sink_id not in declared:
         raise DataflowError('INVALID_CONTRACT', 'Staging settlement receipt belongs to another sink')
     for participant in _staging_participants(sink):
         marker = participant._marker(context)
