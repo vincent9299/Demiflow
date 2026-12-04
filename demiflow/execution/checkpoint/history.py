@@ -545,8 +545,12 @@ def _source_recovery_disposed(context, kind, row, state, bounds, page):
             if relative.is_absolute() or '..' in relative.parts:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Original private publication escapes its run')
             workspace = _source_recovery_workspace_bounds(state, bounds, page)
-            result = verify_artifact(context, context.directory / relative, proof[0], proof[1],
-                bounds=workspace, retained=0, deadline=state['deadline'])
+            from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+            try:
+                result = verify_artifact(context, context.directory / relative, proof[0], proof[1],
+                    bounds=workspace, retained=0, deadline=state['deadline'])
+            except RecoveryContractError as error:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Original private publication digest differs') from error
             if result is not None:
                 raise DataflowError('UNKNOWN_EFFECT', 'Original binary proof did not confirm successful verification')
             # This also checks the original absolute cutoff after a cache hit.

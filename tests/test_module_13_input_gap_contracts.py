@@ -229,8 +229,9 @@ def test_gap_selection_cannot_include_processed_or_future_rows(monkeypatch):
     with pytest.raises(DataflowError,match='exceeds needed'):
         owner._check_gap_selection(pending,changed)
     pending.captured_events.pop(works['p'].work_id)
-    with pytest.raises(DataflowError,match='producer frontier'):
+    with pytest.raises(DataflowError,match='every original producer boundary') as missing:
         owner._check_gap_selection(pending,binding)
+    assert missing.value.code == 'CAPACITY_PENDING'
 
 
 def test_gap_adoption_cannot_move_to_new_work_epoch_or_capture(monkeypatch):

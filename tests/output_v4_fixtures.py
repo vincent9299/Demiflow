@@ -93,7 +93,9 @@ def checkpoint_fixture(run, action, *, with_sources=False, seal=True):
             splits=tuple(replace(split, source_id=source_id) for split in physical.splits))
         physical = replace(physical, plan_id=compute_physical_digest(physical))
     if seal:
-        seal_dataflow(action, graph, physical, store=store)
+        from test_work_completion_contract import stage_fixture_graph
+        graph=stage_fixture_graph(action,graph,physical,store)
+        seal_dataflow(action,graph,physical,store=store)
     works = sealed_whole_works(action.action_id, physical)
     coordinator = DataflowCheckpointCoordinator(action, physical, store=store)
     return SimpleNamespace(run=run, ctx=run, action=action, store=store, graph=graph,

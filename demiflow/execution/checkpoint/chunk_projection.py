@@ -504,11 +504,13 @@ def verify_confirmed_image(coordinator, image):
             or carrier['schema'] != 'demiflow.dataflow_cut.v6'
             or fact['commit_id'] != image.commit_id):
         _fail('recovery projection has no original closed ACK carrier', 'FENCED')
-    original = decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=bounds)
+    from .control_workspace import decode_document
+    original = decode_document(coordinator, carrier['image'], type_name='RecoveryImage', retained=(image,carrier,fact))
     if (original != image or carrier['run_id'] != coordinator._action.context.ref.run_id
             or carrier['action_id'] != coordinator._action.action_id
             or carrier['plan_id'] != coordinator._physical.plan_id):
         _fail('recovery projection differs from the entire original ACK carrier', 'FENCED')
+    del original
     completed, boundaries, digests = {}, {}, {}
     graph = coordinator._boundary_graph()
     remaining = bounds.max_control_bytes

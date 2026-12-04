@@ -1,8 +1,7 @@
-"""Second-round M13 contract tests with explicitly scoped upstream doubles.
+"""M13 production consumer checks after delivery of the real 12/16 providers.
 
-M03-X-dynamic-gap-installation uses the agreed 16 range-bound public key.
-M03-X05-memory-retirement uses 12's public prepare/verify output contract.
-These tests exercise real 13 production code; they are NOT real integration.
+Received Worker/source facts remain named component seams in the shared
+fixtures; codec, range identity, publication verification and cold IO are real.
 """
 from copy import deepcopy
 from dataclasses import replace
@@ -15,16 +14,10 @@ from demiflow.execution.contracts.recovery_contract import identity
 
 
 @pytest.fixture
-def range_key(monkeypatch):
-    from demiflow.execution.contracts import local_boundary as contract
-    def key(cut_key, *, start_range, **coordinates):
-        from test_runtime_v3_x import make_bounds
-        canonical = contract.decode_checkpoint_coverage(start_range, bounds=make_bounds())
-        assert set(coordinates) == {'plan_revision','stage_id','partition_id','edge_id',
-            'producer_partition','target_partition','route_epoch','downstream_boundary',
-            'work_id','allocation_id','boot_id','assignment_epoch'}
-        return identity(['test-contract-range-key-v2',cut_key,coordinates,thaw_json(canonical)])
-    monkeypatch.setattr(contract, 'checkpoint_gap_capture_key', key)
+def range_key():
+    # The real range codec is now delivered; retain the original scenarios.
+    from demiflow.execution.contracts.local_boundary import checkpoint_gap_capture_key
+    return checkpoint_gap_capture_key
 
 
 def test_saved_adopted_retries_and_closed_membership_use_original_contract(range_key, monkeypatch):
@@ -117,52 +110,13 @@ def test_completed_producer_uses_original_completion_without_recapture(range_key
 
 
 def test_mixed_retired_and_partial_prefix_save_and_cold_contract(monkeypatch, tmp_path):
-    from demiflow.execution.outputs.terminals import TerminalSubscription
     from demiflow.execution.outputs import drained_validation
-    from demiflow.execution.contracts.terminal_prefix import freeze_terminal_prefix
-    from demiflow.execution.contracts import dataflow_codec as codec
-    from demiflow.execution.contracts.control_memory import owned_control_memory
     from test_module_13_memory_retirement import test_two_retired_w1_members_and_partial_third_keep_one_original_prefix
-    prepared = {}
-    encoded = {}
-    original_encode, original_decode = codec.encode_wire, codec.decode_wire
-    def encode(value, *, type_name=None, bounds, **kw):
-        raw = original_encode(value,type_name=type_name,bounds=bounds,**kw)
-        if type_name == 'DrainedDomainOutput':
-            encoded[raw] = value
-        return raw
-    def decode(raw, *, type_name=None, bounds, **kw):
-        if type_name != 'DrainedDomainOutput':
-            return original_decode(raw,type_name=type_name,bounds=bounds,**kw)
-        # 16's current generic decoder charges 1.39 MiB for this original
-        # 1 MiB case. This public codec contract double returns the exact
-        # immutable DTO for registered bytes and checks the same original cap.
-        if raw not in encoded:
-            raise DataflowError('CORRUPT_ARTIFACT','Unknown original contract-test bytes')
-        value = encoded[raw]
-        owned_control_memory((raw,value),maximum=bounds.max_resident_bytes,unique=True)
-        return replace(value)
-    def prepare(self, *, domain_id, sink_id, start_cursors, end_cursors, completion, cut_id,
-                confirmed_work=None, terminal_prefix=None):
-        prefix = freeze_terminal_prefix(terminal_prefix,bounds=self._bounds)
-        assert prefix['schema'] == 'demiflow.terminal_prefix.v2'
-        assert (cut_id,domain_id,sink_id) == (prefix['cut_id'],prefix['domain_id'],prefix['sink_id'])
-        assert completion == 'terminal_satisfied' and not confirmed_work
-        assert [(r['start'],r['end'],r['total_rows']) for r in prefix['ranges']] == [(0,2,2),(0,2,2),(0,1,2)]
-        ref = next(iter(prefix['ranges']))['data_ref']
-        from demiflow.execution.contracts.dataflow import ArtifactRef
-        output = DrainedDomainOutput('demiflow.drained_domain_output.v2',cut_id,domain_id,sink_id,
-            start_cursors,end_cursors,ArtifactRef(**ref),5,1,'terminal_satisfied',terminal_prefix=prefix)
-        prepared[cut_id] = output
-        return output
-    def verify(output, facts, *, confirmed_work, store, bounds, action_id, terminal_prefix):
-        assert output == prepared[output.cut_id] and output.terminal_prefix == terminal_prefix
-        assert action_id == terminal_prefix['action_id'] and not confirmed_work
-        assert tuple(w.work_id for w,_ in facts) == tuple(r['work_id'] for r in terminal_prefix['ranges'])
-        assert [ref.digest for _,ref in facts] == [r['data_ref']['digest'] for r in terminal_prefix['ranges']]
-        return frozenset(w.work_id for w,_ in facts)
-    monkeypatch.setattr(TerminalSubscription,'prepare_drained_output',prepare)
+    original = drained_validation.verify
+    windows = []
+    def verify(output, facts, **kwargs):
+        windows.append(kwargs['bounds'].max_resident_bytes)
+        return original(output,facts,**kwargs)
     monkeypatch.setattr(drained_validation,'verify',verify)
-    monkeypatch.setattr(codec,'encode_wire',encode)
-    monkeypatch.setattr(codec,'decode_wire',decode)
     test_two_retired_w1_members_and_partial_third_keep_one_original_prefix(tmp_path,monkeypatch)
+    assert windows and all(0 < window < 1 << 20 for window in windows)

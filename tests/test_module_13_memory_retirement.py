@@ -341,8 +341,28 @@ def test_two_retired_w1_members_and_partial_third_keep_one_original_prefix(tmp_p
             confirmed_work={}, terminal_prefix=prefix)
         assert output.row_count == 5
         assert drained.validate(owner, output, cut, {work.work_id:value}, store=pending.publication_store) == {m.work_id for m, _ in members}
-        cold = decode_wire(encode_wire(output, type_name='DrainedDomainOutput', bounds=owner._physical.bounds),
-            type_name='DrainedDomainOutput', bounds=owner._physical.bounds)
+        raw = encode_wire(output, type_name='DrainedDomainOutput', bounds=owner._physical.bounds)
+        from demiflow.execution.contracts.dataflow_codec import wire_decode_format_bound
+        proof = wire_decode_format_bound(output,type_name='DrainedDomainOutput',bounds=owner._physical.bounds)
+        assert proof['load_peak_bytes'] <= 1 << 20
+        with pytest.raises(DataflowError,match='BUDGET_EXCEEDED'):
+            decode_wire(raw,type_name='DrainedDomainOutput',bounds=replace(owner._physical.bounds,
+                max_resident_bytes=proof['load_peak_bytes']-1))
+        # The original native ACK stores these exact closed bytes. Source/work
+        # receipt remains this fixture's explicit seam; 12/13/16 and state IO
+        # are real. Close the live subscription before reading its cold carrier.
+        import json
+        from demiflow.execution.checkpoint.commit import CommitCoordinator
+        from demiflow.execution.contracts.recovery_contract import SourcePosition
+        from demiflow.execution.storage.state_artifacts import StateArtifacts
+        native = CommitCoordinator(owner._action)
+        ack = native.commit(1,outputs={},position=SourcePosition('original-terminal-prefix',1),
+            states={'terminal-prefix':json.loads(raw)})
+        assert ack['status']=='acked'
+        assert all(sub.output_custody(f.terminal_work_id) is not None for f in retired)
+        sub.close()
+        cold_frame = StateArtifacts(owner._action.context).read(ack['prepared']['state']['terminal-prefix'])
+        from demiflow.execution.checkpoint.control_workspace import decode_document
+        cold = decode_document(owner,cold_frame,type_name='DrainedDomainOutput',retained=(cut,{work.work_id:value}))
         assert drained.validate(owner, cold, cut, {work.work_id:value}, store=pending.publication_store,
                                 confirmed=True) == {m.work_id for m, _ in members}
-        assert all(sub.output_custody(f.terminal_work_id) is not None for f in retired)

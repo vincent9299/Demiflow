@@ -234,7 +234,10 @@ def test_two_captures_cannot_borrow_the_same_remaining_p(tmp_path):
         other_work = PartitionWork('demiflow.partition_work.v1', identity('other work'), work.stage_id, 'p2', (), ())
         other_lease = replace(lease, allocation_id='allocation-2', boot_id='boot-2', partition_ids=('p2',))
         service.register_worker(other_lease, ('occurrence',), work=other_work, assignment_epoch=3)
-        second = WorkerJournalClient(transport=_Loopback(parent, service), lease=other_lease, bounds=bounds, action_id=service._action.action_id)
+        assignment = replace(client._root._grant_assignment, lease=other_lease,
+            stages=tuple(replace(s,partitions=('p2',)) for s in client._root._grant_assignment.stages))
+        second = WorkerJournalClient(transport=_Loopback(parent, service), lease=other_lease, bounds=bounds,
+            action_id=service._action.action_id,assignment=assignment)
         second._grant_doc = dict(client._root._grant_doc)
         second = second.bind_work(other_work, assignment_epoch=3)
         root = _root(service, work, extra_units=({'stage_id': work.stage_id, 'partition_id': 'p2'},))
@@ -382,15 +385,28 @@ def _coordinator(parent, service, work, *, partitions=None, checkpoint_storage_b
     from test_runtime_v3_d import make_physical, make_graph
     # This fixture drives an empty platform terminal. Generation adoption now
     # requires its actual original seal instead of an unregistered plan object.
-    graph = make_graph(service._action.action_id, kinds=('terminal',))
+    graph = make_graph(service._action.action_id, kinds=('source','terminal'))
+    from demiflow.execution.contracts.dataflow import InputPort, SourceSnapshot, ExchangeSpec
     graph = replace(graph, nodes=(replace(graph.nodes[0], kernel=replace(
-        graph.nodes[0].kernel, kind='take_all')),), sources=())
+        graph.nodes[0].kernel, kind='items', configuration={'count':0})),
+        replace(graph.nodes[1], kernel=replace(graph.nodes[1].kernel,
+            kind='take_all', inputs=(InputPort('in','incremental','none',None),)))))
     graph = replace(graph, dag_id=compute_graph_digest(graph))
+    from demiflow.data.sources import ItemsSource
+    from demiflow.execution.contracts.dataflow import CompiledDataflow, ProgramDeclaration
+    from demiflow.execution.seal.plan import stage_dataflow_programs
+    graph = stage_dataflow_programs(CompiledDataflow(graph,(ProgramDeclaration(graph.sources[0],
+        None,ItemsSource(()),None,{}),)),action=service._action,store=parent,bounds=service._bounds)
     physical = make_physical(service._action.action_id, graph, parent,
                              partitions=(work.partition_id,) if partitions is None else partitions, plan_revision=0)
     physical = replace(physical,
         schema='demiflow.physical_dataflow.v5' if checkpoint_storage_bytes is None else 'demiflow.physical_dataflow.v6',
-        checkpoint_storage_bytes=checkpoint_storage_bytes, stages=(replace(physical.stages[0], stage_id=work.stage_id),), bounds=service._bounds)
+        checkpoint_storage_bytes=checkpoint_storage_bytes, stages=(replace(physical.stages[0], stage_id=work.stage_id),),
+        sources=(SourceSnapshot(graph.sources[0],'items',{'count':0},True,'seek',None),),
+        residency=replace(physical.residency,simultaneous_groups=((work.stage_id,),)), bounds=service._bounds,
+        exchanges=tuple(ExchangeSpec(identity(['fixture-channel',e.edge_id]),e.edge_id,
+            physical.stages[0].partitions,physical.stages[0].partitions,'memory_incremental','forward',(),None,0,
+            1,1024,0,physical.policy.store_id,'original empty structural graph') for e in graph.edges))
     physical = replace(physical, plan_id=compute_physical_digest(physical))
     seal_dataflow(service._action, graph, physical, store=parent)
     if checkpoint_storage_bytes is not None:

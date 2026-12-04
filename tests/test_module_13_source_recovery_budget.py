@@ -86,7 +86,6 @@ def test_private_publication_uses_remaining_binary_proof_window(tmp_path, monkey
 def test_actual_binary_publication_checks_bytes_and_retry_without_decoding(tmp_path):
     import hashlib
     from demiflow.execution.storage.artifact_proof import ArtifactProofs
-    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
     raw = b'\x80\x04\xff\x00' * 32768
     path = tmp_path / 'materializations/action/output/part.pkl'
     path.parent.mkdir(parents=True)
@@ -99,8 +98,9 @@ def test_actual_binary_publication_checks_bytes_and_retry_without_decoding(tmp_p
         deadline=time.monotonic() + 30, live_image={'original': 'x' * 4096})
     assert history._source_recovery_disposed(context, 'private_artifacts', row, state, bounds(), ())
     path.write_bytes(b'x' * len(raw))
-    with pytest.raises(RecoveryContractError):
+    with pytest.raises(DataflowError) as corrupted:
         history._source_recovery_disposed(context, 'private_artifacts', row, state, bounds(), ())
+    assert corrupted.value.code == 'CORRUPT_ARTIFACT'
     path.write_bytes(raw)
     assert history._source_recovery_disposed(context, 'private_artifacts', row, state, bounds(), ())
 

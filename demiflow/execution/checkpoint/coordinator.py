@@ -437,7 +437,7 @@ class DataflowCheckpointCoordinator:
         ``bounds`` cannot exceed the sealed plan; ``deadline`` is monotonic.
         Each immutable member contains work, participant_id, phase,
         origin_commit_id, origin_image_ref, assignment_epoch and contribution.
-        Only referenced original ACKs are read. This grants no new work epoch
+        Only the current ACK and its typed member roots are read. This grants no new work epoch
         or business IO permission and does not retire any previous root.
         """
         from .recovery_members import select
@@ -472,7 +472,7 @@ class DataflowCheckpointCoordinator:
         from demiflow.execution.contracts.control_memory import owned_control_memory
         from demiflow.execution.contracts.dataflow_codec import decode_wire, wire_digest
         from demiflow.execution.contracts.record_codec import admit_workspace
-        from demiflow.execution.contracts.restore_index import freeze_restore_index, restore_index_format_bound, SCHEMA
+        from demiflow.execution.contracts.restore_index import freeze_restore_index, restore_index_format_bound
         from demiflow.execution.storage.reading import read_sealed_chunks
         with self._lock:
             self._check_open()
@@ -485,12 +485,17 @@ class DataflowCheckpointCoordinator:
             authenticated = self.recovery_members(image, bounds=bounds, deadline=deadline)
             if set(restore_refs) != {member['work'].work_id for member in authenticated}:
                 raise DataflowError('FENCED', 'Restore index differs from the latest verified full original resume/parked set')
+            if any(member['phase']=='parked' and member['origin_image_ref'].media_type !=
+                    'application/x-demiflow-recovery-member-origin-v1' for member in authenticated):
+                raise DataflowError('INCOMPATIBLE_HISTORY',
+                    'Historical ACK lacks a minimal member root for a new v3 startup index; confirmed results remain readable')
             pending_live = (self._pending_control_values(), authenticated)
             held = owned_control_memory((self._physical, image, pending_live, image_ref, restore_refs),
                                         maximum=bounds.max_resident_bytes, unique=True)
             def read(ref, media, retained):
                 if time.monotonic() >= deadline:
                     raise DataflowError('DEADLINE_EXCEEDED', 'Physical restore index verification expired')
+                self._action.context.check_stop()
                 if type(ref) is not ArtifactRef or ref.media_type != media or ref.size_bytes > bounds.max_control_bytes:
                     raise DataflowError('FENCED', 'Restore index requires its original typed carrier')
                 admit_workspace(2 * ref.size_bytes + 256, bounds, retained=retained)
@@ -549,22 +554,28 @@ class DataflowCheckpointCoordinator:
                 workspace = owned_control_memory((work, work, work, work),
                     maximum=bounds.max_resident_bytes - retained)
                 admit_workspace(workspace, bounds, retained=retained)
+                from dataclasses import replace
+                available = replace(bounds, max_resident_bytes=bounds.max_resident_bytes-retained)
                 members.append(dict(participant_id=value.participant_id, work_id=key,
                     stage_id=work.stage_id, partition_id=work.partition_id,
-                    work_digest=wire_digest(work, 'PartitionWork', bounds), restore_ref=asdict(ref),
+                    work_digest=wire_digest(work, 'PartitionWork', available), restore_ref=asdict(ref),
                     phase=member['phase'], origin_commit_id=member['origin_commit_id'],
                     origin_image_ref=asdict(member['origin_image_ref']),
                     prior_assignment_epoch=member['assignment_epoch']))
             context = self._action.context
-            document = dict(schema=SCHEMA, run_id=context.ref.run_id,
+            document = dict(schema='demiflow.participant_restore_index.v3', run_id=context.ref.run_id,
                 action_id=self._action.action_id, plan_id=self._physical.plan_id,
                 plan_revision=self._physical.plan_revision, commit_id=image.commit_id,
                 image_ref=asdict(image_ref), members=sorted(members, key=lambda m: (m['participant_id'], m['work_id'])))
-            retained = owned_control_memory((self._physical, image, pending_live, image_ref, restore_refs, document),
+            retained = owned_control_memory((self._physical, image, pending_live, image_ref, restore_refs, contributions, members, document),
                                             maximum=bounds.max_resident_bytes, unique=True)
-            proof = restore_index_format_bound(document, bounds=bounds)
+            from dataclasses import replace
+            if retained >= bounds.max_resident_bytes:
+                raise DataflowError('BUDGET_EXCEEDED', 'Restore index has no remaining original workspace')
+            available = replace(bounds,max_resident_bytes=bounds.max_resident_bytes-retained)
+            proof = restore_index_format_bound(document, bounds=available)
             admit_workspace(proof['load_peak_bytes'], bounds, retained=retained)
-            return freeze_restore_index(document, bounds=bounds)
+            return freeze_restore_index(document, bounds=available)
 
     def _validate_restore_source_frontier(self, image, original, current, *, retained, deadline=None):
         """Permit only original ACK positions whose native custody is settled.
@@ -1512,7 +1523,7 @@ class DataflowCheckpointCoordinator:
             from demiflow.execution.contracts.dataflow_codec import compute_chunk_allocation_scope_id
             scope = compute_chunk_allocation_scope_id(context.ref.run_id, self._action.action_id,
                 work.chunk.domain_id, work.chunk.split_ordinal, work.chunk.chunk_ordinal)
-        binding = dict(schema='demiflow.checkpoint_capture.v1', cut_key=pending.storage_key,
+        binding = dict(schema='demiflow.checkpoint_capture.v2', cut_key=pending.storage_key,
             cut_id=pending.request.cut_id, unit_id=checkpoint_logical_unit_id(**coordinates),
             plan_revision=self._physical.plan_revision, role='material_only',
             request_digest=identity(['checkpoint-gap-bind-request-v1', origin, gap_binding]),
@@ -2305,9 +2316,9 @@ class DataflowCheckpointCoordinator:
                 from .recovery_members import origins, Workspace
                 workspace = Workspace(self, self._physical.bounds,
                     time.monotonic() + self._physical.bounds.timeout_ms / 1000, image, boundaries, digests, terminals)
-                original, _ = origins(self, image, (value,), workspace=workspace)[value.cut_id]
-                work = original.cut.work_specs.get(value.work_id)
-                if value not in original.contributions:
+                original, _ = origins(self, image, (value,), workspace=workspace)[value.work_id]
+                work = original['work']
+                if value != original['contribution']:
                     raise DataflowError('FENCED', 'Parked saved boundary differs from its original ACK')
             if value.local_boundary_ref is None or work is None:
                 raise DataflowError('UNSUPPORTED_CAPABILITY', 'Mixed recovery boundaries require their exact original delivery proof')
@@ -3077,22 +3088,15 @@ class DataflowCheckpointCoordinator:
                 work = (self._last_image.cut.work_specs or {}).get(value.work_id)
             if work is None:
                 if value.completion_ref is None:
-                    from demiflow.execution.contracts.dataflow_codec import (
-                        compute_participant_id, compute_whole_work_id)
+                    from .recovery_members import origins, Workspace
                     prior = self._last_image
-                    if (value.chunk is not None or prior is None
-                            or value not in prior.contributions):
+                    if prior is None or value not in prior.contributions:
                         raise DataflowError('INCOMPATIBLE_HISTORY', 'Output has no authenticated original work')
-                    matches = [(stage.stage_id, partition) for stage in self._physical.stages
-                        for partition in stage.partitions
-                        if compute_participant_id(stage.stage_id, partition) == value.participant_id
-                        and compute_whole_work_id(self._action.action_id, self._physical.plan_revision,
-                            stage.stage_id, partition) == value.work_id]
-                    if len(matches) != 1:
-                        raise DataflowError('FENCED', 'Inherited output differs from its original sealed work')
-                    stage_id, partition_id = matches[0]
-                    work = PartitionWork('demiflow.partition_work.v1', value.work_id,
-                        stage_id, partition_id, tuple(cursor.split_id for cursor in value.sources), ())
+                    workspace = Workspace(self, self._physical.bounds,
+                        time.monotonic() + self._physical.bounds.timeout_ms / 1000,
+                        request, contributions, result)
+                    original, _ = origins(self, prior, (value,), workspace=workspace)[value.work_id]
+                    work = original['work']
                 else:
                     completed = self._read_boundary_completion(value)
                     if completed.chunk is not None:
@@ -3206,9 +3210,13 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError('INCOMPATIBLE_HISTORY',
                     'Original completion lacks its full saved boundary; start a new run')
             schema = 'demiflow.dataflow_recovery_image.v7'
-        return RecoveryImage(commit_id, cut, contributions, confirmed, vector, model_bindings,
+        image = RecoveryImage(commit_id, cut, contributions, confirmed, vector, model_bindings,
             schema=schema, completed_work=completed, resume_work_ids=resume,
             material_roots=tuple(required), evidence_refs=(), chunk_frontiers={}, drained_outputs=())
+        from .recovery_members import require_source_frontiers
+        require_source_frontiers(self, image, ((cut.work_specs[c.work_id], c)
+            for c in contributions if c.completion_ref is None and c.cut_id == cut.cut_id))
+        return image
 
     def _read_carrier(self, fact):
         try:
@@ -3233,7 +3241,8 @@ class DataflowCheckpointCoordinator:
                 or fact['status'] != 'acked' or fact['action_id'] != self._action.action_id):
             raise DataflowError('CORRUPT_ARTIFACT', 'Recovery image differs from its original ACK carrier')
         try:
-            image = decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=self._physical.bounds)
+            from .control_workspace import decode_document
+            image = decode_document(self, carrier['image'], type_name='RecoveryImage', retained=(carrier,fact))
         except DataflowError as exc:
             if exc.code == 'BUDGET_EXCEEDED':
                 raise
@@ -3262,7 +3271,13 @@ class DataflowCheckpointCoordinator:
         validate_material_closure(self._action.context, bounds, material)
         remaining = bounds.max_control_bytes
         work_by_id = {c.work_id: c for c in image.contributions}
-        for work in image.cut.work_specs.values():
+        from .recovery_members import origins, Workspace, require_source_frontiers
+        workspace = Workspace(self, bounds, time.monotonic() + bounds.timeout_ms / 1000, image)
+        parked = origins(self, image, image.contributions, workspace=workspace)
+        works = (*image.cut.work_specs.values(), *(value['work'] for value, _ in parked.values()))
+        require_source_frontiers(self, image, ((work, work_by_id[work.work_id]) for work in works
+            if work.work_id in work_by_id and work_by_id[work.work_id].completion_ref is None))
+        for work in works:
             if work.chunk is None and work.input_refs:
                 self._whole_input_facts(work, retained=image)
                 contribution = work_by_id.get(work.work_id)

@@ -1,34 +1,25 @@
 """Original current/retired terminal facts in one ACK-qualified consumed range."""
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from dataclasses import replace
+from .control_workspace import remaining, decode_document
 
 
 def _fail(message):
     raise DataflowError('FENCED', 'Terminal members: ' + message)
 
 
-def original_members(coordinator, cut, completions, prefix, *, confirmed=False):
+def original_members(coordinator, cut, completions, prefix, *, confirmed=False, retained=()):
     """Bind candidate members to original events; cold members to their ACK.
 
     Retired facts are never inserted into the current execution window. Their
     complete original work/completion metadata travels with the prefix instead.
     """
-    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
     from .chunk_inheritance import identity_work
     from .memory_retirement import _range, _work
-    from demiflow.execution.contracts.control_memory import owned_control_memory
-    from demiflow.execution.contracts.record_codec import admit_workspace
-    bounds = coordinator._physical.bounds
     pending = getattr(coordinator, '_pending', {}).get(cut.cut_id)
-    retained = (coordinator._physical, coordinator._last_image, cut, completions, prefix,
-                () if pending is None else pending.memory_retirements)
-    def remaining(*values):
-        held = owned_control_memory((retained, values), maximum=bounds.max_resident_bytes, unique=True)
-        if held >= bounds.max_resident_bytes:
-            raise DataflowError('BUDGET_EXCEEDED', 'Terminal member proof has no remaining workspace')
-        return replace(bounds, max_resident_bytes=bounds.max_resident_bytes - held)
-    available = remaining()
-    admit_workspace(2 * owned_control_memory(prefix, maximum=available.max_resident_bytes), available)
+    def available(*values):
+        return remaining(coordinator, retained, cut, completions, prefix, values)
+    available()
     retired = {}
     if not confirmed and pending is not None:
         candidates = [f for f in pending.memory_retirements
@@ -43,7 +34,7 @@ def original_members(coordinator, cut, completions, prefix, *, confirmed=False):
         key = item['work_id']
         fact = retired.get(key)
         if fact is not None:
-            work, _ = _work(coordinator, fact, retained=(prefix, result))
+            work, _ = _work(coordinator, fact, retained=(retained, cut, completions, prefix, result))
             value, kind, binding = fact.terminal_completion, 'retired', fact.terminal_binding
             if (item['end'] != fact.output_custody['total_rows']
                     or item['start'] != fact.output_custody['consumed_range'][0]):
@@ -58,12 +49,12 @@ def original_members(coordinator, cut, completions, prefix, *, confirmed=False):
         elif confirmed and key in proofs:
             proof = proofs[key]
             from demiflow.execution.contracts.bounded_values import copied_metadata
-            raw_work = copied_metadata(proof['work'], bounds=remaining(result))
-            work = decode_wire_document(raw_work, type_name='PartitionWork', bounds=remaining(result, raw_work))
+            raw_work = copied_metadata(proof['work'], bounds=available(result))
+            work = decode_document(coordinator, raw_work, type_name='PartitionWork', retained=(retained, cut, completions, prefix, result))
             del raw_work
-            raw_completion = copied_metadata(proof['completion'], bounds=remaining(result, work))
-            value = decode_wire_document(raw_completion, type_name='WorkCompletion',
-                bounds=remaining(result, work, raw_completion))
+            raw_completion = copied_metadata(proof['completion'], bounds=available(result, work))
+            value = decode_document(coordinator, raw_completion, type_name='WorkCompletion',
+                retained=(retained, cut, completions, prefix, result, work))
             del raw_completion
             kind, binding = proof['kind'], proof['terminal_binding']
             if kind != 'retired':
@@ -77,7 +68,7 @@ def original_members(coordinator, cut, completions, prefix, *, confirmed=False):
             from demiflow.execution.contracts.chunk_work import validate_chunk_work
             validate_chunk_work(work, action_id=value.action_id, plan_revision=value.plan_revision,
                 stages=coordinator._physical.stages, splits=coordinator._physical.splits,
-                policies=coordinator._physical.chunk_policies, bounds=remaining(result, work, value))
+                policies=coordinator._physical.chunk_policies, bounds=available(result, work, value))
         else:
             _fail('range has no original received completion')
         if kind == 'retired' and (work.chunk is None
@@ -85,10 +76,10 @@ def original_members(coordinator, cut, completions, prefix, *, confirmed=False):
                 or item['end'] != item['total_rows'] or key in cut.work_specs):
             _fail('retired member changed its original released position')
         result[key] = work, value, kind, binding
-        remaining(result)
+        available(result)
     if not set(retired) <= result.keys():
         _fail('same-cut prefix omits unconfirmed retired output')
-    if proofs and member_proofs(result, bounds=bounds) != proofs:
+    if proofs and member_proofs(result, bounds=available(result)) != proofs:
         _fail('persisted proof differs from its original current/retired member')
     return result
 
@@ -97,7 +88,13 @@ def member_proofs(members, *, bounds):
     """Use 16's typed projection, preserving original birth and completion."""
     from demiflow.execution.contracts.terminal_prefix import terminal_member_proof
     from demiflow.execution.contracts.control_memory import owned_control_memory
-    from demiflow.execution.contracts.record_codec import admit_workspace
-    admit_workspace(4 * owned_control_memory(members, maximum=bounds.max_resident_bytes), bounds)
-    return {key: terminal_member_proof(work, value, terminal_binding=binding, kind=kind, bounds=bounds)
-            for key, (work, value, kind, binding) in members.items()}
+    result = {}
+    # The caller has already charged original members. Charge each produced
+    # proof while the next public codec uses the same remaining window.
+    for key, (work, value, kind, binding) in members.items():
+        held = owned_control_memory(result, maximum=bounds.max_resident_bytes, unique=True)
+        if held >= bounds.max_resident_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Terminal member proofs exhaust original workspace')
+        result[key] = terminal_member_proof(work, value, terminal_binding=binding, kind=kind,
+            bounds=replace(bounds, max_resident_bytes=bounds.max_resident_bytes - held))
+    return result

@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import types
 from dataclasses import replace
 from pathlib import Path
@@ -730,7 +731,8 @@ def test_d012(env):
     missing_ref = ArtifactRef(digest="0" * 64, size_bytes=1, store_id="test", key="0" * 64,
                               media_type=seal.PROGRAM_MEDIA)
     bad_graph = replace(staged2, nodes=(replace(staged2.nodes[0], program_ref=missing_ref),)
-                        + staged2.nodes[1:])
+        + staged2.nodes[1:], program_loads={**staged2.program_loads, staged2.nodes[0].occurrence_id:
+            replace(staged2.program_loads[staged2.nodes[0].occurrence_id],manifest_ref=missing_ref)})
     _code_error(lambda: seal.seal_dataflow(action2, bad_graph, physical2, store=env.store),
                 "CORRUPT_ARTIFACT")
     assert env.run.journal.source_binding("action-fail-dataflow-sealed") is None
@@ -873,7 +875,8 @@ def test_program_size_is_independent_of_checkpoint_state(env, shared):
         manifest = _program_manifest(env.store, node.program_ref, bounds)
         assert manifest['payload_ref']['size_bytes'] > bounds.max_state_bytes
         program = seal.verify_dataflow_program(node.program_ref, expected_pin=manifest['code_identity'],
-                                               store=env.store, bounds=bounds, shared_cache=cache)
+                                               store=env.store, bounds=bounds, shared_cache=cache,
+                                               loading_bytes=bounds.max_resident_bytes,deadline=time.monotonic()+bounds.timeout_ms/1000)
         assert program.value.instantiate()({'index': 100_000}) == {'value': ord('x')}
     assert len(cache) == int(shared)
 
@@ -910,7 +913,7 @@ def test_private_task_loads_large_program_with_small_checkpoint(env, opaque):
     assert payload.size_bytes > bounds.max_state_bytes
     assert node.kernel.configuration.get("task_load_bytes") == (payload.size_bytes if opaque else None)
     program = seal.verify_dataflow_program(node.program_ref, expected_pin=manifest["code_identity"],
-                                           store=env.store, bounds=bounds)
+                                           store=env.store, bounds=bounds, loading_bytes=bounds.max_resident_bytes, deadline=time.monotonic()+bounds.timeout_ms/1000)
     kernel = OperatorKernel(node.kernel, services=services(programs={key: program}, bounds=bounds),
                             partition_id="p0")
     observed = []
@@ -927,9 +930,9 @@ def test_private_task_loads_large_program_with_small_checkpoint(env, opaque):
     # Even a same-length modification is rejected on the next opaque task load.
     if opaque:
         tighter = replace(bounds, max_resident_bytes=payload.size_bytes - 1)
-        denied = seal.verify_dataflow_program(node.program_ref, expected_pin=manifest["code_identity"],
-                                              store=env.store, bounds=tighter)
-        _code_error(denied.load_private, "RESOURCE_INFEASIBLE")
+        _code_error(lambda: seal.verify_dataflow_program(node.program_ref, expected_pin=manifest["code_identity"],
+            store=env.store, bounds=tighter, loading_bytes=tighter.max_resident_bytes,
+            deadline=time.monotonic()+tighter.timeout_ms/1000), "RESOURCE_INFEASIBLE")
         raw = env.store._path(payload.key).read_bytes()
         env.store.tamper(payload, raw[:-1] + bytes([raw[-1] ^ 1]))
         with pytest.raises(DataflowError, match=payload.digest) as corrupted:
@@ -975,16 +978,16 @@ def test_d016(env):
     ref = next(node.program_ref for node in staged.nodes if node.kind == 'transform')
     manifest = _program_manifest(env.store, ref, bounds)
     pin = manifest["code_identity"]
-    loaded = seal.verify_dataflow_program(ref, expected_pin=pin, store=env.store, bounds=bounds)
+    loaded = seal.verify_dataflow_program(ref, expected_pin=pin, store=env.store, bounds=bounds, loading_bytes=bounds.max_resident_bytes, deadline=time.monotonic()+bounds.timeout_ms/1000)
     assert isinstance(loaded, LoadedProgram) and loaded.kind == "callable"
     assert loaded.value.instantiate()({"x": 2}) == {"x": 4}
     # a different expected pin is refused
     _code_error(lambda: seal.verify_dataflow_program(ref, expected_pin={"operations": []},
-                                                     store=env.store, bounds=bounds), "INVALID_CONTRACT")
+                                                     store=env.store, bounds=bounds, loading_bytes=bounds.max_resident_bytes, deadline=time.monotonic()+bounds.timeout_ms/1000), "INVALID_CONTRACT")
     # payload bytes changed but ref digest unchanged -> digest gate refuses before load
     payload_ref = sinks._artifact_from_json(manifest["payload_ref"])
     env.store.tamper(payload_ref, b"tampered-pickle-bytes")
-    _code_error(lambda: seal.verify_dataflow_program(ref, expected_pin=pin, store=env.store, bounds=bounds),
+    _code_error(lambda: seal.verify_dataflow_program(ref, expected_pin=pin, store=env.store, bounds=bounds, loading_bytes=bounds.max_resident_bytes, deadline=time.monotonic()+bounds.timeout_ms/1000),
                 "CORRUPT_ARTIFACT")
     # wrong code impersonating the same pin (models importing a different module):
     # rebuild a manifest whose payload is a DIFFERENT function but keep the old pin
@@ -998,7 +1001,7 @@ def test_d016(env):
     forged_raw = document(forged, bounds.max_control_bytes)
     forged_ref = env.store.put(iter([forged_raw]), max_bytes=bounds.max_control_bytes,
                                media_type=seal.PROGRAM_MEDIA)
-    _code_error(lambda: seal.verify_dataflow_program(forged_ref, expected_pin=pin, store=env.store, bounds=bounds),
+    _code_error(lambda: seal.verify_dataflow_program(forged_ref, expected_pin=pin, store=env.store, bounds=bounds, loading_bytes=bounds.max_resident_bytes, deadline=time.monotonic()+bounds.timeout_ms/1000),
                 "INVALID_CONTRACT")
 
 
