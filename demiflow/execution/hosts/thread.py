@@ -295,10 +295,10 @@ class ThreadHostEndpoint(_EndpointBase):
             self._frame_admission.admit_owned_reply(result)
         self._accept_final_observations(result)
         if 'error' in result:
+            failure = self._consume_control_failure(result)
             if cleanup:
                 self._cleanup_future = None
-            from demiflow.execution.contracts.dataflow_failures import restore_failure
-            raise restore_failure(result['error'])
+            raise failure
         if kind in ('Drain', 'Quiesce', 'Cancel'):
             self._record_transport_close(result.get('receipt'))
             self._cleanup_completed = True

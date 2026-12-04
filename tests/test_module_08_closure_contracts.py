@@ -216,7 +216,7 @@ def test_actual06_loading_proof_and_loader_are_consumed_by08(loading_env,monkeyp
     graph=seal.stage_dataflow_programs(compile_programs(env.action,bounds=bounds),
         action=env.action,store=env.store,bounds=bounds)
     constants=seal.resolve_execution_constants(graph,action=env.action,store=env.store,bounds=bounds)
-    stages=(NS(stage_id='original',occurrences=tuple(n.occurrence_id for n in graph.nodes)),)
+    stages=(make('StageSpec',stage_id='original',occurrences=tuple(n.occurrence_id for n in graph.nodes)),)
     proof=seal.program_loading_bound(graph,stages,constants_ref=constants,bounds=bounds)
     assert proof and proof['loading_bytes']>0
     pins={'programs':{}}

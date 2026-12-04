@@ -536,6 +536,61 @@ def test_ray_stop_settles_original_late_k3_without_reissuing():
         ray.kill(actor, no_restart=True)
 
 
+@pytest.mark.parametrize('operation', ['k3', 'transport'])
+def test_ray_terminal_error_consumes_original_receive_frame_before_stop(operation):
+    from types import SimpleNamespace as NS
+    from test_module_08_host_resources import _stop_endpoint
+    from test_module_08_control_failure_cleanup import original_account
+    from demiflow.execution.hosts.ray_endpoints import RayHostEndpoint
+
+    @ray.remote(num_cpus=.1, max_restarts=0, max_task_retries=0)
+    class ErrorBoundary:
+        def ready(self): return True
+        def handle(self, message, *, encoded=False, **kwargs):
+            from demiflow.execution.worker.runtime import WorkerRuntime
+            from demiflow.execution.contracts.recovery_contract import document
+            class Boundary(WorkerRuntime):
+                def __init__(self): self._v3_executor = None
+                def handle(self, command, *, now_ms):
+                    if command['kind'] == 'Verify':
+                        raise ValueError('original Ray startup failure')
+                    return dict(kind='DrainProof')
+                def close(self): pass
+            result = Boundary().handle_host_command(message)
+            return document(result) if encoded else result
+        def receive(self, command, *, encoded=False):
+            from demiflow.execution.contracts.dataflow_failures import failure_payload
+            from demiflow.execution.contracts.recovery_contract import document
+            if not encoded:
+                raise ValueError('original Ray transport failure')
+            return document(dict(error=failure_payload(ValueError('original Ray transport failure'))))
+        def pull_events(self, limit, *, encoded=False):
+            return b'' if encoded else []
+
+    actor = ErrorBoundary.remote()
+    assert ray.get(actor.ready.remote(), timeout=5)
+    endpoint = _stop_endpoint(RayHostEndpoint, 'allocation', NS(_actor=lambda _: actor))
+    budget, residency = original_account(endpoint)
+    baseline = budget.usage()
+    try:
+        for _ in range(3):
+            with pytest.raises(ValueError, match='original Ray .* failure'):
+                if operation == 'k3':
+                    endpoint._send_k3_until('Verify', {}, deadline=time.monotonic()+3)
+                else:
+                    endpoint._transport_rpc(dict(kind='bind_transport', operation_id=uuid.uuid4().hex),
+                                            deadline=time.monotonic()+3)
+            assert not residency._frames and endpoint._pending_k3_command is None
+            assert budget.usage() == baseline
+        endpoint.begin_stop(reason='failed', cancel=True, deadline=time.monotonic()+3)
+        endpoint.finish_stop(deadline=time.monotonic()+3)
+        assert endpoint._cleanup_completed and budget.usage() == baseline
+    finally:
+        ray.kill(actor, no_restart=True)
+        residency.close()
+    assert not any(budget.usage().values())
+
+
 def test_ray_browser_capability_with_original_probe_startup_allowance(tmp_path):
     # Separate positive scenario: the helper declares32MiB before its exec.
     # The original4MiB runtime-probe test above still grants no capability.

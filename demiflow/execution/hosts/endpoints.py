@@ -1033,6 +1033,20 @@ class _EndpointBase:
         if getattr(self, '_control_residency', None) is not None:
             self._control_residency.finish_frame(frame)
 
+    def _consume_control_failure(self, frame):
+        """Consume an authenticated terminal reply before propagating its error.
+
+        Callers establish the original command/transport identity first. Bad
+        failure data keeps the frame, just like an unconfirmed response.
+        """
+        from demiflow.execution.contracts.dataflow_failures import restore_failure
+        if type(frame) is not dict or set(frame) - {
+                'response_to', 'error', 'final_transport_acks', 'final_progress'}:
+            raise DataflowError('INVALID_CONTRACT', 'Control failure has unexpected fields')
+        failure = restore_failure(frame['error'])
+        self._finish_control_frame(frame)
+        return failure
+
     def take_received_events(self, *, max_events):
         """Transfer only already received events; never read a pending K3 reply."""
         return tuple(self._events.popleft() for _ in range(min(max_events, len(self._events))))
@@ -1438,8 +1452,7 @@ class LocalHostEndpoint(_EndpointBase):
                     raise DataflowError('FENCED', 'transport reply belongs to another original command')
             if response is not None:
                 if 'error' in response:
-                    from demiflow.execution.contracts.dataflow_failures import restore_failure
-                    raise restore_failure(response['error'])
+                    raise self._consume_control_failure(response)
                 field = 'transport_bound' if command['kind'] == 'bind_transport' else 'transport_probe'
                 if set(response) != {'response_to', field}:
                     raise DataflowError('INVALID_CONTRACT', 'transport acknowledgement has unexpected fields')
@@ -1576,8 +1589,14 @@ class LocalHostEndpoint(_EndpointBase):
         if correlation is not None and correlation in self._late_k3:
             # The original startup already failed. A late response settles its
             # receive ownership; it cannot authorize a later activation step.
+            self._accept_final_observations(message)
+            if 'error' in message:
+                self._consume_control_failure(message)
+            elif 'receipt' in message:
+                self._finish_control_frame(message)
+            else:
+                raise DataflowError('INVALID_CONTRACT', 'Late K3 response has no original result')
             self._late_k3.remove(correlation)
-            self._finish_control_frame(message)
             return True
         return False
 
@@ -1639,27 +1658,34 @@ class LocalHostEndpoint(_EndpointBase):
                 if capture_reply(self, message):
                     continue
                 if message.get("response_to") == envelope["operation_id"]:
+                    if response is not None:
+                        raise DataflowError('INVALID_CONTRACT', 'duplicate K3 response in one frame batch')
                     response = message
-                if message.get("type") == "worker_event":
+                elif message.get("type") == "worker_event":
                     event = self._event_from_control_frame(message)
                     self._early_event(event)
-                if message.get("kind") in ("Register", "Ready", "Heartbeat"):
+                elif self._capture_stop_reply(message):
+                    continue
+                elif message.get("kind") in ("Register", "Ready", "Heartbeat") and self._model is not None:
                     self._model.handle(message, now_ms=int(time.time() * 1000))
+                else:
+                    raise DataflowError('FENCED', 'K3 reply belongs to another original command')
                 if message is not response:
                     self._finish_control_frame(message)
             if response is not None:
-                self._late_k3.discard(envelope['operation_id'])
                 if progress is not None:
                     progress(self, deadline)
                 self._accept_final_observations(response)
                 if "error" in response:
-                    from demiflow.execution.contracts.dataflow_failures import restore_failure
-                    raise restore_failure(response["error"])
+                    failure = self._consume_control_failure(response)
+                    self._late_k3.discard(envelope['operation_id'])
+                    raise failure
                 if kind in ("Drain", "Quiesce", "Cancel"):
                     self._record_transport_close(response['receipt'])
                     self._cleanup_completed = True
                 receipt = response['receipt']
                 self._finish_control_frame(response)
+                self._late_k3.discard(envelope['operation_id'])
                 return receipt
             if not messages:
                 self._wait_for_process_control(remaining)

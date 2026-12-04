@@ -244,7 +244,6 @@ class RayHostEndpoint(_EndpointBase):
                 raise DataflowError('UNKNOWN_EFFECT', 'Ray transport response is not confirmed') from error
         import json
         from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES, document
-        from demiflow.execution.contracts.dataflow_failures import restore_failure
         admission = residency.frame_admission(object())
         if not admission.reserve_pull(MAX_DOCUMENT_BYTES):
             raise DataflowError('BUDGET_EXCEEDED', 'Ray transport response lacks original receive room')
@@ -266,7 +265,7 @@ class RayHostEndpoint(_EndpointBase):
         del raw
         admission.drained(0)
         if 'error' in response:
-            raise restore_failure(response['error'])
+            raise self._consume_control_failure(response)
         result = response['result']
         if result is None or type(result) is bool:
             residency.finish_frame(response)
@@ -524,10 +523,9 @@ class RayHostEndpoint(_EndpointBase):
             progress(self, deadline)
         self._accept_final_observations(result)
         if "error" in result:
-            from demiflow.execution.contracts.dataflow_failures import restore_failure
-            self._finish_control_frame(result)
+            failure = self._consume_control_failure(result)
             self._pending_k3_command = None
-            raise restore_failure(result["error"])
+            raise failure
         if kind in ("Drain", "Quiesce", "Cancel"):
             self._record_transport_close(result.get('receipt'))
             self._cleanup_completed = True
@@ -568,7 +566,12 @@ class RayHostEndpoint(_EndpointBase):
                 admission.drained(0)
             pending['result'] = result
         self._accept_final_observations(pending['result'])
-        self._finish_control_frame(pending['result'])
+        if 'error' in pending['result']:
+            self._consume_control_failure(pending['result'])
+        elif 'receipt' in pending['result']:
+            self._finish_control_frame(pending['result'])
+        else:
+            raise DataflowError('INVALID_CONTRACT', 'Late Ray K3 response has no original result')
         self._pending_k3_command = None
 
     def _begin_stop_until(self, kind, payload, *, deadline):
