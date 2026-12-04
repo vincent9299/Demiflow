@@ -87,7 +87,8 @@ def _capture_forest(store, bounds, capture):
             retained=capture.retained_bytes + held[0], **kwargs)
     forest = SegmentForest(store, bounds, frame_call=frame_call)
     def refresh():
-        held[0] = metadata_bytes(forest.snapshot_state())
+        # Metering only: 14 metadata_facts, no state copy (R2 ruling).
+        held[0] = forest.metadata_facts(bounds=bounds)['metadata_bytes']
     return forest, refresh, held
 
 

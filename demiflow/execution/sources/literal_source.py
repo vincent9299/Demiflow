@@ -95,11 +95,10 @@ def literal_reference(source, bounds):
 
 
 def _forest_workspace(forest, reference, bounds):
-    # Pending root ruling (M05-K13-6 sub-item): 14 snapshot_state() admits a
-    # state copy (1024 + 4096 per root) and refuses below that max_state_bytes;
-    # this sizing needs only the live root count/metadata of 05's own local
-    # manifest forest, so it keeps reading them until 14 offers a no-copy fact.
-    roots = forest.roots
+    # 14 ForestMetadataFacts (R2 ruling): revision/root_count/metadata_bytes of
+    # the live forest, without copying roots or taking any holding right.
+    facts = forest.metadata_facts(bounds=bounds)
+    root_count, root_bytes = facts['root_count'], facts['metadata_bytes']
     # Only one bounded index document is built at a time. Its largest fanout is
     # the final forest (or a two-child merge). Use the declared upper counts and
     # fixed artifact-reference field widths, not the unrelated full control cap.
@@ -109,10 +108,10 @@ def _forest_workspace(forest, reference, bounds):
              'bytes': bounds.max_spill_bytes, 'height': bounds.max_depth}
     value = {'schema': 'demiflow.terminal-segments.v1', 'height': bounds.max_depth,
              'rows': reference.count, 'bytes': bounds.max_spill_bytes,
-             'children': [entry] * max(2, len(roots) + 1)}
+             'children': [entry] * max(2, root_count + 1)}
     encoded, tree = _json_shape(value, bounds.max_control_bytes)
     # Existing roots, prospective JSON tree, ASCII text and encoded bytes coexist.
-    return metadata_bytes(roots) + tree + 2 * encoded
+    return root_bytes + tree + 2 * encoded
 
 
 def stage_literal(source, reference, *, source_id, store, bounds):
@@ -228,8 +227,18 @@ class LiteralRows:
         source_control_integer(total, 'Literal stored row count', history=True)
         if total != self.reference.count:
             raise DataflowError('CORRUPT_ARTIFACT', 'literal root count differs from its original declaration')
+        # R3 ruling: traversal metadata uses the caller's control/resident
+        # window, admitted here in the original frame, never max_state_bytes.
+        # Depth claim: 05 staged this literal through one SegmentForest
+        # (binary merge of equal heights, then one seal index) over at most
+        # count non-empty leaves, so its height is <= count.bit_length(). The
+        # claim is fail-closed: a deeper tree exceeds the window in 14's check.
+        from demiflow.execution.storage.segments import segment_traversal_workspace_bound
+        depth = min(bounds.max_depth, self.reference.count.bit_length() + 1)
+        window = segment_traversal_workspace_bound(max_depth=depth, bounds=bounds)
+        self._call(admit_workspace, window, bounds)
         self._segments = range_segments(store, root, bounds, start=self.index, end=self.end,
-            frame_call=self._call, on_retained=self._retain_index)
+            frame_call=self._call, on_retained=self._retain_index, workspace_bytes=window)
 
     def _chunks(self, ref):
         bounds, store = self.services.bounds, self.services.store
