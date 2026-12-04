@@ -36,15 +36,15 @@ def _frozen(value):
 
 def capture_chunk_source(reader, *, bounds):
     """Freeze original owners only; no reader I/O or active-tail flush."""
-    from .source_readers import capture_source_state
+    from .source_readers import _ordinary_source_capture, _register_source_capture
     from .chunk_reader import _cursor
     from demiflow.execution.contracts.record_codec import metadata_bytes, retained_records_bytes
     from demiflow.execution.contracts.dataflow_codec import _project_payload
-    base = capture_source_state(reader.reader, bounds=bounds)
+    base = _ordinary_source_capture(reader.reader, bounds=bounds)
     if base.pending_records:
         raise DataflowError('CAPACITY_PENDING', 'Chunk source has an unadmitted pending original record')
     blocks = reader._blocks
-    if blocks is not None and blocks._tail is not None:
+    if blocks is not None and blocks.has_open_tail:
         raise DataflowError('CAPACITY_PENDING', 'Source scratch awaits its original natural seal boundary')
     building = None
     if reader._rows:
@@ -53,7 +53,9 @@ def capture_chunk_source(reader, *, bounds):
             if len(blocks.blocks) != 1:
                 raise DataflowError('INVALID_CONTRACT', 'Source capture cannot change its original block')
             _, forest = next(iter(blocks.blocks.values()))
-            roots, sealed = _frozen(forest.roots), forest._sealed
+            # 14 K13-4: the forest's own bounded frozen projection; no I/O.
+            roots = forest.snapshot_state()
+            sealed = roots['sealed']
         building = _ChunkValue(reader.next_chunk_ordinal, reader._start, _cursor(reader.reader),
             reader._rows, reader._bytes, tuple(reader._records), roots, sealed)
     ready = tuple((value[0], reader._ready_records.get(ordinal, ()))
@@ -71,23 +73,30 @@ def capture_chunk_source(reader, *, bounds):
     if retained > base.resident_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Source chunk capture exceeds its original retained grant')
     state = _ChunkCapture(reader.policy, reader.split_ordinal, building, ready)
-    return replace(base, retained_bytes=retained, chunk_state=state)
+    return _register_source_capture(replace(base, retained_bytes=retained, chunk_state=state,
+        _metadata_bytes=base._metadata_bytes + metadata), reader, bounds)
 
 
 def _capture_forest(store, bounds, capture):
     from demiflow.execution.storage.segments import SegmentForest
     from demiflow.execution.contracts.record_codec import metadata_bytes
+    # The forest's retained metadata is taken from its own frozen projection,
+    # refreshed after every change, never from its internal fields.
+    held = [0]
     def frame_call(function, *args, **kwargs):
         return function(*args, resident_bytes=capture.resident_bytes,
-            retained=capture.retained_bytes + metadata_bytes((forest.roots, forest._sealed)), **kwargs)
+            retained=capture.unaccounted_bytes + held[0], **kwargs)
     forest = SegmentForest(store, bounds, frame_call=frame_call)
-    return forest
+    def refresh():
+        # Metering only: 14 metadata_facts, no state copy (R2 ruling).
+        held[0] = forest.metadata_facts(bounds=bounds)['metadata_bytes']
+    return forest, refresh, held
 
 
 def _persist_records(records, *, rows, logical_bytes, store, bounds, capture, maximum_material_bytes):
     from demiflow.execution.storage.segments import RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA
     from demiflow.execution.contracts.record_codec import frame_parts, metadata_bytes
-    forest = _capture_forest(store, bounds, capture)
+    forest, refresh, held = _capture_forest(store, bounds, capture)
     count = logical = 0
     for record in records:
         count += 1
@@ -95,7 +104,7 @@ def _persist_records(records, *, rows, logical_bytes, store, bounds, capture, ma
         if count > rows or logical > logical_bytes:
             raise DataflowError('CORRUPT_ARTIFACT', 'Captured source records exceed their original declaration')
         size, parts = frame_parts(record, bounds, resident_bytes=capture.resident_bytes,
-                                 retained=capture.retained_bytes + metadata_bytes((forest.roots, forest._sealed)))
+                                 retained=capture.unaccounted_bytes + held[0])
         try:
             if forest.bytes + size > maximum_material_bytes:
                 raise DataflowError('BUDGET_EXCEEDED', 'Source material exceeds its original capture budget')
@@ -104,6 +113,7 @@ def _persist_records(records, *, rows, logical_bytes, store, bounds, capture, ma
         finally:
             parts.close()
         forest.append(ref, rows=1)
+        refresh()
     if (count, logical) != (rows, logical_bytes):
         raise DataflowError('CORRUPT_ARTIFACT', 'Captured source records omit original rows or logical bytes')
     return forest.seal(), forest.rows, forest.bytes
@@ -132,9 +142,13 @@ def persist_chunk_source(capture, *, store, bounds, maximum_material_bytes=None)
                 store=store, bounds=bounds,
                 capture=capture, maximum_material_bytes=maximum_material_bytes)
         else:
-            forest = _capture_forest(store, bounds, capture)
-            forest.roots = thaw_json(value.roots)
-            forest.rows, forest.bytes, forest._sealed = value.rows, value.size, value.sealed
+            forest, refresh, _ = _capture_forest(store, bounds, capture)
+            # 14 K13-4: 14 validates the frozen roots/counts/seal and restores
+            # them into this new empty forest under the same store and bounds.
+            forest.restore_state(value.roots)
+            refresh()
+            if forest.rows != value.rows:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Captured source forest differs from its row count')
             ref, rows, size = forest.seal(), value.rows, value.size
         if rows != value.rows:
             raise DataflowError('CORRUPT_ARTIFACT', 'Reliable source material changed its captured row count')

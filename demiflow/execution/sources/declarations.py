@@ -110,3 +110,12 @@ def describe_source_program(source: SourcePlan, *, describe) -> dict[str, Any] |
     declaration = describe(source)
     declaration['fields'].pop('request_policy', None)
     return {"source": declaration} if isinstance(source, FileSource) else declaration
+
+
+def passive_source_declaration(source):
+    """Replace an original stored result handle with its owner's passive ref."""
+    from dataclasses import replace
+    from demiflow.execution.outputs.dataflow_handles import StoredMaterializedHandle
+    if type(source) is MaterializedSource and type(source.handle) is StoredMaterializedHandle:
+        return replace(source, handle=source.handle.source_reference())
+    return source

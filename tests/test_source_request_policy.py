@@ -14,6 +14,24 @@ from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.seal.program_identity import source_identity, describe
 
+# M09-M05-SOURCE-OPEN-OWNERSHIP-T1: this file's writer keeps every source
+# opening owner handed to register_opening and cleans it through that owner.
+_SOURCE_OPENINGS = []
+
+
+def register_opening(opening):
+    _SOURCE_OPENINGS.append(opening)
+
+
+@pytest.fixture(autouse=True)
+def _close_source_openings():
+    start = len(_SOURCE_OPENINGS)
+    yield
+    owners = _SOURCE_OPENINGS[start:]
+    del _SOURCE_OPENINGS[start:]
+    for owner in reversed(owners):
+        owner.close()
+
 
 class OpaqueDatasource(Datasource):
     controlled_attempts = True  # A business flag is never platform evidence.
@@ -77,11 +95,11 @@ def test_direct_source_snapshot_and_reader_recheck_original_policy(tmp_path):
     with pytest.raises(DataflowError, match='controlled_attempts'):
         verify_source_snapshot(snapshot, None, store=None, bounds=None)
     with pytest.raises(DataflowError, match='controlled_attempts'):
-        open_source_reader(snapshot, None, cursor=None, services=None)
+        open_source_reader(snapshot, None, cursor=None, services=None, register_opening=register_opening)
     snapshot.immutable_identity = {}
     services = SimpleNamespace(programs={snapshot.source_id: SimpleNamespace(value=source)})
     with pytest.raises(DataflowError, match='controlled_attempts'):
-        open_source_reader(snapshot, None, cursor=None, services=services)
+        open_source_reader(snapshot, None, cursor=None, services=services, register_opening=register_opening)
 
 
 @pytest.mark.parametrize('name', ('read_json', 'read_sql', 'read_lance'))

@@ -11,6 +11,24 @@ from demiflow.execution.sources import snapshots
 from demiflow.execution.sources.chunk_metadata import source_inline_payload_bound
 from test_module_05_native_followthrough import fixture
 
+# M09-M05-SOURCE-OPEN-OWNERSHIP-T1: this file's writer keeps every source
+# opening owner handed to register_opening and cleans it through that owner.
+_SOURCE_OPENINGS = []
+
+
+def register_opening(opening):
+    _SOURCE_OPENINGS.append(opening)
+
+
+@pytest.fixture(autouse=True)
+def _close_source_openings():
+    start = len(_SOURCE_OPENINGS)
+    yield
+    owners = _SOURCE_OPENINGS[start:]
+    del _SOURCE_OPENINGS[start:]
+    for owner in reversed(owners):
+        owner.close()
+
 
 @pytest.mark.parametrize('count', [0, 1, 10, 11, 1000, CONTROL_INT_MAX])
 def test_range_bound_covers_actual_reader_and_original_codec_at_digit_boundaries(count):
@@ -20,7 +38,7 @@ def test_range_bound_covers_actual_reader_and_original_codec_at_digit_boundaries
     # verifies the real reader without expanding a huge synthetic Dataset.
     start = max(0, count - 2)
     cursor = SourceCursor(split.split_id, {'next': start}, start, False, None, ())
-    reader = snapshots.open_source_reader(snapshot, split, cursor=cursor, services=services)
+    reader = snapshots.open_source_reader(snapshot, split, cursor=cursor, services=services, register_opening=register_opening)
     rows = []
     try:
         while True:

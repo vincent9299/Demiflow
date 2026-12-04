@@ -31,7 +31,10 @@ def _encoded_size(size, path, maximum):
 def _input(reader, path):
     # FileReader's existing stream slot keeps a close-failed descriptor visible
     # to its original teardown. Preserve the read/cancel error if close fails.
-    stream = reader._stream = open(path, 'rb', buffering=0)
+    # A FileReader hands over the descriptor whose size/content it already
+    # proved before open() returned; this read re-checks it on that same FD.
+    take = getattr(reader, '_take_input', None)
+    stream = reader._stream = take(path) if take is not None else open(path, 'rb', buffering=0)
     error = None
     try:
         yield stream

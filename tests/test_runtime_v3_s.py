@@ -29,6 +29,26 @@ assert Path(demiflow.__file__).resolve().is_relative_to(WORKTREE), demiflow.__fi
 
 
 # --- frozen-contract test-domain fakes (interfaces.pyi) ---------------------
+
+# M09-M05-SOURCE-OPEN-OWNERSHIP-T1: this file's writer keeps every source
+# opening owner handed to register_opening and cleans it through that owner.
+_SOURCE_OPENINGS = []
+
+
+def register_opening(opening):
+    _SOURCE_OPENINGS.append(opening)
+
+
+@pytest.fixture(autouse=True)
+def _close_source_openings():
+    start = len(_SOURCE_OPENINGS)
+    yield
+    owners = _SOURCE_OPENINGS[start:]
+    del _SOURCE_OPENINGS[start:]
+    for owner in reversed(owners):
+        owner.close()
+
+
 @dataclass(frozen=True)
 class ArtifactRef:
     digest: str
@@ -258,6 +278,9 @@ def make_bounds(**overrides):
 
 
 class FakeStore:
+    store_id = "test-store"
+    allocation_scope_id = None  # 16 K13-1: an ordinary parent view has no scope
+
     def __init__(self):
         self.blobs = {}
         self.charged = 0
@@ -322,6 +345,8 @@ def make_services(store, plan, source_id, *, journal=None, bounds=None, action_i
         bounds=bounds, assignment=make_assignment(action_id, bounds),
         clock_ms=lambda: 0, check_stop=lambda: None, constants={}, programs=programs,
         host_source_domains=("test-source-domain",),
+        # M05-K1-T1: the host's verified artifact store domain (16 K1-1).
+        host_store_domains=("test-store",),
     )
 
 
@@ -342,7 +367,7 @@ def first_split(snapshot, plan, *, target_partitions=1, bounds=None):
 
 
 def open_reader(snapshot, split, services, cursor=None):
-    return ds.open_source_reader(snapshot, split, cursor=cursor, services=services)
+    return ds.open_source_reader(snapshot, split, cursor=cursor, services=services, register_opening=register_opening)
 
 
 def drain(reader):

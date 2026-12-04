@@ -260,6 +260,9 @@ def _file_entry(path: str) -> dict[str, Any]:
         raise DataflowError("INVALID_CONTRACT", f"source file is missing: {path}")
     with resolved.open("rb") as stream:
         before = os.fstat(stream.fileno())
+        import stat as _stat
+        if not _stat.S_ISREG(before.st_mode):
+            raise DataflowError("INVALID_CONTRACT", f"source path is not a regular file: {path}")
         size, digest = _hash_file(stream, chunk_bytes=1024 * 1024, check_stop=None)
         after = os.fstat(stream.fileno())
     try:
@@ -876,11 +879,16 @@ def open_csv_split(snapshot, plan, *, index, empty, services):
         raise
 
 
-def verify_source_snapshot(snapshot: SourceSnapshot, split: SourceSplit, *, store: Any, bounds: Bounds) -> None:
+def verify_source_snapshot(snapshot: SourceSnapshot, split: SourceSplit, *, store: Any, bounds: Bounds,
+                           _content_by_reader: bool = False) -> None:
     """Validate the fixed version/config and only the given split's read range.
 
-    File content is re-proven only for files inside ``split``; unrelated files
-    of the source are never re-hashed by a worker.
+    Source/split identity, locator shape and every managed position are
+    checked before any read. File content is re-proven only for files inside
+    ``split``; unrelated files of the source are never re-hashed by a worker.
+    ``_content_by_reader`` is the internal open_source_reader path where the
+    FileReader proves that same split file on the descriptor it then reads,
+    so the proof is made once rather than twice.
     """
     if not isinstance(snapshot.source_id, str) or len(snapshot.source_id) != 64:
         raise DataflowError("INVALID_CONTRACT", "snapshot source_id is not a sha256 hex identity")
@@ -897,6 +905,10 @@ def verify_source_snapshot(snapshot: SourceSnapshot, split: SourceSplit, *, stor
     if kind not in ("items", "range", "file", "sql", "lance",
                     "materialized", "iterable", "datasource"):
         raise DataflowError("INVALID_CONTRACT", f"unknown source kind: {kind}")
+    if (type(split) is not SourceSplit or split.source_id != snapshot.source_id
+            or split.split_id != identity([snapshot.source_id, thaw_record_value(split.locator)])):
+        raise DataflowError("INVALID_CONTRACT", "source verification requires this snapshot's split")
+    _verify_split_positions(snapshot, kind, split)
 
     if kind in ('items', 'materialized') and snapshot.manifest_ref is not None:
         # Literal data is authenticated lazily by the reader under the worker's
@@ -905,8 +917,6 @@ def verify_source_snapshot(snapshot: SourceSnapshot, split: SourceSplit, *, stor
         if snapshot.manifest_ref.media_type != MEDIA:
             raise DataflowError('CORRUPT_ARTIFACT', 'literal source manifest media differs')
         return
-    if type(split) is not SourceSplit or split.source_id != snapshot.source_id:
-        raise DataflowError("INVALID_CONTRACT", "source verification requires this snapshot's split")
     if snapshot.manifest_ref is not None:
         manifest = _read_source_manifest(snapshot, store=store, bounds=bounds)
         if kind == "file":
@@ -916,15 +926,15 @@ def verify_source_snapshot(snapshot: SourceSnapshot, split: SourceSplit, *, stor
             files = manifest.get("files")
             if type(files) is not list or len(files) != snapshot.immutable_identity.get("file_count"):
                 raise DataflowError("SOURCE_CHANGED", "source manifest membership changed")
-            from .chunk_metadata import source_control_integer
             if split.locator.get('empty', False) is True:
+                if files:
+                    raise DataflowError("INCOMPATIBLE_HISTORY", "empty file split names a nonempty manifest")
                 selected = ()
             else:
-                index = source_control_integer(split.locator.get('file_index', 0), 'File split ordinal',
-                                               history=True)
+                index = split.locator['file_index']
                 if not index < len(files):
                     raise DataflowError("INCOMPATIBLE_HISTORY", "file split lies outside its sealed manifest")
-                selected = (files[index],)
+                selected = () if _content_by_reader else (files[index],)
             for entry in selected:
                 stream = open_verified_file(entry.get("read_path", entry["path"]), entry,
                     chunk=max(1, min(1 << 20, bounds.max_row_bytes)), admit=lambda peak: None,
@@ -936,10 +946,76 @@ def verify_source_snapshot(snapshot: SourceSnapshot, split: SourceSplit, *, stor
         query = snapshot.immutable_identity.get("query", {})
         version = snapshot.immutable_identity.get("version")
         try:
-            open_lance_dataset(query.get("uri"), version,
-                               tuple(query.get("storage_options", {}).items()))
+            dataset = open_lance_dataset(query.get("uri"), version,
+                                         tuple(query.get("storage_options", {}).items()))
+            present = {int(fragment.fragment_id) for fragment in dataset.get_fragments()}
         except Exception as exc:
             raise DataflowError("SOURCE_CHANGED", f"Lance fixed version is unreadable: {exc}") from exc
+        # The exact version and every fragment of this split must exist; an
+        # 08 probe of the deployment domain does not replace this range check.
+        missing = [f for f in split.locator.get('fragment_ids', ()) if f not in present]
+        if missing:
+            raise DataflowError("SOURCE_CHANGED", f"Lance fixed fragment is missing: {missing[0]}")
+
+
+def _verify_split_positions(snapshot, kind, split):
+    """Check one split's locator grammar and managed positions before reads.
+
+    A split read back from history with an unknown or out-of-range locator is
+    incompatible history; it is never interpreted as the whole source.
+    """
+    from .chunk_metadata import source_control_integer
+    locator = thaw_record_value(split.locator)
+    def bad(message):
+        raise DataflowError('INCOMPATIBLE_HISTORY', message)
+    if type(locator) is not dict:
+        bad('Source split locator is not a mapping')
+    facts = snapshot.immutable_identity
+    if kind in ('items', 'materialized', 'range'):
+        # start/end define the range; partition is only an optional label.
+        if not {'start', 'end'} <= set(locator) <= {'partition', 'start', 'end'}:
+            bad('Range split locator has an unknown shape')
+        for name in locator:
+            source_control_integer(locator[name], 'Split ' + name, history=True)
+        count = facts.get('count', facts.get('row_count'))
+        if type(count) is not int or not locator['start'] <= locator['end'] <= count:
+            bad('Range split lies outside its sealed count')
+    elif kind == 'file':
+        if set(locator) not in ({'file_index'}, {'file_index', 'empty'}):
+            bad('File split locator has an unknown shape')
+        source_control_integer(locator['file_index'], 'File split ordinal', history=True)
+        if 'empty' in locator and (locator['empty'] is not True or locator['file_index'] != 0):
+            bad('Empty file split has an unknown shape')
+    elif kind == 'lance':
+        if locator.get('global_query') is True:
+            if set(locator) != {'partition_index', 'global_query'}:
+                bad('Global Lance split locator has an unknown shape')
+        elif set(locator) != {'partition_index', 'fragment_ids', 'version'}:
+            bad('Lance split locator has an unknown shape')
+        source_control_integer(locator['partition_index'], 'Lance split partition', history=True)
+        if 'version' in locator and (type(locator['version']) is not int
+                                     or locator['version'] != facts.get('version')):
+            bad('Lance split version differs from its fixed snapshot')
+        fragments = locator.get('fragment_ids', ())
+        if (type(fragments) not in (list, tuple) or len(set(fragments)) != len(fragments)
+                or any(type(f) is not int or f < 0 for f in fragments)):
+            bad('Lance split fragments are not unique native fragment ids')
+    elif kind == 'sql':
+        # The built-in DB-API reader has only direct attempt reads or a
+        # complete spool; no sealed text can claim a seek capability.
+        if (snapshot.replay not in ('attempt_only', 'durable_spool')
+                or facts.get('snapshot_id') is not None or facts.get('keyset')):
+            bad('SQL snapshot claims a capability its reader does not have')
+    elif kind == 'iterable':
+        if snapshot.replay != 'attempt_only' or snapshot.finite is not False:
+            bad('Iterable source snapshot claims replay it cannot provide')
+    elif kind == 'datasource':
+        for name in ('task_index', 'task_count', 'planning_parallelism', 'start_position'):
+            if name not in locator:
+                bad('Task split lacks its original ' + name)
+            source_control_integer(locator[name], 'Task split ' + name, history=True)
+        if locator['task_count'] and locator['task_index'] >= locator['task_count']:
+            bad('Task split index is outside its sealed task count')
 
 
 def spool_record(
@@ -970,13 +1046,187 @@ def _resolve_reader(reader_symbol: str) -> type:
     return reader
 
 
+def _source_material_refs(snapshot, *, cursor, building, ready_refs, restored_window, restore_frontier):
+    """Typed ArtifactRefs an open may read; no business JSON scan and no I/O."""
+    refs = []
+    def add(ref):
+        if type(ref) is ArtifactRef:
+            refs.append(ref)
+    def add_cursor(value):
+        if type(value) is SourceCursor:
+            for ref in value.pending_refs:
+                add(ref)
+            add(value.lease_ref)
+    def add_chunk(chunk):
+        if chunk is not None and hasattr(chunk, 'input_ref'):
+            add(chunk.input_ref)
+            add_cursor(chunk.start_cursor)
+            add_cursor(chunk.end_cursor)
+    add(snapshot.manifest_ref)
+    add_cursor(cursor)
+    add_chunk(building)
+    for ref in (ready_refs if type(ready_refs) is tuple else ()):
+        add(ref)
+    for chunk in (restored_window if type(restored_window) is tuple else ()):
+        add_chunk(chunk)
+    if restore_frontier is not None:
+        for value in (*restore_frontier.completed.values(), *restore_frontier.retained_deliveries.values()):
+            add(value)
+            add_chunk(getattr(value, 'chunk', None))
+        for value in restore_frontier.source_cursors:
+            add_cursor(value)
+        for chunk in restore_frontier.building_chunks:
+            add_chunk(chunk)
+        for work in restore_frontier.ready_work:
+            for ref in work.input_refs:
+                add(ref)
+            add_chunk(work.chunk)
+    return refs
+
+
+def _check_store_domains(snapshot, services, *, cursor, building, ready_refs, restored_window,
+                         restore_frontier):
+    """Current store and every typed material ref lie in the host's store domain.
+
+    The store domain is the original store_id (08 HostDescriptor.store_domains,
+    09 host_store_domains). A ref from another store is refused under the
+    original single-store rule; nothing is inferred from source domains.
+    """
+    domains = getattr(services, 'host_store_domains', None)
+    store_id = getattr(getattr(services, 'store', None), 'store_id', None)
+    if type(domains) is not tuple or type(store_id) is not str or store_id not in domains:
+        raise DataflowError('FENCED', 'Actual worker host lacks the current artifact store domain')
+    for ref in _source_material_refs(snapshot, cursor=cursor, building=building, ready_refs=ready_refs,
+                                     restored_window=restored_window, restore_frontier=restore_frontier):
+        if ref.store_id != store_id:
+            raise DataflowError('FENCED', 'Source material belongs to another artifact store')
+
+
+class SourceOpenOwnership:
+    """Local lifecycle owner of one ``open_source_reader`` call.
+
+    It is not a persisted DTO and grants no resource. ``open_source_reader``
+    hands it to the caller's ``register_opening`` exactly once, before any
+    source verification I/O, reader construction, first-chunk view or wrapper
+    side effect. It keeps every partially built object (reader, first-chunk
+    view store, partial wrapper) so the caller can always finish cleanup via
+    ``close()``, which retries only the parts still open. ``reader`` and
+    ``chunk_reader`` stay None until the open succeeded and they are installed.
+    """
+    __slots__ = ('_reader', '_chunk', '_views', '_done', '_installed', '_closed')
+
+    def __init__(self) -> None:
+        self._reader = None
+        self._chunk = None
+        self._views = []
+        self._done = set()
+        self._installed = False
+        self._closed = False
+
+    @property
+    def reader(self):
+        """The original reader once successfully opened, else None."""
+        return self._reader if self._installed else None
+
+    @property
+    def chunk_reader(self):
+        """The chunk wrapper once successfully installed, else None."""
+        return self._chunk if self._installed else None
+
+    @property
+    def cleanup_complete(self) -> bool:
+        return self._closed
+
+    def _adopt_reader(self, reader) -> None:
+        self._reader = reader
+
+    def _adopt_view(self, store) -> None:
+        self._views.append(store)
+
+    def _adopt_chunk(self, wrapper) -> None:
+        self._chunk = wrapper
+
+    def _install(self) -> None:
+        self._installed = True
+
+    def close(self) -> None:
+        """Stop and clean every owned object; retry only what is still open.
+
+        The wrapper (installed or partial) closes its reader, blocks and its
+        view; otherwise the reader closes alone. A first-chunk view store is
+        closed separately unless the closed wrapper already owned that same
+        object. The first error is raised after every part was attempted.
+        """
+        if self._closed:
+            return
+        first = None
+        owners = []
+        if self._chunk is not None:
+            owners.append(('chunk', self._chunk))
+        elif self._reader is not None:
+            owners.append(('reader', self._reader))
+        handled = ()
+        if self._chunk is not None:
+            handled = (getattr(self._chunk, '_view', None),)
+        for index, store in enumerate(self._views):
+            if not any(store is other for other in handled):
+                owners.append((('view', index), store))
+        for key, owner in owners:
+            if key in self._done:
+                continue
+            try:
+                owner.close()
+            except BaseException as error:
+                if first is None:
+                    first = error
+                else:
+                    first.add_note('Additional source open cleanup failed: ' + type(error).__name__)
+                continue
+            self._done.add(key)
+        if first is not None:
+            raise first
+        self._closed = True
+
+
 def open_source_reader(
     snapshot: SourceSnapshot, split: SourceSplit, *, cursor: SourceCursor | None,
-    services: RuntimeServices, chunk_policy=None, put_peer=None,
+    services: RuntimeServices, register_opening, chunk_policy=None, put_peer=None,
     next_chunk_ordinal=0, consumed_through=-1, building=None, ready_refs=(),
     restored_window=(), restore_frontier=None,
 ) -> SourceReader:
-    """Assemble the frozen reader from the single source registry, verified by domain."""
+    """Assemble the frozen reader from the single source registry, verified by domain.
+
+    ``register_opening`` receives this call's ``SourceOpenOwnership`` once,
+    before any side effect; if it raises, nothing is opened. On failure the
+    owner is closed once here and stays registered (and retryable) with the
+    caller when that cleanup itself failed.
+    """
+    if not callable(register_opening):
+        raise DataflowError('INVALID_CONTRACT', 'Source open requires its opening registration callback')
+    opening = SourceOpenOwnership()
+    register_opening(opening)
+    try:
+        result = _open_source_reader(snapshot, split, cursor=cursor, services=services,
+            opening=opening, chunk_policy=chunk_policy, put_peer=put_peer,
+            next_chunk_ordinal=next_chunk_ordinal, consumed_through=consumed_through,
+            building=building, ready_refs=ready_refs, restored_window=restored_window,
+            restore_frontier=restore_frontier)
+    except BaseException as error:
+        try:
+            opening.close()
+        except BaseException as cleanup:
+            error.add_note('Source open cleanup failed: ' + type(cleanup).__name__)
+        raise
+    opening._install()
+    return result
+
+
+def _open_source_reader(
+    snapshot, split, *, cursor, services, opening, chunk_policy, put_peer,
+    next_chunk_ordinal, consumed_through, building, ready_refs,
+    restored_window, restore_frontier,
+):
+    """Body of open_source_reader; every built object is adopted by ``opening``."""
     from demiflow.planning.dataflow_registry import source_registry
     from demiflow.execution.compiler_support.capabilities import validate_source_request_policy
     validate_source_request_policy(snapshot.immutable_identity.get('request_policy'))
@@ -993,6 +1243,13 @@ def open_source_reader(
     domains = getattr(services, 'host_source_domains', None)
     if type(domains) is not tuple or split.required_domain not in domains:
         raise DataflowError('FENCED', 'Actual worker host lacks the fixed source access domain')
+    # M05-K1-4: the actual host's artifact store domains (16 host_store_domains,
+    # from 08's verified HostDescriptor through 09) must cover the current
+    # store and every typed material ref this open may read, all before any
+    # verify, restore read, adapter construction or body read.
+    _check_store_domains(snapshot, services, cursor=cursor, building=building,
+                         ready_refs=ready_refs, restored_window=restored_window,
+                         restore_frontier=restore_frontier)
     if chunk_policy is not None:
         from .chunk_reader import validate_chunk_source_open
         validate_chunk_source_open(snapshot, split, chunk_policy, bounds=services.bounds,
@@ -1004,8 +1261,8 @@ def open_source_reader(
     # file's content on the very descriptor it then reads, under this work's
     # grant; a worker opening one split never re-hashes unrelated files.
     reader_kind = _canonical_kind(snapshot.kind)
-    if reader_kind != 'file':
-        verify_source_snapshot(snapshot, split, store=services.store, bounds=services.bounds)
+    verify_source_snapshot(snapshot, split, store=services.store, bounds=services.bounds,
+                           _content_by_reader=reader_kind == 'file')
     registry = source_registry()
     # Snapshot versions preserve their original class-name kind. The registry
     # names reader capabilities; translate only this closed vocabulary.
@@ -1014,46 +1271,36 @@ def open_source_reader(
         raise DataflowError("INVALID_CONTRACT", f"no registered reader for kind: {snapshot.kind}")
     reader_class = _resolve_reader(definition.reader_symbol)
     reader = reader_class(snapshot, services=services)
+    opening._adopt_reader(reader)
     if chunk_policy is not None:
         from .chunk_reader import SourceChunkReader, source_chunk_view
         split_ordinal = chunk_policy.source_split_ids.index(split.split_id)
         full = (restore_frontier is not None and chunk_policy.handoff_mode == 'durable_incremental'
                 and next_chunk_ordinal - consumed_through - 1 >= chunk_policy.max_pending_chunks)
-        view = None
         if chunk_policy.handoff_mode == 'durable_incremental' and not full:
+            # The first chunk's scope is attached after scope authentication
+            # and before reader.open/_setup can write; the store is adopted
+            # at once, so a failing bind or open still leaves it closable.
             start = (building.start_cursor if building is not None else cursor or
                 SourceCursor(split.split_id, split.start_cursor, 0, False, None, ()))
             view = source_chunk_view(services, chunk_policy, split, split_ordinal=split_ordinal,
                                      chunk_ordinal=next_chunk_ordinal, start=start)
+            opening._adopt_view(view.store)
             reader.bind_chunk_services(view)
-        try:
-            if full:
-                reader.restore_chunk_position(split, cursor)
-            else:
-                reader.open(split, cursor)
-            return SourceChunkReader(reader, split, split_ordinal=split_ordinal,
-                policy=chunk_policy, services=services, put_peer=put_peer,
-                next_chunk_ordinal=next_chunk_ordinal, consumed_through=consumed_through,
-                building=building, ready_refs=ready_refs)
-        except BaseException as error:
-            for close in (reader.close, *((view.store.close,) if view is not None else ())):
-                try:
-                    close()
-                except BaseException as cleanup:
-                    error.add_note('Source open cleanup failed: ' + type(cleanup).__name__)
-            raise
-    try:
-        reader.open(split, cursor)
-    except BaseException as error:
-        try:
-            reader.close()
-        except BaseException as cleanup:
-            error.add_note('Source open cleanup failed: ' + type(cleanup).__name__)
-        raise
+        if full:
+            reader.restore_chunk_position(split, cursor)
+        else:
+            reader.open(split, cursor)
+        # The original work services stay the base for every later chunk.
+        return SourceChunkReader(reader, split, split_ordinal=split_ordinal,
+            policy=chunk_policy, services=services, put_peer=put_peer,
+            next_chunk_ordinal=next_chunk_ordinal, consumed_through=consumed_through,
+            building=building, ready_refs=ready_refs, opening=opening)
+    reader.open(split, cursor)
     return reader
 
 
 __all__ = [
-    "snapshot_source", "plan_source_splits", "open_source_reader",
+    "snapshot_source", "plan_source_splits", "open_source_reader", "SourceOpenOwnership",
     "verify_source_snapshot", "spool_record",
 ]

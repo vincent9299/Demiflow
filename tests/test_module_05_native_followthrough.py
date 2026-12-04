@@ -24,6 +24,24 @@ from test_runtime_v3_s import FakeStore, make_bounds, make_assignment
 
 DOMAIN = 'source-host-proof'
 
+# M09-M05-SOURCE-OPEN-OWNERSHIP-T1: this file's writer keeps every source
+# opening owner handed to register_opening and cleans it through that owner.
+_SOURCE_OPENINGS = []
+
+
+def register_opening(opening):
+    _SOURCE_OPENINGS.append(opening)
+
+
+@pytest.fixture(autouse=True)
+def _close_source_openings():
+    start = len(_SOURCE_OPENINGS)
+    yield
+    owners = _SOURCE_OPENINGS[start:]
+    del _SOURCE_OPENINGS[start:]
+    for owner in reversed(owners):
+        owner.close()
+
 
 def fixture(plan, *, bounds=None):
     bounds = bounds or make_bounds(max_nodes=65536, max_pending_events=8192)
@@ -34,7 +52,7 @@ def fixture(plan, *, bounds=None):
     services = NS(store=store, bounds=bounds, assignment=make_assignment('act', bounds),
         check_stop=lambda: None, clock_ms=lambda: 0, constants={}, work=None, assignment_epoch=None,
         programs={snapshot.source_id: LoadedProgram('source', plan, identity(['program', snapshot.source_id]))},
-        host_source_domains=(DOMAIN,), output_buffer=None)
+        host_source_domains=(DOMAIN,), host_store_domains=(store.store_id,), output_buffer=None)
     return snapshot, split, services
 
 
@@ -60,7 +78,7 @@ def test_domain_required_and_checked_before_any_source_store_access():
         services.host_source_domains = domains
         services.store = NoAccess()
         with pytest.raises(DataflowError) as caught:
-            source.open_source_reader(snapshot, split, cursor=None, services=services)
+            source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
         assert caught.value.code == 'FENCED'
 
 
@@ -69,7 +87,7 @@ def test_csv_native_rows_keep_parent_across_layouts_and_close(tmp_path):
     path.write_text('x,s\n' + ''.join(f'{i},v{i}\n' for i in range(4000)))
     plan = FileSource('csv', (str(path),), {'read_options': pacsv.ReadOptions(block_size=65536)})
     snapshot, split, services = fixture(plan)
-    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     try:
         records = collect(reader)
         assert len(records) == 4000
@@ -104,7 +122,7 @@ def test_csv_native_projection_and_pending_restore(tmp_path):
     options = dict(read_options=pacsv.ReadOptions(block_size=4096), include_paths=True,
         convert_options=pacsv.ConvertOptions(strings_can_be_null=True))
     snapshot, split, services = fixture(FileSource('csv', (str(path),), options))
-    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     first = reader.next_record().record
     assert type(first.inline) is BufferRowRef
     assert dict(first.inline) == {'x': 1, 'path': str(path), 's': 'two\nlines'}
@@ -114,7 +132,7 @@ def test_csv_native_projection_and_pending_restore(tmp_path):
     cursor, building, ready = persist_source_state(capture, store=services.store, bounds=services.bounds)
     assert building is None and ready == ()
     reader.close()
-    restored = source.open_source_reader(snapshot, split, cursor=cursor, services=services)
+    restored = source.open_source_reader(snapshot, split, cursor=cursor, services=services, register_opening=register_opening)
     try:
         records = collect(restored)
     finally:
@@ -134,7 +152,7 @@ def test_lance_native_rows_and_closed_chunk_metadata(tmp_path):
     snapshot, split, services = fixture(plan)
     proof = source_chunk_metadata_bounds(snapshot, split, bounds=services.bounds)
     assert proof is not None
-    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     try:
         records = collect(reader)
         cursor = SourceCursor(split.split_id, reader._offset, reader._next_sequence, reader._eoi, None, ())
@@ -161,7 +179,7 @@ def test_lance_key_native_row_id_bound_is_u64_not_control_int(tmp_path):
     lance.write_dataset(pa.table({'x': [1, 2]}), str(path))
     plan = LanceKeySource(LanceScanSpec(uri=str(path), columns=('x',), batch_size=2))
     snapshot, split, services = fixture(plan)
-    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     try:
         records = collect(reader)
         cursor = SourceCursor(split.split_id, reader._offset, reader._next_sequence, reader._eoi, None, ())
@@ -230,12 +248,12 @@ def test_pinned_scan_uses_same_exact_payload_bytes_as_ordinary_source(tmp_path, 
     snapshot, split, services = fixture(plan)
     if shape == 'sealed_projection':
         services.constants = {'constants': {snapshot.source_id: {'read_columns': ['k']}}}
-    ordinary = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    ordinary = source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     try:
         records = collect(ordinary)
     finally:
         ordinary.close()
-    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     scan = reader.pinned_keys('k', positions=shape != 'sealed_projection')
     assert scan is not None
     offset = 0
@@ -254,6 +272,9 @@ def test_pinned_scan_uses_same_exact_payload_bytes_as_ordinary_source(tmp_path, 
                 assert matched.record_id == records[offset].record_id
                 assert matched.encoded_bytes == records[offset].encoded_bytes
                 assert dict(matched.inline) == dict(records[offset].inline)
+                assert reader.hydration_bytes == 0  # hydration ended with its generator
+            # The probe output for this slice actually transferred.
+            reader.acknowledge_native_rows(count)
             offset += count
         assert scan.next_probe(1, services.bounds.max_row_bytes) is None
         assert reader._next_sequence == len(records)
@@ -269,7 +290,7 @@ def test_pinned_scan_byte_refusal_preserves_cursor_and_replay_is_not_recharged(t
     path = tmp_path / 'pinned.lance'
     lance.write_dataset(pa.table({'k': [1, 200, 30000, 4]}), str(path))
     snapshot, split, services = fixture(LanceSource(LanceScanSpec(uri=str(path), batch_size=2)))
-    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     scan = reader.pinned_keys('k', positions=True)
     try:
         with pytest.raises(DataflowError, match='exceeds its credit'):
@@ -277,12 +298,15 @@ def test_pinned_scan_byte_refusal_preserves_cursor_and_replay_is_not_recharged(t
         assert reader._next_sequence == 0 and reader._row_offset == 0
         _, count, encoded = scan.advance(2, services.bounds.max_row_bytes)
         assert count == 2 and encoded > 16  # logical row codec, not two int64 slots
+        # Both probe rows reached their output; only then is the cut pending-free.
+        reader.acknowledge_native_rows(count)
         captured = capture_source_state(reader, bounds=services.bounds)
+        assert captured.pending_records == ()
         cursor = captured.cursor
     finally:
         scan.close()
         reader.close()
-    restored = source.open_source_reader(snapshot, split, cursor=cursor, services=services)
+    restored = source.open_source_reader(snapshot, split, cursor=cursor, services=services, register_opening=register_opening)
     scan = restored.pinned_keys('k', positions=True)
     try:
         _, count, encoded = scan.advance(2, services.bounds.max_row_bytes)
@@ -300,7 +324,7 @@ def test_pinned_scan_admits_original_grant_before_actual_scanner(tmp_path, monke
     path = tmp_path / 'pinned.lance'
     lance.write_dataset(pa.table({'k': [1, 2]}), str(path))
     snapshot, split, services = fixture(LanceSource(LanceScanSpec(uri=str(path), batch_size=2)))
-    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     scan = reader.pinned_keys('k', positions=True)
     def refuse(*args, **kwargs):
         raise DataflowError('BUDGET_EXCEEDED', 'original scan grant exhausted')
@@ -333,7 +357,7 @@ def test_native_memory_chunks_preserve_rows_and_capture(tmp_path):
     def put(records, **kwargs):
         return peer.put(records, carriers=('local_ref',), deadline_ms=1000, **kwargs)
     reader = source.open_source_reader(snapshot, split, cursor=None, services=services,
-                                      chunk_policy=policy, put_peer=put)
+                                      chunk_policy=policy, put_peer=put, register_opening=register_opening)
     try:
         status, first, _ = reader.next_chunk(max_records=2, deadline_ms=10)
         assert status == 'chunk' and first.row_count == 2
@@ -415,7 +439,7 @@ def test_csv_native_batch_changes_preserve_source_positions(tmp_path):
     path.write_text('x,s\n' + ''.join(f'{i},value{i}\n' for i in range(250)))
     snapshot, split, services = fixture(FileSource('csv', (str(path),),
         {'read_options': pacsv.ReadOptions(block_size=256)}))
-    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     try:
         records = collect(reader)
     finally:
@@ -434,7 +458,7 @@ def test_parquet_native_source_preserves_projection_and_owner_after_close(tmp_pa
     table = pa.table({'x': [1, 2, 3], 's': ['a', None, 'c'], 'skip': [10, 20, 30]})
     pq.write_table(table, path, row_group_size=2)
     snapshot, split, services = fixture(FileSource('parquet', (str(path),), {'columns': ['x', 's']}))
-    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=register_opening)
     try:
         first = reader.next_record().record
         assert type(first.inline) is BufferRowRef
