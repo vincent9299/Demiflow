@@ -1118,8 +1118,8 @@ class ItemsReader(_BaseReader):
             # A materialized handle may contain many disk blocks: never turn its
             # entire row iterator into a tuple merely to seek to this split.
             count = plan.handle.row_count
-            from demiflow.execution.outputs.dataflow_handles import StoredMaterializedHandle
-            self._material_rows = type(plan.handle) is StoredMaterializedHandle
+            from demiflow.execution.outputs.dataflow_handles import StoredMaterializedHandle, MaterializedSourceReference
+            self._material_rows = type(plan.handle) in (StoredMaterializedHandle, MaterializedSourceReference)
             self._typed_rows = hasattr(plan.handle, 'typed_rows')
             rows = (plan.handle.material_rows() if self._material_rows else
                     plan.handle.typed_rows() if self._typed_rows else plan.handle.rows())

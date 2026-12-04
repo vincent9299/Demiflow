@@ -75,6 +75,38 @@ class LiteralSourceReference:
     kind: str = "items"
 
 
+def _small_passive_values(value, bounds):
+    """Only builtin data can share the tiny passive program representation.
+
+    Rich scalars use the existing typed row codec even when their pickle
+    fingerprint is small. Inspect no user attributes or serialization hooks.
+    The size check at this call site already bounds the small declaration.
+    """
+    pending, seen, count = [(value, 0)], set(), 0
+    while pending:
+        item, depth = pending.pop()
+        count += 1
+        if count > bounds.max_nodes or depth > bounds.max_depth:
+            return False
+        kind = type(item)
+        if kind in (type(None), bool, int, float, str, bytes):
+            continue
+        if kind not in (dict, list, tuple, set, frozenset):
+            return False
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if len(item) + len(pending) > bounds.max_nodes:
+            return False
+        if kind is dict:
+            for key, child in item.items():
+                pending.append((key, depth + 1))
+                pending.append((child, depth + 1))
+        else:
+            pending.extend((child, depth + 1) for child in item)
+    return True
+
+
 def literal_reference(source, bounds):
     from demiflow.data.sources import ItemsSource, MaterializedSource
     from demiflow.execution.sources.materialized_input import InputMaterializedHandle
@@ -87,10 +119,13 @@ def literal_reference(source, bounds):
     from .chunk_metadata import source_control_integer
     source_control_integer(count, 'Literal source count')
     digest, size = items_fingerprint(value)
-    # A bounded tiny program keeps the legacy zero-data-artifact fast path.
-    # Both program and snapshot use this function; resume uses sealed carriers.
+    # Both program and snapshot select the identical representation. Basic
+    # tiny values retain their historical no-data-artifact path; date/decimal/
+    # array values belong to the typed data carrier, not program constructors.
     if size <= min(65536, max(1, bounds.max_state_bytes // 4)):
-        return None
+        plain = value if kind == 'items' else value._value if value._format == 'items' else None
+        if (kind == 'items' or value._format == 'items') and _small_passive_values(plain, bounds):
+            return None
     return LiteralSourceReference(count, digest, kind=kind)
 
 

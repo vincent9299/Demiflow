@@ -246,9 +246,14 @@ def test_real_dataset_literal_original_ack_gc_and_resume(tmp_path,monkeypatch):
         if not image.cut.final and not boundary:
             publication=first['execution']._publication(image)
             prefix=publication['manifest']['total_rows']
-            assert 0<prefix<len(rows)
             fact=coordinator._action.context.journal.execution_commit(image.commit_id)
             assert fact['status']=='acked'
+            # Downstream-first ordinary capture may confirm source/gap
+            # progress before the terminal has a nonzero output prefix. Keep
+            # running until the exact nonzero ACK this cold-replay case needs.
+            if prefix == 0:
+                return image
+            assert 0<prefix<len(rows)
             boundary.update(commit_id=image.commit_id,fact=fact,prefix=prefix)
             raise InterruptedLiteral('original literal ACK')
         return image
