@@ -38,4 +38,3 @@ def memory_source(count, *, store, rows=2, window=2, bounds=None):
         for opening in reversed(openings):
             opening.close()
         peer.close(cancelled=True)
-
