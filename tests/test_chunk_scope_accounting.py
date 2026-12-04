@@ -175,7 +175,9 @@ def test_scope_full_peak_is_admitted_before_first_byte_not_after_writing(tmp_pat
     with original_source(tmp_path, monkeypatch) as (execution, binding, scope, proposal, cp):
         run = execution._action.context
         path = run.directory / 'scratch' / 'original-native-reservation'
-        amount = execution._bounds.max_spill_bytes - run.journal.storage_usage() - cp.max_chunk_spill_bytes + 1
+        # Available bytes exclude both occupied U and the original outstanding
+        # L/P. Leave exactly one byte less than this new complete chunk peak.
+        amount = execution._bounds.max_spill_bytes - run.journal.storage_admission_usage() - cp.max_chunk_spill_bytes + 1
         assert amount > 0
         run.allocate_artifact(path, size=amount, atomic=False)
         before = run.journal.storage_usage()
