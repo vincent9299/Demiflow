@@ -25,6 +25,8 @@ from demiflow.execution.storage.streams import _ChunkStream
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.operator_bindings.failures import restore_operator_failure
 
+from dataclasses import dataclass
+
 import json
 import pickle
 import threading
@@ -520,6 +522,61 @@ class RuntimeActionHandle:
 
 
 
+@dataclass(frozen=True)
+class MaterializedSourceReference:
+    """Passive location of an already sealed output; no journal, pins or locks.
+
+    Program reconstruction copies only these bounded declaration fields.
+    Opening and authenticating the original result happens when its source
+    reader actually requests rows, through the existing read-only store.
+    """
+    root: str
+    store_id: str
+    manifest: object
+    row_count: int
+    bounds: object
+
+    @property
+    def recovery_reference(self):
+        from dataclasses import asdict
+        return {"schema": "demiflow.materialized-source.v3", "manifest": asdict(self.manifest)}
+
+    def _reader(self):
+        from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds
+        from demiflow.execution.storage.objects import RunArtifactStore
+        if (type(self.root) is not str or type(self.store_id) is not str
+                or type(self.manifest) is not ArtifactRef or type(self.bounds) is not Bounds
+                or self.manifest.store_id != self.store_id
+                or type(self.row_count) is not int or not 0 <= self.row_count < 2**63):
+            raise _error('INVALID_CONTRACT', 'Materialized source has invalid passive location facts')
+        reader = object.__new__(StoredMaterializedHandle)
+        reader._store = RunArtifactStore(root=self.root, store_id=self.store_id,
+            journal=None, bounds=self.bounds, readonly=True)
+        reader._bounds, reader._manifest_ref = self.bounds, self.manifest
+        reader._owner, reader._released, reader._lock = None, False, threading.Lock()
+        reader._closure_owned, reader._count_proof = False, None
+        manifest = reader._read_manifest()
+        if manifest['rows'] != self.row_count:
+            raise _error('CORRUPT_ARTIFACT', 'Materialized source count differs from its sealed result')
+        reader._blocks = tuple(_artifact_ref(entry) for entry in manifest['blocks'])
+        reader._rows, reader._schema = self.row_count, manifest.get('columns')
+        reader._declared_schema_ref = (_artifact_ref(manifest['schema_ref'])
+                                      if manifest.get('schema_ref') is not None else None)
+        from demiflow.execution.storage.record_schema import RecordSchemas
+        reader._declared_schema = RecordSchemas(store=reader._store,
+            bounds=reader._bounds).read(reader._declared_schema_ref)
+        return reader
+
+    def material_rows(self):
+        return self._reader().material_rows()
+
+    def typed_rows(self):
+        return self._reader().typed_rows()
+
+    def rows(self):
+        return self._reader().rows()
+
+
 class StoredMaterializedHandle:
     """Re-read a sealed result manifest; never re-runs the source or model.
 
@@ -740,6 +797,12 @@ class StoredMaterializedHandle:
     def _check_open(self) -> None:
         if self._released:
             raise RuntimeError(_RELEASED_MESSAGE)
+
+    def source_reference(self):
+        """Export immutable source data without invoking serialization hooks."""
+        self._check_open()
+        return MaterializedSourceReference(str(self._store.root), self._store.store_id,
+            self._manifest_ref, self._rows, self._bounds)
 
     def __getstate__(self):
         # Sealed source programs contain immutable location facts, never the
