@@ -196,7 +196,7 @@ def test_material_control_recomputes_v2_range_and_fences_v1_downgrade():
     command = control.decode_checkpoint_capture_command(value, bounds=B)
     control.validate_checkpoint_capture_owner(command, assignment=assignment, work=work, assignment_epoch=2)
     for changed in (dict(value, capture_id=legacy), dict(value, native_binding=dict(binding,
-            gap=dict(gap, start_range=coverage(rows=((1, 2),)))))):
+            gap=dict(gap, start_range=coverage(rows=((0, 1),)))))):
         decoded = control.decode_checkpoint_capture_command(changed, bounds=B)
         with pytest.raises(d.DataflowError, match='FENCED'):
             control.validate_checkpoint_capture_owner(decoded, assignment=assignment, work=work, assignment_epoch=2)
