@@ -193,7 +193,13 @@ def test_chunk_and_original_whole_reader_are_both_sealed(owners):
     physical = seal_execution_proofs(graph, original, execution=ExecutionConfig(worker_mode='thread'),
         hosts=hosts, source_domains=domains, node_groups={})
     assert physical.bounds == original.bounds and physical.splits == original.splits
-    assert physical.chunk_policies == original.chunk_policies
+    assert set(physical.chunk_policies) == set(original.chunk_policies)
+    for domain, actual in physical.chunk_policies.items():
+        prior = original.chunk_policies[domain]
+        # Composition fitting may reduce the original finite pending window;
+        # it must preserve every domain, source, row and byte-bound field.
+        assert 0 < actual.max_pending_chunks <= prior.max_pending_chunks
+        assert replace(actual, max_pending_chunks=prior.max_pending_chunks) == prior
     assert owners.chunks and any(set(stage.occurrences) & set(graph.sources)
         for _, _, stage, _, _ in owners.queries)
     assert physical.control_layout['completion_peak_bytes'] == completion_peak_bytes(graph, physical)
