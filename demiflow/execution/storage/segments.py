@@ -346,11 +346,26 @@ def block_totals(store, root, bounds, *, frame_call=None):
     return None, root.size_bytes
 
 
+def _borrow_block_method(method):
+    """A child forest borrows its blocks' meter, without a lifetime cycle."""
+    from types import MethodType
+    if type(method) is not MethodType or not isinstance(method.__self__, RecordBlocks):
+        return method
+    from weakref import WeakMethod
+    reference = WeakMethod(method)
+    def invoke(*args, **kwargs):
+        callback = reference()
+        if callback is None:
+            raise DataflowError('FENCED', 'Original block accounting owner has actually exited')
+        return callback(*args, **kwargs)
+    return invoke
+
+
 class SegmentForest:
     def __init__(self, store, bounds, *, frame_call=None, metadata_context=None):
         self.store, self.bounds = store, bounds
-        self._frame_call = frame_call
-        self._metadata_context = metadata_context
+        self._frame_call = _borrow_block_method(frame_call)
+        self._metadata_context = _borrow_block_method(metadata_context)
         self.roots = []
         self.rows = self.bytes = 0
         self._sealed = None
