@@ -297,6 +297,9 @@ def test_captured_event_uses_same_frozen_input_ranges_without_new_business_reads
     result = control.decode_checkpoint_captured(notices[0], bounds=f.bounds)
     assert result['input_boundary'] == input_boundary(h)
     assert result['source_window_usage'] == ()
+    executor._emit_checkpoint_captured(h)
+    assert notices[1] == notices[0]
+    assert notices[1].operation_id == notices[0].operation_id
     h.gaps[0].close()
 
 

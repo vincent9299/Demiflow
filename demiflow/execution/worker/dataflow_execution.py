@@ -1464,7 +1464,12 @@ class DataflowWorkerExecutor:
         from demiflow.execution.contracts.execution_shares import encode_source_window_usage
         from .gap_handoff import input_boundary
         from demiflow.execution.contracts.dataflow import thaw_json
+        # A capture retry replays the same fixed event, including its operation
+        # identity. A fresh transport sequence would conflict with 13's retained
+        # original receipt even though the frozen boundary is unchanged.
+        operation = _operation_id('checkpoint_captured', handle.command.capture_id)
         self._mailbox.send(self._event('checkpoint_captured', work_binding=handle.work_binding,
+            operation_id=operation,
             payload=dict(cut_id=handle.command.cut.cut_id, capture_id=handle.command.capture_id,
                 boundary_digest=handle.boundary_digest, output_frontier=handle.output_frontier(),
                 source_window_usage=encode_source_window_usage(handle.source_window_usage,
