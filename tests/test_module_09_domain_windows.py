@@ -21,10 +21,13 @@ def distinct_component(graph, plan, index):
     old.update(p for s in plan.stages for p in s.partitions)
     old.update(s.split_id for s in plan.splits)
     ids = {key: identity(['domain-query-fixture', index, key]) for key in old}
+    from demiflow.execution.contracts.dataflow import thaw_json
+    ids.update((split.split_id, identity([ids[split.source_id], thaw_json(split.locator)]))
+               for split in plan.splits)
     g = NS(nodes=tuple(replace(n, occurrence_id=ids[n.occurrence_id]) for n in graph.nodes),
         edges=tuple(replace(e, edge_id=ids[e.edge_id], producer=ids[e.producer], consumer=ids[e.consumer])
                     for e in graph.edges), sources=tuple(ids[s] for s in graph.sources),
-        jobs=(), action_id=graph.action_id)
+        jobs=(), value_edges=(), action_id=graph.action_id)
     p = NS(stages=tuple(replace(s, stage_id=ids[s.stage_id],
         occurrences=tuple(ids[o] for o in s.occurrences), partitions=tuple(ids[v] for v in s.partitions),
         kernel_memory_bytes={ids[k]: v for k, v in (s.kernel_memory_bytes or {}).items()} or None,
@@ -53,7 +56,7 @@ def test_two_independent_domains_keep_distinct_windows_and_whole_members(tmp_pat
             executions.append(distinct_component(execution._graph, execution._physical, i))
     graphs, plans = [e._graph for e in executions], [e._physical for e in executions]
     graph = NS(nodes=tuple(n for g in graphs for n in g.nodes),
-        edges=tuple(e for g in graphs for e in g.edges), jobs=(),
+        edges=tuple(e for g in graphs for e in g.edges), jobs=(), value_edges=(),
         sources=tuple(s for g in graphs for s in g.sources))
     stages = tuple(s for p in plans for s in p.stages)
     assert len({n.occurrence_id for n in graph.nodes}) == len(graph.nodes)
@@ -83,8 +86,33 @@ def test_two_independent_domains_keep_distinct_windows_and_whole_members(tmp_pat
     wrong = replace(b, occurrences=a.occurrences)
     assert checkpoint_work_windows(graph, stages,
         chunk_policies={a.domain_id: a, wrong.domain_id: wrong}, **args) is None
-    # 16's current single-domain cut formatter cannot yet prove this sum.
+    # These original larger windows exceed one shared P once reliable saving
+    # is included; that remains a refusal. A smaller distinct-W candidate is
+    # independently checked under exactly the same original bounds.
     assert chunk_snapshot_overhead(graph, stages, chunk_policies=policies, **args) is None
+    a, b = replace(a, max_rows=1, max_pending_chunks=1), replace(b, max_rows=1, max_pending_chunks=2)
+    policies = {a.domain_id: a, b.domain_id: b}
+    overhead = chunk_snapshot_overhead(graph, stages, chunk_policies=policies, **args)
+    assert overhead is not None
+    assert set(overhead.domains) == set(policies)
+    assert set(overhead.whole_units) == {stage.stage_id for stage in plans[2].stages}
+    assert set(dict(overhead.stage_capture_memory)) == set(windows)
+    assert overhead.material_bytes == sum(value.material_bytes for value in overhead.domains.values())
+    assert overhead.local_bytes > sum(value.local_bytes for value in overhead.domains.values())
+    # A second domain changes the common context, but does not enlarge the
+    # first domain's source permission, body, storage or independent W.
+    changed = replace(b, max_pending_chunks=1)
+    smaller = chunk_snapshot_overhead(graph, stages,
+        chunk_policies={a.domain_id: a, b.domain_id: changed}, **args)
+    assert smaller is not None and smaller.memory.capture_bytes < overhead.memory.capture_bytes
+    for name in ('input_bytes', 'chunk_resident_bytes', 'chunk_spill_bytes', 'material_bytes'):
+        assert getattr(smaller.domains[a.domain_id], name) == getattr(overhead.domains[a.domain_id], name)
+    assert chunk_snapshot_overhead(graph, stages, chunk_policies=policies,
+        **dict(args, bounds=replace(args['bounds'], max_spill_bytes=4096))) is None
+    assert chunk_snapshot_overhead(graph, stages, chunk_policies=policies,
+        **dict(args, bounds=replace(args['bounds'], max_state_bytes=overhead.local_bytes-1))) is None
+    assert chunk_snapshot_overhead(graph, stages, chunk_policies=policies,
+        **dict(args, sources=args['sources'][:-1])) is None
     one = dict(exchanges=plans[0].exchanges, sources=plans[0].sources, splits=plans[0].splits,
         policy=plans[0].policy, bounds=plans[0].bounds)
     for query in (checkpoint_work_windows, work_snapshot_bounds, chunk_snapshot_overhead):

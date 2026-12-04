@@ -22,7 +22,7 @@ def prepared(tmp_path, dataset, *, limits, options):
         pass
     with pytest.raises(PreparationOnly):
         with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2,
-                'max_state_bytes': 1024**2, 'max_control_bytes': 1024**2,
+                'max_state_bytes': 32*1024**2, 'max_control_bytes': 64*1024**2,
                 'max_batch_bytes': 4096, **limits}) as run:
             arguments = {'max_rows': 100, 'max_bytes': 1048576}
             declaration = declare_action_v3(dataset._source, dataset._plan,
@@ -85,3 +85,13 @@ def test_memory_input_permission_does_not_grant_away_reliable_capture(tmp_path):
         assert proof is not None and proof.input_bytes == cp.max_rows * frame
         assert proof.chunk_spill_bytes > proof.input_bytes and proof.material_bytes == 0
         assert chunk_snapshot_overhead(g, p.stages, chunk_policy=replace(durable, max_input_bytes=logical), **durable_args) is None
+
+
+def test_original_one_mib_completion_control_refuses_before_business(tmp_path):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with pytest.raises(DataflowError, match='Whole completion exceeds'):
+        with prepared(tmp_path, data.range(8).map(identity_row), limits={
+                'memory_bytes': 1024**3, 'max_scratch_bytes': 512*1024**2,
+                'max_row_bytes': 128, 'max_state_bytes': 1024**2, 'max_control_bytes': 1024**2},
+                options={'max_active_workers': 3, 'default_partitions': 1}):
+            pytest.fail('An unadmitted completion reached the prepared plan')

@@ -29,20 +29,35 @@ def work_completion_member_limits(graph, physical, *, stage, work):
             or work.work_id != compute_whole_work_id(graph.action_id, physical.plan_revision,
                                                      stage.stage_id, work.partition_id)):
         raise DataflowError('FENCED', 'Completion proof needs its original whole stage and work')
+    return _member_limits(graph, stages=physical.stages, exchanges=physical.exchanges,
+        sources=physical.sources, splits=physical.splits, bounds=bounds, stage=stage,
+        partition=work.partition_id, source_split_ids=work.source_split_ids)
+
+
+def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
+                   partition, source_split_ids=None):
+    """Pure member grammar shared by candidate capture and sealed admission."""
+    from demiflow.execution.contracts.completion_bounds import CompletionMemberLimit as Limit
+    from demiflow.execution.contracts.execution_shares import source_window_usage_bounds
+    from demiflow.execution.sources.chunk_metadata import source_chunk_metadata_bounds, source_control_memory_bound
     nodes = {node.occurrence_id: node for node in graph.nodes}
-    owners = {occ: value.stage_id for value in physical.stages for occ in value.occurrences}
-    if (len(nodes) != len(graph.nodes) or set(nodes) != set(owners)
-            or sum(len(value.occurrences) for value in physical.stages) != len(nodes)):
+    owners = {occ: value.stage_id for value in stages for occ in value.occurrences}
+    # A fixed training value with no row output is not a row participant.
+    # Only this explicit original value edge exempts a source from coverage.
+    references = ({edge.producer for edge in graph.value_edges if edge.kind == 'fixed_dataset'}
+                  & set(graph.sources)) - {edge.producer for edge in graph.edges}
+    if (len(nodes) != len(graph.nodes) or set(nodes) - references != set(owners)
+            or sum(len(value.occurrences) for value in stages) != len(owners)):
         return None
     local = [nodes[occ] for occ in stage.occurrences]
     source_ids = {node.occurrence_id for node in local if node.kind == 'source'}
     splits = tuple(split for source_id in stage.occurrences if source_id in source_ids
-        for index, split in enumerate(s for s in physical.splits if s.source_id == source_id)
-        if stage.partitions[index % len(stage.partitions)] == work.partition_id)
-    if work.source_split_ids != tuple(split.split_id for split in splits):
+        for index, split in enumerate(s for s in splits if s.source_id == source_id)
+        if stage.partitions[index % len(stage.partitions)] == partition)
+    if source_split_ids is not None and source_split_ids != tuple(split.split_id for split in splits):
         raise DataflowError('FENCED', 'Completion proof changed the original work source membership')
-    snapshots = {value.source_id: value for value in physical.sources}
-    if len(snapshots) != len(physical.sources):
+    snapshots = {value.source_id: value for value in sources}
+    if len(snapshots) != len(sources):
         return None
     source_wire = source_nodes = 0
     for split in splits:
@@ -63,7 +78,7 @@ def work_completion_member_limits(graph, physical, *, stage, work):
         source_nodes = max(source_nodes, min(proof[0], resident // 16) + 2)
     edges = {edge.edge_id: edge for edge in graph.edges}
     specs, outputs = {}, []
-    for spec in physical.exchanges:
+    for spec in exchanges:
         edge = edges.get(spec.edge_id)
         if edge is None:
             return None
