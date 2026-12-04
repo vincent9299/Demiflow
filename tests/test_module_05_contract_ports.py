@@ -219,3 +219,18 @@ def test_lance_access_counts_fragments_through_the_connector_port(tmp_path, monk
         import time
         probe_source_access(snapshot, store=store, bounds=make_bounds(), deadline=time.monotonic() + 60)
     assert len(calls) == 1
+
+
+def test_durable_f0_is_the_same_sealed_formula_as_09_frame_proof():
+    # R1 ruling: one complete F0 from the sealed source_record_metadata_bytes;
+    # 09's chunk proof and 05's execution gate must compute the same value.
+    from demiflow.execution.worker.checkpoint_budget import source_frame_storage_bound
+    from test_runtime_v3_s import make_bounds
+    for bounds in (make_bounds(), make_bounds(max_row_bytes=128),
+                   make_bounds(max_row_bytes=8192, max_control_bytes=65536)):
+        for metadata in (64, 1024, 15999, bounds.max_control_bytes // 2):
+            policy = NS(handoff_mode='durable_incremental', source_record_metadata_bytes=metadata)
+            assert cr._row_reservation(policy, bounds, None) == source_frame_storage_bound(
+                source_record_metadata_bytes=metadata, bounds=bounds)
+    memory = NS(handoff_mode='memory_incremental', source_record_metadata_bytes=15999)
+    assert cr._row_reservation(memory, make_bounds(max_row_bytes=128), None) == 128
