@@ -81,6 +81,23 @@ class DataflowScheduler(CompositionPlacement):
         self._resources = resources
         self._policy = policy if policy is not None else physical.policy
         self._bounds = bounds if bounds is not None else physical.bounds
+        self._control_layout = getattr(physical, 'control_layout', None)
+        if self._control_layout is not None:
+            # 16 freezes the closed value; 07 checks its budget semantics with
+            # the same pure function used by 04 and the original run account.
+            from .driver_control import control_base_capacity, control_budget_layout
+            layout = self._control_layout
+            expected = control_budget_layout(capacity_bytes=layout['capacity_bytes'],
+                raw_window_bytes=layout['raw_window_bytes'], operation_bytes=layout['operation_bytes'],
+                completion_peak_bytes=layout['completion_peak_bytes'],
+                control_retained_bytes=layout['control_retained_bytes'])
+            if (layout['capacity_bytes'] != control_base_capacity(physical.bounds,
+                    operation_bytes=layout['operation_bytes'])
+                    or any(layout[key] != value for key, value in expected.items())
+                    or publication_reservation is not None and (
+                        publication_reservation.base != layout['capacity_bytes']
+                        or publication_reservation.operation_bytes != layout['operation_bytes'])):
+                raise DataflowError('INVALID_CONTRACT', 'Sealed control layout differs from the original control reservation')
         self._hosts = tuple(hosts)
         self._source_domains = dict(source_domains or {})
         self._job_budget = None

@@ -10,6 +10,10 @@ from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileA
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.planning.dataflow_compile import lower_action
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
+
+
+EXECUTION = ExecutionConfig()
 
 
 def _driver_splits(snapshots, bounds):
@@ -36,7 +40,7 @@ def physical(compiled, declaration, policy, bounds):
     from test_runtime_v3_p import _constants, _host
     snapshots = source_facts(compiled, declaration, policy, bounds)
     return compile_physical_dataflow(compiled.graph, snapshots, _driver_splits(snapshots, bounds), policy=policy, bounds=bounds,
-                                     hosts=(_host(),), constants_ref=_constants())
+                                     hosts=(_host(),), constants_ref=_constants(), execution=EXECUTION)
 
 
 @pytest.mark.parametrize('memory,row,batch,groups', [(192,8,32,1),(256,16,32,1),(80,8,20,1)])
@@ -120,7 +124,7 @@ def test_optional_codec_slack_preserves_placeable_multi_host_group():
     hosts = tuple(replace(_host(name), source_domains=('local',), logical_resources={'cpu_millis': 16000,
         'memory_bytes': per_host, 'gpu': 0}) for name in ('first', 'second'))
     selected = compile_physical_dataflow(graph, snapshots, _driver_splits(snapshots, bounds), policy=policy, bounds=bounds,
-                                         hosts=hosts, constants_ref=_constants())
+                                         hosts=hosts, constants_ref=_constants(), execution=EXECUTION)
     resources = ResourceObservations()
     resources.state.runtime_revision = lambda: 'rev-1'  # Original host fixture's verified runtime.
     scheduler = DataflowScheduler(selected, action_id=graph.action_id, resources=resources, hosts=hosts)

@@ -31,6 +31,8 @@ class CompositionPlacement:
         # Historical fact loading is owned by 04/06, outside this scheduler.
         if self._physical.native_call_schema is not None and self._compositions is None:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'New execution requires its original sealed physical composition')
+        if self._physical.native_call_schema is not None and self._control_layout is None:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'New execution requires its original sealed control layout')
 
     def _composition_candidates(self, stage_id, *, host_id=None, input_refs=()):
         if self._compositions is None:

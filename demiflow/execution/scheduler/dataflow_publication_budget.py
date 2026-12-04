@@ -7,6 +7,7 @@ Old sealed kernels without this declaration keep their original budget behavior.
 from collections.abc import Mapping
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+from .driver_control import control_base_capacity
 
 FIELD = 'publication_workspace'
 SCHEMA = 'demiflow.native_publication_workspace.v1'
@@ -99,7 +100,7 @@ class PublicationReservation:
         occurrences = {n.occurrence_id for n in terminals}
         self.stages = frozenset(s.stage_id for s in stages if occurrences.intersection(s.occurrences))
         self.operation_bytes = driver_workspace_bytes(graph)
-        base = max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8)) + self.operation_bytes
+        base = control_base_capacity(bounds, operation_bytes=self.operation_bytes)
         if declared is not None and self.bytes:
             # The selected layout seals its driver grant inside control_reserved_bytes.
             selected = declared - base - checkpoint

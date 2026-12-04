@@ -387,3 +387,14 @@ def test_current_native_execution_cannot_fall_back_to_an_unproved_stage_grant():
     with pytest.raises(DataflowError, match='INCOMPATIBLE_HISTORY'):
         scheduler.place(ready, prepare=resources.prepare, deadline_ms=1000)
     assert not scheduler.grants and not scheduler.leases and not resources.applied
+
+
+def test_current_native_execution_requires_sealed_control_layout_before_any_grant():
+    from demiflow.execution.contracts.dataflow_kinds import NATIVE_WORK_SCOPE_SCHEMA
+    scheduler, resources, ready = fixture()
+    physical = replace(scheduler._physical, native_call_schema=NATIVE_WORK_SCOPE_SCHEMA)
+    scheduler = DataflowScheduler(physical, action_id='fixture', resources=resources,
+        sealed=make_sealed(physical), hosts=scheduler._hosts)
+    with pytest.raises(DataflowError, match='original sealed control layout'):
+        scheduler.place(ready, prepare=resources.prepare, deadline_ms=1000)
+    assert not scheduler.grants and not scheduler.leases and not resources.applied

@@ -14,8 +14,8 @@ def test_layout_is_pure_immutable_and_preserves_the_original_completion_floor(mo
     monkeypatch.setattr(driver_control, 'ControlBudget', forbidden)
     layout = driver_control.control_budget_layout(capacity_bytes=1 << 20, raw_window_bytes=128 << 10)
     assert type(layout) is MappingProxyType
-    assert dict(layout) == dict(capacity_bytes=1048576, completion_bytes=144896,
-        failure_bytes=93184, ingress_bytes=542208, optional_bytes=65536, operation_bytes=0)
+    assert dict(layout) == dict(capacity_bytes=1048576, completion_bytes=131072,
+        failure_bytes=93184, ingress_bytes=528384, optional_bytes=65536, operation_bytes=0)
     assert layout['completion_bytes'] < 200000 < layout['capacity_bytes']
     with pytest.raises(TypeError):
         layout['completion_bytes'] = layout['capacity_bytes']
@@ -77,7 +77,7 @@ def test_real_host_carrier_requirement_uses_exact_scheduler_layout(mode):
     assert control_carrier_requirements({'provider': 'unknown'}, bounds=bounds) is None
 
 
-def test_real_compiler_query_uses_host_declaration_and_scheduler_layout_without_account(monkeypatch):
+def test_original_three_mib_projection_cannot_substitute_for_the_compiler_execution_proof(monkeypatch):
     from types import SimpleNamespace as NS
     from demiflow.planning.dataflow_place import completion_control_layout
     from demiflow.execution.hosts.configuration import control_carrier_requirements
@@ -93,5 +93,40 @@ def test_real_compiler_query_uses_host_declaration_and_scheduler_layout_without_
     def forbidden(*args, **kwargs):
         pytest.fail('Compiler query created a live control account')
     monkeypatch.setattr(driver_control, 'ControlBudget', forbidden)
-    assert completion_control_layout(graph, physical) == expected
-    assert completion_control_layout(graph, physical, execution=policy) == expected
+    assert driver_control.control_budget_layout(capacity_bytes=3 << 20,
+        raw_window_bytes=carrier['raw_window_bytes'], operation_bytes=2 << 20) == expected
+    # This old component fixture has budget fields only. The new compiler
+    # contract requires the original configuration and complete owner proofs.
+    # A RuntimePolicy can no longer stand in for the frozen ExecutionConfig.
+    for kwargs in ({}, {'execution': policy}):
+        with pytest.raises(DataflowError, match='original ExecutionConfig'):
+            completion_control_layout(graph, physical, **kwargs)
+
+
+def test_real_compiler_uses_original_32mib_and_complete_owner_proofs_without_an_account(monkeypatch):
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    from demiflow.execution.hosts.configuration import control_carrier_requirements
+    from demiflow.planning.dataflow_place import compile_physical_dataflow, completion_control_layout, completion_peak_bytes
+    from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
+    from test_module_04_finite_residency import whole
+    graph, _, candidate, hosts, domains = whole()
+    execution = ExecutionConfig()
+    def forbidden(*args, **kwargs):
+        pytest.fail('Pure compilation constructed a second live control account')
+    monkeypatch.setattr(driver_control, 'ControlBudget', forbidden)
+    physical = compile_physical_dataflow(graph, candidate.sources, candidate.splits,
+        policy=candidate.policy, bounds=candidate.bounds, hosts=hosts,
+        constants_ref=candidate.constants_ref, source_domains=domains, execution=execution)
+    reservation = PublicationReservation(graph, physical.stages, physical.bounds,
+        declared=physical.residency.control_reserved_bytes,
+        checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes)
+    layout = completion_control_layout(graph, physical, execution=execution)
+    assert layout == physical.control_layout == completion_control_layout(graph, physical)
+    assert layout['capacity_bytes'] == reservation.base == 32 << 20
+    assert layout['completion_peak_bytes'] == completion_peak_bytes(graph, physical)
+    assert layout['completion_bytes'] >= layout['completion_peak_bytes'] > 2*65536
+    carrier = control_carrier_requirements(execution, bounds=physical.bounds)
+    assert layout['raw_window_bytes'] == carrier['raw_window_bytes']
+    args = {name: layout[name] for name in ('capacity_bytes', 'raw_window_bytes', 'operation_bytes',
+                                           'completion_peak_bytes', 'control_retained_bytes')}
+    assert all(layout[name] == value for name, value in driver_control.control_budget_layout(**args).items())

@@ -169,7 +169,8 @@ def test_control_binding_only_delegates_public_run_port():
             calls.append(kwargs)
             return account
     assert bind_run_control(Run(), capacity_bytes=100, raw_window_bytes=20, operation_bytes=5) is account
-    assert calls == [dict(capacity_bytes=100, raw_window_bytes=20, operation_bytes=5)]
+    assert calls == [dict(capacity_bytes=100, raw_window_bytes=20, operation_bytes=5,
+                          completion_peak_bytes=0, control_retained_bytes=0)]
 
 
 def test_actual_thread_data_and_local_gpu_job_keep_separate_static_facts(tmp_path):

@@ -14,6 +14,10 @@ from demiflow.execution.sources.snapshots import snapshot_source, plan_source_sp
 from test_runtime_v3_codec_profile_groups import request
 from test_runtime_v3_p import _constants, _host as original_host
 from test_runtime_v3_e import ResourceObservations
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
+
+
+EXECUTION = ExecutionConfig(workers=1)
 
 
 def _driver_splits(snapshots, bounds):
@@ -43,7 +47,7 @@ def compile_and_place(graph, snapshots, policy, bounds, hosts, domains):
     splits = tuple(replace(split, required_domain=domains.get(split.source_id, split.required_domain))
                    for split in _driver_splits(snapshots, bounds))
     selected = compile_physical_dataflow(graph, snapshots, splits, policy=policy, bounds=bounds,
-        hosts=hosts, constants_ref=_constants(), source_domains=domains)
+        hosts=hosts, constants_ref=_constants(), source_domains=domains, execution=EXECUTION)
     resources = ResourceObservations()
     resources.state.runtime_revision = lambda: 'rev-1'  # Same explicit original runtime as _host's fixture.
     scheduler = DataflowScheduler(selected, action_id=graph.action_id, resources=resources, hosts=hosts,
@@ -101,5 +105,5 @@ def test_fallback_never_discards_missing_or_malformed_source_access(bad):
     domains = {graph.sources[0]: 'missing' if bad == 'missing-host' else True}
     with pytest.raises(DataflowError) as failure:
         compile_physical_dataflow(graph, snapshots, _driver_splits(snapshots, bounds), policy=policy, bounds=bounds,
-            hosts=(_host(),), constants_ref=_constants(), source_domains=domains)
+            hosts=(_host(),), constants_ref=_constants(), source_domains=domains, execution=EXECUTION)
     assert failure.value.code == ('RESOURCE_INFEASIBLE' if bad == 'missing-host' else 'INVALID_CONTRACT')
