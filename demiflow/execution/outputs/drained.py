@@ -78,6 +78,42 @@ def _check_terminal_ranges(prefix, selected):
         raise DataflowError('FENCED', 'Terminal prefix names output this terminal did not accept')
 
 
+def _same_cursor(document, cursor):
+    """One original source position: split, next sequence and offset."""
+    from demiflow.execution.contracts.dataflow import thaw_json
+    return (type(document) is dict and document.get('split_id') == cursor.split_id
+            and document.get('next_sequence') == cursor.next_sequence
+            and document.get('offset') == thaw_json(cursor.offset))
+
+
+def _cut_entries(entries, *, domain_id, sink_id, start_cursors, end_cursors, terminal_prefix):
+    """This cut's own entries of one domain and sink, in original source order.
+
+    The cut is chosen first, by its member ranges or by the requested start
+    and end source cursors; only then is consumption checked. Output accepted
+    after this cut's end stays held for a later cut and never blocks this one.
+    """
+    owned = [entry for entry in entries
+             if entry.get('manifest') is not None and entry['manifest']['schema'] == WORK_SCHEMA
+             and entry['manifest']['sink_id'] == sink_id and entry['manifest']['chunk']['domain_id'] == domain_id]
+    owned.sort(key=lambda entry: (entry['manifest']['chunk']['split_ordinal'],
+                                  entry['manifest']['chunk']['chunk_ordinal']))
+    if terminal_prefix is not None:
+        members = {item['work_id'] for item in terminal_prefix['ranges']}
+        return [entry for entry in owned if entry['work_id'] in members]
+    chunks = [entry.get('chunk') if type(entry.get('chunk')) is dict else {} for entry in owned]
+    first = next((index for index, chunk in enumerate(chunks)
+                  if any(_same_cursor(chunk.get('start_cursor'), cursor) for cursor in start_cursors.values())), 0)
+    last = next((index for index in range(len(owned) - 1, -1, -1)
+                 if any(_same_cursor(chunks[index].get('end_cursor'), cursor) for cursor in end_cursors.values())),
+                None)
+    if last is None:
+        # The requested end names no accepted work exactly: every held entry
+        # of this domain and sink is the range, as before.
+        return owned
+    return owned[first:last + 1]
+
+
 def prepare(subscription, *, domain_id, sink_id, start_cursors, end_cursors, completion, cut_id, confirmed_work=None,
             terminal_prefix=None):
     confirmed_work = {} if confirmed_work is None else confirmed_work
@@ -99,19 +135,18 @@ def prepare(subscription, *, domain_id, sink_id, start_cursors, end_cursors, com
     if subscription._publication is not None:
         entries.append(subscription._publication)
     selected = []
-    for entry in entries:
-        value = entry.get('manifest')
-        if (value is not None and value['schema'] == WORK_SCHEMA and value['sink_id'] == sink_id
-                and value['chunk']['domain_id'] == domain_id):
-            if entry['consumed'] != entry['total'] or not entry['eof']:
-                if completion != 'terminal_satisfied':
-                    raise DataflowError('CAPACITY_PENDING', 'Only a truly drained domain can compact its output')
-            from .drained_validation import confirmed_start
-            start = max(entry['range_start'], confirmed_start(value, confirmed_work.get(entry['work_id']),
-                store=subscription._store, bounds=subscription._bounds))
-            if start > entry['consumed']:
-                raise DataflowError('CAPACITY_PENDING', 'Confirmed output is not yet actually consumed')
-            selected.append((entry, start, entry['consumed']))
+    for entry in _cut_entries(entries, domain_id=domain_id, sink_id=sink_id, start_cursors=start_cursors,
+                              end_cursors=end_cursors, terminal_prefix=terminal_prefix):
+        value = entry['manifest']
+        if entry['consumed'] != entry['total'] or not entry['eof']:
+            if completion != 'terminal_satisfied':
+                raise DataflowError('CAPACITY_PENDING', 'Only a truly drained domain can compact its output')
+        from .drained_validation import confirmed_start
+        start = max(entry['range_start'], confirmed_start(value, confirmed_work.get(entry['work_id']),
+            store=subscription._store, bounds=subscription._bounds))
+        if start > entry['consumed']:
+            raise DataflowError('CAPACITY_PENDING', 'Confirmed output is not yet actually consumed')
+        selected.append((entry, start, entry['consumed']))
     if not selected:
         raise DataflowError('INVALID_CONTRACT', 'Drained output has no original accepted terminal range')
     if not set(confirmed_work) <= {entry['work_id'] for entry, _, _ in selected}:

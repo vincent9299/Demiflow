@@ -160,13 +160,15 @@ def settle_publication_staging(sink, prepared, receipt, context) -> None:
     """Settle this sink's own removed atomic staging after a confirmed publication.
 
     The same original prepared descriptor, receipt and context are checked
-    first. Then only a staging file of this publication that really no longer
-    exists has its registration released through the original run ledger. A
-    staging file that still exists, or a release that fails, keeps its
-    registration and the failure is raised for the caller's retry. Nothing is
-    published or aborted, and no durable receipt or material is removed. A sink
-    without managed temporaries is a no-op. Composite and owned targets are
-    resolved here.
+    first. Then every managed staging registration of this publication is
+    settled through the original run ledger, which releases only a file that
+    really no longer exists. Returning means every such responsibility has
+    ended. A staging file that still exists, a symlink, or a release that does
+    not confirm raises the ledger's original retryable error: the prepared
+    descriptor and receipt are untouched and the same call is repeated. Nothing
+    is published or aborted, and no durable receipt or material is removed. A
+    sink without managed temporaries is a no-op. Composite and owned targets
+    are resolved here.
     """
     from demiflow.execution.contracts.recovery_contract import validate_receipt
     if not isinstance(prepared, Mapping):
@@ -179,12 +181,12 @@ def settle_publication_staging(sink, prepared, receipt, context) -> None:
     for participant in _staging_participants(sink):
         marker = participant._marker(context)
         staging = marker.with_name(marker.name + '.staging')
-        if any(part.is_symlink() for part in (staging, *staging.parents)) or staging.exists():
-            # Not proven removed: the registration and its charge stay.
-            continue
         run = getattr(participant, 'run', None)
         if run is None:
             run = participant._action.context
+        # The original ledger decides: it releases only a staging file that is
+        # really gone, and raises its own retryable error for one that still
+        # exists, is a symlink or cannot be settled. Nothing is skipped here.
         run.release_temporaries([staging])
 
 

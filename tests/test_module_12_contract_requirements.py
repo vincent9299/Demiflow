@@ -199,8 +199,13 @@ class _Run:
         self.released, self.fail = [], fail
 
     def release_temporaries(self, paths):
+        # Same rule as the run ledger: only a file that is really gone is released.
+        from demiflow.execution.contracts.recovery_contract import RecoveryContractError
         if self.fail:
             raise RuntimeError('ledger release failed')
+        for path in paths:
+            if path.is_symlink() or path.exists():
+                raise RecoveryContractError('Temporary producer has not removed its file')
         self.released.extend(path.name for path in paths)
 
 
@@ -225,13 +230,24 @@ def test_settlement_releases_only_removed_staging_of_the_same_publication(tmp_pa
     context, artifact, lance_sink, receipt = _settle_fixture(tmp_path, run)
     settle_publication_staging(artifact, {'ref': {}}, receipt('take'), context)
     assert run.released == ['commit-1.json.staging']
-    # A staging file that still exists is not proven removed: nothing is released.
+    # A staging file that still exists is not a silent success: the ledger's own
+    # retryable error is raised, nothing is released, and the same call is repeated.
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
     marker = lance_sink._marker(context)
     marker.parent.mkdir(parents=True)
     staging = marker.with_name(marker.name + '.staging')
     staging.write_bytes(b'x')
-    settle_publication_staging(lance_sink, {'path': 'p'}, receipt('lance'), context)
+    for _ in range(2):
+        with pytest.raises(RecoveryContractError, match='not removed'):
+            settle_publication_staging(lance_sink, {'path': 'p'}, receipt('lance'), context)
     assert run.released == ['commit-1.json.staging'] and staging.exists()
+    staging.unlink()
+    target = tmp_path / 'elsewhere'
+    target.write_bytes(b'y')
+    staging.symlink_to(target)
+    with pytest.raises(RecoveryContractError):
+        settle_publication_staging(lance_sink, {'path': 'p'}, receipt('lance'), context)
+    assert run.released == ['commit-1.json.staging'] and target.exists()
     staging.unlink()
     settle_publication_staging(lance_sink, {'path': 'p'}, receipt('lance'), context)
     assert run.released[-1] == 'commit-1.receipt.json.staging' and not marker.exists()
@@ -815,3 +831,69 @@ def test_write_scope_collects_a_really_registered_object_from_a_real_typed_root(
     if proved == ['provider-defect']:
         pytest.xfail('storage engine_owned_material_facts cannot freeze its own registered fact')
     assert proved == ['collected']
+
+
+# -- M03-X05-memory-retirement x TERMINAL-PREFIX (second ruling): cut-range selection ------------
+
+def test_a_cut_takes_only_its_own_range_and_later_accepted_output_does_not_block_it(tmp_path):
+    """Real store and manifests: two consumed works are cut while a third is still unread."""
+    from contextlib import nullcontext
+    from demiflow import data
+    from demiflow.execution.contracts.dataflow_codec import _project_payload
+    from demiflow.execution.outputs.drained import read_output
+    from demiflow.execution.outputs.manifests import MANIFEST_MEDIA
+    from demiflow.execution.outputs.terminals import TerminalSubscription
+    from demiflow.execution.storage.reading import read_sink_json
+    from test_checkpoint_plan_storage import prepared as plan, root_for
+    from test_chunk_contract import chunk, work
+    from test_drained_terminal_output import prepare_args
+    from test_output_combine_v4 import blocks, add, prepared, rows as stored_rows
+    import inspect
+    project = (lambda value, bounds: _project_payload(value, 'WorkChunk', bounds=bounds)
+               if 'bounds' in inspect.signature(_project_payload).parameters else _project_payload(value, 'WorkChunk'))
+
+    def publication(store, bounds, ordinal, values):
+        w = work(chunk(ordinal))
+        writer = blocks(store, bounds)
+        try:
+            add(writer, values, bounds)
+            ref = prepared(writer, w, store, bounds)
+            manifest = read_sink_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
+            return dict(work_id=w.work_id, chunk=project(w.chunk, bounds), manifest=manifest)
+        finally:
+            writer.close()
+    with plan(tmp_path, data.range(6)) as (execution, _):
+        store, bounds = execution._store, execution._bounds
+        root = root_for(execution, 'terminal-cut-range')
+        journal, run = execution._action.context.journal, execution._action.context
+        key = journal.register_checkpoint_storage(run.fence, binding=root, bounds=bounds)
+        sub = TerminalSubscription(bounds, None, batch_commands=nullcontext, store=store)
+        try:
+            works = []
+            for ordinal, values in enumerate(([0, 1], [2, 3])):
+                value = publication(store, bounds, ordinal, values)
+                works.append(value['work_id'])
+                sub.append_publication(value, work=work(chunk(ordinal)), action_id='action-1', sink_id='sink')
+                taken = sub.read_admitted(max_records=16, deadline_ms=1000)
+                sub.mark_consumed(len(taken))
+                assert sub.read_admitted(max_records=16, deadline_ms=1000) == ()
+                assert sub.poll_drained_work() == value['work_id']
+            # A third work is installed and still completely unread.
+            later = publication(store, bounds, 2, [4, 5])
+            sub.append_publication(later, work=work(chunk(2)), action_id='action-1', sink_id='sink')
+            # The cut ends at the second work: the unread third one is outside it and does not block.
+            output = sub.prepare_drained_output(**prepare_args(root, count=2))
+            assert output.row_count == 4 and output.completion == 'prefix'
+            value = read_output(output, store=store.for_checkpoint(key), bounds=bounds, sink_id='sink')
+            assert stored_rows(value, store, bounds) == [0, 1, 2, 3]
+            assert [item[0] for item in sub.output_custody(works[0])['prepared']] == [root['cut_id']]
+            assert sub.output_custody(later['work_id'])['prepared'] == ()
+            sub.acknowledge_drained_output(output)
+            # Only this cut's range was retired; the later output is still held, unconsumed.
+            assert sub.output_custody(works[0]) is None and sub.output_custody(works[1]) is None
+            kept = sub.output_custody(later['work_id'])
+            assert (kept['held'], kept['consumed_range'], kept['total_rows']) == ('reader', (0, 0), 2)
+            rest = sub.read_admitted(max_records=16, deadline_ms=1000)
+            assert [row.inline['id'] if isinstance(row.inline, dict) else row.inline for row in rest] in ([4, 5], [{'id': 4}, {'id': 5}]) or len(rest) == 2
+        finally:
+            sub.close()
