@@ -26,6 +26,7 @@ from ...resources.contracts import (
     WorkerLaunchSpec, WorkerRequest, ResourceProfile, identifier,
 )
 from ...resources.manager import ResourceManager
+from .composition import CompositionPlacement
 
 
 def _now_ms() -> int:
@@ -41,7 +42,7 @@ def _grant_bytes(document_value: dict) -> bytes:
                       separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
-class DataflowScheduler:
+class DataflowScheduler(CompositionPlacement):
     def __init__(self, physical: PhysicalDataflow, *, action_id: str, resources: ResourceManager, sealed=None, placements=None,
                  publication_reservation=None, hosts=(), bounds=None, policy=None, scope_id=None,
                  execution_shares=None, source_domains=None) -> None:
@@ -143,6 +144,7 @@ class DataflowScheduler:
         # the content identity, the driver reconciles it with the stored ref.
         self.grants: dict[str, bytes] = {}
         self.grant_refs: dict[str, ArtifactRef] = {}
+        self._init_compositions()
         self._execution_shares = execution_shares
         if execution_shares is not None:
             from .execution_shares import ExecutionShareState
@@ -294,22 +296,26 @@ class DataflowScheduler:
 
     def _lease_host_allowed(self, lease, *, input_refs=()):
         host = next((host for host in self._hosts if host.host_id == lease.host_id), None)
-        return (host is not None and self._host_allowed(lease.stage_id, self._stages[lease.stage_id].profile,
-                                                      host, input_refs=input_refs)
-                and self._transport_host_allowed(lease.stage_id, lease.host_id))
+        return (host is not None and all(
+            self._host_allowed(stage, self._allocation_profile(lease.allocation_id), host, input_refs=input_refs)
+            and self._transport_host_allowed(stage, lease.host_id)
+            for stage in self._allocation_stages(lease.allocation_id)))
 
     def _producer_hosts(self, stage_ids):
         from .residency import exchange_stage_owners
         upstream = {producer for _, producer, consumer in exchange_stage_owners(self._physical)
                     if consumer in stage_ids}
-        return upstream, {lease.host_id for lease in self.leases.values() if lease.stage_id in upstream}
+        return upstream, {lease.host_id for lease in self.leases.values()
+                          if upstream.intersection(self._allocation_stages(lease.allocation_id))}
 
     def _transport_host_allowed(self, stage_id, host_id):
         group = self._transport_groups.get(stage_id, frozenset((stage_id,)))
         if len(group) == 1:
             return True
-        hosts = {lease.host_id for lease in self.leases.values() if lease.stage_id in group}
-        if self._pending_apply is not None and self._pending_apply[0].stage_id in group:
+        hosts = {lease.host_id for lease in self.leases.values()
+                 if group.intersection(self._allocation_stages(lease.allocation_id))}
+        if (self._pending_apply is not None
+                and group.intersection(self._allocation_stages(self._pending_apply[1].allocation_id))):
             hosts.add(self._pending_apply[1].host_id)
         return not hosts or hosts == {host_id}
 
@@ -320,6 +326,7 @@ class DataflowScheduler:
         Bind each partition to a host whose runtime/store were actually probed.
         """
         assigned, selected, remaining, inputs = {}, set(), [], {}
+        compositions = {}
         seen = set()
         for stage, work in pending:
             if (self._stages.get(stage.stage_id) != stage or work.stage_id != stage.stage_id
@@ -342,13 +349,39 @@ class DataflowScheduler:
             else:
                 lease = self._reusable_lease(work, excluded=selected)
             if lease is None:
-                remaining.append((stage.stage_id, stage.profile, work.operation_id, work.resident_bytes))
+                failure = None
+                for composition in self._composition_candidates(work.stage_id, input_refs=work.input_refs):
+                    profile = self._composition_profile(composition, work.stage_id)
+                    if composition is not None and work.resident_bytes > profile.requests['memory_bytes']:
+                        continue
+                    demand = (stage.stage_id, profile, work.operation_id,
+                              max(work.resident_bytes, profile.requests['memory_bytes']))
+                    if composition is None:
+                        remaining.append(demand)
+                        break
+                    try:
+                        self._place_demands((*remaining, demand), include_live=True, work_inputs=inputs,
+                            compositions={**compositions, work.operation_id: composition})
+                    except DataflowError as error:
+                        if error.code not in ('CAPACITY_PENDING', 'RESOURCE_INFEASIBLE'):
+                            raise
+                        if failure is None or error.code == 'CAPACITY_PENDING':
+                            failure = error
+                        continue
+                    compositions[work.operation_id] = composition
+                    remaining.append(demand)
+                    break
+                else:
+                    if failure is not None:
+                        raise failure
+                    raise DataflowError('RESOURCE_INFEASIBLE', 'No original composition fits the placement preview')
             else:
                 if not self._lease_host_allowed(lease, input_refs=work.input_refs):
                     raise DataflowError('FENCED', 'Original placement lost its source access proof')
                 assigned[work.operation_id] = lease.host_id
                 selected.add(lease.allocation_id)
-        return {**assigned, **self._place_demands(remaining, include_live=True, work_inputs=inputs)}
+        return {**assigned, **self._place_demands(remaining, include_live=True, work_inputs=inputs,
+                                                 compositions=compositions)}
 
     def bind_job_capacity(self, budget, gpu):
         if self._job_budget is not None:
@@ -380,6 +413,7 @@ class DataflowScheduler:
         live = []
         for key, lease in self.leases.items():
             stage = self._stages[self._lease_stage[key]]
+            profile = self._allocation_profile(key)
             observation = self._observation(key)
             effective = None if observation is None else observation.get('effective_resources')
             if effective is None or observation.get('observation') != 'FRESH':
@@ -388,30 +422,33 @@ class DataflowScheduler:
                 observed_profile = ResourceProfile(requests=effective)
             except ResourceError as error:
                 raise DataflowError('INVALID_CONTRACT', 'Original allocation has invalid effective resources') from error
-            capacity = {'cpu_millis': max(stage.profile.requests['cpu_millis'], effective['cpu_millis']),
+            capacity = {'cpu_millis': max(profile.requests['cpu_millis'], effective['cpu_millis']),
                         'memory_bytes': max(self._resident_by_allocation[key],
-                            stage.profile.requests['memory_bytes'], effective['memory_bytes']),
-                        'gpu': max(gpu_count(stage.profile), gpu_count(observed_profile))}
+                            profile.requests['memory_bytes'], effective['memory_bytes']),
+                        'gpu': max(gpu_count(profile), gpu_count(observed_profile))}
             # Even CONFIRMED observations stay charged until the original
             # retirement path removes this lease and records physical exit.
-            live.append((stage.stage_id, lease.host_id, capacity))
+            live.append((self._allocation_stages(key), lease.host_id, capacity))
         return live
 
     def _place_demands(self, pending, *, hosts=None, include_live=False, work_inputs=None,
-                       requested_hosts=None, provider=None):
+                       requested_hosts=None, provider=None, compositions=None):
         pending = tuple(pending)
+        compositions = {} if compositions is None else compositions
+        members = {operation: ((stage,) if compositions.get(operation) is None else
+                   tuple(compositions[operation]['stage_ids'])) for stage, _, operation, _ in pending}
         work_inputs = {} if work_inputs is None else work_inputs
         requested_hosts = {} if requested_hosts is None else requested_hosts
         # Prove the demand can fit an empty envelope before classifying a
         # failure caused by current occupation as retryable backpressure.
         if include_live and pending and (self.leases or self._pending_apply is not None):
             self._place_demands(pending, hosts=hosts, work_inputs=work_inputs,
-                                requested_hosts=requested_hosts, provider=provider)
+                                requested_hosts=requested_hosts, provider=provider, compositions=compositions)
         live = self._live_demands() if include_live else []
         if include_live and self._pending_apply is not None:
             work, lease, *_ = self._pending_apply
-            profile = self._stages[work.stage_id].profile
-            live.append((work.stage_id, lease.host_id, {
+            profile = self._allocation_profile(lease.allocation_id)
+            live.append((self._allocation_stages(lease.allocation_id), lease.host_id, {
                 'cpu_millis': profile.requests['cpu_millis'],
                 'memory_bytes': max(work.resident_bytes, profile.requests['memory_bytes']),
                 'gpu': gpu_count(profile)}))
@@ -429,13 +466,14 @@ class DataflowScheduler:
                    min(self._worker_limit, budget.get('max_workers', self._worker_limit)))
         if count > workers:
             reject('resident group exceeds active worker budget')
-        for stage_id in {sid for sid, _, _, _ in pending}:
-            if stage_id in self._stages and (sum(sid == stage_id for sid, _, _, _ in pending)
-                    + sum(sid == stage_id for sid, _, _ in live)) > self._stages[stage_id].replica_max:
+        for stage_id in {sid for group in members.values() for sid in group}:
+            if stage_id in self._stages and (sum(stage_id in group for group in members.values())
+                    + sum(stage_id in group for group, _, _ in live)) > self._stages[stage_id].replica_max:
                 reject('Resident group exceeds sealed stage replica range')
         resident = sum(max(amount, profile.requests['memory_bytes']) for _, profile, _, amount in pending)
         resident += sum(capacity['memory_bytes'] for _, _, capacity in live)
-        stages = {stage_id for stage_id, _, _, _ in pending} | {stage_id for stage_id, _, _ in live}
+        stages = {stage for group in members.values() for stage in group}
+        stages.update(stage for group, _, _ in live for stage in group)
         if not self._fits_resident(resident, stages):
             reject('resident group exceeds admitted memory budget')
         requested = {
@@ -458,7 +496,9 @@ class DataflowScheduler:
                     raise DataflowError('RESOURCE_INFEASIBLE', 'Observed allocation exceeds verified host capacity')
         assigned, groups = {}, {}
         for demand in pending:
-            affinity = self._transport_groups.get(demand[0], frozenset((demand[0],)))
+            affinity = frozenset(stage for member in members[demand[2]]
+                for stage in self._transport_groups.get(member, ())
+                if len(self._transport_groups.get(member, ())) > 1)
             key = ('group', tuple(sorted(affinity))) if len(affinity) > 1 else ('work', demand[2])
             groups.setdefault(key, []).append(demand)
         for group, demands in sorted(groups.items(), key=lambda pair: (
@@ -469,7 +509,7 @@ class DataflowScheduler:
             need['memory_bytes'] = sum(max(item[3], item[1].requests['memory_bytes']) for item in demands)
             need['gpu'] = sum(gpu_count(item[1]) for item in demands)
             affinity = group[1] if group[0] == 'group' else ()
-            pinned = {host for stage, host, _ in live if stage in affinity}
+            pinned = {host for stages, host, _ in live if set(stages).intersection(affinity)}
             feasible = [host for host, capacity in remaining.items()
                         if (not pinned or pinned == {host})
                         and all(requested_hosts.get(operation, host) == host
@@ -477,7 +517,8 @@ class DataflowScheduler:
                         and all(need[key] <= capacity.get(key, 0) for key in need)
                         and all(self._host_allowed(stage, profile, descriptors[host],
                                                   input_refs=work_inputs.get(operation, ()), provider=provider)
-                            for stage, profile, operation, _ in demands)]
+                            and self._transport_host_allowed(stage, host)
+                            for _, profile, operation, _ in demands for stage in members[operation])]
             if not feasible:
                 reject('No verified host satisfies worker capacity and sealed transport placement')
             upstream, nearby = self._producer_hosts({stage for stage, _, _, _ in demands})
@@ -498,10 +539,16 @@ class DataflowScheduler:
     def _feasible(self, work: ReadyWork) -> bool:
         if work.stage_id in self._draining_stages:
             return False
-        if (self._execution_shares is not None and not self._execution_shares.can_reserve_progress(
-                self._action_id, self._execution_cohorts((work.stage_id,)))):
-            return False
-        if self._reusable_lease(work) is not None:
+        lease = self._reusable_lease(work)
+        if self._execution_shares is not None:
+            if lease is not None:
+                stages = self._allocation_stages(lease.allocation_id)
+            else:
+                composition = self._preferred_composition(work.stage_id, input_refs=work.input_refs)
+                stages = (work.stage_id,) if composition is None else composition['stage_ids']
+            if not self._execution_shares.can_reserve_progress(self._action_id, self._execution_cohorts(stages)):
+                return False
+        if lease is not None:
             return True
         return self._can_allocate(work)
 
@@ -521,10 +568,11 @@ class DataflowScheduler:
         # not just the share table's observed callers.
         active = {work.stage_id for work, _, _ in self._work_assignments.values()}
         active.update(work.stage_id for work in self._ready)
-        active.update(lease.stage_id for allocation, lease in self.leases.items()
-                      if allocation not in self._released_works and allocation not in self._retirements)
+        active.update(stage for allocation in self.leases
+                      if allocation not in self._released_works and allocation not in self._retirements
+                      for stage in self._allocation_stages(allocation))
         if self._pending_apply is not None:
-            active.add(self._pending_apply[0].stage_id)
+            active.update(self._allocation_stages(self._pending_apply[1].allocation_id))
         held = set(self._execution_cohorts(active))
         for cohort in self._execution_cohorts(self._stages):
             if cohort not in held:
@@ -541,13 +589,21 @@ class DataflowScheduler:
             return self._pending_apply[0] == work
         if work.operation_id in self._allocation_by_operation:
             return True  # This pending allocation already holds its reservation.
-        active = {self._lease_stage[allocation] for allocation in self._resident_by_allocation}
-        active.add(work.stage_id)
-        stage = self._stages[work.stage_id]
         workers = min(self._worker_limit, self._scope_budget().get('max_workers', self._worker_limit))
-        return (len(self._resident_by_allocation) < workers
-                and sum(sid == work.stage_id for sid in self._lease_stage.values()) < stage.replica_max
-                and self._fits_resident(self._resident_used + work.resident_bytes, active))
+        if len(self._resident_by_allocation) >= workers:
+            return False
+        for composition in self._composition_candidates(work.stage_id, input_refs=work.input_refs):
+            profile = self._composition_profile(composition, work.stage_id)
+            if composition is not None and work.resident_bytes > profile.requests['memory_bytes']:
+                continue
+            resident = max(work.resident_bytes, profile.requests['memory_bytes'])
+            members = (work.stage_id,) if composition is None else composition['stage_ids']
+            active = self._active_composition_stages() | set(members)
+            if (all(sum(stage in self._allocation_stages(key) for key in self.leases)
+                    < self._stages[stage].replica_max for stage in members)
+                    and self._fits_resident(self._resident_used + resident, active)):
+                return True
+        return False
 
     def _reusable_lease(self, work, *, host_id=None, excluded=()):
         if work.work is None:
@@ -572,7 +628,7 @@ class DataflowScheduler:
             if not self._transport_host_allowed(work.stage_id, lease.host_id):
                 continue
             if (allocation in excluded or allocation in self._work_assignments or allocation in self._retirements
-                    or lease.stage_id != work.stage_id or work.partition_id not in lease.partition_ids
+                    or not self._lease_serves(lease, work)
                     or host_id is not None and lease.host_id != host_id or lease.expires_at_ms <= _now_ms()
                     or work.resident_bytes > self._resident_by_allocation[allocation]):
                 continue
@@ -584,12 +640,14 @@ class DataflowScheduler:
 
     def admit_publication(self):
         if self._publication_reservation is not None:
-            active = {self._lease_stage[allocation] for allocation in self._resident_by_allocation}
+            active = self._active_composition_stages()
             resident = self._resident_used
             if self._pending_apply is not None:
                 pending_work = self._pending_apply[0]
-                active.add(pending_work.stage_id)
-                resident += pending_work.resident_bytes
+                pending_lease = self._pending_apply[1]
+                active.update(self._allocation_stages(pending_lease.allocation_id))
+                resident += max(pending_work.resident_bytes,
+                    self._allocation_profile(pending_lease.allocation_id).requests['memory_bytes'])
             self._publication_reservation.admit(active, resident, self._resident_budget, publishing=True)
 
     def _scope_budget(self):
@@ -682,9 +740,15 @@ class DataflowScheduler:
             workers = min(self._worker_limit, self._scope_budget().get('max_workers', self._worker_limit))
             if len(self.leases) + int(own_new) + 1 > workers:
                 return False
-            resident = self._resident_used + (ready.resident_bytes if own_new else 0)
-            if not self._fits_resident(resident + max(required_stage.resident_bytes,
-                    required_stage.profile.requests['memory_bytes']), set(self._lease_stage.values()) | {work.stage_id, required_stage.stage_id}):
+            own_composition, _, own_resident = self._composition_demand(ready)
+            head_composition = self._preferred_composition(required_stage.stage_id)
+            head_resident = max(required_stage.resident_bytes,
+                self._composition_profile(head_composition, required_stage.stage_id).requests['memory_bytes'])
+            active = self._active_composition_stages()
+            active.update((work.stage_id,) if own_composition is None else own_composition['stage_ids'])
+            active.update((required_stage.stage_id,) if head_composition is None else head_composition['stage_ids'])
+            resident = self._resident_used + (own_resident if own_new else 0)
+            if not self._fits_resident(resident + head_resident, active):
                 return False
         return True
 
@@ -755,7 +819,7 @@ class DataflowScheduler:
             runtime_protocol_version=RESOURCE_PROTOCOL_VERSION)
 
     def _grant(self, allocation_id: str, boot_id: str, stage, partitions,
-               run_id: str, attempt: int, fence: str) -> ArtifactRef:
+               run_id: str, attempt: int, fence: str, *, composition=None) -> ArtifactRef:
         from ..contracts.dataflow_codec import artifact_reference_fields
         if self._sealed is None:
             raise DataflowError('INVALID_CONTRACT', 'Worker grant requires its original sealed program root')
@@ -767,9 +831,11 @@ class DataflowScheduler:
             "partition_ids": list(partitions), "action_id": self._action_id,
             "plan_id": self._physical.plan_id, "plan_revision": self._physical.plan_revision,
             "physical_ref": artifact_reference_fields(self._sealed.physical_ref),
-            "resource_profile": stage.profile.to_dict(),
+            "resource_profile": self._composition_profile(composition, stage.stage_id).to_dict(),
             "expires_at_ms": expires_at_ms,
         }
+        if composition is not None:
+            document_value['composition_id'] = composition['composition_id']
         raw = _grant_bytes(document_value)
         if len(raw) > self._bounds.max_control_bytes:
             raise DataflowError('BUDGET_EXCEEDED', 'Worker grant exceeds its sealed control budget')
@@ -837,7 +903,7 @@ class DataflowScheduler:
             ResourceProfile(requests=effective)
         except ResourceError as error:
             raise DataflowError('INVALID_CONTRACT', 'Original allocation has invalid effective resources') from error
-        required = self._stages[lease.stage_id].profile.requests
+        required = self._allocation_profile(lease.allocation_id).requests
         if any(effective.get(key, 0) < value for key, value in required.items()
                if type(value) is int):
             return False
@@ -853,6 +919,8 @@ class DataflowScheduler:
             actual = effective.get('custom', {}).get(key)
             if actual is None or actual['unit'] != value['unit'] or actual['amount'] < value['amount']:
                 return False
+        if work_authority and not self._composition_binding_matches(lease, observation):
+            return False
         verify = getattr(self._resources.provider, 'verifies_running_observation', None)
         return (callable(verify) and verify(self.scope_id, lease.allocation_id, lease.boot_id, observation,
                                             work_authority=work_authority) is True)
@@ -880,9 +948,10 @@ class DataflowScheduler:
         self._allocation_by_operation[work.operation_id] = (work, allocation_id)
         self.leases[allocation_id] = lease
         self._lease_stage[allocation_id] = work.stage_id
-        self._resident_used += work.resident_bytes
-        self._resident_by_allocation[allocation_id] = work.resident_bytes
-        self._cumulative_cost += work.resident_bytes
+        resident = max(work.resident_bytes, self._allocation_profile(allocation_id).requests['memory_bytes'])
+        self._resident_used += resident
+        self._resident_by_allocation[allocation_id] = resident
+        self._cumulative_cost += resident
         self._pending_apply = None
 
     def place(self, work: ReadyWork, *, prepare=None, host_id: str | None = None, deadline_ms: int,
@@ -893,6 +962,7 @@ class DataflowScheduler:
         The desired plan includes existing live workers. Failed/pending physical
         allocations remain visible to close(), even if activation never ran.
         """
+        self._require_composition()
         if self._closed or self._closing:
             raise DataflowError("CANCELLED", "scheduler is closed")
         if self._sealed is None:
@@ -912,10 +982,6 @@ class DataflowScheduler:
             raise DataflowError('INVALID_CONTRACT', 'Work understates its sealed instance requirement')
         if host_id is not None and not self._transport_host_allowed(work.stage_id, host_id):
             raise DataflowError('RESOURCE_INFEASIBLE', 'Worker placement violates its sealed transport group')
-        if host_id is not None:
-            host = next((host for host in self._hosts if host.host_id == host_id), None)
-            if host is None or not self._host_allowed(stage.stage_id, stage.profile, host, input_refs=work.input_refs):
-                raise DataflowError('RESOURCE_INFEASIBLE', 'No verified host satisfies the sealed worker requirements')
         run_id, attempt, fence = self._owner_binding()
         placement = self._allocation_by_operation.get(work.operation_id)
         allocation_id = None
@@ -930,7 +996,7 @@ class DataflowScheduler:
             if reused is not None:
                 if time.monotonic() >= deadline:
                     raise DataflowError('CAPACITY_PENDING', 'Worker reuse exhausted its deadline', retryable=True)
-                self._reserve_execution_progress((work.stage_id,))
+                self._reserve_execution_progress(self._allocation_stages(reused.allocation_id))
                 return reused
         if allocation_id is None and self._pending_retirement is not None:
             raise DataflowError('CAPACITY_PENDING', 'Original worker retirement remains unconfirmed',
@@ -949,42 +1015,48 @@ class DataflowScheduler:
             if time.monotonic() >= deadline:
                 raise DataflowError('CAPACITY_PENDING', 'Pending placement exhausted its deadline', retryable=True,
                                     context={'allocation_id': allocation_id})
-            self._reserve_execution_progress((work.stage_id,))
+            self._reserve_execution_progress(self._allocation_stages(lease.allocation_id))
             self._apply_launch()
         if allocation_id is None:
-            if len(self.leases) >= self._lease_limit or not self._can_allocate(work):
+            if len(self.leases) >= self._lease_limit:
                 raise DataflowError("CAPACITY_PENDING", "worker/resident admission pending", retryable=True)
             if prepare is None:
                 raise DataflowError("INVALID_CONTRACT", "placement requires a staged worker launch")
             # A driver-selected host is a placement constraint, not an
             # exemption from the current per-host and whole-run envelope.
-            host_id = self._place_demands(((stage.stage_id, stage.profile, work.operation_id,
-                                           work.resident_bytes),), include_live=True,
-                work_inputs={work.operation_id: work.input_refs},
-                requested_hosts={} if host_id is None else {work.operation_id: host_id})[work.operation_id]
+            composition, profile, resident, host_id = self._place_composition(work, host_id=host_id)
             if time.monotonic() >= deadline:
                 raise DataflowError('CAPACITY_PENDING', 'Worker placement exhausted its deadline', retryable=True)
             allocation_id, boot_id = uuid.uuid4().hex, uuid.uuid4().hex
-            request = WorkerRequest(uuid.uuid4().hex, allocation_id, stage.profile,
+            request = WorkerRequest(uuid.uuid4().hex, allocation_id, profile,
                 self._launch_spec(stage, host_id), provision_deadline_ms=max(1, int((deadline - time.monotonic()) * 1000)),
                 placement=self._placements.get(work.stage_id), reservation_group=work.stage_id)
             plan = ResourcePlan(self.scope_id, (*self._requests.values(), request), tuple(self._retirements.values()))
             context = self._context(uuid.uuid4().hex)
-            grant_ref = self._grant(allocation_id, boot_id, stage, stage.partitions, run_id, attempt, fence)
-            lease = WorkerLease(allocation_id, boot_id, work.stage_id, stage.partitions,
+            stage_ids = (stage.stage_id,) if composition is None else tuple(composition['stage_ids'])
+            partitions = tuple(dict.fromkeys(part for sid in stage_ids for part in self._stages[sid].partitions))
+            grant_ref = self._grant(allocation_id, boot_id, stage, partitions, run_id, attempt, fence,
+                                    composition=composition)
+            if composition is not None:
+                self._composition_by_allocation[allocation_id] = composition
+            lease = WorkerLease(allocation_id, boot_id, work.stage_id, partitions,
                                 host_id or self._policy.provider, allocation_id, grant_ref,
                                 json.loads(self.grants[allocation_id])['expires_at_ms'])
             try:
                 remaining_ms = int((deadline - time.monotonic()) * 1000)
                 if remaining_ms <= 0:
                     raise DataflowError('CAPACITY_PENDING', 'Worker preparation exhausted its deadline', retryable=True)
-                self._reserve_execution_progress((work.stage_id,))
+                self._reserve_execution_progress(stage_ids)
                 prepared = prepare(lease, stage, deadline_ms=remaining_ms)
-                if not isinstance(prepared, WorkerLease) or replace(prepared, grant_ref=grant_ref) != lease:
+                if (not isinstance(prepared, WorkerLease) or replace(prepared, grant_ref=grant_ref) != lease
+                        or (prepared.grant_ref.digest, prepared.grant_ref.size_bytes, prepared.grant_ref.store_id) !=
+                           (grant_ref.digest, grant_ref.size_bytes, grant_ref.store_id)):
                     raise DataflowError("INVALID_CONTRACT", "launch preparation changed allocation identity")
+                self.grant_refs[allocation_id] = prepared.grant_ref
             except BaseException:
                 self.grants.pop(allocation_id, None)
                 self.grant_refs.pop(allocation_id, None)
+                self._composition_by_allocation.pop(allocation_id, None)
                 self._release_inactive_execution_progress()
                 raise
             self._pending_apply = (work, prepared, context, plan)
@@ -999,7 +1071,7 @@ class DataflowScheduler:
         if time.monotonic() >= deadline:
             raise DataflowError('CAPACITY_PENDING', 'Worker placement exhausted its deadline', retryable=True,
                                 context={'allocation_id': allocation_id})
-        self._reserve_execution_progress((work.stage_id,))
+        self._reserve_execution_progress(self._allocation_stages(allocation_id))
         self._resources.reconcile_once(fence, deadline, 16)
         observed = self._observation(allocation_id, deadline=deadline)
         phase = observed["phase"] if observed else "absent"
@@ -1017,6 +1089,7 @@ class DataflowScheduler:
         if not self._matches_running_worker(lease, observed, work_authority=False):
             raise DataflowError('CAPACITY_PENDING', 'Provider has no fresh original physical worker evidence',
                                 retryable=True, context={'allocation_id': allocation_id})
+        self._retain_observed_capacity(lease, observed)
         if self._hosts:
             # Normalization can round the provider's actual occupation upward.
             # Recheck the whole live group before handing its lease to 03.
@@ -1030,12 +1103,12 @@ class DataflowScheduler:
 
     def assign_work(self, lease: WorkerLease, work, *, restore_ref=None, chunk_frontiers=None) -> int:
         """Reserve the logical slot on a lease that already passed physical admission."""
+        self._require_composition()
         run_id, attempt, fence = self._owner_binding()
         current = self.leases.get(lease.allocation_id)
         if (self._closed or self._closing or current is None or replace(current, expires_at_ms=lease.expires_at_ms) != lease
                 or current.expires_at_ms <= _now_ms() or lease.allocation_id in self._retirements
-                or type(work) is not PartitionWork or work.stage_id != lease.stage_id
-                or work.partition_id not in lease.partition_ids
+                or type(work) is not PartitionWork or not self._lease_serves(lease, work)
                 or restore_ref is not None and type(restore_ref) is not ArtifactRef):
             raise DataflowError('FENCED', 'Work is outside its physically admitted lease')
         inputs = work.input_refs + ((restore_ref,) if restore_ref is not None else ())
@@ -1413,7 +1486,8 @@ class DataflowScheduler:
             # Non-migratable state: never preempt a model whose work is unfinished.
             raise DataflowError("DEADLINE_EXCEEDED", "stage has unfinished work: " + stage_id,
                                 context={"stage_id": stage_id, "pending": len(pending)})
-        while self._pending_apply is not None and self._pending_apply[0].stage_id == stage_id:
+        while (self._pending_apply is not None
+               and stage_id in self._allocation_stages(self._pending_apply[1].allocation_id)):
             work, lease, context, _ = self._pending_apply
             _, attempt, fence = self._owner_binding()
             if (context.controller_epoch, context.authority_token) != (attempt, fence):
@@ -1427,7 +1501,7 @@ class DataflowScheduler:
                 if error.code != 'CAPACITY_PENDING':
                     raise
                 time.sleep(min(.01, max(0, deadline - time.monotonic())))
-        leases = [alloc for alloc, sid in self._lease_stage.items() if sid == stage_id]
+        leases = [alloc for alloc in self._lease_stage if stage_id in self._allocation_stages(alloc)]
         for allocation_id in leases:
             while allocation_id in self.leases:
                 remaining_ms = int((deadline - time.monotonic()) * 1000)
@@ -1459,4 +1533,6 @@ class DataflowScheduler:
         self._released_work_specs.pop(allocation, None)
         self.grants.pop(allocation, None)
         self.grant_refs.pop(allocation, None)
+        self._physical_bindings.pop(allocation, None)
+        self._composition_by_allocation.pop(allocation, None)
         self._release_inactive_execution_progress()

@@ -87,9 +87,9 @@ def test_unrestricted_same_stage_replicas_can_still_use_different_hosts():
 def test_reuse_and_direct_assignment_preserve_original_group_host():
     physical, hosts = topology('same_host_shared')
     scheduler = DataflowScheduler(physical, action_id='fixture', resources=ResourceObservations(), hosts=hosts)
-    scheduler.leases['original'] = SimpleNamespace(stage_id='stage-0', host_id='first')
+    scheduler.leases['original'] = SimpleNamespace(allocation_id='original', stage_id='stage-0', host_id='first')
     assert scheduler._transport_host_allowed('stage-1', 'first')
     assert not scheduler._transport_host_allowed('stage-1', 'second')
     scheduler.leases.clear()
-    scheduler._pending_apply = (SimpleNamespace(stage_id='stage-0'), SimpleNamespace(host_id='first'))
+    scheduler._pending_apply = (SimpleNamespace(stage_id='stage-0'), SimpleNamespace(allocation_id='pending', stage_id='stage-0', host_id='first'))
     assert not scheduler._transport_host_allowed('stage-1', 'second')

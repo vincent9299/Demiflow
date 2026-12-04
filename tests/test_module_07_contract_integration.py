@@ -31,6 +31,7 @@ def test_real_driver_terminal_stop_preserves_real_scheduler_owners(model_stop_fa
     execution = object.__new__(DataflowExecution)
     execution._terminal = NS(publication_progress=lambda: None)
     execution._stopping, execution._state = False, 'running'
+    execution._chunk_domains = {}  # This component has no chunk-prefix owner.
     execution._action = NS(action_id='action', context=NS(limits={'cancel_grace_s': 2}))
     execution._start_checkpoint_deadline = lambda: None
     execution._current_work_endpoints = lambda: {}
