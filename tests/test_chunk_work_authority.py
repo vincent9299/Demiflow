@@ -15,23 +15,28 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.hosts.endpoints import _EndpointBase
 from demiflow.execution.scheduler.placement import DataflowScheduler
-from demiflow.planning.dataflow_chunks import _compile_chunk_candidate
-from test_checkpoint_work_window import prepared
+from test_runtime_v3_real_seams import prepared
 from test_chunk_physical_candidate import LIMITS
 from test_runtime_v3_e import ResourceObservations
+from test_module_07_physical_compositions import ObservedResources, actual_binding
 
 
 @contextmanager
 def actual_memory_plan(tmp_path, monkeypatch):
-    from demiflow.execution.action_driver import dataflow
-    original = dataflow.compile_physical_dataflow
-    def choose(*args, **kwargs):
-        whole = original(*args, **kwargs)
-        return _compile_chunk_candidate(args[0], whole, hosts=kwargs['hosts'], source_domains=kwargs['source_domains'])
-    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', choose)
-    with prepared(tmp_path, data.range(8).select_columns(['id']), limits=LIMITS,
-                  options={'max_active_workers': 3, 'default_partitions': 1}) as ex:
+    from demiflow.planning import dataflow_chunks
+    # Select the actual chunk candidate inside the original compiler search.
+    # Its completion/control and composition proofs must still be sealed by
+    # the public compiler; never replace an already sealed physical plan.
+    def prefer_chunk(graph, whole, candidate):
+        return candidate is not whole and bool(candidate.chunk_policies)
+    monkeypatch.setattr(dataflow_chunks, 'prefer_chunk_candidate', prefer_chunk)
+    with prepared(tmp_path, data.range(8).select_columns(['id']), kind='take_all',
+                  arguments={'max_rows': 100, 'max_bytes': 1048576}, limits={'checkpoint_rows': 2, 'max_scratch_bytes': 64 * 1024**2,
+                      'max_state_bytes': 1024**2, 'max_control_bytes': 1024**2,
+                      'max_row_bytes': 4096, 'max_batch_bytes': 4096, **LIMITS},
+                  options={'fusion': False, 'max_active_workers': 3, 'default_partitions': 1}) as (ex, _):
         p = ex._physical
+        assert p.control_layout is not None and p.physical_compositions
         cp, = p.chunk_policies.values()
         assert cp.handoff_mode == 'memory_incremental'
         stage = next(s for s in p.stages if not set(s.occurrences).intersection((*ex._graph.sources, *ex._graph.terminals)))
@@ -114,13 +119,17 @@ def test_current_memory_journal_checks_real_binding_exit_digest_and_remaining_pi
 def test_scheduler_and_endpoint_keep_physical_owner_after_chunk_logical_release(tmp_path, monkeypatch):
     with actual_memory_plan(tmp_path, monkeypatch) as (ex, cp, stage, work):
         p = ex._physical
-        resources = ResourceObservations()
+        resources = ObservedResources()
+        resources.state.runtime_revision = lambda: ex.services.hosts[0].runtime_revision
         scheduler = DataflowScheduler(p, resources=resources, action_id=ex._action.action_id, sealed=ex._sealed,
                                       hosts=ex.services.hosts)
         ready = ReadyWork(work=work, resident_bytes=stage.resident_bytes)
         scheduler.enqueue(ready)
         # Admission still uses the original provider observation and grant.
         lease = scheduler.place(ready, prepare=resources.prepare, deadline_ms=1000)
+        binding = actual_binding(scheduler, resources, lease)
+        binding['action_id'] = ex._action.action_id
+        scheduler.confirm_physical_binding(lease, binding, deadline_ms=1000)
         frontier = ChunkFrontier('demiflow.chunk_frontier.v1', cp.domain_id, 0, 0,
             (work.chunk.start_cursor,), (work,), {}, False, (), 0, (0, 0), {})
         epoch = scheduler.assign_work(lease, work, chunk_frontiers={cp.domain_id: frontier})
@@ -136,7 +145,7 @@ def test_scheduler_and_endpoint_keep_physical_owner_after_chunk_logical_release(
         endpoint._work_binding, endpoint._work_dispatch = (work.work_id, epoch), (work, epoch, None)
         endpoint._last_released_work, endpoint._work_started = None, True
         endpoint._assignment = NS(action_id=ex._action.action_id, plan_revision=p.plan_revision,
-            stages=(stage,), source_splits=(), chunk_policies=p.chunk_policies)
+            stages=(stage,), source_splits=(), chunk_policies=p.chunk_policies, bounds=ex._bounds)
         with pytest.raises(DataflowError):
             endpoint.release_work(work.work_id, assignment_epoch=epoch, completion_ref=work.chunk.input_ref)
         endpoint.release_work(work.work_id, assignment_epoch=epoch, completion_ref=digest)
@@ -159,7 +168,9 @@ def test_same_sealed_work_rejects_source_execution_and_changed_identity(tmp_path
 
 def test_scheduler_uses_confirmed_head_not_minimum_ready_position(tmp_path, monkeypatch):
     with actual_memory_plan(tmp_path, monkeypatch) as (ex, cp, stage, head):
-        scheduler = DataflowScheduler(ex._physical, resources=ResourceObservations(),
+        resources = ResourceObservations()
+        resources.state.runtime_revision = lambda: ex.services.hosts[0].runtime_revision
+        scheduler = DataflowScheduler(ex._physical, resources=resources,
             action_id=ex._action.action_id, hosts=ex.services.hosts)
         chunk = replace(head.chunk, chunk_ordinal=1, start_cursor=head.chunk.end_cursor,
             end_cursor=replace(head.chunk.end_cursor, offset={'next': 2}, next_sequence=2))

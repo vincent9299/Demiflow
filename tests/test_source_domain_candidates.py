@@ -1,27 +1,22 @@
 """Source access constrains every fresh candidate before final placement."""
 from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 
 from demiflow import data
-from demiflow.execution.contracts.dataflow import SourceSnapshot
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.scheduler.placement import DataflowScheduler
 from demiflow.planning.dataflow_compile import lower_action
-from demiflow.planning.dataflow_place import compile_physical_dataflow
+from test_module_07_candidate_boundaries import candidate_plan, place_candidate_groups
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
+from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits
 from test_runtime_v3_codec_profile_groups import request
 from test_runtime_v3_p import _constants, _host as original_host
-from test_runtime_v3_e import ResourceObservations
 
-
-def _driver_splits(snapshots):
+def _driver_splits(snapshots, bounds):
     """One split per source, as the driver always plans (empty sources included)."""
-    from demiflow.execution.sources.snapshots import _split
-    return tuple(_split(snapshot.source_id, {'partition': 0, 'start': 0, 'end': 0}, {'index': 0},
-                        estimated_bytes=None, required_domain='local') for snapshot in snapshots)
+    return tuple(split for snapshot in snapshots for split in plan_source_splits(
+        snapshot, None, target_partitions=1, bounds=bounds, required_domain='local'))
 
 
 def _host(name='host', *, memory=4096 * 2**20):
@@ -32,24 +27,21 @@ def _host(name='host', *, memory=4096 * 2**20):
 def capture(dataset, *, fusion=True):
     policy, bounds = resolve_runtime_policy({'max_active_workers': 1, 'fusion': fusion},
         {'memory_bytes': 2**20, 'max_row_bytes': 8192, 'max_batch_bytes': 24576}, provider='local')
-    graph = lower_action(request(dataset), bounds=bounds, inputs=CompileInputs()).graph
-    snapshots = tuple(SourceSnapshot(occ, 'range', {'independent_completion': True}, True, 'seek', None)
-                      for occ in graph.sources)
+    declaration = request(dataset)
+    compiled = lower_action(declaration, bounds=bounds, inputs=CompileInputs())
+    graph = compiled.graph
+    snapshots = tuple(snapshot_source(member.source_spec, action=declaration, store=None,
+        bounds=bounds, source_id=member.occurrence_id, policy=policy)
+        for member in compiled.declarations if member.source_spec is not None)
     return graph, snapshots, policy, bounds
 
 
 def compile_and_place(graph, snapshots, policy, bounds, hosts, domains):
     splits = tuple(replace(split, required_domain=domains.get(split.source_id, split.required_domain))
-                   for split in _driver_splits(snapshots))
-    selected = compile_physical_dataflow(graph, snapshots, splits, policy=policy, bounds=bounds,
+                   for split in _driver_splits(snapshots, bounds))
+    selected = candidate_plan(graph, snapshots, splits, policy=policy, bounds=bounds,
         hosts=hosts, constants_ref=_constants(), source_domains=domains)
-    scheduler = DataflowScheduler(selected, action_id=graph.action_id, resources=ResourceObservations(), hosts=hosts,
-                                  source_domains=domains)
-    stages = {stage.stage_id: stage for stage in selected.stages}
-    placements = {}
-    for group in selected.residency.simultaneous_groups:
-        demands = [(key, stages[key].profile, key, stages[key].resident_bytes) for key in group]
-        placements.update(scheduler._place_demands(demands))
+    placements = place_candidate_groups(selected, hosts=hosts, domains=domains)
     return selected, placements
 
 
@@ -97,6 +89,6 @@ def test_fallback_never_discards_missing_or_malformed_source_access(bad):
     graph, snapshots, policy, bounds = capture(data.range(8).select_columns(['id']))
     domains = {graph.sources[0]: 'missing' if bad == 'missing-host' else True}
     with pytest.raises(DataflowError) as failure:
-        compile_physical_dataflow(graph, snapshots, _driver_splits(snapshots), policy=policy, bounds=bounds,
+        candidate_plan(graph, snapshots, _driver_splits(snapshots, bounds), policy=policy, bounds=bounds,
             hosts=(_host(),), constants_ref=_constants(), source_domains=domains)
     assert failure.value.code == ('RESOURCE_INFEASIBLE' if bad == 'missing-host' else 'INVALID_CONTRACT')

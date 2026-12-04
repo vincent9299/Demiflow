@@ -3,8 +3,7 @@ from dataclasses import replace
 from types import SimpleNamespace as NS
 import pytest
 from demiflow import data
-from demiflow.execution.pipeline.run_context import RunContext
-from demiflow.execution.pipeline.local_kernel import local_execution
+from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
 from demiflow.execution.scheduler.placement import DataflowScheduler
 from demiflow.execution.scheduler.residency import finite_phases, pack_finite_phases
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -63,7 +62,7 @@ def test_public_action_calls_original_fair_choice_before_physical_placement(tmp_
         return place(self, work, **kwargs)
     monkeypatch.setattr(DataflowScheduler, 'choose', observe_choice)
     monkeypatch.setattr(DataflowScheduler, 'place', observe_place)
-    with RunContext.start(tmp_path/'run'), local_execution(workers=2):
+    with RunContext.start(tmp_path/'run', execution=ExecutionConfig(workers=2)):
         result = data.from_items([{'n': x} for x in range(4)]).map(lambda row: {'n': row['n'] + 1}).take_all(
             max_rows=100, max_bytes=1 << 20)
     assert result == [{'n': x} for x in range(1, 5)]

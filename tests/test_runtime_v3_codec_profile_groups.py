@@ -11,12 +11,18 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.planning.dataflow_compile import lower_action
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 
+def _driver_splits(snapshots, bounds):
+    """Use each actual source's public finite split grammar without opening it."""
+    from demiflow.execution.sources.snapshots import plan_source_splits
+    return tuple(split for snapshot in snapshots for split in plan_source_splits(
+        snapshot, None, target_partitions=1, bounds=bounds, required_domain='local'))
 
-def _driver_splits(snapshots):
-    """One split per source, as the driver always plans (empty sources included)."""
-    from demiflow.execution.sources.snapshots import _split
-    return tuple(_split(snapshot.source_id, {'partition': 0, 'start': 0, 'end': 0}, {'index': 0},
-                        estimated_bytes=None, required_domain='local') for snapshot in snapshots)
+
+def source_facts(compiled, declaration, policy, bounds):
+    from demiflow.execution.sources.snapshots import snapshot_source
+    return tuple(snapshot_source(member.source_spec, action=declaration, store=None,
+        bounds=bounds, source_id=member.occurrence_id, policy=policy)
+        for member in compiled.declarations if member.source_spec is not None)
 
 
 def request(dataset):
@@ -24,12 +30,11 @@ def request(dataset):
         arguments={'max_rows': 128, 'max_bytes': 1 << 20}, action_id='codec-components')
 
 
-def physical(graph, policy, bounds):
-    from demiflow.execution.contracts.dataflow import SourceSnapshot
-    from demiflow.planning.dataflow_place import compile_physical_dataflow
+def physical(compiled, declaration, policy, bounds):
+    from test_module_07_candidate_boundaries import candidate_plan
     from test_runtime_v3_p import _constants, _host
-    snapshots = tuple(SourceSnapshot(occ, 'items', {}, True, 'seek', None) for occ in graph.sources)
-    return compile_physical_dataflow(graph, snapshots, _driver_splits(snapshots), policy=policy, bounds=bounds,
+    snapshots = source_facts(compiled, declaration, policy, bounds)
+    return candidate_plan(compiled.graph, snapshots, _driver_splits(snapshots, bounds), policy=policy, bounds=bounds,
                                      hosts=(_host(),), constants_ref=_constants())
 
 
@@ -38,8 +43,9 @@ def test_original_payload_bounds_and_measured_terminal_stay_within_each_admitted
     policy,bounds=resolve_runtime_policy({}, {'memory_bytes':memory*1024,
         'max_row_bytes':row*1024,'max_batch_bytes':batch*1024}, provider='local')
     action=request(data.from_items([{'value':1}]))
-    graph = lower_action(action, bounds=bounds, inputs=CompileInputs()).graph
-    selected = physical(graph, policy, bounds)
+    compiled = lower_action(action, bounds=bounds, inputs=CompileInputs())
+    graph = compiled.graph
+    selected = physical(compiled, action, policy, bounds)
     assert selected.bounds == bounds
     control=min(bounds.max_control_bytes,bounds.max_resident_bytes//8)
     assert len(selected.residency.simultaneous_groups) == groups
@@ -67,8 +73,13 @@ def test_finite_boundary_does_not_charge_all_phases_or_activate_generator():
     dataset=data.from_iter(forbidden_source).limit(2).sort('n').sort('n')
     policy,bounds=resolve_runtime_policy({}, {'memory_bytes':80*1024,'max_row_bytes':8*1024,
         'max_batch_bytes':16*1024,'max_state_bytes':128*1024}, provider='local')
-    graph=lower_action(request(dataset),bounds=bounds, inputs=CompileInputs()).graph
-    selected = physical(graph, policy, bounds)
+    declaration = request(dataset)
+    from test_module_07_candidate_boundaries import finite_port_phases
+    graph, selected = finite_port_phases(declaration, policy=policy, bounds=bounds)
+    assert graph.source is declaration.source and graph.operations == declaration.plan.operations
+    # This component boundary does not authorize the Sort algorithm to execute.
+    with pytest.raises(DataflowError, match='Sort finite windows'):
+        lower_action(declaration, bounds=bounds, inputs=CompileInputs())
     stages = {s.stage_id: s for s in selected.stages}
     assert len(selected.residency.simultaneous_groups) >= 2
     for group in selected.residency.simultaneous_groups:
@@ -92,17 +103,16 @@ def test_explicit_worker_memory_and_too_small_state_are_never_increased_or_redis
 
 
 def test_optional_codec_slack_preserves_placeable_multi_host_group():
-    from types import SimpleNamespace
-    from demiflow.execution.contracts.dataflow import SourceSnapshot
-    from demiflow.execution.scheduler.placement import DataflowScheduler
-    from demiflow.planning.dataflow_place import compile_physical_dataflow
+    from test_module_07_candidate_boundaries import place_candidate_groups
+    from test_module_07_candidate_boundaries import candidate_plan
     from test_runtime_v3_p import _host, _constants
-    from test_runtime_v3_e import ResourceObservations
 
     policy, bounds = resolve_runtime_policy({'fusion': False}, {'memory_bytes': 2**20,
         'max_row_bytes': 8192, 'max_batch_bytes': 24576}, provider='local')
-    graph = lower_action(request(data.from_items([{'n': 1}]).map(lambda row: row)), bounds=bounds, inputs=CompileInputs()).graph
-    snapshots = tuple(SourceSnapshot(occ, 'items', {}, True, 'seek', None) for occ in graph.sources)
+    declaration = request(data.from_items([{'n': 1}]).map(lambda row: row))
+    compiled = lower_action(declaration, bounds=bounds, inputs=CompileInputs())
+    graph = compiled.graph
+    snapshots = source_facts(compiled, declaration, policy, bounds)
     # Codec targets are elastic. Give a host room for two ordinary working
     # windows, not the terminal's preferred target, so this still requires
     # placement across both real hosts after terminal slack is shared.
@@ -110,12 +120,10 @@ def test_optional_codec_slack_preserves_placeable_multi_host_group():
     per_host = 2 * (bounds.max_row_bytes + bounds.max_batch_bytes) + MIN_TERMINAL_WORKSPACE
     hosts = tuple(replace(_host(name), source_domains=('local',), logical_resources={'cpu_millis': 16000,
         'memory_bytes': per_host, 'gpu': 0}) for name in ('first', 'second'))
-    selected = compile_physical_dataflow(graph, snapshots, _driver_splits(snapshots), policy=policy, bounds=bounds,
+    selected = candidate_plan(graph, snapshots, _driver_splits(snapshots, bounds), policy=policy, bounds=bounds,
                                          hosts=hosts, constants_ref=_constants())
-    scheduler = DataflowScheduler(selected, action_id=graph.action_id, resources=ResourceObservations(), hosts=hosts)
     assert len(selected.residency.simultaneous_groups) == 1
-    placed = scheduler._place_demands([(stage.stage_id, stage.profile, stage.stage_id, stage.resident_bytes)
-                                      for stage in selected.stages])
+    placed = place_candidate_groups(selected, hosts=hosts)
     assert set(placed.values()) == {'first', 'second'}
     assert max(stage.profile.requests['memory_bytes'] for stage in selected.stages) <= per_host
     assert sum(stage.profile.requests['memory_bytes'] for stage in selected.stages) > per_host
