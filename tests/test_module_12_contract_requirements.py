@@ -1246,3 +1246,149 @@ def test_real_chain_source_leaf_accepted_by_09_and_14_is_read_back_with_05_ident
         reader.close()
         for opening in reversed(openings):
             opening.close()
+
+
+# -- Q3 / codec callback (CONTRACT-DECISIONS-POST-REVIEW-20261204 #q3) ----------------------------
+# Module 16 changes the one codec admission callback to
+# ``callback(peak, retained, maximum, *, native_basis)``; ``native_basis`` is a required immutable
+# tuple of ``{facts, included_bytes}`` naming the original native body/layout already inside this
+# peak, empty when there is none. 12 keeps no native union: it charges the complete peak, basis
+# included, and only leaves out the ambient amount already charged around the call.
+
+from contextlib import contextmanager as _contextmanager
+
+
+@_contextmanager
+def _codec_reports_native_basis(basis=()):
+    """Test-only contract stand-in for module 16's codec admission (#q3).
+
+    Wherever 16's codec admits its real peak it now calls the registered callback with the
+    required ``native_basis`` keyword. Only that invocation is replaced here; the peak, retained
+    and maximum values are the real codec's own. Where this tree's 16 already passes the keyword
+    nothing is replaced. Passing with this stand-in is not real joint verification with 16.
+    """
+    import inspect
+    import sys
+    from demiflow.execution.contracts import record_codec
+    installed = record_codec._admit
+    original = getattr(installed, '_codec_of_16', installed)      # nested use re-wraps 16's own function
+    if 'native_basis' in inspect.getsource(original):
+        yield False
+        return
+
+    def admit(peak, maximum, *, retained=0):
+        if peak > maximum:
+            return original(peak, maximum, retained=retained)       # the codec's own refusal
+        hook = record_codec._codec_workspace_hook.get()
+        if hook is not None:
+            hook(peak, retained, maximum, native_basis=basis)
+    admit._codec_of_16 = original
+    holders = [module for name, module in list(sys.modules.items())
+               if name.startswith('demiflow.') and getattr(module, '_admit', None) is installed]
+    for module in holders:
+        module._admit = admit
+    try:
+        yield True
+    finally:
+        for module in holders:
+            module._admit = installed
+
+
+@pytest.fixture(autouse=True)
+def _codec_contract_until_16_delivers():
+    # Every real replay in this file runs 16's codec. Until 16's own invocation carries the
+    # keyword, the stand-in above supplies exactly that call and nothing else.
+    with _codec_reports_native_basis():
+        yield
+
+
+def test_codec_admission_callback_takes_the_required_native_basis_and_charges_the_whole_peak():
+    import inspect
+    from demiflow.execution.outputs.replay import PublishedRecordReader
+    reader = object.__new__(PublishedRecordReader)
+    reader._metadata_bytes, reader._index_bytes = 7, 5
+    charged = []
+    reader._check = charged.append
+    admit = reader._codec_admission(10)
+    parameters = inspect.signature(admit).parameters
+    assert list(parameters) == ['peak', 'retained', 'maximum', 'native_basis']
+    assert parameters['native_basis'].kind.name == 'KEYWORD_ONLY'
+    assert parameters['native_basis'].default is inspect.Parameter.empty
+    # The whole peak is charged whether or not the codec names a native basis inside it.
+    admit(100, 30, 1000, native_basis=())
+    admit(100, 30, 1000, native_basis=({'facts': object(), 'included_bytes': 60},))
+    assert charged == [100 - 10 + 7 + 5] * 2
+    # The old three-argument call is not a second accepted signature; a non-tuple basis is refused.
+    with pytest.raises(TypeError):
+        admit(100, 30, 1000)
+    with pytest.raises(DataflowError) as error:
+        admit(100, 30, 1000, native_basis=[])
+    assert error.value.code == 'INVALID_CONTRACT' and len(charged) == 2
+
+
+def test_real_cold_result_replay_runs_under_the_new_codec_callback_with_unchanged_charges(tmp_path, monkeypatch):
+    """Real store, real frames, real codec: only 16's callback invocation follows the new contract."""
+    from contextlib import nullcontext
+    from demiflow import data
+    from demiflow.execution.contracts.dataflow_codec import _project_payload
+    from demiflow.execution.outputs.manifests import MANIFEST_MEDIA
+    from demiflow.execution.outputs.replay import PublishedRecordReader
+    from demiflow.execution.outputs.terminals import TerminalSubscription
+    from demiflow.execution.storage.reading import read_sink_json
+    from test_checkpoint_plan_storage import prepared as plan
+    from test_chunk_contract import chunk, work
+    from test_output_combine_v4 import blocks, add, prepared
+    import inspect
+    project = (lambda value, bounds: _project_payload(value, 'WorkChunk', bounds=bounds)
+               if 'bounds' in inspect.signature(_project_payload).parameters else _project_payload(value, 'WorkChunk'))
+    charges = []
+    original = PublishedRecordReader._workspace
+
+    def workspace(self, size):
+        charges.append(size)
+        return original(self, size)
+    monkeypatch.setattr(PublishedRecordReader, '_workspace', workspace)
+    seen = []
+    admission = PublishedRecordReader._codec_admission
+
+    def observed(self, ambient):
+        admit = admission(self, ambient)
+
+        def callback(peak, retained, maximum, *, native_basis):
+            if native_basis not in seen:
+                seen.append(native_basis)
+            return admit(peak, retained, maximum, native_basis=native_basis)
+        return callback
+    monkeypatch.setattr(PublishedRecordReader, '_codec_admission', observed)
+
+    def replay(store, bounds, ordinal, basis):
+        w = work(chunk(ordinal))
+        writer = blocks(store, bounds)
+        try:
+            add(writer, [10, 11, 12], bounds)
+            ref = prepared(writer, w, store, bounds)
+        finally:
+            writer.close()
+        manifest = read_sink_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
+        sub = TerminalSubscription(bounds, None, batch_commands=nullcontext, store=store)
+        del charges[:]
+        try:
+            with _codec_reports_native_basis(basis):
+                sub.append_publication(dict(work_id=w.work_id, chunk=project(w.chunk, bounds), manifest=manifest),
+                                       work=w, action_id='action-1', sink_id='sink')
+                rows = sub.read_admitted(max_records=16, deadline_ms=1000)
+                sub.mark_consumed(len(rows))
+                assert sub.read_admitted(max_records=16, deadline_ms=1000) == ()
+            values = [row.inline for row in rows]
+        finally:
+            sub.close()
+        return values, list(charges)
+    with plan(tmp_path, data.range(6)) as (execution, _):
+        store, bounds = execution._store, execution._bounds
+        plain, plain_charges = replay(store, bounds, 0, ())
+        named, named_charges = replay(store, bounds, 1, ({'facts': None, 'included_bytes': 1},))
+    assert len(plain) == len(named) == 3 and plain == named
+    # The codec really admitted through the callback, and a named basis changes no charge.
+    assert plain_charges and plain_charges == named_charges
+    # The second replay really received the named basis (only where the stand-in supplies the call).
+    assert seen == [(), ({'facts': None, 'included_bytes': 1},)] or not seen

@@ -107,8 +107,22 @@ class PublishedRecordReader:
         ambient = outside + self._metadata_bytes + self._index_bytes
         # Observe every branch's actual admission, including the native outer
         # decoder; its peak can exceed the initial generic JSON estimate.
-        with codec_workspace_scope(lambda peak, retained, maximum: self._workspace(peak - ambient)):
+        with codec_workspace_scope(self._codec_admission(ambient)):
             return function(*args, retained=ambient + held + kwargs.pop('retained', 0), **kwargs)
+
+    def _codec_admission(self, ambient):
+        """The codec's one admission callback for this replay read.
+
+        The codec states which original native body or layout its peak already
+        contains. This reader keeps no native union to compose that with, so the
+        complete peak, basis included, is charged here; only the ambient amount
+        the caller already charged around this call is not counted twice.
+        """
+        def admit(peak, retained, maximum, *, native_basis):
+            if type(native_basis) is not tuple:
+                raise DataflowError('INVALID_CONTRACT', 'Codec admission requires its original native basis')
+            self._workspace(peak - ambient)
+        return admit
 
     def _read_frames(self, publication):
         from itertools import groupby
