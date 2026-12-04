@@ -53,6 +53,8 @@ def test_published_query_prevents_early_close_and_respects_original_limits(bound
     revision = first.revision
     del first
     gc.collect()
+    with pytest.raises(DataflowError,match='physical release pump'):
+        a.native_holdings(bounds=bounds)
     assert a.try_release(locator['key'])
     final = a.native_holdings(bounds=bounds)
     assert not final.holdings and final.revision > revision

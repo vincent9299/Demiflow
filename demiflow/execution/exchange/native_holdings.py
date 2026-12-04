@@ -73,6 +73,8 @@ def native_holdings(peer, *, bounds):
         for key, entry in peer._buffers.items():
             if cached('published:' + key, entry):
                 continue
+            if entry.retiring:
+                raise DataflowError('CAPACITY_PENDING', 'Native publication awaits its original physical release pump')
             if type(entry.body) is BufferBlock:
                 block = entry.body
             elif entry.format == 'buffer_views':
