@@ -31,6 +31,93 @@ _REQUEST_SENDER_ORIGIN = 'request-share-sender-origin'
 _EXECUTION_CONTROL_ORIGIN = 'execution-control-origin'
 _ITERATION_OWNER = ContextVar('demiflow_iteration_owner', default=None)
 
+# Only unresolved local recovery borrows live here, keyed by the original run.
+# The runtime lease still serializes every retry and the journal remains the
+# sole durable authority. Keeping this bounded owner reference prevents GC of
+# an unknown Ray future, its FD leases and its original control account.
+_RECOVERY_ACCOUNTS = {}
+_RECOVERY_ACCOUNTS_LOCK = threading.RLock()
+_MAX_RECOVERY_ACCOUNTS = 1024
+
+
+class _RecoveryAccount:
+    def __init__(self, journal, bounds, budget, files):
+        self.journal, self.bounds, self.budget, self.files = journal, bounds, budget, files
+
+    def control_memory(self, size):
+        return self.budget.acquire(('recovery', uuid.uuid4().hex), size)
+
+    def pending(self):
+        return any(value for lane, value in self.budget.usage().items() if lane != 'optional')
+
+
+def _recover_original_resources(journal, configuration, fence, *, preserve_jobs, deadline, run=None):
+    """Borrow one cleanup-only account after claim; retain unknown owners.
+
+    A later explicit recovery retries the same journal/provider/future under
+    its newly authenticated fence and deadline. This registry does not poll,
+    restart work, refund a hold or grant resources. Successful recovery lends
+    this same budget to the run for its later sealed business rebind.
+    """
+    from demiflow.execution.scheduler.driver_control import control_base_capacity, prepare_control_budget
+    from demiflow.execution.storage.objects import run_file_slots
+    from demiflow.execution.hosts.execution_recovery import recover_execution_resources
+    from demiflow.resources.capacity import inherited_envelope
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+
+    bounds = run._run_control_bounds if run is not None else resolve_runtime_policy(
+        {}, configuration['limits'], provider='local')[1]
+    envelope = run.resource_envelope if run is not None else inherited_envelope()
+    if envelope is not None:
+        reserved = envelope['control_reserved']
+        bounds = replace(bounds, max_resident_bytes=min(bounds.max_resident_bytes, envelope['memory_bytes']),
+            max_control_bytes=min(bounds.max_control_bytes,
+                reserved['memory_bytes'] if reserved is not None else envelope['memory_bytes']))
+    capacity = control_base_capacity(bounds, operation_bytes=0)
+    key = (os.getpid(), str(journal.directory.resolve()), configuration['run_id'])
+    with _RECOVERY_ACCOUNTS_LOCK:
+        account = _RECOVERY_ACCOUNTS.get(key)
+        if account is None:
+            if len(_RECOVERY_ACCOUNTS) >= _MAX_RECOVERY_ACCOUNTS:
+                raise DataflowError('CAPACITY_PENDING', 'Original unresolved recovery owners fill the bounded registry')
+            budget = prepare_control_budget(None, capacity_bytes=capacity, raw_window_bytes=0,
+                operation_bytes=0, completion_peak_bytes=0, control_retained_bytes=0)
+            account = _RecoveryAccount(journal, bounds, budget, run_file_slots(journal.directory, bounds=bounds))
+            _RECOVERY_ACCOUNTS[key] = account
+        elif account.bounds != bounds or account.budget.capacity_bytes != capacity:
+            raise DataflowError('CAPACITY_PENDING', 'Unretired recovery borrows require their original run envelope')
+    try:
+        if run is not None:
+            with run._lifecycle_lock:
+                if run._driver_control_budget not in (None, account.budget):
+                    raise RecoveryContractError('Recovery cannot replace the original run control account')
+                run._driver_control_budget = account.budget
+                run._recovery_account = account
+        maximum = account.budget.available()
+        if maximum <= 0:
+            raise DataflowError('CAPACITY_PENDING', 'Original recovery control lane has no available bytes')
+        original = account.journal
+        # This is a dedicated, inactive maintenance journal, never the live
+        # business service. Reuse it so 08 keeps its original probe owner.
+        original.attempt = journal.attempt
+        original._maintenance_deadline = deadline
+        def recover():
+            recover_execution_resources(original, configuration, fence, preserve_jobs=preserve_jobs,
+                deadline=deadline, file_slots=account.files.file_slots,
+                control_memory=account.control_memory, max_bytes=maximum)
+        if original is journal:
+            recover()
+        else:
+            with original.connection_scope():
+                recover()
+        if account.pending():
+            raise DataflowError('CAPACITY_PENDING', 'Original recovery consumers have not actually retired')
+    finally:
+        with _RECOVERY_ACCOUNTS_LOCK:
+            if not account.pending() and _RECOVERY_ACCOUNTS.get(key) is account:
+                del _RECOVERY_ACCOUNTS[key]
+
 
 def current_run():
     return _CURRENT.get()
@@ -145,7 +232,7 @@ def _recovery_deadline(configuration, *, deadline):
 
 
 def _claim_and_recover(journal, configuration, fence, *, recover_resources, preserve_jobs, deadline,
-                       after_claim=None):
+                       after_claim=None, recovery_run=None):
     """The original runtime lease owner alone sequences recovery participants."""
     from demiflow.errors import ExecutionConflict
     if time.monotonic() >= deadline:
@@ -156,9 +243,8 @@ def _claim_and_recover(journal, configuration, fence, *, recover_resources, pres
             raise ExecutionConflict('Original execution recovery deadline expired')
         after_claim(attempt)
     if recover_resources:
-        from demiflow.execution.hosts.execution_recovery import recover_execution_resources
-        recover_execution_resources(journal, configuration, fence,
-                                    preserve_jobs=preserve_jobs, deadline=deadline)
+        _recover_original_resources(journal, configuration, fence,
+            preserve_jobs=preserve_jobs, deadline=deadline, run=recovery_run)
     # Preserve the original publication exclusion and recursive-lease rule.
     # No artifact reconciliation can precede physical owner verification.
     from demiflow.execution.storage.lease import exclusive_here
@@ -342,6 +428,7 @@ class RunContext:
         self._quarantined_checks = {}
         self._diagnostic_owner = None
         self._driver_control_budget = None
+        self._recovery_account = None
         self._material_gc_pending = None
         self._material_gc_result = None
         self._artifact_verifier = None
@@ -685,10 +772,13 @@ class RunContext:
                                                bounds=self._run_control_bounds)
             self._request_sender_admitted = True
 
-    def bind_driver_control_budget(self, *, capacity_bytes, raw_window_bytes, operation_bytes=0):
+    def bind_driver_control_budget(self, *, capacity_bytes, raw_window_bytes, operation_bytes=0,
+                                   completion_peak_bytes=0, control_retained_bytes=0):
         """Bind the one run control account after recovery, under its owner lock.
 
         07 partitions/rebinds the original budget; this port owns its lifecycle.
+        Completion and retained-control peaks come from the original sealed
+        layout and are passed unchanged to that same account's partitioner.
         Failed rebinds preserve the same account and every outstanding hold.
         Closing forbids new bindings, but holders may still release their bytes.
         """
@@ -697,7 +787,8 @@ class RunContext:
             self.assert_execution_control_ready()
             budget = prepare_control_budget(self._driver_control_budget,
                 capacity_bytes=capacity_bytes, raw_window_bytes=raw_window_bytes,
-                operation_bytes=operation_bytes)
+                operation_bytes=operation_bytes, completion_peak_bytes=completion_peak_bytes,
+                control_retained_bytes=control_retained_bytes)
             if self._driver_control_budget is not None and budget is not self._driver_control_budget:
                 raise RecoveryContractError('Control rebind replaced its original run account')
             self._driver_control_budget = budget
@@ -1019,7 +1110,7 @@ class RunContext:
             with recovery.connection_scope():
                 self.attempt = _claim_and_recover(recovery, configuration, self.fence,
                     recover_resources=True, preserve_jobs=True, deadline=recovery_deadline,
-                    after_claim=admit_original_host)
+                    after_claim=admit_original_host, recovery_run=self)
             self._entry_host_cleanup_confirmed = True
             self.journal = RunJournal(self.directory, attempt=self.attempt)
             self._journal_connections.enter_context(self.journal.connection_scope())
@@ -1480,9 +1571,9 @@ class _ArtifactVerifier:
     def __init__(self, proofs):
         self.__proofs = proofs
 
-    def verify(self, path, size, sha256):
+    def verify(self, path, size, sha256, *, bounds=None, retained=0, deadline=None):
         """Verify the exact file version and digest using the original 14 owner."""
-        return self.__proofs.verify(path, size, sha256)
+        return self.__proofs.verify(path, size, sha256, bounds=bounds, retained=retained, deadline=deadline)
 
 
 @dataclass(frozen=True)

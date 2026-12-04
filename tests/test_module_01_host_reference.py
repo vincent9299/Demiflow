@@ -58,13 +58,15 @@ def test_run_retains_original_ray_job_until_real_drain_and_gc(tmp_path, monkeypa
 
     real_recovery = execution_recovery.recover_execution_resources
     recovered = []
-    def observe_recovery(journal, configuration, fence, *, preserve_jobs, deadline):
+    def observe_recovery(journal, configuration, fence, *, preserve_jobs, deadline,
+                         file_slots, control_memory, max_bytes):
         # Connection admission precedes original Ray recovery, while no action
         # is authorized yet. Real recovery still receives the original deadline.
         assert ray.is_initialized()
         recovered.append(ray.get_runtime_context().get_job_id())
         return real_recovery(journal, configuration, fence,
-                             preserve_jobs=preserve_jobs, deadline=deadline)
+                             preserve_jobs=preserve_jobs, deadline=deadline,
+                             file_slots=file_slots, control_memory=control_memory, max_bytes=max_bytes)
     monkeypatch.setattr(execution_recovery, 'recover_execution_resources', observe_recovery)
     try:
         with pipeline_worker_binding(original):

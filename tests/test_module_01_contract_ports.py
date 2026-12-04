@@ -225,24 +225,25 @@ def test_compilation_context_freezes_each_action_and_never_reads_foreign_context
 
 def test_control_budget_owner_preserves_existing_account_and_lifecycle(tmp_path, monkeypatch):
     from demiflow.execution.scheduler import driver_control
-    calls, account = [], object()
+    calls = []
     def prepare(existing, **options):
         calls.append((existing, options))
         if options['operation_bytes']:
             raise ValueError('original rebind failure')
         return account
-    monkeypatch.setattr(driver_control, 'prepare_control_budget', prepare, raising=False)
     run = RunContext.start(tmp_path / 'run')
     with pytest.raises(RecoveryContractError):
         run.bind_driver_control_budget(capacity_bytes=1, raw_window_bytes=0)
     with run:
+        account = run._driver_control_budget
+        monkeypatch.setattr(driver_control, 'prepare_control_budget', prepare)
         assert run.bind_driver_control_budget(capacity_bytes=10, raw_window_bytes=2) is account
         with pytest.raises(ValueError):
             run.bind_driver_control_budget(capacity_bytes=10, raw_window_bytes=2, operation_bytes=1)
         assert run.bind_driver_control_budget(capacity_bytes=10, raw_window_bytes=2) is account
     with pytest.raises(RecoveryContractError):
         run.bind_driver_control_budget(capacity_bytes=10, raw_window_bytes=2)
-    assert [value[0] for value in calls] == [None, account, account]
+    assert [value[0] for value in calls] == [account, account, account]
 
 
 def test_material_gc_merges_budget_preserves_failure_and_returns_result(tmp_path, monkeypatch):
@@ -323,7 +324,8 @@ def test_sender_ports_forward_same_run_bounds_even_when_caller_bounds_differ(tmp
     def record(journal, fence, value, *, provider_uid, bounds):
         assert value is binding and provider_uid == 'original-provider'
         seen.append(('record', bounds))
-        journal.bind_source(fence, _REQUEST_SENDER_ORIGIN, {'original': True})
+        if journal.source_binding(_REQUEST_SENDER_ORIGIN) is None:
+            journal.bind_source(fence, _REQUEST_SENDER_ORIGIN, {'original': True})
     def exited(journal, *, run_id, prior_attempt, bounds):
         assert run_id == original.ref.run_id and prior_attempt == original.attempt
         seen.append(('exit', bounds))

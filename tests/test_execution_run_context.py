@@ -268,14 +268,18 @@ def test_larger_action_budget_cannot_expand_original_run_byte_table(tmp_path):
         assert len(run.control_declarations) == 2048
 
 
+def _never_called_control_compile(row):
+    raise AssertionError('compilation must not invoke business code')
+
+
 def test_sdk_actions_with_different_graph_budgets_lower_commit_and_place_with_one_run_table(tmp_path):
     from demiflow import data
     from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
-    from demiflow.execution.contracts.dataflow import SourceSnapshot
+    from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits
     from demiflow.planning.dataflow_compile import lower_action
     from demiflow.planning.dataflow_place import compile_physical_dataflow
     from demiflow.execution.executors.dataflow_api import make_action_request
-    from test_execution_control_declarations import never_called
+    never_called = _never_called_control_compile
     from test_runtime_v3_p import _constants, _host
 
     groups = {'group-' + str(i): 2 for i in range(12)}
@@ -307,15 +311,17 @@ def test_sdk_actions_with_different_graph_budgets_lower_commit_and_place_with_on
             assert run.commit_control_bindings(compiled.control_bindings, bounds=small)
             assert len(run.control_declarations) == 9
             assert run.get_execution_shares(bounds=small) is state
-            snapshots = tuple(SourceSnapshot(occurrence, 'items', {}, True, 'seek', None)
-                              for occurrence in compiled.graph.sources)
-            splits = tuple(__import__('demiflow.execution.sources.snapshots', fromlist=['_split'])._split(
-                snapshot.source_id, {'partition': 0, 'start': 0, 'end': 0}, {'index': 0}, estimated_bytes=None,
-                required_domain='local') for snapshot in snapshots)
+            # Preserve the original range(2), including its real finite source
+            # proof; an empty synthetic items snapshot is not this SDK input.
+            snapshots = tuple(snapshot_source(one._source, action=second, store=None,
+                bounds=small, source_id=occurrence, policy=policy) for occurrence in compiled.graph.sources)
+            splits = tuple(split for snapshot in snapshots for split in plan_source_splits(
+                snapshot, one._source, target_partitions=1, bounds=small, required_domain='local'))
             physical = compile_physical_dataflow(compiled.graph, snapshots, splits, policy=policy,
-                bounds=small, hosts=(_host(),), constants_ref=_constants(), node_groups=run.execution.node_groups)
+                bounds=small, hosts=(_host(),), constants_ref=_constants(), node_groups=run.execution.node_groups,
+                execution=run.execution)
             assert physical.bounds.max_nodes == 3
-            assert physical.schema == 'demiflow.physical_dataflow.v8'
+            assert physical.schema == 'demiflow.physical_dataflow.v9'
             second.complete({'compile_only': True})
 
 
@@ -335,7 +341,8 @@ def test_failed_original_resource_recovery_cannot_create_fresh_authority(tmp_pat
     else:
         resumed = RunContext.resume(reference)
     from demiflow.execution.hosts import execution_recovery
-    def unconfirmed(journal, configuration, fence, *, preserve_jobs=False, deadline):
+    def unconfirmed(journal, configuration, fence, *, preserve_jobs=False, deadline,
+                    file_slots, control_memory, max_bytes):
         assert time.monotonic() < deadline <= time.monotonic() + configuration['limits']['cancel_grace_s']
         assert preserve_jobs and configuration['run_id'] == reference.run_id
         assert not resumed.active and not resumed._execution_control_ready
@@ -362,10 +369,12 @@ def test_recovery_rebuilds_only_memory_ids_after_actual_original_cleanup_path(tm
     resumed = RunContext.resume(reference)
     from demiflow.execution.hosts import execution_recovery
     real, observed = execution_recovery.recover_execution_resources, []
-    def recover(journal, configuration, fence, *, preserve_jobs=False, deadline):
+    def recover(journal, configuration, fence, *, preserve_jobs=False, deadline,
+                file_slots, control_memory, max_bytes):
         assert not resumed._execution_control_ready and resumed._execution_shares is None
         assert time.monotonic() < deadline <= time.monotonic() + configuration['limits']['cancel_grace_s']
-        result = real(journal, configuration, fence, preserve_jobs=preserve_jobs, deadline=deadline)
+        result = real(journal, configuration, fence, preserve_jobs=preserve_jobs, deadline=deadline,
+                      file_slots=file_slots, control_memory=control_memory, max_bytes=max_bytes)
         observed.append((configuration['run_id'], preserve_jobs))
         return result
     monkeypatch.setattr(execution_recovery, 'recover_execution_resources', recover)

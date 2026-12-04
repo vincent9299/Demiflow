@@ -81,6 +81,7 @@ def test_explicit_compile_actual_consumer_keeps_original_report(tmp_path):
     from demiflow.execution.pipeline import checked
     from demiflow.execution.pipeline.checked import _ExecutionObservations
     from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
+    from demiflow.execution.executors.dataflow_api import make_action_request
     owner = _ExecutionObservations(nodes=(), edges=(), actions=('original',), operators=(),
         source_root=tmp_path, limits={}, record=lambda *args: None,
         check_stop=lambda: None, report_digest='a' * 64)
@@ -92,8 +93,9 @@ def test_explicit_compile_actual_consumer_keeps_original_report(tmp_path):
         with RunContext.start(tmp_path / 'run') as run:
             with run.action({'kind': 'run'}, action_id='original') as action:
                 binding = action.compilation_context()
-                request = SimpleNamespace(execution=SimpleNamespace(batch_rows=2,
-                    block_size=3, partitions=4, explicit_limits=frozenset()))
+                dataset = data.range(2)
+                request = make_action_request(dataset._executor, dataset._source,
+                    dataset._plan, kind='run', arguments={})
                 value = Context().run(lambda: compile_inputs(request, report_bindings=binding.report_bindings))
                 assert value.report.source(source) == ('original', 'source', 0)
                 assert Context().run(lambda: compile_inputs(request)).report is None
@@ -108,6 +110,14 @@ def test_owner_ports_actual_driver_checker_and_self_release(tmp_path):
         with run.action({'kind': 'run'}) as action:
             driver = object.__new__(DataflowExecution)
             driver._action, driver._cleanup_registered = action, False
+            driver._bounds = run._run_control_bounds
+            # Current driver cleanup requests original material GC. Its real
+            # constructor has already established the physical store protocol.
+            from demiflow.execution.storage.objects import RunArtifactStore
+            from demiflow.execution.storage.staging import DriverArtifactPort
+            store = RunArtifactStore(root=run.directory / '.dataflow-store', store_id='original',
+                journal=DriverArtifactPort(action, bounds=driver._bounds), bounds=driver._bounds)
+            store.close()
             driver._control_physically_closed = False
             driver._control_observations_delivered = True
             driver._control_residency = None
