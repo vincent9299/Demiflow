@@ -499,6 +499,25 @@ def boundary_frontier_roots(value, *, work_id, bounds):
     return canonical_recovery_roots(tuple(ArtifactRef(**dict(r)) for r in refs if r is not None),())[0]
 
 
+def work_frontier_request_identity(*, action_id, plan_id, plan_revision, work_id,
+                                   assignment_epoch, limit=None, affected_inputs=None):
+    """One public identity for the request and its later stop authority.
+
+    Preserve existing v1 request IDs; no new wire field or authority is added.
+    A local Limit report is separate and cannot settle a frontier request.
+    """
+    from .recovery_contract import identity
+    _id(action_id); _digest(plan_id); _digest(work_id)
+    _uint(plan_revision); _uint(assignment_epoch, positive=True)
+    if affected_inputs is None:
+        _uint(limit)
+        return identity(['action-take-frontier', action_id, plan_id, work_id, assignment_epoch, limit])
+    ports = [(port['occurrence_id'], port['input_port'] or '') for port in affected_inputs]
+    if not ports or ports != sorted(set(ports)):
+        raise DataflowError('INVALID_CONTRACT', 'Downstream frontier requires its canonical nonempty port set')
+    return identity(['downstream-frontier', action_id, plan_id, plan_revision, work_id, assignment_epoch, ports])
+
+
 def request_work_frontier(*, run_id, allocation_id, boot_id, work_id, assignment_epoch, request_id, bounds):
     """Request a frozen common boundary on the original control path."""
     return decode_work_frontier_request(dict(schema='demiflow.work_frontier_request.v1',
