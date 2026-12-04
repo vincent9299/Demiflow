@@ -9,6 +9,7 @@ import hashlib
 from .dataflow_errors import DataflowError
 from .local_boundary import _fields, _digest, _uint, _freeze
 from .terminal_prefix import _copy
+from .bounded_values import copied_metadata
 
 LEGACY_SCHEMA = 'demiflow.participant_restore_index.v1'
 SCHEMA = 'demiflow.participant_restore_index.v2'
@@ -71,7 +72,7 @@ def validate_restore_index_shape(value):
 
 
 def freeze_restore_index(value, *, bounds):
-    value = _copy(value, bounds)
+    value = copied_metadata(value, bounds=bounds)
     validate_restore_index_shape(value)
     if len(value['members']) > bounds.max_pending_events:
         raise DataflowError('BUDGET_EXCEEDED', 'Restore index exceeds its original participant window')
@@ -115,7 +116,7 @@ def validate_restore_index_binding_shape(value):
 
 
 def freeze_restore_index_binding(value, *, bounds):
-    value = _copy(value, bounds)
+    value = copied_metadata(value, bounds=bounds)
     validate_restore_index_binding_shape(value)
     if (value['member_count'] > bounds.max_pending_events or value['encoded_bytes'] > bounds.max_control_bytes
             or value['load_peak_bytes'] > bounds.max_resident_bytes):

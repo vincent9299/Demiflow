@@ -1098,10 +1098,16 @@ def _source_window_completions(type_name, payload, _state=None):
 def _check_runtime_value_budget(payload, type_name, bounds):
     drained = (payload,) if type_name == 'DrainedDomainOutput' else payload.get('drained_outputs', ()) if type_name == 'RecoveryImage' else ()
     for output in drained:
-        if output.get('terminal_prefix') is not None and len(output['terminal_prefix']['ranges']) > bounds.max_pending_events:
-            raise _budget_err('Terminal prefix exceeds original work window')
+        if output.get('terminal_prefix') is not None:
+            from .terminal_prefix import freeze_terminal_prefix
+            freeze_terminal_prefix(output['terminal_prefix'],bounds=bounds)
     if type_name == 'RequestBindings':
         _check_request_declaration_budget(payload, bounds)
+    artifact = (payload if type_name=='ArtifactCommand' else payload.get('payload')
+        if type_name=='WorkerEvent' and payload.get('kind')=='artifact' else None)
+    if artifact is not None and artifact.get('kernel_scope') is not None:
+        from .kernel_spill import freeze_kernel_spill_scope
+        freeze_kernel_spill_scope(artifact['kernel_scope'],bounds=bounds)
     if type_name == 'WorkerEvent' and payload.get('schema') in ('demiflow.dataflow_event.v7', 'demiflow.dataflow_event.v8'):
         if len(payload['payload']['source_window_usage']) > bounds.max_pending_events:
             raise _budget_err('Source usage exceeds original pending-event bound')

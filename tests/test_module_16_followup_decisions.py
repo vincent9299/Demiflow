@@ -129,9 +129,12 @@ def test_retired_prefix_members_keep_true_birth_and_v4_output_roots():
         ranges.append(dict(work_id=w.work_id,split_ordinal=0,chunk_ordinal=ordinal,last_in_split=False,start=0,end=count,total_rows=2,data_ref=asdict(out)))
     consumption=dict(schema=tp.CONSUMPTION_SCHEMA_V2,action_id='action-1',plan_id='a'*64,plan_revision=0,
         cut_id='b'*64,domain_id='a'*64,sink_id='sink',terminal_id='terminal',action_kind='take',limit=5,accepted_rows=5,satisfied=True,ranges=ranges)
-    prefix=tp.qualify_terminal_prefix(consumption,prior_ack=None,confirmed_work={},member_proofs=proofs,bounds=B)
+    small=replace(B,max_resident_bytes=1<<20)
+    prefix=tp.qualify_terminal_prefix(consumption,prior_ack=None,confirmed_work={},member_proofs=proofs,bounds=small)
     assert prefix['schema']==tp.PREFIX_SCHEMA_V2
     assert len(tp.terminal_prefix_consumed_work_ids(prefix))==2
+    with pytest.raises(d.DataflowError):tp.freeze_terminal_prefix(prefix,bounds=replace(small,max_resident_bytes=1024))
+    assert tp.terminal_prefix_roots(prefix,bounds=small)==tp.terminal_prefix_roots(prefix)
     assert {r.key for r in tp.terminal_prefix_roots(prefix)}>={str(i)*64 for i in (1,2,3)}
     bad=d.thaw_json(prefix);bad['member_proofs'][ranges[0]['work_id']]['terminal_binding']['boot_id']='wrong'
     with pytest.raises(d.DataflowError):tp.freeze_terminal_prefix(bad,bounds=B)

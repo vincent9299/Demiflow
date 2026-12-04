@@ -30,7 +30,7 @@ def _copy(value, bounds=None):
     return _Projection(limits, emit=True).json(value, 1)
 
 
-def validate_terminal_prefix_shape(value):
+def validate_terminal_prefix_shape(value, *, bounds=None):
     """Validate exact JSON fields/ranges, shared by DTO and pure wire checks."""
     from .dataflow_codec import _validate_payload
     schema = value.get('schema') if type(value) is dict else None
@@ -101,7 +101,7 @@ def validate_terminal_prefix_shape(value):
         if type(proofs) is not dict or set(proofs)!=seen:
             raise DataflowError('FENCED','Terminal prefix needs original proof for every current/retired range')
         for item in value['ranges']:
-            proof=validate_terminal_member_proof(proofs[item['work_id']])
+            proof=validate_terminal_member_proof(proofs[item['work_id']],bounds=bounds)
             work,completion=proof['work']['payload'],proof['completion']['payload']
             chunk=work.get('chunk')
             if chunk is None or any(chunk[k]!=item[k] for k in ('split_ordinal','chunk_ordinal','last_in_split')) or chunk['domain_id']!=value['domain_id']:
@@ -119,7 +119,7 @@ def freeze_terminal_prefix(value, *, bounds=None):
     """Bound before copying and freeze the original fact; perform no IO."""
     from .bounded_values import copied_metadata
     value = copied_metadata(value, bounds=bounds)
-    validate_terminal_prefix_shape(value)
+    validate_terminal_prefix_shape(value,bounds=bounds)
     if bounds is not None and len(value['ranges']) > bounds.max_pending_events:
         raise DataflowError('BUDGET_EXCEEDED', 'Terminal prefix exceeds its original work window')
     return _freeze(value)
@@ -162,25 +162,25 @@ def validate_drained_terminal_prefix(prefix, *, schema, completion, cut_id, doma
         raise DataflowError('FENCED', 'Terminal prefix differs from its original drained output')
 
 
-def terminal_prefix_root_values(prefix):
+def terminal_prefix_root_values(prefix, *, bounds=None):
     """Original passive refs, also usable by pure wire validation without DTOs."""
     if prefix is None:
         return ()
     refs=[*(item['data_ref'] for item in prefix['ranges']),*prefix['confirmed_work'].values()]
     if prefix['schema']==PREFIX_SCHEMA_V2:
         from .dataflow_codec import wire_artifact_roots,artifact_reference_fields
-        from .bounded_values import limits,copied
+        from .bounded_values import limits,copied_metadata
         for member in prefix['member_proofs'].values():
             for key,kind in (('work','PartitionWork'),('completion','WorkCompletion')):
-                refs.extend(artifact_reference_fields(r) for r in wire_artifact_roots(copied(member[key]),
-                    type_name=kind,bounds=limits()))
+                refs.extend(artifact_reference_fields(r) for r in wire_artifact_roots(copied_metadata(member[key],bounds=bounds),
+                    type_name=kind,bounds=limits(bounds)))
     return tuple(refs)
 
 
-def terminal_prefix_roots(prefix):
+def terminal_prefix_roots(prefix, *, bounds=None):
     """Only current work and prior prefix roots; never retain an entire ACK chain."""
     from .dataflow import ArtifactRef
-    return tuple(ArtifactRef(**dict(ref)) for ref in terminal_prefix_root_values(prefix))
+    return tuple(ArtifactRef(**dict(ref)) for ref in terminal_prefix_root_values(prefix,bounds=bounds))
 
 
 def terminal_prefix_consumed_work_ids(prefix):
