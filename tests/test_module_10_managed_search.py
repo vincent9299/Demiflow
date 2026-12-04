@@ -134,3 +134,30 @@ def test_protocol_decoder_and_parallel_writes_share_original_business_window():
     effects.admit_protocol_read(b, b'{"event":"ready"}')
     effects.release_protocol(b)
     assert effects._protocol_holds == {}
+
+
+@pytest.mark.asyncio
+async def test_renderer_unknown_close_still_closes_original_http_sender(tmp_path):
+    import tempfile
+    class Control:
+        def __init__(self, unknown=False): self.unknown, self.calls = unknown, []
+        async def close(self, process, **kwargs):
+            self.calls.append(process)
+            if self.unknown: raise RuntimeError('renderer tree unknown')
+    sender, renderer = Worker(SimpleNamespace()), Worker(SimpleNamespace(), browser=True)
+    sender_control, renderer_control = Control(), Control(True)
+    for worker, control in ((sender,sender_control),(renderer,renderer_control)):
+        worker.process = object()
+        worker.directory = tempfile.TemporaryDirectory(dir=tmp_path)
+        worker._process_owner, worker._execution_effects = control, Effects(control)
+    sender._browser_peer = renderer
+    sender_handle, renderer_handle = sender.process, renderer.process
+    with pytest.raises(RuntimeError,match='renderer tree unknown'):
+        await sender.close()
+    assert sender_control.calls == [sender_handle] and renderer_control.calls == [renderer_handle]
+    assert sender._browser_peer is renderer and renderer.process is renderer_handle
+    assert Path(renderer.directory.name).exists()
+    renderer_control.unknown = False
+    await sender.close()
+    assert sender.process is renderer.process is None and sender._browser_peer is None
+    assert sender_control.calls == [sender_handle,sender_handle]

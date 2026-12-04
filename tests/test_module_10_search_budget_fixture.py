@@ -66,6 +66,13 @@ def engine(run, policy, *, declaration=None):
     mailbox = ControlMailbox(bounds=bounds, check_stop=run.check_stop)
     transport = Transport(store, mailbox)
     owner = WorkerJournalClient(transport=transport, lease=lease, bounds=bounds, action_id=ACTION)
+    # This budget-only fixture has no executable plan/program. Read the real
+    # grant, then bind its explicitly declared stage membership for09's current
+    # original-work check; do not disable the production composition guard.
+    from types import SimpleNamespace as NS
+    owner._grant()
+    owner._grant_assignment = NS(stages=(NS(stage_id=work.stage_id,
+        partitions=lease.partition_ids, occurrences=(NODE,)),))
     client = owner.bind_work(work, assignment_epoch=1)
     stopped = threading.Event()
     observed = []

@@ -314,7 +314,7 @@ def _remaining(requested):
 
 
 def request(method, url, *, raise_for_httperror=True, allow_redirects=True, max_redirects=None, timeout=None,
-            **arguments):
+            response_bytes=None, **arguments):
     """Admitted HTTP exchange; returns the response with ``history``.
 
     ``verify``, ``impersonate``, ``curl_options`` and ``enable_http3`` choose the HTTP client; the other
@@ -329,6 +329,10 @@ def request(method, url, *, raise_for_httperror=True, allow_redirects=True, max_
         raise RuntimeError('Network disabled during source audit')
     if arguments.pop('stream', False):
         raise ValueError('Raw object streaming belongs to Dataset.fetch')
+    if response_bytes is None:
+        response_bytes = config['max_bytes']
+    if type(response_bytes) is not int or not 0 < response_bytes <= config['max_bytes']:
+        raise ValueError('HTTP response window exceeds original declaration')
     from curl_cffi.requests.exceptions import InvalidSchema
     network = _network()
     controlled = config.get('execution_policy') is not None
@@ -357,7 +361,7 @@ def request(method, url, *, raise_for_httperror=True, allow_redirects=True, max_
             nonlocal total, hop_bytes, too_large
             total += len(chunk)
             hop_bytes += len(chunk)
-            if total > config['max_bytes']:
+            if total > response_bytes:
                 too_large = True
                 return 0
             chunks.append(chunk)

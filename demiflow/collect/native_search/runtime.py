@@ -25,8 +25,12 @@ class WorkerError(RuntimeError):
 
 
 class Worker:
-    def __init__(self, owner):
+    def __init__(self, owner, *, browser=False):
         self.owner = owner
+        self._browser_role = browser
+        self._browser_peer = self._browser_relay = None
+        self._browser_pending = None
+        self._browser_request = None
         self.process = None
         self.context = None
         self.directory = None
@@ -63,11 +67,27 @@ class Worker:
         import psutil
         proc = self.process
         failures = []
+        if self._browser_relay is not None:
+            self._browser_relay.cancel()
+            await asyncio.gather(self._browser_relay, return_exceptions=True)
+            self._browser_relay = None
+        if self._browser_peer is not None:
+            try:
+                await self._browser_peer.close()
+            except BaseException as error:
+                failures.append(error)
+            else:
+                self._browser_peer = None
+        self._browser_pending = None
+        self._browser_request = None
         if self._process_owner is not None:
             # 08 owns the real guardian/tree and retained cleanup even if spawn
             # failed before returning a command handle. Parent PID/kill/wait is
             # never an engine child-exit proof.
-            await self._process_owner.close(proc, shutdown_timeout_s=5)
+            try:
+                await self._process_owner.close(proc, shutdown_timeout_s=5)
+            except BaseException as error:
+                failures.append(error)
         elif proc is not None:
             if proc.returncode is None:
                 # Keep original Process identities across an unconfirmed close;
@@ -106,6 +126,8 @@ class Worker:
         if self._close_observation_error is not None:
             failures.append(self._close_observation_error)
         if failures:
+            if len(failures) == 1 and self._process_owner is not None:
+                raise failures[0]
             raise BaseExceptionGroup('Search worker cleanup is unconfirmed', failures)
         if self._child_requests is not None:
             await self._child_requests.closed()
@@ -166,7 +188,8 @@ class Worker:
                 await self.process.bind_work(process_control, deadline=self._deadline)
                 self._execution_effects.release_protocol(self)
                 self._process_owner, self._execution_effects = process_control, effects
-                await self._child_requests.bind(effects)
+                if self._child_requests is not None:
+                    await self._child_requests.bind(effects)
             return
         await self.close()
         config = self.owner.config
@@ -179,9 +202,12 @@ class Worker:
         # uses this checkout. Never infer a business tree or external environment.
         env['PYTHONPATH'] = str(Path(__file__).resolve().parents[3])
         self.directory = tempfile.TemporaryDirectory(prefix='demiflow-search-worker-')
-        command = (sys.executable, '-m', 'demiflow.collect.native_search.worker')
+        module = 'browser_worker' if self._browser_role else 'worker'
+        command = (sys.executable, '-m', 'demiflow.collect.native_search.' + module)
         self._ipc_limit = config.max_bytes * 16 + 1024 * 1024
         if effects is None:
+            if self._browser_role:
+                raise WorkerError('browser_requires_original_isolated_owner')
             from demiflow.resources.process_observation import held_unit
             self.process = await asyncio.create_subprocess_exec(*command,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -189,10 +215,14 @@ class Worker:
                 pass_fds=held_unit(), limit=self._ipc_limit)
         else:
             self._execution_effects, self._process_owner = effects, effects.process_control()
-            self._ipc_limit = min(self._ipc_limit, effects.protocol_limit)
+            from demiflow.execution.operator_bindings.process_lifecycle import search_ipc_limit
+            self._ipc_limit = search_ipc_limit(config, protocol_limit=effects.protocol_limit)
             try:
                 self.process = await self._process_owner.spawn_ipc(command, cwd=self.directory.name,
-                    env=env, shutdown_timeout_s=5, limit=self._ipc_limit, deadline=self._deadline)
+                    env=env, shutdown_timeout_s=5, limit=self._ipc_limit, deadline=self._deadline,
+                    **({'network_policy': 'deny_external_v1'} if self._browser_role else {}))
+                if self._browser_role:
+                    self._check_browser_binding()
             except BaseException:
                 await self.close()
                 raise
@@ -204,13 +234,20 @@ class Worker:
             self.execution_session = child_process_birth_digest(self.execution_birth)
             self.http_sequence = 0
             from demiflow.execution.operator_bindings.search_child_requests import SearchChildRequests
-            self._child_requests = SearchChildRequests(self, effects)
+            if not self._browser_role:
+                self._child_requests = SearchChildRequests(self, effects)
         self.context = context
         self.owner.metrics['worker_starts'] += 1
         try:
             async with asyncio.timeout(config.startup_timeout_s):
-                config_message = {**self.owner.worker_config(context), 'worker_directory': self.directory.name}
-                if self.execution_session is not None:
+                if self._browser_role:
+                    config_message = {key: getattr(config, key) for key in
+                        ('browser', 'timeout_s', 'max_bytes', 'max_redirects')}
+                    config_message.update(isolated_browser=True, worker_directory=self.directory.name,
+                        execution_session=self.execution_session, execution_ipc_limit=self._ipc_limit)
+                else:
+                    config_message = {**self.owner.worker_config(context), 'worker_directory': self.directory.name}
+                if self.execution_session is not None and not self._browser_role:
                     config_message.update(execution_session=self.execution_session,
                         execution_policy=self.owner.execution_control.child_policy(),
                         execution_sender=await self._child_requests.bind(effects),
@@ -224,6 +261,91 @@ class Worker:
         except BaseException:
             await self.close()
             raise
+
+    def _check_browser_binding(self):
+        from demiflow.execution.contracts.browser_network import validate_network_binding
+        effects = self._execution_effects
+        validate_network_binding(self.process.network_binding, birth=self.process.birth,
+            occurrence_id=effects.occurrence, bounds=effects.services.bounds)
+
+    async def _start_browser(self, context, message):
+        if self._browser_relay is not None or self._browser_pending is not None:
+            raise WorkerError('overlapping_browser_operation')
+        if self._browser_peer is None:
+            self._browser_peer = Worker(self.owner, browser=True)
+        peer = self._browser_peer
+        reset_cache = peer._execution_effects is not self.owner.execution_control
+        await peer.start(context)
+        peer._deadline = self._deadline
+        await peer.send(dict(op='browser_fetch', url=message['url'], reset_cache=reset_cache,
+            options={**message['options'], 'proxy': None}))
+
+        async def relay():
+            sequence = 0
+            while True:
+                value = await peer.read()
+                event = value.get('event')
+                if event == 'browser_http':
+                    if self._browser_pending is not None or value.get('sequence') != sequence + 1:
+                        raise WorkerError('overlapping_browser_http')
+                    sequence += 1
+                    self._browser_pending = sequence
+                    self._browser_request = value['request']
+                elif event == 'browser_result':
+                    if self._browser_pending is not None:
+                        raise WorkerError('browser_returned_before_sender_response')
+                else:
+                    raise WorkerError('invalid_browser_event')
+                await self.send(value)
+                if event == 'browser_result':
+                    return
+        self._browser_relay = asyncio.create_task(relay())
+
+    def _browser_admission(self, request):
+        """Keep browser cookies on their actual hop, apart from account secrets.
+
+        Only the original isolated renderer may supply this transient Cookie.
+        Regular adapters still require exactly the declared account credential.
+        The parent compares the real sender request with the original paused
+        request before injecting anything into its existing route grant.
+        """
+        if self._browser_request is None:
+            return request, None
+        from urllib.parse import urlsplit
+        original = self._browser_request
+        parsed = urlsplit(original['url'])
+        if original.get('_sent') or request.get('host') != parsed.hostname or request.get('method') != original['method']:
+            raise WorkerError('browser_sender_changed_original_hop')
+        original['_sent'] = True
+        if 'credentials' not in request:
+            return request, None  # Standalone/no policy still uses the same HTTP sender.
+        if (request['origin'] != parsed._replace(path='',query='',fragment='').geturl()
+                or request['path'] != (parsed.path or '/')):
+            raise WorkerError('browser_sender_changed_original_origin')
+        cookie = next((value for name,value in original['headers'].items() if name.lower() == 'cookie'), None)
+        credentials = request['credentials']
+        declared = self.owner.execution_control.child_policy() or {}
+        if cookie is None or 'cookie' in declared.get('credential_headers', ()):
+            return request, None
+        if credentials.get('cookie') != cookie:
+            raise WorkerError('browser_sender_changed_original_cookie')
+        return {**request, 'credentials': {name:value for name,value in credentials.items() if name != 'cookie'}}, cookie
+
+    async def _read_call(self):
+        if self._browser_relay is None:
+            return await self.read()
+        pending = asyncio.create_task(self.read())
+        try:
+            done, _ = await asyncio.wait((pending, self._browser_relay),
+                                        return_when=asyncio.FIRST_COMPLETED)
+            if self._browser_relay in done:
+                self._browser_relay.result()
+                self._browser_relay = None
+            return await pending
+        finally:
+            if not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
 
     def _check_execution_child(self, message, *, ready=False):
         if (self.process is not self.execution_process or self.process.returncode is not None
@@ -247,9 +369,17 @@ class Worker:
             async with asyncio.timeout_at(self._deadline):
                 await self.send(message)
                 while True:
-                    result = await self.read()
+                    result = await self._read_call()
                     event = result.get('event')
-                    if event == 'http_open':
+                    if event == 'browser_fetch':
+                        await self._start_browser(context, result)
+                    elif event == 'browser_http_result':
+                        if stack is not None or self._browser_pending is None or result.get('sequence') != self._browser_pending:
+                            raise WorkerError('unbound_browser_http_result')
+                        self._browser_pending = None
+                        self._browser_request = None
+                        await self._browser_peer.send(result)
+                    elif event == 'http_open':
                         if stack is not None:
                             raise WorkerError('nested_http_admission')
                         if self.execution_session is not None:
@@ -262,8 +392,9 @@ class Worker:
                         await stack.enter_async_context(self.owner.http_gate.enter())
                         if self.owner.execution_admission is not None:
                             await self.owner.execution_admission()
+                        admission, browser_cookie = self._browser_admission(result)
                         if self.owner.execution_control is not None:
-                            execution_attempt = await self.owner.execution_control.open_http(result)
+                            execution_attempt = await self.owner.execution_control.open_http(admission)
                         self.owner.metrics['http_requests'] += 1
                         http_started = time.monotonic()
                         observed_http.append({'host': result['host'], 'method': result['method'],
@@ -276,6 +407,9 @@ class Worker:
                                          route=execution_attempt.route_grant,
                                          identity=(None if execution_attempt.selected is None else
                                             request_control_value(execution_attempt.selected[0])))
+                        if browser_cookie is not None and grant.get('route') is not None:
+                            grant['route'] = {**grant['route'], 'credentials': {
+                                **grant['route']['credentials'], 'cookie': browser_cookie}}
                         await self.send(grant)
                     elif event == 'share_command':
                         if self._child_requests is None:
@@ -294,8 +428,11 @@ class Worker:
                         await stack.aclose()
                         stack = None
                     elif event == 'result':
-                        if stack is not None:
+                        if stack is not None or self._browser_pending is not None:
                             raise WorkerError('adapter_returned_before_http_completed')
+                        if self._browser_relay is not None:
+                            await self._browser_relay
+                            self._browser_relay = None
                         return result['value']
                     else:
                         raise WorkerError('invalid_worker_event')
@@ -310,6 +447,8 @@ class Worker:
         finally:
             if self._execution_effects is not None:
                 self._execution_effects.release_protocol(self)
+                if self._browser_peer is not None:
+                    self._execution_effects.release_protocol(self._browser_peer)
             if stack is not None:
                 await stack.aclose()
 
