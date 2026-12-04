@@ -993,18 +993,34 @@ def _whole_completion_proofs(graph, physical):
             yield stage, work, whole_completion_bound(graph, physical, stage=stage, work=work)
 
 
-def validate_whole_completion_bounds(graph, physical):
-    """Recheck mandatory formats against the final original sealed grants.
+def completion_control_layout(graph, physical, *, execution=None):
+    """Project the sole driver account from its original sealed carrier declaration.
 
-    C excludes publication, driver operations and checkpoint H. The driver's
-    original ControlBudget still owns admission into its completion lane.
+    An explicit capture declaration must agree with the original RuntimePolicy.
+    No connector, account, live balance or resource reservation is created.
     """
-    from demiflow.execution.contracts.dataflow import stage_work_buffer_bytes
+    from demiflow.execution.hosts.configuration import control_carrier_requirements
+    from demiflow.execution.scheduler.driver_control import control_budget_layout
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
+    carrier = control_carrier_requirements(physical.policy, bounds=physical.bounds)
+    if carrier is None:
+        raise _error('UNSUPPORTED_CAPABILITY', 'Original execution has no complete control carrier declaration')
+    if execution is not None:
+        declared = control_carrier_requirements(execution, bounds=physical.bounds)
+        if declared is None or declared != carrier:
+            raise _error('INVALID_CONTRACT', 'Original execution and sealed policy disagree on control carrier requirements')
     reservation = PublicationReservation(graph, physical.stages, physical.bounds,
         declared=physical.residency.control_reserved_bytes,
         checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes)
-    control = reservation.base - reservation.operation_bytes
+    return control_budget_layout(capacity_bytes=reservation.base,
+        raw_window_bytes=carrier['raw_window_bytes'],
+        operation_bytes=reservation.operation_bytes + carrier['operation_bytes'])
+
+
+def validate_whole_completion_bounds(graph, physical, *, execution=None):
+    """Recheck complete formats against the original completion lane and work grant."""
+    from demiflow.execution.contracts.dataflow import stage_work_buffer_bytes
+    control = completion_control_layout(graph, physical, execution=execution)['completion_bytes']
     for stage, work, proof in _whole_completion_proofs(graph, physical):
         if proof is None:
             raise _error('UNSUPPORTED_CAPABILITY', 'Whole completion has no complete original member/format proof',
@@ -1018,7 +1034,7 @@ def validate_whole_completion_bounds(graph, physical):
             raise _error('RESOURCE_INFEASIBLE', 'Whole completion exceeds its original control or work workspace',
                 stage_id=stage.stage_id, partition_id=work.partition_id,
                 encoded_bytes=proof.encoded_bytes, peak_bytes=proof.peak_bytes,
-                control_bytes=control, work_bytes=workspace)
+                completion_bytes=control, work_bytes=workspace)
 
 
 def _prefer_completion_feasible(graph, current, candidate, *, preferred):
@@ -1033,9 +1049,13 @@ def _prefer_completion_feasible(graph, current, candidate, *, preferred):
                 raise
             return False
         return True
-    if not fits(candidate):
-        return current
-    return candidate if preferred or not fits(current) else current
+    candidate_fits, current_fits = fits(candidate), fits(current)
+    if candidate_fits != current_fits:
+        return candidate if candidate_fits else current
+    # Two tentative layouts can both lack the final completion proof. Keep
+    # the original resource comparison for subsequent chunk/fusion search;
+    # neither receives execution eligibility until final strict validation.
+    return candidate if preferred else current
 
 
 def _fit_whole_completion_workspace(graph, floor_graph, stages, exchanges, residency, *,
@@ -1055,7 +1075,8 @@ def _fit_whole_completion_workspace(graph, floor_graph, stages, exchanges, resid
     # at most one such change per edge plus the final unchanged layout.
     for _ in range(len(exchanges) + 2):
         stages, exchanges = bind_layouts(graph, stages, exchanges, seal_windows=False)
-        physical = PhysicalDataflow(schema='demiflow.physical_dataflow.v8',
+        from demiflow.execution.contracts.dataflow_kinds import NATIVE_WORK_SCOPE_SCHEMA
+        physical = PhysicalDataflow(schema='demiflow.physical_dataflow.v8', native_call_schema=NATIVE_WORK_SCOPE_SCHEMA,
             dag_id=graph.dag_id, plan_id='0' * 64, plan_revision=0,
             stages=stages, exchanges=exchanges, residency=residency,
             scopes=tuple(FiniteScope(scope_id=edge.scope_id, generation=0,
@@ -1086,7 +1107,13 @@ def _fit_whole_completion_workspace(graph, floor_graph, stages, exchanges, resid
 
 
 def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow, *, progress_bound: bool = True,
-                               completion_bound: bool = True) -> None:
+                               completion_bound: bool = True, purpose: str = 'execute') -> None:
+    if purpose not in ('execute', 'confirmed_results'):
+        raise _error('INVALID_CONTRACT', 'Physical validation purpose must be execute or confirmed_results')
+    if purpose == 'confirmed_results':
+        from .dataflow_authentication import validate_physical_identity
+        validate_physical_identity(graph, physical)
+        return
     _validate_execution_terminals(graph)
     if physical.schema not in ("demiflow.physical_dataflow.v8", "demiflow.physical_dataflow.v7", "demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v5",
                               "demiflow.physical_dataflow.v4" if graph.jobs else "demiflow.physical_dataflow.v3"):
@@ -1787,6 +1814,7 @@ def compile_physical_dataflow(
     finite_spool_bound=None,
     node_groups=None,
     source_domains=None,
+    execution=None,
 ) -> PhysicalDataflow:
     """Select the original resource layout, then prove shared-call progress.
 
@@ -1821,6 +1849,8 @@ def compile_physical_dataflow(
                            chunk_stages={stage.stage_id for stage in physical.stages
                                if any(set(stage.occurrences).intersection(chunk.occurrences)
                                       for chunk in physical.chunk_policies.values())})
+    if execution is not None:
+        completion_control_layout(graph, physical, execution=execution)
     return _bind_execution_progress(graph, physical, node_groups={} if node_groups is None else node_groups)
 
 
@@ -2474,8 +2504,9 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         if required + checkpoint_business_minimum(bounds=bounds) > bounds.max_spill_bytes:
             raise _error('RESOURCE_INFEASIBLE', 'Original spill plus next checkpoint P and ordinary completion minimum exceed the storage budget')
         residency = replace(residency, required_spill_bytes=required)
+    from demiflow.execution.contracts.dataflow_kinds import NATIVE_WORK_SCOPE_SCHEMA
     physical = PhysicalDataflow(
-        schema="demiflow.physical_dataflow.v8",
+        schema="demiflow.physical_dataflow.v8", native_call_schema=NATIVE_WORK_SCOPE_SCHEMA,
         checkpoint_storage_bytes=checkpoint_bytes,
         jobs=jobs, value_edges=values,
         dag_id=graph.dag_id,
