@@ -953,7 +953,7 @@ def test_whole_completion_can_share_original_pending_map_with_inline_chunk():
         value.partition_id, (), ())
     raw = encode_wire(value, type_name='WorkCompletion', bounds=bounds)
     ref = ArtifactRef(identity('completion'), len(raw), 'store', 'completion',
-        'application/vnd.demiflow.work_completion.v1')
+        'application/x-demiflow-work-completion-v1')
     holds, accepted = [], []
 
     def retain(original, *, owner):
@@ -992,7 +992,7 @@ def test_whole_completion_can_share_original_pending_map_with_inline_chunk():
     residency.bind_completion(work, owner=execution._phase_work_assignments[work.work_id])
     event = make('WorkerEvent', schema='demiflow.dataflow_event.v4', kind='work_finished',
         work_id=work.work_id, allocation_id=value.allocation_id, boot_id=value.boot_id,
-        assignment_epoch=value.assignment_epoch, payload_ref=ref)
+        assignment_epoch=value.assignment_epoch, payload_ref=ref, payload=None)
     assert residency.admit_event(event)
     execution._accept_work_completion(event)
     execution._accept_work_completion(event)

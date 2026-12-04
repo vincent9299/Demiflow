@@ -872,8 +872,8 @@ def terminal_satisfaction(ex):
     state = ex._chunk_domains[policy.domain_id]
     image = ex._restore_image
     previous = None if image is None else image.chunk_frontiers.get(policy.domain_id)
+    _hold(ex, (state['retained'], state['completed']), copies=3)
     entries = {**state['retained'], **state['completed']}
-    _hold(ex, tuple((key, entry['work'], entry['completion']) for key, entry in entries.items()), copies=3)
     ranges = []
     for position, entry in sorted(entries.items()):
         if position < state['released_position']:
