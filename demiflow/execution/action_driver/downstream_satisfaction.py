@@ -296,13 +296,20 @@ def advance(ex):
             request_terminal_frontier(ex,endpoint,work,owner[2],
                 demand=dict(ports=selected,evidence=merge(*evidence)))
     for item in tuple(ex._demand_frontier_requests.values()):
+        if item['command']['work_id'] in ex._pending_completions:
+            continue  # Natural completion won before this request was admitted.
         if item.get('authorized') is None:
             if item.get('event') is None:
                 if not item.get('sent'):
                     endpoint=ex._endpoints[item['command']['allocation_id']]
-                    endpoint.request_work_frontier(work_id=item['command']['work_id'],
-                        assignment_epoch=item['command']['assignment_epoch'],request_id=item['command']['request_id'])
-                    item['sent']=True
+                    try:
+                        endpoint.request_work_frontier(work_id=item['command']['work_id'],
+                            assignment_epoch=item['command']['assignment_epoch'],request_id=item['command']['request_id'])
+                    except DataflowError as error:
+                        if error.code != 'CAPACITY_PENDING' or not error.retryable:
+                            raise
+                    else:
+                        item['sent']=True
             else:
                 authorize(ex,item)
 

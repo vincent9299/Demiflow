@@ -199,20 +199,21 @@ def _accept_limits(ex, event, endpoint, work):
 
 def request_terminal_frontier(ex, endpoint, work, epoch, *, demand=None):
     """One immutable public frontier request per original reason/port set."""
-    from ..contracts.work_satisfaction import request_work_frontier
-    from ..contracts.recovery_contract import identity
+    from ..contracts.work_satisfaction import request_work_frontier, work_frontier_request_identity
     from .downstream_satisfaction import frozen
     allocation, boot = endpoint.worker_identity
     if demand is None:
         pending, key = ex._terminal_frontier_requests, work.work_id
-        request_id = identity(['action-take-frontier', ex._action.action_id, ex._physical.plan_id,
-            work.work_id, epoch, ex._limit])
+        request_id = work_frontier_request_identity(action_id=ex._action.action_id,
+            plan_id=ex._physical.plan_id, plan_revision=ex._physical.plan_revision,
+            work_id=work.work_id, assignment_epoch=epoch, limit=ex._limit)
     else:
         from .downstream_satisfaction import port_key
         pending = ex._demand_frontier_requests
         key = work.work_id, tuple(port_key(p) for p in demand['ports'])
-        request_id = identity(['downstream-frontier', ex._action.action_id, ex._physical.plan_id,
-            ex._physical.plan_revision, work.work_id, epoch, list(key[1])])
+        request_id = work_frontier_request_identity(action_id=ex._action.action_id,
+            plan_id=ex._physical.plan_id, plan_revision=ex._physical.plan_revision,
+            work_id=work.work_id, assignment_epoch=epoch, affected_inputs=demand['ports'])
     command = request_work_frontier(run_id=ex._run_id(), allocation_id=allocation, boot_id=boot,
         work_id=work.work_id, assignment_epoch=epoch, request_id=request_id, bounds=ex._bounds)
     previous = pending.get(key)
@@ -224,7 +225,12 @@ def request_terminal_frontier(ex, endpoint, work, epoch, *, demand=None):
         pending[key] = dict(command=command, reply=None)
         if demand is not None:
             pending[key].update(frozen(demand))
-    endpoint.request_work_frontier(work_id=work.work_id, assignment_epoch=epoch, request_id=request_id)
+    try:
+        endpoint.request_work_frontier(work_id=work.work_id, assignment_epoch=epoch, request_id=request_id)
+    except DataflowError as error:
+        if error.code != 'CAPACITY_PENDING' or not error.retryable:
+            raise
+        return  # Consume the original completion or retry this same request.
     pending[key]['sent'] = True
 
 
@@ -309,6 +315,19 @@ def advance_terminal_frontiers(ex):
     while progress:
         progress = False
         for item in tuple(pending.values()):
+            if item['command']['work_id'] in ex._pending_completions:
+                continue  # Natural completion won before request admission.
+            if not item.get('sent') and item.get('event') is None:
+                command = item['command']
+                endpoint = ex._endpoints[command['allocation_id']]
+                try:
+                    endpoint.request_work_frontier(work_id=command['work_id'],
+                        assignment_epoch=command['assignment_epoch'], request_id=command['request_id'])
+                except DataflowError as error:
+                    if error.code != 'CAPACITY_PENDING' or not error.retryable:
+                        raise
+                else:
+                    item['sent'] = True
             if item.get('event') is None or item.get('authorized') is not None:
                 continue
             value = _authorize_terminal_frontier(ex, item)
