@@ -175,7 +175,10 @@ def prepared_plan(env, *, historical=False, compiled=None, seal_plan=True):
         source_domains={source: 'local' for source in graph.sources},
         execution=env.run.execution)
     if historical:
-        physical = replace(physical, native_call_schema=None,
+        # This is an unpublished historical-format fixture. New v9 control
+        # layouts/compositions cannot be retrofitted into its original budget.
+        physical = replace(physical, schema='demiflow.physical_dataflow.v8',
+            control_layout=None, physical_compositions=None, native_call_schema=None,
             residency=replace(physical.residency, checkpoint_workspace_bytes=None))
         physical = replace(physical, plan_id=compute_physical_digest(physical))
     sealed = seal.seal_dataflow(env.action, graph, physical, store=env.store) if seal_plan else None
