@@ -18,7 +18,7 @@ from test_module_13_terminal_prefix import setup
 
 
 @contextmanager
-def original_custody(tmp_path, monkeypatch, *, rows=2, count=2, raw_custody=False):
+def original_custody(tmp_path, monkeypatch, *, rows=2, count=2):
     """Actual 12 accepted output + 14/15 original P; source-capture seam explicit."""
     from demiflow.execution.outputs.terminals import TerminalSubscription
     from demiflow.execution.contracts.dataflow_codec import _project_payload
@@ -60,12 +60,6 @@ def original_custody(tmp_path, monkeypatch, *, rows=2, count=2, raw_custody=Fals
             sub.read_admitted(max_records=1, deadline_ms=1000)
             assert sub.poll_drained_work() == work.work_id
             custody = sub.output_custody(work.work_id)
-            if not raw_custody and type(custody['source']) is dict:
-                # Component boundary only: the real 12 port still returns the
-                # original projected chunk, whereas 16 currently requires the
-                # DTO. Keep a separate unsubstituted integration test below.
-                assert custody['source'] == _project_payload(chunk, 'WorkChunk', bounds=physical.bounds)
-                custody = dict(custody, source=chunk)
             facts.append(MemoryRetirementFact(SCHEMA, action, physical.plan_id, physical.plan_revision,
                 policy.domain_id, chunk, work.work_id, source_work.work_id, 'source-allocation', 'source-boot',
                 1, 'original-source-owner', chunk.input_ref, custody, bounds=physical.bounds))
@@ -145,7 +139,7 @@ def test_retired_prefix_uses_actual_held_output_and_survives_cold_dto(tmp_path, 
 
 
 def test_actual_output_custody_is_accepted_by_the_declared_retirement_fact(tmp_path, monkeypatch):
-    with original_custody(tmp_path, monkeypatch, raw_custody=True) as (owner, pending, sub, facts):
+    with original_custody(tmp_path, monkeypatch) as (owner, pending, sub, facts):
         assert facts and all(sub.output_custody(f.terminal_work_id) is not None for f in facts)
 
 

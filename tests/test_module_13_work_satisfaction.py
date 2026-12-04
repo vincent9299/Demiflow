@@ -12,6 +12,11 @@ from test_module_13_terminal_prefix import setup
 
 def authorized(*, local=False):
     owner, cut, completions, prefix = setup()
+    # This is a wire/authentication fixture, not execution admission. Reserve
+    # its own 4 MiB codec window for the new versioned completion copy peak;
+    # the insufficient-window assertion below preserves rejection before IO.
+    owner._physical = replace(owner._physical,
+        bounds=replace(owner._physical.bounds, max_resident_bytes=4 * 1024 * 1024))
     value = next(iter(completions.values()))
     graph = owner._boundary_graph()
     node = graph.nodes[-1]
@@ -39,6 +44,9 @@ def test_original_work_satisfaction_survives_wire_and_keeps_its_distinct_scope(l
     from demiflow.execution.contracts.dataflow_codec import encode_wire, decode_wire
     owner, cut, value, prefix = authorized(local=local)
     assert satisfaction.validate(owner, value, require=True) == value.work_satisfaction
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        encode_wire(value, type_name='WorkCompletion',
+            bounds=replace(owner._physical.bounds, max_resident_bytes=1024))
     cold = decode_wire(encode_wire(value, type_name='WorkCompletion', bounds=owner._physical.bounds),
         type_name='WorkCompletion', bounds=owner._physical.bounds)
     assert satisfaction.validate(owner, cold, require=True) == value.work_satisfaction
