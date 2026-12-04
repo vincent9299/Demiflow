@@ -1146,6 +1146,7 @@ class DataflowExecution:
         normalize_native_options(self._request.arguments.get("native_options"),
                                  operation_kind=self._request.kind)
         execution_config = getattr(self._action.context, 'execution', None)
+        carrier_policy = self._services.policy
         self._source_access_domains = None
         existing = self._action.context.journal.source_binding(self._action.action_id + "-dataflow-sealed")
         completed_live_nodes = []
@@ -1291,12 +1292,9 @@ class DataflowExecution:
             for node in graph.nodes)
         self._physical = physical
         self._policy = live_policy
-        from ..scheduler.driver_control import bind_run_control
-        from .control_residency import DriverControlResidency
-        from ..hosts.configuration import driver_control_raw_window
-        control_budget = bind_run_control(self._action.context, capacity_bytes=publication_reservation.base,
-                                          raw_window_bytes=driver_control_raw_window(live_policy),
-                                          operation_bytes=publication_reservation.operation_bytes)
+        from .control_residency import DriverControlResidency, bind_control_budget
+        control_budget = bind_control_budget(self._action.context, physical=physical,
+            actual_policy=carrier_policy, reservation=publication_reservation)
         self._control_residency = DriverControlResidency(self, control_budget)
         self._services.journal_service.bind_control_budget(control_budget)
         self._services.journal_service.bind_control_ingress(self._control_residency)
@@ -1583,6 +1581,13 @@ class DataflowExecution:
                         if state and state.get("mode") == "nonrecoverable":
                             raise DataflowError("INCOMPATIBLE_HISTORY", "actor state cannot resume: " + state["reason"],
                                                 context={"occurrence_id": occ})
+        # Only the authenticated final-result branch above may bypass this
+        # gate. An old run without kernel images still has no proof that its
+        # paid calls used stable work identities; never infer that version
+        # from an empty recovery image or from the current worker code.
+        from ..contracts.dataflow_kinds import kinds_with, require_native_work_identity
+        if any(node.kernel.kind in kinds_with('instance') for node in self._graph.nodes):
+            require_native_work_identity(self._physical)
         if self._graph_write is not None:
             self._graph_write.verify_recovery(self._restore_image)
         # A journal-authenticated completed result above needs no original

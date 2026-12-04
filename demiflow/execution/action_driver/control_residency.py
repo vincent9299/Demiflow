@@ -10,6 +10,30 @@ from demiflow.execution.contracts.control_memory import (
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
+def bind_control_budget(run, *, physical, actual_policy, reservation):
+    """Bind the original account only within its sealed carrier declaration.
+
+    ``actual_policy`` belongs to the assembled host services, before replay
+    replaces the driver's policy. 08's passive projection must fit the same
+    raw and operation ceilings that 04 used to prove completion capacity.
+    Return 07's unique run account; unknown or larger carriers grant nothing.
+    """
+    from ..hosts.configuration import control_carrier_requirements
+    from ..scheduler.driver_control import bind_run_control
+
+    declared = control_carrier_requirements(physical.policy, bounds=physical.bounds)
+    actual = control_carrier_requirements(actual_policy, bounds=physical.bounds)
+    if declared is None or actual is None:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Control carrier lacks its original complete declaration')
+    if any(actual[key] > declared[key] for key in ('raw_window_bytes', 'operation_bytes')):
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Actual control carrier exceeds its sealed completion budget')
+    # Use the sealed layout even for a smaller current carrier. Spending that
+    # difference elsewhere would change 04's original completion-lane proof.
+    return bind_run_control(run, capacity_bytes=reservation.base,
+        raw_window_bytes=declared['raw_window_bytes'],
+        operation_bytes=reservation.operation_bytes + declared['operation_bytes'])
+
+
 _RETAINED_FIELDS = (
     '_works', '_completed_frontier_coordinates', '_phase_work_assignments',
     '_chunk_domains', '_chunk_gc_cursor', '_chunk_metric_origins', '_restored_chunk_metric_rows',

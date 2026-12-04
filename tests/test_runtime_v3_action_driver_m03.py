@@ -3825,3 +3825,248 @@ def test_new_verified_index_refreshes_original_work_carrier_without_reusing_old_
     assert second['commit_id']!=first['commit_id'] and ex._work_restore_refs[work.work_id]!=old_ref
     assert ex._restore_indexes[first['commit_id']]['refs'][work.work_id]==old_ref
     assert all(s['held'] for s in ex._restore_indexes.values())
+@pytest.mark.parametrize('native,version,image_kind', [
+    (True, None, 'none'), (True, None, 'empty'),
+    (True, 'current', 'none'), (True, 'current', 'empty'),
+    (True, None, 'final'), (False, None, 'none')])
+def test_start_gates_native_continuation_even_without_kernel_images(monkeypatch, native, version, image_kind):
+    from demiflow.execution.contracts import dataflow as contracts
+    from demiflow.execution.contracts.dataflow_kinds import NATIVE_WORK_SCOPE_SCHEMA, kinds_with
+    from demiflow.execution.hosts import configuration, transport_identity
+    from test_runtime_v3_c import make
+
+    class Admitted(Exception):
+        pass
+
+    calls = []
+    def continue_execution(image):
+        calls.append('continue')
+        raise Admitted
+
+    physical = make('PhysicalDataflow', schema='demiflow.physical_dataflow.v8',
+        native_call_schema=NATIVE_WORK_SCOPE_SCHEMA if version else None)
+    node = SimpleNamespace(occurrence_id='a' * 64, kind='transform',
+        kernel=SimpleNamespace(kind=next(iter(kinds_with('instance'))) if native else 'map', configuration={}))
+    graph = SimpleNamespace(nodes=(node,), edges=(), terminals=())
+    image = None if image_kind == 'none' else SimpleNamespace(
+        schema=contracts.RECOVERY_IMAGE_SCHEMA, cut=SimpleNamespace(final=image_kind == 'final'),
+        confirmed_sinks=('result',) if image_kind == 'final' else (), contributions=())
+    execution = object.__new__(driver.DataflowExecution)
+    execution._prepared, execution._started = True, False
+    execution._closed = execution._cancelled = False
+    execution._check_stop = lambda: None
+    execution._graph, execution._physical = graph, physical
+    execution._bounds, execution._policy = physical.bounds, physical.policy
+    execution._active_worker_limit = 1
+    execution._fit = None
+    execution._action = SimpleNamespace(record={'result': None}, replaying=True,
+        context=SimpleNamespace(), action_id='action')
+    state = SimpleNamespace(open_scope=lambda *args: None)
+    execution._services = SimpleNamespace(diagnostics=None, hosts=(), resources=SimpleNamespace(state=state),
+        exchange_shared_min_bytes=1)
+    execution._scheduler = SimpleNamespace(scope_id='scope')
+    execution._fence = lambda: 1
+    execution._run_id = lambda: 'run'
+    execution._attempt = lambda: 1
+    execution._endpoints, execution._sinks = {}, {}
+    execution._store = execution._exchange = None
+    execution._verified_completed_image = None
+    execution._checkpoint = SimpleNamespace(recover=lambda **kwargs: image, residency=None,
+        confirmed_terminal_work=lambda *args: ())
+    execution._terminal_sink_id, execution._limit = 'result', None
+    execution._publication = lambda image: {'manifest': {'total_rows': 2}}
+    execution._set_result = lambda image: calls.append('confirmed-result')
+    execution._restore_node_metrics = lambda image: None
+    execution._checkpoint_frontiers = lambda: (0, 0)
+    execution._graph_write = SimpleNamespace(verify_recovery=continue_execution)
+    terminal = SimpleNamespace(bind_transport=lambda *args, **kwargs: None, transport=None,
+        restore=lambda *args, **kwargs: None)
+    monkeypatch.setattr(driver, 'TerminalSubscription', lambda *args, **kwargs: terminal)
+    monkeypatch.setattr(driver, 'ResourceScope', lambda *args: None)
+    monkeypatch.setattr(configuration, 'resource_scope_binding', lambda *args, **kwargs: 'binding')
+    monkeypatch.setattr(transport_identity, 'control_transport_endpoint', lambda *args, **kwargs: None)
+    monkeypatch.setattr(contracts, 'sealed_execution_ceilings', lambda graph: {})
+    if image_kind == 'final':
+        execution.start()
+        assert calls == ['confirmed-result'] and execution._started
+    elif native and version is None:
+        with pytest.raises(DataflowError, match='sealed work-scoped native calls') as caught:
+            execution.start()
+        assert caught.value.code == 'INCOMPATIBLE_HISTORY' and not calls
+    else:
+        with pytest.raises(Admitted):
+            execution.start()
+        assert calls == ['continue']
+    # The gate never stamps a version onto old history.
+    assert physical.native_call_schema == (NATIVE_WORK_SCOPE_SCHEMA if version else None)
+
+
+@pytest.mark.parametrize('storage', ['component', 'sdk'])
+def test_fixed_finite_input_keeps_original_driver_notification_and_exactly_one_adoption(tmp_path, storage):
+    from contextlib import nullcontext
+    from dataclasses import replace
+    from threading import Condition
+    from demiflow.execution.exchange.deliveries import DeliveryExchange
+    from demiflow.execution.exchange.dataflow_channels import validate_whole_input_refs
+    from demiflow.execution.exchange.dataflow_state import ChannelSetState
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    from demiflow.execution.worker.whole_inputs import install_whole_inputs
+    from demiflow.execution.kernels.operator import _SpoolPort
+    from test_runtime_v3_artifact_accounting import store_fixture
+    from test_runtime_v3_finite_borrow import fixture, make_seal
+    from test_runtime_v3_c import make
+    from test_runtime_v3_x import FakeStore
+
+    class ComponentStore(FakeStore):
+        def read(self, ref, *, max_bytes, chunk_bytes=None):
+            for raw in super().read(ref, max_bytes=max_bytes):
+                size = chunk_bytes or max(1, len(raw))
+                for start in range(0, len(raw), size):
+                    yield raw[start:start + size]
+
+    original_store = (store_fixture(tmp_path) if storage == 'sdk'
+                      else nullcontext((None, ComponentStore(), None)))
+    with original_store as (_, store, _):
+        services, spec = fixture(store)
+        seal, _, expected = make_seal(services, spec)
+        stage = make('StageSpec', stage_id='stage', partitions=('c0',))
+        physical = make('PhysicalDataflow', bounds=services.bounds, exchanges=(spec,),
+            stages=(stage, make('StageSpec', stage_id='producer', partitions=spec.producer_partitions)),
+            policy=replace(make('RuntimePolicy'), store_id=store.store_id))
+        exchange = DeliveryExchange(bounds=services.bounds, physical=physical, store=store)
+        exchange.finite_seals[spec.channel_id] = seal
+        services.work = replace(services.work, input_refs=exchange.whole_input_refs(services.work))
+        assert services.work.input_refs == (seal,)
+        port = _SpoolPort('input', services, 4,
+            memory_bytes=services.bounds.max_resident_bytes // 2, allow_spill=False)
+        adopted, notices, sent = [], [], []
+        def adopt(name, entry):
+            assert name == 'input'
+            adopted.append(entry['producer'])
+            port.adopt(entry)
+        kernel = SimpleNamespace(accepts_finite_reference=lambda name: name == 'input',
+            adopt_finite_reference=adopt)
+        edge = SimpleNamespace(edge_id=spec.edge_id, consumer='kernel', input_port='input')
+        executor = SimpleNamespace(_graph=SimpleNamespace(edges=(edge,)),
+            _kernels={('kernel', 'c0'): kernel}, _node_specs={'kernel': object()},
+            _input_specs=(spec,), _finite_services=services,
+            _channels=ChannelSetState((spec,), bounds=services.bounds),
+            _work_binding=(services.work, 1),
+            _whole_input_facts=validate_whole_input_refs(services.work, physical=physical,
+                store=store, bounds=services.bounds))
+        runner = object.__new__(WorkerGraphRunner)
+        runner.e, runner.services, runner.bounds = executor, services, services.bounds
+        runner.partition, runner._work_binding = 'c0', (services.work, 1)
+        runner._exchange, runner._condition = {spec.edge_id: spec}, Condition()
+        runner._finished, runner._finished_inputs, runner._dirty_metrics = set(), set(), set()
+        runner._track_input_progress = False
+        runner._finite_delivery_acks = set()
+        runner._edge_eoi = lambda edge_id, producer: runner._finished_inputs.add((edge_id, producer))
+        runner._send = lambda kind, payload: notices.append((kind, payload))
+        def frame_call(function, *args, **kwargs):
+            kwargs.pop('_frame_retained', None)
+            kwargs.pop('_frame_check_stop', None)
+            return function(*args, **kwargs)
+        runner._frame_call = frame_call
+        endpoint = SimpleNamespace(worker_identity=('allocation', 'boot'), send_business=sent.append,
+            binding_snapshot=lambda: SimpleNamespace(worker_identity=('allocation', 'boot'),
+                work=(services.work.work_id, 1, 'c0'), work_started=True,
+                installed_transport=make('TransportEndpoint', allocation_id='allocation', boot_id='boot')))
+        execution = object.__new__(driver.DataflowExecution)
+        execution._exchange, execution._by_partition = exchange, {'c0': endpoint}
+        execution._idle = {'allocation'}
+        try:
+            # Fixed launch adopts only real references; it does not invent an ACK.
+            install_whole_inputs(runner)
+            assert len(adopted) == 2 and not notices and not exchange._inflight
+            execution._deliver_finite(spec, seal)
+            assert len(sent) == 1 and not execution._idle
+            command, = sent
+            assert (command['work_id'], command['assignment_epoch']) == (services.work.work_id, 1)
+            assert command['delivery_id'] in exchange._inflight
+            execution._deliver_finite(spec, seal)
+            assert len(sent) == 1  # Still the same original outstanding delivery.
+            runner._receive_finite(command)
+            runner._receive_finite(command)
+            assert len(adopted) == 2 and len(notices) == 1
+            port.finish()
+            assert [dict(record.inline) for record in port.records()] == expected
+            runner._inputs_sealed = True
+            runner.receive(command)  # A late original retry after business drain.
+            assert len(adopted) == 2 and len(notices) == 1
+            kind, ack = notices[0]
+            assert kind == 'ack' and ack['producer_partition'] is None
+            exchange.acknowledge(ack['delivery_id'], endpoint,
+                work_id=services.work.work_id, assignment_epoch=1)
+            assert not exchange._inflight
+            execution._deliver_finite(spec, seal)
+            assert len(sent) == 1
+            for changed in (dict(command, assignment_epoch=2), dict(command, delivery_id='a' * 64),
+                            dict(command, seal_ref={**command['seal_ref'], 'digest': 'b' * 64})):
+                with pytest.raises(DataflowError) as caught:
+                    runner.receive(changed)
+                assert caught.value.code == 'FENCED'
+            assert len(adopted) == 2 and len(notices) == 1
+        finally:
+            port.release()
+
+
+@pytest.mark.parametrize('declared_mode,actual_mode,allowed', [
+    ('thread', 'thread', True), (None, None, True),
+    (None, 'thread', True), ('thread', None, False)])
+def test_driver_control_binding_matches_sealed_completion_layout(declared_mode, actual_mode, allowed):
+    from dataclasses import replace
+    from demiflow.execution.action_driver.control_residency import bind_control_budget
+    from demiflow.execution.scheduler.driver_control import prepare_control_budget
+    from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
+    from demiflow.planning.dataflow_place import completion_control_layout
+    from test_runtime_v3_c import make, bounds
+
+    physical = make('PhysicalDataflow', bounds=bounds(),
+        policy=make('RuntimePolicy', provider='local', worker_mode=declared_mode))
+    graph = make('DataflowGraph')
+    reservation = PublicationReservation(graph, physical.stages, physical.bounds)
+    physical = replace(physical, residency=replace(physical.residency,
+        control_reserved_bytes=reservation.maximum, checkpoint_workspace_bytes=0))
+    calls = []
+    def bind(**kwargs):
+        calls.append(kwargs)
+        return prepare_control_budget(None, **kwargs)
+    run = SimpleNamespace(bind_driver_control_budget=bind)
+    if not allowed:
+        with pytest.raises(DataflowError) as caught:
+            bind_control_budget(run, physical=physical,
+                actual_policy=replace(physical.policy, worker_mode=actual_mode), reservation=reservation)
+        assert caught.value.code == 'INCOMPATIBLE_HISTORY' and not calls
+        return
+    budget = bind_control_budget(run, physical=physical,
+        actual_policy=replace(physical.policy, worker_mode=actual_mode), reservation=reservation)
+    layout = completion_control_layout(graph, physical)
+    assert budget.capacities['completion'] == layout['completion_bytes']
+    assert len(calls) == 1 and calls[0]['capacity_bytes'] == reservation.base
+
+
+@pytest.mark.parametrize('fault', ['unknown', 'operation-growth', 'same'])
+def test_control_carrier_operation_ceiling_is_checked_before_original_account(monkeypatch, fault):
+    from demiflow.execution.action_driver.control_residency import bind_control_budget
+    from demiflow.execution.hosts import configuration
+    declared_policy, actual_policy = object(), object()
+    physical = SimpleNamespace(policy=declared_policy, bounds=object())
+    calls = []
+    def projection(policy, *, bounds):
+        assert bounds is physical.bounds
+        if policy is actual_policy and fault == 'unknown':
+            return None
+        return dict(raw_window_bytes=0,
+            operation_bytes=18 if policy is actual_policy and fault == 'operation-growth' else 17)
+    monkeypatch.setattr(configuration, 'control_carrier_requirements', projection)
+    run = SimpleNamespace(bind_driver_control_budget=lambda **kwargs: calls.append(kwargs))
+    reservation = SimpleNamespace(base=1000000, operation_bytes=100)
+    if fault == 'same':
+        bind_control_budget(run, physical=physical, actual_policy=actual_policy, reservation=reservation)
+        assert calls == [dict(capacity_bytes=1000000, raw_window_bytes=0, operation_bytes=117)]
+    else:
+        with pytest.raises(DataflowError) as caught:
+            bind_control_budget(run, physical=physical, actual_policy=actual_policy, reservation=reservation)
+        assert caught.value.code == ('UNSUPPORTED_CAPABILITY' if fault == 'unknown' else 'INCOMPATIBLE_HISTORY')
+        assert not calls
