@@ -52,8 +52,8 @@ def prepared(tmp_path, dataset, *, limits=None, options=None):
         pass
     with pytest.raises(PreparationOnly):
         with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2,
-                'max_scratch_bytes': 256 * 1024**2, 'max_state_bytes': 16 * 1024**2,
-                'max_control_bytes': 64 * 1024**2, 'max_row_bytes': 4096, 'max_batch_bytes': 4096,
+                'max_scratch_bytes': 64 * 1024**2, 'max_state_bytes': 1024**2,
+                'max_control_bytes': 1024**2, 'max_row_bytes': 4096, 'max_batch_bytes': 4096,
                 **(limits or {})}) as run:
             declaration = declare_action_v3(dataset._source, dataset._plan, kind='take_all',
                 arguments={'max_rows': 100, 'max_bytes': 1048576}, sink_declaration=None)
@@ -3400,3 +3400,40 @@ def test_whole_projection_freezes_owner_order_before_scheduler_and_reuses_exact_
     ex._exchange.whole_input_refs = pending
     with pytest.raises(DataflowError, match='CAPACITY_PENDING'): ex._whole_runnable_cohort()
     assert ex._whole_pending and not ex._phase_work_assignments
+
+
+def test_dispatch_refuses_missing_completion_proof_before_restore_or_business_io(monkeypatch):
+    ex, budget, work, owner, lease, inputs = _completion_reservation_case(monkeypatch, proof=False)
+    ex._graph, ex._physical = inputs['graph'], inputs['physical']
+    ex._endpoints = {lease.allocation_id: object()}
+    ex._services = SimpleNamespace(journal_service=object())
+    # No scheduler/store write ports exist: the original proof must fail first.
+    with pytest.raises(DataflowError, match='UNSUPPORTED_CAPABILITY'):
+        ex._dispatch_work(lease, inputs['stage'], work)
+    assert not ex._phase_work_assignments and not ex._work_restore_refs
+    assert not ex._control_residency._completion_reservations
+    ex._control_residency.close()
+    assert not any(budget.usage().values())
+
+
+def test_terminal_proof_failure_still_stops_all_independent_admission_owners(monkeypatch):
+    from demiflow.execution.action_driver import chunk_domains
+    ex = object.__new__(driver.DataflowExecution)
+    ex._stopping = False; ex._state = 'running'; ex._terminal_satisfaction = None
+    ex._terminal = SimpleNamespace(publication_progress=lambda: None)
+    ex._chunk_domains = {'original': {}}; ex._limit = ex._terminal_seen = 1
+    ex._action = SimpleNamespace(action_id='action', context=SimpleNamespace(limits={'cancel_grace_s': 1}))
+    ex._start_checkpoint_deadline = lambda: None
+    ex._current_work_endpoints = lambda: {}
+    ex._completed_allocations = lambda workers: set()
+    calls = []
+    ex._scheduler = SimpleNamespace(cancel_ready=lambda: calls.append('ready'))
+    ex._services = SimpleNamespace(execution_shares=None,
+        journal_service=SimpleNamespace(stop_model_admission=lambda reason: calls.append('model')))
+    ex._fit = SimpleNamespace(cancel=lambda: calls.append('fit'))
+    error = DataflowError('FENCED', 'Original consumption is not provable')
+    def refuse(execution): raise error
+    monkeypatch.setattr(chunk_domains, 'terminal_satisfaction', refuse)
+    with pytest.raises(DataflowError) as caught: ex.satisfy_terminal()
+    assert caught.value is error and ex._stopping and ex._terminal_satisfaction is None
+    assert calls == ['ready', 'model', 'fit']
