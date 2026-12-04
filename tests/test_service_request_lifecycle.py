@@ -118,6 +118,7 @@ async def test_waiting_sender_holds_no_local_rate_ticket_or_service_slot(blocked
         bind_request_share_receiver=lambda callback:None,bind_request_share_wakeup=lambda callback:None)
     control=SenderRequestControl(journal,'run',state.keys.bindings,state._bounds)
     access=SenderRequestAccess(lambda:None,lambda command:state.dispatch_authenticated(worker,command),
+        lambda command:state.dispatch_authenticated(worker,command),
         lambda command:state.dispatch_authenticated(worker,command))
     control.attach()
     route=(identity,state.keys.matching(identity));deadline=asyncio.get_running_loop().time()+5
@@ -177,7 +178,7 @@ def test_same_endpoint_requires_original_replica_identity():
     journal=SimpleNamespace(request_share_sender=lambda:(worker.sender_id,state.quota_epoch),
         bind_request_share_receiver=lambda callback:None,bind_request_share_wakeup=lambda callback:None)
     control=SenderRequestControl(journal,'run',state.keys.bindings,bounds)
-    route=HttpRequestRoute(control,SenderRequestAccess(lambda:None,lambda value:None,lambda value:None),
+    route=HttpRequestRoute(control,SenderRequestAccess(lambda:None,lambda value:None,lambda value:None,lambda value:None),
         'p',select_resources=False,keys=control.keys)
     request=dict(origin='https://native.example',path='/v1/models',credentials={},other_auth=False,
         interface=None,proxy=None)

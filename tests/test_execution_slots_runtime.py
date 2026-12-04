@@ -400,7 +400,8 @@ def test_cancel_waiting_share_retires_the_original_job_without_a_callback():
 
 @pytest.mark.parametrize('kind', ['MapOp', 'MapBatchesOp'])
 def test_real_kernel_controlled_one_slot_waits_and_fixed_batch_uses_one_permit(kind):
-    from test_runtime_v3_k import services, spec, program, rec, rows_of
+    from test_runtime_v3_k import spec, program, rec, rows_of
+    from test_module_09_kernel_work_binding import bound_services as services
     from demiflow.execution.contracts.dataflow import InputPort
     from demiflow.execution.kernels.operator import OperatorKernel
 
@@ -513,8 +514,13 @@ def test_original_service_resumes_granted_job_without_business_poll():
 
 
 def test_controlled_serial_task_preserves_instance_rotation_and_original_state():
-    from test_runtime_v3_k import services, spec, program, InputPort, rec, rows_of
-    from test_runtime_v3_task_scope import Number
+    from test_runtime_v3_k import spec, program, InputPort, rec, rows_of
+    from test_module_09_kernel_work_binding import bound_services as services
+    class Number:
+        def __init__(self): self.count = 0
+        def __call__(self, row):
+            self.count += 1
+            return {**row, 'within_task': self.count}
     from demiflow.data.plan import CallableSpec
     from demiflow.execution.kernels.operator import OperatorKernel
 

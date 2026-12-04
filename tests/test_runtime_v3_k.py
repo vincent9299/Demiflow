@@ -415,6 +415,7 @@ def program(value, kind="callable"):
 # K001 make_kernel
 # ---------------------------------------------------------------------------
 def test_k001():
+    from test_module_09_kernel_work_binding import bound_services as services
     svc = services()
     for kind in ("MapOp", "join", "reduce", "groups", "union", "SortOp", "AggregateOp", "RepartitionOp"):
         kernel = kdf.make_kernel(spec(kind), services=svc, partition_id="p0")
@@ -746,6 +747,7 @@ def test_k013():
 
 
 def test_k014():
+    from test_module_09_kernel_work_binding import bound_services as services
     from demiflow.data.aggregate import Mean, Std
     result = aggregate_values((Mean('v'), Std('v')), [{'v': v} for v in range(1, 7)])
     assert result['mean(v)'] == pytest.approx(3.5)
@@ -771,6 +773,7 @@ def test_k015():
 # K016 OperatorKernel.__init__
 # ---------------------------------------------------------------------------
 def test_k016():
+    from test_module_09_kernel_work_binding import bound_services as services
     svc = services()
     kernel = OperatorKernel(spec("MapOp"), services=svc, partition_id="p0")
     assert kernel._instance is None and not kernel._started
@@ -784,6 +787,7 @@ def test_k016():
 # K017 start
 # ---------------------------------------------------------------------------
 def test_k017():
+    from test_module_09_kernel_work_binding import bound_services as services
     calls = []
 
     class Fn:
@@ -819,6 +823,7 @@ def test_k017():
 # K018 push
 # ---------------------------------------------------------------------------
 def test_k018():
+    from test_module_09_kernel_work_binding import bound_services as services
     svc = services(programs={"fn": program(lambda r: {"v": r["v"] + 1})})
     s = spec("MapOp", {"program": "fn"}, inputs=[InputPort("input", "incremental")])
     kernel = OperatorKernel(s, services=svc, partition_id="p0")
@@ -842,6 +847,7 @@ def test_k018():
 # K019 finish
 # ---------------------------------------------------------------------------
 def test_k019():
+    from test_module_09_kernel_work_binding import bound_services as services
     from demiflow.data.aggregate import Count
     svc = services(programs={rid('occ-AggregateOp'): program((Count(),), 'aggregate')})
     s = spec('AggregateOp', {'aggregate_names': ['count()']},
@@ -864,6 +870,7 @@ def test_k019():
 # K020 snapshot
 # ---------------------------------------------------------------------------
 def test_k020():
+    from test_module_09_kernel_work_binding import bound_services as services
     svc = services(programs={"fn": program(lambda b: [{"v": r["v"]} for r in b])})
     s = spec("MapBatchesOp", {"program": "fn", "batch_size": 4, "batch_format": "rows"}, inputs=[InputPort("input", "incremental")])
     kernel = OperatorKernel(s, services=svc, partition_id="p0")
@@ -885,6 +892,7 @@ def test_k020():
 # K021 restore
 # ---------------------------------------------------------------------------
 def test_k021():
+    from test_module_09_kernel_work_binding import bound_services as services
     svc = services(programs={"fn": program(lambda r: {"v": r["v"] + 1})})
     s = spec("MapOp", {"program": "fn"}, inputs=[InputPort("input", "incremental")], state="auto_json")
     kernel = OperatorKernel(s, services=svc, partition_id="p0")
@@ -894,6 +902,8 @@ def test_k021():
     ref = svc.store.put(iter((raw,)), max_bytes=len(raw), media_type='application/x-demiflow-kernel-image-v3')
 
     restored = OperatorKernel(s, services=svc, partition_id="p0")
+    from test_module_09_restore_authorization import authenticated_contribution
+    restored._bind_restore(ref, contribution=authenticated_contribution(restored, ref))
     restored.restore(ref)
     restored.start()
     assert restored._emitted == 1  # output cursor restored
@@ -904,7 +914,11 @@ def test_k021():
     assert exc.value.code == "INCOMPATIBLE_HISTORY"
 
     # Route / partition change is rejected.
-    other = OperatorKernel(s, services=svc, partition_id="p1")
+    from dataclasses import replace
+    other_svc = services(store=svc.store, programs=svc.programs)
+    other_svc.work = replace(svc.work, work_id="b"*64, partition_id="p1")
+    other = OperatorKernel(s, services=other_svc, partition_id="p1")
+    other._bind_restore(ref, contribution=authenticated_contribution(other, ref))
     with pytest.raises(DataflowError) as exc:
         other.restore(ref)
     assert exc.value.code == "INCOMPATIBLE_HISTORY"
@@ -914,6 +928,7 @@ def test_k021():
 # K022 close
 # ---------------------------------------------------------------------------
 def test_k022():
+    from test_module_09_kernel_work_binding import bound_services as services
     closed = []
 
     class Fn:
