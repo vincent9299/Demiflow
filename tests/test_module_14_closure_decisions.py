@@ -33,6 +33,21 @@ def put(store, value, media='application/octet-stream'):
     return store.put(iter((raw,)), max_bytes=max(1, len(raw)), media_type=media)
 
 
+def staged_program(store, bounds, directory):
+    """Produce the complete current06 carrier even in projection-fault tests."""
+    from demiflow.data.plan import CallableSpec
+    from demiflow.execution.seal import plan as seal
+    from demiflow.execution.seal.business_sources import SourceFile
+    source_path = directory / 'original_business.py'
+    source_path.write_text('value = 7\n')
+    declaration = d.ProgramDeclaration(identity('occurrence'), CallableSpec.create(lambda row: row),
+                                       None, None, {})
+    root = seal._stage_one_program(declaration, store=store, bounds=bounds,
+        sources={'original_business': SourceFile.capture(source_path)})
+    assert root.media_type == PROGRAM
+    return root, json.loads(b''.join(store.read(root, max_bytes=root.size_bytes)))
+
+
 def trace(journal, root, bounds):
     return gc._Trace(journal, bounds, typed_roots=True).walk(roots=(root,))
 
@@ -262,11 +277,11 @@ def test_origin_failure_preserves_prior_owner_and_no_guessed_root(tmp_path, prov
 
 def test_program_v4_uses_only_public_sealed_payload_and_source_projection(tmp_path, provider_contracts):
     with original_store(tmp_path) as (journal, store, bounds):
-        payload = put(store, b'opaque program payload', 'application/x-demiflow-program-payload-v3')
-        source = put(store, b'# original business source\n', 'text/x-python')
+        _, value = staged_program(store, bounds, tmp_path)
+        payload = d.ArtifactRef(**value['payload_ref'])
+        source = d.ArtifactRef(**value['business_sources']['original_business'])
         business = put(store, b'not a material dependency')
-        value = dict(schema='demiflow.dataflow_program.v4', payload_ref=asdict(payload),
-            source_refs={'module': asdict(source)}, code_identity={'ordinary': asdict(business)})
+        value['code_identity']['ordinary'] = asdict(business)
         provider_contracts.register(PROGRAM, value, (payload, source))
         root = put(store, value, PROGRAM)
         assert hold(journal, root, 'loaded', bounds).present
@@ -285,18 +300,9 @@ def test_program_v4_uses_only_public_sealed_payload_and_source_projection(tmp_pa
 
 @pytest.mark.parametrize('version', [3, 4])
 def test_actual_program_producer_and_roots_survive_gc_and_cold_read(tmp_path, version):
-    from demiflow.data.plan import CallableSpec
     from demiflow.execution.seal import plan as seal
-    from demiflow.execution.seal.business_sources import SourceFile
     with original_store(tmp_path) as (journal, store, bounds):
-        source_path = tmp_path / 'original_business.py'
-        source_path.write_text('value = 7\n')
-        declaration = d.ProgramDeclaration(identity('occurrence'), CallableSpec.create(lambda row: row),
-                                           None, None, {})
-        root = seal._stage_one_program(declaration, store=store, bounds=bounds,
-            sources={'original_business': SourceFile.capture(source_path)})
-        assert root.media_type == PROGRAM
-        manifest = json.loads(b''.join(store.read(root, max_bytes=root.size_bytes)))
+        root, manifest = staged_program(store, bounds, tmp_path)
         if version == 3:
             # Retain the exact historical field grammar after current06's
             # real producer has supplied the original payload/source bytes.
@@ -412,9 +418,10 @@ def test_actual_origin_codec_and_m13_alternating_members_gc_and_cold_index(tmp_p
 @pytest.mark.parametrize('fault', ['changed_fields', 'missing_payload', 'cancel', 'deadline'])
 def test_program_v4_projection_failure_preserves_original_bytes(tmp_path, provider_contracts, fault):
     with original_store(tmp_path) as (journal, store, bounds):
-        child = put(store, b'original program payload', 'application/x-demiflow-program-payload-v3')
-        value = dict(schema='demiflow.dataflow_program.v4', payload_ref=asdict(child))
-        provider_contracts.register(PROGRAM, value, (child,))
+        _, value = staged_program(store, bounds, tmp_path)
+        child = d.ArtifactRef(**value['payload_ref'])
+        source = d.ArtifactRef(**value['business_sources']['original_business'])
+        provider_contracts.register(PROGRAM, value, (child, source))
         if fault == 'changed_fields': value['unrecognized'] = True
         root = put(store, value, PROGRAM)
         if fault == 'missing_payload': (store._objects / child.key).unlink()
