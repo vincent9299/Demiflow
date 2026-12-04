@@ -789,3 +789,97 @@ def test_a_cut_takes_only_its_own_range_and_later_accepted_output_does_not_block
             assert [row.inline['id'] if isinstance(row.inline, dict) else row.inline for row in rest] in ([4, 5], [{'id': 4}, {'id': 5}]) or len(rest) == 2
         finally:
             sub.close()
+
+
+# -- M09-WHOLE-NATIVE-SOURCE-BATCH-3 (second ruling: source identity leaf) ------------------------
+# Contract: CONTRACT-DECISIONS-FOLLOWUP-20261204 #native-source. Module 16 owns the codec of
+# ``demiflow.source.rows.v1``. With 16's module present these run against it; where this tree
+# does not carry it they are recorded as not executed.
+
+def _source_fixture(tmp_path=None):
+    source_native = pytest.importorskip('demiflow.execution.contracts.source_native')
+    if not hasattr(source_native, 'encode_source_rows'):
+        pytest.skip('needs module 16 source rows codec')
+    import pyarrow as pa
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.contracts.recovery_contract import identity
+    schema_ref = ArtifactRef('a' * 64, 10, 'store', 'objects/' + 'a' * 64, 'application/x-demiflow-arrow-schema')
+    batch = pa.RecordBatch.from_pydict({'id': [10, 11, 12], 'name': ['x', 'y', None]})
+
+    def identities(count=3, start=5, schema=schema_ref):
+        return tuple(source_native.SourceNativeIdentity(identity(['source-row', index]),
+            {'version': 3, 'fragment_id': 0, 'row_offset': index}, start + index, schema)
+            for index in range(count))
+    return SimpleNamespace(module=source_native, pa=pa, batch=batch, identities=identities, schema_ref=schema_ref)
+
+
+def test_source_batch_leaf_labels_the_same_body_with_original_identities():
+    from demiflow.execution.outputs.arrow_rows import source_batch_leaf
+    f = _source_fixture()
+    bounds = _bounds()
+    leaf = source_batch_leaf(f.batch, f.identities(), bounds=bounds)
+    # The body is shared, the business schema is unchanged and only engine metadata is added.
+    assert leaf.schema.names == f.batch.schema.names and leaf.num_rows == 3
+    assert all(a.buffers()[1].address == b.buffers()[1].address
+               for a, b in zip(leaf.columns[:1], f.batch.columns[:1]))
+    assert set(leaf.schema.metadata) == {f.module.SOURCE_ROWS_KEY}
+    assert f.module.source_rows_metadata(leaf, bounds=bounds) == f.identities()
+    # Count, type, schema, double authority and budget violations are refused before a leaf exists.
+    for arguments in ((f.batch, f.identities(2)), (f.batch, list(f.identities()) + [f.identities()[0]]),
+                      (f.pa.Table.from_batches([f.batch]), f.identities()), (f.batch, [1, 2, 3]),
+                      (leaf, f.identities()),
+                      (f.batch.replace_schema_metadata({f.module.RESULT_ROWS_KEY: b'{}'}), f.identities())):
+        with pytest.raises(DataflowError) as error:
+            source_batch_leaf(*arguments, bounds=bounds)
+        assert error.value.code in ('FENCED', 'INVALID_CONTRACT')
+    other = f.identities(1, schema=f.schema_ref.__class__('b' * 64, 10, 'store', 'objects/' + 'b' * 64,
+                                                          f.schema_ref.media_type))
+    with pytest.raises(DataflowError) as error:
+        source_batch_leaf(f.batch, (*f.identities(2), *other), bounds=bounds)
+    assert error.value.code == 'INVALID_CONTRACT'
+    with pytest.raises(DataflowError) as error:
+        source_batch_leaf(f.batch, f.identities(), bounds=_bounds(max_pending_events=2))
+    assert error.value.code == 'BUDGET_EXCEEDED'
+    empty = source_batch_leaf(f.batch.slice(0, 0), (), bounds=bounds)
+    assert empty.num_rows == 0 and f.module.source_rows_metadata(empty, bounds=bounds) == ()
+
+
+def test_reading_a_source_leaf_returns_the_original_records_not_terminal_identities():
+    import io
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.outputs.arrow_rows import PublishedArrowRows, source_batch_leaf
+    from demiflow.execution.storage.segments import ARROW_STREAM_MEDIA
+    f = _source_fixture()
+    bounds = _bounds()
+    leaf = source_batch_leaf(f.batch, f.identities(), bounds=bounds)
+    sink = f.pa.BufferOutputStream()
+    with f.pa.ipc.new_stream(sink, leaf.schema) as writer:
+        writer.write_batch(leaf)
+    raw = sink.getvalue().to_pybytes()
+    ref = ArtifactRef('c' * 64, len(raw), 'store', 'objects/' + 'c' * 64, ARROW_STREAM_MEDIA)
+    schemas = SimpleNamespace(bounds=bounds, read=lambda value: f.batch.schema,
+                              store=SimpleNamespace(read=lambda value, max_bytes: iter((raw,))))
+    unit = PublishedArrowRows(ref, rows=3, first=None, schema_ref=f.schema_ref, schemas=schemas)
+    assert unit.identities == f.identities() and unit.positions is None
+    records = []
+    while unit.index < 3:
+        records.append(unit.record())
+        unit.index += 1
+    expected = f.identities()
+    for record, original, value in zip(records, expected, f.batch.to_pylist()):
+        # The original Record identity, sequence, position, schema and materials, verbatim.
+        assert (record.record_id, record.sequence, record.schema_ref, record.material_refs) == (
+            original.record_id, original.sequence, original.schema_ref, original.material_refs)
+        assert dict(record.source_position) == {'version': 3, 'fragment_id': 0,
+                                                'row_offset': original.sequence - 5}
+        assert record.inline == value
+    unit.index = 0
+    assert list(unit.values()) == f.batch.to_pylist()
+    # A leaf whose identities name another schema than the publication is refused.
+    with pytest.raises(DataflowError) as error:
+        PublishedArrowRows(ref, rows=3, first=None, schema_ref=ArtifactRef('d' * 64, 10, 'store',
+            'objects/' + 'd' * 64, f.schema_ref.media_type), schemas=schemas)
+    assert error.value.code == 'CORRUPT_ARTIFACT'
+    with pytest.raises(DataflowError) as error:
+        PublishedArrowRows(ref, rows=2, first=None, schema_ref=f.schema_ref, schemas=schemas)
+    assert error.value.code == 'CORRUPT_ARTIFACT'

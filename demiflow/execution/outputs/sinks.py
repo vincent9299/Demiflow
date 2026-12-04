@@ -931,6 +931,14 @@ def _publication_blocks(window, manifest, *, store, bounds, batch_rows, publicat
                             value.validate(full=True)
                             if value.num_rows != count or expected is None:
                                 raise DataflowError('INVALID_CONTRACT', 'native segment differs from row count or schema')
+                            leaf_metadata = value.schema.metadata or {}
+                            if b'demiflow.source.rows.v1' in leaf_metadata:
+                                # A source identity leaf's body is the business
+                                # batch; its identity label is engine metadata
+                                # and never part of the published schema.
+                                value = value.replace_schema_metadata({key: item
+                                    for key, item in leaf_metadata.items()
+                                    if key != b'demiflow.source.rows.v1'} or None)
                             if output_schema is not None:
                                 from .output_schema import project_batch
                                 value = project_batch(value, output_schema, bounds,

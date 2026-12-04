@@ -21,6 +21,43 @@ def pack_result(batch, positions, *, source_id, split_id, version, occurrence, s
     return pa.RecordBatch.from_arrays([batch.to_struct_array(), positions.to_struct_array()], schema=schema)
 
 
+_SOURCE_ROWS_KEY = b'demiflow.source.rows.v1'
+_RESULT_ROWS_KEY = b'demiflow.result.positions.v1'
+
+
+def source_batch_leaf(batch, identities, *, bounds):
+    """Label one original source batch with its rows' original Record identities.
+
+    The returned Arrow batch shares the body: only the schema metadata gains the
+    source identity leaf (``demiflow.source.rows.v1``), encoded by the
+    contracts codec in batch order. No row is copied, no identity is derived
+    and the business schema is unchanged. One identity per row, one schema for
+    the whole batch, and the original row and metadata bounds are checked
+    before the labelled batch exists.
+    """
+    import pyarrow as pa
+    from demiflow.execution.contracts.source_native import SourceNativeIdentity, encode_source_rows
+    if type(batch) is not pa.RecordBatch:
+        raise DataflowError('INVALID_CONTRACT', 'Source leaf requires the original Arrow RecordBatch')
+    if type(identities) not in (tuple, list) or len(identities) != batch.num_rows:
+        raise DataflowError('FENCED', 'Source identity count differs from its original batch')
+    if any(type(identity) is not SourceNativeIdentity for identity in identities):
+        raise DataflowError('INVALID_CONTRACT', 'Source leaf needs original typed identities')
+    metadata = dict(batch.schema.metadata or {})
+    if _SOURCE_ROWS_KEY in metadata or _RESULT_ROWS_KEY in metadata:
+        raise DataflowError('INVALID_CONTRACT', 'Arrow leaf cannot carry two identity authorities')
+    if len({identity.schema_ref for identity in identities}) > 1:
+        raise DataflowError('INVALID_CONTRACT', 'One source batch has one original schema')
+    if batch.num_rows > bounds.max_output_rows or batch.get_total_buffer_size() > bounds.max_resident_bytes:
+        raise DataflowError('BUDGET_EXCEEDED', 'Source batch exceeds its original read window')
+    validate_row_sizes(batch, bounds.max_row_bytes)
+    raw = encode_source_rows(tuple(identities), bounds=bounds)
+    if len(raw) > bounds.max_control_bytes:
+        raise DataflowError('BUDGET_EXCEEDED', 'Source identities exceed the original control budget')
+    metadata[_SOURCE_ROWS_KEY] = raw
+    return batch.replace_schema_metadata(metadata)
+
+
 def validate_row_sizes(batch, maximum):
     """Prove existing typed-row limits in bulk. Ambiguous rows use the original exact codec."""
     from demiflow.execution.contracts.record_codec import _value_upper
@@ -67,6 +104,13 @@ class PublishedArrowRows:
             if next(reader, None) is not None:
                 raise DataflowError('CORRUPT_ARTIFACT', 'terminal Arrow leaf contains additional batches')
         result.validate(full=True)
+        self.identities = None
+        if _SOURCE_ROWS_KEY in (result.schema.metadata or {}):
+            # A source identity leaf: the body is the business batch itself and
+            # every row carries its original Record identity verbatim.
+            self._read_source_leaf(result, rows=rows, schema=schema, schema_ref=schema_ref, ref=ref,
+                                   bounds=bounds, nullable_projection=nullable_projection)
+            return
         if (schema is None or result.num_rows != rows or result.schema.names != ['value', 'position']
                 or not pa.types.is_struct(result.column(0).type) or not pa.types.is_struct(result.column(1).type)
                 or result.column(0).null_count or result.column(1).null_count):
@@ -100,6 +144,31 @@ class PublishedArrowRows:
         self.index = 0
         self.bytes = self.batch.get_total_buffer_size() + self.positions.get_total_buffer_size() + ref.size_bytes
 
+    def _read_source_leaf(self, result, *, rows, schema, schema_ref, ref, bounds, nullable_projection):
+        from demiflow.execution.contracts.source_native import source_rows_metadata
+        if schema is None or result.num_rows != rows:
+            raise DataflowError('CORRUPT_ARTIFACT', 'terminal Arrow batch shape differs from its publication')
+        # The contracts codec refuses a leaf carrying both identity authorities
+        # and an identity count that differs from the rows.
+        identities = source_rows_metadata(result, bounds=bounds)
+        if any(identity.schema_ref != schema_ref for identity in identities):
+            raise DataflowError('CORRUPT_ARTIFACT', 'source identity differs from its declared schema')
+        metadata = {key: value for key, value in (result.schema.metadata or {}).items()
+                    if key != _SOURCE_ROWS_KEY}
+        value = result.replace_schema_metadata(metadata or None)
+        if nullable_projection:
+            from .output_schema import project_batch
+            self.batch = project_batch(value, schema, bounds, retained=6 * ref.size_bytes + 65536)
+        else:
+            if not value.schema.equals(schema, check_metadata=True):
+                raise DataflowError('CORRUPT_ARTIFACT', 'terminal Arrow batch differs from its declared schema')
+            self.batch = value
+        self.identities, self.positions, self.lineage = identities, None, {}
+        self.schema_ref, self.bounds, self.index = schema_ref, bounds, 0
+        # The decoded identities stay alive beside the batch and its IPC body.
+        self.bytes = (self.batch.get_total_buffer_size() + ref.size_bytes
+                      + 4 * len(result.schema.metadata[_SOURCE_ROWS_KEY]))
+
     def row_workspace(self):
         """Bound the current row's Python value, position and typed encoding.
 
@@ -129,6 +198,13 @@ class PublishedArrowRows:
             # retained window and this batch's authenticated parent buffers.
             admit(self.row_workspace())
         value = self.batch.slice(i, 1).to_pylist()[0]
+        if self.identities is not None:
+            # The original Record, exactly: nothing is derived from the terminal.
+            from demiflow.execution.contracts.dataflow import thaw_json
+            original = self.identities[i]
+            return Record(original.record_id, thaw_json(original.source_position), None, value,
+                          len(_encode_payload(value, max_bytes=self.bounds.max_row_bytes)), original.sequence,
+                          original.schema_ref, material_refs=original.material_refs)
         position = self.positions.slice(i, 1).to_pylist()[0]
         position['version'] = lineage['version']
         source_record = identity([lineage['source'], lineage['split'], position])
