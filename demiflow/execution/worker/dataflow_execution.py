@@ -2297,6 +2297,8 @@ class DataflowWorkerExecutor:
             diagnostics = getattr(self._instance_services, 'diagnostics', None)
             if diagnostics is not None:
                 diagnostics.buffer.close()
+            from .program_loading import release_program_roots
+            release_program_roots(self)
             with self._control_lock:
                 self._closed = True
                 self._state = 'closed'

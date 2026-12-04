@@ -116,23 +116,27 @@ def _capture_sink_manifests(frozen_outputs, *, services, final, retained_metadat
                 return {sink: services.store.put(chunks, max_bytes=size, media_type=MANIFEST_MEDIA)}
 
 
-class _DeliveryContinuation:
+from .suspended_records import SuspendedRecords, SuspendedNative
+
+
+class _DeliveryContinuation(SuspendedRecords):
     """The original input iterator and its real roots across bounded steps."""
     def __init__(self, runner, command, *, prefetched=None, reservations=None):
+        self._init_record_roots(runner)
         self.runner, self.command = runner, command
         self.binding = runner._work_binding
         self.reservations = reservations
         self.context = copy_context()
         self.records = self.borrowed = self.raw = self.record = None
         self.after_close = None
-        self.decoder_bytes = self.record_bytes = 0
+        self.decoder_bytes = 0
         self.done = self.closed = False
         self.iterator = runner._receive_delivery_owned(command, prefetched=prefetched,
             reservations=reservations, owner=self)
 
     @property
     def retained_bytes(self):
-        return (0 if self.closed else 4096 + self.decoder_bytes + self.record_bytes
+        return (0 if self.closed else 4096 + self.decoder_bytes + self.held_record_bytes
                 + (0 if self.raw is None else len(self.raw)))
 
     def close_roots(self):
@@ -148,7 +152,7 @@ class _DeliveryContinuation:
                     setattr(self, name, None)
         if self.records is None:
             self.raw = self.record = None
-            self.decoder_bytes = self.record_bytes = 0
+            self.decoder_bytes = 0
         if len(failures) == 1:
             raise failures[0]
         if failures:
@@ -183,9 +187,10 @@ class _DeliveryContinuation:
         self.closed = True
 
 
-class _GraphFrame:
+class _GraphFrame(SuspendedRecords):
     """The original synchronous call's input and result roots until exit."""
-    def __init__(self, occurrence, record, kernel=None):
+    def __init__(self, runner, occurrence, record, kernel=None):
+        self._init_record_roots(runner)
         self.occurrence, self.record, self.kernel = occurrence, record, kernel
         self.inputs = None if kernel is None else kernel._batch
         self.raw = self.results = self.output = None
@@ -211,9 +216,10 @@ class _GraphFrame:
         self.record = self.output = self.inputs = self.kernel = None
 
 
-class _GraphContinuation:
+class _GraphContinuation(SuspendedRecords):
     """A suspended original DAG call stack, with no additional input queue."""
     def __init__(self, runner, record):
+        self._init_record_roots(runner)
         self.runner, self.context = runner, copy_context()
         self.record = record
         self.frames = []
@@ -223,34 +229,17 @@ class _GraphContinuation:
     def retain(self, occurrence, record, kernel=None):
         from demiflow.execution.contracts.record_codec import admit_workspace
         self.runner._frame_call(admit_workspace, 4096, self.runner.bounds)
-        frame = _GraphFrame(occurrence, record, kernel)
+        frame = _GraphFrame(self.runner, occurrence, record, kernel)
         self.frames.append(frame)
         return frame
 
     def retained_bytes(self, codec_args=()):
         if self.closed:
             return 0
-        records = {}
-        parent = getattr(self.runner, '_active_kernel', None)
-        delivery = getattr(self.runner, '_active_delivery', None)
-        excluded = {id(value) for value in codec_args}
-        for owner in (parent, delivery, getattr(self.runner, '_active_source', None),
-                      getattr(self.runner, '_active_input_handoff', None)):
-            if owner is not None and owner.record is not None:
-                excluded.add(id(owner.record))
-        if self.record is not None and id(self.record) not in excluded:
-            records[id(self.record)] = self.record
-        for frame in self.frames:
-            for record in (frame.record, frame.output):
-                if record is not None and id(record) not in excluded:
-                    records[id(record)] = record
-            if (frame.kernel is not None and frame.inputs is not None
-                    and frame.kernel._batch is not frame.inputs
-                    and (parent is None or parent.inputs is not frame.inputs)):
-                for record in frame.inputs:
-                    if id(record) not in excluded:
-                        records[id(record)] = record
-        return 4096 * (1 + len(self.frames)) + self.runner._peer.pending_record_bytes(tuple(records.values()))
+        # Each original frame retains native parents until its real iterator
+        # exits. Parent/layout aliases are unified by the physical index.
+        return (4096 * (1 + len(self.frames)) + self.held_record_bytes
+                + sum(frame.held_record_bytes for frame in self.frames))
 
     def close(self):
         if self.closed:
@@ -280,21 +269,20 @@ class _GraphContinuation:
         self.closed = True
 
 
-class _KernelContinuation:
+class _KernelContinuation(SuspendedRecords):
     """One original poll/finish iterator, context and reservation until exit."""
     def __init__(self, runner, occurrence, kernel, *, port=None, edge_id=None, allow_batch=True, reservation=None):
+        self._init_record_roots(runner)
         self.runner, self.occurrence, self.kernel = runner, occurrence, kernel
         self.binding, self.context = runner._work_binding, copy_context()
         self.port, self.allow_batch, self.reservation = port, allow_batch, reservation
         self.edge_id = edge_id
         self.ordinal = kernel._batch_ordinal
         self.results = self.record = None
-        self.record_bytes = 0
         # This is the original list, not a copy or a replacement input queue.
         # A synchronous batch invocation removes it from kernel._batch while
         # its suspended invocation still owns those same Records.
         self.inputs = kernel._batch
-        self.input_bytes = runner._peer.pending_record_bytes(self.inputs) if self.inputs else 0
         self.done = self.closed = False
         self.finish_requested = self.inputs_requested = False
         self.iterator = self._iterate()
@@ -303,8 +291,7 @@ class _KernelContinuation:
     def retained_bytes(self):
         if self.closed:
             return 0
-        transferred = self.input_bytes if self.kernel._batch is not self.inputs else 0
-        return 4096 + transferred + self.record_bytes
+        return 4096 + self.held_record_bytes
 
     def _iterate(self):
         from .checkpoint_window import growth_scope
@@ -314,11 +301,9 @@ class _KernelContinuation:
                     self.kernel.finish(self.port, wait_for_calls=False)))
             for record in self.results:
                 self.record = record
-                self.record_bytes = self.runner._peer.pending_record_bytes((record,))
                 yield from self.runner._output_steps(self.occurrence, record)
                 yield 1
                 self.record = None
-                self.record_bytes = 0
                 if self.finish_requested or self.inputs_requested:
                     return
 
@@ -349,18 +334,17 @@ class _KernelContinuation:
             else:
                 self.reservation.release()
         self.reservation = self.context = self.runner = self.kernel = self.inputs = self.record = None
-        self.record_bytes = self.input_bytes = 0
         self.closed = True
 
 
-class _SourceContinuation:
+class _SourceContinuation(SuspendedRecords):
     """One original source poll and its output handoff until actual exit."""
     def __init__(self, runner, source, split_id, reader, reservation):
+        self._init_record_roots(runner)
         self.runner, self.source, self.split_id, self.reader = runner, source, split_id, reader
         self.binding, self.context = runner._work_binding, copy_context()
         self.reservation = reservation
         self.poll = self.record = None
-        self.record_bytes = 0
         self.done = self.closed = False
         self.iterator = self._iterate()
 
@@ -368,11 +352,7 @@ class _SourceContinuation:
     def retained_bytes(self):
         if self.closed:
             return 0
-        # A reader may still own this exact pending Record. The runner already
-        # includes its charge; only the new suspended call metadata is added.
-        retained = (0 if self.record is self.reader.pending_record
-                    else self.record_bytes)
-        return 4096 + retained
+        return 4096 + self.held_record_bytes
 
     def _iterate(self):
         from demiflow.execution.pipeline.run_context import source_run_scope
@@ -382,7 +362,6 @@ class _SourceContinuation:
             self.poll = self.reader.next_record()
         if self.poll.status == 'record':
             self.record = self.poll.record
-            self.record_bytes = runner._peer.pending_record_bytes((self.record,))
             runner._after_source_accept(self.record)
             with growth_scope(self.reservation):
                 yield from runner._output_steps(self.source, self.record)
@@ -412,26 +391,28 @@ class _SourceContinuation:
             else:
                 self.reservation.release()
         self.reservation = self.context = self.runner = self.reader = self.poll = self.record = None
-        self.record_bytes = 0
         self.closed = True
 
 
-class _InputHandoff:
+class _InputHandoff(SuspendedRecords):
     """One original finite/replay reader transaction, without a new queue."""
     def __init__(self, runner, reader, occurrence, factory):
+        self._init_record_roots(runner)
         self.runner, self.reader, self.occurrence = runner, reader, occurrence
         self.binding, self.context = runner._work_binding, copy_context()
         self.reservation = self.record = None
-        self.record_bytes = 0
         self.empty = True
         self.native_records = ()
-        self.native_bytes = 0
+        self._native_values = SuspendedNative(runner)
         self.done = self.closed = False
         self.iterator = factory(self)
 
+    @property
+    def native_bytes(self):
+        return self._native_values.retained_bytes
+
     def retain(self, record):
         self.record = record
-        self.record_bytes = self.runner._peer.pending_record_bytes((record,))
 
     @property
     def extra_record_bytes(self):
@@ -442,8 +423,7 @@ class _InputHandoff:
     def retained_bytes(self):
         # A batch owns all of its row descriptors already. A hydrated probe
         # record is a separate root alongside the key batch and match indices.
-        extra = 0 if self.native_records else self.extra_record_bytes
-        return 0 if self.closed else 4096 + self.native_bytes + extra
+        return 0 if self.closed else 4096 + self.native_bytes + self.held_record_bytes
 
     def close(self):
         if self.closed:
@@ -459,7 +439,8 @@ class _InputHandoff:
             else:
                 self.reservation.release()
         self.reservation = self.context = self.runner = self.reader = self.record = None
-        self.record_bytes = 0
+        self.native_records = ()
+        self._native_values.close()
         self.closed = True
 
 
@@ -2045,7 +2026,7 @@ class WorkerGraphRunner:
             return 1  # A bounded original replay advance, without a new row.
         fragment, offset, batch = item
         matched = matching_indices(batch.column(0), self._join_probe_values)
-        owner.native_bytes = batch.get_total_buffer_size() + matched.get_total_buffer_size()
+        owner._native_values.replace((batch, matched))
         self._frame_call(admit_workspace, 0, self.bounds)
         self._source_window.accept_slice(count, charged)
         self._frame_metadata_bytes = None
@@ -2065,7 +2046,6 @@ class WorkerGraphRunner:
                     with growth_scope(reservation):
                         yield from self._output_steps(source, owner.record)
                     owner.record = None
-                    owner.record_bytes = 0
                     cursor += 1
                 else:
                     self._metrics[source]['rows_output'] = self._next_metric(source, 'rows_output', 1)
@@ -2079,21 +2059,30 @@ class WorkerGraphRunner:
                 yield 1
         finally:
             records.close()
-            owner.native_bytes = 0
+            batch = matched = item = None
+            owner._native_values.close()
         if not self._source_overlap and self._source_rows_since_cut >= self._source_quantum:
             self._source_checkpoint_paused = self._paused = True
             self._flush_metrics()
 
     def _accept_arrow_result(self, terminal_occurrence, batch, *, positions, producer,
                              source_split, version):
-        previous = (getattr(self, '_arrow_output_metadata_bytes', 0),
-                    getattr(self, '_arrow_output_records', ()), getattr(self, '_arrow_output_owner', None))
-        try:
-            return self._accept_arrow_result_owned(terminal_occurrence, batch, positions=positions,
-                producer=producer, source_split=source_split, version=version)
-        finally:
-            (self._arrow_output_metadata_bytes, self._arrow_output_records,
-             self._arrow_output_owner) = previous
+        holder = SuspendedRecords()
+        holder._init_record_roots(self)
+        native = SuspendedNative(self)
+        pending = getattr(self, '_arrow_pending_roots', None)
+        if pending is None:
+            pending = self._arrow_pending_roots = []
+        pending.append((holder, native))
+        self._arrow_current_records, self._arrow_current_native = holder, native
+        native.replace((batch, positions))
+        result = self._accept_arrow_result_owned(terminal_occurrence, batch, positions=positions,
+            producer=producer, source_split=source_split, version=version)
+        holder.native_records = ()
+        native.close()
+        pending.remove((holder, native))
+        self._arrow_current_records = self._arrow_current_native = None
+        return result
 
     def _accept_arrow_result_owned(self, terminal_occurrence, batch, *, positions, producer,
                                    source_split, version):
@@ -2129,9 +2118,7 @@ class WorkerGraphRunner:
                         native = native_arrow_records(packed, schema_ref=self._terminal_schema_ref,
                             bounds=self.bounds, admit=lambda size: self._frame_call(admit_workspace, size, self.bounds))
                         if native is not None:
-                            from demiflow.execution.contracts.record_codec import retained_records_bytes
-                            self._arrow_output_metadata_bytes = (retained_records_bytes(native, self.bounds)
-                                                                 - packed.get_total_buffer_size())
+                            self._arrow_current_records.native_records = native
                         break
                     except DataflowError as error:
                         if error.code != 'BUDGET_EXCEEDED' or count == 1:
@@ -2150,8 +2137,9 @@ class WorkerGraphRunner:
                         raise DataflowError('DEADLINE_EXCEEDED', 'terminal Arrow delivery credit deadline')
                     self._condition.wait(.01)
             self.services.check_stop()
-            self._frame_call(admit_workspace, packed.get_total_buffer_size()
-                + (65536 if native is not None else 2 * size + 65536), self.bounds)
+            self._frame_call(admit_workspace,
+                65536 if native is not None else packed.get_total_buffer_size() + 2 * size + 65536,
+                self.bounds)
             first = self._terminal_rows
             ref = self._terminal_blocks.append_arrow_batch(packed, durable=native is None)
             self._terminal_rows, self._terminal_bytes = self._terminal_blocks.rows, self._terminal_blocks.bytes
@@ -2186,6 +2174,7 @@ class WorkerGraphRunner:
             self._metrics[terminal_occurrence]['rows_output'] = self._next_metric(terminal_occurrence, 'rows_output', count)
             self._dirty_metrics.add(terminal_occurrence)
             native = packed = None
+            self._arrow_current_records.native_records = ()
             self._arrow_output_records = ()
             self._arrow_output_owner = None
             self._arrow_output_metadata_bytes = 0
@@ -2945,10 +2934,8 @@ class WorkerGraphRunner:
                 retained += handoff.retained_bytes
                 if handoff.record is not None and any(value is handoff.record for value in args):
                     retained -= handoff.extra_record_bytes
-            retained += getattr(self, '_arrow_output_metadata_bytes', 0)
-            arrow_records = getattr(self, '_arrow_output_records', ())
-            if arrow_records:
-                retained += self._peer.pending_record_bytes(arrow_records)
+            retained += sum(holder.held_record_bytes + native.retained_bytes
+                for holder, native in getattr(self, '_arrow_pending_roots', ()))
             # Logical channel byte credit may describe a large durable
             # reference. Only this ledger's actual descriptions/buffer add
             # to the work's physical owners; the peer owns its real body.
@@ -3849,7 +3836,6 @@ class WorkerGraphRunner:
                 if record.encoded_bytes > encoded_bytes - logical_bytes:
                     raise DataflowError('CORRUPT_ARTIFACT', 'Transfer exceeds its declared logical bytes')
                 owner.record = record
-                owner.record_bytes = self._peer.pending_record_bytes((record,))
                 self._frame_call(admit_workspace, 0, self.bounds)
                 from .whole_inputs import fixed_row_progress
                 already_processed, progress = ((False, None) if memory else fixed_row_progress(self, payload, count))
@@ -5063,6 +5049,14 @@ class WorkerGraphRunner:
             raise failures[0]
         if failures:
             raise BaseExceptionGroup('Original business roots have not all closed', failures)
+        # The business thread and all dependent callbacks have actually exited.
+        for holder, native in getattr(self, '_arrow_pending_roots', ()):
+            holder.native_records = ()
+            native.close()
+        self._arrow_pending_roots = []
+        self._arrow_current_records = self._arrow_current_native = None
+        self._arrow_output_records = ()
+        self._arrow_output_owner = None
         self._business_roots_closed = True
 
     def _close_queued_roots(self):

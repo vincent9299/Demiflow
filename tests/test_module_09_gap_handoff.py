@@ -22,7 +22,7 @@ from test_runtime_v3_x import make_bounds
 from test_d14_gap_capture import FakeStore, frame_call
 
 
-def fixture():
+def fixture(*, version=2):
     from demiflow.execution.contracts import local_boundary as boundary
     from demiflow.execution.contracts.dataflow_codec import wire_digest
     bounds = make_bounds()
@@ -54,8 +54,9 @@ def fixture():
     root = boundary.checkpoint_storage_key(assignment.action_id, 'a'*64)
     capture_id = boundary.checkpoint_gap_capture_key(root, **coords,
         **{k: v for k, v in gap.items() if k != 'start_range'}, work_id=work.work_id,
-        allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=2)
-    binding = dict(schema='demiflow.checkpoint_capture.v1', cut_key=root, cut_id='a'*64,
+        allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=2,
+        start_range=selected if version==2 else None)
+    binding = dict(schema=f'demiflow.checkpoint_capture.v{version}', cut_key=root, cut_id='a'*64,
         unit_id=boundary.checkpoint_logical_unit_id(**coords), plan_revision=assignment.plan_revision,
         role='material_only', request_digest='c'*64, completed=[], gap=gap,
         works=[dict(work_id=work.work_id, work_digest=wire_digest(work, 'PartitionWork', bounds),
@@ -164,9 +165,9 @@ def test_two_real_fragments_on_same_stream_keep_original_ids_through_failed_adop
     f=fixture();h=business(f)
     first=adoption(f,h)
     second_source=NS(**vars(f))
-    second_source.command=replace(f.command,capture_id='9'*64)
     second_source.selected=thaw_json(f.selected)
     second_source.selected['blocks'][0]['rows']=[[3,4]]
+    second_source.command=range_command(f, second_source.selected)
     second=adoption(second_source,h)
     assert first['material_capture_id']!=second['material_capture_id']
     assert first['gap']['stream']==second['gap']['stream']
@@ -297,3 +298,36 @@ def test_captured_event_uses_same_frozen_input_ranges_without_new_business_reads
     assert result['input_boundary'] == input_boundary(h)
     assert result['source_window_usage'] == ()
     h.gaps[0].close()
+
+
+def range_command(f, selected):
+    from demiflow.execution.contracts import local_boundary as boundary
+    binding=thaw_json(f.command.native_binding)
+    binding['gap']['start_range']=selected
+    gap=binding['gap'];lease=f.assignment.lease
+    key=boundary.checkpoint_gap_capture_key(binding['cut_key'],
+        plan_revision=f.assignment.plan_revision,stage_id=f.work.stage_id,partition_id=f.work.partition_id,
+        **{name:value for name,value in gap.items() if name!='start_range'},
+        work_id=f.work.work_id,allocation_id=lease.allocation_id,boot_id=lease.boot_id,
+        assignment_epoch=2,start_range=selected)
+    wire=control.checkpoint_capture_command(None,capture_id=key,role='material_only',
+        work_id=f.work.work_id,assignment_epoch=2,deadline_ms=10000,
+        gap_binding=None,native_binding=binding,bounds=f.bounds)
+    value=control.decode_checkpoint_capture_command(wire,bounds=f.bounds)
+    control.validate_checkpoint_capture_owner(value,assignment=f.assignment,work=f.work,assignment_epoch=2)
+    return value
+
+
+def test_range_identity_versions_and_original_material_retry():
+    f=fixture()
+    retry=range_command(f,thaw_json(f.selected))
+    assert retry.capture_id==f.command.capture_id and retry.native_binding==f.command.native_binding
+    legacy=fixture(version=1)
+    assert legacy.command.capture_id!=f.command.capture_id
+    assert legacy.command.native_binding['schema']=='demiflow.checkpoint_capture.v1'
+    different=thaw_json(f.selected);different['blocks'][0]['rows']=[[3,4]]
+    other=range_command(f,different)
+    assert other.capture_id!=retry.capture_id
+    bad=replace(other,capture_id=retry.capture_id)
+    with pytest.raises(DataflowError):
+        control.validate_checkpoint_capture_owner(bad,assignment=f.assignment,work=f.work,assignment_epoch=2)

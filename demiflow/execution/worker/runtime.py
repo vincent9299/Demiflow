@@ -599,6 +599,7 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
     if not isinstance(assignment, WorkerAssignment):
         raise DataflowError("INVALID_CONTRACT", "assignment must be a WorkerAssignment")
     bounds = assignment.bounds
+    loading_deadline = time.monotonic() + bounds.timeout_ms / 1000
     host_source_domains = _validate_host_source_domains(host_source_domains, bounds=bounds)
     host_store_domains = _validate_host_store_domains(host_store_domains, bounds=bounds)
     if assignment.sealed.code_pin_ref.store_id not in host_store_domains:
@@ -619,23 +620,17 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
         _build_owner.store = store
     diagnostics = None
     try:
-        from .physical_composition import validate_physical_instance
-        from demiflow.execution.seal.plan import load_sealed_dataflow
-        from demiflow.execution.contracts.physical_composition import validate_assignment_physical_binding
-        # Reject a missing/stale binding before opening any program or state.
-        if assignment.physical_binding is None:
-            raise DataflowError('INCOMPATIBLE_HISTORY', 'Worker assembly requires its original actual physical binding')
-        validate_assignment_physical_binding(assignment.physical_binding, assignment=assignment, bounds=bounds)
-        graph, physical, pin = load_sealed_dataflow(assignment.sealed,
-            action_id=assignment.action_id, store=store, bounds=bounds)
-        validate_physical_instance(assignment, graph=graph, physical=physical, grant=journal._grant())
-        del graph, physical, pin
-        programs = load_worker_programs(assignment, store=store, bounds=bounds, cache=cache)
+        from .program_loading import load_bound_programs, check_loading_deadline
+        programs = load_bound_programs(assignment, store=store, bounds=bounds,
+            grant=journal._grant(), deadline=loading_deadline, cache=cache,
+            check_stop=transport.check_stop)
         journal.bind_request_policy_refs(getattr(programs, 'request_policy_refs', {}))
         request_control = journal.bind_request_control(assignment)
         for occurrence, (binding, configuration) in programs.prediction_bindings.items():
             programs[occurrence] = _bind_prediction_program(programs[occurrence], binding, configuration)
+        check_loading_deadline(loading_deadline, transport.check_stop)
         constants = read_execution_constants(assignment.sealed.constants_ref, store=store, bounds=bounds)
+        check_loading_deadline(loading_deadline, transport.check_stop)
         from demiflow.execution.hosts.configuration import NativeBudgetGuard
         from demiflow.execution.scheduler.native_limits import intersect_native_limits
         limits = intersect_native_limits(getattr(programs, "native_limits", None), assignment.native_limits)

@@ -13,19 +13,22 @@ from demiflow.execution.worker.restore_index import require_indexed_work, releas
 from test_runtime_v3_artifact_accounting import store_fixture
 
 
-def installed_fixture(store):
+def installed_fixture(store, *, version=3, phase="parked"):
     bounds = store._bounds
     work = PartitionWork('demiflow.partition_work.v1',
         compute_whole_work_id('action', 1, 'stage', 'p'), 'stage', 'p', (), ())
     state = ArtifactRef('a'*64, 10, store.store_id, 'a'*64, 'application/x-demiflow-cut-contribution-v4')
     image = ArtifactRef('b'*64, 10, store.store_id, 'b'*64, 'application/x-demiflow-recovery-image-v3')
-    value = dict(schema='demiflow.participant_restore_index.v2', run_id='run', action_id='action',
+    value = dict(schema=f'demiflow.participant_restore_index.v{version}', run_id='run', action_id='action',
         plan_id='c'*64, plan_revision=1, commit_id='d'*64, image_ref=asdict(image), members=[dict(
             participant_id=compute_participant_id('stage','p'), work_id=work.work_id, stage_id='stage', partition_id='p',
             work_digest=wire_digest(work,'PartitionWork',bounds), restore_ref=asdict(state),
-            phase='parked',origin_commit_id='e'*64,origin_image_ref=asdict(image),prior_assignment_epoch=3)])
+            phase=phase,origin_commit_id=('e' if phase=='parked' else 'd')*64,
+            origin_image_ref=asdict(replace(image,digest='f'*64,
+                media_type='application/x-demiflow-recovery-member-origin-v1')
+                if version==3 and phase=='parked' else image),prior_assignment_epoch=3)])
     raw = encode_restore_index(value,bounds=bounds)
-    ref = store.put(iter((raw,)),max_bytes=len(raw),media_type=MEDIA)
+    ref = store.put(iter((raw,)),max_bytes=len(raw),media_type=f'application/x-demiflow-participant-restore-index-v{version}')
     binding = restore_index_binding(value,index_ref=ref,bounds=bounds)
     executor = object.__new__(DataflowWorkerExecutor)
     executor.assignment = NS(run_id='run',action_id='action',plan_id='c'*64,plan_revision=1,
@@ -112,4 +115,25 @@ def test_parked_member_keeps_prior_epoch_and_only_current_work_opens_business_st
             validate_indexed_contribution(member,contribution)
         # Install/load permission authorizes index bytes only, not these refs.
         assert e._installed_restore_index['members'][0]['origin_commit_id']=='e'*64
+        release_restore_index(e)
+
+
+@pytest.mark.parametrize('version,phase', [(2,'parked'),(2,'resume'),(3,'parked'),(3,'resume')])
+def test_actual_versioned_index_reads_only_index_and_keeps_origin_semantics(tmp_path,monkeypatch,version,phase):
+    with store_fixture(tmp_path) as (_,store,_):
+        e,binding,work,state,_=installed_fixture(store,version=version,phase=phase)
+        read,original=[],store.read_into
+        def index_only(ref,destination):
+            assert asdict(ref)==dict(binding['index_ref'])
+            read.append(ref);return original(ref,destination)
+        monkeypatch.setattr(store,'read_into',index_only)
+        e.restore(restore_index=binding)
+        member=require_indexed_work(e,work,state)
+        assert member['phase']==phase and member['prior_assignment_epoch']==3
+        assert member['origin_image_ref']['media_type']==(
+            'application/x-demiflow-recovery-member-origin-v1' if version==3 and phase=='parked'
+            else 'application/x-demiflow-recovery-image-v3')
+        assert len(read)==1 and binding['schema']==f'demiflow.participant_restore_binding.v{version}'
+        # Neither the projection, current image nor business contribution was
+        # read by installation/mapping. Only the current work port may load it.
         release_restore_index(e)

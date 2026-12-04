@@ -3,7 +3,7 @@ from types import MappingProxyType
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
-def physical_instance_overhead(graph, stages, *, bounds, constants_ref):
+def _instance_inventory(graph, stages, *, bounds, constants_ref):
     """Pure original control/loading inventory; no work or model bytes.
 
     The graph/stage DTOs remain pinned by the physical executor. Its indexes
@@ -43,21 +43,30 @@ def physical_instance_overhead(graph, stages, *, bounds, constants_ref):
         loading_bytes = loading['loading_bytes'] + 2 * metadata
         if max(control_bytes, loading_bytes, control_bytes + loading_bytes) >= 2**63:
             return None
-        return MappingProxyType(dict(control_bytes=control_bytes, loading_bytes=loading_bytes))
+        return MappingProxyType(dict(control_bytes=control_bytes, loading_bytes=loading_bytes,
+                                     program_loading_bytes=loading['loading_bytes']))
     except DataflowError as error:
         if error.code not in ('BUDGET_EXCEEDED', 'UNSUPPORTED_CAPABILITY'):
             raise
         return None
 
 
-def validate_physical_instance(assignment, *, graph, physical, grant):
+def physical_instance_overhead(graph, stages, *, bounds, constants_ref):
+    """Public09 inventory stays the closed control/loading pair."""
+    value = _instance_inventory(graph, stages, bounds=bounds, constants_ref=constants_ref)
+    return None if value is None else MappingProxyType({key: value[key]
+        for key in ('control_bytes', 'loading_bytes')})
+
+
+def validate_physical_instance(assignment, *, graph, physical, grant, with_loading=False):
     from demiflow.execution.contracts.physical_composition import validate_physical_assignment
-    proof = physical_instance_overhead(graph, assignment.stages,
+    proof = _instance_inventory(graph, assignment.stages,
         bounds=assignment.bounds, constants_ref=assignment.sealed.constants_ref)
     if proof is None:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Physical Worker lacks a complete original fixed inventory')
-    composition = validate_physical_assignment(assignment, physical=physical, grant=grant, bounds=assignment.bounds, **proof)
-    return composition
+    composition = validate_physical_assignment(assignment, physical=physical, grant=grant,
+        bounds=assignment.bounds, **{key: proof[key] for key in ('control_bytes', 'loading_bytes')})
+    return (composition, proof['program_loading_bytes']) if with_loading else composition
 
 
 def original_work_stage(assignment, work):

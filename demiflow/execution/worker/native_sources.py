@@ -46,7 +46,7 @@ def advance_native_source(runner, source, split_id, reader, *, max_records, dead
 def _native_rows(runner, owner, source, split_id, rows, size, reservations):
     from .arrow_output import native_source_records
     from .checkpoint_window import growth_scope
-    from ..contracts.record_codec import admit_workspace, retained_records_bytes
+    from ..contracts.record_codec import admit_workspace
     from ..pipeline.run_context import source_run_scope
     remaining = list(reservations or ())
     try:
@@ -63,7 +63,6 @@ def _native_rows(runner, owner, source, split_id, rows, size, reservations):
         if records is None:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Admitted native source lacks its original layout proof')
         owner.native_records = records
-        owner.native_bytes = retained_records_bytes(records, runner.bounds)
         runner._frame_call(admit_workspace, 0, runner.bounds)
         runner._source_window.accept_slice(len(records), sum(record.encoded_bytes for record in records))
         runner._frame_metadata_bytes = None
@@ -97,7 +96,6 @@ def _native_rows(runner, owner, source, split_id, rows, size, reservations):
         for reservation in reversed(remaining):
             runner._checkpoint_window.undo_empty(reservation)
         owner.native_records = ()
-        owner.native_bytes = 0
 
 
 def direct_native_terminal(runner, source):

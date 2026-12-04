@@ -1268,6 +1268,7 @@ class OperatorKernel:
         self._port_order = tuple(port.name for port in spec.inputs)
         self._batch: list[Record] = []
         self._batch_holding = _SpoolHolding(services.bounds, getattr(services, 'native_workspace', None))
+        self._invoking_batches = []
         self._batch_retained_bytes = 0
         self._batch_deadline = None
         self._batch_ordinal = 0
@@ -1289,6 +1290,9 @@ class OperatorKernel:
         self._sort_owner_refs: list[ArtifactRef] = []
         self._ordering_iterators = []
         self._instances = []
+        import threading
+        self._instance_lock = threading.RLock()
+        self._private_declarations = {}
         self._calls = None
         self._concurrency = int(spec.configuration.get('concurrency') or 1)
         self._worker_scope = spec.configuration.get('callable_scope') == 'worker'
@@ -1509,8 +1513,23 @@ class OperatorKernel:
             instance.close(deadline=deadline)
         else:
             _close_instance(instance)
+        # Failed/unknown close retains the original decoded declaration.
+        self._private_declarations.pop(slot, None)
 
     def _create_instance(self, slot):
+        with self._instance_lock:
+            if (type(slot) is not int or not 0 <= slot < len(self._instances)
+                    or self._services.work != self._work_binding[0]
+                    or self._services.assignment_epoch != self._work_binding[1]):
+                raise _err('FENCED', 'Private program loading lost its original work slot')
+            if self._instances[slot] is not None:
+                return
+            if slot in self._private_declarations:
+                raise _err('FENCED', 'Failed private program still owns its original slot')
+            self._services.check_stop()
+            return self._create_instance_owned(slot)
+
+    def _create_instance_owned(self, slot):
         from dataclasses import replace
         from demiflow.data.plan import CallableSpec
         from demiflow.execution.kernels.task_scope import clone_resident_callable
@@ -1521,6 +1540,7 @@ class OperatorKernel:
             if self._program.load_private is None:
                 raise _err('INVALID_CONTRACT', 'task kernel requires a private verified program')
             declaration = self._program.load_private()
+            self._private_declarations[slot] = declaration
         # A by-reference function can still own mutable defaults. Detach the
         # admitted slots even when the surrounding declaration was reloaded.
         if self._shared_actor is None and isinstance(declaration, CallableSpec) and (
@@ -1772,7 +1792,7 @@ class OperatorKernel:
             expected = self._batch_membership.expected(self._batch_ordinal) if self._batch_membership else None
             if expected is None:
                 batch = tuple(self._batch)
-                self._replace_batch(())
+                self._replace_batch((), invoking=True)
                 self._batch_deadline = None
                 yield from self._invoke_batch(batch)
         if self._spec.kind in _STREAM_GROUP_KINDS:
@@ -1939,12 +1959,15 @@ class OperatorKernel:
             holding.commit(update)
         return holding
 
-    def _replace_batch(self, records):
+    def _replace_batch(self, records, *, invoking=False):
         batch = list(records)
         holding = self._batch_holding_for(batch)
-        old_holding = self._batch_holding
+        old_batch, old_holding = self._batch, self._batch_holding
         self._batch, self._batch_holding = batch, holding
-        old_holding.clear()
+        if invoking:
+            self._invoking_batches.append((old_batch, old_holding))
+        else:
+            old_holding.clear()
         self._batch_retained_bytes = holding.size if batch else 0
 
     def _push_batch(self, record: Record) -> Iterator[Record]:
@@ -1971,7 +1994,7 @@ class OperatorKernel:
             if expected is not None:
                 raise _err('INCOMPATIBLE_HISTORY', 'Native replay batch schema or block changed')
             batch = tuple(self._batch)
-            self._replace_batch(())
+            self._replace_batch((), invoking=True)
             self._batch_deadline = None
             yield from self._invoke_batch(batch)
             expected = self._batch_membership.expected(self._batch_ordinal) if self._batch_membership else None
@@ -1988,7 +2011,7 @@ class OperatorKernel:
         self._append_batch(record)
         if len(self._batch) >= (len(expected) if expected is not None else self._max_batch):
             batch = tuple(self._batch)
-            self._replace_batch(())
+            self._replace_batch((), invoking=True)
             self._batch_deadline = None
             yield from self._invoke_batch(batch)
 
@@ -2012,14 +2035,14 @@ class OperatorKernel:
                     self._batch_scan = scan
                     return  # Fresh partial batch keeps its original timer.
                 batch = tuple(self._batch[:count])
-                self._replace_batch(self._batch[count:])
+                self._replace_batch(self._batch[count:], invoking=True)
             else:
                 selected = select_replay_batch(self._batch, expected, self._services.bounds)
                 if selected is None:
                     self._batch_scan = scan
                     return
                 batch, remaining = selected
-                self._replace_batch(remaining)
+                self._replace_batch(remaining, invoking=True)
             if not self._batch:
                 self._batch_deadline = None
             # Leave every not-yet-emitted row in the original snapshot field,
@@ -2030,6 +2053,19 @@ class OperatorKernel:
                 return
 
     def _invoke_batch(self, batch):
+        # A suspended synchronous callback still owns the original batch even
+        # after it leaves the pending queue. Unknown exit keeps those roots;
+        # close retires them only after callbacks and instances really exit.
+        yield from self._invoke_batch_owned(batch)
+        self._release_invoking_batches()
+
+    def _release_invoking_batches(self):
+        while self._invoking_batches:
+            records, holding = self._invoking_batches.pop()
+            records.clear()
+            holding.clear()
+
+    def _invoke_batch_owned(self, batch):
         ordinal = self._batch_ordinal
         following = _next_control_count(ordinal, 'batch ordinal')
         if self._batch_membership is not None:
@@ -2182,7 +2218,7 @@ class OperatorKernel:
                     raise _err('INCOMPATIBLE_HISTORY', 'Native replay ended before original batch membership was complete')
             if self._batch:
                 batch = tuple(self._batch)
-                self._replace_batch(())
+                self._replace_batch((), invoking=True)
                 self._batch_deadline = None
                 yield from self._invoke_batch(batch)
         elif kind in _STREAM_GROUP_KINDS:
@@ -2213,7 +2249,8 @@ class OperatorKernel:
         only with the batch. Private groups are measured once per mutation, preserving exact
         alias accounting. Arbitrary task state remains measured on every read.
         """
-        batch_bytes = self._batch_holding.physical_size if self._batch else 0
+        batch_bytes = (self._batch_holding.physical_size if self._batch else 0) + sum(
+            holding.physical_size for _, holding in self._invoking_batches)
         group_bytes = 0
         if self._groups:
             if self._group_retained_bytes is None:
@@ -2996,10 +3033,12 @@ class OperatorKernel:
         if errors:
             self._raise_cleanup(errors)
         self._instances.clear()
+        self._private_declarations.clear()
         self._instance = None
         # Only actual exit discharges this kernel's original retained roots.
         self._batch.clear()
         self._batch_holding.clear()
+        self._release_invoking_batches()
         self._batch_retained_bytes = 0
         self._groups.clear()
         self._group_retained_bytes = 0
