@@ -579,3 +579,114 @@ def test_staged_material_registers_run_owned_content_with_the_real_providers(tmp
                 finally:
                     store.close()
     assert proved == ['registered']
+
+
+# -- M13-DEPENDENCY-TERMINAL-PREFIX-3 ------------------------------------------------------
+# Uses module 16's terminal prefix structures; skipped where this tree does not carry them.
+
+def _prefix_fixture():
+    terminal_prefix = pytest.importorskip('demiflow.execution.contracts.terminal_prefix')
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    digest = lambda letter: letter * 64
+    ref = lambda letter, size=10: dict(digest=digest(letter), size_bytes=size, store_id='store',
+        key='objects/' + digest(letter), media_type='application/x-demiflow-sink-manifest-v3')
+    work = lambda ordinal: digest('abcdef'[ordinal])
+
+    def ranges(*items):
+        return [dict(work_id=work(index), split_ordinal=0, chunk_ordinal=index, last_in_split=False,
+                     start=start, end=end, total_rows=total, data_ref=ref('1'))
+                for index, (start, end, total) in enumerate(items)]
+
+    def consumption(items, **changes):
+        value = dict(schema=terminal_prefix.CONSUMPTION_SCHEMA, action_id='action-1', plan_id=digest('2'),
+                     plan_revision=1, domain_id=digest('3'), sink_id='sink', terminal_id='terminal',
+                     action_kind='take', limit=3, accepted_rows=3, satisfied=True,
+                     ranges=ranges(*items), cut_id=digest('4'))
+        value.update(changes)
+        return value
+
+    def qualified(items, *, prior=None, confirmed=None):
+        return terminal_prefix.qualify_terminal_prefix(consumption(items), prior_ack=prior,
+            confirmed_work=confirmed or {}, bounds=_bounds())
+
+    def entry(index, total, chunk_ordinal=None):
+        return dict(work_id=work(index), total=total,
+                    manifest=dict(chunk=dict(split_ordinal=0, chunk_ordinal=index if chunk_ordinal is None else chunk_ordinal)))
+    return SimpleNamespace(module=terminal_prefix, digest=digest, ref=ref, work=work, consumption=consumption,
+                           qualified=qualified, entry=entry, ArtifactRef=ArtifactRef)
+
+
+def test_terminal_prefix_is_required_qualified_and_bound_to_the_cut():
+    from demiflow.execution.outputs.drained import _terminal_prefix
+    f = _prefix_fixture()
+    prefix = f.qualified([(0, 2, 2), (0, 1, 2)])
+    common = dict(cut_id=f.digest('4'), domain_id=f.digest('3'), sink_id='sink', bounds=_bounds())
+    frozen = _terminal_prefix(prefix, completion='terminal_satisfied', confirmed_work={}, **common)
+    assert frozen == prefix and frozen['schema'] == f.module.PREFIX_SCHEMA
+    # An ordinary prefix carries no terminal authority; a terminal stop needs its proof.
+    assert _terminal_prefix(None, completion='prefix', confirmed_work={}, **common) is None
+    for completion, value in (('prefix', prefix), ('source_exhausted', prefix), ('terminal_satisfied', None)):
+        with pytest.raises(DataflowError):
+            _terminal_prefix(value, completion=completion, confirmed_work={}, **common)
+    # Unqualified driver facts, another cut and different prefix roots are refused.
+    with pytest.raises(DataflowError):
+        _terminal_prefix(f.consumption([(0, 2, 2), (0, 1, 2)]), completion='terminal_satisfied',
+                         confirmed_work={}, **common)
+    with pytest.raises(DataflowError) as error:
+        _terminal_prefix(prefix, completion='terminal_satisfied', confirmed_work={},
+                         **dict(common, cut_id=f.digest('9')))
+    assert error.value.code == 'FENCED'
+    with pytest.raises(DataflowError) as error:
+        _terminal_prefix(prefix, completion='terminal_satisfied',
+                         confirmed_work={f.work(0): f.ArtifactRef(**f.ref('7'))}, **common)
+    assert error.value.code == 'FENCED'
+    prior = dict(commit_id=f.digest('5'), cut_id=f.digest('6'), sequence=1)
+    earlier = f.qualified([(1, 2, 2), (0, 2, 2)], prior=prior, confirmed={f.work(0): f.ref('7')})
+    roots = {f.work(0): f.ArtifactRef(**f.ref('7'))}
+    assert _terminal_prefix(earlier, completion='terminal_satisfied', confirmed_work=roots, **common) == earlier
+
+
+def test_terminal_prefix_ranges_must_equal_the_actually_accepted_entries():
+    from demiflow.execution.outputs.drained import _check_terminal_ranges
+    f = _prefix_fixture()
+    prefix = f.qualified([(0, 2, 2), (0, 1, 2)])
+    selected = [(f.entry(0, 2), 0, 2), (f.entry(1, 2), 0, 1)]
+    _check_terminal_ranges(prefix, selected)
+    for wrong in ([(f.entry(0, 2), 0, 2), (f.entry(1, 2), 0, 2)],      # more than was accepted
+                  [(f.entry(0, 2), 0, 2), (f.entry(1, 3), 0, 1)],      # another total
+                  [(f.entry(0, 2), 0, 2), (f.entry(1, 2, chunk_ordinal=5), 0, 1)],  # another chunk
+                  [(f.entry(0, 2), 0, 2)],                             # a consumed range this terminal lacks
+                  [(f.entry(0, 2), 0, 2), (f.entry(1, 2), 0, 1), (f.entry(2, 2), 0, 0)]):  # an unnamed entry
+        with pytest.raises(DataflowError) as error:
+            _check_terminal_ranges(prefix, wrong)
+        assert error.value.code == 'FENCED'
+
+
+def test_verify_rechecks_the_saved_terminal_prefix_against_its_output():
+    from demiflow.execution.outputs import drained_validation
+    f = _prefix_fixture()
+    prefix = f.qualified([(0, 2, 2), (0, 1, 2)])
+    facts = [(SimpleNamespace(work_id=f.work(0)), 'r0'), (SimpleNamespace(work_id=f.work(1)), 'r1')]
+    arguments = dict(confirmed_work={}, store=None, bounds=_bounds(), action_id='action-1')
+    carrying = lambda value: SimpleNamespace(completion='terminal_satisfied', terminal_prefix=value)
+    other = f.qualified([(0, 2, 2), (0, 0, 2)]) if False else None
+    # Another proof than the one the output carries, other roots, or other members are refused
+    # before any material is read.
+    for output, facts_, changes in (
+            (carrying(None), facts, {}),
+            (SimpleNamespace(completion='prefix', terminal_prefix=prefix), facts, {}),
+            (carrying(prefix), facts, dict(confirmed_work={f.work(0): f.ArtifactRef(**f.ref('7'))})),
+            (carrying(prefix), facts[:1], {})):
+        with pytest.raises(DataflowError) as error:
+            drained_validation.verify(output, facts_, terminal_prefix=prefix, **dict(arguments, **changes))
+        assert error.value.code == 'FENCED'
+    assert 'terminal_prefix' in __import__('inspect').signature(drained_validation.verify).parameters
+
+
+def test_prepare_drained_output_accepts_the_terminal_prefix_keyword():
+    import inspect
+    from demiflow.execution.outputs.drained import prepare
+    from demiflow.execution.outputs.terminals import TerminalSubscription
+    for function in (prepare, TerminalSubscription.prepare_drained_output):
+        parameter = inspect.signature(function).parameters['terminal_prefix']
+        assert parameter.default is None and parameter.kind.name == 'KEYWORD_ONLY'

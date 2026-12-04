@@ -41,8 +41,48 @@ def admit(subscription, extra=()):
     return size
 
 
-def prepare(subscription, *, domain_id, sink_id, start_cursors, end_cursors, completion, cut_id, confirmed_work=None):
+def _terminal_prefix(prefix, *, completion, cut_id, domain_id, sink_id, confirmed_work, bounds):
+    """Freeze the qualified terminal prefix of a terminal-satisfied cut, or require none."""
+    if completion != 'terminal_satisfied':
+        if prefix is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Only a terminal-satisfied output carries a terminal prefix')
+        return None
+    if prefix is None:
+        raise DataflowError('FENCED', 'Terminal-satisfied output requires its qualified original prefix')
+    from dataclasses import asdict
+    from demiflow.execution.contracts.terminal_prefix import PREFIX_SCHEMA, freeze_terminal_prefix
+    prefix = freeze_terminal_prefix(prefix, bounds=bounds)
+    if (prefix['schema'] != PREFIX_SCHEMA
+            or (prefix['cut_id'], prefix['domain_id'], prefix['sink_id']) != (cut_id, domain_id, sink_id)):
+        raise DataflowError('FENCED', 'Terminal prefix belongs to another cut, domain or sink')
+    # The roots 13 authenticated from the previous ACK are the same ones this
+    # preparation skips; neither side may substitute its own.
+    if ({key: dict(value) for key, value in prefix['confirmed_work'].items()}
+            != {key: asdict(ref) for key, ref in confirmed_work.items()}):
+        raise DataflowError('FENCED', 'Terminal prefix and confirmed output roots differ')
+    return prefix
+
+
+def _check_terminal_ranges(prefix, selected):
+    """The frozen driver facts must be exactly this terminal's accepted entries."""
+    ranges = {item['work_id']: item for item in prefix['ranges']}
+    chosen = set()
+    for entry, start, end in selected:
+        item = ranges.get(entry['work_id'])
+        chunk = entry['manifest']['chunk']
+        if (item is None or (item['start'], item['end'], item['total_rows']) != (start, end, entry['total'])
+                or (item['split_ordinal'], item['chunk_ordinal']) != (chunk['split_ordinal'], chunk['chunk_ordinal'])):
+            raise DataflowError('FENCED', 'Terminal prefix differs from the actually accepted output range')
+        chosen.add(entry['work_id'])
+    if any(item['start'] < item['end'] and work_id not in chosen for work_id, item in ranges.items()):
+        raise DataflowError('FENCED', 'Terminal prefix names output this terminal did not accept')
+
+
+def prepare(subscription, *, domain_id, sink_id, start_cursors, end_cursors, completion, cut_id, confirmed_work=None,
+            terminal_prefix=None):
     confirmed_work = {} if confirmed_work is None else confirmed_work
+    terminal_prefix = _terminal_prefix(terminal_prefix, completion=completion, cut_id=cut_id, domain_id=domain_id,
+        sink_id=sink_id, confirmed_work=confirmed_work, bounds=subscription._bounds)
     if len(confirmed_work) > subscription._bounds.max_pending_events:
         raise DataflowError('BUDGET_EXCEEDED', 'Confirmed output roots exceed the original work window')
     admit(subscription, confirmed_work)
@@ -51,7 +91,8 @@ def prepare(subscription, *, domain_id, sink_id, start_cursors, end_cursors, com
     if pending is not None:
         output = pending['output']
         if (dict(output.start_cursors) != dict(start_cursors) or dict(output.end_cursors) != dict(end_cursors)
-                or output.completion != completion or pending.get('confirmed_work', {}) != confirmed_work):
+                or output.completion != completion or pending.get('confirmed_work', {}) != confirmed_work
+                or pending.get('terminal_prefix') != terminal_prefix):
             raise DataflowError('FENCED', 'Prepared output range cannot change inside its original cut')
         return output
     entries = list(subscription._accepted_outputs)
@@ -75,6 +116,8 @@ def prepare(subscription, *, domain_id, sink_id, start_cursors, end_cursors, com
         raise DataflowError('INVALID_CONTRACT', 'Drained output has no original accepted terminal range')
     if not set(confirmed_work) <= {entry['work_id'] for entry, _, _ in selected}:
         raise DataflowError('FENCED', 'Confirmed output names work outside the actual terminal window')
+    if terminal_prefix is not None:
+        _check_terminal_ranges(terminal_prefix, selected)
     bounds = subscription._bounds
     action_id = selected[0][0]['manifest']['action_id']
     from demiflow.execution.contracts.local_boundary import checkpoint_storage_key
@@ -115,8 +158,15 @@ def prepare(subscription, *, domain_id, sink_id, start_cursors, end_cursors, com
     validate_combined_manifest(value, action_id=action_id, sink_id=sink_id, bounds=bounds, kind='delta')
     raw = document(value, bounds.max_control_bytes)
     root = store.put(iter((raw,)), max_bytes=len(raw), media_type=MANIFEST_MEDIA)
-    output = DrainedDomainOutput('demiflow.drained_domain_output.v1', cut_id, domain_id, sink_id,
-        start_cursors, end_cursors, root, value['total_rows'], value['total_bytes'], completion)
+    if terminal_prefix is None:
+        output = DrainedDomainOutput('demiflow.drained_domain_output.v1', cut_id, domain_id, sink_id,
+            start_cursors, end_cursors, root, value['total_rows'], value['total_bytes'], completion)
+    else:
+        # The versioned carrier keeps the same qualified proof for cold
+        # recovery; its own validation ties the proof to this cut and extent.
+        output = DrainedDomainOutput('demiflow.drained_domain_output.v2', cut_id, domain_id, sink_id,
+            start_cursors, end_cursors, root, value['total_rows'], value['total_bytes'], completion,
+            terminal_prefix)
     # Count all passive fields before retaining a new pending range. Cursor maps
     # are frozen mappings; no user object or executable codec is involved.
     admit(subscription, (key, tuple(coverage), vars(output), confirmed_work))
@@ -125,7 +175,8 @@ def prepare(subscription, *, domain_id, sink_id, start_cursors, end_cursors, com
     reply = store.retain_closure(root, owner=cut_id)
     if reply.present is not True or reply.charged_bytes:
         raise DataflowError('UNKNOWN_EFFECT', 'Drained output original material closure is not fully held')
-    held = dict(output=output, coverage=tuple(coverage), confirmed_work=dict(confirmed_work))
+    held = dict(output=output, coverage=tuple(coverage), confirmed_work=dict(confirmed_work),
+                terminal_prefix=terminal_prefix)
     subscription._prepared_outputs[key] = held
     return output
 

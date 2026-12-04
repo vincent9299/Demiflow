@@ -649,10 +649,12 @@ class TerminalSubscription:
             held='reader' if entry is current else 'accepted',
             prepared=prepared))
 
-    def prepare_drained_output(self, *, domain_id, sink_id, start_cursors, end_cursors, completion, cut_id, confirmed_work=None):
+    def prepare_drained_output(self, *, domain_id, sink_id, start_cursors, end_cursors, completion, cut_id,
+                               confirmed_work=None, terminal_prefix=None):
         from .drained import prepare
         return prepare(self, domain_id=domain_id, sink_id=sink_id, start_cursors=start_cursors,
-                       end_cursors=end_cursors, completion=completion, cut_id=cut_id, confirmed_work=confirmed_work)
+                       end_cursors=end_cursors, completion=completion, cut_id=cut_id, confirmed_work=confirmed_work,
+                       terminal_prefix=terminal_prefix)
 
     def acknowledge_drained_output(self, output):
         from .drained import acknowledge
