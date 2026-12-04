@@ -13,7 +13,7 @@ from test_runtime_v3_d import env
 
 def test_private_json_read_admits_decoded_heap_before_any_io(tmp_path, monkeypatch):
     import hashlib
-    from demiflow.execution.contracts.record_codec import json_metadata_memory_bound
+    from demiflow.execution.contracts.record_codec import raw_workspace
     from demiflow.execution.storage import reading
     raw = b'{"a":[' + b'0,' * 100 + b'0]}'
     digest = hashlib.sha256(raw).hexdigest()
@@ -21,7 +21,8 @@ def test_private_json_read_admits_decoded_heap_before_any_io(tmp_path, monkeypat
     path = tmp_path / 'state' / (digest + '.json')
     path.write_bytes(raw)
     ref = dict(path='state/' + path.name, bytes=len(raw), sha256=digest)
-    peak = len(raw) * (json_metadata_memory_bound(1) + 4) + 65536
+    read_peak = 2 * len(raw) + 65536
+    peak = raw_workspace(raw, typed=False) + 65536
     deadline, seen = time.monotonic() + 30, []
     original = reading.read_plan_artifact
     def read(directory, reference, **kw):
@@ -31,8 +32,13 @@ def test_private_json_read_admits_decoded_heap_before_any_io(tmp_path, monkeypat
     monkeypatch.setattr(reading, 'read_plan_artifact', read)
     with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
         history._source_recovery_carrier(tmp_path, ref,
-            bounds=replace(bounds(), max_resident_bytes=peak - 1), deadline=deadline, max_bytes=10000)
+            bounds=replace(bounds(), max_resident_bytes=read_peak - 1), deadline=deadline, max_bytes=10000)
     assert not seen
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        history._source_recovery_carrier(tmp_path, ref,
+            bounds=replace(bounds(), max_resident_bytes=peak - 1), deadline=deadline, max_bytes=10000)
+    assert len(seen) == 1  # Actual bytes were read; no JSON tree was admitted.
+    seen.clear()
     assert history._source_recovery_carrier(tmp_path, ref,
         bounds=replace(bounds(), max_resident_bytes=peak), deadline=deadline, max_bytes=10000) == {'a': [0] * 101}
     assert len(seen) == 1

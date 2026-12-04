@@ -52,7 +52,7 @@ def _source_recovery_pages(context, kind, bounds, *, retained=(), deadline=None)
     while True:
         if deadline is not None and time.monotonic() >= deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Original source inventory exceeded its entry deadline')
-        held = owned_control_memory(retained, maximum=bounds.max_resident_bytes // 16)
+        held = owned_control_memory(retained, maximum=bounds.max_resident_bytes // 16, unique=True)
         remaining = bounds.max_resident_bytes // 16 - held
         if remaining < 4096:
             raise DataflowError('BUDGET_EXCEEDED', 'Original source inventory has no remaining page workspace')
@@ -157,21 +157,24 @@ def _capture_run_source_recovery(context, origin, bounds):
             for row in page['items']:
                 # The native row and compact digest's encoding coexist before
                 # construction; no raw JSON body survives in the snapshot.
-                owned_control_memory((origin, actions, entries, page, row, row),
-                                     maximum=bounds.max_resident_bytes // 16)
+                held = owned_control_memory((origin, actions, entries, page),
+                    maximum=bounds.max_resident_bytes // 16, unique=True)
+                # Only this row's identity projection is copied. All previous
+                # entries and the native page stay in their original owners.
+                owned_control_memory((row, row), maximum=bounds.max_resident_bytes // 16 - held)
                 key, digest = _source_recovery_identity(kind, row, bounds, retained=(origin, actions, entries, page))
                 item = kind, key, digest
                 size = len(document([kind, key, digest.hex()], maximum=bounds.max_control_bytes)) + 1
                 if encoded_bytes + size > bounds.max_control_bytes:
                     raise DataflowError('BUDGET_EXCEEDED', 'Original source recovery identities exceed the control bound')
                 held = owned_control_memory((origin, actions, entries, page, item),
-                                             maximum=bounds.max_resident_bytes // 16)
+                                             maximum=bounds.max_resident_bytes // 16, unique=True)
                 if held + 128 > bounds.max_resident_bytes // 16:
                     raise DataflowError('BUDGET_EXCEEDED', 'Original source identities cannot grow within their resident bound')
                 entries.append(item)
                 encoded_bytes += size
         del page
-    held = owned_control_memory((origin, actions, entries), maximum=bounds.max_resident_bytes // 16)
+    held = owned_control_memory((origin, actions, entries), maximum=bounds.max_resident_bytes // 16, unique=True)
     if held + 256 + 8 * len(entries) > bounds.max_resident_bytes // 16:
         raise DataflowError('BUDGET_EXCEEDED', 'Original source snapshot cannot freeze within its resident bound')
     return _SourceRecoverySnapshot(*origin, actions, tuple(entries))
@@ -228,15 +231,14 @@ def _source_recovery_decode(raw, state, bounds, page=()):
 
 
 def _source_recovery_carrier(directory, ref, *, bounds, deadline, max_bytes):
-    """Admit a private JSON carrier before the original public reader starts.
+    """Admit original reading bytes, then actual JSON structure before decode.
 
-    There can be at most one JSON node/key per encoded byte. Applying 16's
-    one-node format bound per byte avoids relying on a typical expansion or
-    that helper's maximum-node cap. This conservative proof also reserves the
-    encoded and Unicode copies and the reader's bounded chunk. A too-large
-    carrier stays unproved; no source capacity is released.
+    14 authenticates the bounded bytes first and invokes our admission before
+    json.loads. 16 scans that same bytearray without allocating the tree, so a
+    wide identifier is not charged as one container for every encoded byte.
+    The caller has already subtracted all retained source-recovery owners.
     """
-    from demiflow.execution.contracts.record_codec import admit_workspace, json_metadata_memory_bound
+    from demiflow.execution.contracts.record_codec import admit_workspace, raw_workspace
     from demiflow.execution.contracts.errors import PlanContractError
     from demiflow.execution.storage.reading import read_plan_artifact
     if type(ref) is not dict or type(ref.get('bytes')) is not int or ref['bytes'] < 0:
@@ -248,10 +250,15 @@ def _source_recovery_carrier(directory, ref, *, bounds, deadline, max_bytes):
         if time.monotonic() >= deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Original source carrier exceeded its entry deadline')
     check()
-    admit_workspace(size * (json_metadata_memory_bound(1) + 4) + 65536, bounds)
+    # The reader's bounded chunk and bytearray resize coexist before decode.
+    admit_workspace(2 * size + 65536, bounds)
+    def admit_decode(raw):
+        check()
+        admit_workspace(raw_workspace(raw, typed=False) + 65536, bounds)
     try:
         value = read_plan_artifact(directory, ref, max_bytes=min(max_bytes, bounds.max_state_bytes,
-            bounds.max_control_bytes), deadline=deadline, check_read=check)
+            bounds.max_control_bytes), deadline=deadline, check_read=check,
+            decode_admit=admit_decode)
     except PlanContractError as exc:
         code = 'BUDGET_EXCEEDED' if exc.reason == 'artifact_too_large' else 'CORRUPT_ARTIFACT'
         if exc.reason == 'unsafe_artifact':
