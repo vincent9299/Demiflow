@@ -1385,6 +1385,8 @@ def channel_material_refs(value, *, media_type, bounds=None):
     refs = [_ref_from_doc(state[key]) for key in ("buffer_segment", "seal_ref") if state[key] is not None]
     refs.extend(item.manifest_ref for item in channel_producer_completions(state))
     if 'demand_evidence' in state:
+        if type(bounds) is not Bounds:
+            _fail('INVALID_CONTRACT', 'Demand root projection requires original bounds')
         from .demand_evidence import read_evidence, evidence_roots
         refs.extend(evidence_roots(read_evidence(state['demand_evidence'], bounds=bounds), bounds=bounds))
     distribution = state.get('distribution')

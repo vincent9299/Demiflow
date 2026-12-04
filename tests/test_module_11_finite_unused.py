@@ -136,3 +136,42 @@ def test_shared_other_consumer_keeps_original_tail_and_historical_version_cannot
         result=verifier.prove()[(shared.edge_id,'p')]
         assert result.verified_frames==4 and result.selected_rows=={'c':1,'d':2}
         assert store.inspect(ref)
+
+
+def test_v3_downstream_stop_consumes_original_finite_prefix_without_local_limit_counter(tmp_path):
+    """11 consumes an already-authorized16 fact; graph authority stays with03."""
+    from demiflow.execution.contracts.dataflow import PartitionWork
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id, encode_wire
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.exchange.finite_unused import validate_finite_completed_input
+    import json
+    with store_fixture(tmp_path) as (_,store,_):
+        items,producer=finite_fixture(store)
+        bounds,store,physical,spec,member,state=setup(items,producer)
+        graph,cut,works=items[2],items[4],items[5]
+        target=works['c'];target_fact=authorized(items)
+        origin=PartitionWork('demiflow.partition_work.v1',compute_whole_work_id(graph.action_id,1,'limit','limit'),
+            'limit','limit',(),())
+        port=dict(occurrence_id=identity('downstream-limit'),input_port='main')
+        local=make_work_satisfaction(dict(schema='demiflow.work_satisfaction.v2',action_id=graph.action_id,
+            plan_id=physical.plan_id,plan_revision=1,work_id=origin.work_id,assignment_epoch=3,
+            kind='local_limit',occurrence_id=port['occurrence_id'],limit=1,accepted_rows=1,
+            satisfied_ports=[port],affected_inputs=[],boundary_frontier=dict(inputs=[],pending_inputs=[])),bounds=bounds)
+        payload=json.loads(encode_wire(origin,type_name='PartitionWork',bounds=bounds))['payload']
+        proof=make_work_satisfaction(dict(schema='demiflow.work_satisfaction.v3',kind='downstream_satisfied',
+            action_id=graph.action_id,plan_id=physical.plan_id,plan_revision=1,work_id=target.work_id,assignment_epoch=3,
+            affected_inputs=target_fact['affected_inputs'],boundary_frontier=target_fact['boundary_frontier'],
+            origins=[dict(run_id='run',allocation_id='limit-allocation',boot_id='limit-boot',work=payload,satisfaction=local)],
+            demand_edges=[dict(stream=dict(kind='edge',edge_id=identity('downstream-edge'),producer_partition='c',
+                target_partition='limit',route_epoch=1),consumer_work=payload,consumer_assignment_epoch=3,
+                origin_ids=[local['satisfaction_id']])]),bounds=bounds)
+        exact=project_finite_completion_coverage(spec=spec,partition='c',channel_state=state,
+            consumed_positions={'p':2},work_satisfactions=(proof,),store=store,bounds=bounds)
+        assert 'limit' not in proof and 'accepted_rows' not in proof
+        assert exact['inputs'][0]['coverage']['ranges']==[[0,2]]
+        assert exact['unused_inputs'][0]['coverage']['ranges']==[[2,4]]
+        assert validate_finite_completed_input(exact['inputs'][0],unused_inputs=exact['unused_inputs'],
+            member=member,work_satisfactions=(proof,),bounds=bounds)==2
+        with pytest.raises(DataflowError):
+            project_finite_completion_coverage(spec=spec,partition='c',channel_state=state,
+                consumed_positions={'p':0},work_satisfactions=(proof,),store=store,bounds=bounds)

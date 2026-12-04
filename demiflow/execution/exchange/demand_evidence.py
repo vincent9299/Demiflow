@@ -79,7 +79,7 @@ def freeze_evidence(value, *, bounds):
         ids.append(fact['satisfaction_id'])
         result.append(MappingProxyType(dict(origin, work=work, satisfaction=fact)))
     if ids != sorted(set(ids)): _fail('origins must be uniquely sorted by satisfaction_id')
-    normalized, order, owners = [], [], {}
+    normalized, order, owners, streams = [], [], {}, set()
     for entry in edges:
         _closed(entry, ('stream', 'consumer_work', 'consumer_assignment_epoch', 'origin_ids'))
         work = _work(entry['consumer_work'], bounds=bounds)
@@ -95,7 +95,11 @@ def freeze_evidence(value, *, bounds):
         for origin in result:
             if origin['work'].work_id == work.work_id and (origin['work'] != work or origin['satisfaction']['assignment_epoch'] != epoch):
                 _fail('consumer changes its original Limit work or epoch')
-        key = (checkpoint_stream_id(stream), work.work_id)
+        stream_key = tuple(stream[k] for k in ('edge_id', 'producer_partition', 'target_partition', 'route_epoch'))
+        if stream_key in streams: _fail('demand repeats an original stream consumer')
+        streams.add(stream_key)
+        #16's closed flat table uses original coordinates, never hash order.
+        key = (*stream_key, work.work_id, epoch)
         order.append(key)
         normalized.append(MappingProxyType(dict(stream=stream, consumer_work=work,
             consumer_assignment_epoch=epoch, origin_ids=tuple(used))))

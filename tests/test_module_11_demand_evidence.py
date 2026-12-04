@@ -75,6 +75,9 @@ def test_two_hop_proof_stays_flat_and_wire_roundtrips_original_works(tmp_path):
         assert ex.output_demand_evidence(first,'p')==public_evidence(whole,bounds=physical.bounds)
         assert read_evidence(evidence_document(whole,bounds=physical.bounds),bounds=physical.bounds)==whole
         assert merge_evidence((whole,leaf),bounds=physical.bounds)==whole
+        from demiflow.execution.contracts.work_satisfaction import freeze_demand_evidence
+        public=public_evidence(whole,bounds=physical.bounds)
+        assert freeze_demand_evidence(public,bounds=physical.bounds)==public
 
 
 def test_channel_v8_snapshot_restore_cut_projection_and_completion_media(tmp_path):
@@ -89,6 +92,8 @@ def test_channel_v8_snapshot_restore_cut_projection_and_completion_media(tmp_pat
         doc=json.loads(b''.join(store.read(ref,max_bytes=ref.size_bytes)))
         assert read_evidence(doc['demand_evidence'],bounds=physical.bounds)==proof
         assert channels.channel_material_refs(doc,media_type=ref.media_type,bounds=physical.bounds)==()
+        with pytest.raises(DataflowError,match='original bounds'):
+            channels.channel_material_refs(doc,media_type=ref.media_type)
         restored=channels.restore_channels((spec,),refs,services=_services(store))
         assert restored.snapshot_document(spec.channel_id)['demand_evidence']==doc['demand_evidence']
         contribution=CutContribution(cut.cut_id,completion.participant_id,'boot',(),{}, {spec.channel_id:asdict(ref)},(),(),{},False,
@@ -162,7 +167,8 @@ def test_original_chunk_work_payload_roundtrip_roots_and_sealed_domain(tmp_path)
         cp=policy(occurrences=tuple(o for s in (source,*physical.stages) for o in s.occurrences),
             handoff_mode='durable_incremental',max_chunk_spill_bytes=1<<20)
         spec=replace(spec,chunk_domain_id=cp.domain_id,storage_bytes=0)
-        physical=replace(physical,schema='demiflow.physical_dataflow.v7',stages=(source,*physical.stages),exchanges=(spec,),
+        upstream=replace(_channel('source','source','p'),chunk_domain_id=cp.domain_id,storage_bytes=0)
+        physical=replace(physical,schema='demiflow.physical_dataflow.v7',stages=(source,*physical.stages),exchanges=(upstream,spec),
             splits=(split,),chunk_policies={cp.domain_id:cp},checkpoint_storage_bytes=1<<20)
         physical=replace(physical,plan_id=compute_physical_digest(physical))
         root=store.put(iter((b'original',)),max_bytes=8,media_type='application/octet-stream')
@@ -177,6 +183,31 @@ def test_original_chunk_work_payload_roundtrip_roots_and_sealed_domain(tmp_path)
         ex=DeliveryExchange(bounds=physical.bounds,physical=physical,store=store)
         ex.record_input_satisfied(spec.edge_id,'c',evidence=public)
         assert ex.output_demand_evidence(spec,'p')==public
+        # Real16 v3/v5, original legal chunk and current-ACK completion root.
+        from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
+        from demiflow.execution.contracts.dataflow_codec import encode_wire, decode_wire, compute_participant_id
+        from demiflow.execution.contracts.local_boundary import checkpoint_input_id
+        target=replace(work,stage_id='stage-p',partition_id='p',work_id=compute_chunk_work_id('action-1',1,'stage-p','p',cp.domain_id,0,0))
+        port=dict(occurrence_id=next(s for s in physical.stages if s.stage_id=='stage-p').occurrences[0],input_port='in')
+        stream=dict(kind='edge',edge_id=upstream.edge_id,producer_partition='source',target_partition='p',route_epoch=upstream.route_epoch)
+        boundary=dict(input_id=checkpoint_input_id(target.work_id,port,stream),port=port,stream=stream,
+            coverage=dict(kind='edge',through_route=0,blocks=[]),cursor=None,state_ids=[])
+        fact=make_work_satisfaction(dict(schema='demiflow.work_satisfaction.v3',kind='downstream_satisfied',
+            action_id='action-1',plan_id=physical.plan_id,plan_revision=1,work_id=target.work_id,assignment_epoch=3,
+            affected_inputs=[port],boundary_frontier=dict(inputs=[boundary],pending_inputs=[]),**public),bounds=physical.bounds)
+        done=replace(_completion(physical,{},partition='p'),schema='demiflow.work_completion.v5',chunk=chunk,
+            work_id=target.work_id,participant_id=compute_participant_id(target.stage_id,target.partition_id,work_id=target.work_id),
+            source_window_usage=(),completion_reason='terminal_satisfied',work_satisfactions=(fact,))
+        raw=encode_wire(done,type_name='WorkCompletion',bounds=physical.bounds)
+        assert decode_wire(raw,type_name='WorkCompletion',bounds=physical.bounds)==done
+        completion_ref=store.put(iter((raw,)),max_bytes=len(raw),media_type=WORK_COMPLETION_MEDIA)
+        contribution=CutContribution(identity('retired-chunk'),done.participant_id,done.boot_id,(),{}, {},(),(),{},False,
+            schema='demiflow.dataflow_cut_contribution.v4',work_id=done.work_id,allocation_id=done.allocation_id,
+            assignment_epoch=done.assignment_epoch,completion_ref=completion_ref)
+        assert channels.read_cut_demand_evidence(contribution,physical=physical,store=store,bounds=physical.bounds,
+            material_roots=(completion_ref,))==proof
+        with pytest.raises(DataflowError,match='ACK'):
+            channels.read_cut_demand_evidence(contribution,physical=physical,store=store,bounds=physical.bounds,material_roots=())
         changed_chunk=replace(chunk,domain_id='f'*64)
         foreign_work=replace(work,chunk=changed_chunk,work_id=compute_chunk_work_id('action-1',1,'stage-c','c','f'*64,0,0))
         foreign_proof=proof_for(physical,spec,'c',work=foreign_work)
@@ -184,27 +215,33 @@ def test_original_chunk_work_payload_roundtrip_roots_and_sealed_domain(tmp_path)
 
 
 def test_new_v5_consumer_calls_official_complete_authorization_validation(tmp_path,monkeypatch):
-    """Only16's not-yet-shipped v5 validator is a contract double here."""
+    """Use the delivered16 v5 DTO and spy on its real authorization validator."""
     from demiflow.execution.contracts import work_satisfaction as contract
     with store_fixture(tmp_path) as (_,store,_):
         spec=_channel('input','p','c');physical=_physical(store,(),spec);proof=proof_for(physical,spec,'c')
         state=channels.open_channels((spec,),services=_services(store));done=_completion(physical,{},partition='c')
         refs=channels.snapshot_channels(state,cut=None,store=store,work_id=done.work_id,frontier=_frontier(closed=(spec.edge_id,)),demand_evidence=proof)
         done=replace(done,channels={k:dict(kind='whole_frontier',state_ref=asdict(v)) for k,v in refs.items()})
-        # Fields and DTO are original;16's new version guard is the only seam.
-        object.__setattr__(done,'schema','demiflow.work_completion.v5')
-        object.__setattr__(done,'work_satisfactions',(proof['origins'][0]['satisfaction'],))
+        from demiflow.execution.exchange.local_capture import persist_completion_boundary
+        boundary=persist_completion_boundary(work=proof['origins'][0]['work'], inputs=[], outputs=[],
+            pending_inputs=[],gaps=[],prefix=dict(inputs=[],outputs=[],output_positions=[]),state_ids=[],store=store,bounds=physical.bounds)
+        done=replace(done,schema='demiflow.work_completion.v5',source_window_usage=(),
+            work_satisfactions=(proof['origins'][0]['satisfaction'],),boundary_ref=boundary)
         seen=[]
+        original_validate=contract.validate_work_completion_satisfactions
         def validate(actual,values,*,bounds):
             assert actual is done and values is done.work_satisfactions and bounds==physical.bounds
             for v in values:
                 contract.freeze_work_satisfaction(v,bounds=bounds)
                 assert v['work_id']==actual.work_id and v['assignment_epoch']==actual.assignment_epoch
-            seen.append(actual);return values
+            seen.append(actual);return original_validate(actual,values,bounds=bounds)
         monkeypatch.setattr(contract,'validate_work_completion_satisfactions',validate)
         bound=channels.bind_completion_channels(done,cut=_cut(done),physical=physical,store=store,bounds=physical.bounds)
         assert seen and bound[spec.channel_id].media_type==channels.CHANNEL_STATE_MEDIA_V8
-        def reject(*args,**kwargs):raise DataflowError('FENCED','changed complete authorization set')
-        monkeypatch.setattr(contract,'validate_work_completion_satisfactions',reject)
-        with pytest.raises(DataflowError,match='complete authorization'):
+        monkeypatch.setattr(contract,'validate_work_completion_satisfactions',original_validate)
+        # Simulate corrupt received fields; the consumer must invoke the real
+        # validator even when the DTO was constructed before the corruption.
+        changed=proof_for(physical,spec,'c',epoch=4)['origins'][0]['satisfaction']
+        object.__setattr__(done,'work_satisfactions',(changed,))
+        with pytest.raises(DataflowError,match='another work satisfaction'):
             channels.read_completion_frontiers(done,physical=physical,store=store,bounds=physical.bounds)
