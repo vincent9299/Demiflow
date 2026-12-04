@@ -85,9 +85,9 @@ def whole_completion_bound(graph, physical, *, stage, work):
     Unknown members remain unknown through the format proof.
     """
     from demiflow.execution.worker.checkpoint_budget import work_completion_member_limits
-    from demiflow.execution.contracts.control_memory import work_completion_format_bound
-    return work_completion_format_bound(work_completion_member_limits(
-        graph, physical, stage=stage, work=work), schema='demiflow.work_completion.v4')
+    from demiflow.execution.contracts.completion_bounds import work_completion_format_bound
+    return _checked_completion_format(work_completion_format_bound(work_completion_member_limits(
+        graph, physical, stage=stage, work=work), schema='demiflow.work_completion.v4'))
 
 
 def check_action(kind, arguments=None):
@@ -207,19 +207,28 @@ def driver_control_retained_bound(graph, physical, *, bounds):
 def chunk_completion_bound(graph, physical, *, stage):
     """Read 09's complete chunk format from its original member proof."""
     from demiflow.execution.worker import checkpoint_budget
-    from demiflow.execution.contracts.completion_bounds import CompletionFormatBound
-    from demiflow.execution.contracts.dataflow_errors import DataflowError
     query = getattr(checkpoint_budget, 'chunk_completion_bound', None)
     if query is None:
         return None
-    value = query(graph, physical, stage=stage)
+    return _checked_completion_format(query(graph, physical, stage=stage))
+
+
+def _checked_completion_format(value):
+    """Keep the same complete 16 format proof for whole and chunk consumers.
+
+    Format owners count actual encode/decode/freeze coexistence. The compiler
+    neither copies their formula nor adds another copy allowance to that peak.
+    Unknown stays unknown; malformed or overflowing facts cannot authorize C.
+    """
+    from demiflow.execution.contracts.completion_bounds import CompletionFormatBound
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
     if value is None:
         return None
     if (type(value) is not CompletionFormatBound or any(type(amount) is not int
             or not 0 < amount < 2**63 for amount in (value.encoded_bytes,
                 value.decoded_resident_bytes, value.encode_peak_bytes, value.decode_peak_bytes))
             or value.peak_bytes < max(value.encoded_bytes, value.decoded_resident_bytes)):
-        raise DataflowError('INVALID_CONTRACT', 'Chunk completion requires its complete int63 format proof')
+        raise DataflowError('INVALID_CONTRACT', 'Completion requires its complete int63 format proof')
     return value
 
 

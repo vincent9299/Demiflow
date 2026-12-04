@@ -461,7 +461,7 @@ def bind_occurrences(
 
 def validate_graph(graph: DataflowGraph, *, bounds: Bounds) -> None:
     """Validate DAG structure, ports, reachability and recomputable identity."""
-    if graph.schema not in {_SCHEMA, "demiflow.dataflow_graph.v4"}:
+    if graph.schema not in {_SCHEMA, "demiflow.dataflow_graph.v4", "demiflow.dataflow_graph.v5"}:
         raise _error("INVALID_CONTRACT", "unexpected graph schema")
     if len(graph.nodes) + len(graph.jobs) > bounds.max_nodes:
         raise _error("BUDGET_EXCEEDED", "graph exceeds node budget")

@@ -1947,6 +1947,11 @@ def compile_physical_dataflow(
     if node_groups is not None and node_groups != execution.node_groups:
         raise _error('INVALID_CONTRACT', 'Physical compilation changed the original execution group declaration')
     _validate_execution_terminals(graph)
+    # This is only the owner's universal lower bound: every real carrier and
+    # completion/retained proof can add costs, never remove these minima.
+    # Refuse an impossible original C before querying program loading facts.
+    from demiflow.execution.scheduler.driver_control import control_base_capacity, control_budget_layout
+    control_budget_layout(capacity_bytes=control_base_capacity(bounds), raw_window_bytes=0)
     restricted = False
     try:
         # D11: the universal (any) candidate is always proved first.

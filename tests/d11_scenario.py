@@ -1,15 +1,12 @@
-"""D11 graphs across an original stage boundary (fusion=False).
+"""D11 placement components, preserving original data and small budgets.
 
-compile_limit and compile_limit_private_prompt are fully real: binary-file
-source with the 05 native bound (36e2f539), 16 HostDescriptor.shared_memory,
-10 LimitOp preserve_backing (0e84485c), 11 buffer_transport_residency (117fda04).
-
-A real native file snapshot is always seek-replayable and Bounds keeps at least
-one spill byte, so the original durable parking plan stays a legal any plan:
-the shared candidate must never displace it. Parking is ineligible only with a
-nonrecoverable stage: compile_limit_private_prompt adds a legal private-journal
-prompt downstream. compile_range_unparkable is a component case whose
-non-replayable source bound is a stand-in (05 certifies only seek file sources).
+The closure ruling's control-floor section permits these pure candidate tests
+at the real selector/progress/validation boundary. Returned v8 candidates have
+no control layout or physical compositions and cannot execute. Pass
+complete=True to exercise the unchanged full public compilation gate; actual
+runtime/recovery tests must always use that gate with their original budgets.
+Source/host/operator facts remain real, except the explicitly documented
+unparkable range-source bound in compile_range_unparkable.
 """
 from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
@@ -31,7 +28,7 @@ def request(dataset, inflight_rows):
 
 
 def compile_limit(tmp_path, memory, *, shared, consumer='limit', size=4096, pending=2,
-                  batch=8192, row=4096):
+                  batch=8192, row=4096, complete=False):
     path = tmp_path / 'payload.bin'
     path.write_bytes(bytes(range(256)) * (size // 256) if size else b'')
     policy, bounds = resolve_runtime_policy({'max_active_workers': 8, 'max_replicas': 1, 'fusion': False},
@@ -41,12 +38,12 @@ def compile_limit(tmp_path, memory, *, shared, consumer='limit', size=4096, pend
     graph = lower_action(request(dataset, pending), bounds=bounds, inputs=CompileInputs()).graph
     plan = FileSource('binary_files', (str(path),), {})
     snapshot = snapshots.snapshot_source(plan, action=NS(action_id='action'), store=_Store(),
-                                         bounds=bounds, source_id=graph.sources[0])
+                                         bounds=bounds, source_id=graph.sources[0], policy=policy)
     from test_runtime_v3_s import first_split
     splits = (first_split(snapshot, plan, bounds=bounds),)
     host = replace(_host(), source_domains=(splits[0].required_domain,), shared_memory=shared)
-    physical = place.compile_physical_dataflow(graph, (snapshot,), splits, policy=policy, bounds=bounds,
-        hosts=(host,), constants_ref=_constants(), source_domains={graph.sources[0]: splits[0].required_domain}, execution=ExecutionConfig(worker_mode=(policy).worker_mode))
+    physical = _compile_scenario(graph, (snapshot,), splits, policy=policy, bounds=bounds,
+        hosts=(host,), constants_ref=_constants(), source_domains={graph.sources[0]: splits[0].required_domain}, complete=complete)
     return graph, physical
 
 
@@ -56,7 +53,7 @@ def _Store():
 
 
 def compile_range_unparkable(memory, *, shared, monkeypatch, bound, pending=2, batch=8192, row=4096,
-                             consumer='limit'):
+                             consumer='limit', complete=False):
     from demiflow.execution.contracts.dataflow import SourceSnapshot, SourceSplit
     from demiflow.execution.contracts.recovery_contract import identity
     from demiflow.execution.sources import native_output
@@ -71,12 +68,12 @@ def compile_range_unparkable(memory, *, shared, monkeypatch, bound, pending=2, b
     locator = {'start': 0, 'end': 8}
     splits = (SourceSplit(identity([graph.sources[0], locator]), graph.sources[0], locator, {'next': 0}, None, 'range'),)
     host = replace(_host(), source_domains=('range',), shared_memory=shared)
-    physical = place.compile_physical_dataflow(graph, (snapshot,), splits, policy=policy, bounds=bounds,
-        hosts=(host,), constants_ref=_constants(), source_domains={graph.sources[0]: 'range'}, execution=ExecutionConfig(worker_mode=(policy).worker_mode))
+    physical = _compile_scenario(graph, (snapshot,), splits, policy=policy, bounds=bounds,
+        hosts=(host,), constants_ref=_constants(), source_domains={graph.sources[0]: 'range'}, complete=complete)
     return graph, physical
 
 
-def compile_limit_private_prompt(tmp_path, memory, *, shared, pending=2, row=1 << 20, batch=2 << 20):
+def compile_limit_private_prompt(tmp_path, memory, *, shared, pending=2, row=1 << 20, batch=2 << 20, complete=False):
     """Fully real shared-only case: file -> LimitOp -> private-journal prompt -> take_all.
 
     The legal SDK declaration map_prompt(options={'sqlite_journal': ...}) seals a
@@ -84,7 +81,26 @@ def compile_limit_private_prompt(tmp_path, memory, *, shared, pending=2, row=1 <
     universal memory plan is the only any plan. Every D11 fact is real.
     """
     from demiflow.operator_llm.parser import parse_prompt_pack
-    from test_runtime_v3_native_execution import PACK
+    # Identical passive prompt fixture, independent of the retired runtime harness.
+    PACK = '''
+schema_version: demiflow_prompt_pack_v2
+prompts:
+  enrich:
+    version: v1
+    model:
+      name: local-fixture
+      transport: openai_compatible
+      base_url_env: DF_V3_NATIVE_TEST_URL
+      api_key_env: DF_V3_NATIVE_TEST_KEY
+    schema_retries: 0
+    response_schema:
+      type: object
+      additionalProperties: false
+      required: [result]
+      properties:
+        result: {type: string}
+    template: '{{ payload | json }}'
+'''
     from test_runtime_v3_s import first_split
     path = tmp_path / 'payload.bin'
     path.write_bytes(bytes(range(256)) * (row // 256))
@@ -96,9 +112,34 @@ def compile_limit_private_prompt(tmp_path, memory, *, shared, pending=2, row=1 <
     graph = lower_action(request(dataset, pending), bounds=bounds, inputs=CompileInputs()).graph
     plan = FileSource('binary_files', (str(path),), {})
     snapshot = snapshots.snapshot_source(plan, action=NS(action_id='action'), store=_Store(),
-                                         bounds=bounds, source_id=graph.sources[0])
+                                         bounds=bounds, source_id=graph.sources[0], policy=policy)
     splits = (first_split(snapshot, plan, bounds=bounds),)
     host = replace(_host(), source_domains=(splits[0].required_domain,), shared_memory=shared)
-    physical = place.compile_physical_dataflow(graph, (snapshot,), splits, policy=policy, bounds=bounds,
-        hosts=(host,), constants_ref=_constants(), source_domains={graph.sources[0]: splits[0].required_domain}, execution=ExecutionConfig(worker_mode=(policy).worker_mode))
+    physical = _compile_scenario(graph, (snapshot,), splits, policy=policy, bounds=bounds,
+        hosts=(host,), constants_ref=_constants(), source_domains={graph.sources[0]: splits[0].required_domain}, complete=complete)
     return graph, physical
+
+
+def validate_candidate(graph, physical, *, progress_bound=True):
+    """Check every original placement/progress invariant, without execution authority."""
+    assert physical.schema == 'demiflow.physical_dataflow.v8'
+    assert physical.control_layout is None and not physical.physical_compositions
+    place.validate_physical_dataflow(graph, physical, completion_bound=False, progress_bound=progress_bound)
+
+
+def _compile_scenario(graph, snapshots, splits, *, complete, **kwargs):
+    if complete:
+        return place.compile_physical_dataflow(graph, snapshots, splits, **kwargs,
+            execution=ExecutionConfig(worker_mode=kwargs['policy'].worker_mode))
+    # No patch/stub of the compiler or its mandatory proof. This is its real
+    # tentative selector, including universal precedence and restricted proof.
+    try:
+        physical = place._select_physical_dataflow(graph, snapshots, splits, **kwargs)
+    except place.DataflowError as error:
+        if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+            raise
+        physical = place._restricted_transport_selection(graph, snapshots, splits,
+            **kwargs, finite_spool_bound=None, error=error)
+    physical = place._bind_execution_progress(graph, physical, node_groups={}, completion_bound=False)
+    validate_candidate(graph, physical)
+    return physical
