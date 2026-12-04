@@ -3,6 +3,7 @@
 Observers call their original implementation. No recovery, physical compiler,
 worker, source inventory, terminal or budget result is substituted here.
 """
+from contextlib import nullcontext
 from pathlib import Path
 import tempfile
 
@@ -118,6 +119,7 @@ def observe_original_handoffs(monkeypatch):
         run = seen['requests'][-1].action.context
         assert options.get('execution') is run.execution, '03 lost the original frozen ExecutionConfig'
         result = physical(*args, **options)
+        assert type(run.execution) is ExecutionConfig
         seen['compiled'].append(result)
         return result
 
@@ -131,6 +133,19 @@ def observe_original_handoffs(monkeypatch):
 
 def fail_business(row):
     raise ValueError('M02 original business failure')
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_original_default_run_keeps_a_configuration_without_caller_injection(
+        tmp_path, explicit, observe_original_handoffs):
+    seen = observe_original_handoffs
+    scope = RunContext.start(tmp_path / 'run') if explicit else nullcontext()
+    with scope:
+        assert data.range(7).take_all(max_rows=7, max_bytes=65536) == [{'id': i} for i in range(7)]
+    assert len(seen['requests']) == 1 and seen['compiled']
+    run = seen['requests'][0].action.context
+    assert type(run.execution) is ExecutionConfig and not run.active
+    assert current_run() is None and not any(seen['accounts'][0].usage().values())
 
 
 @pytest.mark.parametrize('explicit', [False, True])
