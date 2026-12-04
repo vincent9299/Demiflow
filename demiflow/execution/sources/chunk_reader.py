@@ -65,10 +65,15 @@ def _row_reservation(policy, bounds, proof):
     """
     if policy.handoff_mode == 'memory_incremental':
         return bounds.max_row_bytes
+    # Durable F0 (R1 ruling): the sealed policy.source_record_metadata_bytes
+    # (05's proof, never a smaller closed-record fallback) and the original
+    # record codec worst case: frame_storage_bound(1, max_row_bytes,
+    # metadata_bytes=sealed, outer_metadata_bytes=|{record_id, sequence=C}|).
     from demiflow.execution.contracts.record_codec import frame_storage_bound, _json_shape
     outer = _json_shape(dict(record_id='f' * 64, sequence=CONTROL_INT_MAX), bounds.max_control_bytes)[0]
     return frame_storage_bound(1, bounds.max_row_bytes, bounds=bounds,
-                               metadata_bytes=proof[1], outer_metadata_bytes=outer)
+                               metadata_bytes=policy.source_record_metadata_bytes,
+                               outer_metadata_bytes=outer)
 
 
 def _validate_restored_window(snapshot, split, policy, *, frontier, chunks, building,

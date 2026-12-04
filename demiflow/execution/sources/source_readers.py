@@ -290,6 +290,9 @@ class _BaseReader:
         self._native_parent = None
         self._pinned_scan = None
         self._hydration_bytes = 0
+        # Local monotonic revision of this reader's native holdings: accept,
+        # slice handoff, acknowledgement and real release each advance it.
+        self._native_revision = 0
         self._lease_ref: ArtifactRef | None = None
         # _stopped: no further read/open/scope switch. _closed: physical
         # cleanup finished. A failed cleanup leaves _stopped without _closed,
@@ -417,6 +420,7 @@ class _BaseReader:
                 or not 0 < count <= native.row_count):
             raise DataflowError('INVALID_CONTRACT', 'Native acknowledgement exceeds the returned slice')
         self._native_pending = None if count == native.row_count else native.advanced(count)
+        self._native_revision += 1
         self._native_released()
 
     def _native_released(self) -> None:
@@ -1604,6 +1608,11 @@ class LanceReader(_BaseReader):
                 or self._offset.get('arrow_batch') is not None
                 or query.version != self._version or self._version != self._snapshot.immutable_identity['version']):
             return False
+        # The ordinary Record path narrows to a sealed read_columns binding;
+        # the native slice must keep the very same rows and schema identity.
+        binding = self._services.constants.get('constants', {}).get(self._snapshot.source_id, {})
+        if binding.get('read_columns') and tuple(binding['read_columns']) != tuple(query.columns or ()):
+            return False
         dataset = open_lance_dataset(query.uri, self._version, query.storage_options)
         fields = [dataset.schema.field(name) for name in query.columns] if query.columns else dataset.schema
         if all(pa.types.is_integer(f.type) or pa.types.is_boolean(f.type)
@@ -1666,21 +1675,32 @@ class LanceReader(_BaseReader):
         if not hasattr(self, '_batch_scan'):
             self._batch_scan = self._native_batches()
             self._batch_remainder = None
-        if self._batch_remainder is None:
-            self._batch_remainder = next(self._batch_scan, None)
-            self._native_parent = None if self._batch_remainder is None else self._batch_remainder[2]
-        if self._batch_remainder is None:
-            self._native_released()
-            self._eoi = True
-            return None
-        fragment, offset, batch = self._batch_remainder
         bounds = self._services.bounds
-        backing = batch.get_total_buffer_size()
-        if backing > bounds.max_batch_bytes:
-            raise DataflowError('BUDGET_EXCEEDED', 'decoded scan batch exceeds retained buffer allowance')
-        # The real parent buffers stay counted while its remainder or a
-        # returned slice can still reference them.
-        self._native_batch_hold = backing
+        if self._batch_remainder is None:
+            # A parent fetched by an earlier attempt whose admission or schema
+            # store failed is retried as-is: no row is skipped or exposed.
+            item = getattr(self, '_batch_fetched', None)
+            if item is None:
+                item = self._batch_fetched = next(self._batch_scan, None)
+            if item is None:
+                self._native_released()
+                self._eoi = True
+                return None
+            parent = item[2]
+            backing = parent.get_total_buffer_size()
+            if backing > bounds.max_batch_bytes:
+                raise DataflowError('BUDGET_EXCEEDED', 'decoded scan batch exceeds retained buffer allowance')
+            # A new live parent is admitted through the original frame owner
+            # before any reference to it is exposed or counted as held.
+            self._admit_decode(backing)
+            # Same schema the ordinary Record path stores for these rows
+            # (09 Q4): established before the cursor moves or pending exists.
+            self._schema_ref = self._schemas.put(parent.schema)
+            self._batch_remainder, self._native_parent = item, parent
+            self._batch_fetched = None
+            self._native_batch_hold = backing
+            self._native_revision += 1
+        fragment, offset, batch = self._batch_remainder
         size = min(max_rows, batch.num_rows, 65536, window)
         piece = batch.slice(0, size)
         while size > 1 and piece.nbytes > max_bytes:
@@ -1708,12 +1728,15 @@ class LanceReader(_BaseReader):
         self._offset = {'version': self._version, 'fragment_id': fragment, 'row_offset': following}
         self._next_sequence = following_sequence
         self._native_pending = _native_pending(self, fragment, offset, start_sequence, piece)
+        self._native_revision += 1  # slice handed off
         return piece
 
     def _native_released(self) -> None:
-        if self._native_pending is None and getattr(self, '_batch_remainder', None) is None:
+        if (self._native_pending is None and getattr(self, '_batch_remainder', None) is None
+                and self._native_parent is not None):
             self._native_batch_hold = 0
             self._native_parent = None
+            self._native_revision += 1  # real release of the last parent reference
 
     def _iter_rows(self) -> Iterator[tuple[int, int, Any]]:
         from dataclasses import replace
@@ -1868,6 +1891,7 @@ class LanceReader(_BaseReader):
         # open; they are dropped only after every scan close returned.
         _close_source_handles(self, ('_batch_scan', '_rows', '_scan_rows'))
         self._batch_remainder = self._native_dataset = self._arrow_cursor = None
+        self._batch_fetched = None
         self._native_pending, self._native_batch_hold, self._native_parent = None, 0, None
 
 
@@ -2474,7 +2498,11 @@ class PinnedKeyScan:
                 self.reader._eoi = True
                 return None
             frag, start, batch = item
+            # Ordinary-path schema of the full sealed columns for this batch,
+            # established before any probe slice or cursor move (09 Q4).
+            self.reader._schema_ref = self.reader._schemas.put(batch.select(self.columns).schema)
             self._current_parent = batch
+            self.reader._native_revision += 1
             self._pending = (frag, start, batch, 0)
             new = frag, start, self._projection(batch)
         frag, start, batch, consumed = self._pending
@@ -2504,6 +2532,7 @@ class PinnedKeyScan:
             # an acknowledgement confirms their probe output.
             self.reader._native_pending = _native_pending(self.reader, frag, start + consumed,
                 self.reader._next_sequence, batch.select(self.columns).slice(consumed, n))
+            self.reader._native_revision += 1
             self.reader._next_sequence = following_sequence
             self.reader._fragment_id, self.reader._row_offset = frag, following
             self.reader._offset = {'version': self.reader._version, 'fragment_id': frag,

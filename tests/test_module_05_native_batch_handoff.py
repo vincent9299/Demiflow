@@ -213,3 +213,113 @@ def test_chunk_wrapped_reader_refuses_pinned_probe():
     reader._chunk_services_base, reader._chunk_wrapped = None, True
     with pytest.raises(DataflowError, match='chunk boundary'):
         reader.pinned_keys('x', positions=True)
+
+
+# -- 09 Q4: cold native batch keeps the ordinary Record identity ------------------
+
+def _lineage(identity):
+    return (identity.record_id, dict(identity.source_position), identity.sequence,
+            identity.schema_ref, tuple(identity.material_refs))
+
+
+def _record_lineage(record):
+    return (record.record_id, dict(record.source_position), record.sequence,
+            record.schema_ref, tuple(record.material_refs))
+
+
+def test_cold_native_identity_equals_ordinary_record_field_by_field(tmp_path):
+    snapshot, split, services = _lance(tmp_path, rows=6, batch_size=4)
+    expected = _ordinary(snapshot, split, services)
+    assert expected[0].schema_ref is not None
+    reader = _open(snapshot, split, services)  # cold: nothing read before the batch
+    try:
+        assert reader.supports_native_batches()
+        got = []
+        while True:
+            piece = reader.next_arrow_batch(3, services.bounds.max_batch_bytes)
+            if piece is None:
+                break
+            native = reader.pending_native
+            got.extend(_lineage(native.identity_at(i)) for i in range(native.row_count))
+            # Captured pending Records carry the very same five fields.
+            capture = capture_source_state(reader, bounds=services.bounds)
+            assert [_record_lineage(r) for r in capture.pending_records] == got[-native.row_count:]
+            reader.acknowledge_native_rows(native.row_count)
+        assert got == [_record_lineage(r) for r in expected]
+    finally:
+        reader.close()
+
+
+def test_schema_store_failure_neither_moves_cursor_nor_exposes_pending(tmp_path):
+    snapshot, split, services = _lance(tmp_path, rows=4, batch_size=4)
+    reader = _open(snapshot, split, services)
+    try:
+        assert reader.supports_native_batches()
+        put = reader._schemas.put
+        def refuse(schema):
+            raise DataflowError('BUDGET_EXCEEDED', 'schema store refused')
+        reader._schemas.put = refuse
+        with pytest.raises(DataflowError, match='schema store refused'):
+            reader.next_arrow_batch(2, services.bounds.max_batch_bytes)
+        assert reader.read_sequence == 0 and reader.pending_native is None
+        assert reader.buffered_bytes == 0 and reader.native_holdings == ()
+        reader._schemas.put = put
+        piece = reader.next_arrow_batch(2, services.bounds.max_batch_bytes)
+        assert piece.num_rows == 2 and reader.pending_native.identity_at(0).schema_ref is not None
+    finally:
+        reader.close()
+
+
+def test_new_parent_is_admitted_before_any_reference_is_exposed(tmp_path):
+    snapshot, split, services = _lance(tmp_path, rows=4, batch_size=4)
+    reader = _open(snapshot, split, services)
+    try:
+        assert reader.supports_native_batches()
+        seen = []
+        def frame(function, *args, **kwargs):
+            seen.append((args[0], reader.buffered_bytes, reader.pending_native))
+            raise DataflowError('BUDGET_EXCEEDED', 'original frame grant exhausted')
+        reader.bind_frame_call(frame)
+        with pytest.raises(DataflowError, match='frame grant exhausted'):
+            reader.next_arrow_batch(2, services.bounds.max_batch_bytes)
+        # Admission saw the full parent before it was held or exposed.
+        assert seen and seen[0][0] > 0 and seen[0][1] == 0 and seen[0][2] is None
+        assert reader.read_sequence == 0 and reader.pending_native is None and reader.native_holdings == ()
+    finally:
+        reader.bind_frame_call(None)
+        reader.close()
+
+
+def test_failed_tail_keeps_original_holding_and_lineage(tmp_path):
+    snapshot, split, services = _lance(tmp_path, rows=5, batch_size=8)
+    expected = _ordinary(snapshot, split, services)
+    reader = _open(snapshot, split, services)
+    try:
+        assert reader.supports_native_batches()
+        reader.next_arrow_batch(3, services.bounds.max_batch_bytes)
+        reader.acknowledge_native_rows(1)  # only the first row actually transferred
+        held = reader.buffered_bytes
+        with pytest.raises(DataflowError):
+            reader.next_arrow_batch(3, services.bounds.max_batch_bytes)
+        native = reader.pending_native
+        assert reader.buffered_bytes == held > 0 and native.row_count == 2
+        assert [_lineage(native.identity_at(i)) for i in range(2)] == [_record_lineage(r) for r in expected[1:3]]
+        capture = capture_source_state(reader, bounds=services.bounds)
+        assert [_record_lineage(r) for r in capture.pending_records] == [_record_lineage(r) for r in expected[1:3]]
+    finally:
+        reader.close()
+
+
+def test_native_revision_advances_on_accept_handoff_ack_and_release(tmp_path):
+    snapshot, split, services = _lance(tmp_path, rows=2, batch_size=8)
+    reader = _open(snapshot, split, services)
+    try:
+        assert reader.supports_native_batches()
+        revisions = [reader._native_revision]
+        reader.next_arrow_batch(2, services.bounds.max_batch_bytes)  # accept parent + handoff
+        revisions.append(reader._native_revision)
+        reader.acknowledge_native_rows(2)  # ack + real release of the last reference
+        revisions.append(reader._native_revision)
+        assert revisions[0] < revisions[1] < revisions[2] and reader.native_holdings == ()
+    finally:
+        reader.close()
