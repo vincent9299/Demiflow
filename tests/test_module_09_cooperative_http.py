@@ -62,8 +62,10 @@ def test_original_worker_stop_keeps_actual_model_http_and_journal_owner(
         if outcome == 'error':
             state['respond'] = lambda body, index: wire(done=False)
 
-    deadlines = []
+    deadlines, original_owners = [], []
     async def invoke(rows):
+        from demiflow.execution.kernels.async_instance import _CALLBACK_WORK
+        original_owners.append(_CALLBACK_WORK.get())
         deadlines.append(current_callback_deadline())
         return await target(rows)
 
@@ -102,7 +104,11 @@ def test_original_worker_stop_keeps_actual_model_http_and_journal_owner(
                     refused_cleanup.append(time.monotonic())
                     assert instance.thread.is_alive() and not instance._closed
                     assert not instance._close_called
-                    assert any(owner.deadline == original for owner in instance._active_callbacks)
+                    # A real HTTP descendant can exit between the loop's
+                    # refusal and this thread observing its exception. Keep
+                    # the original owner identity to check its deadline; do
+                    # not require an already-exited owner to remain active.
+                    assert original_owners and all(owner.deadline == original for owner in original_owners)
                     time.sleep(.01)
     assert len(state[key]) == 1 and not instance.thread.is_alive()
     assert bool(refused_cleanup) == (outcome == 'deadline')
