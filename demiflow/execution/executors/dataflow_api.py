@@ -236,7 +236,7 @@ def _close_action_delivery(request, handle, *, iterator=None, primary_failure=No
             ('delivery', 'Delivery cleanup also failed: ', getattr(iterator, 'close', None)),
             ('action', 'Action cleanup also failed: ', handle.close),
             ('metadata', 'Execution metadata also failed: ', lambda: observe_execution_metadata(
-                request.observe, record_execution_metadata(request, handle._execution)))):
+                request.observe, record_execution_metadata(request, handle.execution)))):
         if step in completed:
             continue
         try:

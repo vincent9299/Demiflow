@@ -70,7 +70,7 @@ def _faulting_delivery(monkeypatch, *, kind='iter_rows', construction_failure=Fa
         if cleanup_failure:
             raise RuntimeError('handle close failure')
 
-    handle = SimpleNamespace(close=close, _execution=object())
+    handle = SimpleNamespace(close=close, execution=object())
     request = SimpleNamespace(kind=kind, arguments={DELIVERY_LIMIT: 1} if kind == 'take' else {}, observe=None)
 
     def execute(actual_request, **kwargs):
@@ -85,7 +85,7 @@ def _faulting_delivery(monkeypatch, *, kind='iter_rows', construction_failure=Fa
         return delivery
 
     def record(actual_request, execution):
-        assert actual_request is request and execution is handle._execution
+        assert actual_request is request and execution is handle.execution
         events.append('metadata')
         if cleanup_failure:
             raise RuntimeError('metadata failure')
@@ -157,10 +157,10 @@ def test_close_retries_only_failed_cleanup_without_reopening_reads(monkeypatch, 
             finish('delivery')
 
     request = SimpleNamespace(observe=None)
-    handle = SimpleNamespace(close=lambda: finish('action'), _execution=object())
+    handle = SimpleNamespace(close=lambda: finish('action'), execution=object())
 
     def record(actual_request, execution):
-        assert actual_request is request and execution is handle._execution
+        assert actual_request is request and execution is handle.execution
         finish('metadata')
 
     monkeypatch.setattr(run_telemetry, 'record_execution_metadata', record)

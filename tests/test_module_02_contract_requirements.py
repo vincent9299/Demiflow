@@ -162,7 +162,7 @@ def delivery_fixture(monkeypatch, *, kind, failing='delivery', business_failure=
         def close(self):
             finish('delivery')
     request = SimpleNamespace(kind=kind, arguments={}, observe=None)
-    handle = SimpleNamespace(close=lambda: finish('handle'), _execution=object())
+    handle = SimpleNamespace(close=lambda: finish('handle'), execution=object())
     inner = dataflow_api._ActionDeliveryIterator(Delivery(), request, handle)
     monkeypatch.setattr(dataflow_api, 'make_action_request', lambda *a, **kw: request)
     def start(request):

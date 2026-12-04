@@ -99,7 +99,7 @@ def test_unreturned_materialization_is_released_if_action_cleanup_fails(monkeypa
         if release_fails:
             raise ValueError('unpin failed')
     result = SimpleNamespace(release=release)
-    handle = SimpleNamespace(close=close, _execution=object())
+    handle = SimpleNamespace(close=close, execution=object())
     request = SimpleNamespace(kind='materialize', arguments={}, observe=None)
     monkeypatch.setattr(services, 'resolve_action_runtime', lambda r: (None, None))
     monkeypatch.setattr(dataflow_api, 'execute_action', lambda *a, **kw: handle)

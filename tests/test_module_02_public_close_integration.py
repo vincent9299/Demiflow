@@ -82,7 +82,7 @@ def terminal_fault(monkeypatch):
         def close_handle():
             state['handle'] += 1
         return dataflow_api._ActionDeliveryIterator(Delivery(), request,
-            SimpleNamespace(close=close_handle, _execution=object()))
+            SimpleNamespace(close=close_handle, execution=object()))
     def metadata(*args):
         state['metadata'] += 1
     monkeypatch.setattr(dataflow_api, 'make_action_request', make)

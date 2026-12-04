@@ -5,6 +5,8 @@ metadata are replaced at their existing ports. Dataset, config selection,
 ActionRequest, observation, both M02 iterators and 01 bind_iteration are real.
 No journal, physical grant, checkpoint, source ACK or result proof is created.
 These results are module contract evidence, never physical integration evidence.
+The handle exposes only the public execution association from
+M03-X-D16-owner-ports-5; M02 must not require the provider's private layout.
 """
 import asyncio
 from collections import Counter
@@ -116,7 +118,7 @@ class ContractRuntime:
         assert self.active_scopes == 1 and policy is not None and bounds is not None
         if self.start_error is not None:
             raise self.start_error
-        self.handle = SimpleNamespace(close=lambda: self.finish('handle'), _execution=object())
+        self.handle = SimpleNamespace(close=lambda: self.finish('handle'), execution=object())
         return self.handle
 
     def deliver(self, request, handle, *, bounds):
@@ -163,7 +165,7 @@ class ContractRuntime:
         return self.delivery
 
     def metadata(self, request, execution):
-        assert request is self.requests[-1] and execution is self.handle._execution
+        assert request is self.requests[-1] and execution is self.handle.execution
         self.finish('metadata')
         return dict(source_name='test-provider', rows_output=7, run_ref=request.action.context.ref)
 
@@ -323,3 +325,50 @@ def test_default_noniterating_request_keeps_arguments_and_config(contract_runtim
     assert request.action.context.execution is source._executor.execution_config
     assert request.kind == kind and runtime.released == dict(handle=1, metadata=1)
     assert runtime.consumed == [len(result)]
+
+
+@pytest.mark.parametrize('kind', ['iter_rows', 'iter_batches'])
+def test_real_terminal_handle_public_association_survives_cleanup_retry(
+        contract_runtime, monkeypatch, kind):
+    """Real 02/12 handoff; 03 execution and 15 metadata remain contract doubles."""
+    from demiflow.execution.outputs.dataflow_handles import RuntimeActionHandle
+    runtime = contract_runtime
+    calls = Counter()
+    association = []
+    original_property = RuntimeActionHandle.execution
+
+    def read_execution(handle):
+        execution = original_property.__get__(handle)
+        association.append(execution)
+        return execution
+
+    monkeypatch.setattr(RuntimeActionHandle, 'execution', property(read_execution))
+
+    def execute(request, *, policy, bounds):
+        runtime.requests.append(request)
+        subscription = SimpleNamespace(close=lambda: calls.update(['subscription']))
+        execution = SimpleNamespace(request=request, subscribe_terminal=lambda: subscription,
+            cancel=lambda reason: calls.update(['cancel']), close=lambda: runtime.finish('handle'))
+        runtime.handle = RuntimeActionHandle(execution, bounds=bounds)
+        return runtime.handle
+
+    monkeypatch.setattr(dataflow_api, 'execute_action', execute)
+    values = iterator(kind)
+    next(values)
+    runtime.blocked.add('handle')
+    try:
+        with pytest.raises(TimeoutError, match='handle'):
+            values.close()
+        assert runtime.active_scopes == 1 and not runtime.consumed
+        # M02 reads the public property; the metadata provider sees that same
+        # association. A successful metadata step must not repeat on retry.
+        assert len(association) == 2 and association[0] is association[1]
+        with pytest.raises(AttributeError):
+            runtime.handle.execution = object()
+    finally:
+        runtime.blocked.clear()
+        values.close()
+    assert len(association) == 2 and len(runtime.requests) == 1
+    assert calls == dict(cancel=1, subscription=1)
+    assert runtime.released == dict(delivery=1, handle=1, metadata=1)
+    assert runtime.consumed == [1 if kind == 'iter_rows' else 2]
