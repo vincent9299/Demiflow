@@ -244,6 +244,7 @@ class DataflowExecution:
         self._lease_by_operation: dict[str, WorkerLease] = {}
         self._whole_pending = {}
         self._terminal_stop_progress = {}
+        self._terminal_satisfaction = None
         self._sinks = {}
         self._terminal_sink_id = None
         self._restore_image: RecoveryImage | None = None
@@ -436,6 +437,14 @@ class DataflowExecution:
                 from .chunk_domains import _publication_owner
                 state, _ = _publication_owner(self, progress[0])
                 state['head_output_rows'] = progress[1]
+        proof_error = None
+        if (completion == 'terminal_satisfied' and self._chunk_domains
+                and self._limit is not None and self._terminal_seen == self._limit):
+            from .chunk_domains import terminal_satisfaction
+            try:
+                self._terminal_satisfaction = terminal_satisfaction(self)
+            except BaseException as error:
+                proof_error = error  # Still stop every independent admission owner.
         self._terminal_completion = completion
         self._stopping = True
         self._terminal_stop_deadline = (time.monotonic() +
@@ -443,7 +452,7 @@ class DataflowExecution:
         self._start_checkpoint_deadline()
         workers = self._current_work_endpoints()
         self._idle = self._completed_allocations(workers)
-        failure = None
+        failure = proof_error
         from ..contracts.control_errors import (COOPERATIVE_TERMINAL_STOP_REASON,
                                                 COOPERATIVE_RUN_STOP_REASON)
         reason = (COOPERATIVE_TERMINAL_STOP_REASON if completion == 'terminal_satisfied'
@@ -478,8 +487,16 @@ class DataflowExecution:
                 endpoint.send_business({"kind": "pause"})
                 # An iterator close only requests a prefix cut. Only a met
                 # declared take limit can authorize satisfying the demand.
-                if self._limit is not None and self._terminal_seen >= self._limit:
-                    endpoint.send_business({"kind": "satisfy"})
+                if (completion == 'terminal_satisfied' and self._limit is not None
+                        and self._terminal_seen >= self._limit):
+                    satisfaction = getattr(self, '_terminal_satisfaction', None)
+                    if satisfaction is not None:
+                        from ..contracts.terminal_prefix import terminal_satisfied_command
+                        endpoint.send_business(terminal_satisfied_command(satisfaction,
+                            run_id=self._run_id(), allocation_id=lease.allocation_id, boot_id=lease.boot_id,
+                            work=work, assignment_epoch=permission[5], bounds=self._bounds))
+                    elif not self._chunk_domains:
+                        endpoint.send_business({"kind": "satisfy"})
             except BaseException as exc:
                 failure = _retain_cleanup_error(failure, exc)
         if failure is not None:
@@ -1843,8 +1860,26 @@ class DataflowExecution:
                 selected.update(group)
                 for stage, count in demand.items():
                     free[stage] -= count
-        return tuple(self._initial_work(stages[self._whole_pending[part]], part)
+        return tuple(self._fixed_whole_work(stages[self._whole_pending[part]], part)
                      for part in self._whole_pending if part in selected)
+
+    def _fixed_whole_work(self, stage, partition):
+        """Freeze reliable input refs before the original scheduler sees work.
+
+        A resumed member keeps its exact authenticated work and input order.
+        New finite seals come from 11; a parked input without 13's original
+        typed carrier remains pending rather than becoming an empty input.
+        """
+        from dataclasses import replace
+        work = self._initial_work(stage, partition)
+        image = self._restore_image
+        original = None if image is None else image.cut.work_specs.get(work.work_id)
+        if original is not None:
+            return self._checkpoint.validate_whole_work_inputs(original, image=image)
+        refs = self._exchange.whole_input_refs(work)
+        if self._control_residency is not None:
+            self._control_residency.reserve_retained((work, refs), copies=3)
+        return self._checkpoint.validate_whole_work_inputs(replace(work, input_refs=refs))
 
     def _dispatch_pending_whole(self, *, startup_deadline=None):
         """Reuse released physical slots; unscheduled partitions remain pending."""
@@ -1899,7 +1934,7 @@ class DataflowExecution:
                 host_id=host, deadline_ms=_startup_remaining(deadline))
             # Every necessary physical shell was prepared and probed together.
             # A logical queue turn cannot silently grow that admitted cohort.
-            if not self._endpoints[lease.allocation_id]._activated:
+            if not self._endpoints[lease.allocation_id].execution_view().activated:
                 raise DataflowError('FENCED', 'Whole dispatch lost its original prepared instance')
             self._dispatch_work(lease, stage, work, chunk_frontiers=frontiers, startup_deadline=deadline)
             del pending[work.work_id]
@@ -1988,6 +2023,7 @@ class DataflowExecution:
                 raise
             else:
                 self._drain_worker_observations(endpoint)
+            endpoint.retire_receive_buffers(deadline_ms=self._policy.control_timeout_ms)
             self._scheduler.retire_worker(self._scheduler.leases[allocation_id],
                                           deadline_ms=self._policy.control_timeout_ms)
             self._services.journal_service.retire_worker(endpoint.execution_view().assignment.lease)
@@ -3381,6 +3417,13 @@ class DataflowExecution:
                 not self._whole_pending and self._phase_work_assignments.keys() <= completed_ids,
                 owners=self._cut.work_assignments, works=self._cut.work_specs,
                 chunk_frontiers=self._cut.chunk_frontiers))
+        elif durable is not None and self._chunk_domains and self._cut.participants:
+            # Chunk progress does not imply completion of the physical cohort.
+            # Its same-cut work window and exact typed frontiers are sufficient
+            # for 13; only a prior ACK supplies completed_work_ids.
+            self._checkpoint.update_residency(self._cut, residency_inputs=self._durable_metadata_inputs(
+                False, owners=self._cut.work_assignments, works=self._cut.work_specs,
+                chunk_frontiers=self._cut.chunk_frontiers))
         self._start_publication()
 
     def _publication_receipts(self):
@@ -3945,6 +3988,13 @@ class DataflowExecution:
             self._publication_resumed = True  # Business never stopped for local capture/save.
         self._source_credit_needs_rotation = False
         cut_id, context = self._cut.cut_id, copy_context()
+        terminal_prefix = None
+        if self._terminal_satisfaction is not None:
+            from ..contracts.terminal_prefix import freeze_terminal_prefix, CONSUMPTION_SCHEMA
+            from ..contracts.dataflow import thaw_json
+            self._control_residency.reserve_retained(self._terminal_satisfaction, copies=3)
+            terminal_prefix = freeze_terminal_prefix(dict(thaw_json(self._terminal_satisfaction),
+                schema=CONSUMPTION_SCHEMA, cut_id=cut_id), bounds=self._bounds)
 
         self._publication_receipt_targets = self._publication_receipts()
         options = {'preflight_receipts': self._preflight_publication_receipts}
@@ -3955,7 +4005,7 @@ class DataflowExecution:
 
         def publish_cut():
             if self._chunk_domains:
-                for plan in self._checkpoint.drained_plans(cut_id):
+                for plan in self._checkpoint.drained_plans(cut_id, terminal_prefix=terminal_prefix):
                     output = self._terminal.prepare_drained_output(**plan)
                     self._checkpoint.contribute(output)
             return self._checkpoint.commit(cut_id, sinks=self._sinks, **options)

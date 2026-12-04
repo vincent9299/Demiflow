@@ -206,7 +206,7 @@ def accept_ready(ex, event):
         from demiflow.execution.contracts.transport import endpoint_from_document
         block = chunk.input_ref
         if (getattr(block, 'peer', None) is None
-                or endpoint_from_document(block.peer['producer']) != ex._endpoints[event.allocation_id]._transport_endpoint
+                or endpoint_from_document(block.peer['producer']) != ex._endpoints[event.allocation_id].binding_snapshot().installed_transport
                 or (block.row_count, block.encoded_bytes) != (chunk.row_count, chunk.encoded_bytes)):
             raise DataflowError('FENCED', 'Source ready differs from its actual physical outbox')
     work = _work(ex, chunk, previous_stage=source.stage_id, producer_partition=source.partition_id, root=chunk.input_ref)
@@ -848,3 +848,77 @@ def start_capture(ex):
                                     chunk_frontiers=capture_frontiers(ex))
     ex._cut = ex._capture_round.cut
     ex._capture_round.advance()
+
+
+def terminal_satisfaction(ex):
+    """Freeze only actual accepted take ranges in the original retained window.
+
+    A finished work, source EOI, cancellation or local Limit is not this fact.
+    The current partial reader and accepted predecessors come from 12; a fully
+    ACKed but physically retained predecessor comes from that exact ACK.
+    """
+    from ..contracts.terminal_prefix import freeze_terminal_prefix, SATISFACTION_SCHEMA
+    declaration = ex._action.declaration
+    if (declaration.get('kind') != 'take' or ex._limit is None
+            or declaration.get('arguments', {}).get('limit') != ex._limit
+            or ex._terminal_seen != ex._limit):
+        raise DataflowError('FENCED', 'Terminal satisfaction lacks its original actual take count')
+    terminals = [(node, policy) for node in ex._graph.nodes if node.occurrence_id in ex._graph.terminals
+                 for policy in ex._physical.chunk_policies.values() if node.occurrence_id in policy.occurrences]
+    if len(terminals) != 1:
+        raise DataflowError('FENCED', 'Terminal satisfaction requires its unique original output domain')
+    node, policy = terminals[0]
+    sink_id = node.kernel.configuration.get('sink_id', node.kernel.kind)
+    state = ex._chunk_domains[policy.domain_id]
+    image = ex._restore_image
+    previous = None if image is None else image.chunk_frontiers.get(policy.domain_id)
+    entries = {**state['retained'], **state['completed']}
+    _hold(ex, tuple((key, entry['work'], entry['completion']) for key, entry in entries.items()), copies=3)
+    ranges = []
+    for position, entry in sorted(entries.items()):
+        if position < state['released_position']:
+            raise DataflowError('FENCED', 'Terminal retained window precedes its actual release position')
+        work, completion = entry['work'], entry['completion']
+        ref = completion.sinks.get(sink_id)
+        if ref is None:
+            raise DataflowError('FENCED', 'Terminal work lacks its original output carrier')
+        custody = ex._terminal.output_custody(work.work_id)
+        if custody is None:
+            if previous is None or work.work_id not in previous.retained_deliveries:
+                # Later ready/completed output that the terminal never accepted
+                # contributes no range and cannot authorize any stop.
+                if position >= state['next_delivery']:
+                    break
+                raise DataflowError('FENCED', 'Terminal prefix lost original unconfirmed custody')
+            # Already accepted by the exact prior ACK, but still in this
+            # original physical window. Read only its authenticated manifest.
+            from ..storage.reading import read_sink_json
+            from ..outputs.manifests import MANIFEST_MEDIA, validate_work_manifest
+            port = ex._control_residency.retained_port()
+            port.reserve_raw(ref.size_bytes)
+            manifest = read_sink_json(ex._store, ref, max_bytes=ex._bounds.max_control_bytes,
+                                      media_type=MANIFEST_MEDIA)
+            validate_work_manifest(manifest, action_id=ex._action.action_id, sink_id=sink_id,
+                                   expected_work=work, bounds=ex._bounds)
+            start = end = total = manifest['total_rows']
+        else:
+            if (custody['work_id'] != work.work_id or custody['domain_id'] != policy.domain_id
+                    or custody['sink_id'] != sink_id
+                    or (custody['chunk']['split_ordinal'], custody['chunk']['chunk_ordinal']) != position):
+                raise DataflowError('FENCED', 'Terminal custody differs from the original work and output')
+            start, end = custody['consumed_range']
+            total = custody['total_rows']
+        ranges.append(dict(work_id=work.work_id, split_ordinal=work.chunk.split_ordinal,
+            chunk_ordinal=work.chunk.chunk_ordinal, last_in_split=work.chunk.last_in_split,
+            start=start, end=end, total_rows=total, data_ref=asdict(ref)))
+        if end < total:
+            break
+    value = dict(schema=SATISFACTION_SCHEMA, action_id=ex._action.action_id,
+        plan_id=ex._physical.plan_id, plan_revision=ex._physical.plan_revision,
+        domain_id=policy.domain_id, sink_id=sink_id, terminal_id=node.occurrence_id,
+        action_kind='take', limit=ex._limit, accepted_rows=ex._terminal_seen, satisfied=True, ranges=ranges)
+    if (sum(item['end'] - item['start'] for item in ranges) != ex._terminal_seen - ex._confirmed_rows
+            or ranges and (ranges[0]['split_ordinal'], ranges[0]['chunk_ordinal']) != state['released_position']):
+        raise DataflowError('FENCED', 'Terminal prefix omits actual consumption or its original retained head')
+    _hold(ex, value, copies=3)
+    return freeze_terminal_prefix(value, bounds=ex._bounds)

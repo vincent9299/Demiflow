@@ -1589,7 +1589,8 @@ def _whole_driver(stages, exchanges=()):
     execution._track_input_progress = False
     execution._whole_pending = {part: stage.stage_id for stage in stages for part in stage.partitions}
     execution._chunk_domains = {}
-    execution._exchange = SimpleNamespace(finite_seals={})
+    execution._exchange = SimpleNamespace(finite_seals={}, whole_input_refs=lambda work: ())
+    execution._checkpoint = SimpleNamespace(validate_whole_work_inputs=lambda work, **kwargs: work)
     execution._works = {}
     execution._endpoints = {}
     execution._stopping = False
@@ -1783,7 +1784,7 @@ def test_publication_keeps_frozen_ack_identities_until_original_commit_finishes(
     execution._control_residency = SimpleNamespace(reserve_retained=reserve)
     execution._checkpoint_frontiers = lambda: (4, {'downstream': 4})
     execution._publication_receipts = lambda: ()
-    execution._fit = execution._durable_residency = None
+    execution._fit = execution._durable_residency = execution._terminal_satisfaction = None
     execution._chunk_domains, execution._pending_completions, execution._sinks = {}, {}, {}
     execution._checkpoint_deadline = time.monotonic() + 5
     continued = []
@@ -1930,8 +1931,10 @@ def test_whole_capture_registers_busy_actual_work_without_global_pause_or_planne
     if mode == 'finite':
         execution._phases = (('stage',), ('later',))
     elif mode == 'durable':
+        from demiflow.execution.action_driver.durable_residency import DurableResidency
         execution._durable_residency = SimpleNamespace(active_index=0,
-            final=lambda *args, **kwargs: False, metadata=lambda *args: {'original': 'parked'})
+            final=lambda *args, **kwargs: False, _confirmed_ids=DurableResidency._confirmed_ids,
+            metadata_inputs=lambda *args, **kwargs: kwargs)
     monkeypatch.setattr(checkpoint_capture, 'checkpoint_capture_command',
         lambda request, **kwargs: (request, kwargs))
     execution.request_checkpoint()
@@ -1940,6 +1943,9 @@ def test_whole_capture_registers_busy_actual_work_without_global_pause_or_planne
     assert [name for name, _ in calls] == ['begin', 'register', 'capture']
     assert calls[0][1]['checkpoint_storage_bytes'] is None
     assert calls[0][1]['work_specs'] == {work.work_id: work}
+    if mode == 'durable':
+        assert calls[0][1]['residency_inputs']['active_work_assignments'] == {work.work_id: (work, owner)}
+        assert not calls[0][1]['residency_inputs']['completed_work_ids']
     assert execution._capture_round is not None and not execution._cut.final
     execution._advance_cut()
     assert [name for name, _ in calls] == ['begin', 'register', 'capture']
@@ -2306,6 +2312,7 @@ def test_local_capture_uses_actual_domain_at_admission_without_replacing_prior_c
         register_capture=register, confirmed_chunk_handoffs=lambda *args: {},
         confirmed_chunk_sources=lambda *args: (),
         contribute_completion=lambda cut_id, ref: SimpleNamespace(participant_id='participant'))
+    execution._durable_residency = None
     initial = capture_frontiers(execution)
     capture = CaptureRound(execution, {work.work_id: work}, {work.work_id: owner},
                            chunk_frontiers=initial)
@@ -3081,3 +3088,315 @@ def test_capture_and_storage_round_metadata_remains_charged_until_final_retireme
     assert residency._retained.size >= residency._base + residency.retained_bytes()
     residency.close()
     assert ex._last_storage_pause is None and not any(budget.usage().values())
+
+
+def test_public_control_wait_rotates_original_endpoints_without_poll_or_private_reads():
+    calls = []
+    class PublicEndpoint:
+        def __init__(self, name): self.name = name
+        def wait_control(self, *, deadline_ms): calls.append((self.name, deadline_ms))
+        def __getattr__(self, name): pytest.fail('Driver read private carrier field ' + name)
+    ex = object.__new__(driver.DataflowExecution)
+    ex._services = SimpleNamespace(journal_service=SimpleNamespace(reply_waitable=lambda: None))
+    ex._endpoints = {key: PublicEndpoint(key) for key in ('first', 'second')}
+    ex._wait_endpoint_index = 0
+    for pause in (0, .002, .001, .002): ex._wait_for_control(pause)
+    assert calls == [('first', 2), ('second', 1), ('first', 2)]
+
+
+def test_receive_retirement_failure_keeps_parent_services_and_independent_retry():
+    ex = object.__new__(driver.DataflowExecution)
+    ex._terminal = ex._channels = None
+    calls = []
+    failure = OSError('original receive hold still owned')
+    def refuse(**kwargs):
+        calls.append('first')
+        raise failure
+    ex._endpoints = {'first': SimpleNamespace(retire_receive_buffers=refuse),
+        'second': SimpleNamespace(retire_receive_buffers=lambda **kw: calls.append('second'))}
+    ex._retain_cleanup_obligation = lambda: calls.append('retain')
+    # Deliberately no _services: failure must precede any parent service access.
+    with pytest.raises(OSError) as caught:
+        ex._close_owned_handles(physical_closed=True, deadline_ms=100)
+    assert caught.value is failure and calls == ['first', 'second', 'retain']
+    assert any('receive ownership' in note for note in failure.__notes__)
+
+
+def _completion_reservation_case(monkeypatch, *, proof=True):
+    from test_d14_boundary_proof import fixture
+    from demiflow.execution.compiler_support import capabilities
+    from demiflow.execution.contracts.control_memory import CompletionFormatBound
+    bounds, store, graph, physical, cut, works, _ = fixture()
+    ex, budget = _metric_driver(store, bounds)
+    value = CompletionFormatBound(1024, 2048, 8192, 4096) if proof else None
+    monkeypatch.setattr(capabilities, 'whole_completion_bound', lambda *a, **kw: value)
+    work = works['p']; owner = cut.work_assignments[work.work_id]
+    lease = SimpleNamespace(allocation_id=owner[0], boot_id=owner[1])
+    return ex, budget, work, owner, lease, dict(graph=graph, physical=physical, stage=physical.stages[0])
+
+
+def test_whole_completion_reservation_follows_same_pending_owner_until_actual_retirement(monkeypatch):
+    ex, budget, work, owner, lease, inputs = _completion_reservation_case(monkeypatch)
+    control = ex._control_residency
+    control.reserve_completion(work, lease, **inputs)
+    reservation = control._completion_reservations[work.work_id]
+    hold = reservation['hold']
+    control.reserve_completion(work, lease, **inputs)
+    assert control._completion_reservations[work.work_id]['hold'] is hold and hold.size == 8192
+    control.bind_completion(work, owner=owner)
+    control.check_completion(work, owner=owner, encoded_bytes=1024)
+    with pytest.raises(DataflowError, match='FENCED'):
+        control.check_completion(work, owner=(*owner[:2], owner[2] + 1), encoded_bytes=1)
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        control.check_completion(work, owner=owner, encoded_bytes=1025)
+    with pytest.raises(DataflowError, match='FENCED'):
+        control.reserve_completion(work, SimpleNamespace(allocation_id=owner[0], boot_id='other'), **inputs)
+    ex._pending_completions[work.work_id] = {'completion': object()}
+    control.adopt_completion(work.work_id)
+    # An opaque DTO here proves the retained walker excludes only the adopted
+    # completion already covered by the same reserved peak.
+    assert control.retained_bytes() > 0
+    with pytest.raises(DataflowError, match='UNKNOWN_EFFECT'): control.retire_completion(work.work_id)
+    assert not hold.released
+    del ex._pending_completions[work.work_id]
+    control.retire_completion(work.work_id)
+    assert hold.released and not control._completion_reservations
+    control.close()
+    assert sum(budget.usage().values()) == 0
+
+
+def test_unknown_whole_completion_bound_never_acquires_or_dispatches(monkeypatch):
+    ex, budget, work, owner, lease, inputs = _completion_reservation_case(monkeypatch, proof=False)
+    before = sum(budget.usage().values())
+    with pytest.raises(DataflowError, match='UNSUPPORTED_CAPABILITY'):
+        ex._control_residency.reserve_completion(work, lease, **inputs)
+    assert sum(budget.usage().values()) == before and not ex._control_residency._completion_reservations
+    ex._control_residency.close()
+
+
+def test_completion_hold_release_failure_retains_original_retry(monkeypatch):
+    ex, budget, work, owner, lease, inputs = _completion_reservation_case(monkeypatch)
+    control = ex._control_residency
+    control.reserve_completion(work, lease, **inputs)
+    item = control._completion_reservations[work.work_id]
+    hold = item['hold']; original_release = type(hold).release
+    error = OSError('same reservation release pending')
+    def release(value):
+        if value is hold: raise error
+        return original_release(value)
+    monkeypatch.setattr(type(hold), 'release', release)
+    with pytest.raises(OSError) as caught: control.retire_completion(work.work_id)
+    assert caught.value is error and control._completion_reservations[work.work_id] is item
+    assert not hold.released
+    monkeypatch.setattr(type(hold), 'release', original_release)
+    control.retire_completion(work.work_id)
+    control.close()
+    assert sum(budget.usage().values()) == 0
+
+
+def test_driver_work_metadata_uses_real_cut_and_prior_ack_not_pending_completion(monkeypatch):
+    from test_module_13_work_residency import setup
+    from test_module_13_input_gap_contracts import bare
+    from demiflow.execution.action_driver.durable_residency import DurableResidency
+    from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+    physical, store, old_cut, previous, _, p, q = setup()
+    ex, budget = _metric_driver(store, physical.bounds)
+    ex._restore_image = previous
+    ex._works = {p.work_id: p, q.work_id: q}
+    ex._pending_completions[q.work_id] = {'completion': 'unACKed', 'released': True}
+    residency = object.__new__(DurableResidency)
+    residency._exchange = SimpleNamespace(finite_seals={}, parked_snapshot=lambda: {}, edge_eoi=(), satisfied_inputs=())
+    ex._durable_residency = residency
+    ex._checkpoint = SimpleNamespace(satisfied_splits=lambda: ())
+    inputs = ex._durable_metadata_inputs(True, owners=dict(old_cut.work_assignments), chunk_frontiers={})
+    assert inputs['completed_work_ids'] == {p.work_id}
+    assert inputs['active_work_assignments'] == {q.work_id: (q, ('allocation', 'boot', 2))}
+    owner, _ = bare(physical, store)
+    owner._last_image = previous; owner._previous_owner = None; owner._sequence = 1; owner._route_epoch = 1
+    owner._participants = tuple(compute_participant_id(s.stage_id, part) for s in physical.stages for part in s.partitions)
+    seen = []
+    monkeypatch.setattr(type(owner), '_register_storage', lambda self, pending, *a: seen.append(pending.request))
+    cut = owner.begin(final=False, work_specs=dict(old_cut.work_specs), work_assignments=dict(old_cut.work_assignments),
+        completed_work={}, chunk_frontiers={}, handoff_completions={}, participants=old_cut.participants, residency_inputs=inputs)
+    assert seen == [cut] and owner._pending[cut.cut_id].residency['active_partitions'] == ['q']
+    owner.update_residency(cut, residency_inputs=inputs)
+    assert owner._pending[cut.cut_id].residency['completed_work_ids'] == [p.work_id]
+    ex._control_residency.close()
+    assert sum(budget.usage().values()) == 0
+
+
+def test_business_frontier_seals_explicit_actual_saver_sets_before_send():
+    from test_d14_boundary_proof import fixture, evidence
+    from demiflow.execution.action_driver.checkpoint_capture import CaptureRound
+    from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_captured, decode_checkpoint_frontier_command
+    from demiflow.execution.contracts.dataflow import thaw_json
+    bounds, store, graph, physical, cut, works, boundaries = fixture()
+    events = evidence(boundaries, cut, graph, bounds)
+    producer, receiver = works['p'].work_id, works['c'].work_id
+    stream = boundaries[receiver]['inputs'][0]['stream']
+    calls = []
+    e = SimpleNamespace(_physical=physical, _works=cut.work_specs, _bounds=bounds,
+        _checkpoint=SimpleNamespace(seal_gap_savers=lambda *a, **kw: calls.append(('seal', kw))),
+        _endpoints={cut.work_assignments[receiver][0]: SimpleNamespace(
+            send_checkpoint_frontier=lambda value: calls.append(('send', decode_checkpoint_frontier_command(value, bounds=bounds))))})
+    capture = object.__new__(CaptureRound)
+    capture.execution, capture.cut, capture.chunk = e, cut, False
+    capture.captured = {producer: decode_checkpoint_captured(events[producer], bounds=bounds)['output_frontier']}
+    capture.boundary_digests = {receiver: events[receiver].payload['boundary_digest']}
+    capture.input_boundaries = {receiver: {'streams': [{'stream': stream}]}}
+    capture.completion_frontiers = {}
+    capture.registrations = {receiver: SimpleNamespace(capture_id=events[receiver].payload['capture_id'])}
+    capture._forward(receiver, producer)
+    assert [name for name, _ in calls] == ['seal', 'send']
+    sets = calls[0][1]['saver_sets']
+    assert len(sets) == 1 and sets[0]['members'] == [] and sets[0]['closed'] is True
+    assert thaw_json(calls[1][1]['saver_sets']) == sets
+    def refuse(*args, **kwargs): raise DataflowError('CAPACITY_PENDING', 'Original material saver not adopted')
+    e._checkpoint.seal_gap_savers = refuse
+    with pytest.raises(DataflowError, match='CAPACITY_PENDING'): capture._forward(receiver, producer)
+    assert len(calls) == 2
+
+
+def test_completion_lane_floor_and_existing_holds_refuse_before_dispatch(monkeypatch):
+    from demiflow.execution.compiler_support import capabilities
+    from demiflow.execution.contracts.control_memory import CompletionFormatBound
+    ex, budget, work, owner, lease, inputs = _completion_reservation_case(monkeypatch)
+    control = ex._control_residency
+    # Total capacity is sufficient, but the original completion lane is not.
+    peak = budget.capacities['completion'] + 1
+    monkeypatch.setattr(capabilities, 'whole_completion_bound', lambda *a, **kw: CompletionFormatBound(1024, 2048, peak, peak))
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'): control.reserve_completion(work, lease, **inputs)
+    assert not control._completion_reservations
+    monkeypatch.setattr(capabilities, 'whole_completion_bound', lambda *a, **kw: CompletionFormatBound(1024, 2048, 8192, 4096))
+    other = budget.acquire(('actual-other-reply',), budget.capacities['completion'] - 4096, lane='completion')
+    with pytest.raises(DataflowError, match='CAPACITY_PENDING'): control.reserve_completion(work, lease, **inputs)
+    assert not control._completion_reservations and not other.released
+    other.release(); control.reserve_completion(work, lease, **inputs)
+    assert control._completion_reservations[work.work_id]['hold'].lane == 'completion'
+    control.close()
+    assert not any(budget.usage().values())
+
+
+@pytest.mark.parametrize('fault', [None, 'not_satisfied', 'foreign_work', 'missing_custody'])
+def test_actual_take_range_matches_same_13_cut_and_rejects_invented_consumption(fault):
+    from test_module_13_terminal_prefix import setup
+    from demiflow.execution.action_driver.chunk_domains import terminal_satisfaction
+    from demiflow.execution.checkpoint.drained import qualify_terminal
+    from demiflow.execution.contracts.terminal_prefix import CONSUMPTION_SCHEMA, terminal_satisfaction_digest
+    from demiflow.execution.contracts.dataflow import thaw_json
+    owner, cut, completions, expected = setup()
+    work = next(iter(cut.work_specs.values()))
+    ex, budget = _metric_driver(owner._store, owner._physical.bounds)
+    ex._graph, ex._physical, ex._action = owner._boundary_graph(), owner._physical, owner._action
+    ex._limit = ex._terminal_seen = 1
+    ex._confirmed_rows = 0; ex._restore_image = None
+    ex._chunk_domains = {work.chunk.domain_id: dict(released_position=(0, 0), next_delivery=(0, 0),
+        retained={}, completed={(0, 0): dict(work=work, completion=completions[work.work_id])})}
+    fact = dict(work_id=work.work_id, domain_id=work.chunk.domain_id, sink_id='sink',
+        chunk=dict(split_ordinal=0, chunk_ordinal=0), consumed_range=(0, 1), total_rows=2)
+    if fault == 'not_satisfied': ex._terminal_seen = 0
+    if fault == 'foreign_work': fact['work_id'] = 'other'
+    ex._terminal = SimpleNamespace(output_custody=lambda key: None if fault == 'missing_custody' else fact)
+    try:
+        if fault:
+            with pytest.raises(DataflowError, match='FENCED'): terminal_satisfaction(ex)
+        else:
+            actual = terminal_satisfaction(ex)
+            assert terminal_satisfaction_digest(actual, bounds=ex._bounds) == terminal_satisfaction_digest(expected, bounds=ex._bounds)
+            consumption = dict(thaw_json(actual), schema=CONSUMPTION_SCHEMA, cut_id=cut.cut_id)
+            prefix, members, _, _ = qualify_terminal(owner, cut, completions, consumption)
+            assert prefix['ranges'][0]['end'] == 1 and prefix['ranges'][0]['total_rows'] == 2
+            assert len(members) == 1 and prefix['prior_ack'] is None
+    finally:
+        ex._control_residency.close()
+        assert not any(budget.usage().values())
+
+
+def test_driver_renewal_uses_actual_08_socket_and_09_applied_receipt(monkeypatch):
+    import socket
+    import threading
+    from test_runtime_v3_c import make
+    from test_runtime_v3_x import make_bounds
+    from demiflow.execution.hosts.endpoints import LocalHostEndpoint
+    from demiflow.execution.hosts.lease_renewal import application_reply
+    from demiflow.execution.hosts.worker_bootstrap import send_message, recv_message, ControlFrameReader
+    from demiflow.execution.worker.runtime import WorkerJournalClient
+    from demiflow.execution.scheduler import placement
+    now = int(time.time() * 1000)
+    lease = make('WorkerLease', expires_at_ms=now + 500)
+    bounds = make_bounds()
+    worker = object.__new__(WorkerJournalClient)
+    worker._root = worker; worker._physical_lease = lease; worker._last_lease_renewal = None
+    worker._bounds = bounds; worker._lock = threading.RLock()
+    worker._grant = lambda: dict(run_id='run', attempt=1, fence='fence')
+    endpoint = object.__new__(LocalHostEndpoint)
+    endpoint._lease = lease; endpoint._lease_renewal = None; endpoint._activated = True
+    endpoint._closed_flag = endpoint._cleanup_completed = False
+    endpoint._assignment = SimpleNamespace(run_id='run', attempt=1, fence='fence')
+    endpoint._services = SimpleNamespace(bounds=bounds); endpoint._control_residency = None
+    endpoint._events = deque(); endpoint._stop_pending = None
+    endpoint._allocation_id, endpoint._boot_id = lease.allocation_id, lease.boot_id
+    endpoint._transport_endpoint = endpoint._work_binding = endpoint._work_dispatch = None
+    endpoint._work_started = False
+    endpoint.flush_business = endpoint.deliver_pending_journal_replies = lambda: None
+    left, right = socket.socketpair(); reader = ControlFrameReader(left, timeout_s=1)
+    endpoint._write_process_control = lambda message, deadline: send_message(left, message)
+    endpoint._read_control = lambda max_messages, deadline: reader.read_ready(max_messages=max_messages)
+    endpoint._wait_for_process_control = lambda remaining: time.sleep(min(.002, remaining))
+    failures = []
+    def serve():
+        try:
+            frame = recv_message(right, deadline=time.monotonic() + 2)
+            response = application_reply(SimpleNamespace(receive=worker.renew_lease), frame['command'], bounds=bounds)
+            send_message(right, response)
+        except BaseException as error: failures.append(error)
+    thread = threading.Thread(target=serve); thread.start()
+    ex = object.__new__(driver.DataflowExecution)
+    ex._cancelled = False; ex._began_at = time.monotonic()
+    ex._policy = SimpleNamespace(control_timeout_ms=400); ex._bounds = SimpleNamespace(timeout_ms=5000)
+    ex._scheduler = SimpleNamespace(leases={lease.allocation_id: lease})
+    ex._endpoints = {lease.allocation_id: endpoint}
+    calls = []
+    def sync(renewed):
+        assert worker._physical_lease == endpoint.execution_view().lease == renewed
+        assert ex._scheduler.leases[lease.allocation_id] is lease
+        calls.append(renewed)
+    ex._services = SimpleNamespace(clock_ms=lambda: now, journal_service=SimpleNamespace(renew_worker=sync))
+    monkeypatch.setattr(placement, 'lease_ttl_ms', lambda policy: 2000)
+    try:
+        ex._renew_workers()
+        assert len(calls) == 1 and ex._scheduler.leases[lease.allocation_id] is calls[0]
+        assert calls[0].expires_at_ms == now + 2000
+    finally:
+        left.close(); right.close(); thread.join(timeout=2)
+    assert not failures and not thread.is_alive()
+
+
+def test_whole_projection_freezes_owner_order_before_scheduler_and_reuses_exact_restore():
+    from dataclasses import replace
+    from test_runtime_v3_c import make
+    stage = _whole_stage('stage', 1, 1)
+    ex = _whole_driver((stage,))
+    refs = (make('ArtifactRef', digest='f' * 64), make('ArtifactRef', digest='a' * 64))
+    calls = []
+    def project(work):
+        assert not work.input_refs
+        calls.append('11')
+        return refs
+    def validate(work, *, image=None):
+        calls.append(('13', work, image))
+        assert work.input_refs == refs
+        return work
+    ex._exchange.whole_input_refs = project
+    ex._checkpoint.validate_whole_work_inputs = validate
+    work, = ex._whole_runnable_cohort()
+    assert work.input_refs == refs and calls[0] == '11' and calls[1] == ('13', work, None)
+    ex._restore_image = SimpleNamespace(cut=SimpleNamespace(work_specs={work.work_id: work}), completed_work={})
+    ex._exchange.whole_input_refs = lambda work: pytest.fail('Restored work was reconstructed from current inputs')
+    assert ex._fixed_whole_work(stage, stage.partitions[0]) is work
+    assert calls[-1] == ('13', work, ex._restore_image)
+    ex._restore_image = None
+    def pending(work): raise DataflowError('CAPACITY_PENDING', 'Original parked typed carrier not ready')
+    ex._exchange.whole_input_refs = pending
+    with pytest.raises(DataflowError, match='CAPACITY_PENDING'): ex._whole_runnable_cohort()
+    assert ex._whole_pending and not ex._phase_work_assignments

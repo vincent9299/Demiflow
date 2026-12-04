@@ -15,7 +15,7 @@ _RETAINED_FIELDS = (
     '_chunk_domains', '_chunk_gc_cursor', '_chunk_metric_origins', '_restored_chunk_metric_rows',
     '_restored_window_frontiers', '_unavailable_node_metric_bases',
     '_work_restore_refs', '_started_works', '_pending_completions', '_last_released_work',
-    '_lease_by_operation', '_whole_pending', '_terminal_stop_progress', '_terminal_stop_sources',
+    '_lease_by_operation', '_whole_pending', '_terminal_stop_progress', '_terminal_stop_sources', '_terminal_satisfaction',
     '_contributions', '_node_metrics', '_observation_labels', '_graph_finished',
     '_observed_workers', '_current_worker_observations', '_last_checkpoint_outputs',
     '_checkpoint_finite_wait', '_checkpoint_wait_sequence', '_checkpoint_pressure_sequences',
@@ -100,10 +100,11 @@ class DriverControlResidency:
                     work, birth, proof.encoded_bytes, proof.peak_bytes):
                 raise DataflowError('FENCED', 'Whole completion reservation changed its original work or birth')
             return
-        # Control holds completion material; the independent completion lane
-        # remains available for ACKs/returns that can unblock this owner.
+        # Use the actual completion lane checked by the sealed-plan proof.
+        # A large total C does not authorize borrowing another lane, O/S/H,
+        # or an independent replacement budget for this original work.
         hold = self.budget.acquire(('whole-completion', self.action_id, work.work_id),
-                                   proof.peak_bytes, lane='control')
+                                   proof.peak_bytes, lane='completion')
         if hold is None:
             raise DataflowError('CAPACITY_PENDING', 'Whole completion awaits original control room', retryable=True)
         try:
@@ -353,7 +354,7 @@ class DriverControlResidency:
         self.execution._polled_events.clear()
         for field in _RETAINED_FIELDS:
             if field in ('_publication_frontiers', '_capture_progress_frontiers', '_chunk_gc_cursor',
-                         '_observation_labels'):
+                         '_observation_labels', '_terminal_satisfaction'):
                 setattr(self.execution, field, None)
             else:
                 getattr(self.execution, field).clear()

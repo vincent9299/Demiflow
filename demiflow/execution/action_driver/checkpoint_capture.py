@@ -42,6 +42,7 @@ class CaptureRound:
         completed = completed or {}
         self.registrations, self.captured, self.saved, self.released = {}, {}, set(), set()
         self.boundary_digests = {}
+        self.input_boundaries = {}
         self.completed = {}
         self.inline_completed = {}
         self.saver_requests = {}
@@ -69,6 +70,9 @@ class CaptureRound:
             inherited = execution._checkpoint.confirmed_chunk_sources(works, chunk_frontiers)
             for work, owner, value in inherited:
                 global_works[work.work_id], global_owners[work.work_id] = work, owner
+            if execution._durable_residency is not None:
+                residency_inputs = execution._durable_metadata_inputs(False,
+                    owners=global_owners, works=global_works, chunk_frontiers=chunk_frontiers)
         self.cut = execution._checkpoint.begin(final=final, residency=residency,
             **({'residency_inputs': residency_inputs} if residency_inputs is not None else {}),
             participants=tuple(participant(w) for w in global_works.values()),
@@ -98,7 +102,7 @@ class CaptureRound:
         """Closed value projection of this driver's retained capture metadata."""
         return (self.cut, tuple((key, value.capture_id, value.request)
                     for key, value in self.registrations.items()),
-                self.captured, self.saved, self.released, self.boundary_digests,
+                self.captured, self.saved, self.released, self.boundary_digests, self.input_boundaries,
                 self.completed, self.inline_completed, self.saver_requests,
                 self.completion_frontiers, self.sent, self.registered,
                 self.anchor_by_work, self.groups, self.work_order, self.downstream)
@@ -255,13 +259,16 @@ class CaptureRound:
             if event.work_id in self.captured:
                 facts = e._checkpoint.observe_captured(event)
                 if (facts['output_frontier'] != self.captured[event.work_id]
-                        or facts['boundary_digest'] != self.boundary_digests[event.work_id]):
+                        or facts['boundary_digest'] != self.boundary_digests[event.work_id]
+                        or facts.get('input_boundary') != self.input_boundaries.get(event.work_id)):
                     raise DataflowError('FENCED', 'Capture changed after its original fixed frontier')
                 e._seal_captured_source_window(event, facts)
                 return
             facts = e._checkpoint.observe_captured(event)
             self.captured[event.work_id] = facts['output_frontier']
             self.boundary_digests[event.work_id] = facts['boundary_digest']
+            if 'input_boundary' in facts:
+                self.input_boundaries[event.work_id] = facts['input_boundary']
             e._seal_captured_source_window(event, facts)
             # Both arrival orders are handled. No frontier is inferred from a
             # mutable endpoint, and zero-output producers are sent too.
@@ -340,6 +347,21 @@ class CaptureRound:
         frontier = ({'completion_ref': artifact_reference_fields(self.completion_frontiers[producer_id])}
                     if producer_id in self.completion_frontiers
                     else {'output_frontier': thaw_json(self.captured[producer_id])})
+        boundary = self.input_boundaries.get(receiver_id)
+        if boundary is not None:
+            from ..contracts.local_boundary import checkpoint_stream_id
+            # Current whole cuts retain their dispatch gate. Their existing
+            # business handle saves the gap; no successor material saver may
+            # be inferred. 13 checks this empty set against its actual registry
+            # and refuses closure if any saver remains registered/unadopted.
+            saver_sets = [dict(schema='demiflow.checkpoint_saver_set.v1',
+                stream=thaw_json(item['stream']), boundary_digest=self.boundary_digests[receiver_id],
+                members=[], closed=True) for item in boundary['streams']
+                if item['stream']['producer_partition'] == partition
+                and any(edge.edge_id == item['stream']['edge_id'] for edge in edges)]
+            saver_sets.sort(key=lambda item: checkpoint_stream_id(item['stream']))
+            e._checkpoint.seal_gap_savers(self.cut.cut_id, work_id=receiver_id, saver_sets=saver_sets)
+            frontier.update(schema='demiflow.checkpoint_frontier_control.v2', saver_sets=saver_sets)
         e._endpoints[allocation].send_checkpoint_frontier(dict(kind='checkpoint_frontier',
             cut_id=self.cut.cut_id, capture_id=self.registrations[receiver_id].capture_id,
             work_id=receiver_id, assignment_epoch=epoch, **frontier))
