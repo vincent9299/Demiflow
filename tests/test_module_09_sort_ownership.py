@@ -11,6 +11,8 @@ from test_runtime_v3_k import spec, InputPort, rec
 def kernel():
     services = bound_services()
     declaration = spec('SortOp', {'keys': ['k']}, inputs=[InputPort('main', 'finite_complete')])
+    from test_module_09_contract_doubles import bind_spill_fixture
+    bind_spill_fixture(services,declaration.configuration['occurrence_id'],services.bounds.max_spill_bytes)
     result = OperatorKernel(declaration, services=services, partition_id='p0')
     result.start()
     for i in (3, 1, 2):

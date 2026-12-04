@@ -18,6 +18,9 @@ def advance_native_source(runner, source, split_id, reader, *, max_records, dead
     available_rows, available_bytes = runner._source_window.available()
     rows = min(max_records, available_rows, runner._source_quantum if runner._source_overlap else
                runner._source_quantum - runner._source_rows_since_cut)
+    terminal = direct_native_terminal(runner, source)
+    if terminal is not None and runner._limit is not None:
+        rows = min(rows, max(0, runner._limit - runner._terminal_rows))
     # The actual logical Record bytes still decide acceptance. The hard row
     # ceiling limits how much of a native parent can be read on this credit.
     rows = min(rows, max(1, available_bytes // runner.bounds.max_row_bytes))
@@ -64,6 +67,14 @@ def _native_rows(runner, owner, source, split_id, rows, size, reservations):
         runner._frame_call(admit_workspace, 0, runner.bounds)
         runner._source_window.accept_slice(len(records), sum(record.encoded_bytes for record in records))
         runner._frame_metadata_bytes = None
+        terminal = direct_native_terminal(runner, source)
+        if terminal is not None:
+            yield from _accept_source_leaf(runner, owner, pending, records,
+                source=source, terminal=terminal, remaining=remaining)
+            if not runner._source_overlap and runner._source_rows_since_cut >= runner._source_quantum:
+                runner._source_checkpoint_paused = runner._paused = True
+                runner._flush_metrics()
+            return
         for record in records:
             owner.record = record
             reservation = remaining.pop(0) if remaining else None
@@ -87,3 +98,62 @@ def _native_rows(runner, owner, source, split_id, rows, size, reservations):
             runner._checkpoint_window.undo_empty(reservation)
         owner.native_records = ()
         owner.native_bytes = 0
+
+
+def direct_native_terminal(runner, source):
+    """An unchanged source body may retain its original native identity leaf."""
+    edges = tuple(runner._outgoing.get(source, ()))
+    if len(edges) != 1 or edges[0].edge_id in runner._closed_outputs:
+        return None
+    terminal = runner.e._node_specs.get(edges[0].consumer)
+    if (terminal is None or terminal.kind != 'terminal' or runner._work_binding[0].chunk is not None
+            or terminal.kernel.kind not in ('take', 'take_all', 'iter_rows', 'iter_batches')):
+        return None
+    return terminal.occurrence_id
+
+
+def _accept_source_leaf(runner, owner, pending, records, *, source, terminal, remaining):
+    """12 labels exact05 identities;14 owns this original body before source ACK."""
+    from ..outputs.arrow_rows import source_batch_leaf
+    from ..contracts.record_codec import admit_workspace
+    from .checkpoint_window import growth_scope
+    identities = tuple(pending.identity_at(index) for index in range(pending.row_count))
+    if not identities:
+        return
+    maximum = runner._terminal_spec.configuration.get('arguments', {}).get('max_rows')
+    if (runner._terminal_spec.kind == 'take_all' and maximum is not None
+            and runner._terminal_rows + len(records) > maximum):
+        raise ValueError(f'Dataset contains more than the take_all limit of {maximum} rows')
+    runner._next_metric(source, 'rows_output', len(records))
+    runner._next_metric(terminal, 'rows_output', len(records))
+    if runner._track_input_progress:
+        runner._next_metric(terminal, 'rows_input', len(records))
+    packed = source_batch_leaf(pending.rows, identities, bounds=runner.bounds)
+    runner._frame_call(admit_workspace, 0, runner.bounds)
+    if runner._terminal_schema_ref is None:
+        runner._terminal_schema_ref = identities[0].schema_ref
+        runner._set_terminal_columns(pending.rows.schema, schema=True)
+    runner._terminal_blocks.append_arrow_batch(packed, durable=False)
+    runner._terminal_rows, runner._terminal_bytes = runner._terminal_blocks.rows, runner._terminal_blocks.bytes
+    # Publication still owns its ordinary per-row checkpoint reservation.
+    # No native body encoding, replacement IDs, or fictitious durable ref.
+    for record in records:
+        owner.record = record
+        reservation = remaining.pop(0) if remaining else None
+        owner.reservation, owner.empty = reservation, False
+        with growth_scope(reservation):
+            runner._publish(record)
+        owner.reader.acknowledge_native_rows(1)
+        if reservation is not None:
+            reservation.release()
+            owner.reservation = None
+        runner._metrics[source]['rows_output'] = runner._next_metric(source, 'rows_output', 1)
+        runner._metrics[terminal]['rows_output'] = runner._next_metric(terminal, 'rows_output', 1)
+        runner._note_input(terminal, 1)
+        runner._dirty_metrics.update((source, terminal))
+        runner._source_rows_since_cut += 1
+        owner.record = None
+        yield 1
+    if runner._limit is not None and runner._terminal_rows >= runner._limit:
+        runner._finish_node(terminal)
+        runner._close_inputs(terminal)

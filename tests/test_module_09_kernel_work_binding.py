@@ -15,6 +15,13 @@ def bound_services(**kwargs):
     value = services(**kwargs)
     value.work = PartitionWork('demiflow.partition_work.v1', 'a'*64, 'stage', 'p0', (), ())
     value.assignment_epoch = 1
+    from demiflow.execution.contracts.dataflow_kinds import kind_records
+    from test_runtime_v3_k import rid
+    value.assignment = NS(stages=(NS(stage_id='stage', partitions=('p0',),
+        occurrences=tuple(rid('occ-'+kind) for kind in kind_records()),
+        kernel_spill_bytes=None, work_buffer_bytes=value.bounds.max_resident_bytes,
+        resident_bytes=value.bounds.max_resident_bytes,
+        profile=NS(requests={'memory_bytes':value.bounds.max_resident_bytes})),))
     return value
 
 
@@ -62,7 +69,7 @@ def test_shared_actors_no_longer_infer_a_work_from_single_partition_lease():
     single.lease.partition_ids = ('p0',)
     with pytest.raises(TypeError, match='work'):
         shared_actors({}, {}, single)
-    with pytest.raises(DataflowError, match='original work and lease'):
+    with pytest.raises(DataflowError, match='original work and sealed composition'):
         shared_actors({}, {}, single, work=None)
 
 
@@ -86,3 +93,10 @@ def test_shared_actor_lease_cannot_extend_the_original_sealed_stage_partitions()
     value.stages[0].partitions = ('p1',)
     with pytest.raises(DataflowError, match='sealed work stage'):
         shared_actors({}, {}, value, work=bound_services().work)
+
+
+def test_shared_actor_uses_current_allowed_stage_not_physical_birth_stage():
+    value=assignment()
+    value.stages += (NS(stage_id='next', occurrences=('other',), partitions=('next-partition',)),)
+    work=replace(bound_services().work, stage_id='next', partition_id='next-partition')
+    assert shared_actors({}, {}, value, work=work)=={}

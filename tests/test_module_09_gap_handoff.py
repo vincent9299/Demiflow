@@ -160,6 +160,37 @@ def test_capture_control_capacity_failure_preserves_old_inbox():
     h.gaps[0].close()
 
 
+def test_two_real_fragments_on_same_stream_keep_original_ids_through_failed_adoption():
+    f=fixture();h=business(f)
+    first=adoption(f,h)
+    second_source=NS(**vars(f))
+    second_source.command=replace(f.command,capture_id='9'*64)
+    second_source.selected=thaw_json(f.selected)
+    second_source.selected['blocks'][0]['rows']=[[3,4]]
+    second=adoption(second_source,h)
+    assert first['material_capture_id']!=second['material_capture_id']
+    assert first['gap']['stream']==second['gap']['stream']
+    members=[h.handoff._member(value) for value in (first,second)]
+    h.handoff.close_sets([closed_set(f,first,members=sorted(members,key=lambda x:x['capture_id']))])
+    h.handoff.accept(first);h.handoff.accept(second)
+    original=h.gaps[0].adopt_saved_fragment;attempts=[]
+    def adopt(fragment,*,gap_binding):
+        attempts.append(fragment)
+        if len(attempts)==2:
+            raise OSError('original saver still owns second fragment')
+        return original(fragment,gap_binding=gap_binding)
+    h.gaps[0].adopt_saved_fragment=adopt
+    with pytest.raises(OSError,match='original saver'):h.handoff.apply()
+    assert [v['material_capture_id'] for v in h.handoff.take_notices()]==[first['material_capture_id']]
+    with pytest.raises(DataflowError,match='adoption is pending'):h.handoff.require_complete()
+    h.handoff.apply();h.handoff.require_complete()
+    assert len(attempts)==3 and attempts[1] is attempts[2]
+    assert [v['material_capture_id'] for v in h.handoff.take_notices()]==[second['material_capture_id']]
+    assert not h.handoff.accept(second)
+    assert h.handoff.take_notices()[0]['material_capture_id']==second['material_capture_id']
+    h.gaps[0].close()
+
+
 @pytest.mark.parametrize('late', [False, True])
 def test_material_capture_saves_selected_rows_without_business_callbacks_and_retries_after_work_end(late):
     f = fixture()

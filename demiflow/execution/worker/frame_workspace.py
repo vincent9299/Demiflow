@@ -13,19 +13,127 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 class FrameWorkspace:
     def __init__(self, limit, wake):
         self.limit, self._wake = limit, wake
-        self._lock = threading.Lock()
+        self.business_limit = limit
+        self._lock = threading.RLock()
         self._business = self._business_peak = self._save_peak = 0
         self._capture = {}
         self._business_depth = 0
         self._queued = 0
         self._child_control = 0
+        self.fixed_control_limit = None
+        self._fixed_child_control = 0
         self._generation = 0
         self._save_active = False
         self._save_retained_by = None
+        from .native_holding import NativeHoldings
+        self._native = NativeHoldings()
+        self._native_providers = {}
+        self._native_sequence = 0
 
     def _used(self):
         return (max(self._business, self._business_peak) + sum(self._capture.values())
-                + self._save_peak + self._queued + self._child_control)
+                + self._save_peak + self._queued + self._child_control + self._native.size)
+
+    def register_native_owner(self, owner, *, bounds):
+        """Register an original physical lifetime before its first exposed hold."""
+        with self._lock:
+            if self._used() + 512 > self.limit:
+                raise DataflowError('CAPACITY_PENDING', 'Native owner awaits original physical workspace')
+            self._native.register(owner, bounds)
+
+    def update_native_holdings(self, owner, snapshot, *, actual=False):
+        """Admit proposed additions before exposure; report removals after exit.
+
+        A rejected update changes no owner, revision or pin. Callers retain
+        their old snapshot and may retry the same proposal after a real wake.
+        """
+        with self._lock:
+            update = self._native.prepare(owner, snapshot)
+            if update is None:
+                return self._used() > self.limit
+            exceeded = self._used() + update[-1] > self.limit
+            if exceeded and not actual:
+                raise DataflowError('CAPACITY_PENDING', 'Native holding awaits original physical workspace')
+            self._native.commit(update)
+            self._generation += 1
+        self._wake('native')
+        return exceeded
+
+    def retire_native_owner(self, owner):
+        with self._lock:
+            self._native.unregister(owner)
+            self._generation += 1
+        self._wake('native')
+
+    @property
+    def native_bytes(self):
+        with self._lock:
+            return self._native.size
+
+    def account_native(self, provider, snapshot, *, bounds, actual=False):
+        """Original14/11/05 callback; never poll their private mutable holders.
+
+        A provider keeps its own body roots. The weak local registration and
+        metadata index must not become an extra pin preventing final release.
+        Captures inherit this callback and register as their own original owner.
+        """
+        import weakref
+        key = id(provider)
+        created = False
+        with self._lock:
+            entry = self._native_providers.get(key)
+            if entry is None:
+                self._native_sequence += 1
+                token = 'physical-native-' + str(self._native_sequence)
+                owner_ref = weakref.ref(provider, lambda ref: self._native_provider_exited(key, ref))
+                if actual:
+                    # A callback may violate its output declaration. Account
+                    # its already existing root until actual close; this is
+                    # observation, never permission to expose that output.
+                    self._native.register(token, bounds)
+                else:
+                    self.register_native_owner(token, bounds=bounds)
+                self._native_providers[key] = (owner_ref, token)
+                created = True
+            else:
+                owner_ref, token = entry
+                if owner_ref() is not provider:
+                    raise DataflowError('FENCED', 'Native registration changed its original provider')
+        try:
+            return self.update_native_holdings(token, snapshot, actual=actual)
+        except BaseException:
+            with self._lock:
+                if created:
+                    self._native.unregister(token)
+                    self._native_providers.pop(key)
+            raise
+
+    def _native_provider_exited(self, key, ref):
+        with self._lock:
+            entry = self._native_providers.get(key)
+            if entry is None or entry[0] is not ref:
+                return
+            token = entry[1]
+            # Object disappearance is not proof of last borrow exit. Only an
+            # already empty original snapshot may retire its metadata slot.
+            if self._native.owners[token][1]:
+                return
+            self._native.unregister(token)
+            self._native_providers.pop(key)
+            self._generation += 1
+        self._wake('native')
+
+    def non_native_bytes(self, provider, retained):
+        """Remove only the exact native facts now charged by this same meter."""
+        with self._lock:
+            entry = self._native_providers.get(id(provider))
+            if entry is None or entry[0]() is not provider:
+                return retained
+            facts = self._native.owners[entry[1]][1].values()
+            charged = sum(value[3] + value[4] for value in facts)
+            if charged > retained:
+                raise DataflowError('INVALID_CONTRACT', 'Provider retained bytes omit its original native facts')
+            return retained - charged
 
     @contextmanager
     def hold_child_control(self, size_bytes, *, owner):
@@ -37,14 +145,23 @@ class FrameWorkspace:
         if type(size_bytes) is not int or not 0 <= size_bytes < 2**63 or not owner:
             raise DataflowError('INVALID_CONTRACT', 'Child control needs bounded bytes and its original owner')
         with self._lock:
-            if self._used() + size_bytes > self.limit:
-                raise DataflowError('CAPACITY_PENDING', 'Child control awaits original physical workspace')
-            self._child_control += size_bytes
+            fixed = self.fixed_control_limit is not None
+            if fixed:
+                if self._fixed_child_control + size_bytes > self.fixed_control_limit:
+                    raise DataflowError('CAPACITY_PENDING', 'Child control exceeds its original fixed composition inventory')
+                self._fixed_child_control += size_bytes
+            else:
+                if self._used() + size_bytes > self.limit:
+                    raise DataflowError('CAPACITY_PENDING', 'Child control awaits original physical workspace')
+                self._child_control += size_bytes
         try:
             yield
         finally:
             with self._lock:
-                self._child_control -= size_bytes
+                if fixed:
+                    self._fixed_child_control -= size_bytes
+                else:
+                    self._child_control -= size_bytes
                 self._generation += 1
             self._wake('child_control')
 
@@ -122,7 +239,7 @@ class FrameWorkspace:
             if owner == 'business':
                 proposed = max(self._business_peak, peak)
                 used = (max(self._business, proposed) + captured + self._save_peak
-                        + self._queued + self._child_control)
+                        + self._queued + self._child_control + self._native.size)
                 if used > self.limit:
                     raise DataflowError('BUDGET_EXCEEDED', 'Physical codec waits for original checkpoint memory',
                         context={'codec_workspace_bytes': used, 'resident_limit_bytes': self.limit,
@@ -136,7 +253,7 @@ class FrameWorkspace:
                 # retained input still owns its entire measured temporary peak.
                 proposed = max(self._save_peak, max(0, peak - min(captured, retained)))
                 used = (max(self._business, self._business_peak) + captured + proposed
-                        + self._queued + self._child_control)
+                        + self._queued + self._child_control + self._native.size)
                 if used > self.limit:
                     raise DataflowError('CAPACITY_PENDING', 'Checkpoint codec awaits original physical workspace',
                         context={'checkpoint_memory_pending': True})

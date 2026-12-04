@@ -32,12 +32,12 @@ def test_same_complete_graph_proves_all_stage_members_and_refuses_unknown_before
             work = work_for(g, p, stage)
             limits, proof = admit_work_completion(g, p, stage=stage, work=work, memory_bytes=p.bounds.max_resident_bytes)
             assert set(limits) == {'sources','operator_states','channels','buffers','effects','sinks',
-                                   'boundary_ref','source_window_usage','work_satisfaction'}
+                                   'boundary_ref','source_window_usage','work_satisfactions'}
             assert limits['sources'].count == len(work.source_split_ids)
             assert limits['boundary_ref'].count == 1
             assert limits['effects'].count == 0
             assert limits['source_window_usage'].count == (2 if work.source_split_ids else 0)
-            assert proof == work_completion_format_bound(limits)
+            assert proof == work_completion_format_bound(limits, schema='demiflow.work_completion.v4')
             assert proof.peak_bytes > proof.decoded_resident_bytes > proof.encoded_bytes
             with pytest.raises(DataflowError, match='RESOURCE_INFEASIBLE'):
                 admit_work_completion(g, p, stage=stage, work=work, memory_bytes=proof.peak_bytes-1)
@@ -55,7 +55,7 @@ def test_same_complete_graph_proves_all_stage_members_and_refuses_unknown_before
 
 def test_actual_member_guard_rejects_effect_or_channel_growth_before_snapshot():
     from demiflow.execution.contracts.completion_bounds import CompletionMemberLimit as Limit
-    limits = {name: Limit(0,0,0) for name in ('sources','operator_states','channels','buffers','effects')}
+    limits = {name: Limit(0,0,0) for name in ('sources','operator_states','channels','buffers','effects','work_satisfactions')}
     runner = NS(_work_binding=(NS(source_split_ids=()),1), _source_readers={},
         e=NS(_kernels={}, _input_specs=(), _output_specs=(), _effect_refs=()))
     validate_completion_members(runner, limits)
@@ -84,8 +84,8 @@ def test_source_cursor_does_not_replace_the_original_stop_boundary_proof():
     boundary = WorkSnapshotBound(2048,2048,0,0,CheckpointMemory(4096,4096),4096)
     limits = _member_limits(graph,stages=(stage,),exchanges=(),sources=(source,),splits=(split,),
         bounds=services.bounds,stage=stage,partition='p',snapshot=boundary)
-    assert limits['sources'].count == limits['work_satisfaction'].count == 1
-    assert work_completion_format_bound(limits) is not None
+    assert limits['sources'].count == limits['work_satisfactions'].count == 1
+    assert work_completion_format_bound(limits, schema='demiflow.work_completion.v4') is not None
     # A missing boundary cannot be repaired using the unrelated SourceSnapshot.
     assert _member_limits(graph,stages=(stage,),exchanges=(),sources=(source,),splits=(split,),
         bounds=services.bounds,stage=stage,partition='p',snapshot=None) is None

@@ -93,15 +93,32 @@ def test_load_failure_closes_actual_acquired_peer_outside_control_lock(monkeypat
     from demiflow.execution.seal import plan
     worker, closed = executor()
     worker._state = 'constructed'
-    stage = NS(stage_id='stage', occurrences=())
-    assignment = NS(action_id='action', plan_id='plan', plan_revision=0, sealed=object(), stages=(stage,),
-        capture_cohort=(), request_bindings=None, inputs=(), outputs=(), source_splits=())
+    from test_runtime_v3_c import make
+    stage = make('StageSpec', stage_id='stage', occurrences=())
+    assignment = NS(action_id='action', plan_id='plan', plan_revision=0, sealed=NS(constants_ref=make('ArtifactRef')), stages=(stage,),
+        capture_cohort=(), request_bindings=None, inputs=(), outputs=(), source_splits=(),
+        bounds=worker._services.bounds, physical_binding={'effective_resources':
+            {'memory_bytes': worker._services.bounds.max_resident_bytes}})
     worker._services.programs = {}
     worker._services.request_bindings = None
     worker._services.with_source_snapshots = lambda snapshots: worker._services
     physical = NS(plan_id='plan', plan_revision=0, stages=(stage,), sources=(), chunk_policies={},
                   exchanges=(), splits=())
-    monkeypatch.setattr(plan, 'load_sealed_dataflow', lambda *a, **k: (NS(edges=(), nodes=()), physical, {'programs': {}}))
+    graph = make('DataflowGraph', nodes=(), edges=(), jobs=())
+    monkeypatch.setattr(plan, 'load_sealed_dataflow', lambda *a, **k: (graph, physical, {'programs': {}}))
+    # Public06/08/16 contract doubles isolate the original cleanup scenario.
+    #09's composition query/subtraction and the acquired-peer failure are real.
+    from demiflow.execution.hosts import configuration
+    from demiflow.execution.contracts import physical_composition
+    monkeypatch.setattr(plan, 'program_loading_bound', lambda *a, **k: {'loading_bytes': 4096}, raising=False)
+    monkeypatch.setattr(configuration, 'instance_control_requirements', lambda *a, **k: {'control_bytes': 8192})
+    grant = object()
+    worker._services.journal = NS(_grant=lambda: grant)
+    def validate(value, *, physical, grant, control_bytes, loading_bytes, bounds):
+        assert value is assignment and grant is worker._services.journal._grant()
+        return dict(resident_groups=(), fixed_bytes=control_bytes+loading_bytes,
+                    work_window_bytes={'stage': bounds.max_resident_bytes//2})
+    monkeypatch.setattr(physical_composition, 'validate_physical_assignment', validate)
     monkeypatch.setattr(worker, '_validate_assignment', lambda value: None)
     monkeypatch.setattr(worker, '_prepare_factories', lambda *a: None)
     monkeypatch.setattr(worker, '_prepare_execution_slots', lambda *a: None)

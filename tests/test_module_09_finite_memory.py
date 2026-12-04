@@ -64,6 +64,9 @@ def memory_port(*, memory=1024 * 1024, spill=False, segment_rows=2):
     from demiflow.execution.kernels.operator import _SpoolPort
     service = services(bounds=replace(resolve_runtime_policy({}, {}, provider='local')[1],
                                      max_resident_bytes=8 * 1024 * 1024))
+    if spill:
+        from test_module_09_contract_doubles import spill_services
+        service=spill_services(service.store,service.bounds,service.bounds.max_spill_bytes)
     return _SpoolPort('main', service, segment_rows, memory_bytes=memory, allow_spill=spill)
 
 

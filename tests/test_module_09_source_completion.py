@@ -50,7 +50,7 @@ def test_actual_source_cursor_and_usage_survive_completion_without_ordinary_outp
             operator_states=Limit(0,0,0), channels=Limit(1,32768,64), buffers=Limit(0,0,0),
             effects=Limit(0,0,0), sinks=Limit(0,0,0), boundary_ref=Limit(1,16384,32),
             source_window_usage=Limit(2,256,32))
-        executor._completion_format = work_completion_format_bound(executor._completion_limits)
+        executor._completion_format = work_completion_format_bound(executor._completion_limits, schema='demiflow.work_completion.v4')
         def frame_call(function, *args, **kwargs):
             kwargs.pop('_frame_retained', None)
             return function(*args, **kwargs)

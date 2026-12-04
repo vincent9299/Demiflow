@@ -122,10 +122,11 @@ def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
         # Each port also occurs in the original boundary; two complete copies
         # cover the projection and affected_inputs. A 4096-byte/128-node shell
         # bounds all fixed identifiers, field names and int63 scalars.
-        satisfaction = Limit(1, 4096 + 2 * snapshot.local_bytes,
-                             128 + 2 * (snapshot.local_memory // 16))
+        satisfaction = Limit(sum(node.kernel.kind in ('LimitOp', 'take') for node in graph.nodes),
+                             8192 + 2 * snapshot.local_bytes,
+                             256 + 2 * (snapshot.local_memory // 16))
     limits = dict(
-        work_satisfaction=satisfaction,
+        work_satisfactions=satisfaction,
         sources=Limit(len(splits), source_wire, source_nodes),
         operator_states=Limit(sum(node.kind not in {'source', 'terminal'} for node in local), mapping_wire, 36),
         channels=Limit(len(specs), mapping_wire + 96, 48),
@@ -144,7 +145,7 @@ def admit_work_completion(graph, physical, *, stage, work, memory_bytes):
     """Reject an unprovable mandatory handoff before any original business IO."""
     from demiflow.execution.contracts.completion_bounds import work_completion_format_bound
     limits = work_completion_member_limits(graph, physical, stage=stage, work=work)
-    proof = work_completion_format_bound(limits)
+    proof = work_completion_format_bound(limits, schema='demiflow.work_completion.v4')
     if proof is None:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Whole completion has no complete original member proof')
     if (proof.encoded_bytes > min(physical.bounds.max_control_bytes, physical.bounds.max_state_bytes)
@@ -156,7 +157,8 @@ def admit_work_completion(graph, physical, *, stage, work, memory_bytes):
 def validate_completion_members(runner, limits):
     """Check actual original roots before capturing or saving any members."""
     e, work = runner.e, runner._work_binding[0]
-    if (set(runner._source_readers) != set(work.source_split_ids)
+    if (len(getattr(runner, '_terminal_stops', {})) > limits['work_satisfactions'].count
+            or set(runner._source_readers) != set(work.source_split_ids)
             or len(runner._source_readers) > limits['sources'].count
             or len(e._kernels) > limits['operator_states'].count
             or len(e._input_specs) + len(e._output_specs) > limits['channels'].count

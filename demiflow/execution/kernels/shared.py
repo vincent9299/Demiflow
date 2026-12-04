@@ -122,10 +122,8 @@ class SharedActor:
 
 def shared_actors(specs, programs, assignment, *, graph=None, work: PartitionWork):
     """Bind only the explicit current work's sealed shared actor group."""
-    allowed = assignment.lease.partition_ids
-    if (type(work) is not PartitionWork or work.partition_id not in allowed
-            or work.stage_id != assignment.lease.stage_id):
-        raise DataflowError('INVALID_CONTRACT', 'Shared actors require their original work and lease')
+    if type(work) is not PartitionWork:
+        raise DataflowError('INVALID_CONTRACT', 'Shared actors require their original work and sealed composition')
     stage = next((stage for stage in assignment.stages if stage.stage_id == work.stage_id), None)
     if (stage is None or work.partition_id not in stage.partitions
             or not set(specs) <= set(stage.occurrences)):

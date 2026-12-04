@@ -705,6 +705,9 @@ class WorkerGraphRunner:
         # Construction had no installed owner. From this point the original
         # frame aggregate charges this same object's full retained metadata.
         self._terminal_blocks.bind_frame_accounting(self._frame_call, metadata_accounted=True)
+        from functools import partial
+        self._terminal_blocks.bind_native_accounting(
+            partial(executor._frame_workspace.account_native, bounds=self.bounds), bounds=self.bounds)
         from demiflow.execution.worker.key_exclusion import FixedKeyExclusion
         self._fixed_key_exclusion = FixedKeyExclusion.open(self)
         from demiflow.execution.contracts.relational_region import JOIN_PROBE_SUFFIX, fixed_join_inputs
@@ -1508,6 +1511,9 @@ class WorkerGraphRunner:
         if not isinstance(command, Mapping) or type(command.get('kind')) is not str:
             raise DataflowError('INVALID_CONTRACT', 'Business command needs its original kind')
         kind = command['kind']
+        if kind == 'request_work_frontier':
+            from .work_frontier import receive_work_frontier
+            return receive_work_frontier(self, command)
         if kind == 'terminal_satisfied':
             from .terminal_stop import receive_terminal_stop
             return receive_terminal_stop(self, command)
@@ -2188,7 +2194,14 @@ class WorkerGraphRunner:
     def step(self, *, max_records, deadline_ms):
         with self._step_lock, self.e._frame_workspace.business_scope():
             try:
-                result = self._step_owned(max_records=max_records, deadline_ms=deadline_ms)
+                from .terminal_stop import apply_authorized_closes
+                apply_authorized_closes(self)
+                from .work_frontier import publish_frontiers
+                if publish_frontiers(self):
+                    result = WorkerStep(0, True, False, ())
+                else:
+                    result = self._step_owned(max_records=max_records, deadline_ms=deadline_ms)
+                    publish_frontiers(self)
             finally:
                 delivery = getattr(self, '_active_delivery', None)
                 self._active_command = None if delivery is None else delivery.command
@@ -2570,6 +2583,10 @@ class WorkerGraphRunner:
         from .whole_inputs import whole_inputs_pending
         if whole_inputs_pending(self):
             return None
+        reports = getattr(self, '_local_satisfaction_reports', {})
+        if (getattr(self, '_local_satisfaction_pending', ())
+                or not set(reports) <= set(getattr(self, '_terminal_stops', {}))):
+            return None
         # Local pruning is not proof that the action's actual terminal demand
         # was fulfilled. Keep the original work pending until explicit authority
         # arrives; never turn cancellation or unread input into successful EOF.
@@ -2902,7 +2919,8 @@ class WorkerGraphRunner:
             completion_capture = getattr(self, '_completion_capture', None)
             if completion_capture is not None:
                 retained += completion_capture.retained
-            retained += sum(root.retained_bytes for root in getattr(self, '_capture_cleanup_roots', ()))
+            retained += sum(self.e._frame_workspace.non_native_bytes(root, root.retained_bytes)
+                            for root in getattr(self, '_capture_cleanup_roots', ()))
             delivery = getattr(self, '_active_delivery', None)
             if delivery is not None:
                 retained += delivery.retained_bytes
@@ -2949,13 +2967,13 @@ class WorkerGraphRunner:
             retained += WorkerGraphRunner._retained_frame_control_bytes(self)
             terminal = getattr(self, '_terminal_blocks', None)
             if terminal is not None and terminal._workspace_limit is not None:
-                retained += terminal.retained_bytes
+                retained += self.e._frame_workspace.non_native_bytes(terminal, terminal.retained_bytes)
             workspace = self.e._frame_workspace
             workspace.observe_business(retained)
             try:
                 from demiflow.execution.contracts.record_codec import codec_workspace_scope
                 with codec_workspace_scope(lambda peak, held, maximum: workspace.claim('business', peak, held, maximum)):
-                    return function(*args, resident_bytes=stage_resident_bytes(getattr(self.services, 'assignment', None)), retained=retained, **kwargs)
+                    return function(*args, resident_bytes=workspace.business_limit, retained=retained, **kwargs)
             except DataflowError as exc:
                 if _frame_block_rows > 1 and exc.code == 'BUDGET_EXCEEDED':
                     # No body/lease was published: seal a smaller original
@@ -3969,6 +3987,7 @@ class WorkerGraphRunner:
         from demiflow.execution.exchange.streams import exchange_stream_producers, exchange_stream_targets
         from demiflow.execution.contracts.local_boundary import checkpoint_stream_id
         from demiflow.execution.contracts.dataflow import thaw_json
+        from .terminal_stop import completion_satisfactions
         result = {'inputs': [], 'outputs': [], 'prefix': thaw_json(self._checkpoint_prefix)}
         for direction, specs in (('inputs', self.e._input_specs), ('outputs', self.e._output_specs)):
             prefixes = {checkpoint_stream_id(item['stream']): item['through_route']
@@ -3980,8 +3999,11 @@ class WorkerGraphRunner:
                                  if direction == 'inputs' else None)
                     projected = project_finite_completion_coverage(spec=spec, partition=self.partition,
                         channel_state=self.e._channels, consumed_positions=positions,
-                        store=self.services.store, bounds=self.bounds, frame_call=self._finite_frame_call)
+                        store=self.services.store, bounds=self.bounds, frame_call=self._finite_frame_call,
+                        work_satisfactions=completion_satisfactions(self))
                     result[direction].extend(projected[direction])
+                    if direction == 'inputs' and 'unused_inputs' in projected:
+                        result.setdefault('unused_inputs', []).extend(projected['unused_inputs'])
                     continue
                 members = (exchange_stream_producers(spec, self.partition) if direction == 'inputs'
                            else exchange_stream_targets(spec, self.partition))
@@ -4230,6 +4252,9 @@ class WorkerGraphRunner:
         return
 
     def _close_inputs(self, occurrence):
+        from .terminal_stop import permit_logical_close
+        if not permit_logical_close(self, occurrence):
+            return
         active = getattr(self, '_active_outputs', {}).get(occurrence)
         if active is not None:
             active[1] = True
@@ -4261,8 +4286,17 @@ class WorkerGraphRunner:
                 del self._active_finishes[key]
         for owner in getattr(self, '_kernel_held_values', ()):
             self._refresh_kernel_held(owner)
+        from .terminal_stop import authorized_ports
+        permitted = authorized_ports(self)
         for edge in self._incoming.get(occurrence, ()):
+            if edge.producer not in self.e._node_specs and (edge.consumer, edge.input_port) not in permitted:
+                continue
             if edge.edge_id in self._closed_inputs:
+                # A later Limit authorization may now cover a shared source
+                # whose output had already closed. Revisit its original
+                # upstream stop without sending another input_satisfied.
+                if edge.producer in self.e._node_specs:
+                    self._close_output(edge.edge_id)
                 continue
             self._closed_inputs.add(edge.edge_id)
             if edge.producer in self.e._node_specs:
@@ -4296,6 +4330,12 @@ class WorkerGraphRunner:
             self.e._channels.mark_output_stopped(self._exchange[edge_id].channel_id, self.partition)
             self._reported_output_stops.add(edge_id)
         if all(e.edge_id in self._closed_outputs for e in self._outgoing[producer]):
+            from .terminal_stop import authorized_ports
+            if (self.e._node_specs[producer].kind == 'source'
+                    and (producer, None) not in authorized_ports(self)
+                    and any(not self._source_readers[s.split_id].end_of_input for s in self._source_splits
+                            if s.source_id == producer)):
+                return
             if not hasattr(self, '_stopping_nodes'):
                 self._stopping_nodes = set()
             self._stopping_nodes.add(producer)
@@ -4923,6 +4963,8 @@ class WorkerGraphRunner:
                 raise BaseExceptionGroup('Original runner roots have not all closed', failures)
             from .terminal_stop import release_terminal_stop
             release_terminal_stop(self)
+            from .work_frontier import release_frontiers
+            release_frontiers(self)
             self._completion_capture = None
             self._closed_locally = True
         finally:

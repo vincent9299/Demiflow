@@ -13,6 +13,8 @@ class DeliveryBlocks:
         self.row_limits = row_limits
         self.pending = {}
         self.flushing = None
+        from ..kernels.operator import _SpoolHolding
+        self._holding = _SpoolHolding(runner.bounds, runner.e._frame_workspace)
 
     def __bool__(self):
         return bool(self.pending or self.flushing)
@@ -27,18 +29,16 @@ class DeliveryBlocks:
         if not self:
             return 0
         values = tuple(self.pending.values()) + (() if self.flushing is None else (self.flushing,))
-        records = {}
         metadata = sys.getsizeof(self.pending)
         for value in values:
             metadata += sys.getsizeof(value) + sys.getsizeof(value['items'])
             metadata += metadata_bytes((value['edge'].edge_id, value['spec'].route_epoch,
                                         value['target'], value['opened']))
             for record, delivery, sequence, release in value['items']:
-                records[id(record)] = record
                 metadata += 80 + metadata_bytes((delivery, sequence))
                 if release is not None:
                     metadata += sys.getsizeof(release)
-        return metadata + self.runner._peer.pending_record_bytes(tuple(records.values()))
+        return metadata + self._holding.physical_size
 
     def append(self, record, *, edge, spec, target, delivery, sequence, release):
         runner = self.runner
@@ -55,8 +55,8 @@ class DeliveryBlocks:
             value = None
         # Preadmit actual next holding on the same original FrameWorkspace.
         # A full window seals earlier blocks; it never drops an input/result.
-        from ..contracts.record_codec import retained_record_bytes
-        size = retained_record_bytes(record, runner.bounds) + metadata_bytes((delivery, sequence)) + 1024
+        proposed, update = self._holding.prepare(record)
+        size = self._holding.physical_growth(proposed, update) + metadata_bytes((delivery, sequence)) + 1024
         try:
             runner._frame_call(admit_workspace, size, runner.bounds)
         except DataflowError as exc:
@@ -70,6 +70,9 @@ class DeliveryBlocks:
                 delivery=delivery, first_sequence=sequence, last_sequence=sequence,
                 output_releases=(release,))
             return
+        # Existing owners may share the body, but this exact output must join
+        # the physical index before publication or a producer can release it.
+        self._holding.commit(update)
         if value is None:
             value = dict(edge=edge, spec=spec, target=target, opened=monotonic(), items=[])
             self.pending[key] = value
@@ -123,7 +126,13 @@ class DeliveryBlocks:
                         if exc.code != 'CAPACITY_PENDING' or type(split) is not int or not 0 < split < count:
                             raise
                         count = split
+                for member in members:
+                    _, update = self._holding.prepare(member[0], remove=True)
+                    self._holding.commit(update, account=False)
                 del items[:count]
+                # Publication has acquired its own original transport hold.
+                del members, member, record
+                self._holding.account_blocks()
         except BaseException:
             # A failed attempt still owns these actual unpublished results.
             # Its normal close retires them after the business stack exits.
@@ -147,6 +156,7 @@ class DeliveryBlocks:
         releases = [item[3] for value in self.pending.values() for item in value['items']]
         self.pending.clear()
         self.flushing = None
+        self._holding.clear()
         for release in releases:
             if release is not None:
                 release()

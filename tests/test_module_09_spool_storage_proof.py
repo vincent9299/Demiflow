@@ -41,7 +41,8 @@ def test_actual_segments_replay_within_complete_format_and_retained_window(tmp_p
     args=facts();proof=finite_spool_storage_proof(**args)
     with store_fixture(tmp_path,ceiling=proof['storage_bytes']) as (_,store,_):
         bounds=replace(args['bounds'],max_resident_bytes=proof['resident_bytes'])
-        svc=NS(store=store,bounds=bounds,check_stop=lambda:None)
+        from test_module_09_contract_doubles import spill_services
+        svc=spill_services(store,bounds,proof['storage_bytes'])
         port=_SpoolPort('input',svc,args['segment_rows'],memory_bytes=args['memory_bytes'],allow_spill=True)
         for i in range(args['rows']):
             row={'x':'x'*16000}
@@ -58,3 +59,27 @@ def test_actual_segments_replay_within_complete_format_and_retained_window(tmp_p
         assert sum(ref.size_bytes for ref in port._refs if type(ref) is not tuple)<=proof['storage_bytes']
         assert [record.sequence for record in port.records()]==list(range(args['rows']))
         port.release()
+
+
+def test_spool_unknown_retains_original_segment_and_retry_slot(tmp_path):
+    from test_module_09_contract_doubles import spill_services
+    args=facts();proof=finite_spool_storage_proof(**args)
+    with store_fixture(tmp_path,ceiling=proof['storage_bytes']) as (_,store,_):
+        svc=spill_services(store,args['bounds'],proof['storage_bytes'])
+        ports=[_SpoolPort(name,svc,4,memory_bytes=args['memory_bytes'],allow_spill=True)
+               for name in ('left','right')]
+        for index,port in enumerate(ports):
+            row={'x':'value'}; raw=_encode_payload(row,max_bytes=svc.bounds.max_row_bytes)
+            port.push(Record(identity(['port',index]),{},None,row,len(raw),index))
+        svc.store.fail_after_write=True
+        with pytest.raises(TimeoutError,match='reply lost'):ports[0]._flush(persist=True)
+        original=ports[0]._refs[0]
+        assert type(original) is tuple and ports[0].count==1
+        charge=svc.store.charged
+        ports[0]._flush(persist=True)
+        assert svc.store.charged==charge and len(svc.store.operations)==1
+        ports[1]._flush(persist=True)
+        assert len(svc.store.operations)==2
+        assert ports[0]._services.store is ports[1]._services.store
+        assert [r.sequence for p in ports for r in p.records()]==[0,1]
+        for port in ports:port.release()

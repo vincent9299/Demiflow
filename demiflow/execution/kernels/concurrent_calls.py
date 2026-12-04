@@ -173,15 +173,19 @@ class _CallHoldings:
     counted once. This projects ownership; it creates no memory grant.
     Caller serializes mutations with the original invocation lock.
     """
-    def __init__(self, bounds, limit):
+    def __init__(self, bounds, limit, native_workspace=None):
         from .operator import _SpoolHolding
         self.bounds, self.limit = bounds, limit
-        self.index = _SpoolHolding(bounds)
+        self.index = _SpoolHolding(bounds, native_workspace)
         self.roots = {}
 
     @property
     def size(self):
         return self.index.size + 256 * len(self.roots) if self.roots else 0
+
+    @property
+    def physical_size(self):
+        return self.index.physical_size + 256 * len(self.roots) if self.roots else 0
 
     def replace(self, key, records, *, actual_output=False):
         records = tuple(records)
@@ -189,11 +193,12 @@ class _CallHoldings:
         if len(old) == len(records) and all(a is b for a, b in zip(old, records)):
             return
         changed = []
+        old_blocks = dict(self.index.blocks)
         try:
             for remove, values in ((True, old), (False, records)):
                 for record in values:
                     _, update = self.index.prepare(record, remove=remove)
-                    self.index.commit(update)
+                    self.index.commit(update, account=False)
                     changed.append((record, remove))
             count = len(self.roots) - bool(old) + bool(records)
             size = self.index.size + 256 * count if count else 0
@@ -201,18 +206,24 @@ class _CallHoldings:
             # actual root must still be allowed while other roots exceed it.
             if records and size > self.limit and not actual_output:
                 raise DataflowError('BUDGET_EXCEEDED', 'Invocation native holdings exceed original physical window')
+            # Keep the old input/output pins through admission of the new
+            # roots. A replacement may not fund itself with a live old body.
+            physical_exceeded = (self.index.account_blocks(old_blocks | self.index.blocks, actual=actual_output)
+                                 if records else False)
         except BaseException:
             for record, remove in reversed(changed):
                 _, update = self.index.prepare(record, remove=not remove)
-                self.index.commit(update)
+                self.index.commit(update, account=False)
             raise
         if records:
             self.roots[key] = records
         else:
             self.roots.pop(key, None)
+        del old, old_blocks
+        self.index.account_blocks(actual=actual_output)
         # A returned output already exists. Keep its actual owner even when a
         # producer violated its declared bound; close, not the error, retires it.
-        if size > self.limit and actual_output:
+        if (size > self.limit or physical_exceeded) and actual_output:
             raise DataflowError('BUDGET_EXCEEDED', 'Actual invocation output exceeds original physical window')
 
     def retire(self, slot):
@@ -233,7 +244,7 @@ class ConcurrentCalls:
     """
     def __init__(self, count, *, check_stop, byte_limit=None, output_reserve=0,
                  execution_slots=None, occurrence_id=None, ordered=False, snapshot_pending=False,
-                 bounds=None, resident_limit=None):
+                 bounds=None, resident_limit=None, native_workspace=None):
         if (type(count) is not int or not 0 < count < 2**63
                 or type(ordered) is not bool or type(snapshot_pending) is not bool
                 or byte_limit is not None and (type(byte_limit) is not int or not 0 < byte_limit < 2**63)
@@ -257,7 +268,7 @@ class ConcurrentCalls:
         if (bounds is None) != (resident_limit is None) or resident_limit is not None and (
                 type(resident_limit) is not int or not 0 < resident_limit <= bounds.max_resident_bytes):
             raise DataflowError('INVALID_CONTRACT', 'Invocation holdings require their original physical bound')
-        self._holdings = None if bounds is None else _CallHoldings(bounds, resident_limit)
+        self._holdings = None if bounds is None else _CallHoldings(bounds, resident_limit, native_workspace)
         self._business_active = set()
         self._output_waits = 0
         self._output_stopped = False
@@ -273,7 +284,7 @@ class ConcurrentCalls:
     @property
     def retained_bytes(self):
         with self._call_lock:
-            return 0 if self._holdings is None else self._holdings.size
+            return 0 if self._holdings is None else self._holdings.physical_size
 
     def _hold_input(self, slot, value):
         if self._holdings is not None:

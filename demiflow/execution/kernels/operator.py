@@ -13,7 +13,7 @@ already-confirmed output. Incremental ports compute per record; batch ports
 assemble a bounded batch and flush the remainder on EOI.
 """
 from __future__ import annotations
-from demiflow.execution.contracts.dataflow import stage_resident_bytes
+from demiflow.execution.contracts.dataflow import stage_work_buffer_bytes
 
 import asyncio
 import pickle
@@ -287,7 +287,7 @@ def finite_spool_storage_proof(*, rows, record_bytes, material_bytes, segment_ro
     if complete <= memory_bytes:
         return MappingProxyType(dict(resident_bytes=complete, storage_bytes=0, segment_count=0))
     receipt = metadata_bytes(ArtifactRef('f' * 64, CONTROL_INT_MAX,
-        's' * 128, '\U0010ffff' * 1024, RECORD_MEDIA_TYPE))
+        's' * 128, '\U0010ffff' * 1024, IMAGE_MEDIA_TYPE))
     # Every published segment retains its original receipt. A failed put
     # retains the same memory segment and its full receipt reserve.
     descriptors = 1536 + rows * (receipt + 64)
@@ -430,11 +430,55 @@ class _SpoolHolding:
     complete native spans. It never walks business bodies or grants transport
     release. Repeated rows update their block count in constant time.
     """
-    def __init__(self, bounds):
+    def __init__(self, bounds, native_workspace=None):
         self.bounds = bounds
+        self.native_workspace = native_workspace
+        self.native_revision = 0
         self.rows = self.row_bytes = self.block_bytes = self.backing_bytes = 0
         self.blocks = {}
         self.spans = []
+
+    @property
+    def physical_size(self):
+        return self.size - (self.block_bytes + self.backing_bytes if self.native_workspace is not None else 0)
+
+    def physical_growth(self, size, update):
+        """Additional local descriptors; the physical native index admits body/layout."""
+        return size - self.size - (update[4] + update[6]
+            if self.native_workspace is not None else 0)
+
+    def account_blocks(self, blocks=None, *, actual=False):
+        if self.native_workspace is None:
+            return
+        from demiflow.execution.contracts.buffer_layout import NativeHoldingSnapshot, buffer_block_holding_facts
+        values = self.blocks if blocks is None else blocks
+        snapshot = NativeHoldingSnapshot(self.native_revision + 1, tuple(
+            ('block-' + str(key), buffer_block_holding_facts(block))
+            for key, (block, _) in values.items()))
+        exceeded = self.native_workspace.account_native(self, snapshot, bounds=self.bounds, actual=actual)
+        self.native_revision += 1
+        return exceeded
+
+    def clear(self):
+        # Called only after the original row roots have really exited.
+        self.blocks.clear()
+        self.spans.clear()
+        self.rows = self.row_bytes = self.block_bytes = self.backing_bytes = 0
+        self.account_blocks()
+
+    def __del__(self):
+        # A rejected local batch/restore candidate may survive in an exception
+        # traceback. Its index itself pins the blocks until that last reference
+        # exits; only then can its physical registration report actual removal.
+        if getattr(self, 'native_workspace', None) is None or not self.native_revision:
+            return
+        self.blocks.clear()
+        try:
+            self.account_blocks(actual=True)
+        except BaseException:
+            # Retain the physical charge if notification itself is uncertain.
+            # The weak registry deliberately does not infer release for us.
+            pass
 
     @property
     def size(self):
@@ -521,8 +565,10 @@ class _SpoolHolding:
                 + 768 * block_count + 256 * len(spans))
         return size, (change, amount, key, block, base, spans, backing)
 
-    def commit(self, update):
+    def commit(self, update, *, account=True):
         change, amount, key, block, base, spans, backing = update
+        if account and change > 0 and key is not None and key not in self.blocks:
+            self.account_blocks(self.blocks | {key: (block, 1)})
         self.rows += change
         self.row_bytes += change * amount
         self.block_bytes += base
@@ -556,8 +602,8 @@ class _SpoolPort:
         # memory segment before takeover. Reserve its closed maximum shape;
         # this is metadata in P, never permission to acquire storage.
         self._spill_ref_bytes = (metadata_bytes(ArtifactRef('f' * 64, CONTROL_INT_MAX,
-            's' * 128, '\U0010ffff' * 1024, RECORD_MEDIA_TYPE)) if allow_spill else 0)
-        self._holding = _SpoolHolding(services.bounds)
+            's' * 128, '\U0010ffff' * 1024, IMAGE_MEDIA_TYPE)) if allow_spill else 0)
+        self._holding = _SpoolHolding(services.bounds, getattr(services, 'native_workspace', None))
         self._refs: list[ArtifactRef | tuple[Record, ...]] = []
         self._ref_metadata_bytes = 0
         self._borrowed = []
@@ -566,6 +612,13 @@ class _SpoolPort:
         self._pending: list[Record] = []
         self._pending_bytes = 0
         self._segment_bytes = min(services.bounds.max_batch_bytes, max(1, self._codec_bytes // 8))
+        self._pending_spill = None
+        from demiflow.execution.contracts.recovery_contract import identity
+        scope = getattr(services, 'kernel_spill_scope', None)
+        work = getattr(services, 'work', None)
+        self._owner = identity(['finite-spool-owner-v1',
+            scope['scope_id'] if scope is not None else getattr(work, 'work_id', None),
+            getattr(services, 'assignment_epoch', None), name])
         self._eoi = False
         self._count = 0
         self._bytes = 0
@@ -576,6 +629,10 @@ class _SpoolPort:
     def retained_resident_bytes(self):
         return (self._holding.size + self._ref_metadata_bytes + self._borrowed_metadata_bytes
                 + 512 + 64 * len(self._refs))
+
+    @property
+    def physical_resident_bytes(self):
+        return self.retained_resident_bytes - self._holding.size + self._holding.physical_size
 
     @property
     def eoi(self) -> bool:
@@ -621,7 +678,7 @@ class _SpoolPort:
                 (item['position'], ordinals[item['input']['producer']]))
 
         def call(function, *args, _frame_retained=0, **kwargs):
-            return function(*args, resident_bytes=stage_resident_bytes(getattr(scoped._services, 'assignment', None)), retained=held + _frame_retained, **kwargs)
+            return function(*args, resident_bytes=stage_work_buffer_bytes(scoped._services.assignment, work=scoped._services.work), retained=held + _frame_retained, **kwargs)
 
         scoped._order_frame_call = call
         return scoped.records(), held
@@ -651,14 +708,14 @@ class _SpoolPort:
             overhead = self.retained_resident_bytes - self._holding.size
         if held + overhead + 64 + self._spill_ref_bytes > self._memory_bytes:
             raise _err('BUDGET_EXCEEDED', 'Finite input exceeds its original memory window', port=self.name)
-        self._pending.append(record)
         self._holding.commit(update)
+        self._pending.append(record)
         self._count = next_count
         self._pending_bytes += projected_wire
         if len(self._pending) >= self._segment_rows:
             self._flush()
 
-    def _flush(self, *, persist: bool = False) -> None:
+    def _flush(self, *, persist: bool = False, pending_only=False) -> None:
         if type(persist) is not bool or persist and not self._allow_spill:
             raise _err('INVALID_CONTRACT', 'Finite input has no original spill permission')
         if self._pending:
@@ -670,9 +727,10 @@ class _SpoolPort:
         from demiflow.execution.contracts.record_codec import retained_record_bytes, metadata_bytes
         codec_bytes = min(self._codec_bytes, getattr(self, '_order_write_window', self._codec_bytes))
         for index, segment in enumerate(self._refs):
-            if type(segment) is ArtifactRef:
+            if type(segment) is ArtifactRef or pending_only and self._pending_spill != index:
                 continue
-            _check_stop(self._services)
+            if self._pending_spill != index:
+                _check_stop(self._services)
             fragments, size = [], len(state_codec.RECORD_LIST_PREFIX) + len(state_codec.RECORD_LIST_SUFFIX)
             for record in segment:
                 raw = state_codec.record_fragment(record, max_bytes=self._services.bounds.max_batch_bytes,
@@ -695,14 +753,26 @@ class _SpoolPort:
             raw = b''.join(state_codec.record_list_chunks(fragments))
             state_codec.admit_spool_image(raw, codec_bytes - size - 64 * len(fragments))
             del raw
+            from demiflow.execution.worker.kernel_spill import spool_operation_id
+            operation = spool_operation_id(self._services, port=self.name, segment=index)
+            self._pending_spill = index
             ref = self._services.store.put(state_codec.record_list_chunks(fragments),
-                max_bytes=size, media_type=RECORD_MEDIA_TYPE)
+                max_bytes=size, media_type=IMAGE_MEDIA_TYPE, operation_id=operation)
+            # The actual state-codec list uses its existing typed carrier.
+            # Retain its full dependency closure before dropping the memory
+            # segment. Unknown publication/retention retries the same slot.
+            receipt = self._services.store.retain_closure(ref, owner=self._owner)
+            if receipt.present is not True:
+                raise _err('UNKNOWN_EFFECT', 'Finite spill closure was not confirmed')
             self._refs[index] = ref
+            self._pending_spill = None
             self._bytes += size
             self._ref_metadata_bytes += metadata_bytes(ref)
             for record in segment:
                 _, update = self._holding.prepare(record, remove=True)
                 self._holding.commit(update)
+            del record, segment
+            self._holding.account_blocks()
 
     def finish(self) -> None:
         self._flush()
@@ -845,12 +915,18 @@ class _SpoolPort:
             yield record
 
     def release(self) -> None:
+        if self._pending_spill is not None:
+            # Drain only the original admitted operation; cancellation never
+            # discards its bytes or initiates unrelated new spill writes.
+            self._flush(persist=True, pending_only=True)
         errors, remaining = [], []
         for ref in self._refs:
             if type(ref) is tuple:
                 continue
             try:
-                self._services.store.release(ref, owner=_SPOOL_OWNER)
+                receipt = self._services.store.release_closure(ref, owner=self._owner)
+                if receipt.present is not None:
+                    raise _err('UNKNOWN_EFFECT', 'Finite spill closure release was not confirmed')
             except BaseException as exc:
                 remaining.append(ref)
                 errors.append(exc)
@@ -860,7 +936,7 @@ class _SpoolPort:
         self._borrowed_proofs = {}
         self._pending = []
         self._pending_bytes = 0
-        self._holding = _SpoolHolding(self._services.bounds)
+        self._holding.clear()
         from demiflow.execution.contracts.record_codec import metadata_bytes
         self._ref_metadata_bytes = sum(metadata_bytes(ref) for ref in remaining)
         self._borrowed_metadata_bytes = 0
@@ -928,7 +1004,7 @@ class _SpoolPort:
         records(snap['pending'])
         for segment in snap['refs']:
             if type(segment) is ArtifactRef:
-                if (segment.store_id != self._services.store.store_id or segment.media_type != RECORD_MEDIA_TYPE
+                if (segment.store_id != self._services.store.store_id or segment.media_type not in (IMAGE_MEDIA_TYPE, RECORD_MEDIA_TYPE)
                         or segment.size_bytes > self._services.bounds.max_batch_bytes):
                     raise _err('CORRUPT_ARTIFACT', 'Finite image reference differs from its original store or codec')
             elif type(segment) is not tuple or not records(segment):
@@ -990,12 +1066,23 @@ class _SpoolPort:
         return candidate
 
     def _install_restore(self, candidate):
-        # Preparation has completed for every port before the kernel adopts
-        # any of them. This handoff cannot read artifacts or run user code.
+        # Acquire current-work custody before a saved owner may retire. On
+        # failure preserve the installed prefix for original close/retry.
+        for ref in candidate._refs:
+            if type(ref) is ArtifactRef:
+                if ref not in self._refs:
+                    self._refs.append(ref)
+                    from demiflow.execution.contracts.record_codec import metadata_bytes
+                    self._ref_metadata_bytes += metadata_bytes(ref)
+                    self._bytes += ref.size_bytes
+                if self._services.store.retain_closure(ref, owner=self._owner).present is not True:
+                    raise _err('UNKNOWN_EFFECT', 'Restored finite spill custody was not confirmed')
+        old_holding = self._holding
         for name in ('_refs', '_pending', '_pending_bytes', '_holding', '_borrowed',
                      '_borrowed_proofs', '_borrowed_metadata_bytes', '_ref_metadata_bytes',
                      '_eoi', '_count', '_bytes'):
             setattr(self, name, getattr(candidate, name))
+        old_holding.clear()
 
 
 class _SpoolRecords:
@@ -1121,6 +1208,14 @@ class OperatorKernel:
             occurrence=_occurrence(spec), assignment_epoch=getattr(services, 'assignment_epoch', None))
         self._services = services
         self._finite_services = services if finite_services is None else finite_services
+        self._spool_spill_allowed = False
+        self._kernel_spill_store = None
+        if any(port.requirement == 'finite_complete' or spec.kind == 'union' for port in spec.inputs):
+            from demiflow.execution.worker.kernel_spill import bind_kernel_spill
+            self._finite_services, self._spool_spill_allowed = bind_kernel_spill(
+                self._finite_services, occurrence=_occurrence(spec))
+            if self._finite_services is not (services if finite_services is None else finite_services):
+                self._kernel_spill_store = self._finite_services.store
         working = kernel_working_bytes(spec)
         self._finite_windows = finite_spool_windows(spec, bounds=services.bounds, memory_bytes=working)
         self._spool_services = _FiniteWindowServices(self._finite_services,
@@ -1148,7 +1243,7 @@ class OperatorKernel:
         self._segment_rows = _segment_rows(services)
         self._ports: dict[str, _SpoolPort] = {
             port.name: _SpoolPort(port.name, self._spool_services, self._segment_rows,
-                                 memory_bytes=self._finite_windows['port_bytes'], allow_spill=False)
+                                 memory_bytes=self._finite_windows['port_bytes'], allow_spill=self._spool_spill_allowed)
             for port in spec.inputs
             if port.requirement == "finite_complete" or spec.kind == "union"
         }
@@ -1172,7 +1267,7 @@ class OperatorKernel:
                 port.limit_order_segments(input_bytes)
         self._port_order = tuple(port.name for port in spec.inputs)
         self._batch: list[Record] = []
-        self._batch_holding = _SpoolHolding(services.bounds)
+        self._batch_holding = _SpoolHolding(services.bounds, getattr(services, 'native_workspace', None))
         self._batch_retained_bytes = 0
         self._batch_deadline = None
         self._batch_ordinal = 0
@@ -1311,6 +1406,7 @@ class OperatorKernel:
                     self._calls = ConcurrentCalls(self._concurrency, check_stop=self._services.check_stop,
                                                   byte_limit=byte_limit, output_reserve=reserve or 0,
                                                   bounds=self._services.bounds,
+                                                  native_workspace=getattr(self._services, 'native_workspace', None),
                                                   resident_limit=min(kernel_working_bytes(self._spec),
                                                       self._services.bounds.max_resident_bytes),
                                                   execution_slots=execution_slots,
@@ -1376,7 +1472,7 @@ class OperatorKernel:
         # digest distinguish grant, boot and verified owner of the stage slot.
         return (assignment.run_id, assignment.action_id, assignment.attempt, assignment.fence,
                 assignment.plan_id, assignment.plan_revision, lease.allocation_id, lease.boot_id,
-                lease.grant_ref, lease.stage_id, self._occurrence, self._program.digest,
+                lease.grant_ref, work.stage_id, self._occurrence, self._program.digest,
                 binding['adapter_id'], binding['version'], slot)
 
     def _install_instance(self, slot, instance):
@@ -1825,8 +1921,8 @@ class OperatorKernel:
     def _append_batch(self, record):
         size, update = self._batch_holding.prepare(record)
         self._admit_batch_holding(size)
-        self._batch.append(record)
         self._batch_holding.commit(update)
+        self._batch.append(record)
         self._batch_retained_bytes = size
 
     def _admit_batch_holding(self, size):
@@ -1836,7 +1932,7 @@ class OperatorKernel:
     def _batch_holding_for(self, records):
         # Build only the changed batch's immutable facts. The frame query is
         # constant-time and never re-walks all business bodies or old batches.
-        holding = _SpoolHolding(self._services.bounds)
+        holding = _SpoolHolding(self._services.bounds, getattr(self._services, 'native_workspace', None))
         for record in records:
             size, update = holding.prepare(record)
             self._admit_batch_holding(size)
@@ -1846,7 +1942,9 @@ class OperatorKernel:
     def _replace_batch(self, records):
         batch = list(records)
         holding = self._batch_holding_for(batch)
+        old_holding = self._batch_holding
         self._batch, self._batch_holding = batch, holding
+        old_holding.clear()
         self._batch_retained_bytes = holding.size if batch else 0
 
     def _push_batch(self, record: Record) -> Iterator[Record]:
@@ -2115,7 +2213,7 @@ class OperatorKernel:
         only with the batch. Private groups are measured once per mutation, preserving exact
         alias accounting. Arbitrary task state remains measured on every read.
         """
-        batch_bytes = self._batch_retained_bytes
+        batch_bytes = self._batch_holding.physical_size if self._batch else 0
         group_bytes = 0
         if self._groups:
             if self._group_retained_bytes is None:
@@ -2123,10 +2221,10 @@ class OperatorKernel:
                 self._group_retained_bytes = metadata_bytes((self._groups, self._group_materials,
                                                             self._group_base, self._group_bytes))
             group_bytes = self._group_retained_bytes
-        finite_bytes = sum(port.retained_resident_bytes for port in self._ports.values())
+        finite_bytes = sum(port.physical_resident_bytes for port in self._ports.values())
         if self._recovery_rows is not None:
-            finite_bytes += (self._recovery_rows.inputs.retained_resident_bytes
-                             + self._recovery_rows.outputs.retained_resident_bytes)
+            finite_bytes += (self._recovery_rows.inputs.physical_resident_bytes
+                             + self._recovery_rows.outputs.physical_resident_bytes)
         return (finite_bytes + self._reducer_retained_bytes + self._order_retained_bytes + batch_bytes + group_bytes
                 + (0 if self._calls is None else self._calls.retained_bytes)
                 + (self._task_state_bytes() if self._measured_task else 0))
@@ -2727,8 +2825,10 @@ class OperatorKernel:
                 self._task_call_ordinal = call_ordinal
         for name, candidate in ports.items():
             self._ports[name]._install_restore(candidate)
+        old_holding = self._batch_holding
         self._batch = list(image['batch'])
         self._batch_holding = batch_holding
+        old_holding.clear()
         self._batch_retained_bytes = batch_holding.size if self._batch else 0
         self._batch_scan = None
         self._batch_ordinal = image.get('batch_ordinal', call_ordinal)
@@ -2899,7 +2999,7 @@ class OperatorKernel:
         self._instance = None
         # Only actual exit discharges this kernel's original retained roots.
         self._batch.clear()
-        self._batch_holding = _SpoolHolding(self._services.bounds)
+        self._batch_holding.clear()
         self._batch_retained_bytes = 0
         self._groups.clear()
         self._group_retained_bytes = 0
@@ -2912,6 +3012,9 @@ class OperatorKernel:
         self._timer_deadline = None
         self._batch_deadline = None
         self._image = None
+        if self._kernel_spill_store is not None:
+            self._kernel_spill_store.close()
+            self._kernel_spill_store = None
         self._closed = True
 
     @staticmethod

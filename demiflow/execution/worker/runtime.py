@@ -619,6 +619,17 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
         _build_owner.store = store
     diagnostics = None
     try:
+        from .physical_composition import validate_physical_instance
+        from demiflow.execution.seal.plan import load_sealed_dataflow
+        from demiflow.execution.contracts.physical_composition import validate_assignment_physical_binding
+        # Reject a missing/stale binding before opening any program or state.
+        if assignment.physical_binding is None:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Worker assembly requires its original actual physical binding')
+        validate_assignment_physical_binding(assignment.physical_binding, assignment=assignment, bounds=bounds)
+        graph, physical, pin = load_sealed_dataflow(assignment.sealed,
+            action_id=assignment.action_id, store=store, bounds=bounds)
+        validate_physical_instance(assignment, graph=graph, physical=physical, grant=journal._grant())
+        del graph, physical, pin
         programs = load_worker_programs(assignment, store=store, bounds=bounds, cache=cache)
         journal.bind_request_policy_refs(getattr(programs, 'request_policy_refs', {}))
         request_control = journal.bind_request_control(assignment)
@@ -746,9 +757,10 @@ class WorkerJournalClient:
 
         if (self._root is not self or self._action_id is None or type(work) is not PartitionWork
                 or type(assignment_epoch) is not int or not 0 < assignment_epoch < 2**63
-                or work.stage_id != self._lease.stage_id
-                or work.partition_id not in self._lease.partition_ids):
+                or self._grant_assignment is None):
             raise DataflowError('FENCED', 'Journal work exceeds its physical lease')
+        from .physical_composition import original_work_stage
+        original_work_stage(self._grant_assignment, work)
         binding = (work.work_id, assignment_epoch)
         with self._lock:
             if self._active_work not in (None, binding):
@@ -758,6 +770,7 @@ class WorkerJournalClient:
             view = WorkerJournalClient(transport=self._transport, lease=self._lease, bounds=self._bounds,
                                        action_id=self._action_id, work_binding=binding, owner=self)
             self._active_work = binding
+            view._work_stage_id = work.stage_id
             return view
 
     def close_work(self):
@@ -1280,7 +1293,7 @@ class WorkerJournalClient:
             if (self._work_binding is None or self._work_binding != root._active_work or self._work_closed
                     or assignment is None or occurrence_id not in {
                         occurrence for stage in assignment.stages
-                        if stage.stage_id == self._lease.stage_id for occurrence in stage.occurrences}):
+                        if stage.stage_id == self._work_stage_id for occurrence in stage.occurrences}):
                 raise DataflowError('FENCED', 'Child lifecycle requires its original current occurrence')
         self.check_lease()
 

@@ -16,7 +16,7 @@ from demiflow.execution.contracts.dataflow import stage_resident_bytes, stage_wo
 
 from contextlib import contextmanager
 from contextvars import copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, RunRef
@@ -47,14 +47,16 @@ class _KernelServices:
     Do not rebuild RuntimeServices: its validation copies constants/program
     mappings, whereas this invocation-local view adds only two references.
     """
-    __slots__ = ('_original', 'check_stop', 'bounds', 'measured_workspace', 'sealed_bounds')
+    __slots__ = ('_original', 'check_stop', 'bounds', 'measured_workspace', 'sealed_bounds', 'native_workspace')
 
-    def __init__(self, original, check_stop, bounds=None):
+    def __init__(self, original, check_stop, bounds=None, *, native_workspace=None):
         self._original, self.check_stop = original, check_stop
         self.bounds = original.bounds if bounds is None else bounds
         self.measured_workspace = bounds is not None
         # The action's sealed bounds; a measured view narrows only max_resident_bytes.
         self.sealed_bounds = getattr(original, 'sealed_bounds', original.bounds)
+        self.native_workspace = (getattr(original, 'native_workspace', None)
+                                 if native_workspace is None else native_workspace)
 
     def __getattr__(self, name):
         return getattr(self._original, name)
@@ -158,13 +160,10 @@ class DataflowWorkerExecutor:
         self._work_condition = threading.Condition(self._control_lock)
         from demiflow.execution.worker.frame_workspace import FrameWorkspace
         from demiflow.execution.contracts.dataflow import stage_resident_bytes, stage_work_buffer_bytes
-        resident = stage_work_buffer_bytes(services.assignment)
-        frame_bytes = min(services.bounds.max_resident_bytes,
-                          services.bounds.max_resident_bytes if resident is None else resident)
-        diagnostics = getattr(services, 'diagnostics', None)
-        if diagnostics is not None:
-            frame_bytes -= diagnostics.capacity_bytes
-        self._frame_workspace = FrameWorkspace(frame_bytes, self._wake_frame_workspace)
+        # No work capacity exists until the original sealed physical binding
+        # has been verified. The fixed composition is installed during load.
+        self._physical_composition = None
+        self._frame_workspace = FrameWorkspace(0, self._wake_frame_workspace)
         self._business_active = False
         self._admit_open = False
         self._instance_activated = False
@@ -178,6 +177,7 @@ class DataflowWorkerExecutor:
         self._work_start_thread = None
         self._pending_work_command = None
         self._work_restore_ref = None
+        self._whole_input_registration = None
         self._highest_work_epoch = 0
         self._work_started_event = None
         self._work_source_splits = ()
@@ -331,6 +331,17 @@ class DataflowWorkerExecutor:
                 graph, physical, pin = load_sealed_dataflow(
                     assignment.sealed, action_id=assignment.action_id,
                     store=self._services.store, bounds=self._services.bounds)
+                from .physical_composition import validate_physical_instance, work_window
+                composition = validate_physical_instance(assignment, graph=graph,
+                    physical=physical, grant=self._instance_services.journal._grant())
+                self._physical_composition = composition
+                self._frame_workspace.limit = work_window(assignment, composition)
+                self._frame_workspace.business_limit = self._frame_workspace.limit
+                from ..hosts.configuration import instance_control_requirements
+                control = instance_control_requirements(graph, assignment.stages, bounds=assignment.bounds)
+                if control is None:
+                    raise _dataflow_error('UNSUPPORTED_CAPABILITY', 'Child inventory lacks original fixed proof')
+                self._frame_workspace.fixed_control_limit = control['control_bytes']
                 if physical.chunk_policies and (assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')
                         or dict(assignment.chunk_policies) != dict(physical.chunk_policies)):
                     raise _dataflow_error('FENCED', 'Chunk activation differs from the original sealed domain')
@@ -386,7 +397,7 @@ class DataflowWorkerExecutor:
         from demiflow.resources.capacity import track_owned_thread
 
         bounds = self._instance_services.bounds
-        physical_bytes = stage_work_buffer_bytes(assignment)
+        physical_bytes = self._frame_workspace.limit
         if physical_bytes is not None:
             bounds = replace(bounds, max_resident_bytes=min(bounds.max_resident_bytes, physical_bytes))
         peer = PeerBuffers(bounds=bounds,
@@ -394,6 +405,8 @@ class DataflowWorkerExecutor:
             shared_min_bytes=assignment.exchange_shared_min_bytes,
             endpoint=None, admitted_peers=None, local_receiver=None)
         self._peer = peer
+        from functools import partial
+        peer.bind_native_accounting(partial(self._frame_workspace.account_native, bounds=bounds), bounds=bounds)
         self._transport = WorkerTransport(self, peer)
         peer.set_wakeup(self._wake_transport)
         peer.set_local_enqueue(self.receive_local)
@@ -506,10 +519,10 @@ class DataflowWorkerExecutor:
             if int(getattr(bounds, name)) <= 0:
                 raise _dataflow_error("BUDGET_EXCEEDED", "assignment bound must be positive",
                                       context={"bound": name})
-        resident = sum(int(stage.resident_bytes) for stage in assignment.stages)
-        if resident > int(bounds.max_resident_bytes):
-            raise _dataflow_error("BUDGET_EXCEEDED", "stage residency exceeds worker budget",
-                                  context={"resident_bytes": resident})
+        from ..contracts.physical_composition import validate_assignment_physical_binding
+        if assignment.physical_binding is None:
+            raise _dataflow_error('INCOMPATIBLE_HISTORY', 'Worker requires its original actual physical binding')
+        validate_assignment_physical_binding(assignment.physical_binding, assignment=assignment, bounds=bounds)
 
     @staticmethod
     def _validate_sealed_inputs(assignment, graph, physical):
@@ -647,7 +660,7 @@ class DataflowWorkerExecutor:
                 or services.work != work):
             raise _dataflow_error('FENCED', 'Restore lacks its current registered work reference')
         from .restore_index import require_indexed_work
-        require_indexed_work(self, work, ref)
+        indexed = require_indexed_work(self, work, ref)
         if ref.media_type == MEDIA and self.assignment.schema not in (
                 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
             raise _dataflow_error('FENCED', 'Chunk restore lacks its current registered work reference')
@@ -655,6 +668,8 @@ class DataflowWorkerExecutor:
                                           max_bytes=services.bounds.max_control_bytes))
         if ref.media_type == MEDIA:
             contribution, source_frontier = decode_chunk_restore(raw, work=work, bounds=services.bounds)
+            from .restore_index import validate_indexed_contribution
+            validate_indexed_contribution(indexed, contribution)
             from demiflow.execution.exchange.local_capture import read_dispatched_chunk_boundary
             self._restored_boundary, _ = read_dispatched_chunk_boundary(contribution, work=work,
                 graph=self._graph, physical=self._physical, store=services.store, bounds=services.bounds)
@@ -666,6 +681,8 @@ class DataflowWorkerExecutor:
             self._restore_contribution = contribution
             return
         contribution = decode_wire(raw, type_name='CutContribution', bounds=services.bounds)
+        from .restore_index import validate_indexed_contribution
+        validate_indexed_contribution(indexed, contribution)
         if (contribution.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5')
                 or contribution.work_id != work.work_id or contribution.completion_ref is not None
                 or contribution.chunk is not None
@@ -698,7 +715,7 @@ class DataflowWorkerExecutor:
         self._frame_workspace.observe_business(retained)
         def restore_frame(function, *args, **kwargs):
             services.check_stop()
-            return function(*args, resident_bytes=stage_resident_bytes(self.assignment),
+            return function(*args, resident_bytes=self._frame_workspace.business_limit,
                             retained=retained, **kwargs)
         with self._frame_workspace.business_scope():
             frontier = read_worker_frontier(frontier_ref, services=services, frame_call=restore_frame)
@@ -752,7 +769,9 @@ class DataflowWorkerExecutor:
         # Pure finite scans observe executor cancellation. Callable/native
         # persistence keeps its original service and admitted-effect drain.
         # This view shares the same authenticated ports/grant/assignment.
-        self._finite_services = _KernelServices(self._services, self._check_finite_stop)
+        kernel_services = _KernelServices(self._services, self._services.check_stop,
+                                          native_workspace=self._frame_workspace)
+        self._finite_services = _KernelServices(kernel_services, self._check_finite_stop)
         self._source_run = source_run_view(self._services, limits=facts['limits'])
         with source_run_scope(self._source_run):
             assignment = self.assignment
@@ -770,7 +789,7 @@ class DataflowWorkerExecutor:
             for occ, spec in self._kernel_specs.items():
                 if self._node_specs[occ].kind in ("source", "terminal"):
                     continue
-                services, finite = self._services, self._finite_services
+                services, finite = kernel_services, self._finite_services
                 if spec.uses_measured_workspace(self._physical.bounds):
                     services = self._measured_services(spec, services)
                     finite = self._measured_services(spec, finite)
@@ -828,6 +847,10 @@ class DataflowWorkerExecutor:
                                 self._register_source_opening(split_id, opening, (work, services.assignment_epoch)),
                             **options)
                     self._readers[split.split_id] = self._source_openings[split.split_id].reader
+                    from functools import partial
+                    self._readers[split.split_id].bind_native_accounting(
+                        partial(self._frame_workspace.account_native, bounds=services.bounds),
+                        bounds=services.bounds)
             if self._channels is None:
                 self._channels = open_channels(tuple(spec for spec in self._input_specs + self._output_specs
                     if spec.chunk_domain_id is None), services=self._services)
@@ -893,7 +916,7 @@ class DataflowWorkerExecutor:
 
         identity = self._identity()
         headers = {'kind', 'work', 'assignment_epoch', 'restore_ref', *identity}
-        if (set(command) != headers
+        if (set(command) not in (headers, headers | {'whole_inputs'})
                 or any(command[key] != value or type(command[key]) is not type(value)
                        for key, value in identity.items())):
             raise _dataflow_error('FENCED', 'Work dispatch differs from its physical worker identity')
@@ -906,9 +929,10 @@ class DataflowWorkerExecutor:
             self._validate_chunk_work(work)
         else:
             expected = compute_whole_work_id(assignment.action_id, assignment.plan_revision,
-                                             assignment.lease.stage_id, work.partition_id)
-            if (work.work_id != expected or work.stage_id != assignment.lease.stage_id
-                    or work.partition_id not in assignment.lease.partition_ids):
+                                             work.stage_id, work.partition_id)
+            from .physical_composition import original_work_stage
+            original_work_stage(assignment, work)
+            if work.work_id != expected:
                 raise _dataflow_error('FENCED', 'Work dispatch exceeds its sealed whole-partition assignment')
         restore = command.get('restore_ref')
         if restore is not None:
@@ -923,14 +947,18 @@ class DataflowWorkerExecutor:
                 raise _dataflow_error('INVALID_CONTRACT', 'Work restore must name its explicit contribution version')
             if restore.size_bytes > self._instance_services.bounds.max_control_bytes:
                 raise _dataflow_error('BUDGET_EXCEEDED', 'Work restore exceeds the sealed control bound')
+        from .whole_inputs import validate_registration
+        registration = validate_registration(command.get('whole_inputs'),
+            assignment=assignment, work=work, epoch=epoch)
         binding = (work, epoch)
-        request = ('assign_work', (work, epoch, restore), None)
+        request = ('assign_work', (work, epoch, restore, registration), None)
         with self._work_condition:
             if self._cancel_event.is_set() or self._work_start_thread is None or self._state == 'failed':
                 raise _dataflow_error('FENCED', 'Physical Worker cannot admit the work command')
             pending = self._pending_work_command
             if self._work_binding is not None and epoch == self._work_binding[1]:
-                if (binding, restore) != (self._work_binding, self._work_restore_ref):
+                if (binding, restore, registration) != (self._work_binding, self._work_restore_ref,
+                                                        self._whole_input_registration):
                     raise _dataflow_error('INVALID_CONTRACT', 'Work dispatch changed at the original epoch')
                 replay = self._work_started_event
             else:
@@ -956,14 +984,15 @@ class DataflowWorkerExecutor:
         physical = getattr(self, '_physical', None)
         if (type(assignment) is not WorkerAssignment or assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')
                 or physical is None or dict(assignment.chunk_policies) != dict(physical.chunk_policies)
-                or work.stage_id != assignment.lease.stage_id
-                or work.partition_id not in assignment.lease.partition_ids):
+                or work.stage_id not in {stage.stage_id for stage in assignment.stages}):
             raise _dataflow_error('FENCED', 'Chunk work lacks its original loaded physical assignment')
+        from .physical_composition import original_work_stage
+        original_work_stage(assignment, work)
         return validate_chunk_work(work, action_id=assignment.action_id, plan_revision=assignment.plan_revision,
             stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies,
             bounds=assignment.bounds)
 
-    def start_work(self, work, *, assignment_epoch, restore_ref=None):
+    def start_work(self, work, *, assignment_epoch, restore_ref=None, whole_inputs=None):
         """Occupy the original slot before constructing this work's private execution."""
         if work.chunk is not None:
             self._validate_chunk_work(work)
@@ -971,23 +1000,27 @@ class DataflowWorkerExecutor:
         with self._work_condition:
             if self._storage_pause is not None:
                 return  # Keep the original pending work until actual resume.
-            expected = ('assign_work', (work, epoch, restore_ref), None)
+            expected = ('assign_work', (work, epoch, restore_ref, whole_inputs), None)
             if (threading.current_thread() is not self._work_start_thread
                     or self._cancel_event.is_set() or self._pending_work_command != expected
                     or self._work_binding is not None or self._state not in ('loaded', 'restored')):
                 raise _dataflow_error('FENCED', 'Work startup lost its original pending command')
             self._work_binding = (work, epoch)
             self._work_restore_ref = restore_ref
+            self._whole_input_registration = whole_inputs
             self._highest_work_epoch = epoch
             self._pending_work_command = None
             self._state = 'starting'
+        from .physical_composition import work_window
+        self._frame_workspace.business_limit = work_window(self.assignment,
+            self._physical_composition, stage_id=work.stage_id)
         parent = self._instance_services
         self._completion_limits = self._completion_format = None
         if work.chunk is None:
             from .completion_budget import admit_work_completion
             stage = next(value for value in self._physical.stages if value.stage_id == work.stage_id)
             self._completion_limits, self._completion_format = admit_work_completion(
-                self._graph, self._physical, stage=stage, work=work, memory_bytes=self._frame_workspace.limit)
+                self._graph, self._physical, stage=stage, work=work, memory_bytes=self._frame_workspace.business_limit)
         diagnostics = getattr(parent, 'diagnostics', None)
         if diagnostics is not None:
             diagnostics.buffer.bind_epoch(epoch)
@@ -1013,7 +1046,9 @@ class DataflowWorkerExecutor:
             return current._allocate_work_output(work, epoch, size_bytes,
                 alignment=alignment, deadline_ms=deadline_ms)
         self._services = parent.with_work(work, assignment_epoch=epoch, journal=journal, store=store,
-                                          processes=processes, output_buffer=output_buffer)
+                                          processes=processes, output_buffer=output_buffer,
+                                          bounds=replace(parent.bounds, max_resident_bytes=
+                                              min(parent.bounds.max_resident_bytes, self._frame_workspace.business_limit)))
         self._prepare_factories(self.assignment, self._graph, self._physical)
         if self._execution_slots is not None:
             self._execution_ports[(work.work_id, epoch)] = journal
@@ -1124,7 +1159,14 @@ class DataflowWorkerExecutor:
             if owner == 'business':
                 self._checkpoint_memory_generation += 1
             self._checkpoint_dirty.set()
+            if owner == 'native':
+                # Providers may still hold their original peer/source lock.
+                # Relay to the existing control pump before taking a runner
+                # condition, whose business frame may query that provider.
+                self._transport_dirty.set()
             self._work_condition.notify_all()
+        if owner == 'native':
+            return
         runner = getattr(self, '_runner', None)
         if (runner is not None and not (owner == 'business'
                 and getattr(runner, '_thread', None) is threading.current_thread())):
@@ -1657,8 +1699,8 @@ class DataflowWorkerExecutor:
                         continue
                     kind, args = pending[:2]
                     if kind == 'assign_work':
-                        work, epoch, restore_ref = args
-                        self.start_work(work, assignment_epoch=epoch, restore_ref=restore_ref)
+                        work, epoch, restore_ref, whole_inputs = args
+                        self.start_work(work, assignment_epoch=epoch, restore_ref=restore_ref, whole_inputs=whole_inputs)
                     else:
                         work_id, epoch, completion_ref = args
                         self.finish_work(work_id, assignment_epoch=epoch, completion_ref=completion_ref)
@@ -2443,7 +2485,7 @@ def source_run_view(services, *, limits=None):
         limits[name] = min(limits.get(name, value), value)
     from demiflow.execution.contracts.record_codec import resident_limit
     for name, bound in (
-        ('memory_bytes', resident_limit(services.bounds, stage_resident_bytes(getattr(services, 'assignment', None)))),
+        ('memory_bytes', resident_limit(services.bounds, stage_work_buffer_bytes(services.assignment, work=services.work))),
         ('max_row_bytes', services.bounds.max_row_bytes),
         ('max_batch_bytes', services.bounds.max_batch_bytes),
     ):

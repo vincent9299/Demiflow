@@ -1,0 +1,145 @@
+"""Read actual input facts at the original business common boundary."""
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+
+
+def at_common_boundary(runner):
+    return (not any(getattr(runner, name, None) is not None for name in (
+        '_active_kernel', '_active_delivery', '_active_source', '_active_input_handoff', '_active_graph'))
+        and not getattr(runner, '_active_finishes', {})
+        and all(kernel.checkpoint_ready and not kernel.pending_calls for kernel in runner.e._kernels.values()))
+
+
+def receive_work_frontier(runner, command):
+    from ..contracts.work_satisfaction import decode_work_frontier_request
+    value = decode_work_frontier_request(command, bounds=runner.bounds)
+    assignment = runner.e.assignment
+    work, epoch = runner._work_binding
+    expected = dict(run_id=assignment.run_id, allocation_id=assignment.lease.allocation_id,
+                    boot_id=assignment.lease.boot_id, work_id=work.work_id, assignment_epoch=epoch)
+    if runner.e._work_binding != runner._work_binding or any(value[key] != item for key, item in expected.items()):
+        raise DataflowError('FENCED', 'Frontier request changed its original physical work')
+    with runner._condition:
+        requests = getattr(runner, '_frontier_requests', None)
+        if requests is None:
+            requests = runner._frontier_requests = {}
+        key = value['request_id']
+        if key in requests:
+            prior, event, _ = requests[key]
+            if prior != value:
+                raise DataflowError('FENCED', 'Frontier request changed at its original identity')
+            if event is not None:
+                runner.e._mailbox.send(event)
+            return
+        if len(requests) >= runner.bounds.max_pending_events or getattr(runner, '_inputs_sealed', False):
+            raise DataflowError('CAPACITY_PENDING', 'Frontier request has no original pending control slot')
+        from ..contracts.control_memory import owned_control_memory
+        size = owned_control_memory(value, maximum=runner.bounds.max_control_bytes)
+        if not runner.e._frame_workspace.hold_queue(size):
+            raise DataflowError('CAPACITY_PENDING', 'Frontier request awaits original physical memory')
+        requests[key] = (value, None, size)
+        runner._wake_generation += 1
+        runner._condition.notify_all()
+
+
+def capture_frontier(runner):
+    """No source pull, callback, persistence, EOF or fabricated output progress."""
+    from ..sources.source_readers import capture_source_state
+    from ..contracts.work_satisfaction import freeze_boundary_frontier
+    from .snapshot import capture_boundary_facts
+    if not at_common_boundary(runner):
+        raise DataflowError('CAPACITY_PENDING', 'Frontier waits for the original common boundary')
+    for reader in runner._source_readers.values():
+        reader.acknowledge_output()
+    sources = tuple(capture_source_state(reader, bounds=runner.bounds)
+                    for reader in runner._source_readers.values())
+    if any(source.pending_records for source in sources):
+        raise DataflowError('CAPACITY_PENDING', 'Frontier cannot mark an unprocessed source row consumed')
+    inputs, _, _, _ = capture_boundary_facts(runner, sources=sources, state_ids=(),
+        chunk_mode=runner._work_binding[0].chunk is not None, prefix=runner._checkpoint_prefix)
+    replay = getattr(runner, '_checkpoint_replay', None)
+    pending, _ = replay.remaining() if replay is not None else ((), ())
+    return freeze_boundary_frontier(dict(inputs=sorted(inputs, key=lambda item: item['input_id']),
+        pending_inputs=sorted(pending, key=lambda item: item['input_id'])),
+        work_id=runner._work_binding[0].work_id, bounds=runner.bounds)
+
+
+def publish_frontiers(runner):
+    """Run under the existing step lock; same request replays the same event."""
+    # Control may append a request while business fixes its boundary. Serialize
+    # this bounded metadata handoff with the same original runner condition.
+    with runner._condition:
+        return _publish_frontiers(runner)
+
+
+def _send_notice(runner, key, event):
+    pending = getattr(runner, '_frontier_notices', None)
+    if pending is None:
+        pending = runner._frontier_notices = {}
+    pending[key] = event
+    runner.e._mailbox.send(event)
+    del pending[key]
+
+
+def _publish_frontiers(runner):
+    notices = getattr(runner, '_frontier_notices', {})
+    retried = bool(notices)
+    for key, event in tuple(notices.items()):
+        _send_notice(runner, key, event)
+    requests = getattr(runner, '_frontier_requests', {})
+    pending = [key for key, (_, event, _) in requests.items() if event is None]
+    local = getattr(runner, '_local_satisfaction_pending', set())
+    if (not pending and not local) or not at_common_boundary(runner):
+        return retried
+    from ..contracts.work_satisfaction import work_frontier_payload, make_work_satisfaction_report, REPORT_SCHEMA
+    from ..contracts.control_memory import owned_control_memory
+    frontier = capture_frontier(runner)
+    work, epoch = runner._work_binding
+    for key in pending:
+        command, _, original = requests[key]
+        payload = work_frontier_payload(request_id=key, boundary_frontier=frontier,
+                                       work_id=work.work_id, bounds=runner.bounds)
+        size = owned_control_memory(payload, maximum=runner.bounds.max_control_bytes)
+        if not runner.e._frame_workspace.hold_queue(size):
+            raise DataflowError('CAPACITY_PENDING', 'Fixed frontier awaits original physical memory')
+        try:
+            event = runner.e._event('work_frontier', payload=payload, work_binding=runner._work_binding)
+        except BaseException:
+            runner.e._frame_workspace.release_queue(size)
+            raise
+        requests[key] = (command, event, original + size)
+        _send_notice(runner, ('request', key), event)
+    reports = getattr(runner, '_local_satisfaction_reports', None)
+    if reports is None:
+        reports = runner._local_satisfaction_reports = {}
+    for occurrence in sorted(tuple(local)):
+        node = runner.e._node_specs[occurrence]
+        ports = tuple(dict(occurrence_id=occurrence, input_port=port.name)
+                      for port in sorted(node.kernel.inputs, key=lambda port: port.name))
+        value = make_work_satisfaction_report(dict(schema=REPORT_SCHEMA,
+            action_id=runner.e.assignment.action_id, plan_id=runner.e.assignment.plan_id,
+            plan_revision=runner.e.assignment.plan_revision, work_id=work.work_id,
+            assignment_epoch=epoch, kind='local_limit', occurrence_id=occurrence,
+            limit=node.kernel.configuration['limit'], accepted_rows=runner._metrics[occurrence]['rows_output'],
+            satisfied_ports=ports, boundary_frontier=frontier), bounds=runner.bounds)
+        size = owned_control_memory(value, maximum=runner.bounds.max_control_bytes)
+        if not runner.e._frame_workspace.hold_queue(size):
+            raise DataflowError('CAPACITY_PENDING', 'Limit report awaits original physical memory')
+        try:
+            event = runner.e._event('work_satisfaction', payload=value, work_binding=runner._work_binding)
+        except BaseException:
+            runner.e._frame_workspace.release_queue(size)
+            raise
+        reports[value['satisfaction_id']] = (value, event, size)
+        local.remove(occurrence)
+        _send_notice(runner, ('limit', value['satisfaction_id']), event)
+    return True
+
+
+def release_frontiers(runner):
+    requests = getattr(runner, '_frontier_requests', {})
+    reports = getattr(runner, '_local_satisfaction_reports', {})
+    for _, _, size in (*requests.values(), *reports.values()):
+        runner.e._frame_workspace.release_queue(size)
+    requests.clear()
+    reports.clear()
+    getattr(runner, '_frontier_notices', {}).clear()

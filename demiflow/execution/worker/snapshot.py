@@ -114,10 +114,14 @@ class FrozenTerminalOutputs:
     non_mapping_values: bool
     prepared_sinks: object
     metadata_bytes: int
+    native_workspace: object = None
 
     @property
     def retained_bytes(self):
-        return self.blocks.retained_bytes + self.metadata_bytes
+        charge = self.blocks.retained_bytes
+        if self.native_workspace is not None:
+            charge = self.native_workspace.non_native_bytes(self.blocks, charge)
+        return charge + self.metadata_bytes
 
     def close(self):
         self.blocks.close()
@@ -222,6 +226,7 @@ def capture_completion_terminal(runner):
     frozen = frozen_terminal_outputs(work=runner._work_binding[0], services=runner.services,
         terminal_spec=runner._terminal_spec, blocks=blocks, schema_ref=runner._terminal_schema_ref,
         non_mapping_values=runner._terminal_non_mapping_values, prepared_sinks=prepared, metadata_bytes=metadata)
+    object.__setattr__(frozen, 'native_workspace', runner.e._frame_workspace)
     owner = _CompletionTerminalCapture(frozen, runner.services, runner._frame_call)
     roots[-1] = owner
     runner._terminal_capture = owner
@@ -479,9 +484,10 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
         if reason == 'terminal_satisfied':
             from .terminal_stop import validate_satisfaction_boundary
             validate_satisfaction_boundary(runner, inputs)
-        if finite_gaps:
-            raise DataflowError('CAPACITY_PENDING', 'Natural whole completion still has original unread finite ranges')
         exact = runner.checkpoint_exchange_coverage()
+        if finite_gaps:
+            from .terminal_stop import validate_unused_finite_tails
+            validate_unused_finite_tails(runner, finite_gaps, exact, reason=reason)
     retained = (sum(len(raw) for raw in images.values()) + sum(source.retained_bytes for source in sources)
         + channels.resident_bytes + metadata_bytes(dict(inputs=inputs, outputs=outputs,
             prefix=prefix, frontier=frontier, exact=exact, source_domain=source_domain, effects=e._effect_refs)))
@@ -503,7 +509,7 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
 
 def persist_work_completion(runner, capture):
     """Save only its frozen state; retries cannot reenter a user snapshot hook."""
-    from demiflow.execution.contracts.dataflow import WorkCompletion, WORK_COMPLETION_SCHEMA_V3, WORK_COMPLETION_MEDIA
+    from demiflow.execution.contracts.dataflow import WorkCompletion, WORK_COMPLETION_SCHEMA_V4, WORK_COMPLETION_MEDIA
     from demiflow.execution.contracts.dataflow_codec import encode_wire
     from demiflow.execution.contracts.checkpoint import cursor_json
     from demiflow.execution.contracts.record_codec import metadata_bytes
@@ -572,9 +578,9 @@ def persist_work_completion(runner, capture):
         saved['boundary_ref'] = persist_completion_boundary(work=work, inputs=inputs, outputs=outputs,
             pending_inputs=[], gaps=[], prefix=thaw_json(capture.prefix), state_ids=sorted(capture.images),
             store=store, bounds=bounds)
-    from .terminal_stop import terminal_stop_for_completion, validate_terminal_completion, completion_satisfaction
+    from .terminal_stop import terminal_stop_for_completion, validate_terminal_completion, completion_satisfactions
     terminal_stop = terminal_stop_for_completion(runner, capture.reason)
-    completion = WorkCompletion(schema=WORK_COMPLETION_SCHEMA_V3, run_id=assignment.run_id,
+    completion = WorkCompletion(schema=WORK_COMPLETION_SCHEMA_V4, run_id=assignment.run_id,
         action_id=assignment.action_id, attempt=assignment.attempt, fence=assignment.fence, plan_id=assignment.plan_id,
         plan_revision=assignment.plan_revision, stage_id=work.stage_id, partition_id=work.partition_id,
         work_id=work.work_id, participant_id=compute_participant_id(work.stage_id, work.partition_id),
@@ -584,8 +590,8 @@ def persist_work_completion(runner, capture):
                   for channel, ref in refs.items()}, buffers=buffers, effects=capture.effects,
         sinks=saved['sinks'], completion_reason=capture.reason, boundary_ref=saved['boundary_ref'],
         source_window_usage=capture.source_window_usage,
-        terminal_stop_digest=None if terminal_stop is None else terminal_stop['satisfaction_digest'],
-        work_satisfaction=completion_satisfaction(terminal_stop))
+        terminal_stop_digest=None,
+        work_satisfactions=completion_satisfactions(runner))
     validate_terminal_completion(runner, completion)
     validate_work_completion_limits(completion, runner.e._completion_limits, bounds=bounds)
     from demiflow.execution.contracts.control_memory import owned_control_memory
@@ -927,8 +933,8 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     from demiflow.execution.contracts.control_memory import owned_control_memory
     usage_retained = owned_control_memory(source_usage, maximum=bounds.max_resident_bytes,
                                          unique=True, retained_only=True)
-    retained = (context_bytes + usage_retained + prepared_sink_bytes + sum(len(raw) for raw in images.values()) + len(frontier) + terminal.retained_bytes
-                + sum(value.retained_bytes for _, value in finite)
+    retained = (context_bytes + usage_retained + prepared_sink_bytes + sum(len(raw) for raw in images.values()) + len(frontier) + e._frame_workspace.non_native_bytes(terminal, terminal.retained_bytes)
+                + sum(e._frame_workspace.non_native_bytes(value, value.retained_bytes) for _, value in finite)
                 + sum(value.retained_bytes for value in sources) + sum(gap.retained_bytes for gap in gaps)
                 + sum(value.retained_bytes for value in (chunk_input, chunk_output, chunk_retained) if value is not None)
                 + metadata_bytes(dict(inputs=inputs, outputs=outputs, prefix=prefix, pending_inputs=pending_inputs, finite_gaps=finite_gaps,

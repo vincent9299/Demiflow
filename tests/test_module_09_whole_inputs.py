@@ -14,9 +14,23 @@ from test_runtime_v3_artifact_accounting import store_fixture
 
 
 def executor_for(store, bounds, physical, work):
+    from dataclasses import asdict
+    from demiflow.execution.contracts.whole_registration import make_whole_input_registration
+    from demiflow.execution.contracts.recovery_contract import identity
+    assignment=NS(run_id='run',action_id='action',plan_id=physical.plan_id,
+        plan_revision=physical.plan_revision,lease=NS(allocation_id='allocation',boot_id='boot'),
+        inputs=physical.exchanges,bounds=bounds)
+    entries=[dict(edge_id=physical.exchanges[min(i,len(physical.exchanges)-1)].edge_id,
+        channel_id=physical.exchanges[min(i,len(physical.exchanges)-1)].channel_id,
+        delivery_id=identity([ref.digest,work.partition_id,'scope-delivery',i]),input_ref=asdict(ref))
+        for i,ref in enumerate(work.input_refs)]
+    registration=make_whole_input_registration(dict(schema='demiflow.whole_input_registration.v1',
+        run_id='run',action_id='action',plan_id=physical.plan_id,plan_revision=physical.plan_revision,
+        allocation_id='allocation',boot_id='boot',work_id=work.work_id,assignment_epoch=7,entries=entries),bounds=bounds)
     return NS(_work_binding=(work, 7), _physical=physical, _input_specs=physical.exchanges,
+        assignment=assignment,_whole_input_registration=registration,
         _services=NS(work=work, assignment_epoch=7, store=store, bounds=bounds,
-            assignment=NS(inputs=physical.exchanges), check_stop=lambda: None),
+            assignment=assignment, check_stop=lambda: None),
         _frame_workspace=FrameWorkspace(bounds.max_resident_bytes, lambda owner: None))
 
 
@@ -35,12 +49,13 @@ def test_real_seal_preflight_adoption_and_equal_retry_do_not_invent_ack(tmp_path
         prepare_whole_inputs(e)
         assert e._whole_input_facts[0][1:3] == (seal, True)
         assert e._frame_workspace.query() < available
-        adopted = []
+        adopted, acked = [], []
         runner = NS(e=e, _work_binding=e._work_binding,
             _adopt_finite_input=lambda spec, ref: adopted.append((spec, ref)),
-            _replaying_checkpoint=False)
+            _replaying_checkpoint=False,_ack_finite_delivery=acked.append)
         install_whole_inputs(runner)
         assert adopted == [(spec, seal)]
+        assert acked == [e._whole_input_registration['entries'][0]['delivery_id']]
         assert advance_whole_inputs(runner) is False
         require_finite_input(e._services, spec, seal)
         from demiflow.execution.worker.finite_input import validate_finite_members
@@ -85,7 +100,10 @@ def test_missing_reordered_or_incomplete_seal_fails_before_any_input_owner(tmp_p
             assert getattr(e, '_whole_input_facts', None) is None
             # Failed validation may retain a traceback and its descriptors.
             # The original business owner holds that peak until real cleanup.
-            assert e._frame_workspace.query() < before
+            if len(refs)==2:
+                assert e._frame_workspace.query()==before  # Registration order rejected before IO/admission.
+            else:
+                assert e._frame_workspace.query()<before
 
 
 def test_parked_payload_keeps_original_coordinates_defers_and_skips_only_proved_rows():
@@ -140,3 +158,43 @@ def test_parked_payload_keeps_original_coordinates_defers_and_skips_only_proved_
     assert fixed_row_progress(runner,payload,2)==(True,None)
     with pytest.raises(DataflowError, match='original stream or block'):
         fixed_row_progress(runner, dict(payload, last_route_sequence=12), 0)
+
+
+from test_module_11_whole_inputs import mixed_whole
+
+
+def test_real11_typed_pending_registration_enters09_before_actual08_activation(mixed_whole):
+    from test_module_11_whole_registration import setup,started
+    from demiflow.execution.worker.finite_input import validate_finite_members
+    from demiflow.execution.kernels.operator import _SpoolPort
+    store,physical,work,carriers,payload,exchange,host=setup(mixed_whole)
+    bounds=store._bounds
+    registration=exchange.bind_whole_inputs(work,receiver=host,assignment_epoch=1,parked_channels=carriers)
+    assignment=host.execution_view().assignment
+    assignment.bounds=bounds
+    services=NS(work=work,assignment_epoch=1,store=store,bounds=bounds,
+        assignment=assignment,check_stop=lambda:None)
+    e=NS(_work_binding=(work,1),_physical=physical,_input_specs=physical.exchanges,
+        assignment=assignment,_whole_input_registration=registration,_services=services,
+        _frame_workspace=FrameWorkspace(bounds.max_resident_bytes,lambda _:None))
+    prepare_whole_inputs(e)
+    adopted=[]
+    def adopt(spec,ref):
+        port=_SpoolPort(spec.edge_id,services,8192,memory_bytes=bounds.max_resident_bytes//2,allow_spill=False)
+        for entry in validate_finite_members(services,ref,spec,target=work.partition_id):port.adopt(entry)
+        port.finish();adopted.append(port)
+    def ack(delivery):
+        exchange.acknowledge(delivery,host,work_id=work.work_id,assignment_epoch=1,
+            consumed_rows=1,admitted=True,released=True)
+    runner=NS(e=e,_work_binding=e._work_binding,_adopt_finite_input=adopt,
+        _ack_finite_delivery=ack,_replaying_checkpoint=False)
+    install_whole_inputs(runner)
+    assert len(adopted)==2 and exchange.snapshot_acks()[0]==0
+    assert sum(len(tuple(port.records())) for port in adopted)==2
+    event=started(host,work)
+    exchange.activate_whole_inputs(registration,started_event=event)
+    assert exchange.snapshot_acks()[0]==2 and not host.sent
+    exchange.activate_whole_inputs(registration,started_event=event)
+    assert exchange.snapshot_acks()[0]==2
+    for port in adopted:port.release()
+    release_whole_inputs(e)

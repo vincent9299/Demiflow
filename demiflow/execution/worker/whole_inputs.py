@@ -11,6 +11,21 @@ from ..contracts.dataflow import ArtifactRef, thaw_json
 from ..contracts.dataflow_errors import DataflowError
 
 
+def validate_registration(value, *, assignment, work, epoch):
+    """Authenticate the original pending map before source/state/material IO."""
+    if work.chunk is not None:
+        if value is not None:
+            raise DataflowError('FENCED', 'Chunk work cannot borrow a whole-input registration')
+        return None
+    if value is None:
+        if work.input_refs:
+            raise DataflowError('FENCED', 'Fixed whole inputs require their original delivery registration')
+        return None
+    from ..contracts.whole_registration import validate_whole_input_registration
+    return validate_whole_input_registration(value, assignment=assignment, work=work,
+        assignment_epoch=epoch, bounds=assignment.bounds)
+
+
 def prepare_whole_inputs(executor):
     from ..exchange.dataflow_channels import validate_whole_input_refs
     from ..contracts.whole_finite_input import WholeFiniteSeal, validate_whole_finite_inputs
@@ -22,6 +37,8 @@ def prepare_whole_inputs(executor):
     if work.chunk is not None:
         return
     services, workspace = executor._services, executor._frame_workspace
+    registration = validate_registration(executor._whole_input_registration,
+        assignment=executor.assignment, work=work, epoch=epoch)
     if (services.work, services.assignment_epoch) != (work, epoch):
         raise DataflowError('FENCED', 'Whole input validation lost its original work')
     if getattr(executor, '_whole_input_facts', None) is not None:
@@ -35,6 +52,14 @@ def prepare_whole_inputs(executor):
         workspace.claim('business', available)
         facts = validate_whole_input_refs(work, physical=executor._physical, store=services.store,
             bounds=replace(services.bounds, max_resident_bytes=available))
+        entries = () if registration is None else registration['entries']
+        for spec, ref, complete, members in facts:
+            registered = tuple(entry for entry in entries if entry['edge_id'] == spec.edge_id)
+            if (not registered or any(ArtifactRef(**dict(entry['input_ref'])) != ref for entry in registered)
+                    or complete and len(registered) != 1
+                    or not complete and tuple(entry['delivery_id'] for entry in registered) !=
+                        tuple(payload['delivery_id'] for payload in members)):
+                raise DataflowError('FENCED', 'Whole input registration differs from its original material deliveries')
         seals = {spec.edge_id: WholeFiniteSeal(ref, spec.scope_id, members)
                  for spec, ref, complete, members in facts if complete}
         validate_whole_finite_inputs(work, inputs=tuple(executor._input_specs),
@@ -45,10 +70,11 @@ def prepare_whole_inputs(executor):
             tuple(freeze_json(payload) for payload in members)) for spec, ref, complete, members in facts)
         deliveries = {payload['delivery_id']: payload for spec, ref, complete, members in facts
                       if not complete for payload in members}
-        size = owned_control_memory((facts, seals, deliveries), maximum=available,
+        size = owned_control_memory((facts, seals, deliveries, registration), maximum=available,
                                     unique=True, retained_only=True)
     if size > services.bounds.max_control_bytes or not workspace.hold_queue(size):
         raise DataflowError('CAPACITY_PENDING', 'Whole input descriptors await original control room')
+    executor._whole_input_registration = registration
     executor._whole_input_facts, executor._whole_input_seals = facts, MappingProxyType(seals)
     executor._whole_input_deliveries = MappingProxyType(deliveries)
     executor._whole_input_bytes = size
@@ -61,6 +87,7 @@ def release_whole_inputs(executor):
     executor._whole_input_facts = executor._whole_input_seals = None
     executor._whole_input_deliveries = None
     executor._whole_input_bytes = 0
+    executor._whole_input_registration = None
 
 
 def require_finite_input(services, spec, ref):
@@ -82,9 +109,15 @@ def install_whole_inputs(runner):
         raise DataflowError('FENCED', 'Whole input installation changed its original work')
     for spec, ref, complete, members in facts:
         if complete:
-            # Reuses existing finite restoration/adoption. No synthetic ACK:
-            # an actual original finite_input retry can receive its own ACK.
+            # ACK only this original registration after actual finite adoption;
+            # activation by08 may follow and11 retains the early receipt.
             runner._adopt_finite_input(spec, ref)
+            registration = runner.e._whole_input_registration
+            entry = next((entry for entry in registration['entries']
+                          if entry['edge_id'] == spec.edge_id), None)
+            if entry is None or ArtifactRef(**dict(entry['input_ref'])) != ref:
+                raise DataflowError('FENCED', 'Finite input lost its original registered delivery')
+            runner._ack_finite_delivery(entry['delivery_id'])
     runner._whole_input_position = (0, 0)
 
 

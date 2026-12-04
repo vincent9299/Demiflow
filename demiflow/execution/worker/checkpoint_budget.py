@@ -1289,7 +1289,8 @@ def _whole_capture_component(graph, stages, stage, *, exchanges, sources, splits
     from demiflow.execution.contracts.record_codec import _json_shape
     proofs = [work_completion_format_bound(_member_limits(graph, stages=stages,
         exchanges=exchanges, sources=sources, splits=splits, bounds=bounds, stage=stage,
-        partition=partition, policy=policy, snapshot=snapshot)) for partition in stage.partitions]
+        partition=partition, policy=policy, snapshot=snapshot), schema='demiflow.work_completion.v4')
+        for partition in stage.partitions]
     if snapshot is None or any(proof is None for proof in proofs):
         return None
     owners = {occ: value.stage_id for value in stages for occ in value.occurrences}
@@ -1392,10 +1393,27 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
                 if edges[spec.edge_id].producer in cp.occurrences]
             if not transfers or any(value is None for value in transfers):
                 return None
+            # Every new completion carries the v4 array, including []. Each
+            # possible local authorization contains two projections of the
+            # same complete boundary plus closed identities/ports. Use the
+            # original passive boundary proof, never a live sample or cursor.
+            satisfaction_count = sum(node.kernel.kind in ('LimitOp', 'take') for node in graph.nodes)
+            satisfaction_bytes, satisfaction_memory = 2, 64
+            if satisfaction_count:
+                snapshots = work_snapshot_bounds(graph, stages, exchanges=exchanges, splits=splits,
+                    policy=policy, bounds=bounds, chunk_policies=policies, sources=sources)
+                if snapshots is None or any(stage.stage_id not in snapshots for stage in local_stages):
+                    return None
+                local_wire = max(snapshots[stage.stage_id].local_bytes for stage in local_stages)
+                local_memory = max(snapshots[stage.stage_id].local_memory for stage in local_stages)
+                satisfaction_bytes += satisfaction_count * (8193 + 2 * local_wire)
+                satisfaction_memory += satisfaction_count * (16384 + 4 * local_memory)
             metadata = chunk_metadata_bounds(cp, source_cursor_bytes=max(value[0] for value in source_bounds),
                 transfer_bytes=max(value[0] for value in transfers), input_refs=1, channels=1,
                 buffers=0, effects=0, sinks=1, bounds=bounds,
-                source_cursor_memory=max(source_memory), transfer_memory=max(value[1] for value in transfers))
+                source_cursor_memory=max(source_memory), transfer_memory=max(value[1] for value in transfers),
+                completion_schema='demiflow.work_completion.v4',
+                work_satisfactions_bytes=satisfaction_bytes, work_satisfactions_memory=satisfaction_memory)
             if metadata is None:
                 return None
             descriptor = max(metadata[key] for key in ('work_chunk', 'partition_work', 'work_completion'))

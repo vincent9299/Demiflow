@@ -42,6 +42,8 @@ class ChunkOutput:
         self.runner, self.work, self.policy, self.spec = runner, work, policy, specs[0]
         self.records, self.rows, self.bytes = (), 0, 0
         self._held, self._blocks, self._sealed, self._closed = 0, None, None, False
+        from ..kernels.operator import _SpoolHolding
+        self._holding = _SpoolHolding(runner.bounds, runner.e._frame_workspace)
         if policy.handoff_mode == 'durable_incremental':
             from demiflow.execution.contracts.dataflow_codec import compute_chunk_allocation_scope_id
             from demiflow.execution.storage.segments import RecordBlocks
@@ -59,13 +61,18 @@ class ChunkOutput:
             raise DataflowError('FENCED', 'Chunk accounting requires its installed original output owner')
         if self._blocks is not None:
             self._blocks.bind_frame_accounting(self.runner._frame_call, metadata_accounted=True)
+            from functools import partial
+            self._blocks.bind_native_accounting(partial(self.runner.e._frame_workspace.account_native,
+                bounds=self.runner.bounds), bounds=self.runner.bounds)
 
     @property
     def retained_bytes(self):
         """Actual local rows/index; a published peer retains its own body charge."""
         from demiflow.execution.contracts.record_codec import metadata_bytes
         from demiflow.execution.contracts.dataflow_codec import _project_payload
-        result = self._held + (self._blocks.retained_bytes if self._blocks is not None else 0)
+        result = self._holding.physical_size if self.records else 0
+        if self._blocks is not None:
+            result += self.runner.e._frame_workspace.non_native_bytes(self._blocks, self._blocks.retained_bytes)
         if self._sealed is not None:
             root = self._sealed['root_ref']
             result += metadata_bytes(_project_payload(root, type(root).__name__, bounds=self.runner.bounds)) + 256
@@ -80,17 +87,18 @@ class ChunkOutput:
         self.runner.services.check_stop()
         if self._blocks is None:
             import sys
-            from demiflow.execution.contracts.record_codec import retained_record_bytes, retained_records_bytes
+            from demiflow.execution.contracts.record_codec import retained_records_bytes
+            proposed, update = self._holding.prepare(record)
             # The old tuple remains live while its new pointer array is made.
             # Admit that overlap and the new row before allocating the tuple.
             self.runner._frame_call(admit_workspace,
-                sys.getsizeof(self.records) + 8 + retained_record_bytes(record, self.runner.bounds),
+                sys.getsizeof(self.records) + 8 + self._holding.physical_growth(proposed, update),
                 self.runner.bounds)
             values = (*self.records, record)
             held = retained_records_bytes(values, self.runner.bounds)
             if held > self.max_body_bytes:
                 raise DataflowError('BUDGET_EXCEEDED', 'Chunk output body exceeded its original proof')
-            self.runner._frame_call(admit_workspace, max(0, held - self._held), self.runner.bounds)
+            self._holding.commit(update)  # Admit the parent before this output exposes it.
             self.records = values
             self._held = held
             size = record.encoded_bytes
@@ -157,6 +165,7 @@ class ChunkOutput:
                 self.rows, self.bytes, None, peer)
             register_chunk_body(self.runner, root)
             self.records = ()
+            self._holding.clear()  # The peer/actual close has taken this original root.
             self._held = 0
         else:
             keys = self._blocks.prepare_blocks()
@@ -175,6 +184,7 @@ class ChunkOutput:
             if self._blocks is not None:
                 self._blocks.close()
             self.records = ()
+            self._holding.clear()  # The peer/actual close has taken this original root.
             self._held = 0
             self._closed = True
 
@@ -268,7 +278,7 @@ def capture_chunk_completion(runner, *, reason):
     if (work.chunk is None or runner._thread is not threading.current_thread()
             or reason != runner._drained_reason or reason not in {'chunk_exhausted', 'terminal_satisfied'}):
         raise DataflowError('FENCED', 'Chunk completion differs from its original drained work')
-    from .terminal_stop import terminal_stop_for_completion, validate_terminal_completion, completion_satisfaction
+    from .terminal_stop import terminal_stop_for_completion, validate_terminal_completion, completion_satisfactions
     terminal_stop = terminal_stop_for_completion(runner, reason)
     with runner._condition:
         if runner._pending_completion_ref is not None:
@@ -286,7 +296,7 @@ def capture_chunk_completion(runner, *, reason):
     channels = {} if terminal else {output.spec.channel_id: output.seal()}
     sinks = runner._terminal_manifests(final=False, retained=(work.chunk,)) if terminal else {}
     lease = assignment.lease
-    completion = WorkCompletion(schema='demiflow.work_completion.v3', run_id=assignment.run_id,
+    completion = WorkCompletion(schema='demiflow.work_completion.v4', run_id=assignment.run_id,
         action_id=assignment.action_id, attempt=assignment.attempt, fence=assignment.fence,
         plan_id=assignment.plan_id, plan_revision=assignment.plan_revision, stage_id=work.stage_id,
         partition_id=work.partition_id, work_id=work.work_id,
@@ -296,7 +306,7 @@ def capture_chunk_completion(runner, *, reason):
         sinks=sinks, completion_reason=reason, chunk=work.chunk,
         source_window_usage=runner._source_window.freeze(),
         terminal_stop_digest=None if terminal_stop is None else terminal_stop['satisfaction_digest'],
-        work_satisfaction=completion_satisfaction(terminal_stop))
+        work_satisfactions=completion_satisfactions(runner))
     validate_terminal_completion(runner, completion)
     from demiflow.execution.contracts.control_memory import owned_control_memory
     from demiflow.execution.contracts.record_codec import admit_workspace

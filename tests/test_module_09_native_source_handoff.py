@@ -29,6 +29,8 @@ def runner_for(reader, services, split):
     runner._source_window=SourceWindowUse(bounds=services.bounds,admit=lambda _:None)
     runner._source_window.install(SourceWindowGrant('1',32,32*services.bounds.max_row_bytes))
     runner._checkpoint_window=None
+    runner._outgoing={}
+    runner._closed_outputs=set()
     runner._source_quantum,runner._source_rows_since_cut=32,0
     runner._publication_overlap=runner._async_capture=False
     runner._active_graph=runner._active_input_handoff=None
@@ -141,6 +143,71 @@ def test_missing_source_schema_stops_before_any_handoff_without_fabricating_iden
         assert reader.pending_native is original and original.row_count==1
     finally:
         for owner in owners:owner.close()
+
+
+@pytest.mark.parametrize('failure',[None,'accept','publish'])
+def test_cold_source_real_leaf_acceptance_and_failure_tail(tmp_path,failure):
+    """Real05 cold Lance,09 consumer,12 identity leaf,14 retained capture."""
+    from demiflow.execution.worker.native_sources import _accept_source_leaf
+    from demiflow.execution.worker.arrow_output import native_source_records
+    from demiflow.execution.storage.segments import RecordBlocks
+    from demiflow.execution.storage.block_capture import capture_record_blocks
+    from demiflow.execution.contracts.source_native import source_rows_metadata
+    snapshot,split,services=_lance(tmp_path,rows=3,batch_size=3)
+    openings=[]
+    def read(cursor=None):
+        return open_source_reader(snapshot,split,cursor=cursor,services=services,register_opening=openings.append)
+    ordinary=read(); expected=collect(ordinary);ordinary.close()
+    reader=read();assert reader.supports_native_batches()
+    reader.next_arrow_batch(2,services.bounds.max_batch_bytes)
+    pending=reader.pending_native
+    assert pending.schema_ref==expected[0].schema_ref
+    records=native_source_records(pending,bounds=services.bounds,admit=lambda _:None)
+    runner=runner_for(reader,services,split)
+    runner._terminal_spec=NS(kind='take_all',configuration={'arguments':{'max_rows':3}})
+    runner._terminal_rows=runner._terminal_bytes=0;runner._terminal_schema_ref=None
+    runner._metrics={split.source_id:{'rows_output':0},'terminal':{'rows_output':0,'rows_input':0}}
+    runner._dirty_metrics=set();runner._track_input_progress=False;runner._limit=None
+    runner._set_terminal_columns=lambda value,**kw:None
+    runner._note_input=lambda *a:None
+    blocks=RecordBlocks(services.store,services.bounds,'p',check_stop=None)
+    runner._terminal_blocks=blocks
+    accepted=[];leaves=[]
+    append=blocks.append_arrow_batch
+    def append_leaf(batch,*,durable):
+        assert durable is False
+        leaves.append(batch)
+        assert [v.record_id for v in source_rows_metadata(batch,bounds=services.bounds)]==[r.record_id for r in expected[:2]]
+        if failure=='accept':raise OSError('leaf acceptance unknown')
+        return append(batch,durable=durable)
+    blocks.append_arrow_batch=append_leaf
+    def publish(record):
+        if failure=='publish' and accepted:raise OSError('second publication unknown')
+        accepted.append(record)
+    runner._publish=publish
+    owner=NS(reader=reader,record=None,reservation=None,empty=False)
+    frozen=None
+    try:
+        iterator=_accept_source_leaf(runner,owner,pending,records,source=split.source_id,
+            terminal='terminal',remaining=[])
+        if failure:
+            with pytest.raises(OSError,match='unknown'):list(iterator)
+        else:
+            assert list(iterator)==[1,1]
+        n=0 if failure=='accept' else 1 if failure=='publish' else 2
+        assert [r.record_id for r in accepted]==[r.record_id for r in expected[:n]]
+        captured=capture_source_state(reader,bounds=services.bounds)
+        assert [r.record_id for r in captured.pending_records]==[r.record_id for r in expected[n:2]]
+        cursor,_,_=persist_source_state(captured,store=services.store,bounds=services.bounds)
+        if failure!='accept':
+            frozen=capture_record_blocks(blocks,bounds=services.bounds)
+            assert frozen.rows==2
+        reader.close()
+        assert [r.record_id for r in collect(read(cursor))]==[r.record_id for r in expected[n:]]
+    finally:
+        if frozen is not None:frozen.close()
+        blocks.close()
+        for opening in reversed(openings):opening.close()
 
 
 def test_real_probe_quantum_counts_negative_rows_and_waits_for_positive_handoff(tmp_path):

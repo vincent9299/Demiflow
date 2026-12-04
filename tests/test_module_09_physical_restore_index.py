@@ -19,10 +19,11 @@ def installed_fixture(store):
         compute_whole_work_id('action', 1, 'stage', 'p'), 'stage', 'p', (), ())
     state = ArtifactRef('a'*64, 10, store.store_id, 'a'*64, 'application/x-demiflow-cut-contribution-v4')
     image = ArtifactRef('b'*64, 10, store.store_id, 'b'*64, 'application/x-demiflow-recovery-image-v3')
-    value = dict(schema='demiflow.participant_restore_index.v1', run_id='run', action_id='action',
+    value = dict(schema='demiflow.participant_restore_index.v2', run_id='run', action_id='action',
         plan_id='c'*64, plan_revision=1, commit_id='d'*64, image_ref=asdict(image), members=[dict(
             participant_id=compute_participant_id('stage','p'), work_id=work.work_id, stage_id='stage', partition_id='p',
-            work_digest=wire_digest(work,'PartitionWork',bounds), restore_ref=asdict(state))])
+            work_digest=wire_digest(work,'PartitionWork',bounds), restore_ref=asdict(state),
+            phase='parked',origin_commit_id='e'*64,origin_image_ref=asdict(image),prior_assignment_epoch=3)])
     raw = encode_restore_index(value,bounds=bounds)
     ref = store.put(iter((raw,)),max_bytes=len(raw),media_type=MEDIA)
     binding = restore_index_binding(value,index_ref=ref,bounds=bounds)
@@ -95,3 +96,20 @@ def test_index_failure_preserves_original_state_and_retry(tmp_path,monkeypatch,f
 def test_work_restore_without_installed_index_never_reads_state():
     with pytest.raises(DataflowError,match='installed authenticated'):
         require_indexed_work(NS(),None,None)
+
+
+def test_parked_member_keeps_prior_epoch_and_only_current_work_opens_business_state(tmp_path):
+    from demiflow.execution.worker.restore_index import validate_indexed_contribution
+    with store_fixture(tmp_path) as (_,store,_):
+        e,binding,work,state,_=installed_fixture(store)
+        e.restore(restore_index=binding)
+        member=require_indexed_work(e,work,state)
+        assert member['phase']=='parked' and member['prior_assignment_epoch']==3
+        contribution=NS(assignment_epoch=3,work_id=work.work_id,participant_id=member['participant_id'])
+        validate_indexed_contribution(member,contribution)
+        contribution.assignment_epoch=4
+        with pytest.raises(DataflowError,match='prior epoch'):
+            validate_indexed_contribution(member,contribution)
+        # Install/load permission authorizes index bytes only, not these refs.
+        assert e._installed_restore_index['members'][0]['origin_commit_id']=='e'*64
+        release_restore_index(e)

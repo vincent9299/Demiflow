@@ -62,3 +62,12 @@ def release_restore_index(executor):
         executor._frame_workspace.release_queue(size)
     executor._installed_restore_index = executor._installed_restore_binding = None
     executor._restore_index_bytes = 0
+
+
+def validate_indexed_contribution(member, contribution):
+    """A current dispatch cannot rewrite the authenticated old member epoch."""
+    if 'prior_assignment_epoch' in member and (
+            contribution.assignment_epoch != member['prior_assignment_epoch']
+            or contribution.work_id != member['work_id']
+            or contribution.participant_id != member['participant_id']):
+        raise DataflowError('FENCED', 'Work restore changed its original indexed member or prior epoch')
