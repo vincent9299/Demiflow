@@ -547,3 +547,18 @@ def test_original_f7_process_fixture_is_a_passive_supported_function(tmp_path):
                          retained_bytes=retained, decode_peak_bytes=peak)
     assert loaded.__globals__['kill_owned_worker'].__globals__['Path'] is Path
     assert not marker.exists()  # The crash fixture was never activated.
+
+
+def test_csv_read_options_keep_original_passive_fields_and_loading_window(monkeypatch):
+    import pyarrow.csv as csv
+    original = csv.ReadOptions(use_threads=False, block_size=4096, skip_rows=2,
+        skip_rows_after_names=3, column_names=['first', '名字'], encoding='latin1')
+    raw, retained, peak = codec.encode(original, maximum=1 << 20)
+    actual = codec.decode(raw, loading_bytes=peak, deadline=time.monotonic()+30,
+        retained_bytes=retained, decode_peak_bytes=peak)
+    for name in ('use_threads', 'block_size', 'skip_rows', 'skip_rows_after_names',
+                 'column_names', 'autogenerate_column_names', 'encoding'):
+        assert getattr(actual, name) == getattr(original, name)
+    with pytest.raises(DataflowError, match='RESOURCE_INFEASIBLE'):
+        codec.decode(raw, loading_bytes=peak-1, deadline=time.monotonic()+30,
+            retained_bytes=retained, decode_peak_bytes=peak)

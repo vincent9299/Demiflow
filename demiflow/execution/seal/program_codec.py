@@ -17,6 +17,7 @@ import sys
 import time
 import types
 import typing
+from pyarrow import csv as _arrow_csv
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath, PosixPath, WindowsPath
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -167,6 +168,12 @@ def _arrow_record(value, child):
     pa = sys.modules.get('pyarrow')
     if pa is None:
         return None
+    if type(value) is _arrow_csv.ReadOptions:
+        # A known passive Arrow declaration. Do not invoke its pickle hooks;
+        # the fixed constructor only copies these original scalar/vector fields.
+        return ('arrow_csv_read_options', value.use_threads, value.block_size,
+                value.skip_rows, value.skip_rows_after_names, tuple(value.column_names),
+                value.autogenerate_column_names, value.encoding)
     if isinstance(value, pa.Schema):
         return ('arrow_schema', child(list(value)), child(value.metadata))
     if isinstance(value, pa.Field):
@@ -450,7 +457,8 @@ def _analyse_document(value, *, metadata, maximum):
         'property': 5, 'partial': 5, 'method': 3, 'module': 3,
         'module_reference': 2, 'path': 2, 'bytearray': 2, 'range': 4, 'object': 4,
         'enum': 3, 'live_resource': 2, 'arrow_schema': 3, 'arrow_field': 5, 'arrow_type': 3,
-        'type_constant': 2, 'union': 2, 'generic_alias': 3, 'request_client': 2}
+        'type_constant': 2, 'union': 2, 'generic_alias': 3, 'request_client': 2,
+        'arrow_csv_read_options': 8}
     if len(nodes) > 100000:
         _fail('Program recipe exceeds its structural limit', 'CORRUPT_ARTIFACT')
     layouts, visiting = {}, set()
@@ -507,6 +515,16 @@ def _analyse_document(value, *, metadata, maximum):
             if type(record[1]) is not list:
                 _fail('Invalid program sequence instruction', 'CORRUPT_ARTIFACT')
             retained += len(record[1]) * 512
+        if tag == 'arrow_csv_read_options':
+            _, threads, block, skip, after, names, automatic, encoding = record
+            if (type(threads) is not bool or type(automatic) is not bool
+                    or any(type(v) is not int or not 0 <= v < 2**63 for v in (block, skip, after))
+                    or block == 0 or type(names) is not tuple or any(type(v) is not str for v in names)
+                    or type(encoding) is not str):
+                _fail('Invalid passive Arrow CSV read options', 'CORRUPT_ARTIFACT')
+            # Keep the Python declaration and its copied C++ string/vector
+            # storage together; this bound is checked before the constructor.
+            retained += 65536 + 512 * len(names) + 8 * sum(len(v) for v in (*names, encoding))
         if tag == 'class':
             ancestors, _ = layout(index)
             retained += 64 * ancestors + 128 * len(entries(record[5]))
@@ -738,7 +756,12 @@ def decode(raw, *, loading_bytes, deadline, retained_bytes, decode_peak_bytes, s
             pa = sys.modules.get('pyarrow')
             if pa is None:
                 _fail('Arrow schema requires the original engine Arrow runtime')
-            if tag == 'arrow_schema':
+            if tag == 'arrow_csv_read_options':
+                threads, block, skip, after, names, automatic, encoding = args
+                result = _arrow_csv.ReadOptions(use_threads=threads, block_size=block,
+                    skip_rows=skip, skip_rows_after_names=after, column_names=list(names),
+                    autogenerate_column_names=automatic, encoding=encoding)
+            elif tag == 'arrow_schema':
                 fields, metadata = get(args[0]), get(args[1])
                 # The field list's shell is populated below, so explicitly
                 # collect its immutable members for the C++ constructor.
