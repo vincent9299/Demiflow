@@ -185,7 +185,19 @@ def _native_source_formats(graph, *, sources, splits, bounds):
     return facts
 
 
-def checkpoint_row_format_bound(graph, *, exchanges, sources, splits, policy, bounds):
+def source_frame_storage_bound(*, source_record_metadata_bytes, bounds):
+    """Complete source F0; the metadata limit is an explicit sealed fact."""
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    if type(source_record_metadata_bytes) is not int or not 0 <= source_record_metadata_bytes <= bounds.max_control_bytes:
+        raise DataflowError('INVALID_CONTRACT', 'Source F0 requires its explicit sealed metadata bound')
+    from demiflow.execution.contracts.record_codec import frame_storage_bound, _json_shape
+    outer = _json_shape(dict(record_id='f' * 64, sequence=2**63 - 1), bounds.max_control_bytes)[0]
+    return frame_storage_bound(1, bounds.max_row_bytes, bounds=bounds,
+        metadata_bytes=source_record_metadata_bytes, outer_metadata_bytes=outer)
+
+
+def checkpoint_row_format_bound(graph, *, exchanges, sources, splits, policy, bounds,
+                                source_record_metadata_bytes=None):
     """Compose one complete source/scalar row's capture and reliable formats.
 
     Return frame bytes, retained body bytes, codec workspace and native layout
@@ -204,6 +216,28 @@ def checkpoint_row_format_bound(graph, *, exchanges, sources, splits, policy, bo
         return None
     options = _row_shape_options(graph, exchanges)
     frame, body, codec, layout = _closed_row_sizes(bounds=bounds, policy=policy, **options)
+    # Inline sources also retain their complete provenance, even though they
+    # have no native parent layout. The smaller scalar metadata is not F0.
+    from demiflow.execution.sources.chunk_metadata import source_chunk_metadata_bounds
+    source_map = {source.source_id: source for source in sources}
+    metadata_bounds = [source_chunk_metadata_bounds(source_map[split.source_id], split, bounds=bounds)
+                       for split in splits if split.source_id in source_map]
+    if (any(split.source_id not in source_map for split in splits)
+            or any(value is None for value in metadata_bounds)):
+        return None
+    required_metadata = max((value[1] for value in metadata_bounds), default=0)
+    if source_record_metadata_bytes is None:
+        source_record_metadata_bytes = required_metadata
+    if (type(source_record_metadata_bytes) is not int
+            or not required_metadata <= source_record_metadata_bytes <= bounds.max_control_bytes):
+        return None
+    source_frame = source_frame_storage_bound(
+        source_record_metadata_bytes=source_record_metadata_bytes, bounds=bounds)
+    source_memory = json_metadata_memory_bound(source_record_metadata_bytes)
+    decoded, tree = frozen_payload_memory_bound(bounds.max_row_bytes)
+    frame = max(frame, source_frame)
+    body = max(body, decoded + source_memory + 256, source_frame + 256)
+    codec = max(codec, 3 * source_frame + decoded + tree + source_memory + 4096)
     scalar = _closed_record_metadata(policy=policy, block_partition=options['block_partition'],
                                     material_refs=options['material_refs'])
     scalar_bytes = len(document(scalar, bounds.max_control_bytes))
@@ -211,7 +245,6 @@ def checkpoint_row_format_bound(graph, *, exchanges, sources, splits, policy, bo
     if options['finite_target'] is not None:
         outer['target'] = options['finite_target']
     outer_bytes = len(document(outer, bounds.max_control_bytes))
-    decoded, tree = frozen_payload_memory_bound(bounds.max_row_bytes)
     for native, (_, source_metadata), _ in facts.values():
         # Source provenance survives scalar adapters; their added task/block
         # sidecars coexist. The original codec enforces the control ceiling.
@@ -1330,6 +1363,16 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
                     or max(value[0] for value in source_bounds) > cp.source_cursor_metadata_bytes
                     or max(value[1] for value in source_bounds) > cp.source_record_metadata_bytes):
                 return None
+            input_frame = source_frame_storage_bound(
+                source_record_metadata_bytes=cp.source_record_metadata_bytes, bounds=bounds)
+            domain_format = checkpoint_row_format_bound(graph, exchanges=exchanges, sources=sources,
+                splits=splits, policy=policy, bounds=bounds,
+                source_record_metadata_bytes=max(cp.source_record_metadata_bytes,
+                    max(source_chunk_metadata_bounds(source_map[split.source_id], split, bounds=bounds)[1]
+                        for split in splits)))
+            if domain_format is None:
+                return None
+            domain_frame, domain_body, domain_codec, _ = domain_format
             stage_rows = {stage.stage_id: windows[stage.stage_id].admission_units * max(
                 entry.terminal_rows + sum(item.rows for item in entry.outputs)
                 for entry in windows[stage.stage_id].entries.values()) for stage in local_stages}
@@ -1341,7 +1384,7 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
             row_totals = [cp.max_rows, *stage_rows.values()]
             stage_rows[source_stages[0].stage_id] += cp.max_rows
             input_bytes = cp.max_rows * (bounds.max_row_bytes
-                if cp.handoff_mode == 'memory_incremental' else frame)
+                if cp.handoff_mode == 'memory_incremental' else input_frame)
             if input_bytes > cp.max_input_bytes:
                 return None
             transfers = [checkpoint_transfer_metadata_bound(spec=spec, store_id=policy.store_id,
@@ -1364,13 +1407,13 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
                 input_refs=1, bounds=bounds)
             if component is None:
                 return None
-            resident = sum(row_totals) * body
-            owned = (chunk_storage_bound(payload_bytes=sum(row_totals) * frame,
+            resident = sum(row_totals) * domain_body
+            owned = (chunk_storage_bound(payload_bytes=sum(row_totals) * domain_frame,
                 record_count=sum(row_totals), bounds=bounds) if cp.handoff_mode == 'durable_incremental' else 0)
             count = 2 * sum(row_totals) * cp.max_pending_chunks
             if count >= 2**63:
                 return None
-            material = (chunk_storage_bound(payload_bytes=count * frame, record_count=count, bounds=bounds)
+            material = (chunk_storage_bound(payload_bytes=count * domain_frame, record_count=count, bounds=bounds)
                         if cp.handoff_mode == 'memory_incremental' else 0)
             if (resident > cp.max_chunk_resident_bytes or owned > cp.max_chunk_spill_bytes
                     or material > bounds.max_spill_bytes):
@@ -1380,10 +1423,10 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
             domains[domain] = dict(frontier_bytes=metadata['chunk_frontier'], material_bytes=material,
                 input_bytes=input_bytes, chunk_resident_bytes=resident, chunk_spill_bytes=owned,
                 chunk_metadata_bytes=descriptor, stage_retained_bytes=tuple(
-                    (stage_id, rows * body) for stage_id, rows in stage_rows.items()),
+                    (stage_id, rows * domain_body) for stage_id, rows in stage_rows.items()),
                 stage_capture_memory=tuple((stage.stage_id, CheckpointMemory(
-                    cp.max_pending_chunks * (stage_rows[stage.stage_id] + max(row_totals)) * body,
-                    2 * frame + codec)) for stage in local_stages), local_bytes=component['all_local_bytes'])
+                    cp.max_pending_chunks * (stage_rows[stage.stage_id] + max(row_totals)) * domain_body,
+                    2 * domain_frame + domain_codec)) for stage in local_stages), local_bytes=component['all_local_bytes'])
         outside = [stage for stage in stages if stage.stage_id not in stage_domains]
         snapshots = (work_snapshot_bounds(graph, stages, exchanges=exchanges, splits=splits,
             policy=policy, bounds=bounds, chunk_policies=policies, sources=sources) if outside else {})
@@ -1428,3 +1471,8 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
 
 # Complete mandatory whole handoff proof, shared by04/03 and live09.
 from .completion_budget import work_completion_member_limits, admit_work_completion
+
+
+# Public original owner query used by 04; implementation is beside its actual
+# Worker binding consumer, not duplicated in the compiler.
+from .physical_composition import physical_instance_overhead

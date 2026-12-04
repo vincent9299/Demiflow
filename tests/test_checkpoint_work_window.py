@@ -41,7 +41,7 @@ def prepared(tmp_path, dataset, *, limits=None, options=None):
 
 def query(execution, **changes):
     p = execution._physical
-    args = dict(exchanges=p.exchanges, splits=p.splits, policy=p.policy, bounds=p.bounds)
+    args = dict(exchanges=p.exchanges, sources=p.sources, splits=p.splits, policy=p.policy, bounds=p.bounds)
     args.update(changes)
     return checkpoint_work_windows(execution._graph, p.stages, **args)
 
@@ -75,7 +75,7 @@ def test_real_unfused_scalar_plan_has_independent_business_and_ingress(tmp_path,
         altered = tuple(replace(stage, resident_bytes=stage.resident_bytes * 2,
             work_buffer_bytes=stage.resident_bytes * 2 - stage.instance_resident_bytes) for stage in p.stages)
         assert checkpoint_work_windows(execution._graph, altered, exchanges=p.exchanges,
-            splits=p.splits, policy=p.policy, bounds=p.bounds) == windows
+            sources=p.sources, splits=p.splits, policy=p.policy, bounds=p.bounds) == windows
 
 
 def test_sealed_multiworker_proof_rejects_missing_memory_or_global_state(tmp_path):
@@ -86,7 +86,7 @@ def test_sealed_multiworker_proof_rejects_missing_memory_or_global_state(tmp_pat
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     with prepared(tmp_path, data.range(16).map(identity_row)) as execution:
         graph, p = execution._graph, execution._physical
-        args = dict(exchanges=p.exchanges, splits=p.splits, policy=p.policy, bounds=p.bounds)
+        args = dict(exchanges=p.exchanges, sources=p.sources, splits=p.splits, policy=p.policy, bounds=p.bounds)
         proof = work_snapshot_bounds(graph, p.stages, **args)
         assert proof and sum(value.state_bytes for value in proof.values()) <= p.bounds.max_state_bytes
         assert p.checkpoint_storage_bytes == checkpoint_storage_bound(graph, p.stages, **args)
@@ -166,7 +166,7 @@ def test_real_partition_writers_divide_window_and_sum_global_snapshot_bytes(tmp_
                 spec = next(value for value in p.exchanges if value.edge_id == edge_id)
                 assert ingress.rows == 2 * windows[producer.stage_id].admission_units * max(
                     len(exchange_stream_producers(spec, partition)) for partition in stage.partitions)
-        args = dict(exchanges=p.exchanges, splits=p.splits, policy=p.policy, bounds=p.bounds)
+        args = dict(exchanges=p.exchanges, sources=p.sources, splits=p.splits, policy=p.policy, bounds=p.bounds)
         proof = work_snapshot_bounds(graph, p.stages, **args)
         total = sum(proof[stage.stage_id].state_bytes * len(stage.partitions) for stage in p.stages)
         assert total <= p.bounds.max_state_bytes
@@ -191,12 +191,16 @@ def test_capture_cohort_uses_actual_partition_members_not_memory_or_worker_grant
         assert physical.checkpoint_storage_bytes
         members = tuple(sorted(p for stage in physical.stages for p in stage.partitions))
         assert checkpoint_capture_cohort(graph, physical, members) == members
-        assert checkpoint_capture_cohort(graph, physical, members[:-1]) == ()
+        assert checkpoint_capture_cohort(graph, physical, members[:-1]) == members[:-1]
+        assert checkpoint_capture_cohort(graph, physical, reversed(members)) == members
+        with pytest.raises(DataflowError, match='duplicate'):
+            checkpoint_capture_cohort(graph, physical, (*members, members[0]))
         assert checkpoint_capture_cohort(graph, physical, ()) == ()
         with pytest.raises(DataflowError, match='unsealed'):
             checkpoint_capture_cohort(graph, physical, (*members, 'foreign-partition'))
-        # Even unlimited declarations do not turn an absent receiver into a
-        # material/gap proof. Actual phase membership is a deployment fact.
+        # A resource declaration cannot add an absent receiver. Membership
+        # grants neither its material nor gap coverage.
         larger = replace(physical, bounds=replace(physical.bounds,
                          max_resident_bytes=physical.bounds.max_resident_bytes * 4))
-        assert checkpoint_capture_cohort(graph, larger, members[:-1]) == ()
+        assert checkpoint_capture_cohort(graph, larger, members[:-1]) == members[:-1]
+        assert members[-1] not in checkpoint_capture_cohort(graph, larger, members[:-1])
