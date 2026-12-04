@@ -161,7 +161,7 @@ def test_actual_caller_window_selects_smaller_outer_decoder_before_allocation(mo
     _, raw, metadata, line = fixture('x' * 7600, finite=True)
     b = bounds(max_row_bytes=8192, max_control_bytes=2048, max_resident_bytes=1024 * 1024)
     accepted, refused = [], []
-    def admit(peak, retained, maximum):
+    def admit(peak, retained, maximum, *, native_basis):
         if peak > 40 * 1024:
             refused.append(peak)
             raise DataflowError('BUDGET_EXCEEDED', 'original reader has other live rows')

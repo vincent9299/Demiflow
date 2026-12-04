@@ -1062,10 +1062,10 @@ def _native_schema_size_bound(schema, *, bounds):
     return size
 
 
-def native_ipc_storage_bound(batch, *, bounds):
+def native_ipc_storage_bound(batch, *, bounds, resident_bytes=None, retained=0):
     """Return the original fixed-writer proof; see native_ipc for its options."""
     from .native_ipc import native_ipc_storage_bound as query
-    return query(batch,bounds=bounds)
+    return query(batch, bounds=bounds, resident_bytes=resident_bytes, retained=retained)
 
 
 def freeze_forest_metadata_facts(value, *, bounds):

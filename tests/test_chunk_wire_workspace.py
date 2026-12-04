@@ -30,14 +30,16 @@ def test_wire_peak_contains_original_raw_text_json_and_frozen_dto():
     seen = []
     tracemalloc.start()
     try:
-        with codec_workspace_scope(lambda peak, retained, maximum: seen.append(peak)):
+        with codec_workspace_scope(lambda peak, retained, maximum, *, native_basis: seen.append(peak)):
             result = codec.decode_wire(raw, type_name='WorkCompletion', bounds=bounds,
                                       resident_bytes=bounds.max_resident_bytes, retained=8192)
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
     assert result == value
-    assert len(seen) == 2 and max(seen) >= peak + len(raw) + 8192
+    # The bounded decoder now admits intermediate scan windows as well as
+    # the original raw and DTO phases. Preserve the measured peak assertion.
+    assert len(seen) >= 2 and max(seen) >= peak + len(raw) + 8192
 
 
 def test_new_inherited_reader_admits_existing_window_and_raw_before_store_read():
