@@ -1421,14 +1421,17 @@ class _VerifiedPrograms(dict):
     native_limits = None
 
 def load_worker_programs(assignment: WorkerAssignment, *, store: RunArtifactStore, bounds: Bounds, cache=None) -> dict[str, LoadedProgram]:
+    # The codec owner authenticates the current assignment version and its
+    # typed domain fields. Do not freeze a second version allow-list here:
+    # future closed formats must still prove the same sealed domain equality.
+    from demiflow.execution.contracts.dataflow_codec import validate_dataflow_record
+    validate_dataflow_record(assignment, type_name='WorkerAssignment', bounds=bounds)
     graph, physical, pin = load_sealed_dataflow(assignment.sealed,
         action_id=assignment.action_id, store=store, bounds=bounds)
     if physical.native_call_schema is not None or assignment.native_call_schema is not None:
         from demiflow.execution.contracts.dataflow_kinds import require_native_work_identity
         require_native_work_identity(physical, assignment=assignment)
-    if physical.chunk_policies and (assignment.schema not in (
-            'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')
-            or dict(assignment.chunk_policies) != dict(physical.chunk_policies)):
+    if physical.chunk_policies and dict(assignment.chunk_policies) != dict(physical.chunk_policies):
         raise DataflowError('FENCED', 'Chunk programs lack the original sealed assignment domain')
     from demiflow.execution.contracts.operator_execution import require_execution_contract
     require_execution_contract(graph)

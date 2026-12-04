@@ -31,8 +31,8 @@ edit it. F10/workbench.js is D's. No paid model, no network. Real-workbench test
 use the self-contained forge demo workspace; recovery tests write only under
 pytest tmp_path and kill only their own managed worker.
 """
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import importlib
+import importlib.util
 import os
 import sys
 import uuid
@@ -44,10 +44,58 @@ import demiflow.data as data
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.pipeline.run_context import RunContext, RunAction
 
-from test_stage2_unified_plan import (
-    LIMITS, _crash_hook, _load_modules, _map_plan,
-)
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
+from runtime_v3_owned_crash import kill_owned_worker
 from test_forge_runs import base, root, custom, execute, rows
+
+# Preserve the original fixture inputs and fault boundary without importing
+# another test module's retired execution context.
+LIMITS = {"checkpoint_rows": 2, "checkpoint_interval_ms": 60000}
+
+
+def _load_modules(tmp_path, monkeypatch, sources, entry):
+    """Write an ordered {name: source} business module graph into a fresh
+    importable dir and import it (helpers first, entry last). Returns
+    (entry_module, {name: Path}). Both driver and managed worker import from
+    PYTHONPATH, so a by-reference UDF's ``__globals__`` reflects the same graph.
+    """
+    bizdir = tmp_path / ("bizgraph_" + uuid.uuid4().hex[:8])
+    bizdir.mkdir(exist_ok=True)
+    paths, specs, mods = {}, {}, {}
+    for name, src in sources.items():
+        path = bizdir / (name + ".py")
+        path.write_text(src)
+        paths[name] = path
+        specs[name] = importlib.util.spec_from_file_location(name, path)
+        mods[name] = importlib.util.module_from_spec(specs[name])
+        monkeypatch.setitem(sys.modules, name, mods[name])
+    monkeypatch.syspath_prepend(str(bizdir))
+    monkeypatch.setenv("PYTHONPATH", str(bizdir) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    for name in sources:
+        specs[name].loader.exec_module(mods[name])
+    return mods[entry], paths
+
+
+def _crash_hook(tmp_path):
+    driver_pid = os.getpid()
+    marker = tmp_path / "crashed-once"
+    counter = [0]
+
+    def hook(row):
+        counter[0] += 1
+        # Crash the worker on the 5th row, after at least one durable acked cut
+        # (checkpoint_rows=2 -> cuts after rows 2 and 4), mirroring the U2/MVP harness.
+        if counter[0] == 5 and not marker.exists():
+            kill_owned_worker(marker, driver_pid)
+        return row
+
+    return hook, marker
+
+
+def _map_plan(*functions):
+    from demiflow.data.plan import CallableSpec, LogicalPlan, MapOp
+    return LogicalPlan(tuple(MapOp(CallableSpec.create(f)) for f in functions))
+
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"),
                                 reason="Local managed units require Linux")
@@ -138,7 +186,7 @@ def run(*, source, target):
     # The v3 worker loads the original code-pin/program bundle before emitting
     # any cut. Read that bundle and its original ACK, not retired chain keys.
     import json
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan, sealed_read_bounds
+    from demiflow.execution.seal.sealed_plans import load_execution_plan, sealed_read_bounds
     from demiflow.execution.storage.objects import readonly_run_store
     from demiflow.execution.seal.plan import _read_json, CODE_PIN_MEDIA, PROGRAM_MEDIA
     journal = runs.journal(root, result['run_id'])
@@ -149,19 +197,22 @@ def run(*, source, target):
     witnessed_map = False
     for seal in seals:
         directory = runs.directory(root, result['run_id'])
-        bundle = load_sealed_plan(directory, seal['action_id'])
+        bundle = load_execution_plan(directory, seal['action_id'], purpose='confirmed_results')
         bounds = sealed_read_bounds()
         store = readonly_run_store(directory, store_id=bundle['sealed'].code_pin_ref.store_id, bounds=bounds)
-        pin = _read_json(store,bundle['sealed'].code_pin_ref,max_bytes=bounds.max_control_bytes,
-                         media_type=CODE_PIN_MEDIA)
-        assert pin['action_id'] == seal['action_id']
-        for node in bundle['graph'].nodes:
-            if node.program_ref is None:
-                continue
-            manifest = _read_json(store,node.program_ref,max_bytes=bounds.max_control_bytes,
-                                  media_type=PROGRAM_MEDIA)
-            assert pin['programs'][node.occurrence_id] == manifest['code_identity']
-            witnessed_map |= node.kernel.kind == 'BoundMapOp'
+        try:
+            pin = _read_json(store,bundle['sealed'].code_pin_ref,max_bytes=bounds.max_control_bytes,
+                             media_type=CODE_PIN_MEDIA)
+            assert pin['action_id'] == seal['action_id']
+            for node in bundle['graph'].nodes:
+                if node.program_ref is None:
+                    continue
+                manifest = _read_json(store,node.program_ref,max_bytes=bounds.max_control_bytes,
+                                      media_type=PROGRAM_MEDIA)
+                assert pin['programs'][node.occurrence_id] == manifest['code_identity']
+                witnessed_map |= node.kernel.kind == 'BoundMapOp'
+        finally:
+            store.close()
         commits = journal.execution_commits(seal['action_id'])
         assert commits and commits[-1]['status'] == 'acked'
         assert commits[-1]['prepared']['state']['dataflow-cut-v3']
@@ -222,10 +273,10 @@ def test_f7c_default_edit_same_run_resume_refuses(tmp_path, monkeypatch, form):
 
     root = tmp_path / "run"
     with pytest.raises(DataflowError) as crashed:
-        with RunContext.start(root, limits=LIMITS) as run:
+        with RunContext.start(root, limits=LIMITS,
+                execution=ExecutionConfig(workers=1, worker_mode="process", partitions=1)) as run:
             reference = run.ref
-            with _local_execution(workers=1, worker_mode="process", partitions=1):
-                pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
+            pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     # SIGKILL belongs to an actual managed child, never pytest's thread host.
     assert crashed.value.code == 'UNKNOWN_EFFECT'
     assert 'worker connection closed' in str(crashed.value)
@@ -241,8 +292,7 @@ def test_f7c_default_edit_same_run_resume_refuses(tmp_path, monkeypatch, form):
     importlib.reload(sys.modules[helper])
     with pytest.raises(DataflowError, match="Loaded program identity differs.*Start a new run") as excinfo:
         with RunContext.resume(reference):
-            with _local_execution(workers=1, worker_mode="process", partitions=1):
-                pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
+            pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not isinstance(excinfo.value, TimeoutError)
     assert excinfo.value.code == 'INVALID_CONTRACT'  # existing v3 code-pin rejection vocabulary
     assert journal.execution_commits('action-1') == commits
@@ -288,10 +338,10 @@ def test_f7c_default_clean_run_succeeds(tmp_path, monkeypatch, form):
     transform = FACTORIES[form](helper_mod)
     rows_in = [{"x": i} for i in range(8)]
     root = tmp_path / "run"
-    with RunContext.start(root, limits=LIMITS):
-        with _local_execution(workers=1, worker_mode="thread", partitions=1):
-            out = (data.from_items(rows_in).map(transform, concurrency=1)
-                   .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
+    with RunContext.start(root, limits=LIMITS,
+            execution=ExecutionConfig(workers=1, worker_mode="thread", partitions=1)):
+        out = (data.from_items(rows_in).map(transform, concurrency=1)
+               .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert {r["input"]: r["value"] for r in out} == {i: i + 1 for i in range(8)}
 
 
