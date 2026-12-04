@@ -8,6 +8,11 @@ from demiflow.execution.storage.segments import SegmentForest
 from .manifests import COMBINED_SCHEMA, MANIFEST_MEDIA, WORK_SCHEMA, validate_combined_manifest
 from .ranges import append_range
 
+# The frozen proof versions of 16's original terminal prefix. The second one
+# adds one original member proof per range; the first keeps its old guarantee.
+_PREFIX_SCHEMAS = ('demiflow.terminal_prefix.v1', 'demiflow.terminal_prefix.v2')
+_MEMBER_PREFIX = 'demiflow.terminal_prefix.v2'
+
 
 def read_output(output, *, store, bounds, sink_id):
     from demiflow.execution.storage.reading import read_sink_json
@@ -50,9 +55,9 @@ def _terminal_prefix(prefix, *, completion, cut_id, domain_id, sink_id, confirme
     if prefix is None:
         raise DataflowError('FENCED', 'Terminal-satisfied output requires its qualified original prefix')
     from dataclasses import asdict
-    from demiflow.execution.contracts.terminal_prefix import PREFIX_SCHEMA, freeze_terminal_prefix
+    from demiflow.execution.contracts.terminal_prefix import freeze_terminal_prefix
     prefix = freeze_terminal_prefix(prefix, bounds=bounds)
-    if (prefix['schema'] != PREFIX_SCHEMA
+    if (prefix['schema'] not in _PREFIX_SCHEMAS
             or (prefix['cut_id'], prefix['domain_id'], prefix['sink_id']) != (cut_id, domain_id, sink_id)):
         raise DataflowError('FENCED', 'Terminal prefix belongs to another cut, domain or sink')
     # The roots 13 authenticated from the previous ACK are the same ones this
@@ -76,6 +81,40 @@ def _check_terminal_ranges(prefix, selected):
         chosen.add(entry['work_id'])
     if any(item['start'] < item['end'] and work_id not in chosen for work_id, item in ranges.items()):
         raise DataflowError('FENCED', 'Terminal prefix names output this terminal did not accept')
+
+
+def _check_terminal_members(prefix, selected, *, current, store, bounds):
+    """Tie every original member proof to the output this terminal really holds.
+
+    16 already proved each member's work, completion and birth agree with its
+    range. Here the range's output root is read back as real current-format
+    material and must be the very manifest this terminal accepted; a retired
+    member must be a completely consumed output taken over here, never the one
+    still being read.
+    """
+    from demiflow.execution.storage.reading import read_sink_json
+    ranges = {item['work_id']: item for item in prefix['ranges']}
+    proofs = prefix['member_proofs']
+    held = 0
+    for entry, start, end in selected:
+        item, proof = ranges[entry['work_id']], proofs[entry['work_id']]
+        ref = ArtifactRef(**dict(item['data_ref']))
+        held += ref.size_bytes
+        if ref.media_type != MANIFEST_MEDIA or held > bounds.max_control_bytes:
+            raise DataflowError('FENCED' if ref.media_type != MANIFEST_MEDIA else 'BUDGET_EXCEEDED',
+                                'Terminal member output is not bounded original current-format material')
+        manifest = entry['manifest']
+        if read_sink_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA) != manifest:
+            raise DataflowError('FENCED', 'Terminal member output differs from the actually accepted material')
+        work = proof['work']['payload']
+        if (work['work_id'] != manifest['work_id'] or work['stage_id'] != manifest['stage_id']
+                or work['partition_id'] != manifest['partition_id'] or work['chunk'] is None
+                or any(work['chunk'][key] != manifest['chunk'][key]
+                       for key in ('domain_id', 'split_ordinal', 'chunk_ordinal'))):
+            raise DataflowError('FENCED', 'Terminal member proof names another original work')
+        if proof['kind'] == 'retired' and (entry is current or not entry['eof']
+                                           or (end, entry['consumed']) != (entry['total'], entry['total'])):
+            raise DataflowError('FENCED', 'Retired member output was not completely consumed and taken over')
 
 
 def _same_cursor(document, cursor):
@@ -153,6 +192,9 @@ def prepare(subscription, *, domain_id, sink_id, start_cursors, end_cursors, com
         raise DataflowError('FENCED', 'Confirmed output names work outside the actual terminal window')
     if terminal_prefix is not None:
         _check_terminal_ranges(terminal_prefix, selected)
+        if terminal_prefix['schema'] == _MEMBER_PREFIX:
+            _check_terminal_members(terminal_prefix, selected, current=subscription._publication,
+                                    store=subscription._store, bounds=subscription._bounds)
     bounds = subscription._bounds
     action_id = selected[0][0]['manifest']['action_id']
     from demiflow.execution.contracts.local_boundary import checkpoint_storage_key
@@ -191,6 +233,9 @@ def prepare(subscription, *, domain_id, sink_id, start_cursors, end_cursors, com
         partitions=parts, total_rows=sum(part['rows'] for part in parts),
         total_bytes=sum(part['bytes'] for part in parts), **output_format.fields(), delta_ref=None, final=False)
     validate_combined_manifest(value, action_id=action_id, sink_id=sink_id, bounds=bounds, kind='delta')
+    if terminal_prefix is not None and value['total_rows'] != sum(
+            item['end'] - item['start'] for item in terminal_prefix['ranges']):
+        raise DataflowError('FENCED', 'Terminal output rows differ from the sum of its original member ranges')
     raw = document(value, bounds.max_control_bytes)
     root = store.put(iter((raw,)), max_bytes=len(raw), media_type=MANIFEST_MEDIA)
     if terminal_prefix is None:

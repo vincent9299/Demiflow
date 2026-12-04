@@ -56,6 +56,18 @@ def verify(output, facts, *, confirmed_work, store, bounds, action_id, terminal_
         ranges = {item['work_id']: item for item in terminal_prefix['ranges']}
         if set(ranges) != {work.work_id for work, _ in facts}:
             raise DataflowError('FENCED', 'Terminal prefix and authenticated work membership differ')
+        if output.row_count != sum(item['end'] - item['start'] for item in ranges.values()):
+            raise DataflowError('FENCED', 'Terminal output rows differ from the sum of its original member ranges')
+        if terminal_prefix['schema'] == 'demiflow.terminal_prefix.v2':
+            # Each member's saved proof must be the authenticated work and the
+            # very current-format root whose material is read below.
+            proofs = terminal_prefix['member_proofs']
+            for work, ref in facts:
+                member = proofs[work.work_id]['work']['payload']
+                if (ref.media_type != MANIFEST_MEDIA or asdict(ref) != dict(ranges[work.work_id]['data_ref'])
+                        or (member['work_id'], member['stage_id'], member['partition_id'])
+                        != (work.work_id, work.stage_id, work.partition_id)):
+                    raise DataflowError('FENCED', 'Terminal member proof differs from its authenticated output root')
     refs = tuple(ref for _, ref in facts)
     old = () if confirmed_work is None else tuple(confirmed_work.values())
     if sum(ref.size_bytes for ref in set((*refs, *old, output.data_ref))) > bounds.max_control_bytes:

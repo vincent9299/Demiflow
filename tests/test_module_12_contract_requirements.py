@@ -791,6 +791,171 @@ def test_a_cut_takes_only_its_own_range_and_later_accepted_output_does_not_block
             sub.close()
 
 
+
+# -- M03-X05-memory-retirement x M13-DEPENDENCY-TERMINAL-PREFIX (second ruling #retired-prefix) --
+# 16's terminal prefix v2 with one original member proof per range. Runs against 16's real
+# contract module; recorded as not executed where this tree does not carry that version.
+
+def _member_scene(tmp_path, body, contents=((0, 1), (2, 3), (4, 5))):
+    """Real store: two completely consumed works taken over here, a third consumed in part."""
+    terminal_prefix = pytest.importorskip('demiflow.execution.contracts.terminal_prefix')
+    if not hasattr(terminal_prefix, 'terminal_member_proof'):
+        pytest.skip('needs module 16 terminal prefix member proofs')
+    from contextlib import nullcontext
+    from dataclasses import asdict
+    from demiflow import data
+    from demiflow.execution.contracts.dataflow_codec import _project_payload
+    from demiflow.execution.outputs.manifests import MANIFEST_MEDIA
+    from demiflow.execution.outputs.terminals import TerminalSubscription
+    from demiflow.execution.storage.reading import read_sink_json
+    from test_checkpoint_plan_storage import prepared as plan, root_for
+    from test_chunk_contract import chunk, work, done
+    from test_drained_terminal_output import prepare_args
+    from test_output_combine_v4 import blocks, add, prepared
+    import inspect
+    project = (lambda value, bounds: _project_payload(value, 'WorkChunk', bounds=bounds)
+               if 'bounds' in inspect.signature(_project_payload).parameters else _project_payload(value, 'WorkChunk'))
+    with plan(tmp_path, data.range(6)) as (execution, _):
+        store, bounds = execution._store, execution._bounds
+        root = root_for(execution, 'terminal-members')
+        journal, run = execution._action.context.journal, execution._action.context
+        key = journal.register_checkpoint_storage(run.fence, binding=root, bounds=bounds)
+        sub = TerminalSubscription(bounds, None, batch_commands=nullcontext, store=store)
+        try:
+            works, refs = [], []
+            for ordinal, values in enumerate(contents):
+                w = work(chunk(ordinal))
+                writer = blocks(store, bounds)
+                try:
+                    add(writer, list(values), bounds)
+                    ref = prepared(writer, w, store, bounds)
+                finally:
+                    writer.close()
+                manifest = read_sink_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
+                sub.append_publication(dict(work_id=w.work_id, chunk=project(w.chunk, bounds), manifest=manifest),
+                                       work=w, action_id='action-1', sink_id='sink')
+                taken = sub.read_admitted(max_records=16, deadline_ms=1000)
+                works.append(w)
+                refs.append(ref)
+                if ordinal < 2:
+                    sub.mark_consumed(len(taken))
+                    assert sub.read_admitted(max_records=16, deadline_ms=1000) == ()
+                    assert sub.poll_drained_work() == w.work_id
+                else:
+                    sub.mark_consumed(1)                  # the take limit is reached inside the third block
+
+            def prefix(kinds=('retired', 'retired', 'current'), extents=((0, 2), (0, 2), (0, 1)), order=(0, 1, 2)):
+                ranges, proofs = [], {}
+                for index, (kind, (start, end)) in enumerate(zip(kinds, extents)):
+                    w, ref = works[index], refs[order[index]]
+                    finished = done(w.chunk, sinks={'sink': ref})
+                    binding = {name: getattr(finished, name) for name in ('allocation_id', 'boot_id', 'assignment_epoch')}
+                    proofs[w.work_id] = terminal_prefix.terminal_member_proof(
+                        w, finished, terminal_binding=binding, kind=kind, bounds=bounds)
+                    ranges.append(dict(work_id=w.work_id, split_ordinal=0, chunk_ordinal=index, last_in_split=False,
+                                       start=start, end=end, total_rows=len(contents[index]), data_ref=asdict(ref)))
+                rows = sum(end - start for start, end in extents)
+                consumption = dict(schema=terminal_prefix.CONSUMPTION_SCHEMA_V2, action_id=finished.action_id,
+                    plan_id=finished.plan_id, plan_revision=finished.plan_revision, domain_id=works[0].chunk.domain_id,
+                    sink_id='sink', terminal_id='terminal', action_kind='take', limit=rows, accepted_rows=rows,
+                    satisfied=True, ranges=ranges, cut_id=root['cut_id'])
+                return terminal_prefix.qualify_terminal_prefix(consumption, prior_ack=None, confirmed_work={},
+                                                               bounds=bounds, member_proofs=proofs)
+            arguments = prepare_args(root, 3, completion='terminal_satisfied')
+            body(SimpleNamespace(sub=sub, store=store, checkpoint=store.for_checkpoint(key), bounds=bounds,
+                                 works=works, refs=refs, prefix=prefix, arguments=arguments, root=root,
+                                 module=terminal_prefix))
+        finally:
+            sub.close()
+            journal.close_checkpoint_storage(run.fence, cut_key=key, bounds=bounds)
+
+
+def test_retired_complete_blocks_and_the_partial_last_block_form_one_cut_output(tmp_path):
+    from demiflow.execution.outputs import drained_validation
+    from demiflow.execution.outputs.drained import read_output
+    from test_output_combine_v4 import rows as stored_rows
+
+    def body(scene):
+        sub, prefix = scene.sub, scene.prefix()
+        assert prefix['schema'] == scene.module.PREFIX_SCHEMA_V2 and len(prefix['member_proofs']) == 3
+        output = sub.prepare_drained_output(**scene.arguments, terminal_prefix=prefix)
+        # One output of the cut: both retired complete blocks and only the accepted part of the last.
+        assert output.row_count == 5 and output.terminal_prefix == prefix
+        value = read_output(output, store=scene.checkpoint, bounds=scene.bounds, sink_id='sink')
+        assert stored_rows(value, scene.store, scene.bounds) == [0, 1, 2, 3, 4]
+        # The same request returns the same output; nothing is produced twice.
+        assert sub.prepare_drained_output(**scene.arguments, terminal_prefix=prefix) is output
+        # Cold verification re-reads every member's real current-format root.
+        facts = list(zip(scene.works, scene.refs))
+        verified = drained_validation.verify(output, facts, confirmed_work={}, store=scene.checkpoint,
+            bounds=scene.bounds, action_id='action-1', terminal_prefix=prefix)
+        assert verified == frozenset(work.work_id for work in scene.works)
+        # A member root that is not the authenticated one is refused.
+        with pytest.raises(DataflowError) as error:
+            drained_validation.verify(output, [facts[0], (facts[1][0], facts[0][1]), facts[2]], confirmed_work={},
+                store=scene.checkpoint, bounds=scene.bounds, action_id='action-1', terminal_prefix=prefix)
+        assert error.value.code == 'FENCED'
+        sub.acknowledge_drained_output(output)
+        # Only the consumed part was retired; the unread row of the last block is still held.
+        assert sub.output_custody(scene.works[0].work_id) is None
+        kept = sub.output_custody(scene.works[2].work_id)
+        assert (kept['consumed_range'], kept['total_rows'], kept['held']) == ((1, 1), 2, 'reader')
+    _member_scene(tmp_path, body)
+
+
+def test_member_proofs_must_be_the_material_this_terminal_actually_accepted(tmp_path):
+    from demiflow.execution.outputs.drained import _check_terminal_members
+
+    def body(scene):
+        sub = scene.sub
+        # Two members whose roots were exchanged: each proof is self-consistent, but neither root
+        # is the manifest this terminal accepted for that work.
+        with pytest.raises(DataflowError) as error:
+            sub.prepare_drained_output(**scene.arguments, terminal_prefix=scene.prefix(order=(1, 0, 2)))
+        assert error.value.code == 'FENCED'
+        # More than was actually consumed of the last block.
+        with pytest.raises(DataflowError) as error:
+            sub.prepare_drained_output(**scene.arguments,
+                terminal_prefix=scene.prefix(kinds=('retired', 'retired', 'retired'), extents=((0, 2), (0, 2), (0, 2))))
+        assert error.value.code == 'FENCED'
+        assert not sub._prepared_outputs
+        # A retired member must be completely consumed and taken over, never the output still read.
+        good = scene.prefix()
+        entries = {entry['work_id']: entry for entry in (*sub._accepted_outputs, sub._publication)}
+        chosen = [(entries[work.work_id], 0, entries[work.work_id]['consumed']) for work in scene.works]
+        _check_terminal_members(good, chosen, current=sub._publication, store=scene.store, bounds=scene.bounds)
+        for wrong in ([(chosen[0][0], 0, 1), *chosen[1:]],
+                      [(dict(chosen[0][0], eof=False), 0, 2), *chosen[1:]]):
+            with pytest.raises(DataflowError) as error:
+                _check_terminal_members(good, wrong, current=sub._publication, store=scene.store, bounds=scene.bounds)
+            assert error.value.code == 'FENCED'
+        with pytest.raises(DataflowError) as error:
+            _check_terminal_members(good, chosen, current=chosen[0][0], store=scene.store, bounds=scene.bounds)
+        assert error.value.code == 'FENCED'
+        # The failed attempts left the real consumption untouched: the true proof still prepares.
+        assert sub.prepare_drained_output(**scene.arguments, terminal_prefix=good).row_count == 5
+    _member_scene(tmp_path, body)
+
+
+def test_a_member_without_output_rows_keeps_its_progress_in_the_cut(tmp_path):
+    from demiflow.execution.outputs.drained import read_output
+    from test_output_combine_v4 import rows as stored_rows
+
+    def body(scene):
+        sub = scene.sub
+        prefix = scene.prefix(extents=((0, 2), (0, 0), (0, 1)))
+        output = sub.prepare_drained_output(**scene.arguments, terminal_prefix=prefix)
+        value = read_output(output, store=scene.checkpoint, bounds=scene.bounds, sink_id='sink')
+        assert output.row_count == 3 and stored_rows(value, scene.store, scene.bounds) == [0, 1, 4]
+        # The retired work without rows is still a covered member of this one output.
+        empty = scene.works[1].work_id
+        assert [item[0] for item in sub.output_custody(empty)['prepared']] == [scene.root['cut_id']]
+        sub.acknowledge_drained_output(output)
+        assert sub.output_custody(empty) is None
+        assert sub.output_custody(scene.works[2].work_id)['consumed_range'] == (1, 1)
+    _member_scene(tmp_path, body, contents=((0, 1), (), (4, 5)))
+
+
 # -- M09-WHOLE-NATIVE-SOURCE-BATCH-3 (second ruling: source identity leaf) ------------------------
 # Contract: CONTRACT-DECISIONS-FOLLOWUP-20261204 #native-source. Module 16 owns the codec of
 # ``demiflow.source.rows.v1``. With 16's module present these run against it; where this tree
