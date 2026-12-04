@@ -61,6 +61,7 @@ _PREPARATION_EMPTY_TABLES = frozenset({
     'runtime_dataflow_gc_protocol', 'runtime_dataflow_gc', 'runtime_dataflow_settlements',
     'runtime_artifacts', 'runtime_object_roots', 'runtime_sources', 'runtime_commits',
     'runtime_receipts', 'runtime_budgets', 'runtime_reservations', 'artifact_owner',
+    'runtime_worker_bindings',
     'runtime_artifact_closures', 'runtime_artifact_closure_members', 'runtime_artifact_scopes',
     'runtime_artifact_scope_producers', 'runtime_artifact_scope_members',
     'runtime_artifact_scope_roots', 'forge_action_reservations', 'control_events',
@@ -1873,6 +1874,60 @@ def gc_recovery_roots(journal, *, max_document_bytes):
             if len(json.dumps(values).encode()) > max_document_bytes:
                 raise UnprovenGC('Recovery root projection exceeds the original control bound')
         yield from values
+
+
+def native_recovery_commit_scope(journal, fence, scope_id, *, bounds):
+    """Read one original declaration without selecting an unbounded SQL value.
+
+    Both native actions and their child commit scopes are supported. The child
+    must retain its actual parent, and a duplicated action/scope identity is
+    corrupt. Consumers still authenticate the original commit and its material
+    through modules 12/13/14; the declaration alone is not adoption evidence.
+    """
+    from demiflow.execution.contracts.dataflow import Bounds
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.contracts.record_codec import admit_workspace
+    if type(bounds) is not Bounds:
+        raise DataflowError('INVALID_CONTRACT', 'Recovery declaration requires original bounds')
+    identifier(scope_id)
+    with journal._execution_read(fence) as db:
+        original = db.execute('SELECT length(CAST(declaration AS BLOB)),typeof(declaration) '
+                              'FROM runtime_actions WHERE action_id=?', (scope_id,)).fetchone()
+        child = None
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone():
+            child = db.execute('SELECT length(CAST(parent_action_id AS BLOB)),typeof(parent_action_id),'
+                               'length(CAST(declaration AS BLOB)),typeof(declaration) '
+                               'FROM runtime_commit_scopes WHERE scope_id=?', (scope_id,)).fetchone()
+        if original is not None and child is not None:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Original action and child scope identities overlap')
+        if original is None and child is None:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Original commit scope declaration is unavailable')
+        size, storage_type = original if child is None else child[2:]
+        if (storage_type != 'text' or type(size) is not int or size <= 0
+                or child is not None and (child[1] != 'text' or not 1 <= child[0] <= 128)):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Original commit scope declaration is malformed')
+        run_limit = db.execute("SELECT json_extract(document,'$.limits.max_control_bytes') "
+                               'FROM runtime_identity').fetchone()[0]
+        maximum = min(run_limit, bounds.max_control_bytes, bounds.max_state_bytes)
+        if size > min(65536, maximum) or size + 1024 > maximum:
+            raise DataflowError('BUDGET_EXCEEDED', 'Original commit scope declaration exceeds its metadata bound')
+        admit_workspace(4096 + size * 8, bounds, resident_bytes=bounds.max_resident_bytes // 16)
+        if child is None:
+            parent = None
+            raw = db.execute('SELECT declaration FROM runtime_actions WHERE action_id=?', (scope_id,)).fetchone()[0]
+        else:
+            parent, raw = db.execute('SELECT parent_action_id,declaration FROM runtime_commit_scopes '
+                                     'WHERE scope_id=?', (scope_id,)).fetchone()
+            identifier(parent)
+            if parent == scope_id or not db.execute('SELECT 1 FROM runtime_actions WHERE action_id=?', (parent,)).fetchone():
+                raise DataflowError('CORRUPT_ARTIFACT', 'Original child scope lost its unique native parent')
+        try:
+            declaration = json.loads(raw)
+        except (ValueError, TypeError) as exc:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Original scope declaration is not valid JSON') from exc
+        if type(declaration) is not dict:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Original scope declaration is not an object')
+        return dict(scope_id=scope_id, parent_action_id=parent, declaration=declaration)
 
 
 def native_recovery_ids(journal, fence, *, bounds, parent_action_id=None):

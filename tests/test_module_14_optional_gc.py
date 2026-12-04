@@ -1,4 +1,4 @@
-"""Only a collection that never starts can be an optional deferral."""
+"""The storage collector returns facts; 01 owns request/deferral lifecycle."""
 from types import SimpleNamespace
 import time
 
@@ -6,32 +6,24 @@ from demiflow.execution.storage import gc
 from test_runtime_v3_x import make_bounds
 
 
-def original_run(*, remaining):
-    return SimpleNamespace(_published_gc_pending=make_bounds(timeout_ms=5000),
-        deadline=time.time() + remaining, started=time.monotonic(), limits={'timeout_s': 60},
-        journal=object(), fence='original')
+def test_original_expired_deadline_precedes_collection_and_is_not_renewed(monkeypatch):
+    entered=[]
+    monkeypatch.setattr(gc,'_collect',lambda *a,**k:entered.append(k))
+    result=gc.finish_run_gc(object(),'original',bounds=make_bounds(timeout_ms=5000),
+                            deadline=time.monotonic()-1)
+    assert result['removed']==result['bytes']==0 and result['blocked']
+    assert not entered and result.get('deferred') is not True
 
 
-def test_only_original_time_rejection_before_collection_is_deferred(monkeypatch):
-    entered = []
-    def collect(*args, **kwargs):
-        entered.append(True)
-        return {'removed': 0, 'bytes': 0, 'blocked': 'actual started cleanup is unknown'}
-    monkeypatch.setattr(gc, '_collect', collect)
-    near = original_run(remaining=.1)
-    gc.finish_run_gc(near)
-    assert near._published_gc_result['deferred'] is True
-    assert near._published_gc_result['bytes'] == 0 and not entered
-    started = original_run(remaining=30)
-    gc.finish_run_gc(started)
-    assert entered == [True]
-    assert started._published_gc_result['blocked'] == 'actual started cleanup is unknown'
-    assert started._published_gc_result.get('deferred') is not True
-
-
-def test_unknown_owner_precedes_optional_time_deferral():
-    run = original_run(remaining=.1)
-    run._published_gc_guard_failed = True
-    gc.finish_run_gc(run)
-    assert run._published_gc_result['blocked'] == 'Original owner exit remains unconfirmed'
-    assert run._published_gc_result.get('deferred') is not True
+def test_started_collection_failure_remains_blocked_and_run_state_is_not_touched(monkeypatch):
+    deadline=time.monotonic()+5
+    def collect(*a,**kw):
+        assert kw['deadline']==deadline
+        return {'removed':0,'bytes':0,'blocked':'actual started cleanup is unknown'}
+    monkeypatch.setattr(gc,'_collect',collect)
+    result=gc.finish_run_gc(object(),'original',bounds=make_bounds(timeout_ms=5000),deadline=deadline)
+    assert result['blocked']=='actual started cleanup is unknown'
+    assert result.get('deferred') is not True
+    requests=[];run=SimpleNamespace(request_material_gc=lambda b:requests.append(b))
+    original=make_bounds();gc.defer_run_gc(run,original)
+    assert requests==[original] and set(vars(run))=={'request_material_gc'}

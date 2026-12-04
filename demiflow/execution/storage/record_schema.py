@@ -19,6 +19,17 @@ class RecordSchemas:
         self._output = (None, None)
         self._lock = threading.RLock()
 
+    @property
+    def output_schema(self):
+        """Borrow the current immutable output schema under its original lock."""
+        with self._lock:
+            return self._output[0]
+
+    def clear_cache(self):
+        """Drop this owner's local schema caches; no artifact or root is deleted."""
+        with self._lock:
+            self._input = self._output = (None, None)
+
     def put(self, schema):
         if schema is None:
             return None
@@ -27,7 +38,10 @@ class RecordSchemas:
             if previous is not None and schema.equals(previous, check_metadata=True):
                 return ref
             raw = encode_schema(schema, bounds=self.bounds)
-            ref = self.store.put(iter((raw,)), max_bytes=self.maximum, media_type=SCHEMA_MEDIA_TYPE)
+            import hashlib
+            from .segments import _publication_operation
+            ref = self.store.put(iter((raw,)), max_bytes=self.maximum, media_type=SCHEMA_MEDIA_TYPE,
+                **_publication_operation(self.store, hashlib.sha256(raw).hexdigest(), SCHEMA_MEDIA_TYPE))
             self._output = (schema, ref)
             return ref
 

@@ -30,6 +30,7 @@ def prepared_domain(tmp_path):
             with run.action(original) as action:
                 policy, bounds = resolve_runtime_policy({}, run.limits, provider='local')
                 services = make_driver_services(action, policy=policy, bounds=bounds,
+                    deployment=run.worker_host.control,
                     exchange_shared_min_bytes=1, deadline=time.monotonic() + 10)
                 try:
                     assert services.hosts[0].online_reclamation_domains == (services.store.store_id,)

@@ -21,11 +21,11 @@ def optional_index(journal, fence, store, *, capacity, write, memory=None):
     from .objects import _no_symlink
     from .private_journals import inspect_private_journal
     path = journal.directory / INDEX_NAME
+    journal.check_execution_owner(fence)
     _no_symlink(path)
     if not write and not path.exists():
-        with journal._execution_read(fence):
-            pass
         yield None
+        journal.check_execution_owner(fence)
         return
     if memory is not None:
         # One 64 KiB SQLite cache, bounded page/cursor/connection shells and the
@@ -34,20 +34,18 @@ def optional_index(journal, fence, store, *, capacity, write, memory=None):
     if write:
         capacity = journal.bind_optional_material_index(fence, capacity)
     else:
-        with journal._execution_read(fence) as original:
-            row = original.execute('SELECT bytes FROM runtime_artifacts WHERE path=? AND protected=1',
-                                   (INDEX_NAME,)).fetchone()
-            if row is None:
-                raise DataflowError('FENCED', 'Optional material index has no original file owner')
-            capacity = row[0]
+        capacity = journal.optional_material_index_capacity(fence)
+        if capacity is None:
+            raise DataflowError('FENCED', 'Optional material index has no original file owner')
     lease = store.native_owner_lease()
     try:
         # Main fd, SQLite connection, rollback descriptor and metadata probe.
         # The native root lease already reserves its own additional descriptor.
         with store.file_slots(4):
-            path.parent.mkdir(parents=True, exist_ok=True)
+            if write:
+                path.parent.mkdir(parents=True, exist_ok=True)
             descriptor = os.open(path, (os.O_RDWR | os.O_CREAT if write else os.O_RDONLY)
-                                 | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                                 | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
             try:
                 fcntl.flock(descriptor, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
                 held = os.fstat(descriptor)
@@ -69,13 +67,11 @@ def optional_index(journal, fence, store, *, capacity, write, memory=None):
                     visible = path.lstat()
                     if (visible.st_dev, visible.st_ino) != (held.st_dev, held.st_ino):
                         raise DataflowError('FENCED', 'Optional material index inode changed')
-                    with journal._execution_read(fence):
-                        pass
+                    journal.check_execution_owner(fence)
                     yield db
                     # No necessary SQL transaction or publication EX is held
                     # during optional disk work. It cannot delay the real ACK.
-                    with journal._execution_read(fence):
-                        pass
+                    journal.check_execution_owner(fence)
                     if write:
                         db.commit()
                 finally:

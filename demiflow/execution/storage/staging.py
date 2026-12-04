@@ -680,6 +680,14 @@ class ChunkArtifactPort:
         self._original, self._scope = original, allocation_scope_id
         self._proposal = checked.scope_proposal
 
+    def staging_status(self, operation_id, *, bounds, kernel_scope=None):
+        """Forward the same original work's read-only staging observation."""
+        return self._original.staging_status(operation_id, bounds=bounds, kernel_scope=kernel_scope)
+
+    def kernel_spill_usage(self, *, kernel_scope, bounds, deadline):
+        """Keep original kernel attribution across chunk/capture storage views."""
+        return self._original.kernel_spill_usage(kernel_scope=kernel_scope, bounds=bounds, deadline=deadline)
+
     def artifact(self, command):
         """Forward the same operation with an immutable, authenticated purpose."""
         from dataclasses import replace, asdict
@@ -705,6 +713,14 @@ class CheckpointArtifactPort:
         self._scope = allocation_scope_id
         self._cut = checkpoint_id
         self._capture = checkpoint_capture_id
+
+    def staging_status(self, operation_id, *, bounds, kernel_scope=None):
+        """Forward the same original work's read-only staging observation."""
+        return self._original.staging_status(operation_id, bounds=bounds, kernel_scope=kernel_scope)
+
+    def kernel_spill_usage(self, *, kernel_scope, bounds, deadline):
+        """Keep original kernel attribution across chunk/capture storage views."""
+        return self._original.kernel_spill_usage(kernel_scope=kernel_scope, bounds=bounds, deadline=deadline)
 
     def artifact(self, command):
         """Forward through the original work port; 15 authenticates every write."""
@@ -770,7 +786,8 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
                 inode, command.size_bytes, ceiling=bounds.max_spill_bytes, binding=binding, checkpoint=checkpoint,
                 driver_action_id=action.action_id if binding is None else None,
                 allocation_scope_id=command.allocation_scope_id if scoped else None,
-                scope_proposal=command.scope_proposal, physical_proof=proof)
+                scope_proposal=command.scope_proposal, physical_proof=proof,
+                kernel_scope=command.kernel_scope)
         return ArtifactReply(command.operation_id, None, charged)
     original_scope = command.allocation_scope_id if command.checkpoint_id is None else None
     if command.kind == 'prepare_staging':
@@ -778,14 +795,14 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
         if command.ref is None or command.size_bytes != command.ref.size_bytes:
             raise DataflowError('INVALID_CONTRACT', 'Prepare requires its exact publication ref')
         journal.prepare_dataflow_staging(fence, command.owner, command.ref, binding=binding, checkpoint=checkpoint,
-                                         allocation_scope_id=original_scope)
+                                         allocation_scope_id=original_scope, kernel_scope=command.kernel_scope)
         return ArtifactReply(command.operation_id, None, command.size_bytes)
     if command.kind == 'grow_staging':
         if command.ref is not None or command.size_bytes <= 0:
             raise DataflowError('INVALID_CONTRACT', 'Growth requires a positive staging size without a ref')
         charged = journal.grow_dataflow_staging(fence, command.owner, command.size_bytes,
             ceiling=bounds.max_spill_bytes, binding=binding, checkpoint=checkpoint,
-            driver_action_id=action.action_id if binding is None else None, allocation_scope_id=original_scope)
+            driver_action_id=action.action_id if binding is None else None, allocation_scope_id=original_scope, kernel_scope=command.kernel_scope)
         return ArtifactReply(operation_id=command.operation_id, present=None, charged_bytes=charged)
     if command.kind in {'settle_staging', 'release_staging'}:
         ref = command.ref
@@ -828,7 +845,7 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
             finally:
                 store.close()
         charged = journal.settle_dataflow_staging(fence, command.owner, ref, binding=binding, checkpoint=checkpoint,
-                                        allocation_scope_id=original_scope)
+                                        allocation_scope_id=original_scope, kernel_scope=command.kernel_scope)
         return ArtifactReply(operation_id=command.operation_id, present=ref is not None, charged_bytes=charged)
     if command.kind == "reserve_staging":
         if binding is not None:
@@ -904,15 +921,26 @@ class DriverArtifactPort:
         return apply_artifact_command(self._action, command, bounds=self._bounds,
                                       checkpoint_cut_key=getattr(self, '_checkpoint_cut_key', None))
 
+    def staging_status(self, operation_id, *, bounds, kernel_scope=None):
+        """Read the original registered inode/publication, without reopening it."""
+        from ..contracts.record_codec import admit_workspace
+        identifier(operation_id)
+        admit_workspace(32768, bounds)
+        return self._action.context.journal.dataflow_staging_owner(self._action.context.fence, operation_id,
+            bounds=bounds, kernel_scope=kernel_scope)
+
+    def kernel_spill_usage(self, *, kernel_scope, bounds, deadline):
+        """Project the original ledger without granting worker or capture authority."""
+        return self._action.context.journal.kernel_spill_usage(self._action.context.fence,
+            kernel_scope=kernel_scope, bounds=bounds, deadline=deadline)
+
     def for_checkpoint(self, cut_key):
         """Fix a trusted driver publication to its original action's existing P."""
         from copy import copy
         identifier(cut_key)
-        with self._action.context.journal.execution_guard(self._action.context.fence) as db:
-            root, _ = self._action.context.journal._checkpoint_root(db, self._action.context.fence,
-                                                                  cut_key, self._bounds, open_only=True)
-            if root['action_id'] != self._action.action_id:
-                raise DataflowError('FENCED', 'Driver publication belongs to another action')
+        self._action.context.journal.validate_checkpoint_publication(
+            self._action.context.fence, action_id=self._action.action_id,
+            cut_key=cut_key, bounds=self._bounds)
         view = copy(self)
         view._checkpoint_cut_key = cut_key
         return view

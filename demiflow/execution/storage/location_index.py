@@ -239,9 +239,11 @@ class IndexedLocations:
                 finally: os.close(directory_fd)
             finally: temporary.unlink(missing_ok=True)
 
-    def get(self,key):
-        from demiflow.execution.executors.plan_capture import current_capture
-        if current_capture() is not None:
+    def get(self, key, *, allow_index_build=False):
+        """Resolve read-only by default; only this call may opt into index writes."""
+        if type(allow_index_build) is not bool:
+            raise ValueError('Location index build permission must be explicit boolean')
+        if not allow_index_build:
             return self.get_readonly(key)
         if type(key) is not str or len(key)>MAX_TOKEN: raise ValueError('Location lookup key exceeds token budget')
         self._check_source()
@@ -268,6 +270,21 @@ class IndexedLocations:
         if type(key) is not str or len(key)>MAX_TOKEN:
             raise ValueError('Location lookup key exceeds token budget')
         self._check_source()
+        # An immutable derivative has already consumed the entire original
+        # manifest. Open it once read-only; do not create its directory or lock.
+        if self.path.is_file():
+            try:
+                with closing(sqlite3.connect(self.path.as_uri()+'?mode=ro&immutable=1', uri=True)) as db:
+                    db.execute('PRAGMA cache_size=-64')
+                    if db.execute('SELECT identity FROM source').fetchone() == (self.key,):
+                        row = db.execute('SELECT value FROM locations WHERE key=?', (key,)).fetchone()
+                        value = None if row is None else json.loads(row[0])
+                        self._check_source()
+                        if self.field == 'tables' and value is not None and not isinstance(value, str):
+                            raise ValueError('Invalid relocated table target')
+                        return value
+            except sqlite3.DatabaseError:
+                pass  # A missing/corrupt derivative grants no rebuild permission.
         fd = os.open(self.filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         value, count, started = None, 0, time.monotonic()
         with os.fdopen(fd, 'r', encoding='utf-8') as stream:

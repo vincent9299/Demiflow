@@ -56,14 +56,24 @@ class ArtifactManifest:
 
 
 def _read(path, maximum, *, size=None, digest=None):
+    from .reading import _held_carrier
+    from ..contracts.errors import PlanContractError
     path = Path(path)
-    if any(p.is_symlink() for p in (path, *path.parents)):
-        raise RecoveryContractError('Artifact manifest contains a symlink')
-    actual = path.stat().st_size
-    if actual > maximum or size is not None and actual != size:
-        raise RecoveryContractError('Artifact manifest size differs')
-    with path.open('rb') as source:
-        raw = source.read(maximum + 1)
+    raw = bytearray()
+    try:
+        with _held_carrier(path.parent, path.name, lambda: None) as (fd, before):
+            import os
+            actual = before.st_size
+            if actual > maximum or size is not None and actual != size:
+                raise RecoveryContractError('Artifact manifest size differs')
+            while len(raw) <= actual:
+                chunk = os.read(fd, min(65536, actual + 1 - len(raw)))
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                del chunk
+    except PlanContractError as exc:
+        raise RecoveryContractError('Artifact manifest is unsafe or changed') from exc
     if len(raw) != actual or digest is not None and hashlib.sha256(raw).hexdigest() != digest:
         raise RecoveryContractError('Artifact manifest checksum differs')
     return raw
@@ -73,7 +83,7 @@ def manifest_pages(directory, reference, *, maximum=65536):
     if type(reference) is not dict or set(reference) != {'format', 'path', 'bytes', 'sha256'} or reference['format'] != FORMAT:
         raise RecoveryContractError('Invalid artifact manifest reference')
     relative = Path(reference['path'])
-    if relative.is_absolute() or '..' in relative.parts or relative.parts[0] != 'materializations':
+    if relative.is_absolute() or '..' in relative.parts or not relative.parts or relative.parts[0] != 'materializations':
         raise RecoveryContractError('Artifact manifest escapes its run')
     index = Path(directory) / relative
     value = json.loads(_read(index, 4096, size=reference['bytes'], digest=reference['sha256']))
