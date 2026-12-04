@@ -1,5 +1,4 @@
 """Consumption notifications follow successful delivery and explicit close."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -8,7 +7,7 @@ import pytest
 import demiflow
 from demiflow import data
 from demiflow.execution.pipeline import checked
-from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution.pipeline.run_context import RunContext, ExecutionConfig
 
 
 @pytest.mark.parametrize('kind,early,expected', [
@@ -32,7 +31,7 @@ def test_real_delivery_marks_checked_action_complete(tmp_path, monkeypatch, kind
         return consumed(action, rows=rows)
     monkeypatch.setattr(checked, 'action', require_complete)
     monkeypatch.setattr(checked._Consumption, 'consumed', record)
-    with RunContext.start(tmp_path/'run') as run, _local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path/'run', execution=ExecutionConfig(worker_mode='thread')) as run:
         source = data.range(7)
         if kind == 'take':
             assert source.take(2) == [{'id': 0}, {'id': 1}]
@@ -48,34 +47,59 @@ def test_real_delivery_marks_checked_action_complete(tmp_path, monkeypatch, kind
     assert len(actions) == 1 and notifications == [expected]
 
 
-def test_failed_delivery_retains_primary_error_and_never_marks_complete():
-    from demiflow.execution.executors.dataset_runtime import _checked_delivery
+def public_faulting_delivery(monkeypatch, delivery):
+    """Keep the public Dataset/context/observer path; fault only its delivery."""
+    from demiflow.execution.executors import dataflow_api
+    action = checked._Consumption(None, 'action', None, None)
+    @contextmanager
+    def consume(kind, source, plan, **kwargs):
+        action.source, action.plan = source, plan
+        yield action
+    monkeypatch.setattr(checked, 'action', consume)
+    monkeypatch.setattr(dataflow_api, 'make_action_request', lambda *args, **kwargs: object())
+    monkeypatch.setattr(dataflow_api, 'run_dataset_action', lambda request: delivery)
+    return data.range(1).iter_rows(), action
 
+
+def test_failed_delivery_retains_primary_error_and_never_marks_complete(monkeypatch):
     class Broken:
+        closing_fails = True
         def __iter__(self):
             return self
         def __next__(self):
             raise ValueError('primary delivery')
         def close(self):
-            raise RuntimeError('secondary close')
-    action = checked._Consumption(None, 'action', None, None)
-    with pytest.raises(ValueError, match='primary delivery') as error:
-        list(_checked_delivery(Broken(), action, batches=False))
+            if self.closing_fails:
+                raise RuntimeError('secondary close')
+    original = Broken()
+    values, action = public_faulting_delivery(monkeypatch, original)
+    try:
+        with pytest.raises(ValueError, match='primary delivery') as error:
+            list(values)
+        assert not action.completed
+        assert any('secondary close' in note for note in error.value.__notes__)
+    finally:
+        original.closing_fails = False
+        values.close()
     assert not action.completed
-    assert any('secondary close' in note for note in error.value.__notes__)
 
 
-def test_close_failure_is_not_successful_consumption():
-    from demiflow.execution.executors.dataset_runtime import _checked_delivery
-
+def test_close_failure_is_not_successful_consumption(monkeypatch):
     class BrokenClose:
+        closing_fails = True
         def __iter__(self):
             return iter([{'id': 0}])
         def close(self):
-            raise RuntimeError('close did not finish')
-    action = checked._Consumption(None, 'action', None, None)
-    values = _checked_delivery(BrokenClose(), action, batches=False)
+            if self.closing_fails:
+                raise RuntimeError('close did not finish')
+    original = BrokenClose()
+    values, action = public_faulting_delivery(monkeypatch, original)
     next(values)
-    with pytest.raises(RuntimeError, match='close did not finish'):
+    try:
+        with pytest.raises(RuntimeError, match='close did not finish'):
+            values.close()
+        assert not action.completed
+    finally:
+        original.closing_fails = False
         values.close()
-    assert not action.completed
+    assert action.completed

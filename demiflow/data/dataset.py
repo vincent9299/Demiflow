@@ -293,7 +293,11 @@ class Dataset:
         return Dataset(source, LogicalPlan(), self._executor, owners)
 
 
-    @_flow_api("map", datasets=("self",), callable="fn")
+    @_flow_api("map", datasets=("self",), callable_ports=(
+        {'name': 'fn', 'role': 'transform', 'optional': False},
+        {'name': 'cache', 'path': ('cache', 'when'), 'role': 'predicate', 'optional': True},
+        {'name': 'cache', 'path': ('cache', 'cache_when'), 'role': 'predicate', 'optional': True},
+    ))
     def map(
         self,
         fn: Callable[..., Any] | ModelSelection,

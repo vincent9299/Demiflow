@@ -1,5 +1,4 @@
 """Model selections remain original training value edges behind map APIs."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 
 import pyarrow as pa
@@ -8,7 +7,7 @@ import pytest
 from demiflow import data
 from demiflow.data.training import PredictorSpec, TrainingRecipe
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution.pipeline.run_context import RunContext, ExecutionConfig
 from demiflow.execution.pipeline.training_deployment import TrainingDeployment
 from test_training_domain import Provider, setup_request
 from training_action_programs import trainer, managed_trainer
@@ -61,8 +60,8 @@ def dataset_pair(tmp_path):
 def test_real_model_map_uses_single_original_manifest_and_checked_row_correspondence(tmp_path, worker_mode):
     _, binding = setup_request(tmp_path)
     provider = Provider()
-    with RunContext.start(tmp_path / 'run', training=TrainingDeployment('project', binding, provider)), \
-            _local_execution(worker_mode=worker_mode, workers=1):
+    with RunContext.start(tmp_path / 'run', training=TrainingDeployment('project', binding, provider),
+            execution=ExecutionConfig(worker_mode=worker_mode, workers=1)):
         train, holdout = dataset_pair(tmp_path)
         model = train.fit(recipe=recipe(cardinality='one_to_one', batch_size=2)).select(steps=[1])
         result = holdout.map(model, fn_kwargs={'factor': 2}, queue_depth=1, execution='inline', callable_scope='stage').take_all(max_rows=3, max_bytes=65536)
@@ -121,8 +120,7 @@ def test_model_declaration_rejects_unknown_correspondence_and_ordinary_binding_b
     with pytest.raises(ValueError, match='one selected step'):
         train.map(proved)
     single = train.fit(recipe=recipe(cardinality='one_to_one')).select(steps=[1])
-    for args in ({'fn_args': ()}, {'output': 'value'}, {'fn_constructor_kwargs': {}},
-                 {'cache': {'cache_dir': tmp_path / 'cache', 'version': '1'}}):
+    for args in ({'fn_args': ()}, {'output': 'value'}, {'fn_constructor_kwargs': {}}):
         with pytest.raises(ValueError, match='ModelSelection'):
             train.map(single, **args)
     with pytest.raises(TypeError, match='must map'):
@@ -132,6 +130,11 @@ def test_model_declaration_rejects_unknown_correspondence_and_ordinary_binding_b
     for invalid in (True, 0, 1.5):
         with pytest.raises(DataflowError, match='Execution control'):
             train.map(single, concurrency=invalid)
+    cached = train.map(single, cache={'cache_dir': tmp_path / 'cache', 'version': '1'})
+    operation, = cached._plan.operations
+    assert operation.fit is single.declaration and operation.steps == single.steps
+    assert operation.cache['version'] == '1'
+    assert operation.cache['cache_dir'] == str(tmp_path / 'cache')
     assert not (tmp_path / 'cache').exists()
 
 

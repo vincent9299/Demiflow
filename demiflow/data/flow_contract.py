@@ -48,13 +48,44 @@ def handler_identity(function):
             "arguments": [], "keywords": {}}
 
 
+def _validated_callable_ports(ports):
+    """Copy bounded explicit leaf paths; absence retains the original shape."""
+    if type(ports) not in (list, tuple) or len(ports) > 16:
+        raise ValueError('Invalid native callable ports')
+    result, paths = [], []
+    for port in ports:
+        if (type(port) is not dict or set(port) not in (
+                {'name', 'role', 'optional'}, {'name', 'role', 'optional', 'path'})
+                or type(port['name']) is not str or not port['name']
+                or type(port['role']) is not str
+                or port['role'] not in {'transform', 'predicate'}
+                or type(port['optional']) is not bool):
+            raise ValueError('Invalid native callable ports')
+        path = port.get('path', (port['name'],))
+        # JSON catalogues encode tuples as arrays. Both representations must
+        # validate to the same immutable path before a host compares metadata.
+        if (type(path) not in (tuple, list) or not 1 <= len(path) <= 16
+                or any(type(part) is not str or not part for part in path)
+                or path[0] != port['name']):
+            raise ValueError('Invalid native callable port path')
+        path = tuple(path)
+        if any(path[:len(old)] == old or old[:len(path)] == path for old in paths):
+            raise ValueError('Duplicate or overlapping native callable port paths')
+        paths.append(path)
+        result.append({**port, **({'path': path} if 'path' in port else {})})
+    if sum(port['role'] == 'transform' for port in result) > 1:
+        raise ValueError('Duplicate or ambiguous native callable ports')
+    return result
+
+
 def flow_api(kind, *, datasets=(), callable=None, effects=(), execution="lazy",
              contract_id=None, role=None, normalize=None, resource_references=None,
              analyze=None, callable_ports=(), version=1):
     if callable is not None and callable_ports:
         raise ValueError('Declare callable ports once')
-    ports = ([{'name': callable, 'role': 'transform', 'optional': False}]
-             if callable is not None else [dict(p) for p in callable_ports])
+    ports = _validated_callable_ports(
+        [{'name': callable, 'role': 'transform', 'optional': False}]
+        if callable is not None else callable_ports)
     handlers = {
         "normalize": normalize or partial(normalize_arguments, kind, execution),
         "resource_references": resource_references or no_resources,
@@ -111,11 +142,9 @@ def validate_semantics(value, parameters, *, historical=False):
         raise ValueError("Invalid native flow ports/effects")
     names = {p["name"] for p in parameters}
     ports = ([{'name': value['callable'], 'role': 'transform', 'optional': False}] if value.get('callable') else []) if legacy else value['callable_ports']
-    if (type(ports) is not list or len(ports) > 16 or any(type(p) is not dict or set(p) != {'name', 'role', 'optional'}
-            or type(p['name']) is not str or p['role'] not in {'transform', 'predicate'} or type(p['optional']) is not bool for p in ports)):
+    if type(ports) is not list:
         raise ValueError('Invalid native callable ports')
-    if len({p['name'] for p in ports}) != len(ports) or sum(p['role'] == 'transform' for p in ports) > 1:
-        raise ValueError('Duplicate or ambiguous native callable ports')
+    ports = _validated_callable_ports(ports)
     if set(value["datasets"]) - names or {p['name'] for p in ports} - names:
         raise ValueError("Native flow declaration references absent parameters")
     if value["execution"] not in {"lazy", "stream", "action", "bridge"}:
@@ -158,7 +187,9 @@ def validate_semantics(value, parameters, *, historical=False):
             raise ValueError("Native execution mode conflicts with its semantics")
     if len(json.dumps(value)) > 16384:
         raise ValueError("Native flow declaration exceeds budget")
-    return copy.deepcopy(value)
+    result = copy.deepcopy(value)
+    result['callable_ports'] = ports
+    return result
 
 
 def no_resources(arguments):
