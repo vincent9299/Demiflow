@@ -3814,6 +3814,15 @@ class HostEndpoint(Protocol):
         """
         ...
 
+    def input_dispatch_ready(self, command: Mapping[str, Json]) -> bool:
+        """Read the original material-capture installation gate without IO.
+
+        False leaves the same unsent delivery registered in 11 until 03
+        retries after its actual capture receipt. True grants no work, credit
+        or new capture; send_business still enforces all original boundaries.
+        """
+        ...
+
     def deliver_reply(self, reply: ControlReply) -> None: ...
     def prepare(self, assignment: WorkerAssignment, *, deadline_ms: int,
                 recovery_image: RecoveryImage | None = None) -> None:

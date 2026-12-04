@@ -1,5 +1,5 @@
 """Public data values survive real workers, materialized replay, and bounded codecs."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from decimal import Decimal
 import json
@@ -74,7 +74,7 @@ def test_public_scalar_materialization_and_committed_replay(tmp_path, source):
     class Interrupted(Exception):
         pass
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run') as run, _local_execution():
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(worker_mode='process')) as run:
             reference = run.ref
             materialized = dataset().materialize()
             try:
@@ -84,7 +84,7 @@ def test_public_scalar_materialization_and_committed_replay(tmp_path, source):
             commits = run.journal.execution_commits('action-1')
             assert commits and commits[-1]['status'] == 'acked'
             raise Interrupted()
-    with RunContext.resume(reference) as run, _local_execution():
+    with RunContext.resume(reference) as run:
         materialized = dataset().materialize()
         try:
             restored = materialized.take_all(max_rows=1_000_000, max_bytes=1024**3)

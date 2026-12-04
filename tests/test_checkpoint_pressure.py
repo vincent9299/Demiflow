@@ -34,14 +34,19 @@ def test_pressure_cannot_claim_a_cut_bytes_or_open_unbounded_shape(changes):
         pressure(**changes)
 
 
-def test_driver_deduplicates_original_pressure_and_rejects_foreign_work():
+def test_driver_deduplicates_original_pressure_and_rejects_foreign_work(monkeypatch):
     _, _, work, _ = case()
     event = pressure()
     execution = DataflowExecution.__new__(DataflowExecution)
     execution._phase_work_assignments = {event.work_id: (
         event.allocation_id, event.boot_id, event.assignment_epoch)}
     execution._checkpoint_pressure_sequences = {}
-    execution._physical = SimpleNamespace(checkpoint_storage_bytes=1024)
+    execution._graph = object()
+    execution._physical = SimpleNamespace(checkpoint_storage_bytes=1024, stages=(), exchanges=(),
+        sources=(), splits=(), policy=None, bounds=case()[-1], chunk_policies={})
+    from demiflow.execution.worker import checkpoint_budget
+    windows = {work.stage_id: object()}
+    monkeypatch.setattr(checkpoint_budget, 'checkpoint_work_windows', lambda *a, **k: windows)
     requested = []
     execution.request_checkpoint = lambda: requested.append(True)
     execution._accept_checkpoint_pressure(event, work)
@@ -53,7 +58,10 @@ def test_driver_deduplicates_original_pressure_and_rejects_foreign_work():
                     replace(event, boot_id='foreign'), pressure(partition_id='foreign')):
         with pytest.raises(DataflowError, match='original work'):
             execution._accept_checkpoint_pressure(foreign, work)
-    execution._physical = SimpleNamespace(checkpoint_storage_bytes=None)
-    with pytest.raises(DataflowError, match='sealed hard window'):
-        execution._accept_checkpoint_pressure(pressure(sequence=3), work)
-    assert len(requested) == 2
+    execution._physical.checkpoint_storage_bytes = None
+    execution._accept_checkpoint_pressure(pressure(sequence=3), work)
+    assert len(requested) == 3  # The original finite window also governs no-P.
+    windows.clear()
+    with pytest.raises(DataflowError, match='original proved work window'):
+        execution._accept_checkpoint_pressure(pressure(sequence=4), work)
+    assert len(requested) == 3
