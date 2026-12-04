@@ -334,13 +334,15 @@ def test_actual_m09_index_client_install_and_m15_io_retirement(original,tmp_path
         assert executor._frame_workspace.query()==before
 
 
-def test_parked_contract_through_driver_install_and_retire(tmp_path,monkeypatch):
+@pytest.mark.parametrize('plan_provider',('component','native_seal'))
+def test_parked_contract_through_driver_install_and_retire(tmp_path,monkeypatch,plan_provider):
     """Q13-01 / M09-PHYSICAL-RESTORE-INDEX v3 recovery_members contract double.
 
     Native ACK identities and all 15/14/03/09 operations are real. The public
     13 member provider injects authenticated images. The component supplies
-    original plan identity, without 06 compilation or physical startup. This
-    is NOT full original native-state recovery or process bootstrap evidence.
+    original plan identity in component mode. Native mode retains the original
+    06 seal integration assertion, independently of component success. Neither
+    mode substitutes for full native-state recovery or physical startup.
     """
     import json
     import threading
@@ -361,16 +363,20 @@ def test_parked_contract_through_driver_install_and_retire(tmp_path,monkeypatch)
     from test_module_13_input_gap_contracts import bare
     with _bound_worker(tmp_path) as (store,service,lease,work,_,_):
         action=service._action;run=action.context
-        graph=make_graph(action.action_id,kinds=('terminal',))
-        physical=make_physical(action.action_id,graph,store,plan_revision=0,
-            partitions=(work.partition_id,'partition-2'),bounds=service._bounds)
-        physical=replace(physical,stages=(replace(physical.stages[0],stage_id=work.stage_id),))
-        from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
-        physical=replace(physical,plan_id=compute_physical_digest(physical))
-        owner,_=bare(physical,store);owner._action=action;owner._fence=run.fence
-        run.journal.bind_source(run.fence,action.action_id+'-dataflow-sealed',
-            dict(schema='demiflow.dataflow_seal.v4',run_id=run.ref.run_id,
-                action_id=action.action_id,plan_id=physical.plan_id))
+        if plan_provider=='native_seal':
+            from test_checkpoint_capture_registration import _coordinator
+            owner=_coordinator(store,service,work,partitions=(work.partition_id,'partition-2'))
+        else:
+            graph=make_graph(action.action_id,kinds=('terminal',))
+            physical=make_physical(action.action_id,graph,store,plan_revision=0,
+                partitions=(work.partition_id,'partition-2'),bounds=service._bounds)
+            physical=replace(physical,stages=(replace(physical.stages[0],stage_id=work.stage_id),))
+            from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
+            physical=replace(physical,plan_id=compute_physical_digest(physical))
+            owner,_=bare(physical,store);owner._action=action;owner._fence=run.fence
+            run.journal.bind_source(run.fence,action.action_id+'-dataflow-sealed',
+                dict(schema='demiflow.dataflow_seal.v4',run_id=run.ref.run_id,
+                    action_id=action.action_id,plan_id=physical.plan_id))
         physical=owner._physical;bounds=physical.bounds
         owner._last_image_origin=(run.ref.run_id,run.attempt,run.fence)
         native=CommitCoordinator(action)
