@@ -22,7 +22,7 @@ _ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target"})
 _EMPTY_LEASES = MappingProxyType({})
 
 
-def checkpoint_channel_template(spec, *, leases, finite_seal=None):
+def checkpoint_channel_template(spec, *, leases, finite_seal=None, demand_evidence=None, bounds=None):
     """Passive original scalar channel snapshot; no ChannelSetState is opened.
 
     The caller proves the modern one-record transfer path (no legacy enqueue
@@ -32,7 +32,12 @@ def checkpoint_channel_template(spec, *, leases, finite_seal=None):
     Includes the fields appended by snapshot_channels at actual persistence.
     """
     maximum = 2**63 - 1
-    return dict(schema='demiflow.channel_state.v6', distribution=distribution_document(spec), channel_id=spec.channel_id,
+    proof = {}
+    if demand_evidence is not None:
+        from .demand_evidence import evidence_document
+        if bounds is None: raise DataflowError('INVALID_CONTRACT', 'Demand template requires original bounds')
+        proof['demand_evidence'] = evidence_document(demand_evidence, bounds=bounds)
+    return dict(schema='demiflow.channel_state.v8' if proof else 'demiflow.channel_state.v6', **proof, distribution=distribution_document(spec), channel_id=spec.channel_id,
         edge_id=spec.edge_id, mode=spec.mode, routing=spec.routing, route_epoch=maximum,
         sequence_next=maximum, routing_ordinal=maximum,
         readers={reader: dict(cursor=maximum, rows_left=maximum, bytes_left=maximum,
@@ -271,16 +276,19 @@ class ChannelSetState:
         """
         import sys
         from demiflow.execution.contracts.record_codec import metadata_bytes
+        from ..contracts.control_memory import owned_control_memory
+        evidence = tuple(ch['demand_evidence'] for ch in self._channels.values() if 'demand_evidence' in ch)
+        demand_bytes = owned_control_memory(evidence, maximum=self.bounds.max_resident_bytes) if evidence else 0
         ledger = self._leases if leases is None else leases
         if not ledger and extra is None:
-            return 0  # No per-work table allocation exists in the empty state.
+            return demand_bytes  # Evidence remains resident even without credit descriptions.
         values = tuple(ledger.values()) + (() if extra is None else (extra,))
         # Reserve a bounded dictionary slot before insertion; never allocate
         # a shadow lease table merely to discover its capacity.
         table_bytes = (sys.getsizeof(ledger) if extra is None else
                        max(sys.getsizeof(ledger), 256 + 64 * len(values)))
         fields = tuple(vars(value) for value in values)
-        return (table_bytes + sum(sys.getsizeof(value) for value in values)
+        return (demand_bytes + table_bytes + sum(sys.getsizeof(value) for value in values)
                 + metadata_bytes(fields) - sys.getsizeof(fields))
 
     def can_reserve_descriptions(self, requests):
@@ -301,7 +309,7 @@ class ChannelSetState:
             table = max(sys.getsizeof(self._leases), 256 + 64 * len(projected))
             metadata = table + sum(sys.getsizeof(value) for value in projected)
             metadata += metadata_bytes(fields) - sys.getsizeof(fields)
-            return self._resident_bytes + metadata <= self.bounds.max_resident_bytes
+            return self._resident_bytes + metadata + self._credit_metadata_bytes(leases={}) <= self.bounds.max_resident_bytes
 
     def channel_ids(self):
         return tuple(self._channels)
@@ -542,6 +550,8 @@ class ChannelSetState:
                 raise DataflowError("CORRUPT_ARTIFACT", "saved channel must be a document")
             _validate_completion_state({"buffer_segment": None, "seal_ref": None, **doc}, channel["spec"], self.bounds)
             completions = channel_producer_completions(doc)
+            from .demand_evidence import read_evidence
+            demand = read_evidence(doc['demand_evidence'], bounds=self.bounds) if 'demand_evidence' in doc else None
             if any(item.partition_id not in channel["spec"].producer_partitions
                    or item.generation != channel["spec"].route_epoch for item in completions):
                 raise DataflowError("CORRUPT_ARTIFACT", "restored completion differs from its original producer generation")
@@ -553,7 +563,9 @@ class ChannelSetState:
                 projected[lease.operation_id] = lease
             if len(projected) > self.bounds.max_pending_events:
                 raise DataflowError("BUDGET_EXCEEDED", "restored credit descriptions exceed the shared slot window")
-            if self._resident_bytes + self._credit_metadata_bytes(leases=projected) > self.bounds.max_resident_bytes:
+            from ..contracts.control_memory import owned_control_memory
+            demand_bytes = 0 if demand is None else owned_control_memory(demand, maximum=self.bounds.max_resident_bytes)
+            if self._resident_bytes + self._credit_metadata_bytes(leases=projected) + demand_bytes > self.bounds.max_resident_bytes:
                 raise DataflowError("BUDGET_EXCEEDED", "restored credit descriptions exceed the original resident window")
             # All validation and prospective allocation precede the first write.
             channel["sequence_next"] = doc["sequence_next"]
@@ -567,11 +579,43 @@ class ChannelSetState:
                 reader["tombstone"] = saved["tombstone"]
             channel["eoi"] = {partition: True for partition in doc["eoi"]}
             channel["stopped"] = set(doc.get("stopped", ()))
+            if demand is not None: channel["demand_evidence"] = demand
             channel["tombstone"] = doc["tombstone"]
             channel["completions"] = {item.partition_id: item for item in completions}
             self._leases = projected or _EMPTY_LEASES
             self._lease_bytes = sum(lease.size_bytes for lease in projected.values())
             self._restored_channels.add(channel_id)
+
+    def record_demand_evidence(self, evidence):
+        """Keep authenticated R4 facts in these original channels before snapshotting.
+
+        09 passes the current authorization's flat origins/demand_edges. A
+        channel stores its complete supporting proof, including downstream
+        hops; this method does not authenticate the caller or authorize a stop.
+        """
+        from .demand_evidence import freeze_evidence, merge_evidence, evidence_document
+        from ..contracts.record_codec import admit_workspace, metadata_structure_bound
+        from ..contracts.recovery_contract import document
+        evidence = freeze_evidence(evidence, bounds=self.bounds)
+        with self._lock:
+            if self._closed:
+                raise DataflowError('FENCED', 'Cannot install demand proof on closed channels')
+            staged = {}
+            for channel_id in self.channel_ids():
+                channel = self._channel(channel_id); spec = channel['spec']
+                direct = [e for e in evidence['demand_edges'] if e['stream']['edge_id'] == spec.edge_id]
+                if not direct: continue
+                from .streams import exchange_stream_targets
+                if any(e['stream']['route_epoch'] != spec.route_epoch or e['stream']['target_partition'] not in
+                       exchange_stream_targets(spec, e['stream']['producer_partition']) for e in direct):
+                    raise DataflowError('FENCED', 'Demand evidence changed the original channel route')
+                prior = channel.get('demand_evidence')
+                staged[channel_id] = merge_evidence((prior, evidence) if prior is not None else (evidence,), bounds=self.bounds)
+            documents = [evidence_document(staged.get(key, ch.get('demand_evidence')), bounds=self.bounds)
+                for key, ch in self._channels.items() if key in staged or ch.get('demand_evidence') is not None]
+            document(documents, maximum=min(self.bounds.max_state_bytes, self.bounds.max_control_bytes))
+            admit_workspace(4 * metadata_structure_bound(documents), self.bounds, retained=self.resident_bytes)
+            for key, value in staged.items(): self._channel(key)['demand_evidence'] = value
 
     def snapshot_document(self, channel_id):
         with self._lock:
@@ -587,8 +631,11 @@ class ChannelSetState:
                     "tombstone": reader["tombstone"],
                 }
             ordinal = self.routing.values().get(channel_id, 0) if self.routing is not None else 0
+            from .demand_evidence import evidence_document
+            demand = channel.get("demand_evidence")
             return {
-                "schema": "demiflow.channel_state.v6",
+                "schema": "demiflow.channel_state.v8" if demand is not None else "demiflow.channel_state.v6",
+                **({"demand_evidence": evidence_document(demand, bounds=self.bounds)} if demand is not None else {}),
                 "distribution": distribution_document(spec),
                 "channel_id": channel_id,
                 "edge_id": spec.edge_id,

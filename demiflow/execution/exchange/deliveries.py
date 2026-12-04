@@ -130,6 +130,7 @@ class DeliveryExchange:
         self.edge_eoi = set()
         self._output_stops = set()
         self.satisfied_inputs = set()  # Actual cut frontier proofs, not immediate events.
+        self._demand_evidence = {}  # Original authenticated closure facts, not an ACK or new ledger.
         self._satisfied_consumers = {}  # Immediate authenticated events, including internal edges.
         self._input_partitions = {edge: set(spec.consumer_partitions) for edge, spec in self._edges.items()}
         self._finite_completions = {}
@@ -261,6 +262,8 @@ class DeliveryExchange:
              for channel, members in self._finite_completions.items()],
             list(self._finite_acks.items()), sorted(self._finished_input_ports),
             [(channel, asdict(ref)) for channel, ref in self.finite_seals.items()]]))
+        from .demand_evidence import evidence_document
+        amount += sum(128 + len(document(evidence_document(v, bounds=self._bounds))) for v in self._demand_evidence.values())
         return amount
 
     def _check_control_growth(self, amount):
@@ -1253,6 +1256,15 @@ class DeliveryExchange:
             if assert_recovered_custody(image, prior) is not None:
                 raise DataflowError('FENCED', 'Cold park custody requires the original completed assertion')
         restored = self._validated_parked(prior['deliveries'], confirmed_consumed=cold)
+        demand = None
+        if cold:
+            from .dataflow_channels import read_cut_demand_evidence
+            from .demand_evidence import merge_evidence
+            demand = merge_evidence(tuple(value for contribution in image.contributions
+                if (value := read_cut_demand_evidence(contribution, physical=self._physical,
+                    store=self._store, bounds=self._bounds, material_roots=image.material_roots)) is not None), bounds=self._bounds)
+        elif prior.get('demand_evidence') is not None:
+            raise DataflowError('FENCED', 'Cold demand proof needs its original authenticated image')
         sets = []
         for name, field in (('edge_eoi', 'producer_partitions'), ('satisfied_inputs', 'consumer_partitions')):
             values = prior[name]
@@ -1275,7 +1287,6 @@ class DeliveryExchange:
             satisfied.setdefault(edge_id, set()).add(consumer)
         amount = sum(len(document([key, value])) for key, value in restored.items())
         amount += len(document([sorted(values) for values in sets]))
-        amount += len(document([(edge, sorted(parts)) for edge, parts in satisfied.items()]))
         def cold_proof(entry):
             payload = entry['payload']
             ref = payload['block']['artifact'] if 'block' in payload else payload['ref']
@@ -1284,25 +1295,46 @@ class DeliveryExchange:
                     producer_cut=entry['producer_cut'], consumer_cut=entry['consumer_cut'], ref=dict(ref)))
         if cold:
             amount += sum(len(document([key, cold_proof(entry)])) for key, entry in restored.items())
+        demand_by_input = {}
+        if demand is not None:
+            from .demand_evidence import validate_sealed_evidence, evidence_document, validate_input_evidence
+            demand = validate_sealed_evidence(demand, physical=self._physical, bounds=self._bounds)
+            for entry in demand['demand_edges']:
+                stream = entry['stream']; pair = stream['edge_id'], stream['target_partition']
+                # Current-ACK typed demand rows carry their own proven
+                # closure, including retired chunks absent from whole parked
+                # tables. A legacy bool/set still supplies no such proof.
+                from .streams import exchange_stream_producers
+                direct = {row['stream']['producer_partition'] for row in demand['demand_edges']
+                          if (row['stream']['edge_id'], row['stream']['target_partition']) == pair}
+                if direct == set(exchange_stream_producers(self._edges[pair[0]], pair[1])):
+                    validate_input_evidence(demand, self._edges[pair[0]], pair[1])
+                    demand_by_input[pair] = demand
+                    satisfied.setdefault(pair[0], set()).add(pair[1])
+            amount += sum(128 + len(document(evidence_document(v, bounds=self._bounds))) for v in demand_by_input.values())
+        amount += len(document([(edge, sorted(parts)) for edge, parts in satisfied.items()]))
         self._check_control_growth(amount)
         proofs = {key: cold_proof(entry) for key, entry in restored.items()} if cold else {}
         self._parked = restored
         self._park_proofs = proofs
         self.edge_eoi, self.satisfied_inputs = sets
         self._satisfied_consumers = satisfied
+        self._demand_evidence = demand_by_input
         if cold:
             from ..contracts.dataflow import ArtifactRef
             for key, entry in tuple(restored.items()):
                 if entry['consumed']:
                     self._release_parked_material(key, ArtifactRef(**proofs[key]['cold_custody']['ref']))
 
-    def record_input_satisfied(self, edge_id, consumer):
-        if consumer not in self._input_partitions.get(edge_id, ()):
-            raise DataflowError('FENCED', 'Satisfied input differs from its original graph consumer')
-        if consumer in self._satisfied_consumers.get(edge_id, ()):
-            return
-        self._check_control_growth(len(document([edge_id, [consumer]])))
-        self._satisfied_consumers.setdefault(edge_id, set()).add(consumer)
+    def record_input_satisfied(self, edge_id, consumer, *, evidence=None):
+        """Record original authenticated closure; legacy closure alone grants no R4 proof."""
+        from .demand_evidence import record_input_satisfied
+        return record_input_satisfied(self, edge_id, consumer, evidence=evidence)
+
+    def output_demand_evidence(self, spec, producer):
+        """Project immutable origins and demands only for fully proven real consumers."""
+        from .demand_evidence import output_demand_evidence
+        return output_demand_evidence(self, spec, producer)
 
     def consumers_satisfied(self, edge_id, partitions):
         return set(partitions) <= self._satisfied_consumers.get(edge_id, set())

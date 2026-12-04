@@ -70,7 +70,7 @@ def _completed_source_boundary_facts(completion, *, work, physical, store, bound
         COMPLETED_SOURCE_BOUNDARY_MEDIA, decode_completed_source_boundary)
     from .dataflow_channels import _completion_specs
     if (type(work) is not PartitionWork or type(completion) is not WorkCompletion
-            or completion.schema not in (WORK_COMPLETION_SCHEMA_V3, "demiflow.work_completion.v4") or work.chunk is not None
+            or completion.schema not in (WORK_COMPLETION_SCHEMA_V3, "demiflow.work_completion.v4", "demiflow.work_completion.v5") or work.chunk is not None
             or completion.chunk is not None or work.input_refs or len(completion.sources) != 1
             or work.source_split_ids != (completion.sources[0].split_id,)
             or (completion.work_id, completion.stage_id, completion.partition_id)
@@ -159,7 +159,7 @@ def _completed_boundary_facts(completion, *, work, graph, physical, store, bound
     from .dataflow_channels import read_completion_frontiers, completion_has_exact_coverage, _completion_specs
     from .streams import exchange_stream_targets
     if (type(completion) is not WorkCompletion
-            or completion.schema not in (WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3, "demiflow.work_completion.v4")
+            or completion.schema not in (WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3, "demiflow.work_completion.v4", "demiflow.work_completion.v5")
             or work.chunk is not None or completion.chunk is not None
             or (completion.work_id, completion.stage_id, completion.partition_id)
                != (work.work_id, work.stage_id, work.partition_id)
