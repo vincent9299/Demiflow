@@ -19,7 +19,6 @@ from demiflow.execution.seal.sealed_plans import load_execution_plan
 from demiflow.operator_llm.parser import parse_prompt_pack
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 from demiflow.secrets import Secret
-from test_runtime_v3_native_execution import PACK, native_server
 from test_runtime_v3_request_shares import binding, request, worker_lease
 
 
@@ -207,14 +206,22 @@ def test_ever_authorized_sender_keeps_recovered_admission_unknown_without_exact_
                     control.close(deadline_ms=1000)
 
 
-def test_unused_request_policy_has_no_second_ledger_and_applying_it_does_not_bypass_transport(tmp_path, native_server):
+def test_unused_request_policy_has_no_second_ledger_and_applying_it_does_not_bypass_transport(tmp_path, monkeypatch):
+    # Keep the HTTP-only fixture's runtime dependencies local to this scenario.
+    from test_runtime_v3_native_execution import PACK, native_server
+    from contextlib import contextmanager
+    with contextmanager(native_server.__wrapped__)(monkeypatch) as requests:
+        _check_unused_request_policy(tmp_path, requests, PACK)
+
+
+def _check_unused_request_policy(tmp_path, native_server, pack):
     cfg = ExecutionConfig(request_policies={'declared': RequestPolicyDeclaration()})
     with pytest.raises(RecoveryContractError, match='unconfirmed'), RunContext.start(tmp_path / 'run', execution=cfg) as run:
         assert request_state(run) is None
         assert data.range(1).take(20) == [{'id': 0}]
         with pytest.raises(DataflowError, match='no bound request control sender'):
             data.from_items([{'item': 'value'}]).map_prompt('enrich',
-                config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
+                config=parse_prompt_pack(pack), inputs={'payload': 'item'}, output='answer',
                 request_policy='declared').take(20)
         assert len(native_server) == 0
         assert run.journal.execution_commits('action-2') == []
@@ -222,7 +229,20 @@ def test_unused_request_policy_has_no_second_ledger_and_applying_it_does_not_byp
 
 
 def test_preconfiguration_run_does_not_gain_new_computation_settings_on_resume(tmp_path):
-    with pytest.raises(Interrupted), RunContext.start(tmp_path / 'run') as run:
+    class PreconfigurationRun(RunContext):
+        """Create the old absent-field fixture before its first publication.
+
+        New production runs now freeze defaults. Keep this historical fixture
+        absent at birth without rewriting any persisted seal or result bytes.
+        The current compiler uses the same transient default to create rows.
+        """
+        def _bind_execution_configuration(self, configuration, *, existing):
+            bounds = super()._bind_execution_configuration(configuration, existing=existing)
+            assert not existing
+            configuration.pop('execution')
+            return bounds
+
+    with pytest.raises(Interrupted), PreconfigurationRun.start(tmp_path / 'run') as run:
         ref = run.ref
         assert 'execution' not in run.journal.recovery_identity()
         assert data.range(2).take(20) == [{'id': 0}, {'id': 1}]

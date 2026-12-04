@@ -519,6 +519,8 @@ class RunContext:
 
         Identity, the runtime lease and effective limits are established when
         entering the returned context; construction starts no business work.
+        Omitted execution settings are frozen as ExecutionConfig() at that
+        binding and shared by the original host and action consumers.
         """
         directory = directory or Path(tempfile.gettempdir()) / "demiflow-runs" / uuid.uuid4().hex
         return cls(directory, entry_identity=entry_identity, limits=limits, training=training,
@@ -531,6 +533,8 @@ class RunContext:
 
         The returned context checks physical cleanup on entry. Actions still
         validate their original code, state and confirmed results separately.
+        Missing historical execution settings remain absent; resume does not
+        add today's defaults to the original configuration or sealed plans.
         """
         if not isinstance(reference, RunRef):
             raise TypeError("Resume requires the original platform RunRef")
@@ -601,15 +605,23 @@ class RunContext:
     def _bind_execution_configuration(self, configuration, *, existing):
         requested = self.requested_execution
         stored = configuration.get('execution')
-        if requested is None and stored is None:
-            return None
+        if requested is None and not existing:
+            # Freeze once at birth, before host/declaration admission. Every
+            # consumer receives this object; missing historical seals stay absent.
+            requested = ExecutionConfig()
         if requested is not None and requested.worker_host_ref is None and self.worker_host_ref is not None:
             requested = replace(requested, worker_host_ref=self.worker_host_ref)
+        if existing and stored is None:
+            if (requested is not None and requested.durable_value()
+                    != ExecutionConfig(worker_host_ref=self.worker_host_ref).durable_value()):
+                raise RecoveryContractError('Execution configuration changed on resume')
+            # A caller spelling out today's default is not historical proof.
+            # Confirmed-result readers keep the original absent configuration.
+            return None
         from demiflow.planning.dataflow_policy import resolve_runtime_policy
         _, bounds = resolve_runtime_policy({}, configuration['limits'], provider='local')
         if existing:
-            original = (ExecutionConfig.from_durable_value(stored, bounds=bounds)
-                        if stored is not None else ExecutionConfig(worker_host_ref=self.worker_host_ref))
+            original = ExecutionConfig.from_durable_value(stored, bounds=bounds)
             if original.worker_host_ref != self.worker_host_ref:
                 raise RecoveryContractError('Stored execution configuration has a mismatched Worker deployment')
             if requested is not None and requested.durable_value() != original.durable_value():
@@ -780,11 +792,31 @@ class RunContext:
         Completion and retained-control peaks come from the original sealed
         layout and are passed unchanged to that same account's partitioner.
         Failed rebinds preserve the same account and every outstanding hold.
+        Capacity includes operation bytes and must fit both the original run
+        configuration and its inherited parent control/resident ceilings.
         Closing forbids new bindings, but holders may still release their bytes.
         """
-        from demiflow.execution.scheduler.driver_control import prepare_control_budget
+        from demiflow.execution.scheduler.driver_control import control_base_capacity, prepare_control_budget
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
         with self._lifecycle_lock:
             self.assert_execution_control_ready()
+            if type(capacity_bytes) is not int or not 0 < capacity_bytes < 2**63:
+                raise ValueError('Original control capacity must be finite positive int63 bytes')
+            bounds = self._run_control_bounds
+            if self.execution is not None and self.execution.memory_bytes is not None:
+                bounds = replace(bounds, max_resident_bytes=min(
+                    bounds.max_resident_bytes, self.execution.memory_bytes))
+            envelope = self.resource_envelope
+            if envelope is not None:
+                bounds = replace(bounds, max_resident_bytes=min(
+                    bounds.max_resident_bytes, envelope['memory_bytes']))
+            maximum = control_base_capacity(bounds, operation_bytes=operation_bytes)
+            if envelope is not None and envelope['control_reserved'] is not None:
+                # The parent's control grant covers C + operation, not C alone.
+                maximum = min(maximum, envelope['control_reserved']['memory_bytes'])
+            if capacity_bytes > maximum:
+                raise DataflowError('RESOURCE_INFEASIBLE',
+                    'Control and operation capacity exceeds the original run or inherited ceiling')
             budget = prepare_control_budget(self._driver_control_budget,
                 capacity_bytes=capacity_bytes, raw_window_bytes=raw_window_bytes,
                 operation_bytes=operation_bytes, completion_peak_bytes=completion_peak_bytes,
