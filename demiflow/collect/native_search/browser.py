@@ -123,9 +123,9 @@ class BrowserTransport:
                 # challenge. Playwright's generic HTTP credentials can also
                 # answer origin challenges, which must not receive this secret.
             self.context = await self.browser.new_context(**options)
-            # Dedicated workers/websockets use targets outside this page's CDP
-            # network session. Explicitly disable them rather than silently
-            # bypassing parent admission and byte accounting.
+            # Workers and websockets are unsupported search channels. The
+            # original init-script policy is complemented by paused descendant
+            # targets below; neither replaces the host's network isolation.
             await self.context.add_init_script("""for (const name of ['Worker','SharedWorker','WebSocket']) {
                 Object.defineProperty(globalThis,name,{value:class {constructor(){throw new DOMException('Disabled by search transport policy','NotSupportedError')}},configurable:false});
             }""")
@@ -159,8 +159,8 @@ class BrowserTransport:
         async def dialog(d):
             await d.dismiss()
         page.on('dialog', dialog)
-        cdp = await self.context.new_cdp_session(page)
-        main_frame = (await cdp.send('Page.getFrameTree'))['frameTree']['frame']['id']
+        root_cdp = await self.context.new_cdp_session(page)
+        main_frame = (await root_cdp.send('Page.getFrameTree'))['frameTree']['frame']['id']
         lock = asyncio.Semaphore(1)
         tasks = set()
         completions = set()
@@ -178,6 +178,9 @@ class BrowserTransport:
             nonlocal failure
             if failure is None:
                 failure = BrowserFailure(status, reason)
+
+        from .browser_targets import BrowserTargets
+        cdp = BrowserTargets(root_cdp, maximum=self.options['max_requests'], failed=fail)
 
         async def command(name, value):
             try:
@@ -215,7 +218,8 @@ class BrowserTransport:
                     item['status'] = event.get('responseStatusCode')
                     headers = {h['name'].lower():h['value'] for h in event.get('responseHeaders', [])}
                     item['retry_after'] = headers.get('retry-after')
-                    if event.get('resourceType') == 'Document': main_status = item['status']
+                    if event.get('resourceType') == 'Document' and event.get('frameId') == main_frame:
+                        main_status = item['status']
                     length = headers.get('content-length', '')
                     if length.isdigit() and int(length) > self.options['max_total_bytes']-metrics['decoded_bytes']:
                         fail('response_too_large', 'Browser response Content-Length exceeds remaining byte budget')
@@ -230,8 +234,7 @@ class BrowserTransport:
                 return
             if (closing or failure or p.scheme not in ('http','https') or p.username or
                 not any(p.hostname == h or (p.hostname or '').endswith('.'+h) for h in allowed_hosts) or
-                event.get('resourceType') not in {'Document','Script','XHR','Fetch','Stylesheet'} or
-                (event.get('resourceType') == 'Document' and event.get('frameId') != main_frame)):
+                event.get('resourceType') not in {'Document','Script','XHR','Fetch','Stylesheet'}):
                 metrics['blocked'] += 1
                 await command('Fetch.failRequest', {'requestId':request_id, 'errorReason':'BlockedByClient'})
                 return
@@ -385,6 +388,7 @@ class BrowserTransport:
         await cdp.send('Network.setCacheDisabled', {'cacheDisabled':True})
         await cdp.send('Fetch.enable', {'handleAuthRequests':True, 'patterns':[{'urlPattern':'*','requestStage':'Request'},
                                                    {'urlPattern':'*','requestStage':'Response'}]})
+        await cdp.start()
         watcher = asyncio.create_task(guard())
         value = None
         try:
@@ -416,6 +420,7 @@ class BrowserTransport:
             try:
                 await page.close()
             finally:
+                await cdp.close()
                 for task in list(tasks): task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 if completions:

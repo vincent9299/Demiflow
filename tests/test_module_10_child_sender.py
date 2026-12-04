@@ -33,7 +33,8 @@ from test_native_search_runtime import server, engines
 
 @pytest.mark.parametrize('query,status,hops', [('redirect','ok',2), ('status503','http_error',1),
                                                ('oversize','response_too_large',1), ('reset','network_error',1), ('wakeup','ok',1)])
-def test_actual_child_consumes_redirect_rate_and_keeps_one_sender_on_rebind(original, tmp_path, engines, server, query, status, hops):
+def test_actual_child_consumes_redirect_rate_and_keeps_one_sender_on_rebind(original, tmp_path, engines, server, query, status, hops,
+        *, source_config=None, verify=None, block_first=False, extra_origins=(), exercise=None):
     root, view, work, events, failures = client()
     physical = original.control._assignment
     root._physical_lease = replace(root._lease, allocation_id=physical.lease.allocation_id, boot_id=physical.lease.boot_id,
@@ -43,14 +44,14 @@ def test_actual_child_consumes_redirect_rate_and_keeps_one_sender_on_rebind(orig
     root._grant_doc['scope_id'] = scope
     root.bind_request_policy_refs({'c'*64: ('policy',)})
     resources = {'endpoint':RequestResourceDeclaration('target', 'endpoint',
-        origins=(server[0], server[0].replace('127.0.0.1','localhost')),
+        origins=(server[0], server[0].replace('127.0.0.1','localhost'), *extra_origins),
         limit=QuotaLimit(1, RateLimit(1, .12)))}
     policies = {'policy':RequestPolicyDeclaration()}
     authority = RequestShareState(run_id='run', fence='fence', quota_epoch=1, bounds=root._bounds,
                                   policies=policies, resources=resources)
     waiting = threading.Event()
     blocker = held = None
-    if query == 'wakeup':
+    if query == 'wakeup' or block_first:
         blocker = RequestSenderBinding('run',1,'fence','action','other-sender',('other','boot'),('policy',))
         authority.register_sender(blocker)
         identity = RequestIdentity('policy',None,None,'endpoint',None)
@@ -110,9 +111,12 @@ def test_actual_child_consumes_redirect_rate_and_keeps_one_sender_on_rebind(orig
     async def run():
         effects = effects_for(view)
         session = NativeSearchSession(cache_path=tmp_path/'cache.sqlite',
-            config=SearchConfig(engines=({**engines[0],'module':'tests.native_search_fixtures.adapter'},),
+            config=SearchConfig(engines=(source_config or {**engines[0],'module':'tests.native_search_fixtures.adapter'},),
                 workers=1,host_interval_s=0,language='en',max_bytes=65536,retries=0), execution_control=effects)
         try:
+            if exercise is not None:
+                await exercise(session, effects, authority, commands, bindings)
+                return
             async def unblock():
                 assert await asyncio.to_thread(waiting.wait,5)
                 assert server[1] == []
@@ -128,6 +132,9 @@ def test_actual_child_consumes_redirect_rate_and_keeps_one_sender_on_rebind(orig
                 await pending
             assert result['engine_receipts'][0]['status'] == status, result
             assert len(server[1]) == hops
+            assert len(effects.requests) == len(effects.finished) == hops
+            if verify is not None:
+                verify(result, commands)
             if hops == 2:
                 assert server[1][1]['time']-server[1][0]['time'] >= .09
             worker = session.workers[0]
