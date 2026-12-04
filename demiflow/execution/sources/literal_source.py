@@ -227,18 +227,14 @@ class LiteralRows:
         source_control_integer(total, 'Literal stored row count', history=True)
         if total != self.reference.count:
             raise DataflowError('CORRUPT_ARTIFACT', 'literal root count differs from its original declaration')
-        # R3 ruling: traversal metadata uses the caller's control/resident
-        # window, admitted here in the original frame, never max_state_bytes.
-        # Depth claim: 05 staged this literal through one SegmentForest
-        # (binary merge of equal heights, then one seal index) over at most
-        # count non-empty leaves, so its height is <= count.bit_length(). The
-        # claim is fail-closed: a deeper tree exceeds the window in 14's check.
-        from demiflow.execution.storage.segments import segment_traversal_workspace_bound
-        depth = min(bounds.max_depth, self.reference.count.bit_length() + 1)
-        window = segment_traversal_workspace_bound(max_depth=depth, bounds=bounds)
-        self._call(admit_workspace, window, bounds)
+        # N1/R3 closure (#bounded-workspace): no future worst-case page/depth
+        # total is pre-admitted as co-resident. 14 range_segments reads each
+        # page bounded, admits its actual parse/stack growth through this
+        # reader's original frame (self._call) before allocating, and reports
+        # the live index through on_retained; old pages are reused only after
+        # their real release. max_state_bytes is not a traversal heap limit.
         self._segments = range_segments(store, root, bounds, start=self.index, end=self.end,
-            frame_call=self._call, on_retained=self._retain_index, workspace_bytes=window)
+            frame_call=self._call, on_retained=self._retain_index)
 
     def _chunks(self, ref):
         bounds, store = self.services.bounds, self.services.store
