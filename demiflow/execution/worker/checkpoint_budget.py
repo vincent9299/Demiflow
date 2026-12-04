@@ -557,7 +557,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
     if graph.jobs or len(stages) < 2:
         return None
     dynamic = pending_capture_limits(graph, stages, bounds)
-    finite_counts = _finite_entry_counts(graph, bounds=bounds) if dynamic is not None else {}
+    finite_counts = _finite_entry_counts(graph, bounds=bounds)
     native_sources = _native_source_formats(graph, sources=sources, splits=splits, bounds=bounds)
     if native_sources is None:
         return None
@@ -696,7 +696,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
             64 // max(1, deliveries),
             bounds.max_pending_events // max(1, 2 * deliveries),
             bounds.max_pending_events // max(1, per_entry))
-        if dynamic is not None and stage.stage_id not in chunk_units:
+        if stage.stage_id not in chunk_units:
             counts = [finite_counts.get(occ) for occ, _ in roots]
             if all(value is not None for value in counts):
                 # Keep one real final-flush entry per batching root. This is
@@ -888,6 +888,8 @@ class WorkSnapshotBound:
     gap_bytes: int
     memory: CheckpointMemory
     local_memory: int = 0
+    satisfaction_frontier_bytes: int | None = None
+    satisfaction_frontier_nodes: int | None = None
 
 
 def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds,
@@ -1089,6 +1091,19 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds,
             if local_wire > min(bounds.max_state_bytes, bounds.max_control_bytes):
                 return None
             local_memory = _frozen_size(local) + source_cursor_memory
+            # R4 transports only processed/pending inputs, not the complete
+            # LocalBoundary's outputs, gaps, prefix or kernel state. Count the
+            # maximal original input grammar, including every repeated node.
+            satisfaction_frontier = dict(inputs=inputs, pending_inputs=pending)
+            satisfaction_frontier_bytes = len(document(satisfaction_frontier,
+                min(bounds.max_state_bytes, bounds.max_control_bytes))) + source_cursor_wire
+            def json_nodes(value):
+                if isinstance(value, dict):
+                    return 1 + sum(json_nodes(child) for child in value.values())
+                if isinstance(value, (list, tuple)):
+                    return 1 + sum(json_nodes(child) for child in value)
+                return 1
+            satisfaction_frontier_nodes = json_nodes(satisfaction_frontier) + source_cursor_memory // 16
             channel_memory = metadata_bytes(channels)
             dynamic = window.capture_limits
             forest = dynamic['forest'] if dynamic is not None else bounds.max_state_bytes
@@ -1147,7 +1162,8 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds,
                 + window.ingress[edge.edge_id].rows * frame_overhead for edge in incoming
                 if specs[edge.edge_id].mode == 'memory_incremental')
             members[stage.stage_id, partition] = WorkSnapshotBound(packed + frontier_wire, local_wire,
-                channel_wire, gap_bytes, CheckpointMemory(captured, saving), local_memory)
+                channel_wire, gap_bytes, CheckpointMemory(captured, saving), local_memory,
+                satisfaction_frontier_bytes, satisfaction_frontier_nodes)
     result = {}
     for stage in stages:
         values = [members[stage.stage_id, partition] for partition in stage.partitions
@@ -1158,7 +1174,9 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds,
                   for field in ('state_bytes', 'local_bytes', 'channel_bytes', 'gap_bytes')),
                 CheckpointMemory(max(value.memory.capture_bytes for value in values),
                                  max(value.memory.save_bytes for value in values)),
-                max(value.local_memory for value in values))
+                max(value.local_memory for value in values),
+                max(value.satisfaction_frontier_bytes for value in values),
+                max(value.satisfaction_frontier_nodes for value in values))
     return MappingProxyType(result)
 
 

@@ -20,7 +20,7 @@ def test_actual_loading_provider_consumes_09_original_window(env,monkeypatch):
     from demiflow.execution.contracts.dataflow import ArtifactRef,thaw_json
     from demiflow.resources.contracts import document
     from demiflow.execution.worker.physical_composition import physical_instance_overhead
-    from demiflow.execution.worker.program_loading import load_bound_programs
+    from demiflow.execution.worker.program_loading import load_bound_programs, load_bound_programs_and_constants
     from demiflow.execution.worker import runtime
     bounds=current_program_bounds(env.action)
     import importlib.util,sys
@@ -72,10 +72,21 @@ def test_actual_loading_provider_consumes_09_original_window(env,monkeypatch):
         seen.append((kw['loading_bytes'],kw['deadline']))
         return loaded(*a,**kw)
     monkeypatch.setattr(runtime,'load_worker_programs',observe)
-    programs=load_bound_programs(assignment,store=env.store,bounds=bounds,grant=grant,
+    constant_loader = seal.read_execution_constants
+    constant_windows = []
+    def read_constants(*args, **kwargs):
+        constant_windows.append((kwargs['loading_bytes'], kwargs['deadline']))
+        return constant_loader(*args, **kwargs)
+    monkeypatch.setattr(seal, 'read_execution_constants', read_constants)
+    programs, actual_constants=load_bound_programs_and_constants(assignment,store=env.store,bounds=bounds,grant=grant,
         deadline=deadline,cache=str(env.run_dir / "code-cache"),check_stop=lambda:None)
     proof=seal.program_loading_bound(graph,(stage,),constants_ref=constants,bounds=bounds)
     assert seen==[(proof['loading_bytes'],deadline)]
+    from demiflow.execution.seal.loading import program_retained_bound
+    retained = sum(program_retained_bound(fact) for fact in graph.program_loads.values())
+    assert constant_windows == [(proof['loading_bytes'] - retained, deadline)]
+    assert actual_constants['dag_id'] == graph.dag_id
+    assert actual_constants['action_id'] == assignment.action_id
     assert set(programs)==set(pins)
     assert {program.kind for program in programs.values()}=={'source','callable'}
     private=next(program for program in programs.values() if program.kind=='callable')

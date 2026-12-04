@@ -25,7 +25,7 @@ def loading_fixture(monkeypatch):
     store,grant,physical=object(),object(),object();events=[]
     def binding(value,*,assignment,bounds):
         assert value is assignment.physical_binding;events.append('binding')
-    def sealed(ref,*,action_id,store,bounds):
+    def sealed(ref,*,action_id,store,bounds,deadline):
         events.append('sealed-metadata');return graph,physical,{}
     def loading(g,s,*,constants_ref,bounds):
         assert g is graph and s==(stage,);events.append('pure06');return {'loading_bytes':4096}

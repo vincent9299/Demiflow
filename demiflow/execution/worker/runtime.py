@@ -623,16 +623,14 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
         _build_owner.store = store
     diagnostics = None
     try:
-        from .program_loading import load_bound_programs, check_loading_deadline
-        programs = load_bound_programs(assignment, store=store, bounds=bounds,
+        from .program_loading import load_bound_programs_and_constants, check_loading_deadline
+        programs, constants = load_bound_programs_and_constants(assignment, store=store, bounds=bounds,
             grant=journal._grant(), deadline=loading_deadline, cache=cache,
             check_stop=transport.check_stop)
         journal.bind_request_policy_refs(getattr(programs, 'request_policy_refs', {}))
         request_control = journal.bind_request_control(assignment)
         for occurrence, (binding, configuration) in programs.prediction_bindings.items():
             programs[occurrence] = _bind_prediction_program(programs[occurrence], binding, configuration)
-        check_loading_deadline(loading_deadline, transport.check_stop)
-        constants = read_execution_constants(assignment.sealed.constants_ref, store=store, bounds=bounds)
         check_loading_deadline(loading_deadline, transport.check_stop)
         from demiflow.execution.hosts.configuration import NativeBudgetGuard
         from demiflow.execution.scheduler.native_limits import intersect_native_limits

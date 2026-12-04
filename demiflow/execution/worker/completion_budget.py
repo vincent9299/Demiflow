@@ -200,7 +200,22 @@ def satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, boun
     if snapshots is None or any(s.stage_id not in snapshots for s in stages):
         return None
     local = snapshot or snapshots[stage.stage_id]
-    local_wire, local_nodes = 8192 + 2 * local.local_bytes, 256 + 2 * (local.local_memory // 16)
+    def frontier_limit(point, owner):
+        wire = getattr(point, 'satisfaction_frontier_bytes', None)
+        nodes = getattr(point, 'satisfaction_frontier_nodes', None)
+        if wire is None or nodes is None:
+            # Fused/no-channel work and explicit old passive fixtures retain
+            # their complete boundary ceiling; absence never implies zero.
+            wire, nodes = point.local_bytes, point.local_memory // 16
+        port_count = len({(edge.consumer, edge.input_port) for edge in graph.edges
+                          if edge.consumer in owner.occurrences}) + sum(
+            node.kind == 'source' and node.occurrence_id in owner.occurrences for node in graph.nodes)
+        # One immutable boundary_frontier is encoded once. The two v2 port
+        # lists each contain at most every original input: a 64-char occurrence
+        # and a <=128-codepoint port. DTO/parse coexistence belongs to16's
+        # format proof, not a second encoded copy of this member.
+        return 8192 + 3328 * port_count + wire, 128 + 6 * port_count + nodes
+    local_wire, local_nodes = frontier_limit(local, stage)
     local_count = sum(node.occurrence_id in stage.occurrences for node in limits)
     ports = {(e.consumer, e.input_port) for e in graph.edges if e.consumer in stage.occurrences}
     ports.update((n.occurrence_id, None) for n in graph.nodes if n.kind == 'source' and n.occurrence_id in stage.occurrences)
@@ -256,11 +271,12 @@ def satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, boun
         if not any(n.kernel.kind == 'LimitOp' and n.occurrence_id in s.occurrences for n in limits):
             continue
         point = snapshots[s.stage_id]
-        origin_wire = max(origin_wire, 1024 + work_wire + 8192 + 2 * point.local_bytes)
-        origin_nodes = max(origin_nodes, 32 + work_nodes + 256 + 2 * (point.local_memory // 16))
+        point_wire, point_nodes = frontier_limit(point, s)
+        origin_wire = max(origin_wire, 1024 + work_wire + point_wire)
+        origin_nodes = max(origin_nodes, 32 + work_nodes + point_nodes)
     routes = sum(len(exchange_stream_targets(spec, producer)) for spec in exchanges for producer in spec.producer_partitions)
-    downstream_wire = (8192 + 2 * local.local_bytes + origins * origin_wire
+    downstream_wire = (local_wire + origins * origin_wire
                        + routes * (2048 + work_wire + 68 * origins))
-    downstream_nodes = (256 + 2 * (local.local_memory // 16) + origins * origin_nodes
+    downstream_nodes = (local_nodes + origins * origin_nodes
                         + routes * (64 + work_nodes + origins))
     return Limit(local_count + len(ports), max(local_wire, downstream_wire), max(local_nodes, downstream_nodes))
