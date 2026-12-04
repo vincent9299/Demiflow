@@ -153,11 +153,46 @@ class BufferHoldingFacts:
     body_charge: int
 
 
+# Physical accounts intentionally keep facts without pinning provider bodies.
+# Python may reuse id(obj) before the provider's next removal projection. These
+# process-local tokens therefore outlive addresses, but never retain the body.
+from itertools import count as _identity_count
+from threading import RLock as _IdentityLock
+import weakref as _identity_weakref
+
+_holding_identities = {}
+_holding_sequence = _identity_count(1)
+_holding_identity_lock = _IdentityLock()
+
+
+def _next_holding_identity():
+    token = next(_holding_sequence)
+    if token >= 2**63:
+        _fail('Native holding identity window is exhausted', budget=True)
+    return token
+
+
+def _holding_identity(value):
+    key = id(value)
+    with _holding_identity_lock:
+        entry = _holding_identities.get(key)
+        if entry is not None and entry[0]() is value:
+            return entry[1]
+        token = _next_holding_identity()
+        def exited(ref):
+            with _holding_identity_lock:
+                current = _holding_identities.get(key)
+                if current is not None and current[0] is ref:
+                    del _holding_identities[key]
+        _holding_identities[key] = _identity_weakref.ref(value, exited), token
+        return token
+
+
 def buffer_block_holding_facts(block):
     """Borrow this block's proven parents and layout while pinning its owner."""
     if type(block) is not BufferBlock:
         _fail('Holding facts require an original validated BufferBlock')
-    return BufferHoldingFacts(block, id(block), block._retained_spans,
+    return BufferHoldingFacts(block, block._holding_identity, block._retained_spans,
         block.resident_bytes, block._layout_resident_bytes, block._transport_resident_charge)
 
 
@@ -559,6 +594,7 @@ class BufferBlock:
         spans = _retained_buffer_spans(self.buffers)
         if self.resident_bytes < sum(stop - start for start, stop in spans):
             _fail('native resident bytes omit retained buffers')
+        object.__setattr__(self, '_holding_identity', _next_holding_identity())
         object.__setattr__(self, '_retained_spans', spans)
         object.__setattr__(self, 'layout', _freeze_json(thaw_json(self.layout), 'BufferBlock.layout'))
         # This immutable validated descriptor already has its bounded encoding.
@@ -1023,14 +1059,16 @@ def native_buffer_holding_facts(value, *, bounds):
             if len(buffers)>bounds.max_nodes*8: _fail('Native buffers exceed structural bounds',budget=True)
     spans=_retained_buffer_spans(buffers)
     backing=sum(stop-start for start,stop in spans)
-    metadata=1024+2048*len(arrays)+256*len(buffers)+128*len(spans)
+    # An Arrow object cannot carry a private field. Its weak token entry
+    # (reference/callback/key/token/table slot) is ordinary metadata too.
+    metadata=2048+2048*len(arrays)+256*len(buffers)+128*len(spans)
     if type(value) is pa.RecordBatch:
         # Schema metadata stays pinned by the batch, even with an empty body.
         metadata+=_native_schema_size_bound(value.schema,bounds=bounds)
     peak=backing+2*metadata
     if peak>=2**63 or peak>bounds.max_resident_bytes:
         _fail('Native holding/query exceeds original resident window',budget=True)
-    return BufferHoldingFacts(value,id(value),spans,backing,metadata,backing)
+    return BufferHoldingFacts(value,_holding_identity(value),spans,backing,metadata,backing)
 
 
 def _native_schema_size_bound(schema, *, bounds):
