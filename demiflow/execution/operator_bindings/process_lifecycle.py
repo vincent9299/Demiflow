@@ -58,10 +58,11 @@ def declaration_requirements(declaration, *, bounds):
     """
     if declaration is None:
         return ()
-    from .dataflow_search import NativeSearchCall
+    from sys import modules
+    search = modules.get('demiflow.execution.operator_bindings.dataflow_search')
     from .dataflow_model_factory import PromptFactory, RoutedPromptFactory, EmbeddingFactory
     target, args = declaration.target, declaration.constructor_args
-    if target is NativeSearchCall:
+    if search is not None and target is search.NativeSearchCall:
         return freeze_requirements(search_requirements(args[0].session.search_config,
             protocol_limit=bounds.max_batch_bytes), bounds=bounds)
     if target is PromptFactory:

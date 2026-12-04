@@ -114,8 +114,8 @@ def native_variant(operation, declaration, *, bounds=None) -> DomainVariant | No
     if declaration is None:
         return None
     name, configuration, state = None, {}, None
-    from demiflow.execution.operator_bindings.dataflow_search import NativeSearchCall
-    if declaration.target is NativeSearchCall:
+    search = modules.get('demiflow.execution.operator_bindings.dataflow_search')
+    if search is not None and declaration.target is search.NativeSearchCall:
         from demiflow.execution.operator_bindings.dataflow_search import budget_projection
         from demiflow.execution.operator_bindings.search_state import semantic_state
         name = 'resource_effect'
@@ -329,8 +329,11 @@ def declaration_facts(operation, *, bounds, concurrency):
                                             if resource_count else None),
                 request_resource_bytes=resource_bytes,
                 response_record_facts=record_facts, additional_instance_bytes=record_facts[0] + resource_bytes)
-    from .dataflow_search import NativeSearchCall
-    if declaration is not None and declaration.target is NativeSearchCall:
+    # A cold declaration never imports an unrelated live search adapter. A
+    # real NativeSearchCall class already has its defining module loaded.
+    from sys import modules
+    search = modules.get('demiflow.execution.operator_bindings.dataflow_search')
+    if declaration is not None and search is not None and declaration.target is search.NativeSearchCall:
         from demiflow.collect.search_contract import search_facts
         network = search_facts(declaration.constructor_args[0], concurrency=concurrency).get('browser_network')
         if network is not None:
