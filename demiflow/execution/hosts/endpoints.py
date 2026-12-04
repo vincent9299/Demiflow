@@ -751,8 +751,9 @@ class _EndpointBase:
 
     def _activate_assignment(self, assignment, grant, manifest_ref, *, deadline):
         from demiflow.execution.contracts.worker import make_worker_control_assignment, bind_worker_payload
-        if self._physical_binding is not None:
-            assignment = replace(assignment, physical_binding=self._physical_binding)
+        if self._physical_binding is None:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Business loading requires the original admitted physical binding')
+        assignment = replace(assignment, physical_binding=self._physical_binding)
         def bound(kind, payload):
             return bind_worker_payload(kind, payload, assignment=assignment)
         control = make_worker_control_assignment(assignment, grant=self._original_grant or grant, manifest_ref=manifest_ref,

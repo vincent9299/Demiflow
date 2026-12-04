@@ -82,6 +82,15 @@ def test_restore_ack_requires_the_original_installed_index():
         with pytest.raises(DataflowError,match='UNKNOWN_EFFECT'):verify_restore_receipt(a,receipt)
 
 
+def test_unknown_binding_stops_before_verify_or_business_loading():
+    from demiflow.execution.hosts.endpoints import _EndpointBase
+    endpoint=object.__new__(_EndpointBase)
+    endpoint._physical_binding=None
+    endpoint._send_k3=lambda *a,**k:pytest.fail('unknown binding reached Worker loading')
+    with pytest.raises(DataflowError,match='INCOMPATIBLE_HISTORY'):
+        endpoint._activate_assignment(None,None,None,deadline=0)
+
+
 def test_recovery_admission_precedes_any_journal_or_provider_io():
     from demiflow.execution.hosts.execution_recovery import recover_execution_resources
     from demiflow.resources.contracts import ResourceError
