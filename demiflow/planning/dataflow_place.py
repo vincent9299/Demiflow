@@ -2605,20 +2605,30 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         from .dataflow_compositions import physical_instance_overhead
         fixed_costs = {stage.stage_id: physical_instance_overhead(declared_graph, (stage,),
             bounds=bounds, constants_ref=constants_ref) for stage in stages}
-    stages, reserved = allocate_workspace_slack(declared_graph, graph, stages, residency,
-        hosts=hosts, bounds=bounds, source_domains=source_domains,
-        source_snapshots=snapshots, instance_overheads=fixed_costs)
-    # Seal channel windows against the final endpoint grants, after optional
-    # workspace allocation. Explicit graph ceilings and storage constraints
-    # already present in exchanges remain upper bounds.
+    floor_stages, floor_exchanges = stages, exchanges
     from .dataflow_distribution import bind_layouts
-    stages, exchanges = bind_layouts(declared_graph, stages, exchanges)
-    if finite_memory:
-        # The slack allocator may change the owner proof's RAM/storage tradeoff.
-        # Seal the exact final grant, not the earlier search floor.
-        from .dataflow_budget import bind_finite_spill
-        stages = bind_finite_spill(declared_graph, stages, exchanges, snapshots, splits,
-                                   bounds=bounds, policy=policy)
+    # Optional slack introduces per-kernel overrides and final layout fields.
+    # Those DTOs are part of 09's fixed inventory too. Recompute from the same
+    # floors until the retained inventory fits its pre-reserved window; never
+    # spend all RAM first and add the new metadata after placement.
+    for _ in range(16):
+        stages, reserved = allocate_workspace_slack(declared_graph, graph, floor_stages, residency,
+            hosts=hosts, bounds=bounds, source_domains=source_domains,
+            source_snapshots=snapshots, instance_overheads=fixed_costs)
+        stages, exchanges = bind_layouts(declared_graph, stages, floor_exchanges)
+        if finite_memory:
+            from .dataflow_budget import bind_finite_spill
+            stages = bind_finite_spill(declared_graph, stages, exchanges, snapshots, splits,
+                                       bounds=bounds, policy=policy)
+        if execution is None:
+            break
+        actual_costs = {stage.stage_id: physical_instance_overhead(declared_graph, (stage,),
+            bounds=bounds, constants_ref=constants_ref) for stage in stages}
+        if all(actual_costs[key] <= fixed_costs[key] for key in actual_costs):
+            break
+        fixed_costs = {key: max(fixed_costs[key], value) for key, value in actual_costs.items()}
+    else:
+        raise _error('RESOURCE_INFEASIBLE', 'Final physical metadata has no stable original fixed window')
     # Validate the exact grants and the original (not floor) publication contract.
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
     residency = solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,
