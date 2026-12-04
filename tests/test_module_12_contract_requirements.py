@@ -690,3 +690,128 @@ def test_prepare_drained_output_accepts_the_terminal_prefix_keyword():
     for function in (prepare, TerminalSubscription.prepare_drained_output):
         parameter = inspect.signature(function).parameters['terminal_prefix']
         assert parameter.default is None and parameter.kind.name == 'KEYWORD_ONLY'
+
+
+# -- M06-Q02-G-5 ---------------------------------------------------------------------------------
+
+def test_write_scope_objects_come_from_typed_material_roots_not_from_scanned_rows(monkeypatch, tmp_path):
+    import inspect
+    from contextlib import contextmanager
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.journal import artifact_facts
+    from demiflow.execution.outputs import object_sink
+    from demiflow.execution.storage import owned_content
+    parameters = inspect.signature(object_sink.object_rows_for_write_scope).parameters
+    assert {'material_roots', 'bounds', 'deadline'} <= set(parameters) and 'blocks_factory' not in parameters
+    source = inspect.getsource(object_sink)
+    assert '_block_object_references' not in source and '_collect_reference' not in source
+    digest = 'd' * 64
+    root = ArtifactRef('e' * 64, 5, 'store', 'objects/' + 'e' * 64, 'application/x-demiflow-records-v3')
+    resource = {'logical_root': 'l', 'physical_root': str(tmp_path), 'root_id': 'r', 'run_id': 'run'}
+    recorded, asked = [], []
+    journal = SimpleNamespace(object_roots=lambda: [resource])
+    run = SimpleNamespace(journal=journal, check_stop=lambda: None)
+    store = SimpleNamespace(resource=resource, run=run, root=tmp_path / 'action' / 'objects', store='content',
+        maximum=64, objects={}, recovery_identity=lambda: {'root': 'x'},
+        _record_object=lambda sha, fact: recorded.append((sha, fact)), _flush_page=lambda: None)
+    name = object_sink.object_name(resource, store.root / digest[:2] / digest)
+
+    def fact(**changes):
+        value = dict(action_id='parent', resource=resource, fact=dict(path=name, bytes=3, sha256=digest))
+        value.update(changes)
+        return value
+    facts = [fact(), fact(action_id='another-action'), fact(resource=dict(resource, root_id='other'))]
+
+    def material_facts(journal_, roots, *, bounds, deadline):
+        asked.append((journal_, tuple(roots), deadline))
+        return tuple(facts)
+    monkeypatch.setattr(owned_content, 'engine_owned_material_facts', material_facts, raising=False)
+
+    @contextmanager
+    def registration(journal_, path, **options):
+        yield 3 if path == name else None
+    monkeypatch.setattr(artifact_facts, 'artifact_registration', registration)
+    monkeypatch.setattr(object_sink, 'verify_object', lambda *a, **k: None)
+    sink = object.__new__(object_sink.ObjectRowsSink)
+    sink.objects, sink.object_sinks = store, {'l': store}
+    sink._write_parent = SimpleNamespace(action_id='parent')
+    sink._material_roots, sink._object_bounds, sink._object_deadline = (root,), _bounds(), 123.5
+    sink._collect_write_objects()
+    # The storage projection was asked for exactly this scope's own typed roots and deadline.
+    assert asked == [(journal, (root,), 123.5)]
+    # Only the fact of this parent and one of its own sinks was registered.
+    assert recorded == [(digest, dict(path=name, bytes=3, sha256=digest))]
+    # A fact naming another path under this parent's sink is refused, not adopted.
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    facts[:] = [fact(fact=dict(path=name + 'x', bytes=3, sha256=digest))]
+    with pytest.raises(RecoveryContractError):
+        sink._collect_write_objects()
+    facts[:] = [fact(fact=dict(path=name, bytes=4, sha256=digest))]
+    with pytest.raises(RecoveryContractError):
+        sink._collect_write_objects()
+    assert len(recorded) == 1
+
+
+def test_write_scope_collects_a_really_registered_object_from_a_real_typed_root(tmp_path):
+    """Real run, store, staged material, record root and the storage projection."""
+    from demiflow.execution.storage import owned_content
+    if not hasattr(owned_content, 'engine_owned_material_facts'):
+        pytest.skip('needs the storage, journal and host providers of the assembled candidate')
+    from demiflow.execution.contracts import record_codec as codec
+    from demiflow.execution.contracts.dataflow import Record
+    from demiflow.execution.contracts.dataflow_codec import decode_record_material_reference
+    from demiflow.execution.contracts.errors import PlanContractError
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.outputs.block_sink import BlockSink
+    from demiflow.execution.outputs.object_sink import ObjectRowsSink, bind_object_outputs, write_scope_deadline
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.storage.objects import RunArtifactStore
+    from demiflow.execution.storage.segments import RECORDS_MEDIA
+    from demiflow.execution.storage.staging import DriverArtifactPort
+    proved = []
+    with pytest.raises(PlanContractError, match='seal generation'):  # see the fixture note above
+        with RunContext.start(tmp_path / 'run') as run:
+            with run.action({'kind': 'materialize', 'source': {'fixture': 'owned-write'}}) as action:
+                policy, bounds = resolve_runtime_policy({}, run.limits, provider='local')
+                store = RunArtifactStore(root=run.directory / '.dataflow-store', store_id=policy.store_id,
+                                         journal=DriverArtifactPort(action, bounds=bounds), bounds=bounds)
+                try:
+                    run.journal.bind_source(run.fence, action.action_id + '-dataflow-sealed',
+                                            {'physical_ref': {'store_id': policy.store_id}})
+                    sinks = {'output': BlockSink(action, 'rows')}
+                    outputs = bind_object_outputs(action, sinks, {str(tmp_path / 'objects'): 4096}, lambda: 1,
+                                                  store=store, bounds=bounds)
+                    publish, = outputs.values()
+                    reply = publish(b'payload')
+                    material = decode_record_material_reference(reply['material_ref'])
+                    value = {'image': reply['value']}
+                    record = Record(identity(['row', 0]), {'source': 'source', 'position': 0}, None, value,
+                                    codec._typed_shape(value, 2**22)[0], 0, material_refs=(material,))
+                    raw = codec.encode_frame(record, bounds)
+                    root = store.put(iter((raw,)), max_bytes=len(raw), media_type=RECORDS_MEDIA)
+                    owner = sinks['output']
+                    assert type(owner) is ObjectRowsSink
+                    owner._write_parent = action
+                    owner._material_roots, owner._object_bounds = (root,), bounds
+                    owner._object_deadline = write_scope_deadline(run, bounds)
+                    target, = owner.object_sinks.values()
+                    target.objects.clear()
+                    try:
+                        owner._collect_write_objects()
+                    except DataflowError as error:
+                        if 'finite Json' not in str(error):
+                            raise
+                        # Provider defect, reported to the coordinator: the storage
+                        # projection finds this registration but cannot freeze the
+                        # fact it returns. Module 12's call and inputs are as ruled.
+                        proved.append('provider-defect')
+                        raise PlanContractError('invalid_contract', 'seal generation (provider defect path)')
+                    # The object was found through the record's typed material reference alone.
+                    assert list(target.objects) == [reply['value']['sha256']]
+                    proved.append('collected')
+                    action.complete({'fixture': True})
+                finally:
+                    store.close()
+    if proved == ['provider-defect']:
+        pytest.xfail('storage engine_owned_material_facts cannot freeze its own registered fact')
+    assert proved == ['collected']

@@ -766,9 +766,12 @@ class GraphWriteService:
                                     if selection is not None else None,
                             columns=(getattr(getattr(target, 'schema', None), 'names', None)
                                      if selection is not None else None), bounds=read_bounds)
-                    from .object_sink import object_rows_for_write_scope
+                    from .object_sink import object_rows_for_write_scope, write_scope_deadline
+                    # The whole input's own typed roots, before selection or
+                    # column projection, are the material basis of this scope.
                     sink = object_rows_for_write_scope(self.action, scope, sink,
-                        blocks_factory=input_blocks, bounds=bounds,
+                        material_roots=tuple(ArtifactRef(**part['data_ref']) for part in manifest['partitions']),
+                        bounds=bounds, deadline=write_scope_deadline(self.run, bounds),
                         status=existing['status'] if existing is not None else None)
                     blocks = input_blocks(bounds)
                     try:
