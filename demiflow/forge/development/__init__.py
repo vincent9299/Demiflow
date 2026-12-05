@@ -39,6 +39,7 @@ from .loop import (
     run_development,
     run_development_turn,
 )
+from .testing_evidence import RunLedger
 from .state import (
     DevelopmentState,
     _private,
@@ -58,6 +59,7 @@ from .sessions import (
     provider_capabilities,
     read_scope,
     registered_agents,
+    review_references,
     session_options,
     session_private_paths,
     turn_write_scope,
@@ -72,6 +74,7 @@ __all__ = [
     'MAX_SOURCE_BYTES',
     'MAX_VARIANTS',
     'REVIEW_PROGRESS_TEXT',
+    'RunLedger',
     '_private',
     'agent_settings',
     'apply_control_writes',
@@ -108,6 +111,7 @@ __all__ = [
     'registered_agents',
     'result',
     'retire_writer',
+    'review_references',
     'review_requested',
     'root_entry_names',
     'run_development',

@@ -271,8 +271,8 @@
         syncGateProgress(item.turn);
       }else if(event.type==='review.detail'){
         const value=data.item,location=value?.path?value.path+(value.line?':'+value.line:''):'';
-        const body=typeof value==='string'?value:[location,value?.trigger,value?.impact,value?.suggestion,value?.reason,value?.detail].filter(Boolean).join(' · ');
-        const label={findings:value?.severity==='blocking'?'需修正':'建议',gaps:'待核实',checks:'已核对',diagnostics:'说明'}[data.field]||'';
+        const body=typeof value==='string'?value:[location,value?.entry,value?.params,value?.trigger,value?.impact,value?.suggestion,value?.reason,value?.observe,value?.detail].filter(Boolean).join(' · ');
+        const label={findings:value?.severity==='blocking'?'需修正':'建议',gaps:'待核实',runtime_checks:'运行时待验证',checks:'已核对',diagnostics:'说明'}[data.field]||'';
         write(item,(item.text?'\n':'')+label+'  '+body,true);
       }else{
         const status={passed:'已完成',invalid:'需要修改',incomplete:'未完成'}[data.status];
@@ -334,14 +334,14 @@
               runItem.row.heading.append(cont);
             }
           }
-          for(const [key,label] of [['native_flow','原生数据流检查'],['project_layout','项目目录检查']]){
-            const check=result.pipeline_checks?.[key];if(!check)continue;
+          for(const [key,label] of [['native_flow','原生数据流检查'],['project_layout','项目目录检查'],['tests','测试回执']]){
+            const check=result.pipeline_checks?.[key];if(!check||(key==='tests'&&check.status==='not_applicable'))continue;
             const diags=check.diagnostics||[];
             const onlyFl10=key==='native_flow'&&check.status==='incomplete'&&(check.inspected_count||0)>0&&diags.length>0&&diags.every(d=>d.rule==='FL-10');
             const status=onlyFl10?'变更流通过（有未登记提示）':({passed:'通过',failed:'发现问题',incomplete:'待核对',not_applicable:'不适用'}[check.status]||'待核对');
             const details=diags.map(d=>[d.rule,d.path+(d.line?':'+d.line:''),d.detail].filter(Boolean).join(' · '));
             const omitted=check.diagnostic_count-details.length;if(omitted>0)details.push('另有 '+omitted+' 项诊断');
-            const item=system(event,label,[status,...details].join('\n'),null,'pipeline:'+key);
+            const item=system(event,label,[check.summary?status+' · '+check.summary:status,...details].join('\n'),null,'pipeline:'+key);
             if((check.status==='failed'||(check.status==='incomplete'&&!onlyFl10))&&item.inProcess){
               item.turn.answers.append(item.node);
               item.inProcess=false;item.turn.processCount--;paintTurn(item.turn);

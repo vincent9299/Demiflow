@@ -13,6 +13,7 @@ MAX_REPORT_BYTES = 128 * 1024
 MAX_CHECKS = 256
 MAX_FINDINGS = 256
 MAX_GAPS = 48
+MAX_RUNTIME_CHECKS = 32
 
 
 class ReviewFormatError(ForgeError):
@@ -181,6 +182,17 @@ def _citation(item: Any, files: dict[str, dict[str, Any]], label: str = '引用'
     return dict(topic=item['topic'], path=path, side=side, line=line, quote=quote)
 
 
+def _runtime_check(item: Any, label: str) -> dict[str, Any]:
+    """A behaviour only a real run can confirm: the registered entry, its parameter file and what to observe."""
+    if not isinstance(item, dict):
+        raise _report_error(f'{label} 不是对象')
+    checked = dict(entry=_text(item.get('entry'), 512, f'{label}.entry'))
+    if item.get('params') not in (None, ''):
+        checked['params'] = _text(item.get('params'), 512, f'{label}.params')
+    checked['observe'] = _text(item.get('observe'), 2048, f'{label}.observe')
+    return checked
+
+
 def _checked_report(response: Any, files: dict[str, dict[str, Any]]):
     if not isinstance(response, dict):
         raise _report_error('评审返回顶层结构不是对象')
@@ -229,7 +241,18 @@ def _checked_report(response: Any, files: dict[str, dict[str, Any]]):
     except ForgeError as exc:
         errors.append(str(exc))
         gaps = []
-    return identity, checks, findings, gaps, errors
+    runtime_checks: list[dict[str, Any]] = []
+    try:
+        rows = _items(body.get('runtime_checks', []), MAX_RUNTIME_CHECKS, 'runtime_checks')
+    except ForgeError as exc:
+        errors.append(str(exc))
+        rows = []
+    for idx, row in enumerate(rows, 1):
+        try:
+            runtime_checks.append(_runtime_check(row, f'runtime_checks[{idx}]'))
+        except ForgeError as exc:
+            errors.append(str(exc))
+    return identity, checks, findings, gaps, runtime_checks, errors
 
 
 def missing_target_citations(
@@ -300,6 +323,9 @@ def render_review(report: dict[str, Any]) -> str:
     for row in report['checks']:
         lines.append(f"已审  {_source_location(row)} ({row['side']})  {row['reason']}")
     lines.extend('待核实  ' + gap for gap in report['gaps'])
+    for row in report.get('runtime_checks', ()):
+        target = row['entry'] + (f" · {row['params']}" if row.get('params') else '')
+        lines.append(f"运行时待验证  {target}  {row['observe']}")
     lines.extend('诊断  ' + item['detail'] for item in report['diagnostics'])
     return '\n'.join(lines)
 
@@ -345,8 +371,8 @@ class DeliveryReview:
 
 
 def report_events(report: dict[str, Any]):
-    """Emit bounded store events for each finding/gap/diagnostic/check and completion summary."""
-    for field in ('findings', 'gaps', 'diagnostics', 'checks'):
+    """Emit bounded store events for each finding/gap/runtime check/diagnostic/check and completion summary."""
+    for field in ('findings', 'gaps', 'runtime_checks', 'diagnostics', 'checks'):
         for item in report.get(field, ()):
             yield 'review.detail', {'field': field, 'item': item}
     completed = {
