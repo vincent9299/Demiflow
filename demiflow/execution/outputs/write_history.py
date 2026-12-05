@@ -15,7 +15,7 @@ def confirmed_private_artifact_reference(artifact, *, declaration, commit, bound
     15 selects the original inventory row, declaration and commit; 13 verifies
     that ACK and uses 14 to read the returned immutable byte reference. This
     projection alone proves neither physical presence nor permission to resume.
-    Unknown private output formats remain unresolved, including staging files.
+    Unknown formats and unconfirmed staging files remain unresolved.
     """
     from hashlib import sha256
     from demiflow.execution.contracts.dataflow import ArtifactRef
@@ -32,7 +32,8 @@ def confirmed_private_artifact_reference(artifact, *, declaration, commit, bound
         if not isinstance(value, Mapping):
             corrupt('Private output proof requires original journal documents')
         _json_shape(value, bounds.max_control_bytes)
-    if commit.get('status') != 'acked' or artifact.get('commit_id') != commit.get('commit_id'):
+    if (commit.get('status') != 'acked' or
+            (artifact.get('commit_id') or artifact.get('reference_commit_id')) != commit.get('commit_id')):
         return None
     commit_id = identifier(commit['commit_id'])
     action_id = identifier(commit['action_id'])
@@ -49,6 +50,11 @@ def confirmed_private_artifact_reference(artifact, *, declaration, commit, bound
         corrupt('Confirmed private output lost its original sink participants')
     for sink_id, value in prepared['sinks'].items():
         identifier(sink_id)
+        native = _confirmed_lance_preparation(artifact, declaration=declaration,
+            prepared=value, receipt=receipts[sink_id], commit_id=commit_id,
+            action_id=action_id, sink_id=sink_id)
+        if native is not None:
+            return native
         path = 'materializations/dataflow-sinks/' + sink_id + '/.receipts/' + commit_id + '.json'
         if artifact.get('path') != path:
             continue
@@ -83,6 +89,79 @@ def confirmed_private_artifact_reference(artifact, *, declaration, commit, bound
             corrupt('Confirmed private receipt changed its registered size')
         return dict(path=path, bytes=len(raw), sha256=sha256(raw).hexdigest())
     return None
+
+
+def _confirmed_lance_preparation(artifact, *, declaration, prepared, receipt,
+                                 commit_id, action_id, sink_id):
+    """Read native IPC/marker identities from their exact confirmed write."""
+    from pathlib import PurePosixPath
+    from hashlib import sha256
+    from demiflow.execution.contracts.recovery_contract import document
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    target = declaration.get('target')
+    scope = declaration.get('request', {}).get('scope')
+    if (declaration.get('schema') != 'demiflow.write.v1'
+            or not isinstance(target, Mapping) or target.get('type') != 'demiflow.lance.model.LanceWriteSpec'
+            or scope not in ('batch', 'whole') or not isinstance(prepared, Mapping)):
+        return None
+    if scope == 'batch' and (set(prepared) != {'native', 'no_effect', 'reference', 'request_key'}
+            or prepared['no_effect'] is not None):
+        return None
+    native = prepared['native'] if scope == 'batch' else prepared
+    required = {'path', 'bytes', 'sha256', 'rows', 'schema_hash', 'base_version',
+                'input_schema_hash', 'effect', 'target_rows_after'}
+    if (not isinstance(native, Mapping) or not required <= native.keys()
+            or set(native) - required - {'inferred_schema', 'schema_merge'}):
+        return None
+    marker = 'materializations/' + action_id + '/lance/' + commit_id + '.receipt.json'
+    if artifact.get('path') not in (native['path'], marker):
+        return None
+    outer = receipt.get('data') if isinstance(receipt, Mapping) else None
+    raw = (outer.get('native') if isinstance(outer, Mapping) else None) if scope == 'batch' else receipt
+    valid = (isinstance(receipt, Mapping) and set(receipt) == {'commit_id', 'sink_id', 'status', 'data'}
+        and (scope == 'whole' or isinstance(outer, Mapping)
+            and set(outer) == {'reference', 'native', 'request_key', 'no_effect'}
+            and all(outer[key] == prepared[key] for key in ('reference', 'request_key', 'no_effect')))
+        and receipt.get('commit_id') == commit_id and receipt.get('sink_id') == sink_id
+        and receipt.get('status') == 'committed' and isinstance(raw, Mapping)
+        and set(raw) == {'commit_id', 'sink_id', 'status', 'data'}
+        and raw.get('commit_id') == commit_id and raw.get('sink_id') == 'lance'
+        and raw.get('status') == 'committed' and isinstance(raw.get('data'), Mapping))
+    data = raw['data'] if valid else {}
+    if type(native['path']) is not str:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed Lance material has no original relative path')
+    path = PurePosixPath(native['path'])
+    if (not valid or scope == 'batch' and prepared['request_key'] != declaration.get('request_key')
+            or path.is_absolute() or '..' in path.parts
+            or path.parts[:3] != ('materializations', action_id, 'lance')
+            or path.suffix != '.arrow' or len(path.parts) != 4
+            or type(native['bytes']) is not int or native['bytes'] < 0
+            or type(native['sha256']) is not str or len(native['sha256']) != 64
+            or any(ch not in '0123456789abcdef' for ch in native['sha256'])
+            or type(native['rows']) is not int or native['rows'] < 0
+            or data.get('input_rows') != native['rows'] or data.get('schema_hash') != native['schema_hash']
+            or data.get('input_schema_hash') != native['input_schema_hash']
+            or data.get('uri') != target.get('fields', {}).get('uri')):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed Lance preparation differs from its original ACK')
+    from demiflow.lance.model import LanceWriteReceipt
+    from .lance_sink import spec_from_identity
+    try:
+        parsed = LanceWriteReceipt.from_dict(data)
+        spec = spec_from_identity(target)
+    except (ValueError, TypeError, KeyError) as error:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed Lance receipt has an invalid native format') from error
+    if (parsed.status != 'committed' or parsed.request_hash != spec.content_hash
+            or parsed.expected_version != spec.expected_version
+            or parsed.effect != native['effect'] or parsed.target_rows_after != native['target_rows_after']):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed Lance receipt changed its original target request')
+    if artifact['path'] == marker:
+        encoded = document(raw, 65536)  # LanceSink's original native marker format.
+        proof = dict(path=marker, bytes=len(encoded), sha256=sha256(encoded).hexdigest())
+    else:
+        proof = {key: native[key] for key in ('path', 'bytes', 'sha256')}
+    if type(artifact.get('bytes')) is not int or artifact['bytes'] != proof['bytes']:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed Lance material changed its registered size')
+    return proof
 
 
 def write_history_target(declaration, *, bounds):

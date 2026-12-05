@@ -1507,6 +1507,9 @@ def verify_action_programs(action, graph, physical, sealed, *, store, bounds, lo
                 continue
             from demiflow.execution.seal.thread_programs import owner
             live_binding = owner(action)
+        if node not in graph.jobs:
+            from demiflow.execution.operator_bindings.deployment import prepare_program_declarations
+            prepare_program_declarations(node.kernel)
         program = verify_dataflow_program(node.program_ref, expected_pin=expected, store=store,
                                           bounds=bounds, loading_bytes=loading_bytes, deadline=deadline, live_binding=live_binding)
         if missing_import is None and expected.get('import_policy') != PROJECT_IMPORTS:
@@ -1618,7 +1621,7 @@ def load_worker_programs(assignment: WorkerAssignment, *, store: RunArtifactStor
     if physical.native_call_schema is not None or assignment.native_call_schema is not None:
         from demiflow.execution.contracts.dataflow_kinds import require_native_work_identity
         require_native_work_identity(physical, assignment=assignment)
-    if physical.chunk_policies and dict(assignment.chunk_policies) != dict(physical.chunk_policies):
+    if physical.chunk_policies and dict(assignment.chunk_policies or {}) != dict(physical.chunk_policies):
         raise DataflowError('FENCED', 'Chunk programs lack the original sealed assignment domain')
     from demiflow.execution.contracts.operator_execution import require_execution_contract
     require_execution_contract(graph)
@@ -1658,6 +1661,8 @@ def load_worker_programs(assignment: WorkerAssignment, *, store: RunArtifactStor
             programs.request_policy_refs[node.occurrence_id] = refs
         if node.program_ref is None:
             continue
+        from demiflow.execution.operator_bindings.deployment import prepare_program_declarations
+        prepare_program_declarations(node.kernel)
         programs[node.occurrence_id] = verify_dataflow_program(
             node.program_ref, expected_pin=pin["programs"][node.occurrence_id],
             store=store, bounds=bounds, loading_bytes=loading_bytes - retained_program_bytes, deadline=deadline, cache=cache, shared_cache=shared_cache,

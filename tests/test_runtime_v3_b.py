@@ -86,20 +86,13 @@ def worker_env(tmp_path, *, rows=None, queue_depth=None):
                 if pending is not None:
                     pending.automatic = False
                     return pending
-            serial = len(workers)
-            grant = {'grant_id': 'b-grant-' + str(serial),
-                'run_id': execution._action.context.ref.run_id,
-                'attempt': execution._action.context.attempt, 'fence': execution._action.context.fence,
-                'scope_id': runtime_scope_id(execution._physical.plan_id, execution._action.context.attempt),
-                'allocation_id': 'b-alloc-' + uuid.uuid4().hex, 'boot_id': 'b-boot-' + uuid.uuid4().hex,
-                'controller_epoch': execution._action.context.attempt,
-                'plan_revision': execution._physical.plan_revision,
-                'expires_at_ms': int(time.time() * 1000) + 60000}
-            raw = document(grant)
-            grant_ref = driver.store.put(iter([raw]), max_bytes=len(raw), media_type='application/json')
-            lease = WorkerLease(grant['allocation_id'], grant['boot_id'], stage.stage_id,
-                stage.partitions, 'local', 'in-process-test-boundary', grant_ref, grant['expires_at_ms'])
-            assignment = execution._assignment(lease, stage)
+            from test_runtime_v3_real_seams import reader_assignment
+            # This component simulates only host observation. Composition,
+            # original grant and assignment still come from the real scheduler.
+            assignment = reader_assignment(execution, driver, stage)
+            lease = assignment.lease
+            grant = json.loads(b''.join(driver.store.read(lease.grant_ref,
+                max_bytes=driver.bounds.max_control_bytes)))
             driver.journal_service.register_worker(lease, stage.occurrences, business_enabled=False, program_loading=True)
             transport = DirectTransport(driver)
             try:

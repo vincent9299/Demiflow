@@ -218,7 +218,7 @@ def checkpoint_row_format_bound(graph, *, exchanges, sources, splits, policy, bo
     frame, body, codec, layout = _closed_row_sizes(bounds=bounds, policy=policy, **options)
     # Inline sources also retain their complete provenance, even though they
     # have no native parent layout. The smaller scalar metadata is not F0.
-    from demiflow.execution.sources.chunk_metadata import source_chunk_metadata_bounds
+    from demiflow.execution.sources.chunk_metadata import source_chunk_metadata_bounds, source_record_memory_bound
     source_map = {source.source_id: source for source in sources}
     metadata_bounds = [source_chunk_metadata_bounds(source_map[split.source_id], split, bounds=bounds)
                        for split in splits if split.source_id in source_map]
@@ -233,7 +233,10 @@ def checkpoint_row_format_bound(graph, *, exchanges, sources, splits, policy, bo
         return None
     source_frame = source_frame_storage_bound(
         source_record_metadata_bytes=source_record_metadata_bytes, bounds=bounds)
-    source_memory = json_metadata_memory_bound(source_record_metadata_bytes)
+    source_memory = (max((source_record_memory_bound(source_map[split.source_id], split, bounds=bounds)
+                          for split in splits), default=0)
+                     if source_record_metadata_bytes == required_metadata
+                     else json_metadata_memory_bound(source_record_metadata_bytes))
     decoded, tree = frozen_payload_memory_bound(bounds.max_row_bytes)
     frame = max(frame, source_frame)
     body = max(body, decoded + source_memory + 256, source_frame + 256)
@@ -506,7 +509,8 @@ def _finite_entry_counts(graph, *, bounds, stages=()):
         node = nodes[occ]
         if node.kind == 'source':
             cfg = node.kernel.configuration
-            value = cfg.get('row_count', cfg.get('count'))
+            value = (cfg.get('rows') if node.kernel.kind == 'items'
+                     else cfg.get('row_count', cfg.get('count')))
             if type(value) is not int or not 0 <= value < 2**63:
                 value = None
             inputs[occ] = value
@@ -1105,6 +1109,22 @@ def _base_work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, boun
                                   for edge in incoming if specs[edge.edge_id].mode != 'finite_sealed'},
                 transport_tails={edge.edge_id: {target: maximum for target in specs[edge.edge_id].consumer_partitions}
                                  for edge in outgoing}, finite_reads=finite_reads)
+            # Active whole captures preserve the same typed sender frontier
+            # as natural completion. Its per-channel copies coexist with the
+            # frozen worker frontier and must fit the original save/storage
+            # proof as well. Each descriptor belongs to one original edge.
+            for edge, channel in zip((*incoming, *outgoing), channels):
+                if specs[edge.edge_id].mode == 'memory_incremental':
+                    continue  # Its original gap/save proof owns in-flight memory.
+                channel.update(work_id='f' * 64, exact_coverage=None,
+                    closed_inputs=[edge.edge_id] if edge in incoming else [],
+                    emitted_eoi=[edge.edge_id] if edge in outgoing else [],
+                    durable_deliveries={key: value for key, value in durable.items()
+                        if value['edge_id'] == edge.edge_id},
+                    consumed_deliveries={key: value for key, value in consumed.items()
+                        if value == specs[edge.edge_id].channel_id},
+                    transport_tails={edge.edge_id: frontier['transport_tails'][edge.edge_id]}
+                        if edge.edge_id in frontier['transport_tails'] else {})
             try:
                 local_wire = len(document(local, min(bounds.max_state_bytes, bounds.max_control_bytes)))
                 frontier_wire = len(document(frontier, bounds.max_state_bytes))
@@ -1238,6 +1258,17 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds,
             memory=CheckpointMemory(original.memory.capture_bytes+demand['peak_bytes'],
                 original.memory.save_bytes+demand['peak_bytes']))
     return MappingProxyType(result)
+
+
+def measured_checkpoint_workspace_target(*, bounds):
+    """Prefer bounded saving room when the complete asynchronous proof is absent.
+
+    One business snapshot, one selected material snapshot and their control
+    codec share a physical worker. Their declared byte windows provide an
+    allocation target only: decoded shapes remain measured by FrameWorkspace.
+    A partial grant confers no P, background-save capability or new run quota.
+    """
+    return min(bounds.max_resident_bytes, 2 * bounds.max_state_bytes + bounds.max_control_bytes)
 
 
 def capture_memory_bound(graph, stage, *, bounds, splits):
@@ -1374,10 +1405,13 @@ def _whole_capture_component(graph, stages, stage, *, exchanges, sources, splits
     owners = {occ: value.stage_id for value in stages for occ in value.occurrences}
     inputs = [spec for spec in exchanges if any(edge.edge_id == spec.edge_id
         and owners[edge.consumer] == stage.stage_id for edge in graph.edges)]
-    # A finite input has one seal. Durable channel evidence may contain several
-    # original carriers; 11 enforces only the shared pending-event ceiling.
-    refs = (bounds.max_pending_events if any(spec.mode == 'durable_incremental' for spec in inputs)
-            else sum(spec.mode == 'finite_sealed' for spec in inputs))
+    # Use the same original producer topology enforced by 11 at registration.
+    from demiflow.execution.contracts.whole_registration import whole_input_reference_limit
+    refs = whole_input_reference_limit(
+        finite_channels=sum(spec.mode == 'finite_sealed' for spec in inputs),
+        durable_producers=sum(len(spec.producer_partitions) for spec in inputs
+                              if spec.mode == 'durable_incremental'),
+        max_pending_events=bounds.max_pending_events)
     maximum = 2**63 - 1
     ref = dict(store_id='s' * 128, key='\U0010ffff' * 1024, digest='f' * 64,
         size_bytes=maximum, media_type='\U0010ffff' * 256)

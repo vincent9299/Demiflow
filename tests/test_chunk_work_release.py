@@ -55,12 +55,19 @@ def make_worker(run, store, port):
                         'local', 'endpoint', ref, 2**62)
     assignment = NS(**{key: getattr(value, key) for key in
         ('run_id', 'action_id', 'attempt', 'fence', 'plan_id', 'plan_revision')}, lease=lease, bounds=b)
-    root_journal = WorkerJournalClient(transport=object(), lease=lease, bounds=b, action_id=value.action_id)
+    from demiflow.execution.contracts.dataflow import WorkerAssignment, SealedExecution
+    from test_runtime_v3_c import make
+    stage = make('StageSpec', stage_id=w.stage_id, partitions=(w.partition_id,))
+    original_assignment = WorkerAssignment('demiflow.dataflow_assignment.v3', value.run_id,
+        value.action_id, value.attempt, value.fence, value.plan_id, value.plan_revision, lease,
+        SealedExecution(ref, ref, (), ref, ref, (), ref), (stage,), (), (), (), (), b)
+    root_journal = WorkerJournalClient(transport=object(), lease=lease, bounds=b,
+        action_id=value.action_id, assignment=original_assignment)
     services = NS(assignment=assignment, bounds=b, store=store, journal=root_journal)
     mailbox = Mailbox()
     mailbox.try_send = lambda event: (mailbox.send(event), True)[1]
     executor = DataflowWorkerExecutor(services=services, mailbox=mailbox)
-    executor.assignment = assignment
+    executor.assignment = original_assignment
     executor._physical = NS(chunk_policies={value.chunk.domain_id: policy()})
     journal = root_journal.bind_work(w, assignment_epoch=value.assignment_epoch)
     view = store.with_journal(port)
@@ -75,6 +82,7 @@ def make_worker(run, store, port):
     runner.e, runner.bounds, runner._peer = executor, b, peer
     runner._condition = threading.Condition()
     runner._step_lock = threading.Lock()
+    runner._business_owner = None
     runner._wake_generation = 0
     runner._cut_controls = runner._queue = deque()
     runner._inputs_sealed = True
@@ -84,15 +92,22 @@ def make_worker(run, store, port):
     runner._pending_completion_ref = value
     runner._pending_completion_digest = sha256(encode_wire(value, type_name='WorkCompletion', bounds=b)).hexdigest()
     runner._completion_owner = identity(['original-completion', w.work_id])
-    runner._thread = threading.Thread(target=lambda: None)
-    runner._thread.start()
-    runner._thread.join()
+    from demiflow.execution.worker.business_thread import WorkBusinessThread
+    business = WorkBusinessThread(lambda: None, failed=lambda error: pytest.fail(str(error)), wake=lambda: None)
+    executor._business_owner = runner._business_owner = business
+    runner._thread = business.thread
+    business.start()
+    assert business.done.wait(2)
     runner._active_finishes, runner._finite = {}, {}
     runner._fixed_key_exclusion = runner._join_probe = None
     runner._finite_input = runner._terminal_blocks = NS(close=lambda: None)
+    runner._dirty_metrics = set()
     runner._metrics_payload = lambda occurrence: {}
     executor._runner = runner
     executor._relational_regions = {}
+    # This release fixture has no child processes; process birth/retirement
+    # admission is exercised by the original instance-owner tests.
+    executor._process_owner = NS(poll_retired=lambda: ())
     executor._source_run = None
     executor._finite_services = executor._services
     executor._state = 'waiting_accept'
@@ -121,14 +136,14 @@ def test_memory_acceptance_waits_for_actual_exit_keeps_peer_and_replays_exact_di
             with pytest.raises(DataflowError, match='original reference'):
                 ex.receive({**command, 'completion_ref': 'b' * 64})
             ex.receive(command)
-            assert entered.wait(2)
+            assert entered.wait(2), [(event.kind, dict(event.payload)) for event in mailbox.events]
             ex.receive(command)
             assert not mailbox.events and not view._writer_closed
             assert retained['key'] in peer._buffers
             resume.set()
             assert mailbox.ready.wait(3)
             event, = mailbox.events
-            assert event.kind == 'work_released', event
+            assert event.kind == 'work_released', dict(event.payload)
             assert event.schema == 'demiflow.dataflow_event.v5'
             assert event.payload['completion_digest'] == command['completion_ref']
             assert event.payload['completion_ref'] is None
@@ -193,7 +208,7 @@ def test_durable_retirement_requires_actual_same_root_receipt_and_keeps_charges(
             calls.append(cmd.kind)
             return apply_artifact_command(action, cmd, bounds=ex._bounds, binding=binding)
         executor = NS(_physical=p, assignment=NS(run_id=action.context.ref.run_id, action_id=action.action_id),
-            _services=NS(store=NS(_allocation_scope_id=scope), journal=NS(artifact=artifact)))
+            _services=NS(store=NS(allocation_scope_id=scope), journal=NS(artifact=artifact)))
         runner = NS(_work_binding=(w, 1), _pending_completion_ref=ref, _completion_owner=owner)
         before = amounts(ex, scope)[0]
         for invalid in ('f' * 64, source_receipt.operation_id):
@@ -241,7 +256,7 @@ def test_whole_original_command_and_closure_release_stay_unchanged(tmp_path):
             ex.receive(command)
             assert mailbox.ready.wait(3)
             event, = mailbox.events
-            assert event.kind == 'work_released', event
+            assert event.kind == 'work_released', dict(event.payload)
             assert event.schema == 'demiflow.dataflow_event.v4'
             assert dict(event.payload) == {'completion_ref': asdict(ref)}
             assert len(ex._last_released) == 2

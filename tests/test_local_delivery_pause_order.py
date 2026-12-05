@@ -20,7 +20,11 @@ def test_published_local_bodies_keep_original_fifo_across_business_pause(boundar
     runner._work_binding = binding
     runner._paused = runner._inputs_sealed = False
     runner._sealed_cut = None
-    runner.receive = runner._queue.append
+    runner._queue_metadata_bytes = 0
+    def enqueue(command):
+        runner._queue_metadata_bytes += runner._queued_command_bytes(command)
+        runner._queue.append(command)
+    runner.receive = enqueue
     executor = SimpleNamespace(_transport=SimpleNamespace(authorize_local_delivery=lambda command: True),
         _control_lock=RLock(), _runner=runner, _work_binding=binding, _state='started',
         _cancel_event=Event(), _deliver_local=lambda command, *, direct: sent.append((command['delivery_id'], direct)))
@@ -70,6 +74,7 @@ def test_sealed_work_accepts_only_its_already_finished_output_tail(tail):
     runner._condition, runner._inputs_sealed = Condition(), True
     runner._queue = deque()
     runner.partition = 'p0'
+    runner._work_binding = (SimpleNamespace(work_id='original-work'), 7)
     runner._closed_outputs = {'edge'} if tail == 'closed' else set()
     runner._emitted_eoi = runner._reported_output_stops = set()
     edge = SimpleNamespace(edge_id='edge', producer='producer', consumer='consumer')
@@ -77,7 +82,7 @@ def test_sealed_work_accepts_only_its_already_finished_output_tail(tail):
                                _node_specs={'producer': None, 'consumer': None})
     runner._finished = {'producer'} if tail == 'unfinished' else {'producer', 'consumer'}
     runner._finished_inputs = set() if tail == 'missing_eoi' else {('edge', 'p0')}
-    command = dict(kind='close_output', edge_id='unknown' if tail == 'unknown' else 'edge')
+    command = dict(kind='close_output', work_id='original-work', assignment_epoch=7, edge_id='unknown' if tail == 'unknown' else 'edge')
     if tail in {'closed', 'fused'}:
         runner.receive(command)
     else:

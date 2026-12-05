@@ -75,7 +75,7 @@ def _binding(service,event,member,occurrence):
 
 
 def _reply(member):
-    return {key:member[key] for key in ('intent_id','birth_digest','sender_id','request_binding')}
+    return thaw_json({key:member[key] for key in ('intent_id','birth_digest','sender_id','request_binding')})
 
 
 def intent(service,event,*,intent_id,occurrence_id):

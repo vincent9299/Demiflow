@@ -8,7 +8,7 @@ import pytest
 from demiflow.execution.contracts.control_memory import json_memory, journal_request_memory
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.scheduler.control_budget import ControlBudget
-from test_runtime_v3_journal_wakeup import service_env, event, wait_dispatched
+from test_runtime_v3_journal_wakeup import service_env, event, wait_dispatched, authenticate
 
 
 def budget_for(request, *, optional=65536):
@@ -44,14 +44,15 @@ def test_original_request_and_unread_reply_share_one_hold_until_real_ack(tmp_pat
 
 
 def test_rejected_program_rpc_replies_without_dispatch_and_keeps_original_hold(tmp_path, monkeypatch):
-    with service_env(tmp_path) as env:
+    with service_env(tmp_path, active_work=False) as env:
         service = env.service
         lease = service._leases['allocation']
         service.register_worker(lease, (), business_enabled=False, program_loading=False)
         first = event(env, 1)
         # The physical loading RPC has the original five fields; work/cut
         # scope fields are added only after a logical work is bound.
-        request = replace(first, kind='artifact', payload={'operation_id': first.operation_id,
+        request = replace(first, schema='demiflow.dataflow_event.v3', work_id=None, assignment_epoch=None,
+            kind='artifact', payload={'operation_id': first.operation_id,
             'kind': 'begin_staging', 'ref': None, 'owner': 'original-store', 'size_bytes': 32})
         budget, _ = budget_for(request)
         service.bind_control_budget(budget)
@@ -84,9 +85,9 @@ def test_full_ordinary_lane_does_not_take_completion_or_optional_room(tmp_path):
         assert env.service.submit(request)
         wait_dispatched(env.service)
         assert not env.service.submit(event(env, 2))
-        completion = replace(event(env, 3), kind='effect', payload={
+        completion = authenticate(env, replace(event(env, 3), kind='effect', payload={
             'operation_id': event(env, 3).operation_id, 'kind': 'release_unsent',
-            'effect_id': 'effect', 'actor_id': 'actor', 'request_digest': '1' * 64})
+            'effect_id': 'effect', 'actor_id': 'actor', 'request_digest': '1' * 64}))
         assert journal_request_memory(completion, maximum=64 << 20).completion
         assert env.service.submit(completion)
         wait_dispatched(env.service)
@@ -156,9 +157,9 @@ def test_three_blocked_primary_threads_cannot_starve_real_completion_dispatch(tm
             for index in range(3):
                 assert env.service.submit(event(env, index))
             assert entered.wait(2)
-            completion = replace(event(env, 4), kind='effect', payload={
+            completion = authenticate(env, replace(event(env, 4), kind='effect', payload={
                 'operation_id': event(env, 4).operation_id, 'kind': 'release_unsent',
-                'effect_id': 'effect', 'actor_id': 'actor', 'request_digest': '1' * 64})
+                'effect_id': 'effect', 'actor_id': 'actor', 'request_digest': '1' * 64}))
             assert env.service.submit(completion)
             deadline = time.monotonic() + 2
             replies = ()
@@ -227,7 +228,8 @@ def test_unproven_owner_is_not_falsely_reported_as_zero_cost(tmp_path):
         env.service.bind_control_budget(budget)
         # The original read_action remains functional, but its owner has not
         # yet supplied this slice's pure reply bound: diagnostics must be off.
-        unknown = replace(request, kind='read_action', payload={'action_id': env.action.action_id})
+        unknown = authenticate(env, replace(request, kind='read_action', payload={
+            'operation_id': request.payload['operation_id'], 'action_id': env.action.action_id}))
         assert env.service.submit(unknown)
         wait_dispatched(env.service)
         reply, = env.service.poll_replies(max_replies=8)
@@ -236,26 +238,27 @@ def test_unproven_owner_is_not_falsely_reported_as_zero_cost(tmp_path):
         env.service.acknowledge_reply(reply)
 
 
-def test_control_bootstrap_uses_original_carrier_bound_and_same_optional_tail():
+def test_control_bootstrap_uses_original_carrier_bound_and_same_optional_tail(tmp_path):
     from threading import Lock
     from types import SimpleNamespace
     from demiflow.execution.scheduler.driver_control import bind_run_control
     from demiflow.execution.hosts.configuration import driver_control_raw_window
-    run = SimpleNamespace(_object_resource_lock=Lock(), _driver_control_budget=None)
-    local = SimpleNamespace(provider='local', worker_mode='thread')
-    remote = SimpleNamespace(provider='native_remote', worker_mode=None)
-    assert driver_control_raw_window(local) == 0
-    assert driver_control_raw_window(remote) > 1 << 20
-    budget = bind_run_control(run, capacity_bytes=1 << 20, raw_window_bytes=driver_control_raw_window(local))
-    original = dict(budget.capacities)
-    assert sum(original.values()) == 1 << 20
-    tail = budget.acquire(('diagnostic','prior-action'), original['optional'], lane='optional')
-    assert bind_run_control(run, capacity_bytes=1 << 20, raw_window_bytes=0) is budget
-    assert budget.capacities == original and budget.usage()['optional'] == tail.size
-    with pytest.raises(DataflowError, match='RESOURCE_INFEASIBLE'):
-        bind_run_control(run, capacity_bytes=1 << 20, raw_window_bytes=driver_control_raw_window(remote))
-    assert budget.capacities == original and not tail.released
-    tail.release()
+    from demiflow.execution.pipeline.run_context import RunContext
+    with RunContext.start(tmp_path / "run") as run:
+        local = SimpleNamespace(provider='local', worker_mode='thread')
+        remote = SimpleNamespace(provider='native_remote', worker_mode=None)
+        assert driver_control_raw_window(local) == 0
+        assert driver_control_raw_window(remote) > 1 << 20
+        budget = bind_run_control(run, capacity_bytes=1 << 20, raw_window_bytes=driver_control_raw_window(local))
+        original = dict(budget.capacities)
+        assert sum(original.values()) == 1 << 20
+        tail = budget.acquire(('diagnostic','prior-action'), original['optional'], lane='optional')
+        assert bind_run_control(run, capacity_bytes=1 << 20, raw_window_bytes=0) is budget
+        assert budget.capacities == original and budget.usage()['optional'] == tail.size
+        with pytest.raises(DataflowError, match='RESOURCE_INFEASIBLE'):
+            bind_run_control(run, capacity_bytes=1 << 20, raw_window_bytes=driver_control_raw_window(remote))
+        assert budget.capacities == original and not tail.released
+        tail.release()
 
 
 def test_reserved_slot_rejection_keeps_original_ingress_owner(tmp_path):
@@ -279,25 +282,27 @@ def test_reserved_slot_rejection_keeps_original_ingress_owner(tmp_path):
         assert not any(budget.usage().values())
 
 
-def test_original_one_mib_carrier_coexists_with_driver_metadata_and_one_rpc():
+def test_original_one_mib_carrier_coexists_with_driver_metadata_and_one_rpc(tmp_path):
     from threading import Lock
     from types import SimpleNamespace
     from demiflow.execution.scheduler.driver_control import bind_run_control
     from demiflow.execution.hosts.configuration import driver_control_raw_window
-    run = SimpleNamespace(_object_resource_lock=Lock(), _driver_control_budget=None)
-    policy = SimpleNamespace(provider='local', worker_mode='process')
-    raw = driver_control_raw_window(policy)
-    budget = bind_run_control(run, capacity_bytes=1 << 20, raw_window_bytes=raw)
-    assert sum(budget.capacities.values()) == 1 << 20
-    # Real original metadata and artifact-RPC peaks from the small-budget
-    # integration failure. This checks coexistence, not a larger run budget.
-    metadata = budget.acquire(('driver', 'metadata'), 112708)
-    receive = budget.acquire(('driver', 'raw'), 4096 + 3 * raw, lane='ingress')
-    rpc = budget.acquire(('driver', 'rpc'), 133354, lane='ingress')
-    assert metadata is not None and receive is not None and rpc is not None
-    assert budget.transfer(rpc, lane='control', size=132048)
-    reply = budget.acquire(('driver', 'return'), 65536, lane='completion')
-    assert reply is not None
-    for held in (metadata, receive, rpc, reply):
-        held.release()
-    assert not any(budget.usage().values())
+    from demiflow.execution.pipeline.run_context import RunContext
+    with RunContext.start(tmp_path / "run") as run:
+        policy = SimpleNamespace(provider='local', worker_mode='process')
+        raw = driver_control_raw_window(policy)
+        budget = bind_run_control(run, capacity_bytes=1 << 20, raw_window_bytes=raw,
+            control_retained_bytes=112708 + 132048)
+        assert sum(budget.capacities.values()) == 1 << 20
+        # Real original metadata and artifact-RPC peaks from the small-budget
+        # integration failure. This checks coexistence, not a larger run budget.
+        metadata = budget.acquire(('driver', 'metadata'), 112708)
+        receive = budget.acquire(('driver', 'raw'), 4096 + 3 * raw, lane='ingress')
+        rpc = budget.acquire(('driver', 'rpc'), 133354, lane='ingress')
+        assert metadata is not None and receive is not None and rpc is not None
+        assert budget.transfer(rpc, lane='control', size=132048)
+        reply = budget.acquire(('driver', 'return'), 65536, lane='completion')
+        assert reply is not None
+        for held in (metadata, receive, rpc, reply):
+            held.release()
+        assert not any(budget.usage().values())

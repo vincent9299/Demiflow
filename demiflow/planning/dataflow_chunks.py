@@ -379,7 +379,7 @@ def _prove_policies(graph, stages, snapshots, splits, exchanges, residency, poli
 
 
 def _evaluate(graph, stages, snapshots, splits, exchanges, residency, *, plan_revision,
-              policy, bounds, hosts, source_domains, whole_capture=False):
+              policy, bounds, hosts, source_domains, whole_capture=False, max_rows=64):
     paths = _domains(graph, stages, snapshots, splits, source_domains)
     original_edges = {edge.edge_id: edge for edge in graph.edges}
     seeds = {}
@@ -404,7 +404,7 @@ def _evaluate(graph, stages, snapshots, splits, exchanges, residency, *, plan_re
         if mode == 'durable_incremental' and any(
                 policy.store_id not in host.online_reclamation_domains for host in hosts):
             continue
-        rows = min(64, bounds.max_output_rows, bounds.max_pending_events)
+        rows = min(max_rows, bounds.max_output_rows, bounds.max_pending_events)
         while rows:
             policies = {key: ChunkPolicy('demiflow.chunk-policy.v1', key, path, ids,
                 rows, bounds.max_resident_bytes, 2, mode, bounds.max_resident_bytes,
@@ -440,21 +440,23 @@ def plan_chunk_work(graph, stages, snapshots, splits, exchanges, residency, *,
     return (MappingProxyType({}), 0) if value is None else (value[0], value[1])
 
 
-def _compile_chunk_candidate(graph, whole, *, hosts, source_domains):
+def _compile_chunk_candidate(graph, whole, *, hosts, source_domains, max_rows=64):
     """Bind an owner-proved sealed candidate or return the exact whole object."""
     if whole.chunk_policies:
         raise DataflowError('INVALID_CONTRACT', 'Chunk evaluation requires the complete original whole candidate')
     value = _evaluate(graph, whole.stages, whole.sources, whole.splits, whole.exchanges, whole.residency,
         plan_revision=whole.plan_revision, policy=whole.policy, bounds=whole.bounds,
-        hosts=hosts, source_domains=source_domains, whole_capture=whole.checkpoint_storage_bytes is not None)
+        hosts=hosts, source_domains=source_domains, whole_capture=whole.checkpoint_storage_bytes is not None,
+        max_rows=max_rows)
     if value is None:
         return whole
     policies, progress, stages, exchanges, residency = value
-    if whole.schema == 'demiflow.physical_dataflow.v8':
+    if whole.schema in ('demiflow.physical_dataflow.v8', 'demiflow.physical_dataflow.v9'):
         from .dataflow_distribution import bind_layouts
         stages, exchanges = bind_layouts(graph, stages, exchanges)
     candidate = replace(whole, schema=('demiflow.physical_dataflow.v8'
-                        if whole.schema == 'demiflow.physical_dataflow.v8' else 'demiflow.physical_dataflow.v7'),
+                        if whole.schema in ('demiflow.physical_dataflow.v8', 'demiflow.physical_dataflow.v9') else 'demiflow.physical_dataflow.v7'),
+        physical_compositions=None, control_layout=None,
         stages=stages, exchanges=exchanges, residency=residency,
         scopes=tuple(scope for scope in whole.scopes
                      if scope.scope_id in {edge.scope_id for edge in exchanges if edge.scope_id is not None}),

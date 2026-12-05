@@ -34,6 +34,10 @@ def test_cleanup_does_not_accept_retired_report_frames_as_exit_evidence():
     import pytest
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.hosts.endpoints import _EndpointBase
+    from types import SimpleNamespace
+    from test_runtime_v3_c import bounds
     endpoint = _EndpointBase.__new__(_EndpointBase)
-    with pytest.raises(DataflowError, match='retired operator reports'):
+    endpoint._services=SimpleNamespace(bounds=bounds())
+    with pytest.raises(DataflowError) as failure:
         endpoint._accept_final_observations({'final_progress': [{'actor_lifecycle': {'closed': 1}}]})
+    assert failure.value.code=='INVALID_CONTRACT'

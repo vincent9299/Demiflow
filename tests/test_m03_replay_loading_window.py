@@ -33,15 +33,17 @@ def test_real_saved_plan_verification_has_original_loading_hold(tmp_path, monkey
         assert seen and isinstance(result,tuple) and len(result)==2
 
 
-def test_replay_fixture_original_tight_budget_is_not_silently_expanded(tmp_path):
-    import pytest
-    from demiflow.execution.contracts.dataflow_errors import DataflowError
-    # This explicit 4 MiB row / 32 MiB state / 64 MiB control declaration
-    # exceeds 256 MiB after the complete mandatory fixed-instance inventory.
-    with pytest.raises(DataflowError, match='resident budget|Original control reservation') as error:
-        with prepared(tmp_path,data.range(2).map(identity_row),
-                limits={'memory_bytes':256*1024**2},
-                options={'max_active_workers':1,'default_partitions':1}):
-            pytest.fail('Original complete floor must remain refused')
-
-    assert error.value.code == 'RESOURCE_INFEASIBLE'
+def test_replay_fixture_original_budget_uses_bounded_handoff_without_expansion(tmp_path):
+    # Complete fixed fees now participate in transport selection. The same
+    # 256 MiB declaration can stage its original finite source; a prior refusal
+    # is not an invariant when a fully proved legal layout exists.
+    from demiflow.planning.dataflow_place import validate_physical_dataflow
+    with prepared(tmp_path, data.range(2).map(identity_row),
+            limits={'memory_bytes':256*1024**2},
+            options={'max_active_workers':1,'default_partitions':1}) as execution:
+        physical = execution._physical
+        assert physical.bounds.max_resident_bytes == 256*1024**2
+        assert physical.bounds.max_control_bytes == 64*1024**2
+        assert len(physical.stages) == 3
+        assert any(edge.mode != 'memory_incremental' for edge in physical.exchanges)
+        validate_physical_dataflow(execution._graph, physical)

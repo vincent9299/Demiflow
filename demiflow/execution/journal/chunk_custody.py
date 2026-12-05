@@ -101,7 +101,7 @@ def _cleanup(journal, db, origin):
         allocation_id=allocation, boot_id=boot, registered_boot=original['boot_id'], _db=db)
 
 
-def _release_exited_closures(journal, fence, scope_id, origin):
+def _release_exited_closures(journal, fence, scope_id, origin, *, deadline=None):
     """Release only this dead producer's complete/incomplete member roles.
 
     Complete receiver/recovery owners are untouched. The same original release
@@ -109,11 +109,15 @@ def _release_exited_closures(journal, fence, scope_id, origin):
     """
     from demiflow.execution.contracts.recovery_contract import identity
     while True:
+        if deadline is not None:
+            import time
+            if time.monotonic() >= deadline:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Original producer retirement exceeded its deadline')
         with journal.execution_guard(fence) as db:
             if not _cleanup(journal, db, origin):
                 raise DataflowError('FENCED', 'Incomplete closure requires actual original producer exit')
             row = db.execute("SELECT operation_id,root_document,owner,status,release_operation_id FROM runtime_artifact_closures "
-                "WHERE allocation_scope_id=? AND worker_origin=? AND status!='released' "
+                "WHERE allocation_scope_id IS ? AND worker_origin=? AND status!='released' "
                 'ORDER BY operation_id LIMIT 1', (scope_id, origin)).fetchone()
             if row is None:
                 return

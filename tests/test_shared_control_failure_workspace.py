@@ -9,7 +9,7 @@ from demiflow.execution.contracts.control_memory import FAILURE_REPLY_BYTES, jou
 from demiflow.execution.contracts.dataflow_failures import restore_failure
 from demiflow.execution.hosts.endpoints import LocalHostEndpoint
 from demiflow.execution.scheduler.control_budget import ControlBudget
-from test_runtime_v3_journal_wakeup import event, service_env, wait_dispatched
+from test_runtime_v3_journal_wakeup import event, service_env, wait_dispatched, authenticate
 
 
 def shared_budget():
@@ -31,9 +31,9 @@ def completion(env, index):
     # actual reserved -> unsent transition through the bounded service queue.
     env.service.effect(EffectCommand(event(env, index + 1000).operation_id, 'reserve',
                                     'effect', 'actor', '1' * 64, None, {}), lease=None)
-    return replace(request, kind='effect', payload={
+    return authenticate(env, replace(request, kind='effect', payload={
         'operation_id': request.operation_id, 'kind': 'release_unsent',
-        'effect_id': 'effect', 'actor_id': 'actor', 'request_digest': '1' * 64})
+        'effect_id': 'effect', 'actor_id': 'actor', 'request_digest': '1' * 64}))
 
 
 def test_original_shared_failure_waits_for_ack_and_completion_still_progresses(tmp_path, monkeypatch):
@@ -45,7 +45,7 @@ def test_original_shared_failure_waits_for_ack_and_completion_still_progresses(t
         calls = []
         def fail(operation_id, *args, **kwargs):
             calls.append(operation_id)
-            if operation_id == second.operation_id:
+            if operation_id == second.payload['operation_id']:
                 entered.set()
             raise ValueError('original failure ' + operation_id)
         monkeypatch.setattr(env.service, 'reserve', fail)
@@ -74,8 +74,9 @@ def test_original_shared_failure_waits_for_ack_and_completion_still_progresses(t
         for reply in (original.reply, final.reply):
             error = restore_failure(dict(reply.payload))
             assert type(error) is ValueError
-            assert str(error) == 'original failure ' + reply.operation_id
-        assert calls == [first.operation_id, second.operation_id]
+            request = first if reply is original.reply else second
+            assert str(error) == 'original failure ' + request.payload['operation_id']
+        assert calls == [first.payload['operation_id'], second.payload['operation_id']]
         assert budget.usage()['failure'] > 0
         env.service.acknowledge_reply(final)
         assert not any(budget.usage().values())

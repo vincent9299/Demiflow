@@ -73,6 +73,7 @@ class ControlMailbox:
                 self._outbox.append(event)
                 if was_empty and self._on_outbox is not None:
                     self._on_outbox()
+                self._condition.notify_all()
                 owned = True
             try:
                 while not waiter.done:
@@ -108,6 +109,19 @@ class ControlMailbox:
             if was_empty and self._on_outbox is not None:
                 self._on_outbox()
             self._condition.notify_all()
+
+    def wait_ready(self, *, deadline_ms: int) -> bool:
+        """Wait for an existing outbox item without reading or admitting it.
+
+        ``deadline_ms`` is the caller's remaining duration. A readiness hint
+        grants no queue/body credit; only the original drain may transfer it.
+        Closure wakes the waiter without fabricating an event.
+        """
+        if type(deadline_ms) is not int or not 0 < deadline_ms < 2**63:
+            raise DataflowError('INVALID_CONTRACT', 'Mailbox wait requires a positive bounded duration')
+        with self._condition:
+            self._condition.wait_for(lambda: bool(self._outbox) or self._closed, deadline_ms / 1000)
+            return bool(self._outbox)
 
     def drain(self, *, max_events: int, admission=None) -> tuple["WorkerEvent", ...]:
         if max_events < 1:

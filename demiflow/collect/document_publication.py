@@ -167,8 +167,21 @@ class DocumentPublicationSink(Datasink):
             if close is not None:
                 close()
         self._items = prepared
+        from demiflow.execution.storage.record_leaf import record_leaf_metadata_bound
+        # Prepared receipts already fix both original content references. The
+        # publication result preserves them; each leaf append enforces this
+        # ceiling before writing. No generic control-sized row is allocated.
+        shape = receipt_shape_bound(self.target.max_receipt_bytes)
+        leaf_metadata = 0
+        for item in prepared:
+            refs = self._receipt_materials(item['receipt'], retained=retained)
+            leaf_metadata = max(leaf_metadata, record_leaf_metadata_bound(
+                origin=context.commit_id, rows=self.rows,
+                payload_bytes=max(payload, shape['payload_bytes']), material_refs=refs, bounds=self.bounds))
+            del refs
         with ReservedRecordLeaf(self.store, self.bounds, rows=self.rows, payload_bytes=payload,
-                                origin=context.commit_id, retained=self.retained_input + self._control_bytes + retained) as leaf:
+                                origin=context.commit_id, retained=self.retained_input + self._control_bytes + retained,
+                                metadata_limit=leaf_metadata) as leaf:
             for item in prepared:
                 leaf.append(item, material_refs=self._receipt_materials(item['receipt'], retained=retained))
             prepared_ref = leaf.seal()
@@ -180,7 +193,7 @@ class DocumentPublicationSink(Datasink):
         shape = receipt_shape_bound(self.target.max_receipt_bytes)
         receipt_leaf = ReservedRecordLeaf(self.store, self.bounds, rows=self.rows,
             payload_bytes=shape['payload_bytes'], origin=context.commit_id,
-            retained=self.retained_input + self._control_bytes + retained)
+            retained=self.retained_input + self._control_bytes + retained, metadata_limit=leaf_metadata)
         receipt_leaf.__enter__()
         self._receipt_leaf, self._prepared = receipt_leaf, descriptor
         return descriptor

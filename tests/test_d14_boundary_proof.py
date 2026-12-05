@@ -467,3 +467,74 @@ def test_natural_v3_completion_cannot_omit_issued_rows_even_with_real_stop_shape
     completion=replace(completion,channels={channel:dict(kind='whole_frontier',state_ref=asdict(changed))})
     with pytest.raises(DataflowError,match='Natural output ranges differ from its original issued rows'):
         exchange.read_completion_frontiers(completion,physical=physical,store=store,bounds=bounds)
+
+
+def inherited_candidate():
+    """Two original zero-output terminals; one is parked after the first ACK."""
+    from demiflow.execution.contracts.dataflow import CutContribution
+    bounds, store, graph, physical, cut, works, boundaries = fixture()
+    graph = replace(graph, nodes=tuple(replace(node, kind='terminal') for node in graph.nodes),
+        edges=(), terminals=tuple(node.occurrence_id for node in graph.nodes))
+    physical = replace(physical, exchanges=())
+    for work_id, boundary in boundaries.items():
+        output = boundary['outputs'][0]
+        output.update(rows=0, end_output=0, blocks=[], input_slices=[])
+        output['output_id'] = contract.checkpoint_output_id(output, work_id=work_id, bounds=bounds)
+        boundary.update(inputs=[], pending_inputs=[], gaps=[])
+    prior = prove((bounds, store, graph, physical, cut, works, boundaries))
+    parked, current = works['p'], works['c']
+    raw = contract.encode_local_boundary(boundaries[parked.work_id], bounds=bounds)
+    ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=contract.LOCAL_BOUNDARY_MEDIA)
+    allocation, boot, epoch = cut.work_assignments[parked.work_id]
+    original = CutContribution(cut.cut_id, compute_participant_id(parked.stage_id, parked.partition_id),
+        boot, (), {}, {}, (), (), {}, False, schema='demiflow.dataflow_cut_contribution.v5',
+        work_id=parked.work_id, allocation_id=allocation, assignment_epoch=epoch, local_boundary_ref=ref)
+    newer = replace(cut, cut_id=sha('next-cut'), sequence=cut.sequence + 1,
+        work_specs={current.work_id: current},
+        work_assignments={current.work_id: cut.work_assignments[current.work_id]},
+        participants=(compute_participant_id(current.stage_id, current.partition_id),))
+    boundaries[current.work_id]['cut_id'] = newer.cut_id
+    args = dict(cut=newer, physical=physical, graph=graph, store=store, bounds=bounds,
+        delivery_evidence=evidence({current.work_id: boundaries[current.work_id]}, newer, graph, bounds),
+        terminal_evidence={}, prior_proof=prior,
+        inherited_evidence={parked.work_id: dict(work=parked, contribution=original,
+            digest=prior.boundary_digests[parked.work_id])})
+    return boundaries, args, parked.work_id
+
+
+def test_parked_active_boundary_keeps_original_material_and_digest_without_new_event():
+    boundaries, args, parked = inherited_candidate()
+    proof = prove_local_boundaries(boundaries, **args)
+    assert proof.boundary_digests[parked] == args['prior_proof'].boundary_digests[parked]
+    assert parked not in args['delivery_evidence']
+    assert not proof.completed_digests  # Parking cannot invent natural EOI.
+    with pytest.raises(DataflowError, match='original confirmed boundary digest'):
+        prove_local_boundaries(boundaries, **{**args, 'prior_proof': None})
+    changed = deepcopy(boundaries)
+    changed[parked]['outputs'][0]['end_output'] = 1
+    changed[parked]['outputs'][0]['rows'] = 1
+    changed[parked]['outputs'][0]['output_id'] = contract.checkpoint_output_id(
+        changed[parked]['outputs'][0], work_id=parked, bounds=args['bounds'])
+    with pytest.raises(DataflowError, match='original material'):
+        prove_local_boundaries(changed, **args)
+
+
+@pytest.mark.parametrize('mutation', ['missing_work', 'wrong_work', 'bad_digest', 'fresh_cut', 'current_member'])
+def test_inherited_boundary_rejects_forged_members_before_original_material_io(mutation):
+    boundaries, args, parked = inherited_candidate()
+    origin = args['inherited_evidence'][parked]
+    if mutation == 'missing_work':
+        origin.pop('work')
+    elif mutation == 'wrong_work':
+        origin['work'] = replace(origin['work'], work_id=sha('wrong-work'))
+    elif mutation == 'bad_digest':
+        origin['digest'] = None
+    elif mutation == 'fresh_cut':
+        origin['contribution'] = replace(origin['contribution'], cut_id=args['cut'].cut_id)
+    else:
+        args['inherited_evidence'][next(iter(args['cut'].work_specs))] = origin
+    class NoIO:
+        def read(self, *a, **kw):
+            pytest.fail('invalid original membership must be rejected before IO')
+    with pytest.raises(DataflowError, match='FENCED'):
+        prove_local_boundaries(boundaries, **{**args, 'store': NoIO()})

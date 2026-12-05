@@ -28,5 +28,9 @@ def test_each_admitted_frontier_waits_for_its_exact_authority(monkeypatch):
     assert frontier_authorizations_pending(runner)  # Request has no actual event yet.
     runner._frontier_requests[second]=(None,event,1)
     assert not frontier_authorizations_pending(runner)
+    # Receipt of authority is not application of its ordered input closure.
+    # In particular, a local Limit can finish before a late control callback.
+    runner._authorized_closes = {tuple((p['occurrence_id'], p['input_port']) for p in ports)}
+    assert WorkerGraphRunner._whole_drained(runner) is False
     runner._terminal_stops['second']=({'satisfaction':dict(action,limit=4)},1)
     assert frontier_authorizations_pending(runner)  # Another demand cannot settle it.

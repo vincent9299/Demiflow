@@ -486,7 +486,7 @@ class DeliveryExchange:
         entries = [entry for entry in self._inflight.values()
                    if entry.receiver_identity == receiver_identity and entry.payload is not None
                    and entry.edge not in (None, 'terminal') and not entry.admitted
-                   and entry.queue_state != 'direct']
+                   and entry.queue_state not in ('direct', 'whole_direct')]
         capacity, blocked = self._receiver_status.get(receiver_identity, (0, 0))
         if blocked > capacity or any(entry.queue_state == 'sent' for entry in entries):
             return ()
@@ -540,7 +540,7 @@ class DeliveryExchange:
         phase, revision = payload['phase'], payload['revision']
         capacity, blocked = self._receiver_status.get(owner, (0, 0))
         if phase == 'receiver_capacity':
-            if not any(entry.receiver_identity == owner and entry.queue_state != 'direct'
+            if not any(entry.receiver_identity == owner and entry.queue_state not in ('direct', 'whole_direct')
                        for entry in self._inflight.values()):
                 return ()  # Its already retired original work owns no retry.
             self._receiver_status[owner] = max(capacity, revision), blocked
@@ -558,6 +558,16 @@ class DeliveryExchange:
                 raise DataflowError('FENCED', 'Receiver offer differs from its original physical/work binding')
             if entry.queue_state == 'direct':
                 raise DataflowError('FENCED', 'Direct chunk input never entered receiver queue admission')
+            if entry.queue_state == 'whole_direct':
+                # The authenticated fixed registration feeds this receiver's
+                # own bounded queue. Its acceptance receipt creates no second
+                # remote offer; consumption/release still use original ACKs.
+                if phase not in ('queue_accepted', 'queue_deferred'):
+                    raise DataflowError('INVALID_CONTRACT', 'Unknown whole input admission phase')
+                if phase == 'queue_deferred' and (entry.admitted or entry.consumed_rows):
+                    raise DataflowError('INVALID_CONTRACT', 'An adopted whole input cannot defer admission')
+                entry.queue_revision = max(entry.queue_revision, revision)
+                return ()
             if revision <= entry.queue_revision:
                 return ()
             if phase == 'queue_deferred' and (entry.admitted or entry.consumed_rows):
@@ -610,7 +620,7 @@ class DeliveryExchange:
                 target.send_business(dict(payload, work_id=receiver[1][0], assignment_epoch=receiver[1][1]))
             yield target if dispatch else key
 
-    def bind_whole_inputs(self, work, *, receiver, assignment_epoch, parked_channels):
+    def bind_whole_inputs(self, work, *, receiver, assignment_epoch, parked_channels, processed_prefix=None):
         """Bind fixed refs after 15 authorization, before dispatch/work_started.
 
         Return 16's original delivery mapping. No input command, ACK or resource
@@ -618,7 +628,8 @@ class DeliveryExchange:
         """
         from .whole_registration import bind_whole_inputs
         return bind_whole_inputs(self, work, receiver=receiver,
-                                 assignment_epoch=assignment_epoch, parked_channels=parked_channels)
+                                 assignment_epoch=assignment_epoch, parked_channels=parked_channels,
+                                 processed_prefix=processed_prefix)
 
     def activate_whole_inputs(self, registration, *, started_event):
         """Activate only after 08 authenticates this exact original work_started.
@@ -629,7 +640,7 @@ class DeliveryExchange:
         from .whole_registration import activate_whole_inputs
         return activate_whole_inputs(self, registration, started_event=started_event)
 
-    def whole_input_refs(self, work, *, parked_channels=None):
+    def whole_input_refs(self, work, *, parked_channels=None, processed_prefix=None):
         """Project fixed whole inputs without sending or granting consumption.
 
         Existing finite seals are complete. ``parked_channels`` must be 13's
@@ -637,8 +648,13 @@ class DeliveryExchange:
         bare parked payload refs cannot prove their channel or processed range.
         03 freezes the returned refs before dispatch and suppresses duplicate
         finite_input/redelivery for the same work. No state is retired here.
+        A restored work carries 13's confirmed prefix and keeps its original
+        fixed refs; later parked sends use the existing live delivery ledger.
         """
         from .dataflow_channels import _project_whole_input_refs
+        if processed_prefix is not None:
+            from ..contracts.local_boundary import decode_checkpoint_prefix
+            decode_checkpoint_prefix(processed_prefix, bounds=self._bounds)
         refs = {} if parked_channels is None else dict(parked_channels)
         from .dataflow_channels import _whole_input_specs
         inputs = _whole_input_specs(work, self._physical, self._bounds)
@@ -649,7 +665,8 @@ class DeliveryExchange:
                     if spec.channel_id in refs and refs[spec.channel_id] != seal:
                         raise DataflowError('FENCED', 'Whole input changes original finite seal')
                     refs[spec.channel_id] = seal
-            elif spec.mode == 'durable_incremental' and spec.channel_id not in refs and any(
+            elif (spec.mode == 'durable_incremental' and processed_prefix is None
+                  and spec.channel_id not in refs) and any(
                     not entry['consumed'] and entry['payload']['edge_id'] == spec.edge_id
                     and entry['payload']['target_partition'] == work.partition_id for entry in self._parked.values()):
                 raise DataflowError('CAPACITY_PENDING', 'Parked whole input needs original typed channel custody')
@@ -662,6 +679,8 @@ class DeliveryExchange:
             candidate = next((payload for spec, _, complete, members in facts if not complete
                               and spec.edge_id == original['edge_id'] for payload in members
                               if payload['delivery_id'] == key), None)
+            if candidate is None and processed_prefix is not None:
+                continue  # Original live redelivery owns this later input.
             if candidate is None:
                 raise DataflowError('CAPACITY_PENDING', 'Whole input omits an original parked delivery')
             if candidate != original:
@@ -1085,7 +1104,7 @@ class DeliveryExchange:
                     actual.send_business(command)
                 yield target
 
-    def _park_updates(self, cut_id, partition, frontier):
+    def _park_updates(self, cut_id, partition, frontier, *, captured=False):
         from collections.abc import Mapping
         published = frontier.get('durable_deliveries', {})
         consumed = frontier.get('consumed_deliveries', {})
@@ -1105,7 +1124,8 @@ class DeliveryExchange:
                     if key in published and published[key] != payload:
                         raise DataflowError('FENCED', 'Recovered park changed its original delivery material')
                 else:
-                    if published.get(key) != payload and (not entry['consumed'] or key in published):
+                    if (published.get(key) != payload and (not entry['consumed'] or key in published)
+                            and (not captured or key in published)):
                         raise DataflowError('CORRUPT_ARTIFACT', 'park lacks original producer delivery snapshot')
                     if published.get(key) == payload and proof.get('producer') is None:
                         # An abandoned candidate never freezes the only admissible
@@ -1118,7 +1138,7 @@ class DeliveryExchange:
                 if consumed[key] != self._edges[payload['edge_id']].channel_id:
                     raise DataflowError('CORRUPT_ARTIFACT', 'Park consumption belongs to another original channel')
                 update.update(consumed=True, consumer_cut=cut_id)
-            elif entry['consumed'] and entry['consumer_cut'] is None:
+            elif entry['consumed'] and entry['consumer_cut'] is None and not captured:
                 raise DataflowError('CORRUPT_ARTIFACT', 'consumer ACK has no matching input frontier')
             updates.append((key, update))
         growth = sum(len(document([key, {**self._parked[key], **update}]))
@@ -1327,8 +1347,15 @@ class DeliveryExchange:
         if cold:
             from ..contracts.dataflow import ArtifactRef
             for key, entry in tuple(restored.items()):
+                ref = ArtifactRef(**proofs[key]['cold_custody']['ref'])
                 if entry['consumed']:
-                    self._release_parked_material(key, ArtifactRef(**proofs[key]['cold_custody']['ref']))
+                    self._release_parked_material(key, ref)
+                else:
+                    # 13 authenticated this exact ACK's full material closure
+                    # and prior physical exits. That closure now owns replay;
+                    # retire only the redundant previous driver's direct pin.
+                    # The unconsumed delivery and cold proof remain unchanged.
+                    self._store.release(ref, owner=self._park_owner(key))
 
     def record_input_satisfied(self, edge_id, consumer, *, evidence=None):
         """Record original authenticated closure; legacy closure alone grants no R4 proof."""
@@ -1526,12 +1553,12 @@ class DeliveryExchange:
                            or self._edges[edge].chunk_domain_id is not None for edge in values)
                     or len(values) != len(set(values))):
                 raise DataflowError('FENCED', 'frontier facts differ from original sealed channel direction')
-        for edge_id, producer in self.edge_eoi:
-            if producer == partition and edge_id not in state.get('emitted_eoi', ()):
-                raise DataflowError('CORRUPT_ARTIFACT', 'edge EOI lacks actual producer frontier')
+        # Business continues after local capture. A later live EOI or delivery
+        # ACK is not a claim made by this saved frontier. 13 projects candidate
+        # residency from the original saved contributions before publication.
         finished = self._finished_members(partition, state) - self._finished_input_ports
         satisfied = {(edge, partition) for edge in state.get('closed_inputs', ())} - self.satisfied_inputs
-        updates, growth = self._park_updates(cut_id, partition, state)
+        updates, growth = self._park_updates(cut_id, partition, state, captured=True)
         growth += sum(len(document(sorted(values))) for values in (finished, satisfied) if values)
         self._check_control_growth(growth)
         self._install_park_updates(updates)

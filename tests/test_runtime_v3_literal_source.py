@@ -1,10 +1,12 @@
 """Large literal data keeps one original store, cursor and resource authority."""
 from dataclasses import replace
+from functools import partial
 import hashlib
 import json
 import math
 import pickle
 import threading
+import time
 from types import SimpleNamespace as NS
 
 import pytest
@@ -19,6 +21,8 @@ from demiflow.execution.sources.literal_source import items_fingerprint, literal
 from demiflow.execution.contracts.recovery_contract import identity, RecoveryContractError
 from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
 from test_runtime_v3_artifact_accounting import store_fixture
+from test_runtime_v3_ray_terminal_seams import private_ray_provider
+from demiflow.execution.exchange.dataflow_transport import PeerBuffers
 
 # M09-M05-SOURCE-OPEN-OWNERSHIP-T1: this file's writer keeps every source
 # opening owner handed to register_opening and cleans it through that owner.
@@ -93,7 +97,9 @@ def test_large_source_program_excludes_payload_without_changing_code_pin(tmp_pat
         pin=_code_identity_from_value('source',source)
         declaration=ProgramDeclaration('a'*64,None,source,None,pin)
         ref=_stage_one_program(declaration,store=store,bounds=bounds)
-        loaded=verify_dataflow_program(ref,expected_pin=pin,store=store,bounds=bounds)
+        loaded=verify_dataflow_program(ref,expected_pin=pin,store=store,bounds=bounds,
+            loading_bytes=bounds.max_resident_bytes,
+            deadline=time.monotonic()+bounds.timeout_ms/1000)
         assert type(loaded.value) is LiteralSourceReference
         assert loaded.value.count==len(source.items)
         assert loaded.value.items_digest==hashlib.sha256(pickle.dumps(source.items,protocol=4)).hexdigest()
@@ -147,18 +153,30 @@ def test_literal_reader_uses_real_worker_credit_and_releases_buffer_on_failure(t
         runner._queue=__import__('collections').deque()
         runner.services,runner.bounds=services,bounds
         runner._condition=threading.Condition();runner._wake_generation=0
-        runner._peer=NS(_bytes=0, retained_bytes=0);runner._finite_input=None
+        runner._peer=PeerBuffers(bounds=bounds,serve=False);runner._finite_input=None
         runner._checkpoint_metadata_bytes=0
         from demiflow.execution.worker.frame_workspace import FrameWorkspace
         runner.e._frame_workspace=FrameWorkspace(bounds.max_resident_bytes, lambda _: None)
+        account=partial(runner.e._frame_workspace.account_native,bounds=bounds)
+        runner._peer.bind_native_accounting(account,bounds=bounds)
+        for source_reader in runner._source_readers.values():
+            source_reader.bind_native_accounting(account,bounds=bounds)
         reader.bind_frame_call(runner._frame_call)
         assert reader.next_record().status=='record'
         assert reader.retained_bytes>0
-        held.retain(bounds.max_resident_bytes-32)
-        with pytest.raises(DataflowError,match='resident budget'):
-            reader.next_record()
-        assert reader.retained_bytes==0
-        reader.close()
+        # Leave the original complete provider metadata charged while the
+        # kernel holds the rest of the same grant; no second grant is created.
+        held.retain(bounds.max_resident_bytes-runner.e._frame_workspace.native_bytes-32)
+        try:
+            with runner.e._frame_workspace.business_scope():
+                with pytest.raises(DataflowError) as denied:
+                    reader.next_record()
+                assert denied.value.code in {'BUDGET_EXCEEDED', 'CAPACITY_PENDING'}
+            assert reader.retained_bytes==0
+        finally:
+            held.value=None
+            reader.close()
+            runner._peer.close()
 
 
 def test_source_data_quota_rejects_before_snapshot_or_program_can_publish_a_result(tmp_path):
@@ -212,7 +230,7 @@ class InterruptedLiteral(Exception):
     pass
 
 
-def test_real_dataset_literal_original_ack_gc_and_resume(tmp_path,monkeypatch):
+def test_real_dataset_literal_original_ack_gc_and_resume(tmp_path,monkeypatch,*,execution=None,memory_bytes=64*1024**2):
     from demiflow import data
     from demiflow.execution import RunContext
     from demiflow.execution.action_driver.dataflow import DataflowExecution
@@ -220,7 +238,7 @@ def test_real_dataset_literal_original_ack_gc_and_resume(tmp_path,monkeypatch):
     from demiflow.execution.contracts.dataflow import ArtifactRef
     from demiflow.execution.storage.segments import tree_refs
     rows=list(example())
-    limits={'memory_bytes':64*1024**2,'max_row_bytes':8192,'max_batch_bytes':16384,
+    limits={'memory_bytes':memory_bytes,'max_row_bytes':8192,'max_batch_bytes':16384,
             'checkpoint_rows':8,'checkpoint_interval_ms':60000}
     prepare,close,commit=DataflowExecution.prepare,DataflowExecution.close,DataflowCheckpointCoordinator.commit
     first={};boundary={}
@@ -262,7 +280,7 @@ def test_real_dataset_literal_original_ack_gc_and_resume(tmp_path,monkeypatch):
         patch.setattr(DataflowExecution,'close',closed)
         patch.setattr(DataflowCheckpointCoordinator,'commit',committed)
         with pytest.raises(InterruptedLiteral,match='original literal ACK'):
-            with RunContext.start(tmp_path/'run',limits=limits) as run:
+            with RunContext.start(tmp_path/'run',limits=limits,execution=execution) as run:
                 reference=run.ref
                 data.from_items(rows).take_all(max_rows=1_000_000, max_bytes=1024**3)
     # RunContext may finish the original quarantined close after the action's
@@ -290,15 +308,32 @@ def test_real_dataset_literal_original_ack_gc_and_resume(tmp_path,monkeypatch):
             assert data.from_items(rows).take_all(max_rows=1_000_000, max_bytes=1024**3)==rows
 
 
-def test_real_ray_literal_original_ack_gc_and_resume(tmp_path, monkeypatch):
-    ray = pytest.importorskip('ray')
-    from runtime_v3_residency_scenarios import _provider
-    from runtime_v3_support import _RayDataBlocker
-    assert not ray.is_initialized(), 'this test must own its Ray Core cluster'
-    with _provider(NS(root=tmp_path, provider='ray'), workers=3), _RayDataBlocker() as blocked:
-        test_real_dataset_literal_original_ack_gc_and_resume(tmp_path, monkeypatch)
-    assert not blocked.attempts
-    assert not ray.is_initialized()
+def test_real_ray_literal_original_ack_gc_and_resume(tmp_path, monkeypatch, private_ray_provider):
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
+    from demiflow.execution.hosts.pipeline_deployment import PipelineWorkerDeployment, pipeline_worker_binding
+    from demiflow.execution.pipeline.local_kernel import dataset_executor_scope
+    from demiflow.execution.pipeline.run_context import ExecutionConfig
+    from demiflow.planning.dataflow_policy import DEFAULT_LIMITS
+    original = PipelineWorkerDeployment('literal-ray', 'v1', 'ray_core')
+    start = DataflowExecution.start
+    observed = []
+    def actual_ray(execution):
+        assert execution._policy.provider == 'ray_core'
+        assert execution._physical.control_layout['raw_window_bytes'] == 2*MAX_DOCUMENT_BYTES
+        assert execution._action.context.execution.worker_host_ref == original.reference
+        observed.append(execution)
+        return start(execution)
+    monkeypatch.setattr(DataflowExecution, 'start', actual_ray)
+    # Borrow the fixture's private cluster through the current named host,
+    # with its real carrier proof and the platform's default finite memory.
+    # The legacy fixture executor is not this run's configuration authority.
+    with dataset_executor_scope(None), pipeline_worker_binding(original):
+        test_real_dataset_literal_original_ack_gc_and_resume(
+            tmp_path, monkeypatch,
+            execution=ExecutionConfig(worker_host_ref=original.reference, workers=3),
+            memory_bytes=DEFAULT_LIMITS['memory_bytes'])
+    assert len(observed) >= 2  # Original attempt and cold resume both use real Ray.
 
 
 def test_other_finished_split_pending_record_shares_original_worker_grant(tmp_path):
@@ -318,23 +353,32 @@ def test_other_finished_split_pending_record_shares_original_worker_grant(tmp_pa
         runner._queue=__import__('collections').deque()
         runner.services,runner.bounds=services,bounds
         runner._condition=threading.Condition();runner._wake_generation=0
-        runner._peer=NS(_bytes=0, retained_bytes=0);runner._finite_input=None
+        runner._peer=PeerBuffers(bounds=bounds,serve=False);runner._finite_input=None
         runner._checkpoint_metadata_bytes=0
         from demiflow.execution.worker.frame_workspace import FrameWorkspace
         runner.e._frame_workspace=FrameWorkspace(bounds.max_resident_bytes, lambda _: None)
+        account=partial(runner.e._frame_workspace.account_native,bounds=bounds)
+        runner._peer.bind_native_accounting(account,bounds=bounds)
+        for source_reader in runner._source_readers.values():
+            source_reader.bind_native_accounting(account,bounds=bounds)
         for reader in readers:reader.bind_frame_call(runner._frame_call)
+        original_metadata=runner.e._frame_workspace.native_bytes
         try:
             assert readers[0].next_record().status=='record'
             assert readers[0]._literal_rows.retained_bytes==0  # Its one-row split ended.
             assert readers[0].retained_bytes>1024
-            held.retain(bounds.max_resident_bytes-1024)
-            with pytest.raises(DataflowError,match='resident budget'):
-                runner._frame_call(admit_workspace,0,bounds)
+            held.retain(bounds.max_resident_bytes-original_metadata-1024)
+            with runner.e._frame_workspace.business_scope():
+                with pytest.raises(DataflowError) as denied:
+                    runner._frame_call(admit_workspace,0,bounds)
+                assert denied.value.code == 'BUDGET_EXCEEDED'
             # Only the original downstream acknowledgement releases that owner.
             readers[0].acknowledge_output()
             runner._frame_call(admit_workspace,0,bounds)
         finally:
+            held.value=None
             for reader in readers:reader.close()
+            runner._peer.close()
         assert all(reader.retained_bytes==0 for reader in readers)
 
 
@@ -385,7 +429,9 @@ def test_legacy_large_program_and_source_carriers_remain_readable(tmp_path,monke
             ref=_stage_one_program(declaration,store=store,bounds=bounds)
             snapshot=snapshot_source(source,action=NS(action_id='literal-legacy'),store=store,bounds=bounds, policy=_policy(store))
         assert snapshot.manifest_ref is None and literal_reference(source,bounds) is not None
-        loaded=verify_dataflow_program(ref,expected_pin=pin,store=store,bounds=bounds)
+        loaded=verify_dataflow_program(ref,expected_pin=pin,store=store,bounds=bounds,
+            loading_bytes=bounds.max_resident_bytes,
+            deadline=time.monotonic()+bounds.timeout_ms/1000)
         services=services_for(store,bounds,snapshot,loaded.value)
         split=plan_source_splits(snapshot,source,target_partitions=1,bounds=bounds, required_domain='literal-domain')[0]
         reader=open_source_reader(snapshot,split,cursor=None,services=services, register_opening=register_opening)
@@ -433,19 +479,30 @@ def test_literal_root_authentication_failure_releases_manifest_workspace(tmp_pat
         runner._queue=__import__('collections').deque()
         runner.services,runner.bounds=services,bounds
         runner._condition=threading.Condition();runner._wake_generation=0
-        runner._peer=NS(_bytes=0, retained_bytes=0);runner._finite_input=None
+        runner._peer=PeerBuffers(bounds=bounds,serve=False);runner._finite_input=None
         runner._checkpoint_metadata_bytes=0
         from demiflow.execution.worker.frame_workspace import FrameWorkspace
         runner.e._frame_workspace=FrameWorkspace(bounds.max_resident_bytes, lambda _: None)
+        account=partial(runner.e._frame_workspace.account_native,bounds=bounds)
+        runner._peer.bind_native_accounting(account,bounds=bounds)
+        for source_reader in runner._source_readers.values():
+            source_reader.bind_native_accounting(account,bounds=bounds)
+        original_metadata=runner.e._frame_workspace.native_bytes
         observed=[]
         def shared(function,*args,**kwargs):
             if function is read_document and args[0]!=snapshot.manifest_ref:
                 observed.append(reader.retained_bytes)
-                held.retain(bounds.max_resident_bytes-32)
+                held.retain(bounds.max_resident_bytes-original_metadata-32)
             return runner._frame_call(function,*args,**kwargs)
         reader.bind_frame_call(shared)
-        with pytest.raises(DataflowError,match='resident budget'):
-            reader.next_record()
-        assert observed and observed[0]>0
-        assert reader.retained_bytes==0
-        reader.close()
+        try:
+            with runner.e._frame_workspace.business_scope():
+                with pytest.raises(DataflowError) as denied:
+                    reader.next_record()
+                assert denied.value.code in {'BUDGET_EXCEEDED', 'CAPACITY_PENDING'}
+            assert observed and observed[0]>0
+            assert reader.retained_bytes==0
+        finally:
+            held.value=None
+            reader.close()
+            runner._peer.close()

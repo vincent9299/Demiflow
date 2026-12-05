@@ -4,7 +4,6 @@ import json
 import multiprocessing as mp
 import os
 
-import cloudpickle
 import pytest
 
 from demiflow import data
@@ -44,7 +43,8 @@ def test_envelope_is_closed_frozen_and_legacy_only_observational(tmp_path):
 
 
 def test_readonly_payload_extent_and_fd_are_released_only_after_real_close(tmp_path):
-    raw = cloudpickle.dumps({'payload': b'x' * 100})
+    from test_program_payload import encoded, loading
+    raw, proof = encoded({'payload': b'x' * 100})
     with store_fixture(tmp_path) as (_, writable, _):
         ref = writable.put(iter((raw,)), max_bytes=len(raw), media_type='application/octet-stream')
         store = RunArtifactStore(root=writable.root, store_id=writable.store_id, journal=None,
@@ -52,10 +52,10 @@ def test_readonly_payload_extent_and_fd_are_released_only_after_real_close(tmp_p
         original = store.open_file_slots
         try:
             with pytest.raises(DataflowError, match='no original allocation'):
-                load_payload(store.read(ref, max_bytes=len(raw)), store=store, payload_ref=ref, bounds=store._bounds)
+                load_payload(store.read(ref, max_bytes=len(raw)), store=store, payload_ref=ref, bounds=store._bounds, **loading(store, proof))
             with allocation_envelope(envelope(tmp_path / 'allocation', size=len(raw))):
                 assert load_payload(store.read(ref, max_bytes=len(raw)), store=store, payload_ref=ref,
-                                    bounds=store._bounds) == {'payload': b'x' * 100}
+                                    bounds=store._bounds, **loading(store, proof)) == {'payload': b'x' * 100}
                 with allocation_temporary_file(max_bytes=len(raw), max_io_bytes=32, store=store,
                                                deadline_ms=1000) as stream:
                     stream.write(raw)
@@ -129,10 +129,17 @@ def increment(row):
 
 
 @pytest.mark.parametrize('mode', ['thread', 'process'])
-def test_real_sdk_original_worker_loads_through_writable_scratch(tmp_path, mode):
-    with RunContext.start(tmp_path / 'sdk', execution=ExecutionConfig(worker_mode=mode)):
-        assert data.range(3).map(increment).take_all(max_rows=3, max_bytes=4096) == [
-            {'id': 1}, {'id': 2}, {'id': 3}]
+@pytest.mark.parametrize('terminal_bytes', [4096, 16 << 20])
+def test_real_sdk_original_worker_loads_through_writable_scratch(tmp_path, mode, terminal_bytes):
+    def run():
+        with RunContext.start(tmp_path / 'sdk', execution=ExecutionConfig(worker_mode=mode)):
+            return data.range(3).map(increment).take_all(max_rows=3, max_bytes=terminal_bytes)
+    if terminal_bytes == 4096:
+        with pytest.raises(DataflowError, match='bounded terminal window') as failure:
+            run()
+        assert failure.value.code == 'BUDGET_EXCEEDED'
+    else:
+        assert run() == [{'id': 1}, {'id': 2}, {'id': 3}]
 
 
 def test_real_managed_training_inherits_one_admitted_scratch_grant(tmp_path):

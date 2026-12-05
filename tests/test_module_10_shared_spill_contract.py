@@ -120,6 +120,13 @@ def test_original_large_input_sort_unknown_write_capture_restore_and_last_releas
         port.push(Record(hashlib.sha256(str(i).encode()).hexdigest(),{'index':i},None,row,size,i))
     port.finish()
     assert input_bytes > grant and store.charged > 0
+    charged = store.charged
+    with pytest.raises(DataflowError, match='codec workspace exceeds original resident budget'):
+        port.snapshot()
+    assert store.charged == charged  # Capture cannot perform hidden storage writes.
+    # This shared-spill scenario prepares the remaining input in its original
+    # business window before capturing immutable material; the 8 MiB grant stays.
+    port._flush(persist=True)
     image=port.snapshot()
     inputs=[ref for ref in image['refs'] if type(ref) is ArtifactRef]
     assert inputs
@@ -183,3 +190,24 @@ def test_engine_sort_cannot_fall_back_to_unscoped_storage_and_phases_are_distinc
     other=replace(spec,configuration={**thaw_json(spec.configuration),'occurrence_id':'d'*64})
     with pytest.raises(DataflowError,match='another original kernel'):
         _spill_operation(other,service,phases[0],0)
+
+
+def test_ordinary_reliable_input_keeps_original_store_but_memory_input_cannot_bypass_scope():
+    from test_runtime_v3_c import make
+    from demiflow.execution.kernels.ordering import _spill_operation
+    _,bounds=resolve_runtime_policy({}, {},provider='local')
+    spec=compile_kernel_spec(SortOp(('id',)),program_ref=None,bounds=bounds)
+    spec=replace(spec,configuration={**thaw_json(spec.configuration),'occurrence_id':'a'*64})
+    stage=make('StageSpec',occurrences=('a'*64,),partitions=('partition',),kernel_spill_bytes=None)
+    work=make('PartitionWork',stage_id=stage.stage_id,partition_id=stage.partitions[0])
+    edge=make('ExchangeSpec',mode='finite_sealed',scope_id='original-finite',
+        consumer_partitions=(work.partition_id,))
+    assignment=make('WorkerAssignment',stages=(stage,),inputs=(edge,))
+    service=NS(assignment=assignment,work=work)
+    assert _spill_operation(spec,service,['sort','run'],0)=={}
+    service.assignment=replace(assignment,inputs=(replace(edge,mode='memory_incremental',scope_id=None),))
+    with pytest.raises(DataflowError,match='no original shared'):
+        _spill_operation(spec,service,['sort','run'],0)
+    service.assignment=replace(assignment,stages=(replace(stage,kernel_spill_bytes={'a'*64:65536}),))
+    with pytest.raises(DataflowError,match='no original shared'):
+        _spill_operation(spec,service,['sort','run'],0)

@@ -71,6 +71,12 @@ def checkpoint_capture_memory(graph, stage, *, bounds, splits, sources, stages=(
     return capture_memory_bound(graph, stage, bounds=bounds, splits=splits)
 
 
+def measured_checkpoint_workspace_target(*, bounds):
+    """Read 09's optional allocation target, never an asynchronous proof."""
+    from demiflow.execution.worker.checkpoint_budget import measured_checkpoint_workspace_target as query
+    return query(bounds=bounds)
+
+
 def checkpoint_business_minimum(*, bounds):
     """Ask 12 for ordinary completion space, outside checkpoint authority."""
     from demiflow.execution.outputs.sinks import completion_business_minimum

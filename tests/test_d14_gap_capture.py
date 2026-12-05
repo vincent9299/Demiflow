@@ -76,6 +76,7 @@ def test_gap_retains_same_body_after_business_close_and_saves_only_missing_spars
     gap = capture(bounds, processed)
     gap.adopt(value, body.retain())
     body.close(); gc.collect()
+    gap.release_saved_bodies()  # Unsaved rows still own the actual borrow.
     assert b.drain_releases() == 0 and not released
     with pytest.raises(DataflowError, match='frontier'):
         gap.snapshot()
@@ -91,8 +92,12 @@ def test_gap_retains_same_body_after_business_close_and_saves_only_missing_spars
                                    max_bytes=ref.size_bytes, max_rows=1))
     assert rows[0].inline['value'] == 'second-at-route-2'
     assert gap.persist(store=store, owner='original-P', frame_call=frame_call) == 0
-    gap.close(); gc.collect()
+    gap.release_saved_bodies(); gc.collect()
     assert b.drain_releases() == 1 and released == [True]
+    assert gap.snapshot() == saved  # Material/identity survives physical release.
+    gap.release_saved_bodies()  # Idempotent; no synthetic ACK or new material.
+    gap.close(); gc.collect()
+    assert b.drain_releases() == 0 and released == [True]
     a.release(locator['key']); a.close(); b.close()
 
 
@@ -109,6 +114,8 @@ def test_close_during_real_saver_does_not_release_hold_and_retransmission_is_ide
         def put(self, chunks, **kwargs):
             with pytest.raises(DataflowError, match='saver is active'):
                 gap.close()
+            with pytest.raises(DataflowError, match='saver is active'):
+                gap.release_saved_bodies()
             return super().put(chunks, **kwargs)
     gap.persist(store=Store(), owner='P', frame_call=frame_call)
     gap.set_frontier(frontier(value)); assert gap.snapshot() is not None

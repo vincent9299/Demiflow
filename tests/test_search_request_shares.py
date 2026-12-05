@@ -41,7 +41,7 @@ def test_real_child_uses_original_account_and_actual_byte_budget(tmp_path, monke
         assert len(repeated) == 1
         assert run.journal.budget_consumed('raw_wire_bytes') > 0
         assert run.journal.budget_consumed('raw_disk_bytes') == 0
-        assert not run.request_shares._senders
+        assert not run._request_shares._senders
         report = run.report()
         assert 'search-test-credential' not in str(report)
         assert report['diagnostics']['availability'] == 'disabled'
@@ -60,9 +60,9 @@ def test_redirect_gets_a_new_grant_for_the_actual_target(tmp_path, monkeypatch, 
     config = replace(config, request_resources=resources, request_policies={'shared': policy})
     selected = []
     original = WorkerJournalClient.request_quota_shares
-    def observe(self, occurrence, request):
+    def observe(self, occurrence, request, *, child_intent_id=None):
         selected.append(request.identity)
-        return original(self, occurrence, request)
+        return original(self, occurrence, request, child_intent_id=child_intent_id)
     monkeypatch.setattr(WorkerJournalClient, 'request_quota_shares', observe)
     with RunContext.start(tmp_path / 'run', execution=config) as run:
         rows = search(session(tmp_path, engines), 'redirect').take_all(max_rows=4, max_bytes=1024**2)
@@ -73,7 +73,7 @@ def test_redirect_gets_a_new_grant_for_the_actual_target(tmp_path, monkeypatch, 
         with run.journal._connection() as db:
             assert db.execute('SELECT count(*),sum(finalized) FROM runtime_raw_attempts').fetchone() == (2,2)
         assert selected[0].account == 'account' and selected[0].replica == 'replica'
-        assert not run.request_shares._senders
+        assert not run._request_shares._senders
 
 
 def test_unmatched_actual_header_is_rejected_before_any_http(tmp_path, monkeypatch, engines, server):
@@ -95,9 +95,9 @@ def test_two_workers_wait_until_first_real_response_closes(tmp_path, monkeypatch
     first, waited, release = threading.Event(), threading.Event(), threading.Event()
     received, failures, holders = [], [], set()
     original = WorkerJournalClient.request_quota_shares
-    def observe(self, occurrence, request):
+    def observe(self, occurrence, request, *, child_intent_id=None):
         holders.add(self._lease.allocation_id)
-        reply = original(self, occurrence, request)
+        reply = original(self, occurrence, request, child_intent_id=child_intent_id)
         from demiflow.execution.contracts.request_shares import ShareWait
         if reply == ShareWait('capacity'):
             waited.set()
@@ -138,7 +138,7 @@ def test_two_workers_wait_until_first_real_response_closes(tmp_path, monkeypatch
         assert len(rows) == len(received) == 2
         assert received == ['Bearer search-test-credential'] * 2
         assert run.journal.budget_consumed('requests') == 2
-        assert not run.request_shares._senders
+        assert not run._request_shares._senders
 
 
 @pytest.mark.parametrize('field', ['session', 'attempt'])
@@ -157,7 +157,7 @@ def test_replaced_child_session_cannot_obtain_an_http_grant(tmp_path, monkeypatc
         assert rows[0]['found'][0]['status'] != 'ok'
         assert not server[1]
         assert run.journal.budget_consumed('requests') == 0
-        assert not run.request_shares._senders
+        assert not run._request_shares._senders
 
 
 def test_killed_http_child_keeps_unknown_bytes_until_original_owner_exits(tmp_path, monkeypatch, engines, server):
@@ -170,11 +170,11 @@ def test_killed_http_child_keeps_unknown_bytes_until_original_owner_exits(tmp_pa
         await original_start(self, context)
         if self.process not in processes:
             processes.append(self.process)
-    def observe_return(self, command):
+    def observe_return(self, command, *, child_intent_id=None):
         if command.idle_concurrency:
             assert processes and all(p.returncode is not None for p in processes)
         returned.append(command)
-        return original_return(self, command)
+        return original_return(self, command, child_intent_id=child_intent_id)
     monkeypatch.setattr(Worker, 'start', observe_start)
     monkeypatch.setattr(WorkerJournalClient, 'return_quota_shares', observe_return)
     def kill():
@@ -183,7 +183,11 @@ def test_killed_http_child_keeps_unknown_bytes_until_original_owner_exits(tmp_pa
             while not server[1] and time.monotonic() < limit:
                 time.sleep(.01)
             assert server[1] and processes and not returned
-            processes[0].kill()
+            import os, signal
+            from demiflow.resources.process_unit import birth_start
+            child = processes[0]
+            assert birth_start(child.pid) == child.birth.command['start']
+            os.kill(child.pid, signal.SIGKILL)
         except BaseException as exc:
             failures.append(exc)
     with pytest.raises(DataflowError, match='without confirmed actual usage'):
@@ -200,7 +204,7 @@ def test_killed_http_child_keeps_unknown_bytes_until_original_owner_exits(tmp_pa
                     attempt, = db.execute('SELECT requests,granted,finalized,disk_bytes FROM runtime_raw_attempts').fetchall()
                 assert attempt == (1, 131072, 0, 0)
                 assert run.journal.budget_consumed('raw_wire_bytes') == 131072
-    assert not run.request_shares._senders
+    assert not run._request_shares._senders
 
 
 def test_changed_actual_account_does_not_reuse_another_accounts_search(tmp_path, monkeypatch, engines, server):

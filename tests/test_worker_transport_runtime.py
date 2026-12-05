@@ -272,23 +272,25 @@ def test_late_terminal_satisfaction_does_not_reopen_a_sealed_finished_work():
     runner._inputs_sealed, runner._finished = True, {'terminal'}
     runner._wake_generation = 0
     runner._checkpoint_wait_notification = lambda: None
+    runner._work_binding = (SimpleNamespace(work_id='a' * 64), 1)
+    command = {'kind': 'satisfy', 'work_id': 'a' * 64, 'assignment_epoch': 1}
     # The real business loop has sealed completed output and returned; the
     # driver now receives the last terminal delivery and asks it to stop again.
-    runner.receive({'kind': 'satisfy'})
+    runner.receive(command)
     assert not runner._queue, 'Duplicate satisfaction stranded work after its business owner exited'
     # The original driver broadcasts satisfaction to source/transform workers
     # too; this command has no terminal operation there, before or after seal.
     runner.e._node_specs = {'source': SimpleNamespace(kind='source')}
     for sealed in (True, False):
         runner._inputs_sealed = sealed
-        runner.receive({'kind': 'satisfy'})
+        runner.receive(command)
         assert not runner._queue
     # A sealed flag alone cannot claim a terminal really completed.
     runner.e._node_specs = {'terminal': SimpleNamespace(kind='terminal')}
     runner._inputs_sealed = True
     runner._finished.clear()
-    runner.receive({'kind': 'satisfy'})
-    assert list(runner._queue) == [{'kind': 'satisfy'}]
+    runner.receive(command)
+    assert list(runner._queue) == [command]
 
 
 def test_legacy_recovery_requires_each_target_tail_before_reopening_business():
@@ -451,7 +453,13 @@ def test_direct_receiver_uses_its_original_context_and_cannot_overlap_business_s
     runner.e = SimpleNamespace(_work_binding=runner._work_binding, _cancel_event=threading.Event())
     from demiflow.execution.worker.frame_workspace import FrameWorkspace
     runner.e._frame_workspace = FrameWorkspace(1024, lambda owner: None)
-    runner.bounds = object()
+    from test_runtime_v3_x import make_bounds
+    runner.bounds = make_bounds(timeout_ms=2000)
+    runner.services = SimpleNamespace(check_stop=lambda: None)
+    runner._enter_node = lambda occurrence: None
+    runner._leave_node = lambda previous: None
+    runner._calls = None
+    runner._dirty_metrics = set()
     runner._frame_call = lambda *args, **kwargs: None
     runner._condition = threading.Condition()
     runner._step_lock = threading.Lock()
@@ -463,7 +471,11 @@ def test_direct_receiver_uses_its_original_context_and_cannot_overlap_business_s
     runner._direct_context = receiver_context
     runner._wake_generation = 0
     observed = []
-    runner._receive_delivery = lambda payload, prefetched: observed.append((marker.get(), threading.get_ident()))
+    def receive(payload, *, prefetched, reservations, owner):
+        observed.append((marker.get(), threading.get_ident()))
+        return 1
+        yield  # The original resumable delivery entry is an iterator.
+    runner._receive_delivery_owned = receive
     runner.partition = 'receiver-partition'
     runner._finished = set()
     runner.e._kernels = {}

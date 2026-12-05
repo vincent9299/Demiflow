@@ -81,7 +81,7 @@ def receive_terminal_stop(runner, command):
         pending = getattr(runner, '_authorized_closes', None)
         if pending is None:
             pending = runner._authorized_closes = set()
-        if downstream:
+        if downstream or multi and not local:
             pending.add(tuple((port['occurrence_id'], port['input_port']) for port in facts['affected_inputs']))
         else:
             pending.add(occurrence)
@@ -132,7 +132,9 @@ def permit_logical_close(runner, occurrence, *, ports=None):
     # local count. Downstream authority closes only its explicitly covered
     # inputs; it must not invent a local Limit report or wait for one.
     covered = {p['input_port'] for value, _ in getattr(runner, '_terminal_stops', {}).values()
-        if value['satisfaction']['schema'] == 'demiflow.work_satisfaction.v3'
+        if (value['satisfaction']['schema'] == 'demiflow.work_satisfaction.v3'
+            or value['satisfaction']['schema'] == 'demiflow.work_satisfaction.v2'
+            and value['satisfaction']['kind'] == 'action_take')
         for p in value['satisfaction']['affected_inputs'] if p['occurrence_id'] == occurrence}
     requested = ({edge.input_port for edge in runner._incoming.get(occurrence, ())}
                  if ports is None else set(ports))

@@ -87,7 +87,9 @@ def test_valid_resume_adopts_both_original_windows_then_opens_same_runner():
     assert runner._checkpoint_window._output_held['e'*64] == [1, 64, 1]
     assert runner._source_quantum == 10 and runner._observation_rows == 4
     assert runner._publication_overlap and not runner._paused and runner._cut is None
-    assert not runner._consumed_deliveries and runner._source_rows_since_cut == 0
+    # A source grant is not a checkpoint ACK, even when both share a resume.
+    assert runner._consumed_deliveries == {'delivery': 1}
+    assert runner._source_rows_since_cut == 0
     runner._source_window.accept_slice(1, 32)
     runner._resume_business(command)
     assert runner._source_window.available() == (1, 96)  # No replay replenishment.

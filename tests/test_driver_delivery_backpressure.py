@@ -11,11 +11,15 @@ def event(kind, owner='producer'):
     return SimpleNamespace(kind=kind, allocation_id=owner, work_id=owner, assignment_epoch=1)
 
 
-def test_full_data_lane_preserves_eoi_order_but_polls_and_processes_consumer_ack():
+def test_deferred_data_preserves_eoi_order_and_original_global_ack_slot():
     driver = DataflowExecution.__new__(DataflowExecution)
     data, eoi, ack = event('data'), event('eoi'), event('ack', 'consumer')
     driver._polled_events = deque((data, eoi))
-    driver._bounds = SimpleNamespace(max_pending_events=2)
+    driver._control_poll_rotation = 0
+    driver._control_residency = None
+    # Two retained business events plus one actual receipt share the original
+    # global ceiling. A full two-slot deque cannot authorize a third read.
+    driver._bounds = SimpleNamespace(max_pending_events=3)
     driver._services = SimpleNamespace(execution_shares=None, journal_service=SimpleNamespace(
         poll_replies=lambda **kw: ()))
     polls, handled = [], []
@@ -24,7 +28,8 @@ def test_full_data_lane_preserves_eoi_order_but_polls_and_processes_consumer_ack
         polls.append(kwargs['max_events'])
         return (outgoing.popleft(),) if outgoing else ()
     def poll_full(**kwargs):
-        raise AssertionError('Original producer queue is already at its admitted ceiling')
+        assert kwargs['max_events'] == 1
+        return ()  # Original producer events are already owned by the driver.
     driver._endpoints = {'producer': SimpleNamespace(poll=poll_full),
                          'consumer': SimpleNamespace(poll=poll_consumer)}
     driver._validate_event = lambda value: None
@@ -38,4 +43,4 @@ def test_full_data_lane_preserves_eoi_order_but_polls_and_processes_consumer_ack
     assert handled == [ack] and list(driver._polled_events) == [data, eoi]
     driver._poll_control(time.monotonic() + 1)
     assert handled == [ack, data, eoi] and not driver._polled_events
-    assert polls == [2, 2]
+    assert polls == [1, 1]

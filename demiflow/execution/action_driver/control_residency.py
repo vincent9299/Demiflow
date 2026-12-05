@@ -10,7 +10,7 @@ from demiflow.execution.contracts.control_memory import (
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
-def bind_control_budget(run, *, physical, actual_execution, reservation):
+def bind_control_budget(run, *, physical, actual_execution, reservation, hosts=()):
     """Bind the original account only within its sealed carrier declaration.
 
     ``actual_execution`` is the original frozen RunContext configuration.
@@ -26,7 +26,7 @@ def bind_control_budget(run, *, physical, actual_execution, reservation):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'New execution requires its sealed control layout')
     declared = dict(raw_window_bytes=sealed['raw_window_bytes'],
         operation_bytes=sealed['operation_bytes'] - reservation.operation_bytes)
-    actual = control_carrier_requirements(actual_execution, bounds=physical.bounds)
+    actual = control_carrier_requirements(actual_execution, bounds=physical.bounds, hosts=hosts)
     if actual is None:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Control carrier lacks its original complete declaration')
     if any(actual[key] > declared[key] for key in ('raw_window_bytes', 'operation_bytes')):
@@ -48,7 +48,7 @@ def bind_control_budget(run, *, physical, actual_execution, reservation):
     return bind_run_control(run, **arguments)
 
 
-def verify_replay_programs(action, graph, physical, sealed, *, store, bounds, deadline):
+def verify_replay_programs(action, graph, physical, sealed, *, store, bounds, deadline, hosts=()):
     """Verify restored code under a live hold in the original run account.
 
     The restored DTOs remain resident beside the sequential loader. Release
@@ -61,7 +61,7 @@ def verify_replay_programs(action, graph, physical, sealed, *, store, bounds, de
         declared=physical.residency.control_reserved_bytes,
         checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes)
     budget = bind_control_budget(action.context, physical=physical,
-        actual_execution=action.context.execution, reservation=reservation)
+        actual_execution=action.context.execution, reservation=reservation, hosts=hosts)
     metadata = owned_control_memory((graph, physical, sealed), maximum=bounds.max_resident_bytes)
     room = budget.available('control')
     if room <= metadata:
@@ -101,7 +101,9 @@ def driver_control_retained_bound(graph, physical, *, bounds):
             physical.splits, physical.chunk_policies), maximum=maximum)
         members, work_bytes, completion_bytes, satisfaction_bytes = 0, 0, 0, 0
         stage_satisfactions = {}
-        chunk_stages = {s.stage_id for s in physical.stages if any(
+        # A domain's source head is one whole work owning the source window.
+        # Only its downstream stages are instantiated once per chunk.
+        chunk_stages = {s.stage_id for s in physical.stages if not set(s.occurrences) & set(graph.sources) and any(
             set(s.occurrences) <= set(cp.occurrences) for cp in physical.chunk_policies.values())}
         # ArtifactRef's original closed fields: bounded UTF32 text plus field,
         # table and int63 shells. No payload or material bodies are included.
@@ -123,8 +125,12 @@ def driver_control_retained_bound(graph, physical, *, bounds):
                 if proof is None:
                     return None
                 inputs = [edge for edge in physical.exchanges if partition in edge.consumer_partitions]
-                refs = (bounds.max_pending_events if any(e.mode == 'durable_incremental' for e in inputs)
-                        else sum(e.mode == 'finite_sealed' for e in inputs))
+                from ..contracts.whole_registration import whole_input_reference_limit
+                refs = whole_input_reference_limit(
+                    finite_channels=sum(e.mode == 'finite_sealed' for e in inputs),
+                    durable_producers=sum(len(e.producer_partitions) for e in inputs
+                                          if e.mode == 'durable_incremental'),
+                    max_pending_events=bounds.max_pending_events)
                 # Work enters original work/owner/start/restore/registration
                 # maps; one input also retains its original delivery mapping.
                 work_bytes += owned_control_memory(work, maximum=maximum) + refs * (3 * ref_bytes + 8192)
@@ -143,6 +149,8 @@ def driver_control_retained_bound(graph, physical, *, bounds):
         if physical.chunk_policies:
             from ..worker.checkpoint_budget import chunk_completion_bound
             for stage in physical.stages:
+                if stage.stage_id not in chunk_stages:
+                    continue
                 policies = [cp for cp in physical.chunk_policies.values()
                             if set(stage.occurrences) <= set(cp.occurrences)]
                 if not policies:
@@ -161,11 +169,15 @@ def driver_control_retained_bound(graph, physical, *, bounds):
                 return None
             capture = proof.memory.capture_bytes + proof.memory.save_bytes
             members += sum(cp.max_pending_chunks * sum(len(s.partitions) for s in physical.stages
-                if set(s.occurrences) <= set(cp.occurrences)) for cp in physical.chunk_policies.values())
-            # UnACKed memory-retirement facts can outlive W, up to the original
-            # bounded custody queue. They retain their full terminal evidence.
+                if s.stage_id in chunk_stages and set(s.occurrences) <= set(cp.occurrences))
+                for cp in physical.chunk_policies.values())
+            # Retirement has its own byte-admitted original custody window;
+            # a full queue requests this same cut before releasing more W.
+            # It does not retain a new full capture per pending-event slot.
             if any(cp.handoff_mode == 'memory_incremental' for cp in physical.chunk_policies.values()):
-                capture *= 1 + bounds.max_pending_events
+                from ..contracts.memory_retirement import retirement_window
+                _, retirement_bytes = retirement_window(bounds=bounds, policies=physical.chunk_policies)
+                capture += 8 * retirement_bytes
         # 32 fixed driver maps, work/owner tuples, metric/source counters and
         # bounded observation history. Per-node/edge values are scalar/ref
         # records; capture requests can coexist once for every logical member.
@@ -194,7 +206,7 @@ def driver_control_retained_bound(graph, physical, *, bounds):
                 for spec in physical.exchanges:
                     edge = edges[spec.edge_id]
                     producer, consumer = owners[edge.producer], owners[edge.consumer]
-                    if stage_satisfactions.get(consumer):
+                    if producer != consumer and stage_satisfactions.get(consumer):
                         r4 += 4 * len(spec.consumer_partitions) * stage_satisfactions.get(producer, 0)
         result = (r4 + 4 * fixed + scalar + registration + (16 + 2 * members) * work_bytes
                   + completion_bytes + capture + 2 * SMALL_REPLY_BYTES)
@@ -209,7 +221,7 @@ _RETAINED_FIELDS = (
     '_works', '_completed_frontier_coordinates', '_phase_work_assignments',
     '_chunk_domains', '_chunk_gc_cursor', '_chunk_metric_origins', '_restored_chunk_metric_rows',
     '_restored_window_frontiers', '_unavailable_node_metric_bases',
-    '_work_satisfactions', '_whole_registrations', '_demand_frontier_requests', '_terminal_frontier_requests', '_restore_indexes', '_work_restore_refs', '_started_works', '_pending_completions', '_last_released_work',
+    '_work_satisfactions', '_restored_input_demands', '_whole_registrations', '_demand_frontier_requests', '_terminal_frontier_requests', '_restore_indexes', '_work_restore_refs', '_started_works', '_pending_completions', '_last_released_work',
     '_lease_by_operation', '_worker_renewals', '_whole_pending', '_terminal_stop_progress', '_terminal_stop_sources', '_terminal_satisfaction',
     '_contributions', '_node_metrics', '_observation_labels', '_graph_finished',
     '_observed_workers', '_current_worker_observations', '_last_checkpoint_outputs',
@@ -260,7 +272,7 @@ class DriverControlResidency:
             if field == '_pending_completions' else getattr(self.execution, field)
             for field in _RETAINED_FIELDS if field != '_chunk_gc_cursor')
         completions = tuple((key, item['work'], item['owner'], item['epoch'],
-                             item['encoded'], item['peak'], item['adopted'])
+                             item['encoded'], item['peak'], item.get('retained_peak'), item['adopted'])
                             for key, item in self._completion_reservations.items())
         cursor = self.execution._chunk_gc_cursor
         cursor_shell, cursor_fields = 0, None
@@ -309,12 +321,15 @@ class DriverControlResidency:
         if hold is None:
             raise DataflowError('CAPACITY_PENDING', 'Whole completion awaits original control room', retryable=True)
         try:
-            self.reserve_retained((work.work_id, work, birth, proof.encoded_bytes, proof.peak_bytes), copies=2)
+            self.reserve_retained((work.work_id, work, birth, proof.encoded_bytes, proof.peak_bytes,
+                min(proof.peak_bytes, proof.decoded_resident_bytes + 2 * SMALL_REPLY_BYTES)), copies=2)
         except BaseException:
             hold.release()  # No work has been dispatched and no reply can exist.
             raise
         self._completion_reservations[work.work_id] = dict(work=work, owner=birth, epoch=None,
-            encoded=proof.encoded_bytes, peak=proof.peak_bytes, hold=hold, adopted=False)
+            encoded=proof.encoded_bytes, peak=proof.peak_bytes,
+            retained_peak=min(proof.peak_bytes, proof.decoded_resident_bytes + 2 * SMALL_REPLY_BYTES),
+            hold=hold, adopted=False)
 
     def bind_completion(self, work, *, owner):
         """Bind the original dispatch epoch without replacing its reserved hold."""
@@ -345,6 +360,24 @@ class DriverControlResidency:
             if item is not None:
                 item['hold'].release()
                 del self._completion_reservations[work_id]
+
+    def retire_confirmed_whole_completion(self, work_id, *, completion_ref):
+        """Drop a released, ACKed DTO when no original receive/return owns it."""
+        with self._completion_lock:
+            item = self.execution._pending_completions.get(work_id)
+            if (item is None or item['completion'].chunk is not None
+                    or item['ref'] != completion_ref
+                    or not all(item[name] for name in ('committed', 'accepted', 'released', 'hold_released'))):
+                return False
+            if (work_id in self._completion_events
+                    or any(loan.item['work'].work_id == work_id for loan in self._prepaid_returns.values())):
+                return False
+            # The caller has ended the original capture/publication round.
+            # Drop the last pending DTO before returning its prepaid memory.
+            del self.execution._pending_completions[work_id]
+            del item
+            self.retire_completion(work_id)
+            return True
 
     def frame_admission(self, endpoint):
         return _FrameAdmission(self, endpoint)
@@ -406,6 +439,8 @@ class DriverControlResidency:
             size += owned_control_memory(pending['completion'], maximum=item['peak'])
         if size > item['peak']:
             raise DataflowError('BUDGET_EXCEEDED', 'Completion receipt exceeds its prepaid processing peak')
+        if size > item['hold'].size and not item['hold'].grow(size - item['hold'].size):
+            return False  # The original carrier retains this repeated receipt.
         self._completion_events[event.work_id] = event
         return True
 
@@ -649,6 +684,20 @@ class DriverControlResidency:
             raise DataflowError('BUDGET_EXCEEDED', 'Control step cannot retain its original metadata')
         if size < self._retained.size:
             self._retained.shrink_to(size)
+        with self._completion_lock:
+            for key, item in self._completion_reservations.items():
+                pending = self.execution._pending_completions.get(key)
+                if (item['work'].chunk is None or not item['adopted']
+                        or pending is None or not pending['released']
+                        or key in self._completion_events
+                        or any(loan.item is item for loan in self._prepaid_returns.values())):
+                    continue
+                # The original work has actually exited and its completion
+                # decode/return consumers have returned. Keep the declared
+                # whole DTO bound plus return room on the same hold. Ended
+                # parse copies must not occupy the next W member's peak.
+                if item['hold'].size > item['retained_peak']:
+                    item['hold'].shrink_to(item['retained_peak'])
 
     def finish_event(self, event):
         loan = self._prepaid_returns.get(id(event))
@@ -751,9 +800,13 @@ class _FrameAdmission:
                 raise DataflowError('FENCED', 'Repeated control reply lost its original received owner')
             return  # Cleanup can retry the same completed Future after failure.
         size = 5 * owned_control_memory(value, maximum=self.owner.budget.capacity_bytes) + SMALL_REPLY_BYTES
-        hold = self.owner.acquire(size, lane='completion')
+        # A host reply is an incoming carrier frame, like a decoded process
+        # reply. WorkCompletion peaks may all remain held during cleanup;
+        # receiving its real final ACK must not need a second such peak.
+        # Its ACK consumers share this original ingress hold below.
+        hold = self.owner.acquire(size)
         if hold is None:
-            raise DataflowError('BUDGET_EXCEEDED', 'Original control reply has no independent completion room')
+            raise DataflowError('BUDGET_EXCEEDED', 'Original control reply has no receive room')
         self.accept(value, hold)
 
     def accept(self, value, hold):

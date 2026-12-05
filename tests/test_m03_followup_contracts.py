@@ -7,6 +7,7 @@ import pytest
 
 from demiflow.execution.action_driver.dataflow import _physical_slots_cover
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.dataflow import thaw_json
 
 
 @pytest.mark.parametrize('slots,parts,expected', [
@@ -350,7 +351,8 @@ def test_upstream_take_waits_for_all_real_demands_then_reuses_original_frontier(
         assert not recorded
     advance_terminal_frontiers(ex)
     value=ex._terminal_frontier_requests[work.work_id]['authorized']
-    assert not value['satisfied_ports'] and value['affected_inputs']
+    assert thaw_json(value['satisfied_ports']) == [dict(occurrence_id=ex._graph.terminals[0], input_port='main')]
+    assert value['affected_inputs']
     assert value['occurrence_id']==ex._graph.terminals[0]
     assert value['boundary_frontier']==payload['boundary_frontier']
     assert ex._terminal_frontier_requests[work.work_id]['event'] is reply
@@ -504,7 +506,8 @@ def test_whole_dispatch_authorizes_registers_sends_then_activates_exact_receipt(
         assert work.work_id in ex._control_residency._completion_reservations
         calls.append('07');return owner[2]
     ex._scheduler=NS(assign_work=assign,leases={lease.allocation_id:lease})
-    def bind(member,*,receiver,assignment_epoch,parked_channels):
+    def bind(member,*,receiver,assignment_epoch,parked_channels,processed_prefix):
+        assert processed_prefix is None
         assert calls[-1]=='15' and member is work and receiver is endpoint
         assert not parked_channels and assignment_epoch==owner[2]
         calls.append('11-pending');return registration
@@ -535,7 +538,8 @@ def test_whole_dispatch_authorizes_registers_sends_then_activates_exact_receipt(
 
 
 @pytest.mark.parametrize('native_version',['v2','v1'])
-def test_complete_gap_keeps_one_registration_and_seals_only_actual_adoption(monkeypatch,native_version):
+@pytest.mark.parametrize('drained', [False, True])
+def test_complete_gap_keeps_one_registration_and_seals_only_actual_adoption(monkeypatch,native_version,drained):
     """M03-X-dynamic-gap-installation: doubles at 08/11/13 and pending 16 decoder."""
     from copy import deepcopy
     from demiflow.execution.action_driver.gap_handoff import GapHandoff
@@ -580,6 +584,8 @@ def test_complete_gap_keeps_one_registration_and_seals_only_actual_adoption(monk
     monkeypatch.setattr(checkpoint_control,'decode_checkpoint_capture_command',decode)
     def coverage(*,capture_id,stream,required,bounds):
         assert capture_id=='business' and bounds is b
+        if drained and len(available) == 2 and adopted:
+            return dict(deliveries=[], registered=empty, uncovered=required)
         return dict(deliveries=[dict(delivery_id='delivery-'+str(i),coverage=value)
             for i,value in enumerate(available)],registered=first if len(available)==1 else required,
             uncovered=second if len(available)==1 else empty)

@@ -80,7 +80,11 @@ def test_unreachable_tiny_host_does_not_reduce_isolated_source_codec_window():
     selected, placements = compile_and_place(graph, snapshots, policy, bounds, hosts, domains)
     source = next(stage for stage in selected.stages if graph.sources[0] in stage.occurrences)
     declaration = next(node.kernel for node in graph.nodes if node.occurrence_id == graph.sources[0])
-    assert source.profile.requests['memory_bytes'] == declaration.profile.requests['memory_bytes']
+    assert source.profile.requests['memory_bytes'] >= declaration.profile.requests['memory_bytes']
+    without_tiny, _ = compile_and_place(graph, snapshots, policy, bounds, hosts[:1], domains)
+    original_source = next(stage for stage in without_tiny.stages if graph.sources[0] in stage.occurrences)
+    assert source.profile == original_source.profile
+    assert source.resident_bytes == original_source.resident_bytes
     assert source.resident_bytes > 65536 and placements[source.stage_id] == 'source'
 
 

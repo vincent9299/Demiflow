@@ -47,7 +47,7 @@ def shape():
         'finite_sealed' if i < 2 else 'memory_incremental', 'forward', (),
         'scope'+str(i) if i < 2 else None, 0, 2, 8192, 1024**2 if i < 2 else 0,
         'run', 'original finite handoff') for i, edge in enumerate(edges))
-    return graph, stages, dict(exchanges=exchanges, splits=(), policy=policy, bounds=bounds)
+    return graph, stages, dict(exchanges=exchanges, sources=(), splits=(), policy=policy, bounds=bounds)
 
 
 def test_only_material_consumer_suffix_owns_local_capture_and_new_memory():
@@ -132,30 +132,15 @@ def test_finite_suffix_without_a_resident_incremental_peer_is_not_enabled():
 
 
 @contextmanager
-def prepared_finite(tmp_path, *, scratch=64 * 1024**2):
+def prepared_finite(tmp_path, *, scratch=256 * 1024**2):
     from demiflow import data
-    from demiflow.execution.pipeline.run_context import RunContext
-    from demiflow.execution.executors.dataflow_api import make_action_request
-    from demiflow.execution.action_driver.dataflow import DataflowExecution
-    from demiflow.execution.action_driver.services import make_driver_services
-    from test_runtime_v3_real_seams import PreparationOnly
-    with pytest.raises(PreparationOnly):
-        with RunContext.start(tmp_path / 'run', limits=dict(checkpoint_rows=2,
-                max_row_bytes=4096, max_batch_bytes=4096, max_state_bytes=1024**2,
-                max_control_bytes=1024**2, max_scratch_bytes=scratch)) as run:
-            dataset = data.range(16).repartition(1)
-            request = make_action_request(dataset._executor, dataset._source, dataset._plan,
-                kind='take_all', arguments={'max_rows': 16, 'max_bytes': 65536})
-            policy, bounds = resolve_runtime_policy({'fusion': False, 'max_active_workers': 1},
-                                                    run.limits, provider='local')
-            services = make_driver_services(request.action, policy=policy, bounds=bounds)
-            execution = DataflowExecution(request, services=services)
-            try:
-                execution.prepare()
-                yield execution._graph, execution._physical
-            finally:
-                execution.close()
-            raise PreparationOnly()
+    from test_runtime_v3_real_seams import prepared
+    dataset=data.range(16).repartition(1)
+    with prepared(tmp_path,dataset,kind='take_all',arguments={'max_rows':16,'max_bytes':65536},
+            limits=dict(checkpoint_rows=2,max_row_bytes=4096,max_batch_bytes=4096,
+                max_state_bytes=1024**2,max_control_bytes=8*1024**2,max_scratch_bytes=scratch),
+            options={'fusion':False,'max_active_workers':1}) as (execution,_):
+        yield execution._graph,execution._physical
 
 
 def test_public_preparation_selects_existing_finite_handoff_without_changing_edge_modes(tmp_path):
@@ -166,7 +151,7 @@ def test_public_preparation_selects_existing_finite_handoff_without_changing_edg
         assert len(plan.stages) == 3
         assert all(spec.mode == 'finite_sealed' for spec in plan.exchanges)
         windows = checkpoint_work_windows(graph, plan.stages, exchanges=plan.exchanges,
-            splits=plan.splits, policy=plan.policy, bounds=plan.bounds)
+            sources=plan.sources, splits=plan.splits, policy=plan.policy, bounds=plan.bounds)
         terminal = next(stage for stage in plan.stages if set(stage.occurrences) & set(graph.terminals))
         assert set(windows) == {terminal.stage_id}
         assert windows[terminal.stage_id].admission_units == 4
@@ -189,7 +174,7 @@ def test_too_small_remaining_finite_frame_rolls_back_all_optional_spill_configur
                    + record_tail_storage_bound(bounds=plan.bounds))
     with prepared_finite(tmp_path / 'narrow', scratch=scratch) as (graph, plan):
         candidate = checkpoint_storage_bound(graph, plan.stages, exchanges=plan.exchanges,
-            splits=plan.splits, policy=plan.policy, bounds=plan.bounds)
+            sources=plan.sources, splits=plan.splits, policy=plan.policy, bounds=plan.bounds)
         assert candidate is not None
         ordinary = scratch - candidate - checkpoint_business_minimum(bounds=plan.bounds)
         assert 0 < ordinary // len(plan.exchanges) < record_tail_storage_bound(bounds=plan.bounds)

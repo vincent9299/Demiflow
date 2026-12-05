@@ -41,6 +41,20 @@ def register_material_observer(fn):
     _MATERIAL_OBSERVER = fn
 
 
+def _sandboxed_worker(command, *, stdin, cwd, env, **options):
+    """Start the project worker directly inside an author's sandbox, with the private HOME and TMPDIR it gets outside.
+
+    Outside the sandbox ``launch_confined_python`` gives the worker a private home below its scratch directory and
+    points TMPDIR there; native libraries such as Lance write temporary files there. The capture strips the caller's
+    TMPDIR from a project worker's environment, and the author's sandbox does not let it write the default ``/tmp``.
+    """
+    import subprocess
+
+    home = Path(cwd) / 'home'
+    home.mkdir(mode=0o700, exist_ok=True)
+    return subprocess.Popen(command, stdin=stdin, cwd=cwd, env={**env, 'HOME': str(home), 'TMPDIR': str(home)}, **options)
+
+
 def material_observer():
     return _MATERIAL_OBSERVER
 
@@ -58,6 +72,10 @@ def operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=None
     )
 
 
+# Operations that execute project code under the project's own Python when it declares dependencies.
+_BUSINESS_OPERATIONS = frozenset({'native_submission_inspect', 'plan_check'})
+
+
 @operation_budget.controlled
 def run_operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=None, _dependencies=None, **arguments):
     from demiflow.forge.host_partition import PREPARATION_RSS, READONLY_RSS, location
@@ -73,14 +91,14 @@ def run_operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=
     if name == 'run_prepare':
         from demiflow.forge.runtime.env import deployment_modules
         _source_modules = deployment_modules(root_path)
-    if name == 'native_submission_inspect' and _dependencies is not None:
+    if name in _BUSINESS_OPERATIONS and _dependencies is not None:
         request.pop('bootstrap', None)
         request['dependencies'] = _dependencies
         inspection_reads, request['table_inputs'] = inspection_inputs(root_path, request['arguments'].get('parameters', {}))
     if _source_modules is not None:
         request['source_modules'] = _source_modules
     settings = limits_with({'catalog_bytes': 9 * 1024**2})
-    business = name == 'native_submission_inspect' and _dependencies is not None
+    business = name in _BUSINESS_OPERATIONS and _dependencies is not None
     python = sys.executable
     if business:
         from demiflow.forge.runtime.env import launch_confined_python, verify_interpreter
@@ -88,18 +106,31 @@ def run_operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=
         python = verify_interpreter(interpreter)
     argv = [python, '-I', '-B', str(Path(__file__).resolve())]
     launcher = None
+    # An author's Forge OS sandbox already confines this process: it admits no nested sandbox and hides the host
+    # partition, so the worker runs directly under it, as the dependency probe does (`forge check` and
+    # `demiflow.forge.testing.bind` run there).
+    in_sandbox = os.environ.get('DEMIFLOW_FORGE_SANDBOX_ACTIVE') == '1'
     if business:
         argv.append('--confined-project')
-        launcher = lambda command, *, stdin, cwd, env, **_: launch_confined_python(
-            root_path, command, interpreter=interpreter, dependencies=_dependencies,
-            source_modules=_source_modules, read_paths=inspection_reads,
-            seconds=settings['timeout_seconds'], rss_bytes=PREPARATION_RSS,
-            cwd=cwd, env=env, stdin=stdin,
-        )
+        if in_sandbox:
+            launcher = _sandboxed_worker
+        else:
+            launcher = lambda command, *, stdin, cwd, env, **_: launch_confined_python(
+                root_path, command, interpreter=interpreter, dependencies=_dependencies,
+                source_modules=_source_modules, read_paths=inspection_reads,
+                seconds=settings['timeout_seconds'], rss_bytes=PREPARATION_RSS,
+                cwd=cwd, env=env, stdin=stdin,
+            )
+    if in_sandbox:
+        tree_rss_limit = None
+    elif business or _pass_fds:
+        tree_rss_limit = PREPARATION_RSS
+    else:
+        tree_rss_limit = READONLY_RSS if (location() / 'host-budget.json').exists() else None
     value = capture(
         argv, request, settings, response_formats={FORMAT}, input_limit=1024**2,
         pass_fds=_pass_fds, inherit_authority=not business, launcher=launcher,
-        tree_rss_limit=PREPARATION_RSS if business or _pass_fds else (READONLY_RSS if (location() / 'host-budget.json').exists() else None),
+        tree_rss_limit=tree_rss_limit,
     )
     if not value['ok']:
         code = value.get('code', 'operation_failed')
@@ -242,6 +273,17 @@ def dispatch(request):
                 dependencies=request.get('dependencies'),
                 **args,
             )
+        elif op == 'plan_check':
+            from demiflow.forge.runs.plan import capture_plan
+            value = capture_plan(
+                root, table_resolver=table_resolver,
+                source_modules=request.get('source_modules'),
+                dependencies=request.get('dependencies'),
+                **args,
+            )
+        elif op == 'bind_arguments':
+            from demiflow.forge.runs.plan import bind_arguments
+            value = bind_arguments(root, table_resolver=table_resolver, **args)
         elif op == 'run_prepare_reconcile':
             from demiflow.forge.runs.requests import reconcile_in_worker
             value = reconcile_in_worker(root, **args)
@@ -289,7 +331,7 @@ def main():
     if ('dependencies' in request) != confined or ('table_inputs' in request) != confined:
         raise ValueError('Project dependency inspection requires the confined worker path')
     if confined:
-        if request['operation'] != 'native_submission_inspect' or 'bootstrap' in request:
+        if request['operation'] not in _BUSINESS_OPERATIONS or 'bootstrap' in request:
             raise ValueError('Only fixed business inspection may use the project worker')
         from demiflow.forge.runtime.env import current_environment
         locked = request['dependencies']

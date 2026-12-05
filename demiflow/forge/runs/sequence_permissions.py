@@ -28,7 +28,7 @@ def action_permissions(report):
                              arguments=row['analysis'].get('stream_arguments', row['normalized_parameters']),
                              native=row['analysis'].get('native'), operator=row['operator'],
                              callbacks=row['callbacks'])) for row in report['nodes']]
-    from demiflow.execution.contracts.pipeline import passive_action_closure
+    from demiflow.execution.host.inspection import passive_action_closure
     indexed = {row['id']: row for row in declarations}
     actions, prior = [], set()
     for ordinal, reference in enumerate(report['actions'], 1):
@@ -66,11 +66,11 @@ def training_topologies(report):
     These are requests for the existing trusted deployment, never host grants
     or compiled occurrences for a later action.
     """
-    from demiflow.execution.contracts.pipeline import NATIVE_SEQUENCE_SUBMISSION_FORMAT
+    from demiflow.execution.host.inspection import NATIVE_SEQUENCE_SUBMISSION_FORMAT
     result = [node['analysis']['topology'] for node in report['nodes'] if node.get('kind') == 'fit']
     contract = report.get('native_contract', {})
     if contract.get('format') == NATIVE_SEQUENCE_SUBMISSION_FORMAT:
-        from demiflow.data.training import training_permission_facts
+        from demiflow.execution.host.inspection import training_permission_facts
         permissions = validate_action_permissions(contract['permissions'])
         used = {ref for action in permissions['actions'] for ref in action['value_refs']}
         for row in permissions['declarations']:

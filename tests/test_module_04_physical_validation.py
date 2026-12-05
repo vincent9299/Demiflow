@@ -28,7 +28,10 @@ def validate(graph, physical):
 def test_memory_edge_cannot_cross_sealed_residency_groups(plans):
     graph, _, physical = plans
     groups = tuple((stage.stage_id,) for stage in physical.stages)
-    assert len(physical.residency.simultaneous_groups) == 1 < len(groups)
+    # Finite finish output has its own group. Original memory edges still
+    # require at least one real multi-stage cohort, which we now split.
+    assert any(len(group) > 1 for group in physical.residency.simultaneous_groups)
+    assert len(physical.residency.simultaneous_groups) < len(groups)
     changed = replace(physical, residency=replace(physical.residency, simultaneous_groups=groups))
     with pytest.raises(DataflowError, match='memory.*cohort'):
         validate(graph, changed)
@@ -52,11 +55,14 @@ def test_control_and_simultaneous_memory_are_rechecked(plans):
     with pytest.raises(DataflowError, match='publication|reservation|control'):
         validate(graph, changed)
 
-    group, = physical.residency.simultaneous_groups
-    required = sum(max(stage.resident_bytes, stage.profile.requests['memory_bytes']) * stage.replica_target
-                   for stage in physical.stages)
-    reserved = PublicationReservation(graph, physical.stages, physical.bounds,
-                                     declared=physical.residency.control_reserved_bytes).reserved(group)
+    publication = PublicationReservation(graph, physical.stages, physical.bounds,
+                                         declared=physical.residency.control_reserved_bytes)
+    def required_for(group):
+        return sum(max(stage.resident_bytes, stage.profile.requests['memory_bytes']) * stage.replica_target
+                   for stage in physical.stages if stage.stage_id in group)
+    group = max(physical.residency.simultaneous_groups,
+                key=lambda value: required_for(value) + publication.reserved(value))
+    required, reserved = required_for(group), publication.reserved(group)
     assert required + reserved <= physical.bounds.max_resident_bytes
     changed = replace(physical, bounds=replace(physical.bounds, max_resident_bytes=required + reserved - 1))
     # The lower RAM ceiling also changes the original C component. Rejecting

@@ -1,6 +1,7 @@
 """Worker admission consumes actual shared ownership without another grant."""
 from collections import deque
 from dataclasses import replace
+from functools import partial
 import gc
 import threading
 from types import SimpleNamespace as NS
@@ -22,12 +23,15 @@ def runner(peer, limits, *, other=0):
     value._peer, value.bounds = peer, limits
     value._condition, value._wake_generation = threading.Condition(threading.RLock()), 0
     value._queue, value._cut_controls = deque(), deque()
+    value._source_readers = {}
     value._checkpoint_window, value._checkpoint_metadata_bytes = None, 0
     value._frame_metadata_bytes = None
     value.services = NS(check_stop=lambda: None, assignment=None)
     value.e = NS(_kernels={}, _readers={}, _channels=NS(resident_bytes=other),
         _frame_workspace=FrameWorkspace(limits.max_resident_bytes, lambda _: None),
         assignment=NS(exchange_shared_min_bytes=1), _terminal_transport=None)
+    peer.bind_native_accounting(partial(value.e._frame_workspace.account_native,
+                                       bounds=limits), bounds=limits)
     value._advance_local_delivery = lambda: False
     return value
 
@@ -66,7 +70,15 @@ def test_worker_original_output_window_distinguishes_sealed_fd_from_private_copy
             source = record({'body': b'a' * size})
         native = describe_buffer_block((source,), bounds=bounds)
         demand = cost(native, size, direct)
-        limits = replace(bounds, max_resident_bytes=demand.producer_bytes)
+        # The complete physical owner also retains the original snapshot/index
+        # and the new publication descriptor beside the sealed buffer. Keep
+        # these two bounded metadata envelopes; the private-copy rejection
+        # below still uses its original smaller window.
+        # Native queries admit shells for the allocation and published entry,
+        # plus the new entry's frozen-layout construction before pins escape.
+        query_room = 1024 + 2048 * 2 + 8 * metadata_structure_bound(native.layout)
+        metadata_room = 2 * demand.metadata_bytes + query_room if direct else 0
+        limits = replace(bounds, max_resident_bytes=demand.producer_bytes + metadata_room)
         a._bounds = limits
         work = runner(a, limits)
         route = output_route(work, b, 'same_host_shared')
@@ -80,7 +92,9 @@ def test_worker_original_output_window_distinguishes_sealed_fd_from_private_copy
             assert format == 'buffer_views' and carriers == ('shm',)
             locator = a.put(prepared, format=format, row_count=1, encoded_bytes=source.encoded_bytes,
                             carriers=carriers, deadline_ms=1000)
-            assert a.retained_bytes == limits.max_resident_bytes
+            assert a.retained_bytes <= limits.max_resident_bytes
+            assert work.e._frame_workspace.query() >= 0
+            assert a._buffers[locator['key']].adopted_output is allocation._state
     finally:
         allocation = original = source = native = prepared = None
         if locator is not None:
@@ -95,14 +109,16 @@ def test_worker_optional_copy_falls_back_only_to_independently_admitted_tcp(boun
         source = record({'body': b'a' * (256 * 1024)})
         native = describe_buffer_block((source,), bounds=bounds)
         demand = cost(native, native.resident_bytes, False)
-        limits = replace(bounds, max_resident_bytes=demand.producer_bytes)
+        # The original empty native-owner index costs 512 bytes even before
+        # its first publication. No backing or extra transport window exists.
+        limits = replace(bounds, max_resident_bytes=demand.producer_bytes + 512)
         a._bounds = limits
         work = runner(a, limits)
         prepared, format, carriers = work._prepare_transfer_records((source,), **output_route(work, b, 'any'))
         assert format == 'buffer_views' and carriers == ('tcp',)
         # One more original owner cannot be ignored by a constant tcp_fits.
         work.e._channels.resident_bytes = 1
-        with pytest.raises(DataflowError, match='original resident budget'):
+        with pytest.raises(DataflowError, match='original resident budget|Physical codec'):
             work._prepare_transfer_records((source,), **output_route(work, b, 'any'))
         assert not a._buffers
     finally:

@@ -128,6 +128,24 @@ def test_real_execution_config_drives_the_passive_carrier_without_host_io():
     assert control_carrier_requirements(ExecutionConfig(worker_host_ref='declared-host'),bounds=make_bounds()) is None
 
 
+def test_named_control_carrier_requires_explicit_original_host_facts():
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    from demiflow.execution.hosts.configuration import control_carrier_requirements
+    from demiflow.execution.contracts.dataflow import HostDescriptor
+    config = ExecutionConfig(worker_host_ref='declared-host', worker_mode='process')
+    native = HostDescriptor('native', 'native_remote', 'revision', ('local',), {}, ())
+    ray = HostDescriptor('ray', 'ray_core', 'revision', ('local',), {}, ())
+    bounds = make_bounds()
+    for host in (native, ray):
+        result = control_carrier_requirements(config, bounds=bounds, hosts=(host,))
+        assert result == control_carrier_requirements(
+            dict(provider=host.provider, worker_mode='process'), bounds=bounds)
+        assert result['raw_window_bytes'] > 0
+    assert control_carrier_requirements(config, bounds=bounds) is None
+    assert control_carrier_requirements(config, bounds=bounds, hosts=(native, ray)) is None
+    assert control_carrier_requirements(config, bounds=bounds, hosts=(native, native)) is None
+
+
 def test_real_small_run_recovery_uses_its_original_account(tmp_path):
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.scheduler.driver_control import control_base_capacity

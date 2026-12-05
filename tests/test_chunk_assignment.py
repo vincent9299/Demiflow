@@ -56,7 +56,7 @@ def test_assignment_v9_refuses_foreign_domain_or_unmarked_boundary():
         replace(value, outputs=(replace(value.outputs[0], chunk_domain_id=None),))
     with pytest.raises(DataflowError, match='typed domain'):
         replace(value, outputs=(replace(value.outputs[0], chunk_domain_id='f' * 64),))
-    with pytest.raises(DataflowError, match='original assigned'):
+    with pytest.raises(DataflowError, match='original typed domain'):
         replace(value, chunk_policies={p.domain_id: replace(p, occurrences=('f' * 64,))})
 
 

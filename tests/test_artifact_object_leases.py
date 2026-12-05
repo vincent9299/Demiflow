@@ -253,3 +253,61 @@ def test_gc_checksum_borrows_the_held_content_fd_and_never_reopens_the_path(tmp_
                     lease.check()
             finally:
                 lease.close()
+
+
+
+def test_readonly_original_root_waits_for_actual_maintenance_and_releases_fd(tmp_path):
+    import threading
+    import time
+    from demiflow.execution.storage.lease import ObjectLease, NAME
+    with store_fixture(tmp_path) as (_, store, _):
+        ref = put(store, b'original bytes')
+        view = RunArtifactStore(root=store.root, store_id=store.store_id, journal=None,
+                                bounds=store._bounds, readonly=True)
+        original = store._lease_identity
+        store.close()
+        exclusive = ObjectLease(view.root, exclusive=True, expected=original)
+        timer = threading.Timer(.05, exclusive.close)
+        timer.start()
+        try:
+            lease = view.native_owner_lease(deadline=time.monotonic()+1)
+            try:
+                assert lease.waited and lease.identity == original
+                assert view.open_file_slots == 1
+                assert not _exclusive_probe(view.root / NAME)
+                assert b''.join(view.read(ref, max_bytes=ref.size_bytes)) == b'original bytes'
+            finally:
+                lease.close()
+            assert view.open_file_slots == 0 and _exclusive_probe(view.root / NAME)
+        finally:
+            timer.join(2)
+            exclusive.close()
+            view.close()
+
+
+def test_readonly_root_timeout_and_invalid_deadline_never_leak_original_fd(tmp_path):
+    import time
+    from demiflow.execution.storage.lease import ObjectLease, NAME
+    with store_fixture(tmp_path) as (_, store, _):
+        view = RunArtifactStore(root=store.root, store_id=store.store_id, journal=None,
+                                bounds=store._bounds, readonly=True)
+        original = store._lease_identity
+        store.close()
+        exclusive = ObjectLease(view.root, exclusive=True, expected=original)
+        try:
+            for deadline in (True, float('inf'), float('nan')):
+                with pytest.raises(DataflowError) as invalid:
+                    view.native_owner_lease(deadline=deadline)
+                assert invalid.value.code == 'INVALID_CONTRACT'
+                assert view.open_file_slots == 0
+            with pytest.raises(DataflowError) as expired:
+                view.native_owner_lease(deadline=time.monotonic()-1)
+            assert expired.value.code == 'DEADLINE_EXCEEDED' and view.open_file_slots == 0
+            with pytest.raises(DataflowError) as pending:
+                view.native_owner_lease(deadline=time.monotonic()+.03)
+            assert pending.value.code == 'CAPACITY_PENDING' and pending.value.retryable
+            assert view.open_file_slots == 0
+        finally:
+            exclusive.close()
+            view.close()
+        assert _exclusive_probe(view.root / NAME)

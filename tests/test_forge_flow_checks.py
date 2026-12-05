@@ -213,7 +213,7 @@ def test_operator_breakages(composition, old, new, rule, status):
      'resolve to native APIs or checked flow helpers: json.load. A Flow and the helpers it calls run while'),
     ('', '    joined = normalized', '    total = int(grades.count())\n    joined = normalized',
      'int runs while the plan is built and cannot take values the pipeline computes at run time'),
-    ('', '    joined = normalized', '    rows = grades.take(5)\n    joined = normalized',
+    ('', '    joined = normalized', '    fields = grades.schema()\n    joined = normalized',
      'cannot be used inside a Flow: it has no native flow semantics'),
     ('', 'fn_kwargs={"max_chars": 4096}', 'fn_kwargs={"max_chars": 4096, "measure": len}',
      'Pass plain data to fn_kwargs, or call the function inside the transform'),
@@ -709,3 +709,13 @@ def test_output_cannot_be_silently_relocated(composition):
     assert result['diagnostics'][0]['detail'].startswith('Output resolves away from its declared location')
     assert 'physical target' in result['diagnostics'][0]['detail']
     assert not (root/'selected.lance').exists() and not (root/'other.lance').exists()
+
+
+def test_declared_take_action_is_supported_inside_flow(composition):
+    _, flow, _, _, _, inspect = composition
+    text = flow.read_text().replace('    joined = normalized',
+        '    preview = grades.take(5)\n    joined = normalized', 1)
+    flow.write_text(text)
+    result = inspect()
+    assert result['status'] == 'checked', result['diagnostics']
+    assert any(node['kind'] == 'take' for node in result['nodes'])

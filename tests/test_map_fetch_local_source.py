@@ -88,14 +88,23 @@ def test_generic_filesystem_requirements_are_bounded_unique(bad):
         local_read_roots(bad)
 
 
-def test_sealed_local_capability_is_passive_and_remote_access_is_not_inferred(tmp_path, monkeypatch):
+@pytest.mark.parametrize('complete_control_budget', [False, True])
+def test_sealed_local_capability_is_passive_and_remote_access_is_not_inferred(tmp_path, monkeypatch, complete_control_budget):
     missing = tmp_path / 'does-not-exist'
     dataset = data.from_items([{'request': None}]).map_fetch(
         policy=FetchPolicy(local=LocalSource(str(missing))), max_bytes=65536, concurrency=1)
     from demiflow.collect.fetch_declaration import FetchFactory
     with monkeypatch.context() as patch:
         patch.setattr(FetchFactory, '__new__', lambda *a, **k: pytest.fail('passive capture constructed fetch'))
-        with prepared(tmp_path, dataset) as execution:
+        if not complete_control_budget:
+            # The original 1 MiB fixture cannot admit this carrier's control
+            # and completion lanes; passive capture grants no extra capacity.
+            with pytest.raises(DataflowError) as failure:
+                with prepared(tmp_path, dataset):
+                    pytest.fail('Incomplete original control reservation was accepted')
+            assert failure.value.code == 'RESOURCE_INFEASIBLE'
+            return
+        with prepared(tmp_path, dataset, limits={'max_control_bytes': 64 << 20}) as execution:
             node, = [node for node in execution._graph.nodes if 'local_read_roots' in node.kernel.configuration]
             assert node.kernel.configuration['local_read_roots'] == (str(missing),)
             assert not missing.exists()

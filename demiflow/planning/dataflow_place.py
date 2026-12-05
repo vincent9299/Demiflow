@@ -1077,7 +1077,7 @@ def completion_peak_bytes(graph, physical):
                sum(sorted(slots, reverse=True)[:physical.policy.max_active_workers]))
 
 
-def completion_control_layout(graph, physical, *, execution=None):
+def completion_control_layout(graph, physical, *, execution=None, hosts=()):
     """Project original C from the frozen ExecutionConfig and real owner peaks.
 
     During replay, the sealed carrier bytes are used unchanged. No policy
@@ -1102,9 +1102,11 @@ def completion_control_layout(graph, physical, *, execution=None):
     else:
         if type(execution) is not ExecutionConfig:
             raise _error('INVALID_CONTRACT', 'Completion planning requires the original ExecutionConfig')
-        carrier = control_carrier_requirements(execution, bounds=physical.bounds)
+        carrier = control_carrier_requirements(execution, bounds=physical.bounds, hosts=hosts)
         if carrier is None:
             raise _error('UNSUPPORTED_CAPABILITY', 'Original ExecutionConfig has no complete control carrier declaration')
+        if hosts and any(host.provider != physical.policy.provider for host in hosts):
+            raise _error('FENCED', 'Control carrier host facts differ from the selected original provider')
     peak = completion_peak_bytes(graph, physical)
     retained = driver_control_retained_bound(graph, physical, bounds=physical.bounds)
     if retained is None:
@@ -1176,7 +1178,7 @@ def _prefer_completion_feasible(graph, current, candidate, *, preferred, executi
 
 def _fit_whole_completion_workspace(graph, floor_graph, stages, exchanges, residency, *,
         snapshots, splits, policy, hosts, bounds, constants_ref, jobs, values, capability,
-        finite_spool_bound, source_domains):
+        finite_spool_bound, source_domains, execution=None):
     """Fit owner-proved completion floors before optional checkpoint/codec room.
 
     A tentative whole layout is also the input to chunk search. If its full
@@ -1214,7 +1216,8 @@ def _fit_whole_completion_workspace(graph, floor_graph, stages, exchanges, resid
         try:
             stages, exchanges, residency = _select_budgeted_residency(
                 floor_graph, snapshots, grown, exchanges, hosts=hosts, bounds=bounds, policy=policy,
-                finite_spool_bound=finite_spool_bound, source_domains=source_domains)
+                finite_spool_bound=finite_spool_bound, source_domains=source_domains,
+                constants_ref=constants_ref if execution is not None else None, composition_graph=graph)
         except DataflowError as error:
             if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
                 raise
@@ -1365,6 +1368,10 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
     finite_memory = {edge.consumer for edge in graph.edges if edge.edge_id in finite_edges}
     if finite_memory:
         from .dataflow_budget import complete_input_residency
+        producers = {owner[edge.producer].stage_id for edge in graph.edges if edge.edge_id in finite_edges}
+        if any(stage.replica_min != len(stage.partitions) or stage.replica_target != len(stage.partitions)
+               for stage in physical.stages if stage.stage_id in producers):
+            raise _error('INVALID_CONTRACT', 'Finite memory input lacks its complete producer cohort')
         for occurrence in finite_memory:
             stage = owner[occurrence]
             proof = complete_input_residency(graph, occurrence, stage,
@@ -1635,7 +1642,7 @@ def _bounded_resident_handoffs(graph, snapshots, stages, exchanges, bounds, fini
 
 
 def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bounds, policy,
-                              finite_spool_bound=None, source_domains=None):
+                              finite_spool_bound=None, source_domains=None, constants_ref=None, composition_graph=None):
     """Choose new-plan transport; never reinterpret an already sealed exchange.
 
     Return selected stages, exchanges and residency together. Smaller activity
@@ -1652,6 +1659,26 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
     reservation = PublicationReservation(graph, stages, bounds)
     preferred_targets = {stage.stage_id: stage.replica_target for stage in stages}
 
+    def solve_candidate(candidate, selected_exchanges, **arguments):
+        # Candidate selection must include the same fixed inventory that 09
+        # will require at birth. Return the ordinary plan: compositions own
+        # these bytes at final sealing, so charging them into StageSpec would
+        # charge them a second time there. Pure component planning without an
+        # original constants reference still has no execution eligibility.
+        if constants_ref is not None:
+            from .dataflow_compositions import physical_instance_overhead
+            charged = []
+            for stage in candidate:
+                fixed = physical_instance_overhead(composition_graph if composition_graph is not None else graph, (stage,), bounds=bounds,
+                                                   constants_ref=constants_ref)
+                charged.append(replace(stage, resident_bytes=stage.resident_bytes + fixed,
+                    work_buffer_bytes=(stage.work_buffer_bytes + fixed
+                        if stage.work_buffer_bytes is not None else None),
+                    profile=replace(stage.profile, requests={**stage.profile.requests,
+                        'memory_bytes': stage.profile.requests['memory_bytes'] + fixed})))
+            solve_residency(tuple(charged), selected_exchanges, **arguments)
+        return solve_residency(candidate, selected_exchanges, **arguments)
+
     def restore_independent_targets(selected_stages, selected_exchanges, residency):
         # Shrinking a failed live-memory cohort is only one placement attempt.
         # Once finite/durable handoff splits it, its isolated stages may again
@@ -1664,7 +1691,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                 candidate = (*selected_stages[:index], replace(stage, replica_target=target),
                              *selected_stages[index + 1:])
                 try:
-                    proof = solve_residency(candidate, selected_exchanges, hosts=hosts, bounds=bounds,
+                    proof = solve_candidate(candidate, selected_exchanges, hosts=hosts, bounds=bounds,
                         max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
                         publication_workspace_bytes=publication,
                         publication_reservation=PublicationReservation(graph, candidate, bounds),
@@ -1678,7 +1705,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                     break
         return selected_stages, selected_exchanges, residency
     try:
-        return stages, exchanges, solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,
+        return stages, exchanges, solve_candidate(stages, exchanges, hosts=hosts, bounds=bounds,
                                          max_active_workers=policy.max_active_workers,
                                          max_cpu_millis=cpu_ceiling, publication_workspace_bytes=publication,
                                          publication_reservation=reservation, source_domains=source_domains, source_snapshots=snapshots)
@@ -1698,7 +1725,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                     *stages[index + 1:])
                 reservation = PublicationReservation(graph, stages, bounds)
                 try:
-                    selected = solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,
+                    selected = solve_candidate(stages, exchanges, hosts=hosts, bounds=bounds,
                         max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
                         publication_workspace_bytes=publication, publication_reservation=reservation,
                         source_domains=source_domains, source_snapshots=snapshots)
@@ -1712,7 +1739,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
         # indivisible stage fit. Preserve that real admission error rather than
         # masking it with the disk cost of an irrelevant durable fallback.
         try:
-            solve_residency(stages, (), hosts=hosts, bounds=bounds,
+            solve_candidate(stages, (), hosts=hosts, bounds=bounds,
                             max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
                             publication_workspace_bytes=publication, publication_reservation=reservation, source_domains=source_domains, source_snapshots=snapshots)
         except DataflowError:
@@ -1723,7 +1750,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
         candidates = [e for e in exchanges if e.mode == _MEMORY_MODE
                       and not e.reason.startswith(_COMPLETE_INPUT_MEMORY_REASON)
                       and owners[e.producer_partitions[0]].stage_id != owners[e.consumer_partitions[0]].stage_id]
-        if not eligible and bounds.max_spill_bytes > 0:
+        if bounds.max_spill_bytes > 0:
             # Finish a real finite source before starting its downstream
             # resident cohort. This does not park or restore any callback:
             # a nonrecoverable downstream owner still runs one whole lifetime.
@@ -1734,8 +1761,14 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                 occurrence in finite_sources and nodes[occurrence].kind == 'source'
                 and nodes[occurrence].kernel.effect == 'pure'
                 and nodes[occurrence].kernel.state == 'none' for occurrence in stage.occurrences)}
+            graph_edges = {edge.edge_id: edge for edge in graph.edges}
+            # Batch publication consumes the original incremental stream;
+            # completing a source first must not change its fixed batch edge
+            # into the whole-write protocol.
             material = {edge.edge_id for edge in candidates
-                        if owners[edge.producer_partitions[0]].stage_id in source_stages}
+                        if owners[edge.producer_partitions[0]].stage_id in source_stages
+                        and not (nodes[graph_edges[edge.edge_id].consumer].kernel.kind == 'WriteOp'
+                            and nodes[graph_edges[edge.edge_id].consumer].kernel.configuration.get('commit_scope') == 'batch')}
             if material:
                 proposal = _share_exchange_storage(tuple(replace(edge,
                     mode='finite_sealed', scope_id='scope-' + edge.edge_id,
@@ -1744,7 +1777,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                     if edge.edge_id in material else edge for edge in exchanges), bounds,
                     stages=stages, snapshots=snapshots)
                 try:
-                    selected = solve_residency(stages, proposal, hosts=hosts, bounds=bounds,
+                    selected = solve_candidate(stages, proposal, hosts=hosts, bounds=bounds,
                         max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
                         publication_workspace_bytes=publication, publication_reservation=reservation, source_domains=source_domains, source_snapshots=snapshots)
                 except DataflowError as failure:
@@ -1822,7 +1855,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                 if total <= bounds.max_spill_bytes:
                     selected = proposal
             try:
-                result = solve_residency(stages, selected, hosts=hosts, bounds=bounds,
+                result = solve_candidate(stages, selected, hosts=hosts, bounds=bounds,
                                                 max_active_workers=policy.max_active_workers,
                                                 max_cpu_millis=cpu_ceiling, publication_workspace_bytes=publication,
                                                 publication_reservation=reservation, source_domains=source_domains, source_snapshots=snapshots)
@@ -2343,9 +2376,32 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     if source_domains is None:
         return whole
     from .dataflow_chunks import _compile_chunk_candidate, prefer_chunk_candidate, _domains
-    candidate = _compile_chunk_candidate(graph, whole, hosts=hosts, source_domains=source_domains)
-    selected = _prefer_completion_feasible(graph, whole, candidate,
-        preferred=prefer_chunk_candidate(graph, whole, candidate), execution=execution, hosts=hosts, source_domains=source_domains)
+    # Optional whole-cut slack is a preference of that candidate, not a
+    # mandatory floor for a different chunk layout. Rebuild the same complete
+    # whole baseline without that preference before applying chunk owner H/P.
+    # No live grant or business maximum is changed.
+    chunk_base = whole
+    if whole.checkpoint_storage_bytes is None and _domains(graph, whole.stages, snapshots, splits, source_domains):
+        chunk_base = _compile_whole_physical(graph, snapshots, splits, **arguments,
+                                              _capture_preferences=False)
+    def select_chunk(current, base):
+        # Every row window must pass the final control/loading/completion
+        # proof as well as the local chunk H/P proof. A rejected large window
+        # does not prove that all smaller windows under the same grants fail.
+        maximum = 64
+        while maximum:
+            candidate = _compile_chunk_candidate(graph, base, hosts=hosts,
+                source_domains=source_domains, max_rows=maximum)
+            if candidate is base:
+                return current
+            preferred = prefer_chunk_candidate(graph, current, candidate)
+            selected = _prefer_completion_feasible(graph, current, candidate,
+                preferred=preferred, execution=execution, hosts=hosts, source_domains=source_domains)
+            if selected is candidate or not preferred:
+                return selected
+            maximum = max(value.max_rows for value in candidate.chunk_policies.values()) // 2
+        return current
+    selected = select_chunk(whole, chunk_base)
     # The optional one-worker shortcuts can consume the only reader boundary
     # before chunk evaluation. Preserve a second complete layout at this same
     # search point; never mutate the fused candidate or its partition IDs.
@@ -2356,15 +2412,13 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         if _domains(graph, unfused, snapshots, splits, source_domains):
             try:
                 original_sources = _compile_whole_physical(graph, snapshots, splits, **arguments,
-                                                          _preserve_chunk_sources=True)
-                candidate = _compile_chunk_candidate(graph, original_sources, hosts=hosts,
-                                                     source_domains=source_domains)
+                                                          _preserve_chunk_sources=True, _capture_preferences=False)
+                candidate = select_chunk(selected, original_sources)
             except DataflowError as error:
                 if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
                     raise
             else:
-                selected = _prefer_completion_feasible(graph, selected, candidate,
-                    preferred=prefer_chunk_candidate(graph, selected, candidate), execution=execution, hosts=hosts, source_domains=source_domains)
+                selected = candidate
     return selected
 
 
@@ -2372,7 +2426,8 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                       finite_spool_bound=None,
                       _allow_specialized_relations=True, _measured_relational=False,
                       _source_width=None, _ordered_finite=False, _measured_terminal=False,
-                      source_domains=None, _preserve_chunk_sources=False, _finite_memory=False, execution=None) -> PhysicalDataflow:
+                      source_domains=None, _preserve_chunk_sources=False, _finite_memory=False, execution=None,
+                      _capture_preferences=True, _finite_finish_material=False) -> PhysicalDataflow:
     _check_bounds(bounds)
     snapshot_ids = {snapshot.source_id for snapshot in snapshots}
     if snapshot_ids != set(graph.sources):
@@ -2445,10 +2500,19 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     stages, exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds,
                                       seal_windows=False)
     ordered_material = _ordered_union_material_edges(graph, snapshots, all_ordered=_ordered_finite)
+    finite_finish_stages = {stage.stage_id for stage in stages if any(
+        node.occurrence_id in stage.occurrences and any(
+            port.requirement == 'finite_complete' for port in node.kernel.inputs)
+        for node in graph.nodes)}
+    owners = _stage_of_occurrence(stages)
+    finish_material = {edge.edge_id for edge in graph.edges
+        if edge.producer in owners and owners[edge.producer].stage_id in finite_finish_stages}
     exchanges = tuple(replace(edge, mode='finite_sealed', scope_id='scope-' + edge.edge_id,
         storage_bytes=bounds.max_spill_bytes,
-        reason='ordered_port_requires_finite_material;' + edge.reason)
-        if edge.edge_id in ordered_material and edge.mode != 'finite_sealed' else edge for edge in exchanges)
+        reason=('ordered_port_requires_finite_material;' if edge.edge_id in ordered_material
+                else 'finite_finish_requires_bounded_material;') + edge.reason)
+        if (edge.edge_id in ordered_material or _finite_finish_material and edge.edge_id in finish_material)
+        and edge.mode != 'finite_sealed' else edge for edge in exchanges)
     # The ordered handoff adds durable owners after plan_exchanges divided
     # storage. Divide that same run ceiling again before feasibility checks.
     exchanges = _share_exchange_storage(exchanges, bounds)
@@ -2462,6 +2526,15 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                     and not any(edge.edge_id in ordered_material for edge in graph.edges if edge.consumer == occ)}
         edges = {edge.edge_id for edge in graph.edges if edge.consumer in eligible
                  and edge.edge_id not in ordered_material}
+        # A complete finite input cannot drain between source waves. Every
+        # original producer must reach its boundary before this memory cohort
+        # can acknowledge a cut and recycle source-window capacity.
+        producers = {owners[edge.producer].stage_id for edge in graph.edges if edge.edge_id in edges}
+        for stage in stages:
+            if stage.stage_id in producers and len(stage.partitions) > stage.replica_max:
+                raise _error('RESOURCE_INFEASIBLE', 'Finite memory input requires its complete producer cohort')
+        stages = tuple(replace(stage, replica_min=len(stage.partitions), replica_target=len(stage.partitions))
+                       if stage.stage_id in producers else stage for stage in stages)
         exchanges = tuple(replace(edge, mode=_MEMORY_MODE, scope_id=None, storage_bytes=0,
                                   reason=_COMPLETE_INPUT_MEMORY_REASON + edge.reason)
                           if edge.edge_id in edges else edge for edge in exchanges)
@@ -2473,7 +2546,8 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     try:
         stages, exchanges, residency = _select_budgeted_residency(
             graph, snapshots, stages, exchanges, hosts=hosts, bounds=bounds, policy=policy,
-            finite_spool_bound=finite_spool_bound, source_domains=source_domains)
+            finite_spool_bound=finite_spool_bound, source_domains=source_domains,
+            constants_ref=constants_ref if execution is not None else None, composition_graph=declared_graph)
     except DataflowError as exc:
         from ..execution.contracts.relational_region import (
             JOIN_PROBE_SUFFIX, KEY_BATCH_ARROW_SUFFIX, OFFSET_PREFIX, TYPED_JOIN_SUFFIX,
@@ -2484,13 +2558,14 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
             raise
         # A larger optional stage may not coexist with other mandatory
         # reservations. Retry only this fresh physical choice, before sealing.
-        return _compile_whole_physical(declared_graph, snapshots, splits, policy=policy, hosts=hosts, bounds=bounds,
+        return _compile_whole_physical(declared_graph, snapshots, all_splits, policy=policy, hosts=hosts, bounds=bounds,
                                  constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
                                  _allow_specialized_relations=False,
                                  _measured_relational=_measured_relational, _source_width=_source_width,
                                  _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal,
                                  source_domains=source_domains, _preserve_chunk_sources=_preserve_chunk_sources,
-                                 _finite_memory=_finite_memory, execution=execution)
+                                 _finite_memory=_finite_memory, execution=execution,
+                                 _finite_finish_material=_finite_finish_material)
     from .dataflow_training import relax_model_exchanges
     stages, exchanges, residency = relax_model_exchanges(graph, stages, exchanges, residency,
         policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains,
@@ -2522,7 +2597,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         declared_graph, graph, stages, exchanges, residency,
         snapshots=snapshots, splits=splits, policy=policy, hosts=hosts, bounds=bounds,
         constants_ref=constants_ref, jobs=jobs, values=values, capability=capability,
-        finite_spool_bound=finite_spool_bound, source_domains=source_domains)
+        finite_spool_bound=finite_spool_bound, source_domains=source_domains, execution=execution)
     # The saver and its immutable capture coexist with business. Keep their
     # proven owner windows in the same original Worker grant before allocating
     # optional codec slack; do not enlarge a kernel's per-call business window.
@@ -2589,12 +2664,27 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         # cross-work capture has no enforced memory window yet. Never seal P
         # as permission to start an unproven background saver.
         checkpoint_bytes = None
+    if checkpoint_bytes is None and not _finite_finish_material and any(
+            edge.edge_id in finish_material and edge.mode != 'finite_sealed' for edge in exchanges):
+        # A whole finite finish has no bounded checkpoint window while it
+        # emits an unknown number of rows. Route its original output through
+        # the existing finite material owner, rather than retaining an
+        # unbounded list of unconfirmed incremental block identities.
+        return _compile_whole_physical(declared_graph, snapshots, all_splits,
+            policy=policy, hosts=hosts, bounds=bounds, constants_ref=constants_ref,
+            finite_spool_bound=finite_spool_bound,
+            _allow_specialized_relations=_allow_specialized_relations,
+            _measured_relational=_measured_relational, _source_width=_source_width,
+            _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal,
+            source_domains=source_domains, _preserve_chunk_sources=_preserve_chunk_sources,
+            _finite_memory=_finite_memory, execution=execution,
+            _capture_preferences=_capture_preferences, _finite_finish_material=True)
     if checkpoint_bytes is None and not _ordered_finite:
         ordered = {node.occurrence_id for node in graph.nodes
                    if node.kernel.kind == 'union' and node.kernel.configuration.get('ordered')}
         ordered_edges = {edge.edge_id for edge in graph.edges if edge.consumer in ordered}
         if any(edge.edge_id in ordered_edges and edge.mode != 'finite_sealed' for edge in exchanges):
-            return _compile_physical(declared_graph, snapshots, splits, policy=policy, hosts=hosts,
+            return _compile_physical(declared_graph, snapshots, all_splits, policy=policy, hosts=hosts,
                 bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
                 _allow_specialized_relations=_allow_specialized_relations,
                 _measured_relational=_measured_relational, _source_width=_source_width,
@@ -2605,6 +2695,23 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         from .dataflow_compositions import physical_instance_overhead
         fixed_costs = {stage.stage_id: physical_instance_overhead(declared_graph, (stage,),
             bounds=bounds, constants_ref=constants_ref) for stage in stages}
+    # Even a synchronous, measured cut can retain incoming gap material while
+    # its saver drains. Completion serialization is only a mandatory floor,
+    # not that simultaneous working set. Prefer the original 09 capture/save
+    # bound from otherwise unused group memory. A partial preference is not
+    # an asynchronous capture proof: P remains absent and runtime admission
+    # still checks every actual holding inside the sealed work window.
+    capture_preferences = {}
+    if _capture_preferences and checkpoint_bytes is None and len(stages) > 1:
+        for stage in stages:
+            memory = checkpoint_capture_memory(declared_graph, stage, bounds=bounds,
+                splits=splits, sources=snapshots, stages=stages,
+                exchanges=exchanges, policy=policy)
+            if memory is not None:
+                capture_preferences[stage.stage_id] = memory.additional_bytes
+            else:
+                from demiflow.execution.compiler_support.capabilities import measured_checkpoint_workspace_target
+                capture_preferences[stage.stage_id] = measured_checkpoint_workspace_target(bounds=bounds)
     floor_stages, floor_exchanges = stages, exchanges
     from .dataflow_distribution import bind_layouts
     # Optional slack introduces per-kernel overrides and final layout fields.
@@ -2614,7 +2721,8 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     for _ in range(16):
         stages, reserved = allocate_workspace_slack(declared_graph, graph, floor_stages, residency,
             hosts=hosts, bounds=bounds, source_domains=source_domains,
-            source_snapshots=snapshots, instance_overheads=fixed_costs)
+            source_snapshots=snapshots, instance_overheads=fixed_costs,
+            capture_preferences=capture_preferences)
         stages, exchanges = bind_layouts(declared_graph, stages, floor_exchanges)
         if finite_memory:
             from .dataflow_budget import bind_finite_spill
@@ -2672,6 +2780,13 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     )
     physical = replace(physical, plan_id=compute_physical_digest(physical))
     validate_physical_dataflow(graph, physical, progress_bound=False, completion_bound=False)
+    if execution is not None:
+        # Completion/capture floors can grow after the first residency choice.
+        # Recheck the complete physical instance before returning this candidate,
+        # so the existing measured-terminal search can still select a valid
+        # original layout. Final sealing repeats this proof with bound progress.
+        from .dataflow_compositions import seal_physical_compositions
+        seal_physical_compositions(graph, physical, hosts=hosts, source_domains=source_domains)
     if graph.jobs:
         from .dataflow_training import validate_training_inputs
         validate_training_inputs(graph, physical, bounds=bounds)

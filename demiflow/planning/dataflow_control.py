@@ -93,7 +93,7 @@ def seal_execution_proofs(graph, physical, *, execution, hosts, source_domains, 
                 graph, original, workers=workers, replica_limit=replica_limit, pending_limit=pending_limit, hosts=hosts, source_domains=source_domains)
             candidate = _bind_execution_progress(graph, candidate, node_groups=node_groups, completion_bound=False)
             candidate = seal_physical_compositions(graph, candidate, hosts=hosts, source_domains=source_domains)
-            layout = freeze_control_layout(completion_control_layout(graph, candidate, execution=execution),
+            layout = freeze_control_layout(completion_control_layout(graph, candidate, execution=execution, hosts=hosts),
                                            bounds=candidate.bounds)
             candidate = replace(candidate, schema='demiflow.physical_dataflow.v9', control_layout=layout, plan_id='0' * 64)
             candidate = replace(candidate, plan_id=compute_physical_digest(candidate))

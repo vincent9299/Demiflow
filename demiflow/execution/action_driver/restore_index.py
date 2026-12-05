@@ -138,6 +138,12 @@ def release_unused(ex, *, physical_closed=False):
     states = getattr(ex, '_restore_indexes', {})
     live = set()
     if not physical_closed:
+        # A phase switch can retire every endpoint before launching peers
+        # from this same ACK. Keep that original generation through the switch;
+        # a retired closure owner must never be reused as a new retain intent.
+        image = ex._restore_image
+        if image is not None and not image.cut.final:
+            live.add(image.commit_id)
         for endpoint in ex._endpoints.values():
             binding = endpoint.execution_view().assignment.restore_index
             if binding is not None:

@@ -357,6 +357,8 @@ def compile_kernel_spec(
         for field in fields(operation)
         if field.name not in _NON_SEMANTIC_FIELDS | {"callable", "native_options", "stream_options", "cache"}
     }
+    if kind in {'FlatMapOp', 'FilterOp'} and configuration.get('request_policy') is None:
+        configuration.pop('request_policy', None)
     if kind == 'SortOp':
         configuration['wide_body_refs'] = True
     if kind == 'RandomShuffleOp':

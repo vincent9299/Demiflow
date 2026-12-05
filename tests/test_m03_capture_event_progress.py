@@ -5,6 +5,8 @@ from demiflow.execution.action_driver.checkpoint_capture import CaptureRound
 
 def test_observation_queues_original_frontiers_for_later_control_turn():
     round = CaptureRound.__new__(CaptureRound)
+    round.parked_frontiers = {}
+    round.unstarted_frontiers = {}
     calls, held = [], []
     round.chunk = False
     round.cut = NS(cut_id='original-cut')

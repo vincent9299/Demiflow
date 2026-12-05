@@ -16,7 +16,7 @@ from demiflow.execution.contracts.dataflow import ArtifactRef, EXECUTION_LIMITS,
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.sources.snapshots import plan_source_splits, snapshot_source
 from demiflow.operator_llm.parser import parse_prompt_pack
-from demiflow.planning.dataflow_compile import lower_action
+from test_module_04_contract_fixtures import lower_staged_action as lower_action
 from demiflow.planning.dataflow_place import compile_physical_dataflow, validate_physical_dataflow
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 from test_runtime_v3_s import FakeStore
@@ -71,7 +71,7 @@ def compile_branches(root, *, memory, shared=True, inspect_rejected=False):
         source_domains=('local',), shared_memory=shared)
     def compile():
         return compile_physical_dataflow(graph, tuple(snapshots), tuple(splits), policy=policy,
-            bounds=bounds, hosts=(host,), constants_ref=ArtifactRef('a' * 64, 1, policy.store_id, 'a', 'application/json'),
+            bounds=bounds, hosts=(host,), constants_ref=constants(graph, store_id=policy.store_id),
             source_domains={occ: 'local' for occ in graph.sources}, execution=ExecutionConfig(worker_mode=(policy).worker_mode))
     if not inspect_rejected:
         return graph, compile()
@@ -86,33 +86,19 @@ def compile_branches(root, *, memory, shared=True, inspect_rejected=False):
         return original(graph, physical, **kwargs)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(dataflow_place, '_bind_execution_progress', bind)
-        with pytest.raises(DataflowError, match='Whole completion exceeds'):
+        with pytest.raises(DataflowError, match='Whole completion exceeds|memory-connected stage group exceeds'):
             compile()
-    physical, = selected
-    assert physical.sources == tuple(snapshots) and physical.splits == tuple(splits)
-    assert physical.bounds == bounds
-    validate_physical_dataflow(graph, physical, completion_bound=False)
-    return graph, physical
+    # The full original loading/instance proof now rejects these requests
+    # before a transport candidate can be sealed. A copy-saving proof cannot
+    # authorize a run below that fixed floor.
+    assert selected == []
+    return graph, None
 
 
-@pytest.mark.parametrize('memory', [39_000_000, 40_000_000])
-def test_only_branch_using_native_window_requires_shared_transport(tmp_path, memory):
-    graph, physical = compile_branches(tmp_path, memory=memory, inspect_rejected=True)
-    by_id = {edge.edge_id: edge for edge in physical.exchanges}
-    nodes = {node.occurrence_id: node for node in graph.nodes}
-    source_routes = {
-        Path(nodes[edge.producer].kernel.configuration['paths'][0]).name:
-            by_id[edge.edge_id].transport_requirement
-        for edge in graph.edges if edge.producer in graph.sources
-    }
-    assert source_routes == {'large': 'same_host_shared', 'small': 'any'}
-    assert all(edge.mode == 'memory_incremental' for edge in physical.exchanges)
-    assert sum(edge.transport_requirement == 'same_host_shared' for edge in physical.exchanges) == 1
-
-
-def test_roomy_original_universal_plan_keeps_precedence(tmp_path):
-    _, physical = compile_branches(tmp_path, memory=41_000_000, inspect_rejected=True)
-    assert {edge.transport_requirement for edge in physical.exchanges} == {'any'}
+@pytest.mark.parametrize('memory', [39_000_000, 40_000_000, 41_000_000])
+def test_original_tight_branches_cannot_bypass_fixed_loading_and_control(tmp_path, memory):
+    _, physical = compile_branches(tmp_path, memory=memory, inspect_rejected=True)
+    assert physical is None
 
 
 @pytest.mark.parametrize('memory,shared', [(39_000_000, False), (38_000_000, True)])
@@ -120,3 +106,5 @@ def test_shared_choice_cannot_bypass_host_or_original_capacity(tmp_path, memory,
     with pytest.raises(DataflowError) as refused:
         compile_branches(tmp_path, memory=memory, shared=shared)
     assert refused.value.code == 'RESOURCE_INFEASIBLE'
+
+from test_module_04_contract_fixtures import constants

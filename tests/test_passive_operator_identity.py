@@ -34,6 +34,8 @@ def _original_identity(name, call):
         # these reviewed additions exactly; all previous identity stays fixed.
         value = json.loads(actual['ok']['canonical'])
         for key, expected in _FETCH_ADDITIONS[name].items():
+            if key == 'native':
+                expected = {**expected, 'arguments': {**expected['arguments'], 'result_protocol': 'content-v2'}}
             assert value.pop(key) == expected
         actual = _record(lambda: value)
     return actual
@@ -83,6 +85,50 @@ def test_original_fixed_identity_and_kernel_bytes(name, cold):
     assert pending == (None if expected_shape is None else dict(input_rows=expected_shape[0],
         output_rows=expected_shape[0], concurrent_calls=expected_shape[1], material_refs=64,
         snapshot_pending=True))
+    # M10's explicit lifecycle/process facts are additions to the kernel
+    # declaration, not changes to the fixed historical business identity.
+    deferred = name in {'map_prompt:0', 'map_prompt_async_options:0', 'agentmap_async:0',
+        'map_embeddings:0', 'map_embeddings_options:0', 'map_cached:0', 'map_fetch:0', 'map_fetch_bytes:0'}
+    hooks = dict.fromkeys(('start', 'close', 'astart', 'astop', 'aclose'), None if deferred else False)
+    if name in {'map_lookup_lance:0', 'map_search_vectors:0', 'map_search_web:0',
+                'deduplicate:0', 'dedup-when-1', 'dedup-when-2'}:
+        hooks.update(astart=True, aclose=True)
+    if name in {'deduplicate:0', 'dedup-when-1', 'dedup-when-2'}:
+        hooks['start'] = True
+    if name == 'map_search_web:0':
+        hooks['astop'] = True
+    assert encoded['payload']['configuration']['execution_contract'].pop('lifecycle') == {
+        'schema': 'demiflow.operator_lifecycle.v1', 'resolution': 'after_construct' if deferred else 'static',
+        'hooks': hooks}
+    assert encoded['payload']['configuration'].pop('process_lifecycle') == (
+        [{'count': 1, 'inherited_files': 0, 'ipc_limit': 2 << 20}] if name == 'map_search_web:0' else [])
+    config = encoded['payload']['configuration']
+    original = json.loads(before['kernel']['ok']['canonical'])['payload']
+    # Explicit reviewed physical-contract evolution; historical fixture bytes
+    # and every unrelated semantic field remain fixed.
+    if name == 'sort_descending:0':
+        assert config.pop('codec_min_bytes') == 174761
+    if name in {'map_embeddings:0', 'map_embeddings_options:0'}:
+        assert config['binding_adapter']['adapter_id'] == 'demiflow.operator.embedding.detachable_http'
+        config['binding_adapter']['adapter_id'] = original['configuration']['binding_adapter']['adapter_id']
+        assert config['execution_contract']['instance_scope'] == 'instance'
+        assert config['execution_contract']['output_cardinality'] == 'one'
+        for key in ('instance_scope', 'output_cardinality'):
+            config['execution_contract'][key] = original['configuration']['execution_contract'][key]
+    if name in {'map_lookup_lance:0', 'map_search_vectors:0'}:
+        assert config.pop('shared_instance_resident_bytes') == (8 if name == 'map_lookup_lance:0' else 10) << 20
+    if name == 'map_search_web:0':
+        assert encoded['payload']['profile']['requests']['memory_bytes'] == 143134720
+        encoded['payload']['profile']['requests']['memory_bytes'] = original['profile']['requests']['memory_bytes']
+    if name in _FETCH_ADDITIONS:
+        from demiflow.execution.contracts.recovery_contract import identity
+        declaration = _FETCH_ADDITIONS[name]['native']
+        declaration = {**declaration, 'arguments': {**declaration['arguments'], 'result_protocol': 'content-v2'}}
+        arguments = declaration['arguments']
+        assert config['resource_budget']['declaration_digest'] == identity(['ordinary-fetch-v2',
+            arguments['request'], arguments['output'], arguments['policy'], arguments['concurrency'],
+            arguments['layout'], arguments['max_bytes'], arguments['result_protocol']])
+        config['resource_budget']['declaration_digest'] = original['configuration']['resource_budget']['declaration_digest']
     actual = _record(lambda: encoded)
     assert actual == before['kernel']
     if 'nested' in before:
@@ -115,8 +161,8 @@ def test_identity_projections_never_enter_factories_runtime_budgets_or_business_
     operations = declarations()
     def forbidden(*args, **kwargs):
         pytest.fail('passive identity reached a runtime factory, budget or business I/O')
-    monkeypatch.setattr(native, 'native_operator_declaration', forbidden)
-    monkeypatch.setattr(native, 'native_variant', forbidden)
+    import demiflow.execution.operator_bindings.passive_facts as facts
+    monkeypatch.setattr(facts, 'operator_declaration_facts', forbidden)
     monkeypatch.setattr(factories, 'native_model_declaration', forbidden)
     monkeypatch.setattr(sources, 'open_source_reader', forbidden)
     monkeypatch.setattr(sqlite3, 'connect', forbidden)

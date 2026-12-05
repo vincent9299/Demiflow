@@ -85,7 +85,7 @@ def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
         if edge is None:
             return None
         producer, consumer = owners[edge.producer], owners[edge.consumer]
-        if stage.stage_id not in (producer, consumer):
+        if producer == consumer or stage.stage_id not in (producer, consumer):
             continue
         if spec.channel_id in specs:
             return None
@@ -103,7 +103,10 @@ def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
     # six escaped bytes each, 128 ASCII store ID, 64 digest, int63 and framing.
     # Map keys are bounded original ASCII IDs (at most 128 characters). These
     # limits cover any legal returned ref, including multiple channel roots.
-    ref_wire, ref_nodes = 6 * (1024 + 256) + 128 + 64 + 19 + 256, 32
+    ref_wire, ref_nodes = 6 * (1024 + 256) + 128 + 64 + 19 + 256, 6
+    # Projection counts value nodes, not keys: one ref object and five
+    # scalar fields; a singleton map/array adds one node. Source usage has
+    # an array, two objects, one grant ID and four integer leaves (8 nodes).
     mapping_wire = ref_wire + 128 + 16
     satisfaction = satisfaction_member_limit(graph, stages=stages, exchanges=exchanges,
         sources=sources, splits=all_splits, bounds=bounds, stage=stage, policy=policy,
@@ -113,15 +116,15 @@ def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
     limits = dict(
         work_satisfactions=satisfaction,
         sources=Limit(len(splits), source_wire, source_nodes),
-        operator_states=Limit(sum(node.kind not in {'source', 'terminal'} for node in local), mapping_wire, 36),
+        operator_states=Limit(sum(node.kind not in {'source', 'terminal'} for node in local), mapping_wire, ref_nodes + 1),
         channels=Limit(len(specs), mapping_wire + 96, 48),
         buffers=Limit(finite_count, ref_wire + 2, ref_nodes + 1),
         # The generic Worker never appends effect refs. Domain effects remain
         # in their original journal; adding a new producer must extend proof.
         effects=Limit(0, 0, 0),
-        sinks=Limit(sum(node.kind == 'terminal' for node in local), mapping_wire, 36),
+        sinks=Limit(sum(node.kind == 'terminal' for node in local), mapping_wire, ref_nodes + 1),
         boundary_ref=Limit(1, ref_wire, ref_nodes),
-        source_window_usage=Limit(usage_count, usage['encoded_bytes'], 32),
+        source_window_usage=Limit(usage_count, usage['encoded_bytes'], 8),
     )
     return MappingProxyType(limits)
 
@@ -151,6 +154,116 @@ def validate_completion_members(runner, limits):
             or sum(len(e._channels.completions(spec.channel_id)) for spec in e._output_specs
                    if spec.mode == 'finite_sealed') > limits['buffers'].count):
         raise DataflowError('BUDGET_EXCEEDED', 'Actual completion roots exceed the original pre-business member proof')
+
+
+def natural_frontier_block_limit(stages, *, bounds):
+    """Original C caps unconfirmed descriptors when no capture window exists.
+
+    A fresh block has ten JSON value nodes and fewer than 512 wire bytes.
+    Six 16-owned copies and four raw copies cost at most 76 KiB per block.
+    Half of the original C share remains for other mandatory completion roots,
+    replies and carrier workspaces. This is a cap, never an extra grant.
+    """
+    owners = sum(len(stage.partitions) for stage in stages)
+    control = min(bounds.max_control_bytes, bounds.max_resident_bytes // 8)
+    return min(bounds.max_pending_events, max(1, control // (2 * max(1, owners) * (76 << 10))))
+
+
+def _natural_frontier_bounds(graph, stages, exchanges, sources, splits, *, bounds, policy):
+    """Bound fresh common-boundary facts without claiming recoverable state.
+
+    A plan with no capture proof has no checkpoint replay/pending-input image.
+    Its processed source cursors, finite positions and exact received blocks
+    still have closed formats. The block table is capped across the entire
+    work by its original natural_frontier_block_limit, not per stream.
+    """
+    from types import SimpleNamespace
+    from ..contracts.recovery_contract import document
+    from ..sources.chunk_metadata import source_chunk_metadata_bounds, source_control_node_bound
+    from ..exchange.streams import exchange_stream_producers
+    maximum = 2**63 - 1
+    owners = {occ: stage.stage_id for stage in stages for occ in stage.occurrences}
+    edges = {edge.edge_id: edge for edge in graph.edges}
+    source_map = {source.source_id: source for source in sources}
+    def nodes(value):
+        if isinstance(value, dict):
+            return 1 + sum(nodes(child) for child in value.values())
+        if isinstance(value, (tuple, list)):
+            return 1 + sum(nodes(child) for child in value)
+        return 1
+    from .checkpoint_budget import _finite_entry_counts
+    _, finite_outputs = _finite_entry_counts(graph, bounds=bounds, stages=stages)
+    result = {}
+    for stage in stages:
+        points = []
+        for partition in stage.partitions:
+            inputs = []
+            cursor_wire = cursor_nodes = 0
+            for source_id in stage.occurrences:
+                assigned = [split for split in splits if split.source_id == source_id]
+                for index, split in enumerate(assigned):
+                    if stage.partitions[index % len(stage.partitions)] != partition:
+                        continue
+                    source = source_map.get(source_id)
+                    if source is None:
+                        return None
+                    proof = source_chunk_metadata_bounds(source, split, bounds=bounds)
+                    count = source_control_node_bound(source, split, bounds=bounds)
+                    if proof is None or count is None:
+                        return None
+                    cursor_wire += proof[0]
+                    cursor_nodes += count
+                    inputs.append(dict(input_id='f' * 64,
+                        port=dict(occurrence_id=source_id, input_port=None),
+                        stream=dict(kind='source', source_id=source_id, split_id=split.split_id,
+                                    source_version='f' * 64),
+                        coverage=dict(kind='source', through=maximum, complete=[]), cursor=None, state_ids=[]))
+            memory = False
+            finite_blocks = 0
+            for spec in exchanges:
+                edge = edges.get(spec.edge_id)
+                if edge is None:
+                    return None
+                if (owners[edge.consumer] != stage.stage_id
+                        or owners[edge.producer] == stage.stage_id):
+                    continue  # Internal fused calls create no transport blocks.
+                for producer in exchange_stream_producers(spec, partition):
+                    if spec.mode == 'finite_sealed':
+                        reference = dict(store_id=policy.store_id, key='f' * 64, digest='f' * 64,
+                            size_bytes=maximum, media_type='\U0010ffff' * 256)
+                        coverage = dict(kind='finite', manifest_ref=reference, ranges=[[0, maximum]])
+                    elif spec.mode in ('memory_incremental', 'durable_incremental'):
+                        memory = True
+                        count = finite_outputs.get(edge.producer)
+                        finite_blocks = (None if finite_blocks is None or count is None
+                                         else finite_blocks + count)
+                        coverage = dict(kind='edge', through_route=maximum, blocks=[])
+                    else:
+                        return None
+                    inputs.append(dict(input_id='f' * 64,
+                        port=dict(occurrence_id=edge.consumer, input_port=edge.input_port),
+                        stream=dict(kind='edge', edge_id=spec.edge_id, producer_partition=producer,
+                                    target_partition=partition, route_epoch=maximum),
+                        coverage=coverage, cursor=None, state_ids=[]))
+            frontier = dict(inputs=inputs, pending_inputs=[])
+            wire, count = len(document(frontier)), nodes(frontier)
+            if memory:
+                block = dict(delivery_id='f' * 64, block_id='f' * 64,
+                    first_route_sequence=maximum, last_route_sequence=maximum,
+                    row_count=maximum, rows=[[0, maximum]])
+                block_count = natural_frontier_block_limit(stages, bounds=bounds)
+                if finite_blocks is not None:
+                    # Each nonempty original transport block contains at least
+                    # one output row. A sealed finite extent bounds the number
+                    # of blocks without sampling or changing runtime admission.
+                    block_count = min(block_count, finite_blocks)
+                wire += block_count * (1 + len(document(block)))
+                count += block_count * nodes(block)
+            points.append((wire + cursor_wire, count + cursor_nodes))
+        result[stage.stage_id] = SimpleNamespace(
+            satisfaction_frontier_bytes=max(wire for wire, _ in points),
+            satisfaction_frontier_nodes=max(count for _, count in points))
+    return result
 
 
 def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bounds,
@@ -218,6 +331,13 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
     else:
         snapshots = work_snapshot_bounds(graph, stages, exchanges=exchanges, sources=sources,
             splits=splits, policy=policy, bounds=bounds, chunk_policies=chunk_policies)
+        if snapshots is None and not chunk_policies:
+            from .checkpoint_budget import checkpoint_work_windows
+            windows = checkpoint_work_windows(graph, stages, exchanges=exchanges, sources=sources,
+                splits=splits, policy=policy, bounds=bounds)
+            if windows is None:
+                snapshots = _natural_frontier_bounds(graph, stages, exchanges, sources, splits,
+                    bounds=bounds, policy=policy)
     if snapshots is None or any(s.stage_id not in snapshots for s in stages):
         return None
     local = snapshot or snapshots[stage.stage_id]
@@ -255,7 +375,7 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
                   if n.kernel.kind == 'LimitOp' and n.occurrence_id in s.occurrences and n.occurrence_id in reachable)
     if not origins:
         return Limit(max(1, local_count), local_wire, local_nodes)
-    ref_wire, ref_nodes = 6 * (1024 + 256) + 128 + 64 + 19 + 256, 32
+    ref_wire, ref_nodes = 6 * (1024 + 256) + 128 + 64 + 19 + 256, 6
     source_map = {source.source_id: source for source in sources}
     cursor_wire = cursor_nodes = 0
     for split in splits:
@@ -272,8 +392,14 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
         cursor_nodes = max(cursor_nodes, node_bound)
     # A whole input may retain multiple original durable carriers. Chunk work
     # adds its complete two-cursor/input-body descriptor, never a source count.
-    input_refs = bounds.max_pending_events if any(s.mode == 'durable_incremental' for s in exchanges) else max(
-        (sum(len(s.producer_partitions) for s in exchanges if s.mode == 'finite_sealed' and any(e.edge_id == s.edge_id and e.consumer in stage.occurrences for e in graph.edges)) for stage in stages), default=0)
+    from ..contracts.whole_registration import whole_input_reference_limit
+    input_refs = max((whole_input_reference_limit(
+        finite_channels=sum(spec.mode == 'finite_sealed' for spec in exchanges
+                            if partition in spec.consumer_partitions),
+        durable_producers=sum(len(spec.producer_partitions) for spec in exchanges
+            if spec.mode == 'durable_incremental' and partition in spec.consumer_partitions),
+        max_pending_events=bounds.max_pending_events)
+        for member in stages for partition in member.partitions), default=0)
     # Whole work has one 64-byte digest, two <=128-byte ASCII IDs, its
     # schema/keys, arrays and null chunk: the fixed document is <1024 bytes.
     work_wire = 1024 + len(splits) * 68 + input_refs * (ref_wire + 128)

@@ -8,7 +8,7 @@ from demiflow import data
 from demiflow.collect.reading import PromptContext, ReadDocuments, read_documents
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.compiler_support.dataflow_native import native_variant
+from demiflow.execution.compiler_support.dataflow_native import describe_operator
 from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
 from demiflow.operator_llm.parser import parse_prompt_pack
 from demiflow.operator_llm.tokens import CharacterBudget
@@ -34,7 +34,12 @@ def actor(**options):
 @pytest.mark.parametrize('reuse_workers', [0, 2])
 def test_real_map_matches_same_direct_algorithm_and_skipped_row(tmp_path, resource, mode, reuse_workers):
     request = api_call(resource)['arguments']['request']
-    expected = asyncio.run(read_documents(request, context=context()))
+    import cloudpickle, sys
+    cloudpickle.register_pickle_by_value(sys.modules[__name__])
+    try:
+        expected = asyncio.run(read_documents(request, context=context()))
+    finally:
+        cloudpickle.unregister_pickle_by_value(sys.modules[__name__])
     with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(worker_mode=mode)):
         rows = data.from_items([{'request': request, 'skip': False},
                               {'request': None, 'skip': True}]).map(
@@ -48,7 +53,7 @@ def test_real_map_matches_same_direct_algorithm_and_skipped_row(tmp_path, resour
 
 def test_passive_common_map_keeps_read_effect_and_actual_pool_bound():
     operation = data.from_items([]).map(actor(reuse_workers=2), concurrency=1)._plan.operations[-1]
-    facts = native_variant(operation, None, bounds=resolve_runtime_policy({}, {}, provider='local')[1])
+    facts = describe_operator(operation, bounds=resolve_runtime_policy({}, {}, provider='local')[1])['variant']
     assert type(operation).__name__ == 'MapOp'
     assert facts.name == 'verified_read' and facts.state == 'adapter'
     from demiflow.planning.dataflow_compile import compile_kernel_spec
@@ -57,9 +62,9 @@ def test_passive_common_map_keeps_read_effect_and_actual_pool_bound():
     assert spec.configuration['execution_contract']['snapshot_mode'] == 'quiescent'
     operation = data.from_items([]).map(actor(reuse_workers=3), concurrency=1)._plan.operations[-1]
     with pytest.raises(DataflowError, match='map document concurrency'):
-        native_variant(operation, None, bounds=resolve_runtime_policy({}, {}, provider='local')[1])
+        describe_operator(operation, bounds=resolve_runtime_policy({}, {}, provider='local')[1])['variant']
     operation = data.from_items([]).map(actor(reuse_workers=3), concurrency=2)._plan.operations[-1]
-    assert native_variant(operation, None, bounds=resolve_runtime_policy({}, {}, provider='local')[1]).state == 'adapter'
+    assert describe_operator(operation, bounds=resolve_runtime_policy({}, {}, provider='local')[1])['variant'].state == 'adapter'
     assert not hasattr(data.Dataset, 'read_documents')
     assert not {'ReadDocumentsOp', 'read_documents'} & set(operator_registry())
 
@@ -99,7 +104,7 @@ def test_mutable_input_builder_is_not_claimed_recoverable():
         return {'payload': reading}
     value = ReadDocuments('request', 'reading', replace(context(), build_inputs=mutable))
     operation = data.from_items([]).map(value)._plan.operations[-1]
-    assert native_variant(operation, None, bounds=resolve_runtime_policy({}, {}, provider='local')[1]).state == 'nonrecoverable'
+    assert describe_operator(operation, bounds=resolve_runtime_policy({}, {}, provider='local')[1])['variant'].state == 'nonrecoverable'
     restrictions = []
     value.bind_state(binding(restrictions), 4096)
     assert restrictions and calls == [0]

@@ -130,7 +130,22 @@ def _spill_operation(spec, services, phase, ordinal):
     scope = getattr(services, 'kernel_spill_scope', None)
     if scope is None:
         if getattr(services, 'work', None) is not None or getattr(services, 'assignment', None) is not None:
-            raise _err('FENCED', 'Admitted sort has no original shared kernel spill scope')
+            from demiflow.execution.contracts.dataflow import WorkerAssignment, PartitionWork
+            assignment, work = getattr(services, 'assignment', None), getattr(services, 'work', None)
+            stage = (next((value for value in assignment.stages if value.stage_id == work.stage_id), None)
+                     if type(assignment) is WorkerAssignment and type(work) is PartitionWork else None)
+            incoming = (() if stage is None else tuple(edge for edge in assignment.inputs
+                if work.partition_id in edge.consumer_partitions))
+            if (stage is None or stage.occurrences != (_occurrence(spec),)
+                    or work.partition_id not in stage.partitions
+                    or _occurrence(spec) in (stage.kernel_spill_bytes or {})
+                    or not incoming or any(edge.mode not in ('finite_sealed', 'durable_incremental')
+                                           for edge in incoming)):
+                raise _err('FENCED', 'Admitted sort has no original shared kernel spill scope')
+            # Ordinary reliable-input work uses its original action artifact
+            # reservation. A direct-memory candidate instead requires the
+            # independently sealed shared kernel scope above; it cannot take
+            # this path or invent that scope from max_spill_bytes.
         return {}
     from demiflow.execution.contracts.recovery_contract import identity
     if scope['occurrence_id'] != _occurrence(spec):

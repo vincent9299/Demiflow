@@ -1,5 +1,5 @@
 """The public Dataset drives capture/save/ACK without a manually registered cut."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 import time
 import pytest
 
@@ -9,10 +9,15 @@ from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.storage.state_artifacts import StateArtifacts
 
 
+# The sealed completion (2,868,400 B) and retained control (1,673,888 B)
+# alone exceed the old 4 MiB C before independent reply lanes.
+# Cold replay also needs the original plan-validation peak (6,090,116 B)
+# alongside retained recovery owners; even 16 MiB C leaves only about 4.8 MiB
+# in its independently owned loading lane. Declare 32 MiB for this positive case.
 LIMITS = {'timeout_s': 20, 'checkpoint_timeout_s': 5,
     'checkpoint_rows': 2, 'checkpoint_unconfirmed_rows': 6,
     'checkpoint_interval_ms': 60000, 'max_scratch_bytes': 64 * 1024**2,
-    'max_state_bytes': 1024**2, 'max_control_bytes': 4 * 1024**2,
+    'max_state_bytes': 1024**2, 'max_control_bytes': 32 * 1024**2,
     'max_row_bytes': 4096, 'max_batch_bytes': 4096}
 
 
@@ -25,9 +30,35 @@ def slow_identity(row):
     return row
 
 
+def first_checkpoint_event(seen, event):
+    """Retransmission is allowed only for the exact original capture fact."""
+    if event.kind not in ('checkpoint_captured', 'checkpoint_saved',
+                          'checkpoint_gap_saved', 'checkpoint_released'):
+        return True
+    key = (event.kind, event.payload['cut_id'], event.payload['capture_id'],
+           event.allocation_id, event.boot_id, event.work_id, event.assignment_epoch)
+    if key in seen:
+        assert seen[key] == event.payload
+        return False
+    seen[key] = event.payload
+    return True
+
+
+def assert_checkpoint_lifetimes(seen):
+    """Match every original save/release, including separate gap material."""
+    def identities(kind):
+        return {key[1:] for key in seen if key[0] == kind}
+    captured = identities('checkpoint_captured')
+    saved = identities('checkpoint_saved')
+    gaps = identities('checkpoint_gap_saved')
+    assert captured and captured == saved
+    assert not saved & gaps
+    assert saved | gaps == identities('checkpoint_released')
+
+
 @pytest.mark.parametrize('worker_mode', ['thread', 'process'])
 def test_public_dataset_automatically_commits_local_boundary_before_final_completion(tmp_path, monkeypatch, worker_mode):
-    observations, published = [], []
+    observations, published, seen = [], [], {}
     from demiflow.execution.worker import snapshot
     capture, waits = snapshot.capture_snapshot, set()
     def capture_observed(*args, **kwargs):
@@ -40,7 +71,7 @@ def test_public_dataset_automatically_commits_local_boundary_before_final_comple
     original = DataflowExecution._handle_event
     def observe(execution, event):
         result = original(execution, event)
-        if event.kind.startswith('checkpoint_'):
+        if event.kind.startswith('checkpoint_') and first_checkpoint_event(seen, event):
             observations.append(event.kind)
         return result
     monkeypatch.setattr(DataflowExecution, '_handle_event', observe)
@@ -49,8 +80,8 @@ def test_public_dataset_automatically_commits_local_boundary_before_final_comple
         published.append(image)
         return finish(execution, image)
     monkeypatch.setattr(DataflowExecution, '_finish_publication', finish_observed)
-    with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, _local_execution(
-            workers=1, partitions=1, worker_mode=worker_mode):
+    with RunContext.start(tmp_path / 'run', limits=LIMITS, execution=ExecutionConfig(
+            workers=1, partitions=1, worker_mode=worker_mode)) as run:
         try:
             result = pipeline().take_all(max_rows=16, max_bytes=65536)
         except BaseException as error:
@@ -66,8 +97,7 @@ def test_public_dataset_automatically_commits_local_boundary_before_final_comple
         assert [fact['commit_id'] for fact in facts if fact['status'] == 'acked'] == [image.commit_id for image in published]
         final = StateArtifacts(run).read(facts[-1]['prepared']['state']['dataflow-cut-v3'])['image']['payload']
         assert final['cut']['final']
-    assert observations.count('checkpoint_captured') == observations.count('checkpoint_saved')
-    assert observations.count('checkpoint_saved') == observations.count('checkpoint_released')
+    assert_checkpoint_lifetimes(seen)
 
 
 def test_natural_completion_wins_delayed_original_capture_without_synthetic_save(tmp_path, monkeypatch):
@@ -90,8 +120,8 @@ def test_natural_completion_wins_delayed_original_capture_without_synthetic_save
         return result
     monkeypatch.setattr(_EndpointBase, 'request_capture', delayed)
     monkeypatch.setattr(DataflowExecution, '_handle_event', delivered_after_completion)
-    with RunContext.start(tmp_path / 'run', limits={**LIMITS, 'checkpoint_rows': 6}) as run, _local_execution(
-            workers=1, partitions=1, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run', limits={**LIMITS, 'checkpoint_rows': 6}, execution=ExecutionConfig(
+            workers=1, partitions=1, worker_mode='thread')) as run:
         try:
             assert pipeline(4).take_all(max_rows=4, max_bytes=65536) == [{'id': i} for i in range(4)]
         except BaseException as error:
@@ -115,15 +145,15 @@ def test_public_dataset_cold_resume_from_actual_nonzero_local_boundary(tmp_path,
             raise InterruptedAfterAcknowledgement()
         return finish(execution, image)
     with pytest.raises(InterruptedAfterAcknowledgement):
-        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, _local_execution(
-                workers=1, partitions=1, worker_mode=worker_mode):
+        with RunContext.start(tmp_path / 'run', limits=LIMITS, execution=ExecutionConfig(
+                workers=1, partitions=1, worker_mode=worker_mode)) as run:
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_finish_publication', interrupt_after_ack)
                 pipeline().take_all(max_rows=16, max_bytes=65536)
     assert len(acknowledged) == 1
     assert any(0 < value.sources[0].next_sequence < 16 for value in acknowledged[0].contributions)
-    with RunContext.resume(ref) as run, _local_execution(workers=1, partitions=1, worker_mode=worker_mode):
+    with RunContext.resume(ref, execution=ExecutionConfig(workers=1, partitions=1, worker_mode=worker_mode)) as run:
         before = run.journal.execution_commits('action-1')
         assert pipeline().take_all(max_rows=16, max_bytes=65536) == [{'id': i} for i in range(16)]
         assert run.journal.execution_commits('action-1')[:len(before)] == before
@@ -154,9 +184,21 @@ def test_automatic_capture_continues_inside_original_window_while_actual_save_bl
     monkeypatch.setattr(RunArtifactStore, 'put', slow_original_store)
     monkeypatch.setattr(DataflowExecution, '_handle_event', observe)
     try:
-        with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
-                workers=1, partitions=1, worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run', limits=LIMITS, execution=ExecutionConfig(
+                workers=1, partitions=1, worker_mode='thread')):
             assert pipeline().take_all(max_rows=16, max_bytes=65536) == [{'id': i} for i in range(16)]
         assert entered.is_set() and returned.is_set() and sum(rows_while_saving) >= 2
     finally:
         unblock.set()
+
+
+def test_original_four_mib_control_refuses_before_business(tmp_path, monkeypatch):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    def no_start(execution):
+        pytest.fail('An infeasible sealed control proof must precede worker startup')
+    monkeypatch.setattr(DataflowExecution, 'start', no_start)
+    with pytest.raises(DataflowError, match='Original control reservation'):
+        with RunContext.start(tmp_path / 'small-control',
+                limits={**LIMITS, 'max_control_bytes': 4 * 1024**2},
+                execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')):
+            pipeline().take_all(max_rows=16, max_bytes=65536)

@@ -4,7 +4,7 @@ Common typed inputs and fixed Lance reads retain their source contracts. The
 original RunRef/confirmed-publication recovery is covered by checkpoint tests;
 there is no private facade implementation bypass in these tests.
 """
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 import importlib
 
 import lance
@@ -92,7 +92,7 @@ def test_common_fixed_lance_read_does_not_follow_later_publications(tmp_path):
     schema = pa.schema([pa.field('id', pa.int64(), nullable=False, metadata={b'unit': b'identity'})],
                        metadata={b'dataset': b'original'})
     lance.write_dataset(pa.Table.from_pylist([{'id': 1}], schema=schema), uri)
-    with _local_execution(workers=1, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run-95', execution=ExecutionConfig(workers=1, worker_mode='thread')):
         fixed = data.read_lance(uri, version=1, columns=['id'])
         lance.write_dataset(pa.Table.from_pylist([{'id': 2}], schema=schema), uri, mode='append')
         assert fixed.take_all(max_rows=2, max_bytes=65536) == [{'id': 1}]
@@ -137,3 +137,5 @@ def test_lance_scan_validation_precedes_native_options(tmp_path):
             construct(uri, version=0, backend_options=object())
         with pytest.raises(ValueError, match='ray mapping'):
             construct(uri, version=1, backend_options=object())
+
+from demiflow.execution import RunContext

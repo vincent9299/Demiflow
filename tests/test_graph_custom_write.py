@@ -1,5 +1,5 @@
 """Ordinary write callbacks use original commit qualification, never retry fiction."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 import json
 from pathlib import Path
 
@@ -49,18 +49,18 @@ class Callback(Datasink):
 
 
 def execute(path):
-    return data.range(3).write(Callback(path), mode='write').take_all(max_rows=3, max_bytes=65536)
+    return data.range(3).write(Callback(path), mode='append').take_all(max_rows=3, max_bytes=65536)
 
 
 @pytest.mark.parametrize('worker_mode', ['thread', 'process'])
 def test_callback_success_preserves_rows_and_reuses_recorded_receipt(tmp_path, worker_mode):
     path = tmp_path / 'rows.jsonl'
     with pytest.raises(RuntimeError, match='later'):
-        with RunContext.start(tmp_path / 'run') as run, _local_execution(workers=2, worker_mode=worker_mode):
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode=worker_mode)) as run:
             reference = run.ref
             assert execute(path) == [{'id': i} for i in range(3)]
             raise RuntimeError('later')
-    with RunContext.resume(reference), _local_execution(workers=2, worker_mode=worker_mode):
+    with RunContext.resume(reference, execution=ExecutionConfig(workers=2, worker_mode=worker_mode)):
         assert execute(path) == [{'id': i} for i in range(3)]
     assert path.read_text().count('\n') == 3
     assert Path(str(path) + '.events').read_text().splitlines() == ['start', 'write', 'complete']
@@ -88,12 +88,12 @@ def test_callback_lost_first_qualification_is_unknown_not_reissued(tmp_path, mon
 
     monkeypatch.setattr(commit, 'fault_point', fault)
     with pytest.raises(Exception, match='interrupted publication'):
-        with RunContext.start(tmp_path / 'run') as run, _local_execution(workers=2, worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode='thread')) as run:
             reference = run.ref
             execute(path)
     monkeypatch.setattr(commit, 'fault_point', lambda *args: None)
     with pytest.raises((DataflowError, UnresolvedCommit), match='UNKNOWN_EFFECT|qualification'):
-        with RunContext.resume(reference), _local_execution(workers=2, worker_mode='thread'):
+        with RunContext.resume(reference, execution=ExecutionConfig(workers=2, worker_mode='thread')):
             execute(path)
     events = Path(str(path) + '.events')
     assert (events.read_text().splitlines().count('write') if events.exists() else 0) == expected_writes
@@ -102,13 +102,13 @@ def test_callback_lost_first_qualification_is_unknown_not_reissued(tmp_path, mon
 def test_callback_request_policy_and_batch_reject_passively(tmp_path):
     from demiflow.execution.outputs.sinks import describe_target
     target = Callback(tmp_path / 'rows')
-    capabilities = describe_target(target, mode='write', commit_scope='whole')
+    capabilities = describe_target(target, mode='append', commit_scope='whole')
     assert capabilities['commit_lookup'] == 'none' and not capabilities['controlled_attempts']
     assert not capabilities['durable_prepare']
-    with pytest.raises(DataflowError, match='commit scope'):
-        describe_target(target, mode='write', commit_scope='batch')
+    with pytest.raises(DataflowError, match='mode or scope'):
+        describe_target(target, mode='append', commit_scope='batch')
     with pytest.raises(DataflowError, match='actual request attempts'), RunContext.start(tmp_path / 'run'):
-        data.range(1).write(target, mode='write', request_policy='business').run()
+        data.range(1).write(target, mode='append', request_policy='business').run()
     assert not Path(target.path).exists()
 
 
@@ -157,7 +157,7 @@ def test_four_methods_recover_original_prepare_and_refuse_corruption(tmp_path, m
     target = FourMethod(path)
 
     def execute_four():
-        return data.range(3).write(target, mode='write').run()
+        return data.range(3).write(target, mode='append').run()
 
     def fault(name, commit_id):
         if name == 'after_prepared' and Path(str(path) + '.prepared').exists():
@@ -165,7 +165,7 @@ def test_four_methods_recover_original_prepare_and_refuse_corruption(tmp_path, m
 
     monkeypatch.setattr(commit, 'fault_point', fault)
     with pytest.raises(Exception, match='prepared scope interrupted'):
-        with RunContext.start(tmp_path / 'run') as run, _local_execution(workers=2, worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode='thread')) as run:
             reference = run.ref
             execute_four()
     assert not path.exists()
@@ -173,11 +173,11 @@ def test_four_methods_recover_original_prepare_and_refuse_corruption(tmp_path, m
     if corrupt:
         Path(str(path) + '.prepared').write_text('changed')
         with pytest.raises((DataflowError, UnresolvedCommit), match='UNKNOWN_EFFECT|material changed'):
-            with RunContext.resume(reference), _local_execution(workers=2, worker_mode='thread'):
+            with RunContext.resume(reference, execution=ExecutionConfig(workers=2, worker_mode='thread')):
                 execute_four()
         assert not path.exists()
     else:
-        with RunContext.resume(reference), _local_execution(workers=2, worker_mode='thread'):
+        with RunContext.resume(reference, execution=ExecutionConfig(workers=2, worker_mode='thread')):
             result = execute_four()
             assert len(result.write_receipts) == 1
         assert json.loads(path.read_text()) == [{'id': i} for i in range(3)]
@@ -189,13 +189,12 @@ def test_four_methods_recover_original_prepare_and_refuse_corruption(tmp_path, m
 def test_callback_invalid_result_remains_unknown_and_failure_hook_runs_once(tmp_path):
     path = tmp_path / 'bad.json'
     target = Callback(path, bad=True)
-    with pytest.raises(Exception, match='WriteResult'), RunContext.start(tmp_path / 'run') as run, \
-            _local_execution(workers=2, worker_mode='thread'):
+    with pytest.raises(Exception, match='WriteResult'), RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode='thread')) as run:
         reference = run.ref
-        data.range(1).write(target, mode='write').run()
+        data.range(1).write(target, mode='append').run()
     with pytest.raises((DataflowError, UnresolvedCommit), match='UNKNOWN_EFFECT|qualification'), \
-            RunContext.resume(reference), _local_execution(workers=2, worker_mode='thread'):
-        data.range(1).write(target, mode='write').run()
+            RunContext.resume(reference, execution=ExecutionConfig(workers=2, worker_mode='thread')):
+        data.range(1).write(target, mode='append').run()
     assert Path(str(path) + '.events').read_text().splitlines() == ['start', 'write', 'failed']
 
 
@@ -209,9 +208,9 @@ def test_old_prepared_custom_scope_has_no_invented_first_dispatch(tmp_path, monk
 
     monkeypatch.setattr(commit, 'fault_point', fault)
     with pytest.raises(Exception, match='prepared scope interrupted'), \
-            RunContext.start(tmp_path/'run') as run, _local_execution(worker_mode='thread'):
+            RunContext.start(tmp_path/'run', execution=ExecutionConfig(worker_mode='thread')) as run:
         reference = run.ref
-        data.range(1).write(target, mode='write').run()
+        data.range(1).write(target, mode='append').run()
     from _publication_consumer_fixtures import write_facts
     fact, = write_facts(run.journal)
     # This is the exact migration value of a historical prepared fact; absent
@@ -222,8 +221,8 @@ def test_old_prepared_custom_scope_has_no_invented_first_dispatch(tmp_path, monk
     before = Path(str(path) + '.events').read_bytes()
     monkeypatch.setattr(commit, 'fault_point', lambda *args: None)
     with pytest.raises(DataflowError, match='UNKNOWN_EFFECT'), \
-            RunContext.resume(reference), _local_execution(worker_mode='thread'):
-        data.range(1).write(target, mode='write').run()
+            RunContext.resume(reference, execution=ExecutionConfig(worker_mode='thread')):
+        data.range(1).write(target, mode='append').run()
     assert write_facts(run.journal) == (fact,)
     assert Path(str(path) + '.events').read_bytes() == before
     assert not path.exists()
@@ -238,9 +237,9 @@ def test_custom_dispatch_witness_survives_both_external_call_edges(tmp_path, mon
             raise RuntimeError('external call boundary interrupted')
     monkeypatch.setattr(commit, 'fault_point', fault)
     with pytest.raises(Exception, match='external call boundary interrupted'), \
-            RunContext.start(tmp_path/'run') as run, _local_execution(worker_mode='thread'):
+            RunContext.start(tmp_path/'run', execution=ExecutionConfig(worker_mode='thread')) as run:
         reference = run.ref
-        data.range(1).write(target, mode='write').run()
+        data.range(1).write(target, mode='append').run()
     from _publication_consumer_fixtures import write_facts
     fact, = write_facts(run.journal)
     with run.journal._connection() as db:
@@ -252,12 +251,12 @@ def test_custom_dispatch_witness_survives_both_external_call_edges(tmp_path, mon
     monkeypatch.setattr(commit, 'fault_point', lambda *args: None)
     if window == 'before_sink_commit':
         with pytest.raises(DataflowError, match='UNKNOWN_EFFECT'), \
-                RunContext.resume(reference), _local_execution(worker_mode='thread'):
-            data.range(1).write(target, mode='write').run()
+                RunContext.resume(reference, execution=ExecutionConfig(worker_mode='thread')):
+            data.range(1).write(target, mode='append').run()
         assert not path.exists() and write_facts(run.journal)==(fact,)
     else:
-        with RunContext.resume(reference), _local_execution(worker_mode='thread'):
-            data.range(1).write(target, mode='write').run()
+        with RunContext.resume(reference, execution=ExecutionConfig(worker_mode='thread')):
+            data.range(1).write(target, mode='append').run()
         assert json.loads(path.read_text())==[{'id':0}]
         assert write_facts(run.journal)[0]['status']=='acked'
     assert Path(str(path) + '.events').read_bytes()==before
@@ -267,7 +266,7 @@ def test_custom_dispatch_witness_survives_both_external_call_edges(tmp_path, mon
 def test_confirmed_callback_rejects_changed_prepared_scope_without_business_hooks(tmp_path, monkeypatch):
     path = tmp_path / 'rows.jsonl'
     with pytest.raises(RuntimeError, match='later'):
-        with RunContext.start(tmp_path / 'run') as run, _local_execution(workers=2, worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode='thread')) as run:
             reference = run.ref
             execute(path)
             raise RuntimeError('later')
@@ -284,8 +283,7 @@ def test_confirmed_callback_rejects_changed_prepared_scope_without_business_hook
         pytest.fail('Completed callback invoked a business hook')
     from demiflow.execution.outputs.sinks import _CallbackSink
     monkeypatch.setattr(_CallbackSink, 'commit', forbidden)
-    with pytest.raises(DataflowError, match='whole write receipt differs'), RunContext.resume(reference), \
-            _local_execution(workers=2, worker_mode='thread'):
+    with pytest.raises(DataflowError, match='whole write receipt differs'), RunContext.resume(reference, execution=ExecutionConfig(workers=2, worker_mode='thread')):
         execute(path)
     assert Path(str(path) + '.events').read_bytes() == before
     assert not (tmp_path / 'foreign').exists()

@@ -135,6 +135,7 @@ def test_memory_source_controls_use_same_reader_and_never_release_peer_on_accept
         sent = []
         runner, executor = Owner(), Owner()
         executor._readers = {'original': reader}
+        runner._source_readers = executor._readers
         executor._instance_services = reader.services
         executor._transport = WorkerTransport(executor, peer)
         runner.e = executor

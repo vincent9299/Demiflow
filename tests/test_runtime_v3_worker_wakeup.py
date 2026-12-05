@@ -48,12 +48,18 @@ def runner():
     return value
 
 
+def local_command(value, **payload):
+    work, epoch = value._work_binding
+    return dict(kind='deliver_local', producer_work_id=work.work_id,
+                producer_assignment_epoch=epoch, **payload)
+
+
 @pytest.mark.parametrize('notification', ['command', 'wake', 'cancel'])
 def test_notification_between_empty_step_and_wait_is_not_lost(notification):
     value = runner()
     empty_step = threading.Event(); notification_done = threading.Event()
     calls = []
-    command = {'kind':'data', 'sequence':7}
+    command = local_command(value, sequence=7)
     def step():
         calls.append('step')
         if len(calls) == 1:
@@ -102,7 +108,7 @@ def test_command_after_wait_started_wakes_original_condition():
             entered_wait.set()
             return super().wait(timeout)
     value._condition = ReadyCondition()
-    command = {'kind':'data', 'sequence':9}
+    command = local_command(value, sequence=9)
     handled = []
     def step():
         with value._condition:
@@ -156,6 +162,8 @@ def test_publish_does_not_sleep_over_credit_ack_between_check_and_wait():
     value.partition = 'partition'
     value.bounds = bounds()
     value.services = SimpleNamespace(check_stop=lambda: None)
+    value.e._driver_control_limits = dict(carrier='thread',
+        control_bytes=value.bounds.max_control_bytes, ingress_bytes=value.bounds.max_control_bytes)
     value.e._next_operation_id = lambda kind: 'b' * 64
     value.e._kernels = {}
     from demiflow.execution.contracts.dataflow import TransportEndpoint
@@ -170,7 +178,8 @@ def test_publish_does_not_sleep_over_credit_ack_between_check_and_wait():
     value.e._transport = WorkerTransport(value.e, value._peer)
     value._terminal_delivery_sequence = 0
     value._settled_delivery_acks = {}
-    value._frame_call = lambda fn, *args, **kwargs: fn(*args, **kwargs)
+    value._frame_call = lambda fn, *args, **kwargs: fn(*args,
+        **{key: item for key, item in kwargs.items() if not key.startswith('_frame_')})
     value._send = lambda kind,payload: sent.append((kind,payload))
     from demiflow.execution.contracts.record_codec import row_bytes as _row_bytes
     row = {'row':1}
@@ -211,17 +220,17 @@ def test_publish_does_not_sleep_over_credit_ack_between_check_and_wait():
     value._peer.close()
 
 
-def test_queue_codec_charge_tracks_both_dispatch_paths_and_priority_control():
+def test_queue_codec_charge_tracks_local_dispatch_and_priority_control():
     from demiflow.execution.contracts.record_codec import metadata_bytes
     value = runner()
-    commands = [dict(kind='data', edge_id=str(i), payload={'nested': ['original', i]}) for i in range(64)]
+    commands = [local_command(value, payload={'nested': ['original', i]}) for i in range(64)]
     for command in commands:
         value.receive(command)
     assert value._queue_metadata_bytes == sum(map(metadata_bytes, commands))
     with value._condition:
         value._remove_queued(commands[31])
     assert value._queue_metadata_bytes == sum(map(metadata_bytes, value._queue))
-    local = dict(kind='deliver_local', payload={'original': 'body owner'})
+    local = local_command(value, payload={'original': 'body owner'})
     value.receive(local)
     value.e._deliver_local = lambda command, direct: None
     assert value._advance_local_delivery(material_only=True)
@@ -230,20 +239,65 @@ def test_queue_codec_charge_tracks_both_dispatch_paths_and_priority_control():
         for command in tuple(value._queue):
             value._remove_queued(command)
     assert value._queue_metadata_bytes == 0
-    value.receive(dict(kind='close_output', edge_id='original-edge'))
+    value.e._graph = SimpleNamespace(edges=(SimpleNamespace(edge_id='original-edge', producer='original-node'),))
+    value.e._node_specs = {'original-node': object()}
+    work, epoch = value._work_binding
+    value.receive(dict(kind='close_output', edge_id='original-edge',
+                       work_id=work.work_id, assignment_epoch=epoch))
     assert value._queue_metadata_bytes == metadata_bytes(value._queue[0])
 
 
-def test_queue_codec_charge_retains_original_cut_dto_until_dispatch():
-    from demiflow.execution.contracts.control_memory import owned_control_memory
+def test_business_workspace_return_does_not_echo_through_transport_service():
+    from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+    from demiflow.execution.worker.frame_workspace import FrameWorkspace
+    from types import SimpleNamespace
+    from threading import Condition, Event, Thread, current_thread
+
+    worker = object.__new__(DataflowWorkerExecutor)
+    worker._work_condition = Condition()
+    worker._execution_slots = worker._checkpoint_command = None
+    worker._checkpoint_cleanup = False
+    worker._material_captures = SimpleNamespace(due=lambda: None)
+    worker._pending_work_command = worker._storage_pause = worker._work_binding = None
+    worker._service_stop = False
+    worker._cancel_event = Event()
+    for name in ('execution', 'transport', 'checkpoint', 'storage'):
+        setattr(worker, '_' + name + '_dirty', Event())
+    worker._checkpoint_memory_generation = 0
+    pumped, woke = Event(), Event()
+    worker._runner = SimpleNamespace(_thread=current_thread(), wake=woke.set)
+    worker._peer = SimpleNamespace(drain_releases=lambda **kwargs: 0)
+    worker._transport = None
+    worker._pump_checkpoint = pumped.set
+    worker._pump_storage_pause = worker._pump_execution_control = lambda: None
+    workspace = FrameWorkspace(65536, worker._wake_frame_workspace)
+    thread = Thread(target=worker._serve_work)
+    thread.start()
+    try:
+        with workspace.business_scope():
+            workspace.claim('business', 4096)
+        assert pumped.wait(2), 'Original saver must see returned business room'
+        assert not woke.is_set(), 'No transport event occurred during this empty poll'
+        worker._wake_transport()
+        assert woke.wait(2), 'Original transport readiness must still wake business'
+        woke.clear()
+        worker._wake_frame_workspace('native')
+        assert woke.wait(2), 'Provider releases must still relay through the service'
+    finally:
+        with worker._work_condition:
+            worker._service_stop = True
+            worker._work_condition.notify_all()
+        thread.join(2)
+    assert not thread.is_alive()
+
+
+def test_unregistered_cut_dto_is_rejected_without_queue_ownership():
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
     from test_runtime_v3_c import make, bounds
     value = runner()
     value.bounds = bounds()
     value._sealed_cut = None
     command = {'kind': 'cut', 'request': make('CutRequest')}
-    value.receive(command)
-    assert value._queue_metadata_bytes == owned_control_memory(command, maximum=value.bounds.max_resident_bytes)
-    assert value._queue[0]['request'] is command['request']
-    with value._condition:
-        value._remove_queued(command)
-    assert value._queue_metadata_bytes == 0
+    with pytest.raises(DataflowError, match='registered checkpoint_capture'):
+        value.receive(command)
+    assert value._queue_metadata_bytes == 0 and not value._queue

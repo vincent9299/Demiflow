@@ -1,6 +1,8 @@
 """Capture admission reads original facts; only staging mutations take GC/write locks."""
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import replace
+import json
+from demiflow.execution.contracts.dataflow_codec import encode_wire
 from threading import Event
 import time
 
@@ -23,7 +25,7 @@ def test_capture_preflight_is_a_consistent_read_without_gc_or_mutation(tmp_path,
     with _bound_worker(tmp_path) as (_, service, lease, work, client, store):
         root, cut_key, capture, _ = _register(service, lease, work)
         command = _command(store, root, capture)
-        event = client._event('artifact', command.operation_id, asdict(command))
+        event = client._event('artifact', command.operation_id, json.loads(encode_wire(command, type_name='ArtifactCommand', bounds=service._bounds))['payload'])
         payload = thaw_record_value(event.payload)
         journal = service._journal
         original_connection = journal._connection
@@ -69,7 +71,7 @@ def test_capture_close_is_rechecked_at_dispatch_and_at_actual_staging(tmp_path, 
     with _bound_worker(tmp_path) as (_, service, lease, work, client, store):
         root, cut_key, capture, _ = _register(service, lease, work)
         command = _command(store, root, capture)
-        event = client._event('artifact', command.operation_id, asdict(command))
+        event = client._event('artifact', command.operation_id, json.loads(encode_wire(command, type_name='ArtifactCommand', bounds=service._bounds))['payload'])
         owner_path, pending_path = staging_paths(store.root, store.store_id, command.operation_id)
         held = StagingLease.create(owner_path)
         entered, proceed, finished = Event(), Event(), Event()
@@ -168,7 +170,7 @@ def test_replaced_database_owner_keeps_original_fenced_reply(tmp_path):
     with _bound_worker(tmp_path) as (_, service, lease, work, client, store):
         root, cut_key, capture, _ = _register(service, lease, work)
         command = _command(store, root, capture)
-        event = client._event('artifact', command.operation_id, asdict(command))
+        event = client._event('artifact', command.operation_id, json.loads(encode_wire(command, type_name='ArtifactCommand', bounds=service._bounds))['payload'])
         journal = service._journal
         before = _amounts(journal)
         try:
@@ -176,7 +178,7 @@ def test_replaced_database_owner_keeps_original_fenced_reply(tmp_path):
                 db.execute('UPDATE runtime_owner SET fence=?', (identity('replacement owner'),))
                 db.commit()
             reply = service.dispatch_reply(event)
-            assert reply.status == 'error' and reply.error_code == 'FENCED'
+            assert reply.status == 'error' and reply.error_code == 'FENCED', dict(reply.payload or {})
             assert _amounts(journal) == before
         finally:
             with journal._connection(write=True) as db:

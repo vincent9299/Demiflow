@@ -19,6 +19,13 @@ def test_work_finished_respects_the_original_cut_and_cancellation(late_cut, canc
     runner._drained_reason = None
     events = []
     attempts = []
+    runner._work_binding = runner.e._work_binding
+    runner._storage_pause_id = None
+    runner.e._event = lambda kind, **kw: (kind, None)
+    runner.e._publish_work_started = events.append
+    runner.e._mark_work_finished = lambda work: None
+    runner.e._publish_checkpoint_work_completion = lambda work, ref: None
+    runner.e._wake_storage = lambda: None
     ready = True
     reference = ArtifactRef('a' * 64, 1, 'store', 'a' * 64, WORK_COMPLETION_MEDIA)
 

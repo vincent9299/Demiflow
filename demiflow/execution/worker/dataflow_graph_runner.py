@@ -75,45 +75,64 @@ def _capture_sink_manifests(frozen_outputs, *, services, final, retained_metadat
             validate_work_manifest(manifest, action_id=frozen.action_id, sink_id=sink,
                                    expected_work=frozen.work, bounds=bounds)
             prepared_manifest, prepared_bytes = manifest, metadata_bytes(manifest)
+        # Completion/channel metadata is retained by the saver, outside the
+        # terminal forest's own subwindow. Charge it to that same physical
+        # frame alongside each call, without assigning it a second forest fee.
+        borrowed_metadata = metadata_bytes(retained_metadata)
+        manifest_holds = []
         def captured_call(function, *args, retained=0, _frame_retained=0, **kwargs):
-            return frame_call(function, *args, retained=retained + prepared_bytes,
+            return frame_call(function, *args, retained=retained + prepared_bytes + borrowed_metadata + metadata_bytes(manifest_holds),
                               _frame_retained=_frame_retained, **kwargs)
+        from contextlib import contextmanager
+        @contextmanager
+        def hold_manifest(value):
+            captured_call(admit_workspace, metadata_bytes(value), bounds)
+            manifest_holds.append(value)
+            try:
+                yield
+            finally:
+                manifest_holds.pop()
         blocks = owner.own(2, restore_record_blocks(capture, services=services,
                               frame_call=captured_call, blocks_type=TerminalBlocks))
-        with blocks.hold_metadata(retained_metadata):
-            partitions = blocks.manifest_partitions()
-            with blocks.hold_metadata(partitions):
-                blocks._check_workspace(2048 + (0 if capture.columns is None else 64 + 16 * len(capture.columns)))
-                columns = None if capture.columns is None else list(capture.columns)
-                with blocks.hold_metadata(columns):
-                    # The closed v4 builder validates and encodes the whole
-                    # metadata document. Measure its passive projection first;
-                    # copied partition dictionaries and absent block tags are
-                    # part of that same temporary peak, not another grant.
-                    projection = dict(schema=WORK_SCHEMA, action_id=frozen.action_id, sink_id=sink,
-                        work_id=frozen.work.work_id, stage_id=frozen.work.stage_id,
-                        partition_id=frozen.work.partition_id, chunk=chunk_coordinates(frozen.work.chunk),
-                        rows=capture.rows, bytes=capture.size, columns=columns,
-                        schema_ref=None if frozen.schema_ref is None else _artifact_json(frozen.schema_ref),
-                        non_mapping_values=frozen.non_mapping_values, partitions=partitions)
-                    with blocks.hold_metadata(projection):
-                        blocks._check_workspace(json_copy_workspace(projection) + 256 * len(partitions))
-                        manifest = build_work_manifest(action_id=frozen.action_id, sink_id=sink, work=frozen.work,
-                            partitions=partitions, columns=columns, schema_ref=frozen.schema_ref,
-                            non_mapping_values=frozen.non_mapping_values, bounds=bounds)
-                    del projection
-                if (manifest['rows'], manifest['bytes']) != (capture.rows, capture.size):
-                    raise DataflowError('CORRUPT_ARTIFACT', 'Captured terminal totals differ from original leaves')
-                blocks._check_workspace(metadata=blocks._retained_metadata((manifest,)))
-            del partitions
-            with blocks.hold_metadata(manifest):
-                if prepared_manifest is not None:
-                    if prepared_manifest != manifest:
-                        raise DataflowError('CORRUPT_ARTIFACT', 'Prepared output differs from its frozen roots or prefix')
-                    return {sink: ref}
-                size, chunks = blocks.manifest_chunks(manifest)
-                owner.own(0, chunks)
-                return {sink: services.store.put(chunks, max_bytes=size, media_type=MANIFEST_MEDIA)}
+        partitions = blocks.manifest_partitions()
+        with hold_manifest(partitions):
+            captured_call(admit_workspace, 2048 + (0 if capture.columns is None else 64 + 16 * len(capture.columns)), bounds)
+            columns = None if capture.columns is None else list(capture.columns)
+            with hold_manifest(columns):
+                # The closed v4 builder validates and encodes the whole
+                # metadata document. Measure its passive projection first;
+                # copied partition dictionaries and absent block tags are
+                # part of that same temporary peak, not another grant.
+                projection = dict(schema=WORK_SCHEMA, action_id=frozen.action_id, sink_id=sink,
+                    work_id=frozen.work.work_id, stage_id=frozen.work.stage_id,
+                    partition_id=frozen.work.partition_id, chunk=chunk_coordinates(frozen.work.chunk),
+                    rows=blocks.rows, bytes=blocks.bytes, columns=columns,
+                    schema_ref=None if frozen.schema_ref is None else _artifact_json(frozen.schema_ref),
+                    non_mapping_values=frozen.non_mapping_values, partitions=partitions)
+                with hold_manifest(projection):
+                    captured_call(admit_workspace, json_copy_workspace(projection) + 256 * len(partitions), bounds)
+                    manifest = build_work_manifest(action_id=frozen.action_id, sink_id=sink, work=frozen.work,
+                        partitions=partitions, columns=columns, schema_ref=frozen.schema_ref,
+                        non_mapping_values=frozen.non_mapping_values, bounds=bounds)
+                del projection
+            # A frozen native body carries its complete IPC upper bound.
+            # Saving that same body records the actual encoded byte extent;
+            # padding in the bound is not part of the stored output. Every
+            # row and every already encoded leaf remains exact.
+            if ((manifest['rows'], manifest['bytes']) != (blocks.rows, blocks.bytes)
+                    or blocks.rows != capture.rows
+                    or (blocks.bytes > capture.size if capture.native else blocks.bytes != capture.size)):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Captured terminal totals differ from original leaves')
+            captured_call(admit_workspace, metadata_bytes(manifest), bounds)
+        del partitions
+        with hold_manifest(manifest):
+            if prepared_manifest is not None:
+                if prepared_manifest != manifest:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Prepared output differs from its frozen roots or prefix')
+                return {sink: ref}
+            size, chunks = blocks.manifest_chunks(manifest)
+            owner.own(0, chunks)
+            return {sink: services.store.put(chunks, max_bytes=size, media_type=MANIFEST_MEDIA)}
 
 
 from .suspended_records import SuspendedRecords, SuspendedNative
@@ -591,6 +610,12 @@ class WorkerGraphRunner:
         windows = checkpoint_work_windows(executor._graph, physical.stages,
             exchanges=physical.exchanges, splits=physical.splits, sources=physical.sources,
             policy=physical.policy, bounds=physical.bounds, chunk_policies=physical.chunk_policies)
+        self._natural_frontier_limit = None
+        if windows is None and any(node.kernel.kind in ('LimitOp', 'take') for node in executor._graph.nodes):
+            from .completion_budget import natural_frontier_block_limit
+            if boundary is not None:
+                raise DataflowError('UNSUPPORTED_CAPABILITY', 'Restored frontier requires its original capture proof')
+            self._natural_frontier_limit = natural_frontier_block_limit(physical.stages, bounds=physical.bounds)
         from .delivery_blocks import DeliveryBlocks
         self._delivery_blocks = DeliveryBlocks(self, {
             occurrence: windows[stage.stage_id].admission_units
@@ -1101,10 +1126,21 @@ class WorkerGraphRunner:
                     raise DataflowError('CORRUPT_ARTIFACT', 'finite spool restore counts differ')
                 if value.get('bytes', size) != size:
                     raise DataflowError('CORRUPT_ARTIFACT', 'finite spool restore size differs')
-                self._finite_buffer(spec).restore({'rows': value['count'], 'bytes': size,
-                    'partitions': [{'data_ref': value['ref'], 'rows': value['count'], 'bytes': size}]})
+                self._finite_buffer(spec).restore({'data_ref': value['ref'],
+                    'rows': value['count'], 'bytes': size})
         from .whole_inputs import install_whole_inputs
         install_whole_inputs(self)
+        if frontier is not None:
+            from .terminal_stop import permit_logical_close
+            for occurrence in self._finished:
+                node = self.e._node_specs[occurrence]
+                if (node.kernel.kind == 'LimitOp'
+                        and self._metrics[occurrence]['rows_output'] == node.kernel.configuration['limit']):
+                    # Saved progress survives, but the previous process's
+                    # stop authority cannot bind this new assignment. Report
+                    # the restored exact boundary to 03 before completion;
+                    # a finished kernel will not request this again itself.
+                    permit_logical_close(self, occurrence)
         for edge_id in self._closed_inputs:
             edge = next(e for e in self.e._graph.edges if e.edge_id == edge_id)
             self._send('eoi', {'scope': 'input_satisfied', 'edge_id': edge_id,
@@ -1203,6 +1239,10 @@ class WorkerGraphRunner:
         replay = getattr(self, '_checkpoint_replay', None)
         if replay is not None and replay.blocks_stream(edge.edge_id, command['producer_partition']):
             return False
+        if command['kind'] == 'input_drained':
+            # Receipt can follow authenticated stop permission before the
+            # business owner reaches its ordered close boundary.
+            return edge.edge_id in self._closed_inputs
         return command['kind'] != 'data' or self.input_ready(edge.consumer, edge.input_port)
 
     def _queued_command_bytes(self, command):
@@ -1487,7 +1527,9 @@ class WorkerGraphRunner:
                 or command['producer_partition'] not in spec.producer_partitions):
             raise DataflowError('FENCED', 'Input control names an undeclared original producer')
         elif kind == 'input_drained' and edge_id not in self._closed_inputs:
-            raise DataflowError('FENCED', 'Input drain precedes the original input stop')
+            from .terminal_stop import authorized_ports
+            if (edge.consumer, edge.input_port) not in authorized_ports(self):
+                raise DataflowError('FENCED', 'Input drain precedes the original input stop')
 
     def receive(self, command):
         from collections.abc import Mapping
@@ -1669,7 +1711,9 @@ class WorkerGraphRunner:
             self._publication_overlap = publishing
             self._park_requested = False
             self._source_rows_since_cut = 0
-            self._consumed_deliveries.clear()
+            # Resume can carry only a new source grant, or follow a capture
+            # while business has already advanced. Only its original ACK
+            # prefix may retire individual consumed-delivery descriptors.
             self._paused = False
             self._checkpoint_wait_requested = False
             self._checkpoint_wait_signature = None
@@ -1714,6 +1758,16 @@ class WorkerGraphRunner:
                     try:
                         completion = self.capture_work_completion(reason=reason)
                     except DataflowError as exc:
+                        if (exc.code == 'CAPACITY_PENDING' and exc.retryable
+                                and exc.context.get('transport_publication_pending')):
+                            # The original peer has installed no output yet.
+                            # A previous native view is physically closing on
+                            # its service thread. Keep the same finished work
+                            # and let control/cancellation progress before retry.
+                            with self._condition:
+                                if not self.e._cancel_event.is_set():
+                                    self._condition.wait(.005)
+                            continue
                         with self._condition:
                             # A command may arrive between step and capture.
                             # Process it in the old order unless this was an
@@ -2433,6 +2487,12 @@ class WorkerGraphRunner:
                 if split_id in self._finished_splits:
                     continue
                 self.services.check_stop()
+                source = next(s.source_id for s in self._source_splits if s.split_id == split_id)
+                outgoing = self._outgoing.get(source, ())
+                if outgoing and all(edge.edge_id in self._closed_outputs for edge in outgoing):
+                    # A close is demand backpressure, not source completion.
+                    # Await the original stop proof without consuming more input.
+                    continue
                 from demiflow.execution.sources.source_readers import SourceChunkReader
                 if type(reader) is SourceChunkReader:
                     from .source_chunks import advance_source_chunk
@@ -2540,7 +2600,11 @@ class WorkerGraphRunner:
     def _whole_drained(self):
         from .whole_inputs import whole_inputs_pending
         from .work_frontier import frontier_authorizations_pending
-        if whole_inputs_pending(self) or frontier_authorizations_pending(self):
+        if (whole_inputs_pending(self) or frontier_authorizations_pending(self)
+                or getattr(self, '_authorized_closes', None)):
+            # A control callback may install stop authority after the step's
+            # closure pass. The business owner must apply it before freezing
+            # a natural completion or claiming that open inputs reached EOI.
             return False
         if (getattr(self, '_delivery_blocks', None) or getattr(self, '_active_delivery', None) is not None
                 or getattr(self, '_active_kernel', None) is not None
@@ -2701,6 +2765,9 @@ class WorkerGraphRunner:
 
         # Check the bounded counter before any effect, but publish progress
         # only once every original output edge has accepted this record.
+        outgoing = self._outgoing.get(occurrence, ())
+        if outgoing and all(edge.edge_id in self._closed_outputs for edge in outgoing):
+            return  # An already admitted input may finish after its demand closes.
         following = self._next_metric(occurrence, 'rows_output', 1)
         active = getattr(self, '_active_outputs', None)
         if active is None:
@@ -3941,6 +4008,8 @@ class WorkerGraphRunner:
             return
         count = sum(len(items) for group in (self._checkpoint_input_blocks, self._checkpoint_output_blocks)
                     for items in group.values())
+        if getattr(self, '_natural_frontier_limit', None) is not None and count >= self._natural_frontier_limit:
+            raise DataflowError('BUDGET_EXCEEDED', 'Natural frontier exceeds its original control descriptor window')
         if count >= self.bounds.max_pending_events:
             raise DataflowError('BUDGET_EXCEEDED', 'Unconfirmed exact block coverage exceeds the original bounded window')
         if self._checkpoint_window is not None and count >= self._checkpoint_window.spec.descriptor_limit:
@@ -4052,6 +4121,7 @@ class WorkerGraphRunner:
                 if (list(map(list, block['rows'])) == [[0, block['row_count']]]
                         and covered_by_prefix(block, limit)):
                     del blocks[delivery]
+                    self._consumed_deliveries.pop(delivery, None)
         for blocks in self._checkpoint_output_blocks.values():
             for delivery, item in tuple(blocks.items()):
                 block = item['block']
@@ -4366,10 +4436,10 @@ class WorkerGraphRunner:
             stream = edge_id, producer_partition
             if stream in admission.blocked:
                 raise DataflowError('FENCED', 'EOI overtook an original deferred input')
-            # The sole driver's authenticated tail proves that no earlier
-            # queue offer remains unknown. Retire its transient retry digest.
-            admission.completed.pop(stream, None)
-            admission._retained_bytes = None
+            # Producer EOI does not prove that the driver has received this
+            # consumer's queue receipt. A gap handoff may still retry that
+            # exact last offer. Retain its bounded per-stream digest until the
+            # original work's receiver admission owner actually retires.
         if edge.producer not in self.e._node_specs and spec is not None:
             if (edge.consumer not in self.e._node_specs or self.partition not in spec.consumer_partitions
                     or spec not in self.e._input_specs):
@@ -4689,10 +4759,16 @@ class WorkerGraphRunner:
                 or self.partition not in spec.producer_partitions):
             raise DataflowError('FENCED', 'Finite output differs from the sealed producer membership')
         from demiflow.execution.exchange.segments import finite_buffer
-        return finite_buffer(self._finite, spec, store=self.services.store, bounds=self.bounds,
+        created = spec.channel_id not in self._finite
+        stream = finite_buffer(self._finite, spec, store=self.services.store, bounds=self.bounds,
             assignment=getattr(self.services, 'assignment', None), check_stop=self.services.check_stop,
             partition=self.partition, frame_call=self._frame_call,
             coalesce_allowed=lambda: len(self._finite) <= 1 and not self._terminal_blocks.blocks)
+        if created:
+            from functools import partial
+            stream.bind_native_accounting(
+                partial(self.e._frame_workspace.account_native, bounds=self.bounds), bounds=self.bounds)
+        return stream
 
     def _seal_finite_producer(self, spec):
         stream = self._finite_buffer(spec)

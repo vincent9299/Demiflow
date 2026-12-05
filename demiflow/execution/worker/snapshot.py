@@ -486,8 +486,11 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
         encoding_workspace = checkpoint_kernel_capture_workspace(e._graph, stage,
             exchanges=physical.exchanges, policy=physical.policy, bounds=physical.bounds, stages=physical.stages,
             sources=physical.sources, splits=physical.splits)
-    fixed = sum(image_bounds[key[0]] for key, kernel in e._kernels.items()
-                if not measured_finite_capture(kernel.spec))
+    # Static capture windows reserve the passive maximum. Quiescent whole
+    # completion admits each actual image and its encoding before allocation;
+    # a general image's format ceiling is not its current retained size.
+    fixed = (sum(image_bounds[key[0]] for key, kernel in e._kernels.items()
+                 if not measured_finite_capture(kernel.spec)) if dynamic is not None else 0)
     runner._frame_call(admit_workspace, fixed + encoding_workspace, bounds)
     images = {}
     def admit_image(workspace):
@@ -495,9 +498,8 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
                           _frame_retained=sum(len(raw) for raw in images.values()))
     for key, kernel in e._kernels.items():
         raw = (kernel.snapshot(capture_bytes=image_bounds[key[0]],
-                    capture_workspace=encoding_workspace if dynamic is not None else bounds.max_resident_bytes,
-                    capture_admit=admit_image)
-               if dynamic is not None or measured_finite_capture(kernel.spec) else kernel.snapshot())
+                    capture_workspace=encoding_workspace if dynamic is not None else e._frame_workspace.business_limit,
+                    capture_admit=admit_image))
         if type(raw) is not bytes or len(raw) > image_bounds[key[0]]:
             raise DataflowError('INVALID_CONTRACT', 'Natural kernel image exceeds its original passive proof')
         images[key[0]] = raw
@@ -973,7 +975,12 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         frontier_value = dict(schema='demiflow.worker-frontier.v7',
             source_window_usage=encode_source_window_usage(source_usage, bounds=bounds),
             **({'fixed_key_batches': True} if runner._fixed_key_exclusion is not None else {}),
-            nodes=sorted(runner._finished), splits=sorted(runner._finished_splits),
+            nodes=sorted(runner._finished),
+            # Runtime finished_splits also contains authorized unused prefixes.
+            # This frontier's split list asserts EOF. The original channel
+            # demand evidence above carries pruning; the source cursor stays exact.
+            splits=sorted(split for split in runner._finished_splits
+                          if runner._source_readers[split].end_of_input),
             inputs=[list(value) for value in sorted(runner._finished_inputs)],
             finished_ports=sorted(runner._finished_ports), closed_inputs=sorted(runner._closed_inputs),
             closed_outputs=sorted(runner._closed_outputs), durable_deliveries=runner._credit_payloads,
@@ -1198,7 +1205,26 @@ def persist_snapshot(handle):
     handle.frame_call(admit_workspace, 4 * metadata_bytes(metadata) + 65536, bounds)
     refs = handle.saved.get('channels')
     if refs is None:
-        refs = snapshot_channels(handle.channels, cut=command.cut, store=store)
+        from demiflow.execution.contracts.record_codec import decode_metadata
+        original = handle.frame_call(decode_metadata, handle.frontier, bounds)
+        fields = {name: original[name] for name in ('closed_inputs', 'emitted_eoi',
+            'durable_deliveries', 'consumed_deliveries', 'transport_tails')}
+        # Logical EOI includes fused internal edges; only physical channels
+        # belong to 11. Keep the complete worker frontier above for recovery.
+        stage = next(stage for stage in handle.physical.stages
+                     if stage.stage_id == handle.work.stage_id)
+        members = set(stage.occurrences)
+        internal = {edge.edge_id for edge in handle.graph.edges
+                    if edge.producer in members and edge.consumer in members}
+        for name in ('closed_inputs', 'emitted_eoi'):
+            edges = fields[name]
+            if (type(edges) not in (tuple, list) or any(type(edge) is not str for edge in edges)
+                    or len(edges) != len(set(edges))):
+                raise DataflowError('INVALID_CONTRACT', 'Worker EOI frontier has invalid or repeated edges')
+            fields[name] = [edge for edge in edges if edge not in internal]
+        refs = snapshot_channels(handle.channels, cut=command.cut, store=store,
+            work_id=handle.work.work_id, frontier=fields)
+        del fields, original
         handle.saved['channels'] = refs
     sinks = handle.saved.get('sinks')
     if sinks is None:

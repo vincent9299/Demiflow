@@ -39,7 +39,7 @@ def publication(store, bounds, *, rows=3, ordinal=0):
         manifest = build_work_manifest(action_id='action-1', sink_id='take', work=work,
             partitions=parts, columns=['id'], schema_ref=None, non_mapping_values=False, bounds=bounds)
         return dict(work_id=identity(['terminal-test', ordinal]),
-                    chunk=_project_payload(chunk, 'WorkChunk'), manifest=manifest)
+                    chunk=_project_payload(chunk, 'WorkChunk', bounds=bounds), manifest=manifest)
     finally:
         blocks.close()
 
@@ -78,6 +78,7 @@ def test_prefetch_eof_does_not_confirm_or_overwrite_unconsumed_work(tmp_path):
             assert sub.publication_progress() == (original['work_id'], 2)
             assert sub.poll_drained_work() is None
             sub.mark_consumed(1)
+            assert read(sub) == ()  # Cross actual body EOF after the last returned row.
             assert sub.poll_drained_work() == original['work_id']
             assert sub.poll_drained_work() is None and sub.publication_progress() is None
             with pytest.raises(DataflowError):
@@ -124,7 +125,9 @@ def test_work_manifest_rejects_mismatched_identity_counts_and_actual_body(tmp_pa
         try:
             with pytest.raises((DataflowError, ValueError)):
                 sub.append_publication(altered, work=authenticated_work(original, port._bounds), action_id='action-1', sink_id='take')
-                read(sub)
+                for _ in range(2):
+                    rows = read(sub)
+                    sub.mark_consumed(len(rows))
             assert sub.poll_drained_work() is None
         finally:
             sub.close()

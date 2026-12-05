@@ -12,7 +12,7 @@ from demiflow.execution.sources.chunk_metadata import source_inline_payload_boun
 from demiflow.execution.kernels.operator import finite_spool_record_bound
 from demiflow.execution.worker.checkpoint_budget import _closed_row_sizes
 from demiflow.planning.dataflow_budget import complete_input_bounds
-from demiflow.planning.dataflow_compile import lower_action
+from test_module_04_contract_fixtures import lower_staged_action as lower_action
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 
 

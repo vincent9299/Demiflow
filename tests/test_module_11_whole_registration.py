@@ -127,3 +127,29 @@ def test_activation_retries_failed_original_ack_without_recount_or_duplicate_inp
     exchange.activate_whole_inputs(registration,started_event=event)
     assert exchange.snapshot_acks()[0]==3 and not exchange._inflight and not host.sent
     assert sum(cmd['kind']=='ack' for cmd in producer.sent)==1
+
+
+def test_confirmed_processed_input_does_not_recreate_delivery_or_ack(mixed_whole):
+    from demiflow.execution.exchange.whole_registration import whole_delivery_processed
+    store, physical, work, carriers, payload, exchange, host = setup(mixed_whole)
+    stream = dict(kind='edge', **{name: payload[name] for name in (
+        'edge_id', 'producer_partition', 'target_partition', 'route_epoch')})
+    prefix = dict(inputs=[dict(stream=stream, through_route=payload['last_route_sequence'] + 1,
+        rows=payload['block']['row_count'])], outputs=[], output_positions=[])
+    key = payload['delivery_id']
+    # Model 13's original ACK after the real earlier consumer's custody ended.
+    exchange._inflight.pop(key, None)
+    exchange._parked.pop(key)
+    exchange._park_proofs.pop(key)
+    with pytest.raises(DataflowError, match='original restored delivery custody'):
+        exchange.bind_whole_inputs(work, receiver=host, assignment_epoch=1, parked_channels=carriers)
+    partial = dict(prefix, inputs=[])
+    assert not whole_delivery_processed(payload, partial, bounds=store._bounds)
+    with pytest.raises(DataflowError, match='original restored delivery custody'):
+        exchange.bind_whole_inputs(work, receiver=host, assignment_epoch=1, parked_channels=carriers,
+                                  processed_prefix=partial)
+    registration = exchange.bind_whole_inputs(work, receiver=host, assignment_epoch=1,
+        parked_channels=carriers, processed_prefix=prefix)
+    assert key in {entry['delivery_id'] for entry in registration.entries}
+    assert key not in exchange._inflight and key not in exchange._parked
+    assert exchange.snapshot_acks()[0] == 0 and not host.sent

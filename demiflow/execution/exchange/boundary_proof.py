@@ -11,7 +11,7 @@ import hashlib
 from types import MappingProxyType
 
 from ..contracts import local_boundary as contract
-from ..contracts.dataflow import ArtifactRef, CutContribution, CutRequest, DataflowGraph, PhysicalDataflow, RecoveryImage, WorkerEvent, WorkCompletion, thaw_json
+from ..contracts.dataflow import ArtifactRef, CutContribution, CutRequest, DataflowGraph, PartitionWork, PhysicalDataflow, RecoveryImage, WorkerEvent, WorkCompletion, thaw_json
 from ..contracts.dataflow_codec import artifact_reference_from_fields, compute_participant_id, compute_whole_work_id
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.record_codec import RECORD_FRAMES_MEDIA_TYPE, iter_record_frames
@@ -49,6 +49,34 @@ def _logical(boundary):
     if boundary['schema'] in (contract.LOCAL_BOUNDARY_SCHEMA_V2, contract.LOCAL_BOUNDARY_SCHEMA_V4):
         result.update(schema=contract.LOGICAL_FRONTIER_SCHEMA_V2, prefix=thaw_json(boundary['prefix']))
     return result
+
+
+def project_output_frontier(boundary, *, bounds):
+    """Project checked historical output coordinates, without capture authority."""
+    checked = contract.decode_local_boundary(boundary, bounds=bounds)
+    return contract.normalize_logical_output_frontier(_logical(checked), bounds=bounds)
+
+
+def _inherited_members(evidence, *, cut, boundaries, bounds):
+    evidence = {} if evidence is None else evidence
+    if (not isinstance(evidence, Mapping) or not isinstance(boundaries, Mapping)
+            or len(evidence) > bounds.max_partitions
+            or set(evidence) & set(cut.work_specs) or set(evidence) - set(boundaries)):
+        _fail('inherited boundary cannot replace a current captured member', 'FENCED')
+    for key, value in evidence.items():
+        if (not isinstance(value, Mapping) or not {'work', 'contribution', 'digest'} <= value.keys()
+                or set(value) - {'work', 'contribution', 'digest', 'boundary'}
+                or type(value['work']) is not PartitionWork or value['work'].work_id != key
+                or value['work'].chunk is not None
+                or type(value['contribution']) is not CutContribution
+                or value['contribution'].work_id != key
+                or value['contribution'].completion_ref is not None
+                or value['contribution'].local_boundary_ref is None
+                or value['contribution'].cut_id == cut.cut_id
+                or type(value['digest']) is not str or len(value['digest']) != 64
+                or any(ch not in '0123456789abcdef' for ch in value['digest'])):
+            _fail('inherited boundary lacks its exact original whole-work member', 'FENCED')
+    return evidence
 
 
 def _merge(blocks, block):
@@ -119,7 +147,7 @@ class _Materials:
 
 def prove_local_boundaries(boundaries, *, cut, physical, graph, store, bounds,
                            delivery_evidence, terminal_evidence, completed_evidence=None, prior_proof=None,
-                           active_contributions=None):
+                           active_contributions=None, inherited_evidence=None):
     """Prove the complete candidate, then return a process-local result.
 
     ``delivery_evidence[work_id]`` is the original authenticated WorkerEvent,
@@ -139,11 +167,11 @@ def prove_local_boundaries(boundaries, *, cut, physical, graph, store, bounds,
     return _prove_boundary_set(boundaries, cut=cut, physical=physical, graph=graph, store=store,
         bounds=bounds, delivery_evidence=delivery_evidence, terminal_evidence=terminal_evidence,
         completed_evidence=completed_evidence, prior_proof=prior_proof,
-        active_contributions=active_contributions)
+        active_contributions=active_contributions, inherited_evidence=inherited_evidence)
 
 
 def prove_confirmed_local_boundaries(boundaries, *, image, physical, graph, store, bounds,
-                                    boundary_digests, terminal_evidence):
+                                    boundary_digests, terminal_evidence, inherited_evidence=None):
     """Recheck an original ACK image without inventing retired Worker events.
 
     13 must first verify the original ACK/carrier, typed closure and individual
@@ -188,9 +216,13 @@ def prove_confirmed_local_boundaries(boundaries, *, image, physical, graph, stor
             _fail('completed evidence differs from its original ACK work', 'FENCED')
         completed[work_id] = value
         remaining -= ref.size_bytes
+    inherited_evidence = _inherited_members(inherited_evidence, cut=image.cut,
+        boundaries=boundaries, bounds=bounds)
     for work_id, contribution in contributions.items():
         if work_id not in image.cut.work_specs and contribution.completion_ref is None:
-            _fail('inherited active boundary lacks an original current cut member', 'FENCED')
+            original = inherited_evidence.get(work_id)
+            if original is None or original['contribution'] != contribution or original['digest'] != digests[work_id]:
+                _fail('inherited active boundary lacks its authenticated original ACK member', 'FENCED')
         ref = contribution.local_boundary_ref
         if ref not in image.material_roots or ref.size_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes):
             _fail('confirmed boundary lacks its exact bounded original material root')
@@ -226,22 +258,26 @@ def prove_confirmed_local_boundaries(boundaries, *, image, physical, graph, stor
             boundaries[work_id], digests[work_id] = original, actual
     # An inherited completed wrapper still belongs to its original cut. Only
     # its cut-independent natural facts participate in this generation's proof.
-    current = {key: value for key, value in boundaries.items() if key in image.cut.work_specs}
+    current = {key: value for key, value in boundaries.items()
+               if key in image.cut.work_specs or key in inherited_evidence}
     return _prove_boundary_set(current, cut=image.cut, physical=physical, graph=graph, store=store,
         bounds=bounds, boundary_digests={key: digests[key] for key in current},
         terminal_evidence=terminal_evidence, completed_evidence=completed, confirmed=True,
-        active_contributions={key: value for key, value in contributions.items() if key in active})
+        active_contributions={key: value for key, value in contributions.items() if key in active},
+        inherited_evidence=inherited_evidence)
 
 
 def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, terminal_evidence,
                         delivery_evidence=None, boundary_digests=None, completed_evidence=None, prior_proof=None,
-                        confirmed=False, active_contributions=None):
+                        confirmed=False, active_contributions=None, inherited_evidence=None):
     from ..contracts.checkpoint_control import decode_checkpoint_captured
     if type(cut) is not CutRequest or type(physical) is not PhysicalDataflow or type(graph) is not DataflowGraph:
         _fail('proof requires the original sealed plan, graph and cut', 'INVALID_CONTRACT')
     if (cut.work_specs is None or cut.plan_revision != physical.plan_revision
             or graph.dag_id != physical.dag_id):
         _fail('candidate differs from its original plan and work membership', 'FENCED')
+    inherited_evidence = _inherited_members(inherited_evidence, cut=cut,
+        boundaries=boundaries, bounds=bounds)
     completed_evidence = {} if completed_evidence is None else completed_evidence
     active_contributions = {} if active_contributions is None else active_contributions
     if not isinstance(active_contributions, Mapping) or len(active_contributions) > bounds.max_pending_events:
@@ -254,9 +290,9 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
     if (not isinstance(boundaries, Mapping)
             or not (set(boundaries) & set(completed_evidence)) <= modern_completed
             or not set(cut.work_specs) <= set(boundaries) | set(completed_evidence)
-            or not set(boundaries) <= set(cut.work_specs)
+            or not set(boundaries) <= set(cut.work_specs) | set(inherited_evidence)
             or (boundary_digests is None and (not isinstance(delivery_evidence, Mapping)
-                or set(delivery_evidence) != set(boundaries) - modern_completed))
+                or set(delivery_evidence) != set(boundaries) - modern_completed - set(inherited_evidence)))
             or not isinstance(terminal_evidence, Mapping)):
         _fail('candidate and authenticated capture membership differ', 'FENCED')
     if len(set(boundaries) | set(completed_evidence)) > bounds.max_partitions:
@@ -277,10 +313,11 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
         for stage in physical.stages}
     splits, sources = {item.split_id: item for item in physical.splits}, {item.source_id: item for item in physical.sources}
     by_partition, parsed, captured = {}, {}, {}
-    logical_works = dict(cut.work_specs)
+    logical_works = {**cut.work_specs, **{key: value['work'] for key, value in inherited_evidence.items()}}
     execution_identity = None
     for work_id, raw in boundaries.items():
-        work = cut.work_specs[work_id]
+        inherited_origin = inherited_evidence.get(work_id)
+        work = logical_works[work_id]
         stage = stages.get(work.stage_id)
         if (stage is None or work.partition_id not in stage.partitions
                 or work_id != compute_whole_work_id(graph.action_id, cut.plan_revision, work.stage_id, work.partition_id)):
@@ -289,7 +326,8 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
             _fail('candidate repeats one original partition', 'FENCED')
         by_partition[work.partition_id] = work_id
         value = contract.decode_local_boundary(raw, bounds=bounds)
-        if (value['work_id'] != work_id or value['cut_id'] != cut.cut_id
+        expected_cut = cut.cut_id if inherited_origin is None else inherited_origin['contribution'].cut_id
+        if (value['work_id'] != work_id or value['cut_id'] != expected_cut
                 or value['plan_revision'] != cut.plan_revision):
             _fail('boundary is not a member of this original cut', 'FENCED')
         if work_id in modern_completed:
@@ -311,6 +349,20 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
             if boundary_digests is not None and boundary_digests[work_id] != actual_digest:
                 _fail('completed local digest differs from original state bytes', 'FENCED')
             facts = dict(boundary_digest=actual_digest)
+        elif inherited_origin is not None:
+            origin = inherited_origin['contribution']
+            if (type(origin) is not CutContribution or origin.work_id != work_id
+                    or origin.completion_ref is not None or origin.local_boundary_ref is None
+                    or not confirmed and (prior_proof is None
+                        or prior_proof.boundary_digests.get(work_id) != inherited_origin['digest'])
+                    or confirmed and boundary_digests[work_id] != inherited_origin['digest']):
+                _fail('inherited output lost its original confirmed boundary digest', 'FENCED')
+            from .local_capture import read_saved_boundary
+            original, digest = read_saved_boundary(origin, work=work, graph=graph,
+                physical=physical, store=store, bounds=bounds)
+            if original != value or digest != inherited_origin['digest']:
+                _fail('inherited boundary changed its original material', 'FENCED')
+            facts = dict(boundary_digest=digest)
         elif boundary_digests is not None:
             facts = dict(boundary_digest=boundary_digests[work_id])
         else:
@@ -333,7 +385,7 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
                 _fail('saved output differs from the actually captured logical frontier', 'FENCED')
         if value['schema'] in (contract.LOCAL_BOUNDARY_SCHEMA_V2, contract.LOCAL_BOUNDARY_SCHEMA_V4):
             prefix = value['prefix']
-            if not confirmed and has_prefix(prefix):
+            if not confirmed and inherited_origin is None and has_prefix(prefix):
                 inherited = (work_id in modern_completed and prior_proof is not None
                     and prior_proof.completed_digests.get(work_id) == value['completed_digest'])
                 if not inherited and (prior_proof is None or prior_proof.next_prefixes.get(work_id) != prefix):
@@ -365,21 +417,32 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
     produced, consumed, selected_terminal, inherited_inputs = {}, {}, set(), {}
     producer_prefixes, consumer_prefixes = {}, {}
     completed_digests, finite_logical = {}, {}
+    parked = []
+    all_partitions = {partition for stage in physical.stages for partition in stage.partitions}
+    participating = ({work.partition_id for key, work in logical_works.items()
+                      if key not in inherited_evidence}
+                     | {value.partition_id for value in completed_evidence.values()})
+    absent = all_partitions - participating
     from .finite_boundary import FiniteBoundaryVerifier
     routed_edges = set().union(*stage_edges.values())
     finite = FiniteBoundaryVerifier(specs=tuple(spec for spec in physical.exchanges
         if spec.edge_id in routed_edges), store=store, bounds=bounds)
     from .dataflow_channels import read_cut_finite_outputs
     for work_id, contribution in active_contributions.items():
-        work = cut.work_specs.get(work_id)
+        work = logical_works.get(work_id)
+        inherited_origin = inherited_evidence.get(work_id)
         if (work is None or work_id not in parsed or work_id in modern_completed
                 or type(contribution) is not CutContribution or contribution.work_id != work_id
                 or contribution.completion_ref is not None or contribution.local_boundary_ref is None
-                or contribution.cut_id != cut.cut_id or contribution.final != cut.final
+                or inherited_origin is None and (contribution.cut_id != cut.cut_id or contribution.final != cut.final)
                 or contribution.participant_id != compute_participant_id(work.stage_id, work.partition_id)
-                or (contribution.allocation_id, contribution.boot_id, contribution.assignment_epoch)
-                   != cut.work_assignments[work_id]):
+                or inherited_origin is None and (contribution.allocation_id, contribution.boot_id, contribution.assignment_epoch)
+                   != cut.work_assignments[work_id]
+                or inherited_origin is not None and inherited_origin['contribution'] != contribution):
             _fail('finite evidence differs from its original active saved owner', 'FENCED')
+        from .parked_boundary import read_parked_deliveries
+        parked.extend(read_parked_deliveries(contribution, work=work, physical=physical,
+            store=store, bounds=bounds, absent=absent))
         sealed, pending = read_cut_finite_outputs(contribution, work=work,
             physical=physical, store=store, bounds=bounds)
         for spec, member in sealed:
@@ -402,6 +465,9 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
                 _fail('completion differs from its frozen original owner', 'FENCED')
         from .dataflow_channels import read_completion_frontiers
         docs = read_completion_frontiers(completed, physical=physical, store=store, bounds=bounds)
+        from .parked_boundary import delivery_range
+        parked.extend(delivery_range(payload) for doc in docs.values()
+            for payload in doc['durable_deliveries'].values() if payload['target_partition'] in absent)
         from ..contracts.dataflow_codec import wire_digest
         completed_digests[work_id] = wire_digest(completed, 'WorkCompletion', bounds)
         inherited = prior_proof is not None and prior_proof.completed_digests.get(work_id) == completed_digests[work_id]
@@ -465,7 +531,8 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
             selected_terminal.add(key)
     for work_id, boundary in parsed.items():
         work, stage = logical_works[work_id], stages[logical_works[work_id].stage_id]
-        inherited = (prior_proof is not None and work_id in completed_digests
+        inherited = (work_id in inherited_evidence or
+            prior_proof is not None and work_id in completed_digests
             and prior_proof.completed_digests.get(work_id) == completed_digests[work_id])
         prefix = prefix_maps(boundary.get('prefix', empty_prefix()))
         for name, target in (('inputs', consumer_prefixes), ('outputs', producer_prefixes)):
@@ -579,7 +646,7 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
                 if covered_by_prefix(block, producer_prefixes.get(stream)):
                     original = prior_proof.open_blocks.get(stream, {}).get(block['delivery_id'])
                     if original is None:
-                        # The exact same already-ACKed natural completion can
+                        # The exact same already-ACKed completion or parked boundary can
                         # retain full input descriptors after open_blocks has
                         # correctly compacted them. Its immutable digest is
                         # the original proof; a new active range has no such
@@ -606,6 +673,24 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
             logical_rows = (counts[0] if counts else 0) if spec.routing == 'broadcast' else sum(counts)
         if end_output != logical_rows:
             _fail('logical output differs from actual finite manifest rows')
+    # An absent phase has made no consumer progress. Its exact still-leased
+    # durable sends remain in the sender's authenticated saved frontier. Count
+    # that custody only for conservation; never create a consumer prefix.
+    for stream, block in parked:
+        from .boundary_prefix import covered_by_prefix
+        stream_id = contract.checkpoint_stream_id(stream)
+        if not covered_by_prefix(block, consumer_prefixes.get(stream_id)):
+            members = consumed.setdefault(stream_id, {})
+            previous = members.get(block['delivery_id'])
+            if previous is not None:
+                if not contract.checkpoint_block_matches(previous, block):
+                    _fail('parked custody changes an original consumed block')
+                # Sender custody is a recovery copy, not another consumption.
+                # The parked consumer may already have processed some rows.
+                members[block['delivery_id']] = dict(block, rows=contract.merge_checkpoint_ranges(
+                    list(previous['rows']) + list(block['rows'])))
+            else:
+                _merge(members, block)
     prove_stream_ranges(produced, consumed, producer_prefixes, consumer_prefixes)
     next_prefixes = {work_id: next_boundary_prefix(value, bounds=bounds) for work_id, value in parsed.items()}
     next_inputs = {contract.checkpoint_stream_id(item['stream']): item for value in next_prefixes.values()

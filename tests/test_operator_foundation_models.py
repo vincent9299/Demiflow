@@ -17,7 +17,7 @@ from demiflow.forge.flow_check import FlowChecker
 from demiflow.forge.platform import inspect_modules, LIMITS
 from demiflow.forge.runs.manager import DEFAULT_LIMITS
 from demiflow.forge.project_bindings import resolve_flow_resources
-from demiflow.execution.pipeline.local_kernel import local_execution
+from demiflow.execution import ExecutionConfig
 from demiflow.operator_llm.call_ref import PromptRecordRef
 from test_map_prompt_async import PACK, server
 
@@ -73,11 +73,9 @@ def test_real_model_when_result_and_durable_ledger(server, tmp_path, monkeypatch
     events = []
     context = native_context(flow.run, {'source': source, 'target': target}, report=report, source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *a: events.append(a), check_stop=lambda: None)
     (tmp_path / 'work').mkdir()
-    with RunContext.start(tmp_path / 'run', limits=DEFAULT_LIMITS) as run, local_execution(
-                         workers=1, worker_mode='thread', partitions=1,
-                         batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'],
-                         temp_directory=str(tmp_path/'work')) as native:
-        native._executor.resource_root = tmp_path
+    with RunContext.start(tmp_path / 'run', limits=DEFAULT_LIMITS, execution=ExecutionConfig(
+                         workers=1, worker_mode='thread', partitions=1, resource_root=tmp_path,
+                         batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])) as run:
         with context.bind_context():
             flow.run(source=source, target=target)
     assert len(server['requests']) == 1
@@ -169,10 +167,10 @@ def test_native_model_mutation_rejected_before_requests(server, tmp_path, monkey
         return dataset
     context = native_context(flow.run, {'source': source, 'target': target}, report=report, source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *a: None, check_stop=lambda: None)
     monkeypatch.setattr(data.Dataset, 'map_prompt', changed)
-    with pytest.raises((RuntimeContractError, ValueError), match=rejection), RunContext.start(tmp_path / 'run', limits=DEFAULT_LIMITS) as run, local_execution(
-            workers=1, worker_mode='thread', partitions=1,
-                         batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']) as native:
-        native._executor.resource_root = tmp_path
+    with pytest.raises((RuntimeContractError, ValueError), match=rejection), RunContext.start(
+            tmp_path / 'run', limits=DEFAULT_LIMITS, execution=ExecutionConfig(
+            workers=1, worker_mode='thread', partitions=1, resource_root=tmp_path,
+            batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])) as run:
         with context.bind_context():
             flow.run(source=source, target=target)
     assert run.journal.budget_consumed('requests') == 0

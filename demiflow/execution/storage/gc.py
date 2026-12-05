@@ -5,7 +5,7 @@ an incomplete bounded trace leave both bytes and quota alone. It is deliberately
 not an unrestricted collector for active actions. A generation-bound pause can
 reclaim only retired checkpoint allocations under the same physical protocol.
 """
-from contextlib import contextmanager, closing
+from contextlib import contextmanager, closing, ExitStack
 import hashlib
 import json
 import os
@@ -247,23 +247,37 @@ def _reconcile_physical(journal, fence, item, *, deadline, object_lease=None, ph
 
 
 @contextmanager
-def _exclusive(journal, fence, *, checkpoint=None):
+def _exclusive(journal, fence, *, checkpoint=None, reader_deadline=None):
     protocol = journal.dataflow_gc_protocol()
     if protocol is None or not protocol[2]:
         raise UnprovenGC('Store predates physical object lease protocol')
-    # Same order as native publication / claim_execution. The exclusive-context
-    # marker only permits this thread's bounded internal journal/read operations.
-    with journal._publication_lease(0), exclusive_access(
-            journal.directory / '.dataflow-store', journal_identity(protocol)):
-        journal.check_execution_owner(fence)
-        if checkpoint is None:
-            from demiflow.execution.journal.run_reader import require_gc_resource_cleanup
-            require_gc_resource_cleanup(journal)
-        else:
-            action_id, pause_id, bounds = checkpoint
-            journal.require_checkpoint_gc_ready(fence, action_id=action_id,
-                pause_id=pause_id, bounds=bounds, staging=False)
-        yield
+    while True:
+        _check_time(reader_deadline)
+        # Preserve publication -> root ordering. During final collection only,
+        # a bounded reader may finish before this original deadline. Release
+        # both attempted leases before waiting; never retry an entered GC body.
+        with ExitStack() as ownership:
+            ownership.enter_context(journal._publication_lease(0))
+            try:
+                ownership.enter_context(exclusive_access(
+                    journal.directory / '.dataflow-store', journal_identity(protocol)))
+            except BlockingIOError:
+                if reader_deadline is None:
+                    raise
+            else:
+                _check_time(reader_deadline)
+                journal.check_execution_owner(fence)
+                if checkpoint is None:
+                    from demiflow.execution.journal.run_reader import require_gc_resource_cleanup
+                    require_gc_resource_cleanup(journal)
+                else:
+                    action_id, pause_id, bounds = checkpoint
+                    journal.require_checkpoint_gc_ready(fence, action_id=action_id,
+                        pause_id=pause_id, bounds=bounds, staging=False)
+                yield
+                return
+        _check_time(reader_deadline)
+        time.sleep(min(.01, max(0, reader_deadline - time.monotonic())))
 
 
 def recover_published_gc(journal, fence, *, deadline=None, bounds=None):
@@ -1420,7 +1434,8 @@ def collect_retired_chunks(action, *, bounds, max_objects=64, cursor=None):
     return result
 
 
-def _collect(journal, fence, *, bounds, max_objects=64, deadline=None, checkpoint=None, action=None):
+def _collect(journal, fence, *, bounds, max_objects=64, deadline=None, checkpoint=None, action=None,
+             wait_for_readers=False):
     if deadline is None:
         deadline = time.monotonic() + min(5, bounds.timeout_ms / 1000)
     result = {'removed': 0, 'bytes': 0, 'blocked': None}
@@ -1428,7 +1443,8 @@ def _collect(journal, fence, *, bounds, max_objects=64, deadline=None, checkpoin
         raise ValueError('GC object page exceeds budget')
     try:
         _check_time(deadline)
-        with _exclusive(journal, fence, checkpoint=checkpoint):
+        with _exclusive(journal, fence, checkpoint=checkpoint,
+                        reader_deadline=deadline if wait_for_readers else None):
             if checkpoint is not None:
                 from demiflow.execution.journal.checkpoint_gc import retired_object_page
                 from .staging import recover_staging
@@ -1542,15 +1558,17 @@ def defer_run_gc(run, bounds):
 def finish_run_gc(journal, fence, *, bounds, deadline):
     """Return bounded physical collection; the run owner retains request/result.
 
-    The supplied monotonic deadline is never renewed. The original journal and
-    real exclusion still authorize every deletion; this port accepts no exit flag.
+    The supplied monotonic deadline is never renewed. Short original-root readers
+    may finish within it before collection starts; publication ownership remains
+    nonblocking. The original journal and real exclusion still authorize every
+    deletion; this port accepts no exit flag and never retries a started mutation.
     """
     import math
     if type(deadline) not in (int, float) or not math.isfinite(deadline):
         raise ValueError('Final GC requires the original finite monotonic deadline')
     try:
         _check_time(deadline)
-        return _collect(journal, fence, bounds=bounds, deadline=deadline)
+        return _collect(journal, fence, bounds=bounds, deadline=deadline, wait_for_readers=True)
     except Exception as exc:
         return {'removed': 0, 'bytes': 0, 'blocked': str(exc)}
 

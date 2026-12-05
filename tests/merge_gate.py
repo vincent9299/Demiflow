@@ -122,7 +122,7 @@ GUARDS = (
 # retired together with their SDK/driver/wire consumers by decision D15.
 FROZEN = {'demiflow/execution/contracts/exchange.py': 'ef3eebd8df881b09f62e86002924fde991e276f499cd27e9b6bcf359ec0f84ce',
  'demiflow/planning/dag.py': 'be22c2dc4914e24731cc68690949ddc07481f53112b500562c8946bb7ed65728',
- 'demiflow/resources/contracts.py': '0536d2831d39eb2319dba0590870fa5ca7c590df519167985c9ed15fa15fe8a3'}
+ 'demiflow/resources/contracts.py': 'c67ea1d5acbcfbd7f61a4161d8c7779f1016d84d24dd52b4ce9feb04909d6829'}
 
 PRIVATE_DIRECTORIES = {'DEMIFLOW_RESOURCE_ROOT': 'resources', 'DEMIFLOW_RESOURCE_HOME': 'home',
                        'DEMIFLOW_FORGE_DOMAIN': 'forge', 'DEMIFLOW_LOCATION_CACHE': 'locations'}

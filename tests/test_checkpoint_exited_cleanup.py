@@ -7,7 +7,7 @@ from demiflow import data
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.journal.run_journal import RunJournal
-from demiflow.execution.pipeline.local_kernel import local_execution
+from demiflow.execution import ExecutionConfig
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.seal.sealed_plans import load_execution_plan
 from test_checkpoint_automatic_capture import LIMITS, pipeline
@@ -38,9 +38,11 @@ def test_interrupted_real_capture_requires_exact_physical_exit_and_retires_once(
     monkeypatch.setattr(RunJournal, 'register_checkpoint_capture', interrupted)
     monkeypatch.setattr(RunJournal, 'cleanup_checkpoint_storage',
                         lambda *a, **kw: {'retired': (), 'blocked': (('deferred-test', 'observer'),)})
-    with pytest.raises(RecoveryContractError, match='unconfirmed actions'), RunContext.start(
-            tmp_path / 'run', limits=LIMITS) as run, local_execution(
-            workers=1, partitions=1, worker_mode='thread'):
+    # Retiring an interrupted storage purpose does not ACK the original source
+    # admission window. Its outstanding grants must still prevent run retirement.
+    with pytest.raises(DataflowError, match='Execution shares still have original live holders') as failure, RunContext.start(
+            tmp_path / 'run', limits=LIMITS,
+            execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')) as run:
         with pytest.raises(InterruptedCapture):
             pipeline().take_all(max_rows=16, max_bytes=65536)
         root, capture, cut_key = observed['root'], observed['capture'], observed['key']
@@ -84,6 +86,7 @@ def test_interrupted_real_capture_requires_exact_physical_exit_and_retires_once(
         assert run.journal.source_binding(cut_key) is None
         assert run.journal.storage_usage() == before
         assert attempt() == {'retired': (), 'blocked': ()}
+    assert failure.value.code == 'CAPACITY_PENDING'
 
 
 @pytest.mark.parametrize('blocker', ['commit', 'staging', 'closure', 'owner', 'gc', 'handoff'])
@@ -179,14 +182,14 @@ def test_fresh_attempt_retires_actual_interrupted_capture_without_old_save_recei
     monkeypatch.setattr(RunJournal, 'register_checkpoint_capture', interrupt_second_capture)
     monkeypatch.setattr(RunJournal, 'close_checkpoint_storage', hold_original_close)
     monkeypatch.setattr(RunJournal, 'cleanup_checkpoint_storage', observe_cleanup)
-    with pytest.raises(InterruptedCapture), RunContext.start(tmp_path / 'run', limits=LIMITS) as run, local_execution(
-            workers=1, partitions=1, worker_mode='thread'):
+    with pytest.raises(InterruptedCapture), RunContext.start(tmp_path / 'run', limits=LIMITS,
+            execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')) as run:
         reference = run.ref
         pipeline().take_all(max_rows=16, max_bytes=65536)
     original = run.journal.source_binding(failed['key'])
     assert original == failed['root']
     # A new attempt must not reopen this old purpose for any execution write.
-    with RunContext.resume(reference) as resumed, local_execution(workers=1, partitions=1, worker_mode='thread'):
+    with RunContext.resume(reference) as resumed:
         with pytest.raises(DataflowError, match='run owner'):
             close(resumed.journal, resumed.fence, cut_key=failed['key'],
                   bounds=load_execution_plan(resumed.directory, 'action-1')['physical'].bounds)

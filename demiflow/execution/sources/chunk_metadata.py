@@ -292,6 +292,28 @@ def source_control_memory_bound(snapshot: SourceSnapshot, split: SourceSplit,
     return size if size <= bounds.max_resident_bytes else None
 
 
+def source_record_memory_bound(snapshot: SourceSnapshot, split: SourceSplit,
+                               *, bounds: Bounds) -> int | None:
+    """Closed original Record metadata residency, independent of wire escaping.
+
+    Uses all maximal source-owned fields from the same registered grammar as
+    the byte proof. Long strings retain their full character cost without
+    pretending each encoded byte is a distinct JSON container. No row is read.
+    """
+    if source_chunk_metadata_bounds(snapshot, split, bounds=bounds) is None:
+        return None
+    from demiflow.execution.contracts.record_codec import metadata_structure_bound
+    def widest(value):
+        if type(value) is dict:
+            return {key: widest(child) for key, child in value.items()}
+        if type(value) in (tuple, list):
+            return [widest(child) for child in value]
+        if type(value) is str:
+            return '\U0010ffff' * len(value)
+        return value
+    return metadata_structure_bound(widest(_source_templates(snapshot, split)[1]))
+
+
 def validate_source_chunk_metadata(snapshot, split, cursor, record, *, bounds):
     """Verify an actual source value against the same closed proof before framing.
 

@@ -342,12 +342,26 @@ class ThreadHostEndpoint(_EndpointBase):
             except BaseException as error:
                 pending['failure'] = error
                 raise
+            if progress is not None:
+                # An already finished Future skips the wait loop. Settle its
+                # preceding receives before admitting the actual final frame.
+                progress(self, deadline)
             if self._frame_admission is not None:
                 self._frame_admission.admit_owned_reply(result)
             pending['result'] = result
         if progress is not None:
             progress(self, deadline)
         self._finish_stop_result(pending)
+
+    def wait_control(self, *, deadline_ms):
+        """Wait on this host's original mailbox without consuming its events."""
+        deadline = _startup_deadline(deadline_ms)
+        if self._events:
+            return True
+        host = self._connector._host(self._allocation_id)
+        if host is None:
+            return False
+        return host.wait_control(deadline_ms=max(1, int((deadline - time.monotonic()) * 1000)))
 
     def poll_received(self, *, max_events, deadline_ms):
         if self._stop_pending is not None and not self._cleanup_completed:

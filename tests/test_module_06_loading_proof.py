@@ -276,14 +276,9 @@ def test_private_closure_keeps_original_deadline_and_releases_on_last_owner(env,
     assert reference() is None
 
 
-class LiveActor:
-    def __init__(self):
-        import threading
-        self.lock = threading.Lock()
-        self.count = 0
-
-    def __call__(self, row):
-        return row
+# Pin the actual small actor program, independently of the test suite's
+# transitive fixture imports. Production's 64-module source cap is unchanged.
+from _loading_proof_program import LiveActor
 
 
 def test_live_attempt_proof_is_passive_fenced_and_released_by_original_owner(env):
@@ -562,3 +557,17 @@ def test_csv_read_options_keep_original_passive_fields_and_loading_window(monkey
     with pytest.raises(DataflowError, match='RESOURCE_INFEASIBLE'):
         codec.decode(raw, loading_bytes=peak-1, deadline=time.monotonic()+30,
             retained_bytes=retained, decode_peak_bytes=peak)
+
+
+def test_attribute_name_does_not_capture_an_unrelated_driver_global():
+    from types import SimpleNamespace
+    class Unproved:
+        def __getstate__(self):
+            raise AssertionError('An unrelated global must not be inspected')
+    namespace = {'__name__': 'passive_attribute_collision', 'request': Unproved(), 'increment': 3}
+    exec('def transform(value):\n def nested(): return value.request() + increment\n return nested()\n', namespace)
+    raw, retained, peak = codec.encode(namespace['transform'], maximum=32 << 20)
+    restored = codec.decode(raw, loading_bytes=peak, deadline=time.monotonic()+10,
+                          retained_bytes=retained, decode_peak_bytes=peak)
+    assert 'request' not in restored.__globals__ and restored.__globals__['increment'] == 3
+    assert restored(SimpleNamespace(request=lambda: 4)) == 7

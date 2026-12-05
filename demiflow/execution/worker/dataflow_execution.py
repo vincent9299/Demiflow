@@ -345,7 +345,7 @@ class DataflowWorkerExecutor:
                     raise _dataflow_error('UNSUPPORTED_CAPABILITY', 'Child inventory lacks original fixed proof')
                 self._frame_workspace.fixed_control_limit = control['control_bytes']
                 if physical.chunk_policies and (assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')
-                        or dict(assignment.chunk_policies) != dict(physical.chunk_policies)):
+                        or dict(assignment.chunk_policies or {}) != dict(physical.chunk_policies)):
                     raise _dataflow_error('FENCED', 'Chunk activation differs from the original sealed domain')
                 sealed = assignment.sealed
                 if physical.plan_id != assignment.plan_id:
@@ -421,7 +421,7 @@ class DataflowWorkerExecutor:
             self._transport_dirty.set()
             self._work_condition.notify_all()
 
-    def _drain_transport(self):
+    def _drain_transport(self, *, notified=True):
         if self._peer is not None:
             completed = self._peer.drain_releases(limit=64)
             if self._transport is not None:
@@ -429,7 +429,7 @@ class DataflowWorkerExecutor:
             if completed == 64:
                 self._wake_transport()
             runner = getattr(self, '_runner', None)
-            if runner is not None:
+            if runner is not None and (notified or completed):
                 runner.wake()
 
     def _prepare_execution_slots(self, assignment, graph):
@@ -844,11 +844,14 @@ class DataflowWorkerExecutor:
                     from .source_chunks import source_chunk_options
                     options = source_chunk_options(self, source_id, split)
                     with source_run_scope(self._source_run):
-                        open_source_reader(snapshot, split, cursor=cursor, services=services,
+                        reader = open_source_reader(snapshot, split, cursor=cursor, services=services,
                             register_opening=lambda opening, split_id=split.split_id:
                                 self._register_source_opening(split_id, opening, (work, services.assignment_epoch)),
                             **options)
-                    self._readers[split.split_id] = self._source_openings[split.split_id].reader
+                    # Account the actual exposed source owner, including its
+                    # chunk wrapper's building/ready/native custody. The
+                    # opening keeps cleanup ownership of the same objects.
+                    self._readers[split.split_id] = reader
                     from functools import partial
                     self._readers[split.split_id].bind_native_accounting(
                         partial(self._frame_workspace.account_native, bounds=services.bounds),
@@ -985,7 +988,7 @@ class DataflowWorkerExecutor:
         assignment = getattr(self, 'assignment', None)
         physical = getattr(self, '_physical', None)
         if (type(assignment) is not WorkerAssignment or assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')
-                or physical is None or dict(assignment.chunk_policies) != dict(physical.chunk_policies)
+                or physical is None or dict(assignment.chunk_policies or {}) != dict(physical.chunk_policies)
                 or work.stage_id not in {stage.stage_id for stage in assignment.stages}):
             raise _dataflow_error('FENCED', 'Chunk work lacks its original loaded physical assignment')
         from .physical_composition import original_work_stage
@@ -1695,11 +1698,17 @@ class DataflowWorkerExecutor:
                         timeout=None if due is None else max(0, due - time.monotonic()))
                     cancelled = self._cancel_event.is_set()
                     pending = self._pending_work_command
+                    transport_dirty = self._transport_dirty.is_set()
                     self._execution_dirty.clear()
                     self._transport_dirty.clear()
                     self._checkpoint_dirty.clear()
                     self._storage_dirty.clear()
-                self._drain_transport()
+                # Returning business codec room wakes the checkpoint saver,
+                # not transport readiness. Relaying every such service turn
+                # back to the runner creates an empty-poll feedback loop.
+                # Original transport/native notifications and actual releases
+                # still wake it, including notifications racing this drain.
+                self._drain_transport(notified=transport_dirty)
                 self._pump_checkpoint()
                 self._pump_storage_pause()
                 if self._service_stop:
@@ -2125,9 +2134,21 @@ class DataflowWorkerExecutor:
                 raise _dataflow_error('FENCED', 'Transport pair changes the installed endpoint')
             terminal_reader = receiver.controller_id is not None
             if terminal_reader:
+                assigned = {occ for stage in self.assignment.stages for occ in stage.occurrences}
+                # The same action controller also saves original completed
+                # memory-chunk material after logical work release. Its read
+                # pair is physical; capture/P and exact completion ownership
+                # are checked by the original registered driver saver.
+                chunk_reader = any(policy.handoff_mode == 'memory_incremental'
+                    and assigned.intersection(policy.occurrences)
+                    for policy in self._physical.chunk_policies.values())
+                # Physical read permission precedes work construction. The
+                # sealed assignment/graph proves this instance can own the
+                # terminal; no current work or direct route is manufactured.
                 if (not is_producer or routes
-                        or not any(node.kind == 'terminal' for node in self._node_specs.values())):
-                    raise _dataflow_error('FENCED', 'Control reader is not the assigned terminal consumer')
+                        or not chunk_reader and not any(node.kind == 'terminal' and node.occurrence_id in assigned
+                                                       for node in self._graph.nodes)):
+                    raise _dataflow_error('FENCED', 'Control reader has no assigned terminal or memory-chunk material')
                 if (self._terminal_transport is not None
                         and self._terminal_transport != (receiver, shared_allowed)):
                     raise _dataflow_error('FENCED', 'Terminal reader changed its original physical binding')

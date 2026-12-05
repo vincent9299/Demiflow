@@ -119,7 +119,7 @@ def small_original(*, fusion=False, memory_bytes=256 * 1024**2, host_memory=None
     from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
     from demiflow.execution.contracts.dataflow import ArtifactRef, HostDescriptor
     from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits
-    from demiflow.planning.dataflow_compile import lower_action
+    from test_module_04_contract_fixtures import lower_staged_action as lower_action
     from demiflow.planning.dataflow_place import compile_physical_dataflow
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     dataset = data.range(8).select_columns(['id'])
@@ -137,7 +137,7 @@ def small_original(*, fusion=False, memory_bytes=256 * 1024**2, host_memory=None
     host = HostDescriptor('host', 'local', 'test', (policy.store_id,),
         {'cpu': 64, 'memory_bytes': host_memory or memory_bytes}, ('process',), source_domains=('local',))
     physical = compile_physical_dataflow(graph, (snapshot,), splits, policy=policy, hosts=(host,),
-        bounds=bounds, constants_ref=ArtifactRef('a' * 64, 1, 'local', 'a', 'application/json'), execution=ExecutionConfig(worker_mode=(policy).worker_mode))
+        bounds=bounds, constants_ref=constants(graph), execution=ExecutionConfig(worker_mode=(policy).worker_mode))
     assert physical.bounds == bounds and physical.splits == splits and physical.sources == (snapshot,)
     return graph, physical
 
@@ -197,3 +197,5 @@ def test_complete_candidate_comparison_does_not_prefer_an_unfit_completion():
     # the underfunded layout, and a tie cannot keep it over a complete choice.
     assert _prefer_completion_feasible(graph, physical, unfit, preferred=True) is physical
     assert _prefer_completion_feasible(graph, unfit, physical, preferred=False) is physical
+
+from test_module_04_contract_fixtures import constants

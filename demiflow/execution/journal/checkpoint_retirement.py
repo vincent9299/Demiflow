@@ -92,7 +92,8 @@ def cleanup(journal, fence, action_id, *, physical_digest, closed_cut_ids=()):
         raise DataflowError('INVALID_CONTRACT', 'Cleanup requires bounded original closed candidates')
     from demiflow.execution.seal.sealed_plans import load_execution_plan
     sealed_plan = load_execution_plan(journal.directory, action_id,
-        _max_carrier_bytes=journal.recovery_identity()['limits']['max_control_bytes'])
+        _max_carrier_bytes=journal.recovery_identity()['limits']['max_control_bytes'],
+        purpose='confirmed_results')
     physical = sealed_plan.get('physical')
     if physical is None or physical.plan_id != physical_digest:
         raise DataflowError('FENCED', 'Checkpoint cleanup lacks its original sealed physical plan')
@@ -100,7 +101,7 @@ def cleanup(journal, fence, action_id, *, physical_digest, closed_cut_ids=()):
     if physical.checkpoint_storage_bytes is None:
         plan_key = plan_raw = None
     else:
-        plan_key, plan_raw, facts, bounds = _sealed(journal, action_id, physical_digest)
+        plan_key, plan_raw, facts, bounds = _sealed(journal, action_id, physical_digest, admitted=True)
     resources = RunResourceState(journal)
     retired, blocked = [], []
     with journal.execution_guard(fence) as db:

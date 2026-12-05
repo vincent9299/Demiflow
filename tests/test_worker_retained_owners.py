@@ -2,6 +2,8 @@
 from collections import deque
 import threading
 from types import SimpleNamespace
+import pytest
+from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
 from demiflow.execution.kernels.operator import OperatorKernel
@@ -16,6 +18,7 @@ def test_idle_known_kernels_keep_exact_hold_while_unknown_state_is_remeasured(mo
     def kernel(actual, *, measured=False):
         result = object.__new__(OperatorKernel)
         result.actual, result._measured_task = actual, measured
+        result._calls=None
         return result
     left, right, task = kernel(500), kernel(700), kernel(900, measured=True)
     runner = object.__new__(WorkerGraphRunner)
@@ -36,7 +39,8 @@ def test_idle_known_kernels_keep_exact_hold_while_unknown_state_is_remeasured(mo
     assert observed == [task]
 
 
-def test_original_queue_custody_invalidates_cached_union_on_real_accept_and_remove(monkeypatch):
+@pytest.mark.parametrize('direct',[False,True])
+def test_original_queue_custody_invalidates_cached_union_on_real_accept_and_remove(monkeypatch,direct):
     from demiflow.execution.contracts import record_codec
     from demiflow.execution.worker.frame_workspace import FrameWorkspace
     from demiflow.execution.worker.receiver_admission import ReceiverAdmission, QueuedInput
@@ -69,7 +73,25 @@ def test_original_queue_custody_invalidates_cached_union_on_real_accept_and_remo
     for _ in range(10):
         assert runner._retained_frame_control_bytes() == actual
     assert len(calls) == count
-    admission.complete(command)
+    # A checkpoint control temporarily owns active_command while the original
+    # data iterator is suspended. Its retry must not acquire a second queue.
+    original_command=dict(command) if direct else command
+    runner._active_delivery=SimpleNamespace(command=original_command)
+    runner._active_command={'kind':'cut'}
+    original_room=runner.e._frame_workspace.query()
+    with runner._condition:
+        receipt,queued=admission.offer(QueuedInput(dict(command)))
+        assert receipt['phase']=='queue_accepted' and not queued and not runner._queue
+        with pytest.raises(DataflowError,match='original receiver description'):
+            admission.offer(QueuedInput(dict(command,details='changed')))
+    assert runner.e._frame_workspace.query()==original_room
+    runner._active_command=command
+    runner._active_delivery=None
+    admission.complete(original_command)
+    runner._active_command=None
+    with runner._condition:
+        receipt,queued=admission.offer(QueuedInput(dict(command)))
+        assert receipt['phase']=='queue_accepted' and not queued and not runner._queue
     retained = admission.retained_bytes
     other = QueuedInput(dict(command, delivery_id='next'))
     admission.complete(other)

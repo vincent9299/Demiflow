@@ -1,5 +1,5 @@
 """Ordinary map uses one scalar contract for sync, async and awaitable results."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 import asyncio
 import json
 
@@ -25,10 +25,10 @@ def awaitable_callback(row):
 @pytest.mark.parametrize('callback', [sync_callback, async_callback, awaitable_callback])
 @pytest.mark.parametrize('mode', ['thread', 'process'])
 def test_one_default_map_contract_on_real_worker(tmp_path, callback, mode):
-    dataset = data.range(4).map(callback)
-    opts = dataset._plan.operations[-1].stream_options
-    assert opts.row_result == 'mapping' and opts.concurrency == 1 and opts.callable_scope == 'stage'
-    with RunContext.start(tmp_path / 'run'), _local_execution(worker_mode=mode, workers=1):
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(worker_mode=mode, workers=1)):
+        dataset = data.range(4).map(callback)
+        opts = dataset._plan.operations[-1].stream_options
+        assert opts.row_result == 'mapping' and opts.concurrency == 1 and opts.callable_scope == 'stage'
         assert dataset.take_all(max_rows=4, max_bytes=65536) == [{'value': n + 1} for n in range(4)]
 
 
@@ -88,7 +88,7 @@ class SyncStage:
 
 
 def test_sync_stage_owner_is_not_recreated_at_transport_batch_boundaries(tmp_path):
-    with RunContext.start(tmp_path / 'run'), _local_execution(batch_rows=2, workers=1):
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(batch_rows=2, workers=1)):
         rows = data.range(6).map(SyncStage(tmp_path / 'events')).take_all(max_rows=6, max_bytes=65536)
     assert rows == [{'id': n, 'call': n + 1} for n in range(6)]
     assert (tmp_path / 'events').read_text().splitlines() == ['{"count": 6}']

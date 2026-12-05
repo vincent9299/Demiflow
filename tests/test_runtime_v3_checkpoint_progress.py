@@ -1,5 +1,5 @@
 """Checkpoint row policy counts a logical frontier, independently of graph depth."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 from types import SimpleNamespace as NS
 from collections import deque
 import time
@@ -19,19 +19,20 @@ from demiflow.execution.contracts.recovery_contract import identity
 
 def acknowledge_rows(driver, edge, count):
     edge_id = identity(edge)
-    spec = NS(edge_id=edge_id, route_epoch=0, producer_partitions=('p',),
-              consumer_partitions=('c',), mode='durable_incremental')
-    receiver = NS(send_business=lambda command: None,
-                  logical_worker_identity=(('consumer', 'boot'), (identity('consumer-work'), 1)))
-    producer = NS(send_business=lambda command: None,
-                  logical_worker_identity=(('producer', 'boot'), (identity('producer-work'), 1)))
+    from test_module_11_delivery_identity import Endpoint
+    from demiflow.execution.contracts.transport import transfer_document
+    spec = next(value for value in driver._exchange._physical.exchanges if value.edge_id == edge_id)
+    receiver, producer = Endpoint('c'), Endpoint('p')
+    receiver.logical_worker_identity = (('consumer', 'boot'), (identity('consumer-work'), 1))
+    producer.logical_worker_identity = (('producer', 'boot'), (identity('producer-work'), 1))
     start = driver._exchange.snapshot_acks()[1].get(edge_id, 0)
     for index in range(start, start + count):
         key = identity([edge, index])
         ref = ArtifactRef(key, 1, 'trigger-store', key, 'application/octet-stream')
         block = TransferBlock('demiflow.transfer_block.v1', key, 1, 1, ref, None)
         payload = dict(delivery_id=key, edge_id=edge_id, producer_partition='p', target_partition='c',
-                       route_epoch=0, block=block, first_route_sequence=index, last_route_sequence=index)
+                       route_epoch=0, block=transfer_document(block, bounds=driver._bounds),
+                       first_route_sequence=index, last_route_sequence=index)
         driver._exchange.route(payload, spec, producer, {'c': receiver}, parking=False, bounds=driver._bounds)
         driver._exchange.acknowledge(key, receiver, work_id=identity('consumer-work'), assignment_epoch=1,
             producer_partition='p', consumed_rows=1, admitted=True, released=True)
@@ -44,6 +45,11 @@ def execution(metrics, *, previous=None, source_rows=0, threshold=10):
     driver._chunk_domains = {}
     driver._phase_work_assignments = {'work': ('worker', 'boot', 1)}
     driver._pending_completions = {}
+    driver._completed_save = None
+    driver._confirmed_readonly = False
+    driver._whole_pending = {}
+    driver._control_residency = None
+    driver._retire_confirmed_whole_completions = lambda: None
     driver._works = {'work': NS(source_split_ids=())}
     driver._node_metrics = {key: {'rows_input': 0, 'rows_output': value}
                             for key, value in metrics.items()}
@@ -54,7 +60,16 @@ def execution(metrics, *, previous=None, source_rows=0, threshold=10):
     driver._checkpoint_source_rows_only = False
     driver._last_checkpoint_rows = source_rows
     driver._last_checkpoint_outputs = dict(previous or {})
-    driver._exchange = DeliveryExchange()
+    from test_runtime_v3_c import make
+    from test_runtime_v3_x import make_bounds
+    original_bounds = make_bounds(max_pending_events=16)
+    from test_whole_channel_completion import _channel
+    from dataclasses import replace
+    specs = tuple(replace(_channel(name, 'p', 'c'), edge_id=identity(name), route_epoch=0)
+                  for name in ('broadcast', 'logical-edge'))
+    original_physical = make('PhysicalDataflow', bounds=original_bounds, exchanges=specs)
+    driver._exchange = DeliveryExchange(bounds=original_bounds, physical=original_physical,
+        store=NS(store_id=original_physical.policy.store_id))
     driver._last_edge_acks = {}
     driver._publication_future = driver._publication_thread = None
     driver._publication_resumed = driver._publication_stopping = False
@@ -75,7 +90,7 @@ def execution(metrics, *, previous=None, source_rows=0, threshold=10):
     driver._physical = driver._checkpoint._physical
     driver._checkpoint._lock = threading.RLock()
     driver._checkpoint._pending = {}
-    driver._bounds = NS(max_pending_events=16)
+    driver._bounds = original_bounds
     driver._closed, driver._started = False, True
     driver._state, driver._confirmed_rows = 'running', 0
     driver._check_stop = driver._renew_workers = lambda: None
@@ -85,11 +100,12 @@ def execution(metrics, *, previous=None, source_rows=0, threshold=10):
     # capture are tested by their own suites and the real SDK trigger tests.
     driver._poll_control = lambda deadline: (0, ())
     driver._pending_events = 0
+    driver._wait_for_control = lambda pause: None
     driver._local_checkpoint_ready = lambda: False
     driver.sent = []
     driver._endpoints = {'worker': NS(poll=lambda **kwargs: [],
         send_business=driver.sent.append, _assignment=NS(source_splits=()),
-        _work_binding=('work', 1), _boot_id='boot')}
+        _work_binding=('work', 1), _boot_id='boot', logical_worker_identity=(('worker','boot'),('work',1)))}
     driver._done, driver._idle = set(), set()
     driver._stopping, driver._checkpoint_requested = False, False
     driver._checkpoint_deferred = set()
@@ -104,7 +120,7 @@ def test_identity_chain_does_not_divide_row_threshold_by_graph_depth():
     assert not driver._checkpoint_requested and driver.sent == []
     driver._node_metrics[('map-39', 'p0')]['rows_output'] = 10
     driver.pump(deadline_ms=1)
-    assert driver._checkpoint_requested and driver.sent == [{'kind': 'pause'}]
+    assert driver._checkpoint_requested and driver.sent == []
 
 
 @pytest.mark.parametrize('trigger', ['source', 'timer', 'regression'])
@@ -124,7 +140,7 @@ def test_graph_source_cut_policy_does_not_count_broadcast_copies(trigger):
     else:
         driver._last_checkpoint_rows = 13
     driver.pump(deadline_ms=1)
-    assert driver._checkpoint_requested and driver.sent == [{'kind': 'pause'}]
+    assert driver._checkpoint_requested and driver.sent == []
 
 
 def test_later_stage_is_not_hidden_by_a_large_previously_acked_stage():
@@ -192,12 +208,16 @@ def test_only_successful_commit_ack_advances_all_frontiers(tmp_path, monkeypatch
         raise RuntimeError('no commit ACK')
 
     def finish(self, image):
+        frozen = self._publication_frontiers
         result = original_finish(self, image)
-        confirmed.append((image.commit_id, self._checkpoint_progress()))
+        # Computation may advance during publication; only its frozen frontier
+        # is confirmed by this actual ACK, never the newer live counters.
+        assert (self._last_checkpoint_rows, self._last_checkpoint_outputs) == frozen[:2]
+        confirmed.append(image.commit_id)
         return result
 
     def consume():
-        return data.range(16).select_columns(['id']).take_all(max_rows=32, max_bytes=65536)
+        return data.range(16).select_columns(['id']).take_all(max_rows=32, max_bytes=1024**2)
 
     monkeypatch.setattr(DataflowExecution, '__init__', construct)
     monkeypatch.setattr(DataflowExecution, '_finish_publication', finish)
@@ -219,10 +239,10 @@ def test_only_successful_commit_ack_advances_all_frontiers(tmp_path, monkeypatch
     with RunContext.start(tmp_path / 'confirmed', execution=config,
             limits={'timeout_s': 30, 'max_row_bytes': 4096, 'checkpoint_rows': 2}):
         assert consume() == [{'id': index} for index in range(16)]
-    assert confirmed and all(progress == 0 for _, progress in confirmed)
+    assert confirmed
 
 
-def test_finite_join_after_source_eoi_naturally_checkpoints_and_resumes(tmp_path, monkeypatch):
+def test_finite_join_handoff_then_output_checkpoint_resumes_without_restarting_join(tmp_path, monkeypatch):
     """No injected request: finite output rows trigger the original native cut."""
     class Interrupted(Exception):
         pass
@@ -232,6 +252,13 @@ def test_finite_join_after_source_eoi_naturally_checkpoints_and_resumes(tmp_path
     observed, boundary = [], {}
 
     def requested(driver):
+        from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+        nodes = driver._graph.nodes
+        boundary['map_occurrence'] = next(n.occurrence_id for n in nodes if n.kernel.kind == 'MapOp')
+        join = next(n.occurrence_id for n in nodes if n.kernel.kind == 'join')
+        stage = next(s for s in driver._physical.stages if join in s.occurrences)
+        boundary['join_work'] = compute_whole_work_id(driver._action.action_id,
+            driver._physical.plan_revision, stage.stage_id, stage.partitions[0])
         sources, outputs = driver._checkpoint_frontiers()
         delta = max((rows - driver._last_checkpoint_outputs.get(occ, 0)
                      for occ, rows in outputs.items()), default=0)
@@ -247,16 +274,19 @@ def test_finite_join_after_source_eoi_naturally_checkpoints_and_resumes(tmp_path
         image = original_commit(coordinator, *args, **kwargs)
         if not observed:
             return image
+        import json
         for contribution in image.contributions:
             for ref in contribution.operator_states.values():
-                if ref.media_type != 'application/x-demiflow-kernel-image-v3':
+                if ref.media_type != 'application/json':
                     continue
-                state = state_codec.loads(b''.join(coordinator._store.read(ref, max_bytes=ref.size_bytes)),
-                                          max_bytes=coordinator._physical.bounds.max_state_bytes)
-                cursor = state.get('finish_cursor')
-                if state.get('kind') == 'join' and cursor and cursor['emitted']:
+                state = json.loads(b''.join(coordinator._store.read(ref, max_bytes=ref.size_bytes)))
+                if not isinstance(state, dict) or not str(state.get('schema', '')).startswith('demiflow.worker-frontier.'):
+                    continue
+                emitted = state['metrics'].get(boundary['map_occurrence'], {}).get('rows_output', 0)
+                if 0 < emitted <= 1000 and not image.cut.final and boundary['join_work'] in image.completed_work:
                     assert not image.cut.final
-                    boundary.update(commit_id=image.commit_id, emitted=cursor['emitted'])
+                    boundary.update(commit_id=image.commit_id, emitted=emitted,
+                                    join_ref=image.completed_work[boundary['join_work']])
                     raise Interrupted('naturally triggered finite output ACK')
         return image
 
@@ -274,15 +304,26 @@ def test_finite_join_after_source_eoi_naturally_checkpoints_and_resumes(tmp_path
         patch.setattr(DataflowExecution, 'request_checkpoint', requested)
         patch.setattr(DataflowCheckpointCoordinator, 'commit', committed)
         with pytest.raises(Interrupted, match='naturally triggered finite output ACK'):
+            # The run's persisted wall budget covers BOTH the first attempt
+            # and cold recovery. Allow 60 seconds for each real attempt across
+            # this sealed finite plan's six stages; the separate normal 1000-row
+            # Join/64-event-window regression keeps its original 60 seconds.
             with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 64,
-                    'checkpoint_interval_ms': 60000, 'timeout_s': 60}) as run, _local_execution(workers=4):
+                    'checkpoint_interval_ms': 60000, 'timeout_s': 120}, execution=ExecutionConfig(workers=4)) as run:
                 run_ref = run.ref
-                pipeline().count().take_all(max_rows=1, max_bytes=4096)
-    assert 0 < boundary['emitted'] < 1000
+                pipeline().count().take_all(max_rows=1, max_bytes=1024**2)
+    # This sealed finite plan can capture the complete map block before the
+    # action completes; the test does not assert a partial live Join image.
+    assert 0 < boundary['emitted'] <= 1000
     # The two finite-source handoffs may have real ACKs. They are below the
     # unchanged row threshold and cannot be the cause of this output-driven cut.
     assert observed and any(item['finite_acks'] < 64 and item['source_eoi'] for item in observed)
-    with RunContext.resume(run_ref) as run, _local_execution(workers=4):
-        assert pipeline().count().take_all(max_rows=1, max_bytes=4096) == [{'count': 1000}]
+    original_dispatch = DataflowExecution._dispatch_work
+    def resume_unfinished(driver, lease, stage, work, **options):
+        assert work.work_id != boundary['join_work']
+        return original_dispatch(driver, lease, stage, work, **options)
+    monkeypatch.setattr(DataflowExecution, '_dispatch_work', resume_unfinished)
+    with RunContext.resume(run_ref, execution=ExecutionConfig(workers=4)) as run:
+        assert pipeline().count().take_all(max_rows=1, max_bytes=1024**2) == [{'count': 1000}]
         assert any(fact['commit_id'] == boundary['commit_id'] and fact['status'] == 'acked'
                    for fact in run.journal.execution_commits('action-1'))

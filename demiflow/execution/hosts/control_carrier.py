@@ -22,7 +22,7 @@ def requirements(provider, worker_mode):
     return MappingProxyType(dict(raw_window_bytes=raw, operation_bytes=0))
 
 
-def control_carrier_requirements(execution, *, bounds):
+def control_carrier_requirements(execution, *, bounds, hosts=()):
     """Return immutable raw_window_bytes/operation_bytes, or None if unknown.
 
     execution is the original ExecutionConfig, RuntimePolicy or passive execution declaration
@@ -31,7 +31,7 @@ def control_carrier_requirements(execution, *, bounds):
     Bounds never authorize a smaller window than the real transport needs.
     This query performs no connection, host probe or budget mutation.
     """
-    from ..contracts.dataflow import RuntimePolicy, ActionExecutionInputs, Bounds
+    from ..contracts.dataflow import RuntimePolicy, ActionExecutionInputs, Bounds, HostDescriptor
     from ..contracts.dataflow_errors import DataflowError
     from ..pipeline.execution_config import ExecutionConfig
     if type(bounds) is not Bounds:
@@ -39,10 +39,17 @@ def control_carrier_requirements(execution, *, bounds):
     if type(execution) is RuntimePolicy:
         return requirements(execution.provider, execution.worker_mode)
     if type(execution) is ExecutionConfig:
-        # A named deployment alone proves neither Native nor Ray carrier.
-        # The pure planner must retain unknown until its owner supplies facts.
+        # A name alone remains unknown. 08's explicit immutable host facts
+        # identify the selected carrier without registry access or connection.
         if execution.worker_host_ref is not None:
-            return None
+            if (type(hosts) is not tuple or not hosts or len(hosts) > bounds.max_partitions
+                    or any(type(host) is not HostDescriptor for host in hosts)
+                    or len({host.host_id for host in hosts}) != len(hosts)):
+                return None
+            providers = {host.provider for host in hosts}
+            if len(providers) != 1:
+                return None
+            return requirements(next(iter(providers)), execution.worker_mode)
         return requirements('local', execution.worker_mode)
     if type(execution) is dict:
         return requirements(execution.get('provider'), execution.get('worker_mode'))

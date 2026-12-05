@@ -159,11 +159,9 @@ def test_compilation_reads_nothing_from_its_surroundings():
 
 
 def test_one_function_resolves_the_compiler_inputs():
-    """The compiler reads only the driver-local inputs and binds the report once."""
+    """The compiler receives its report explicitly and reads no ambient context."""
     reads = inventory.implicit_inputs((inventory.INPUT_RESOLVER,))
-    assert sorted({item.split(': ', 1)[0] for item in reads}) == [
-        'execution/compiler_support/dataflow_compile_inputs.py::compile_inputs',  # the report context
-    ]
+    assert reads == []
     compiler = inventory.source(inventory.COMPILER)
     assert compiler.count('compile_inputs(request)') == 1             # resolved once, at the capture entry
 

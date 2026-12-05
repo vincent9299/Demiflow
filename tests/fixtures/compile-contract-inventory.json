@@ -18,7 +18,6 @@
   "execution.operator_bindings.passive_facts": [
    "AgentMapOp",
    "BoundMapOp",
-   "Count",
    "DecodeDocument",
    "DeduplicateOp",
    "EncodeImage",
@@ -36,13 +35,20 @@
   ],
   "execution.plan_facts": [],
   "planning.compiler": [
+   "ActionRequest",
    "AggregateOp",
    "BoundMapOp",
+   "CompileAction",
+   "CompileInputs",
    "Count",
+   "FilterOp",
+   "FitDeclaration",
    "FitJobNode",
+   "FlatMapOp",
    "KeyedSource",
    "MapBatchesOp",
    "MapOp",
+   "ModelSelection",
    "NativeOperation",
    "PredictOp",
    "Sum",
@@ -125,6 +131,7 @@
    ],
    "KEY": [
     "execution/compiler_support/dataflow_schema.py",
+    "execution/outputs/write_operator.py",
     "execution/seal/plan.py"
    ],
    "MANAGED_HTTP_DEVICES_FIELD": [
@@ -154,25 +161,26 @@
    "aggregate_names": [
     "execution/kernels/aggregate.py"
    ],
-   "aggregates": [
-    "operators/aggregate.py"
-   ],
    "ancestor": [
     "execution/outputs/terminals.py"
    ],
    "arguments": [
+    "execution/action_driver/work_satisfaction.py",
     "execution/contracts/dataflow.py",
     "execution/contracts/relational_region.py",
     "execution/seal/plan.py",
-    "execution/worker/dataflow_graph_runner.py"
+    "execution/worker/dataflow_graph_runner.py",
+    "execution/worker/native_sources.py",
+    "execution/worker/terminal_stop.py"
    ],
    "batch_format": [
+    "execution/operator_bindings/dataflow_model_factory.py",
     "planning/dataflow_budget.py"
    ],
    "batch_size": [
-    "execution/journal/dataflow_authority.py",
     "execution/kernels/operator.py",
     "execution/operator_bindings/checkpoint.py",
+    "execution/operator_bindings/dataflow_model_factory.py",
     "execution/outputs/write_batches.py",
     "execution/worker/checkpoint_budget.py",
     "planning/dataflow_compile.py",
@@ -180,7 +188,12 @@
    ],
    "binding_adapter": [
     "execution/kernels/operator.py",
-    "execution/operator_bindings/work.py"
+    "execution/operator_bindings/passive_facts.py",
+    "execution/operator_bindings/work.py",
+    "planning/dataflow_configuration.py"
+   ],
+   "bindings": [
+    "execution/operator_bindings/search_child_requests.py"
    ],
    "bulk_key_hydration": [
     "execution/kernels/lance_keys.py"
@@ -210,6 +223,7 @@
     "execution/contracts/relational_region.py",
     "execution/kernels/operator.py",
     "execution/worker/diagnostics.py",
+    "planning/dataflow_budget.py",
     "planning/dataflow_place.py",
     "planning/dataflow_thread_fusion.py"
    ],
@@ -223,11 +237,12 @@
     "execution/action_driver/dataflow.py",
     "execution/compiler_support/dataflow_native.py",
     "execution/outputs/write_operator.py",
-    "planning/dataflow_budget.py"
+    "planning/dataflow_budget.py",
+    "planning/dataflow_place.py"
    ],
    "completion_barrier": [
+    "execution/action_driver/confirmed.py",
     "execution/action_driver/dataflow.py",
-    "execution/journal/dataflow_authority.py",
     "execution/kernels/dataflow.py",
     "execution/kernels/operator.py",
     "planning/dataflow_compile.py"
@@ -237,13 +252,13 @@
     "execution/contracts/operator_execution.py",
     "execution/kernels/operator.py",
     "execution/operator_bindings/checkpoint.py",
+    "execution/operator_bindings/request_client.py",
     "planning/dataflow_budget.py",
     "planning/dataflow_compile.py",
     "planning/dataflow_configuration.py",
     "planning/dataflow_finite_fusion.py",
     "planning/dataflow_fusion.py",
     "planning/dataflow_graph_adapter.py",
-    "planning/dataflow_models.py",
     "planning/dataflow_single_worker.py",
     "planning/dataflow_thread_fusion.py"
    ],
@@ -255,8 +270,10 @@
     "execution/kernels/operator.py",
     "execution/worker/dataflow_execution.py"
    ],
+   "count": [
+    "planning/dataflow_budget.py"
+   ],
    "default_batch_size": [
-    "execution/journal/dataflow_authority.py",
     "execution/kernels/operator.py",
     "planning/dataflow_configuration.py"
    ],
@@ -273,15 +290,29 @@
     "planning/dataflow_graph_adapter.py"
    ],
    "execution_contract": [
+    "execution/compiler_support/dataflow_native.py",
+    "execution/contracts/dataflow.py",
     "execution/contracts/operator_execution.py",
     "execution/kernels/operator.py",
     "execution/operator_bindings/checkpoint.py",
+    "execution/operator_bindings/dataflow_model_factory.py",
+    "execution/operator_bindings/state.py",
     "execution/seal/plan.py",
+    "planning/dataflow_budget.py",
     "planning/dataflow_compile.py",
     "planning/dataflow_distribution.py",
     "planning/dataflow_place.py",
     "planning/dataflow_single_worker.py",
-    "planning/dataflow_thread_fusion.py"
+    "planning/dataflow_thread_fusion.py",
+    "planning/dataflow_training.py"
+   ],
+   "explicit_request_resources": [
+    "execution/operator_bindings/request_client.py"
+   ],
+   "external_content_stores": [
+    "execution/journal/artifact_domains.py",
+    "execution/storage/owned_content.py",
+    "planning/dataflow_configuration.py"
    ],
    "fixed_dataset_source": [
     "execution/action_driver/fit.py",
@@ -316,6 +347,7 @@
     "planning/dataflow_graph_adapter.py"
    ],
    "graph_reader": [
+    "planning/dataflow_distribution.py",
     "planning/dataflow_graph_adapter.py"
    ],
    "graph_result": [
@@ -325,6 +357,7 @@
    ],
    "graph_route": [
     "execution/seal/plan.py",
+    "planning/dataflow_distribution.py",
     "planning/dataflow_graph_adapter.py",
     "planning/dataflow_place.py",
     "planning/dataflow_single_worker.py",
@@ -347,26 +380,23 @@
     "execution/kernels/relational.py"
    ],
    "input_carrier": [
-    "execution/action_driver/dataflow.py",
     "execution/worker/dataflow_graph_runner.py",
     "planning/dataflow_configuration.py",
+    "planning/dataflow_distribution.py",
     "planning/dataflow_fusion.py",
     "planning/dataflow_place.py"
    ],
    "inputs": [
     "execution/kernels/operator.py"
    ],
-   "instance_resident_bytes": [
-    "execution/worker/dataflow_execution.py"
-   ],
    "integer_aggregate_blocks": [
-    "execution/kernels/aggregate.py",
-    "execution/worker/dataflow_graph_runner.py"
+    "execution/kernels/aggregate.py"
    ],
    "keys": [
     "execution/kernels/block_partition.py",
     "execution/kernels/operator.py",
     "execution/kernels/ordering.py",
+    "execution/operator_bindings/operator_residency.py",
     "execution/worker/checkpoint_budget.py",
     "operators/ordering.py"
    ],
@@ -379,8 +409,16 @@
     "planning/dataflow_configuration.py"
    ],
    "limit": [
+    "execution/action_driver/downstream_satisfaction.py",
+    "execution/action_driver/work_satisfaction.py",
+    "execution/checkpoint/downstream_satisfaction.py",
+    "execution/checkpoint/satisfaction.py",
     "execution/kernels/operator.py",
-    "execution/worker/dataflow_graph_runner.py"
+    "execution/worker/checkpoint_budget.py",
+    "execution/worker/dataflow_graph_runner.py",
+    "execution/worker/downstream_stop.py",
+    "execution/worker/terminal_stop.py",
+    "execution/worker/work_frontier.py"
    ],
    "limits": [
     "execution/hosts/execution_recovery.py",
@@ -399,15 +437,17 @@
     "execution/operator_bindings/dataflow_prompt_service.py"
    ],
    "material_output": [
+    "execution/compiler_support/dataflow_native.py",
+    "execution/journal/artifact_domains.py",
     "execution/kernels/dataflow.py",
     "execution/operator_bindings/work.py",
+    "execution/storage/owned_content.py",
     "execution/worker/checkpoint_budget.py",
     "planning/dataflow_configuration.py",
     "planning/dataflow_place.py"
    ],
    "max_batch": [
     "execution/contracts/operator_execution.py",
-    "execution/journal/dataflow_authority.py",
     "execution/kernels/operator.py",
     "execution/operator_bindings/checkpoint.py",
     "execution/operator_bindings/dataflow_embedding_journal.py"
@@ -432,6 +472,10 @@
    ],
    "native_host_admission": [
     "execution/pipeline/run_context.py"
+   ],
+   "native_input_min_bytes": [
+    "execution/contracts/dataflow.py",
+    "planning/dataflow_transport_candidates.py"
    ],
    "node_concurrency": [
     "execution/action_driver/dataflow.py"
@@ -489,11 +533,11 @@
    "output_carrier": [
     "execution/kernels/relational.py",
     "planning/dataflow_budget.py",
-    "planning/dataflow_configuration.py"
+    "planning/dataflow_configuration.py",
+    "planning/dataflow_distribution.py"
    ],
    "output_ref": [
     "execution/kernels/dataflow.py",
-    "execution/kernels/operator.py",
     "execution/outputs/write_projection.py",
     "planning/dataflow_budget.py",
     "planning/dataflow_place.py"
@@ -514,20 +558,30 @@
    "predict_inputs": [
     "execution/worker/runtime.py"
    ],
+   "predict_model_format": [
+    "planning/dataflow_training.py"
+   ],
+   "predict_output_schema": [
+    "execution/operator_bindings/dataflow_model_factory.py"
+   ],
    "predict_parameters": [
     "execution/worker/runtime.py"
    ],
    "predict_step": [
+    "execution/operator_bindings/dataflow_model_factory.py",
+    "execution/operator_bindings/work.py",
     "execution/seal/plan.py",
     "planning/dataflow_place.py",
     "planning/dataflow_training.py"
+   ],
+   "prediction_cache": [
+    "execution/operator_bindings/dataflow_model_factory.py"
    ],
    "private_journal": [
     "execution/operator_bindings/checkpoint.py",
     "execution/operator_bindings/dataflow_embedding_journal.py",
     "execution/operator_bindings/dataflow_models.py",
-    "execution/operator_bindings/dataflow_prompt_journal.py",
-    "planning/dataflow_models.py"
+    "execution/operator_bindings/dataflow_prompt_journal.py"
    ],
    "program": [
     "execution/kernels/operator.py",
@@ -537,8 +591,13 @@
    "prompt_name": [
     "execution/journal/program_materials.py"
    ],
+   "publication_min_bytes": [
+    "execution/scheduler/dataflow_publication_budget.py",
+    "planning/dataflow_configuration.py"
+   ],
    "publication_workspace": [
-    "planning/dataflow_budget.py"
+    "planning/dataflow_budget.py",
+    "planning/dataflow_configuration.py"
    ],
    "query": [
     "execution/journal/program_materials.py"
@@ -552,15 +611,22 @@
    "reference_kind": [
     "execution/outputs/write_projection.py"
    ],
+   "reply": [
+    "execution/operator_bindings/search_child_requests.py"
+   ],
    "request_budgets": [
     "execution/operator_bindings/request_budgets.py"
    ],
+   "request_policy": [
+    "planning/dataflow_compile.py"
+   ],
    "request_policy_ref": [
+    "execution/compiler_support/dataflow_native.py",
     "execution/contracts/request_shares.py",
-    "execution/operator_bindings/work.py",
-    "planning/dataflow_models.py"
+    "execution/operator_bindings/work.py"
    ],
    "request_policy_refs": [
+    "execution/compiler_support/dataflow_native.py",
     "execution/contracts/request_shares.py"
    ],
    "resource_budget": [
@@ -618,9 +684,12 @@
     "execution/kernels/operator.py"
    ],
    "sink_id": [
+    "execution/action_driver/chunk_domains.py",
     "execution/action_driver/dataflow.py",
     "execution/checkpoint/coordinator.py",
     "execution/checkpoint/drained.py",
+    "execution/checkpoint/memory_retirement.py",
+    "execution/exchange/local_capture.py",
     "execution/outputs/checkpoint_evidence.py",
     "execution/worker/dataflow_graph_runner.py",
     "execution/worker/snapshot.py",
@@ -657,13 +726,16 @@
     "operators/relational_region.py"
    ],
    "target": [
+    "execution/journal/artifact_domains.py",
     "execution/outputs/material_batches.py",
+    "execution/outputs/sinks.py",
     "execution/outputs/write_batches.py",
     "execution/outputs/write_projection.py"
    ],
    "target_kind": [
     "execution/action_driver/dataflow.py",
     "execution/action_driver/fit.py",
+    "execution/outputs/sinks.py",
     "execution/outputs/write_batches.py",
     "execution/outputs/write_operator.py",
     "planning/dataflow_compile.py"
@@ -688,7 +760,6 @@
     "planning/dataflow_compile.py"
    ],
    "task_load_bytes": [
-    "execution/worker/dataflow_execution.py",
     "execution/worker/diagnostics.py",
     "planning/dataflow_place.py"
    ],
@@ -712,15 +783,19 @@
     "execution/pipeline/run_context.py"
    ],
    "wide_body_refs": [
-    "execution/kernels/operator.py"
+    "execution/kernels/operator.py",
+    "execution/operator_bindings/operator_residency.py",
+    "planning/dataflow_budget.py"
    ],
    "worker_host_ref": [
     "execution/hosts/execution_recovery.py"
    ],
    "write_selection": [
-    "execution/kernels/operator.py",
+    "execution/kernels/dataflow.py",
+    "execution/operator_bindings/work.py",
     "execution/outputs/write_batches.py",
     "execution/outputs/write_operator.py",
+    "execution/seal/plan.py",
     "planning/dataflow_budget.py",
     "planning/dataflow_place.py"
    ]
@@ -745,12 +820,14 @@
     "planning/dataflow_compile.py"
    ],
    "catch": [
-    "planning/dataflow_compile.py",
-    "planning/dataflow_models.py"
+    "planning/dataflow_compile.py"
+   ],
+   "codec_min_bytes": [
+    "planning/dataflow_budget.py",
+    "planning/dataflow_transport_candidates.py"
    ],
    "concurrency": [
-    "planning/dataflow_compile.py",
-    "planning/dataflow_models.py"
+    "planning/dataflow_compile.py"
    ],
    "concurrency_group": [
     "planning/dataflow_compile.py"
@@ -780,17 +857,11 @@
    "lance_key_source": [
     "planning/dataflow_compile.py"
    ],
-   "managed_http_devices": [
-    "planning/dataflow_models.py"
-   ],
    "native_host_admission": [
     "execution/pipeline/run_context.py"
    ],
    "node_concurrency": [
     "planning/dataflow_compile.py"
-   ],
-   "node_id": [
-    "planning/dataflow_models.py"
    ],
    "num_blocks": [
     "execution/kernels/operator.py",
@@ -805,6 +876,10 @@
    "payload_columns": [
     "planning/dataflow_compile.py"
    ],
+   "process_lifecycle": [
+    "execution/operator_bindings/declaration_facts.py",
+    "execution/operator_bindings/passive_facts.py"
+   ],
    "program": [
     "planning/dataflow_compile.py"
    ],
@@ -815,14 +890,10 @@
     "planning/dataflow_compile.py"
    ],
    "request_policy_ref": [
-    "execution/compiler_support/dataflow_native.py",
-    "planning/dataflow_models.py"
-   ],
-   "request_policy_refs": [
-    "planning/dataflow_models.py"
+    "execution/operator_bindings/declaration_facts.py"
    ],
    "resource_budget": [
-    "execution/compiler_support/dataflow_native.py"
+    "execution/operator_bindings/declaration_facts.py"
    ],
    "row_result": [
     "planning/dataflow_compile.py"
@@ -863,7 +934,6 @@
   "batch_call": "elif kind in _BATCH_INSTANCE_KINDS or self._fixed_write_batch:",
   "input_finite_complete": "finite = kind in _FINITE_COMPLETE_KINDS or name in {\"left\", \"right\"}",
   "native_batch_membership": "if self._spec.kind in KINDS or self._fixed_write_batch:",
-  "needs_instance": "if self._spec.kind in _INSTANCE_KINDS or self._spec.configuration.get('write_selection'):",
   "task_scoped": "return (kind in TASK_KINDS and not configuration.get('streaming_map')\n            and type(concurrency) is int and concurrency == 1)"
  },
  "differences": {
@@ -886,7 +956,6 @@
    ]
   },
   "runtime_kinds_not_registered_anywhere": [
-   "aggregate",
    "fetch"
   ],
   "runtime_kinds_registered_as_sources": [
@@ -949,9 +1018,7 @@
   "preflight_result_used": []
  },
  "implicit_inputs": [],
- "input_resolver": [
-  "execution/compiler_support/dataflow_compile_inputs.py::compile_inputs: context = current()"
- ],
+ "input_resolver": [],
  "predicate_scope": "kind-only defaults; conditional use sites recorded separately",
  "predicates": {
   "AgentMapOp": {
@@ -966,7 +1033,7 @@
    "ordering_finish": false,
    "row_call": true,
    "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": false
   },
@@ -982,7 +1049,7 @@
    "ordering_finish": false,
    "row_call": false,
    "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": false
   },
@@ -998,7 +1065,7 @@
    "ordering_finish": false,
    "row_call": true,
    "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": true
   },
@@ -1014,7 +1081,7 @@
    "ordering_finish": false,
    "row_call": true,
    "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": false
   },
@@ -1046,7 +1113,7 @@
    "ordering_finish": false,
    "row_call": false,
    "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": false
   },
@@ -1062,7 +1129,7 @@
    "ordering_finish": false,
    "row_call": true,
    "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": true
   },
@@ -1078,7 +1145,7 @@
    "ordering_finish": false,
    "row_call": true,
    "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": true
   },
@@ -1110,7 +1177,7 @@
    "ordering_finish": false,
    "row_call": false,
    "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": false
   },
@@ -1126,7 +1193,7 @@
    "ordering_finish": false,
    "row_call": true,
    "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": true
   },
@@ -1158,7 +1225,7 @@
    "ordering_finish": false,
    "row_call": false,
    "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": false
   },
@@ -1254,7 +1321,7 @@
    "ordering_finish": false,
    "row_call": true,
    "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": false
   },
@@ -1318,7 +1385,7 @@
    "ordering_finish": false,
    "row_call": true,
    "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": false
   },
@@ -1350,22 +1417,6 @@
    "ordering_finish": false,
    "row_call": true,
    "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
-   "stream_group": false,
-   "task_scoped": false
-  },
-  "aggregate": {
-   "admitted": true,
-   "aggregate_finish": true,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": false,
-   "native_batch_membership": false,
-   "needs_instance": false,
-   "ordering_finish": false,
-   "row_call": false,
-   "row_call_uses_slot_instance": false,
    "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": false
@@ -1398,7 +1449,7 @@
    "ordering_finish": false,
    "row_call": false,
    "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": false
   },
@@ -1414,7 +1465,7 @@
    "ordering_finish": false,
    "row_call": false,
    "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": false
   },
@@ -1478,7 +1529,7 @@
    "ordering_finish": false,
    "row_call": false,
    "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": false
   },
@@ -1606,7 +1657,7 @@
    "ordering_finish": false,
    "row_call": false,
    "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": false
   },
@@ -1622,7 +1673,7 @@
    "ordering_finish": false,
    "row_call": false,
    "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": false
   },
@@ -1686,7 +1737,7 @@
    "ordering_finish": false,
    "row_call": true,
    "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": false
   },
@@ -1750,7 +1801,7 @@
    "ordering_finish": false,
    "row_call": false,
    "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": true,
+   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": false
   },
@@ -2145,7 +2196,7 @@
     "inputs": [
      "main"
     ],
-    "kernel_symbol": "demiflow.execution.exchange.dataflow_channels:repartition_records"
+    "kernel_symbol": "demiflow.execution.kernels.block_partition:partition_records"
    },
    "SearchWebOp": {
     "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
@@ -2350,8 +2401,7 @@
    }
   },
   "runtime.aggregate_kinds": [
-   "AggregateOp",
-   "aggregate"
+   "AggregateOp"
   ],
   "runtime.batch_instance_kinds": [
    "EmbeddingMapOp",
@@ -2406,7 +2456,6 @@
    "VectorSearchOp",
    "WriteOp",
    "agent",
-   "aggregate",
    "embedding",
    "exclude_keys",
    "fetch",

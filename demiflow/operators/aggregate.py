@@ -10,9 +10,8 @@ def retains_input_materials(aggregates):
     An arbitrary aggregate can return a value from any earlier input. Its
     dependency union is bounded by the same ordinary output Record contract.
     """
-    from demiflow.data.aggregate import Count, _zero_int
-    return any(type(aggregate) is not Count or aggregate._zero_factory is not _zero_int
-               or any(hasattr(Count, name) for name in vars(aggregate)) for aggregate in aggregates)
+    from demiflow.data.aggregate import is_builtin_count
+    return any(not is_builtin_count(aggregate) for aggregate in aggregates)
 
 
 def _merge_block(aggregates, states, rows, *, max_bytes, workspace):

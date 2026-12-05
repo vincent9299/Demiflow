@@ -1,7 +1,9 @@
 """D15 retired business queues cannot re-enter the common execution protocol."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 import importlib.util
 import inspect
+import pytest
+from contextlib import nullcontext
 
 
 
@@ -59,7 +61,8 @@ def test_retired_declarations_do_not_resolve_to_a_new_factory():
     assert 'map_search_web' in kind_records()
 
 
-def test_current_carrier_omits_queue_and_reads_only_empty_historical_queue_state(tmp_path, monkeypatch):
+@pytest.mark.parametrize('terminal_bytes',[4096,16<<20])
+def test_current_carrier_omits_queue_and_reads_only_empty_historical_queue_state(tmp_path, monkeypatch, terminal_bytes):
     import pytest
     from demiflow import data
     from demiflow.execution.action_driver.dataflow import DataflowExecution
@@ -91,6 +94,9 @@ def test_current_carrier_omits_queue_and_reads_only_empty_historical_queue_state
         return finish(execution, image)
 
     monkeypatch.setattr(DataflowExecution, '_finish_publication', verify)
-    with RunContext.start(tmp_path / 'run'), _local_execution(worker_mode='thread'):
-        assert data.range(2).take_all(max_rows=2, max_bytes=4096) == [{'id': 0}, {'id': 1}]
-    assert observed
+    expected=pytest.raises(DataflowError,match='bounded terminal window') if terminal_bytes==4096 else nullcontext()
+    with expected:
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(worker_mode='thread')):
+            assert data.range(2).take_all(max_rows=2, max_bytes=terminal_bytes) == [{'id': 0}, {'id': 1}]
+    if terminal_bytes!=4096:
+        assert observed

@@ -15,7 +15,7 @@ from demiflow.collect.wiki_syntax import parse_wikitext
 from demiflow.execution.pipeline.managed_native import NativeExecution, capture_managed_pipeline
 from demiflow.execution.journal.dataflow_history import native_submission_view
 from demiflow.forge.runs.native_submission import _read_root_bindings
-from demiflow.execution.pipeline.local_kernel import local_execution
+from demiflow.execution import ExecutionConfig
 from demiflow.forge.pipeline_policy import DEFAULT_LIMITS
 from demiflow.workbench.projects import workspace as ws
 from test_operator_foundation_models import load
@@ -124,11 +124,10 @@ def test_checked_native_collect_calls_use_real_actors(root, monkeypatch, family)
     from demiflow.execution import RunContext
     # The implicit native context has a separate 256 MiB default. Bind the
     # same explicit finite budget as CheckedExecution, including image residency.
-    with RunContext.start(root / 'native-run', limits={'memory_bytes': 1024**3}):
-        with local_execution(workers=1, worker_mode='thread', partitions=1, memory_bytes=1024**3):
-            with context.bind_context():
-                result = flow.run()
-            row, = result.take_all(max_rows=1_000_000, max_bytes=1024**3)
+    with RunContext.start(root / 'native-run', limits={'memory_bytes': 1024**3}, execution=ExecutionConfig(workers=1, worker_mode='thread', partitions=1, memory_bytes=1024**3)):
+        with context.bind_context():
+            result = flow.run()
+        row, = result.take_all(max_rows=1_000_000, max_bytes=1024**3)
     if family == 'object':
         assert row['raw'] == raw
     elif family == 'document':
@@ -199,8 +198,7 @@ def test_image_fixed_residency_rejects_smaller_native_budget(root, monkeypatch):
     flow = load(monkeypatch, 'flows.collect', root / 'flows/collect.py')
     directory = root / 'low-budget-run'
     with pytest.raises(RecoveryContractError, match='Stream fixed residency exceeds'):
-        with RunContext.start(directory, limits={'memory_bytes': 128 * 1024**2}):
-            with local_execution(workers=1, worker_mode='thread', partitions=1,
-                                 memory_bytes=128 * 1024**2):
-                flow.run()
+        with RunContext.start(directory, limits={'memory_bytes': 128 * 1024**2}, execution=ExecutionConfig(workers=1, worker_mode='thread', partitions=1,
+                                 memory_bytes=128 * 1024**2)):
+            flow.run()
     assert RunJournal(directory).execution_commits('action-1') == []

@@ -12,12 +12,12 @@ from demiflow.execution.contracts.dataflow_codec import encode_wire, event_from_
 from demiflow.execution.hosts.worker_bootstrap import ControlFrameReader, send_message
 from demiflow.execution.scheduler.control_budget import ControlBudget
 from demiflow.execution.worker.mailbox import ControlMailbox
-from test_runtime_v3_journal_wakeup import event, service_env, wait_dispatched
+from test_runtime_v3_journal_wakeup import event, service_env, wait_dispatched, authenticate
 
 
 def owner_for(env):
     execution = SimpleNamespace(_action=env.action, _polled_events=deque(),
-        **{field: {} for field in _RETAINED_FIELDS})
+        **{field: None if field == '_chunk_gc_cursor' else {} for field in _RETAINED_FIELDS})
     budget = ControlBudget(capacity_bytes=16 << 20, completion_bytes=2 << 20,
                            ingress_bytes=4 << 20, failure_bytes=2 << 20, optional_bytes=65536)
     owner = DriverControlResidency(execution, budget)
@@ -28,8 +28,8 @@ def owner_for(env):
 
 def release_event(env, index=99):
     value = event(env, index)
-    return replace(value, kind='effect', payload={'operation_id': value.operation_id,
-        'kind': 'unknown', 'effect_id': 'external-request', 'actor_id': 'sender', 'request_digest': '1'*64})
+    return authenticate(env, replace(value, kind='effect', payload={'operation_id': value.operation_id,
+        'kind': 'unknown', 'effect_id': 'external-request', 'actor_id': 'sender', 'request_digest': '1'*64}))
 
 
 def test_original_deque_reserves_return_slot_and_preserves_business_order(tmp_path):
@@ -253,10 +253,11 @@ def test_final_transport_acks_share_reply_until_both_consumers_finish(tmp_path, 
         response = {'receipt': {'state': 'Drained'}, 'final_transport_acks': [
             json.loads(encode_wire(value, type_name='WorkerEvent', bounds=env.bounds))['payload']
             for value in originals]}
-        owner.frame_admission(endpoint).admit_owned_reply(response)
-        hold = owner._frames[id(response)]
         blocker = budget.acquire(('held', 'other-completion'),
             budget.available('completion'), lane='completion')
+        owner.frame_admission(endpoint).admit_owned_reply(response)
+        hold = owner._frames[id(response)]
+        assert hold.lane == 'ingress'
         before = budget.usage()
         endpoint._accept_final_observations(response)
         assert received == originals and budget.usage() == before

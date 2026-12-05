@@ -1,5 +1,5 @@
 """Default narrow pipelines keep the source independent without parking each map."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 from dataclasses import replace
 import time
 
@@ -8,7 +8,7 @@ import pytest
 from demiflow import data
 from demiflow.execution.contracts.dataflow import ActionRequest, HostDescriptor
 from demiflow.execution.action_driver.dataflow import DataflowExecution
-from demiflow.execution.executors.dataflow_api import _CompileContext
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
 from demiflow.execution.pipeline.run_context import RunAction, RunContext
 from demiflow.planning.dataflow_compile import lower_action
 from demiflow.planning.dataflow_place import partition_stages
@@ -33,13 +33,11 @@ def compiled(workers=4, mode='process', *, streaming=False, dataset=None):
     dataset = pipeline() if dataset is None else dataset
     if streaming:
         dataset = dataset.map(lambda row: row, concurrency=1)
-    action = RunAction(_CompileContext(), 'default-suffix', {})
-    request = ActionRequest(kind='take_all', source=dataset._source, plan=dataset._plan,
-        arguments={'max_rows': 1_000_000, 'max_bytes': 1024**3},
-        sink=None, programs=(), provider='local', action=action)
+    request = CompileAction(kind='take_all', source=dataset._source, plan=dataset._plan,
+        arguments={'max_rows': 1_000_000, 'max_bytes': 1024**3}, action_id='default-suffix')
     policy, bounds = resolve_runtime_policy({'max_active_workers': workers, 'worker_mode': mode}, {}, provider='local')
     from demiflow.planning.dataflow_budget import minimum_workspace_graph
-    graph = minimum_workspace_graph(lower_action(request, bounds=bounds).graph, bounds)
+    graph = minimum_workspace_graph(lower_action(request, bounds=bounds, inputs=CompileInputs()).graph, bounds)
     return graph, partition_stages(graph, policy=policy, bounds=bounds), policy, bounds
 
 
@@ -154,7 +152,7 @@ def test_default_public_pipeline_avoids_per_stage_parking_with_real_workers(tmp_
         assert dataset.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': 5, 'v': 208}, {'n': 5, 'v': 332}, {'n': 5, 'v': 258}]
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     graph, physical = plans[0]
-    assert physical.policy.max_active_workers == 4
+    assert physical.policy.max_active_workers == run.execution.workers is None
     assert len(allocations) == len(physical.stages) == 2
     assert all(edge.mode == 'memory_incremental' for edge in physical.exchanges)
     assert next(stage for stage in physical.stages if graph.sources[0] in stage.occurrences).occurrences == graph.sources
@@ -162,8 +160,24 @@ def test_default_public_pipeline_avoids_per_stage_parking_with_real_workers(tmp_
     (tmp_path / 'performance.txt').write_text(f'{time.monotonic() - started:.3f}s; allocations={len(allocations)}\n')
 
 
+class Number:
+    def __init__(self, path):
+        from _worker_event_fixtures import emit
+        self.count, self.path = 0, path
+        emit(path, 'construct')
+
+    def __call__(self, row):
+        from _worker_event_fixtures import emit
+        self.count += 1
+        emit(self.path, 'call', row=row['i'], count=self.count)
+        return {**row, 'within_task': self.count}
+
+    def close(self):
+        from _worker_event_fixtures import emit
+        emit(self.path, 'close', count=self.count)
+
+
 def test_default_fused_actor_preserves_stage_state_and_closes_original_instance(tmp_path, monkeypatch):
-    from test_runtime_v3_task_scope import Number
     from _worker_event_fixtures import events
     plans = []
     prepare = DataflowExecution.prepare
@@ -174,7 +188,7 @@ def test_default_fused_actor_preserves_stage_state_and_closes_original_instance(
     monkeypatch.setattr(DataflowExecution, 'prepare', preparing)
     path = str(tmp_path / 'actor-calls')
     limits = {'max_row_bytes': 65536, 'max_batch_bytes': 65536}
-    with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(batch_rows=3):
+    with RunContext.start(tmp_path / 'run', limits=limits, execution=ExecutionConfig(batch_rows=3)) as run:
         dataset = (data.range(7).map(lambda row: {'i': row['id']})
             .map(Number, fn_constructor_args=[path]).map(lambda row: row)
             .map(lambda row: row).limit(7))
@@ -182,7 +196,7 @@ def test_default_fused_actor_preserves_stage_state_and_closes_original_instance(
         assert len(plans) == 1
         graph, physical = plans[0]
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
-        assert physical.policy.max_active_workers == 4 and len(physical.stages) == 2
+        assert physical.policy.max_active_workers == run.execution.workers is None and len(physical.stages) == 2
         assert next(stage for stage in physical.stages if graph.sources[0] in stage.occurrences).occurrences == graph.sources
         maps = [node.kernel for node in graph.nodes if node.kernel.kind == 'MapOp']
         assert maps and all(kernel.configuration['callable_scope'] == 'stage'

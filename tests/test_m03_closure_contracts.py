@@ -14,6 +14,13 @@ def prepaid_case(kind='execution_share_return'):
     owner.reserve_completion(work,NS(allocation_id='allocation',boot_id='boot'),
         graph=graph,physical=physical,stage=stage)
     owner.bind_completion(work,owner=('allocation','boot',1))
+    # The lane also includes the original independent reply allowance. Occupy
+    # that remainder with a real same-budget owner so this remains a strict
+    # zero-spare-capacity test even when source completion formats shrink.
+    spare=budget.available('completion')
+    if spare:
+        owner._auxiliary['other-original-completion']=budget.acquire(
+            ('other-original-completion',),spare,lane='completion')
     event=WorkerEvent('demiflow.dataflow_event.v4',kind,'a'*64,'run',1,'fence',
         'allocation','boot',physical.plan_revision,'scope',1,None,
         {'occurrence_id':None,'command':{'grant_id':'1','idle_slots':1,'operation_id':'1','quota_epoch':1}},
@@ -21,12 +28,39 @@ def prepaid_case(kind='execution_share_return'):
     return owner,ex,budget,work,proof,event
 
 
+def test_confirmed_whole_completion_reuses_original_hold_only_after_every_owner_releases():
+    owner,ex,budget,work,proof,event=prepaid_case()
+    owner.adopt_completion(work.work_id)
+    ref='original-ack-reference'
+    from test_runtime_v3_c import make
+    ex._pending_completions[work.work_id]=dict(completion=make('WorkCompletion'),ref=ref,
+        committed=True,accepted=True,released=True,hold_released=True)
+    for field in ('committed','accepted','released','hold_released'):
+        ex._pending_completions[work.work_id][field]=False
+        assert not owner.retire_confirmed_whole_completion(work.work_id,completion_ref=ref)
+        assert budget.usage()['completion']==budget.capacities['completion']
+        ex._pending_completions[work.work_id][field]=True
+    assert not owner.retire_confirmed_whole_completion(work.work_id,completion_ref='foreign-ack')
+    # A real original prepaid return still owns the same reservation even
+    # after the natural completion and durable ACK have both arrived.
+    assert owner.admit_event(event) and owner.prepare_event(event)
+    assert not owner.retire_confirmed_whole_completion(work.work_id,completion_ref=ref)
+    assert work.work_id in ex._pending_completions
+    owner.finish_event(event)
+    assert owner.retire_confirmed_whole_completion(work.work_id,completion_ref=ref)
+    assert work.work_id not in ex._pending_completions
+    assert budget.available('completion')==proof.peak_bytes
+    assert not owner.retire_confirmed_whole_completion(work.work_id,completion_ref=ref)
+    owner.close()
+    assert not any(budget.usage().values())
+
+
 @pytest.mark.parametrize('kind',['execution_share_return','request_share_return','request_share_cancel'])
 @pytest.mark.parametrize('socket',[False,True])
 def test_prepaid_return_uses_real_07_hold_and_real_15_lifetime_without_second_charge(kind,socket):
     from demiflow.execution.journal.dataflow_authority import DriverJournalService
     owner,ex,budget,work,proof,event=prepaid_case(kind)
-    assert budget.usage()['completion']==budget.capacities['completion']==proof.peak_bytes
+    assert budget.usage()['completion']==budget.capacities['completion']
     ex._cancelled=True  # Actual cleanup remains admissible after cancellation.
     if socket:
         ingress=owner.acquire(2<<17)
@@ -44,14 +78,14 @@ def test_prepaid_return_uses_real_07_hold_and_real_15_lifetime_without_second_ch
     assert loan.claimed and loan._budget is budget
     assert id(event) not in owner._events
     if socket:assert ingress.released and id(ingress) not in owner._received_values
-    assert budget.usage()['completion']==proof.peak_bytes
+    assert budget.usage()['completion']==budget.capacities['completion']
     from test_runtime_v3_c import make
     finished=replace(event,kind='work_finished',payload=None,
         payload_ref=make('ArtifactRef',media_type='application/x-demiflow-work-completion-v1'))
     assert not owner.admit_event(finished)
     # Journal submit owns this event now; real driver deliberately does not
     # call finish_event for it. Its receive peak must already be transferred.
-    assert not loan.released and budget.usage()['completion']==proof.peak_bytes
+    assert not loan.released and budget.usage()['completion']==budget.capacities['completion']
     with pytest.raises(DataflowError,match='Pending completion'):owner.retire_completion(work.work_id)
     with pytest.raises(DataflowError,match='processor still owns'):owner.close()
     assert not loan.grow(proof.peak_bytes)
@@ -60,7 +94,7 @@ def test_prepaid_return_uses_real_07_hold_and_real_15_lifetime_without_second_ch
     assert not loan.released
     service._control_pending_execution.clear()
     service._release_control_locked(event.operation_id)
-    assert loan.released and budget.usage()['completion']==proof.peak_bytes
+    assert loan.released and budget.usage()['completion']==budget.capacities['completion']
     assert owner.admit_event(finished)
     owner.finish_event(finished)
     owner.retire_completion(work.work_id);owner.close()
@@ -77,7 +111,7 @@ def test_prepaid_returns_fence_owner_and_enforce_actual_sibling_coexistence():
     assert loan.grow(return_room(owner,loan.item))
     assert not owner.admit_event(replace(event,operation_id='b'*64,payload=thaw_json(event.payload)))
     owner.discard_event(event)
-    assert budget.usage()['completion']==proof.peak_bytes
+    assert budget.usage()['completion']==budget.capacities['completion']
     assert owner.admit_event(event)
     owner.discard_event(event);owner.retire_completion(work.work_id);owner.close()
     assert not any(budget.usage().values())
@@ -263,5 +297,9 @@ def test_actual_03_to_08_frontier_port_keeps_real_work_identity(monkeypatch):
     assert ex._terminal_frontier_requests[work.work_id]['reply'] is None
     endpoint._work_started=False
     with pytest.raises(DataflowError,match='original work_started'):
-        request_terminal_frontier(ex,endpoint,work,source.assignment_epoch)
+        endpoint.request_work_frontier(work.work_id,source.assignment_epoch,sent[0]['request_id'])
+    request_terminal_frontier(ex,endpoint,work,source.assignment_epoch)
     assert len(sent)==2
+    endpoint._work_started=True
+    request_terminal_frontier(ex,endpoint,work,source.assignment_epoch)
+    assert sent==[sent[0]]*3

@@ -1,5 +1,5 @@
 """Public union preserves declaration order with original bounded input owners."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 import pytest
 
 from demiflow import data
@@ -8,7 +8,14 @@ from demiflow.data.plan import LogicalPlan
 from demiflow.data.sources import UnionSource
 from demiflow.execution.action_driver.dataflow import DataflowExecution
 from demiflow.execution.pipeline.run_context import RunContext
-from test_checkpoint_automatic_capture import LIMITS
+from test_checkpoint_automatic_capture import LIMITS as ORIGINAL_LIMITS
+# These cases require four simultaneous capture/save owners and many actual
+# two-row commits. Fund the sealed full-format proof, keep its small windows,
+# and use a finite end-to-end budget shared by every recovery attempt.
+LIMITS = {**ORIGINAL_LIMITS, 'max_control_bytes': 64 << 20, 'max_state_bytes': 8 << 20,
+          'memory_bytes': 1 << 30, 'max_scratch_bytes': 1 << 30,
+          'timeout_s': 600, 'checkpoint_timeout_s': 60}
+from _source_access_fixture import local_source_access
 
 
 def identity(row):
@@ -35,11 +42,20 @@ def test_union_declaration_keeps_all_owners_scope_and_only_compatible_flattening
 
 
 @pytest.mark.parametrize('ordered', [False, True])
-def test_public_union_reads_each_input_and_keeps_duplicates(tmp_path, ordered):
-    with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
-            workers=4, partitions=1, worker_mode='thread'):
-        rows = data.from_items([{'id': 1}, {'id': 1}]).union(
-            data.from_items([{'id': 2}, {'id': 3}]), ordered=ordered).take_all(max_rows=4, max_bytes=65536)
+@pytest.mark.parametrize('complete_budget', [False, True])
+def test_public_union_reads_each_input_and_keeps_duplicates(tmp_path, ordered, complete_budget):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    def execute():
+        with RunContext.start(tmp_path / 'run', limits=LIMITS if complete_budget else {**ORIGINAL_LIMITS, 'max_control_bytes': 4 << 20},
+                execution=ExecutionConfig(workers=4, partitions=1, worker_mode='thread')):
+            return data.from_items([{'id': 1}, {'id': 1}]).union(
+                data.from_items([{'id': 2}, {'id': 3}]), ordered=ordered).take_all(max_rows=4, max_bytes=65536)
+    if not complete_budget:
+        with pytest.raises(DataflowError) as failure:
+            execute()
+        assert failure.value.code == 'RESOURCE_INFEASIBLE'
+        return
+    rows = execute()
     assert (rows if ordered else sorted(rows, key=lambda row: row['id'])) == [
         {'id': 1}, {'id': 1}, {'id': 2}, {'id': 3}]
 
@@ -52,8 +68,8 @@ def test_default_small_mapped_inputs_use_original_finite_fallback_when_capture_i
         prepared.append(execution._physical)
         return result
     monkeypatch.setattr(DataflowExecution, 'prepare', observed)
-    with RunContext.start(tmp_path / 'run'), _local_execution(
-            workers=4, partitions=1, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(
+            workers=4, partitions=1, worker_mode='thread')):
         rows = data.range(3).map(identity).union(
             data.from_items([{'id': 7}, {'id': 8}]).map(identity), ordered=True).take_all(max_rows=5, max_bytes=65536)
     assert rows == [{'id': i} for i in (0, 1, 2, 7, 8)]
@@ -63,6 +79,22 @@ def test_default_small_mapped_inputs_use_original_finite_fallback_when_capture_i
 
 def _ordered_ranges():
     return data.range(24).union(data.range(13), ordered=True)
+
+
+def test_original_multiport_budget_does_not_grant_unfunded_async_capture(tmp_path, monkeypatch):
+    from test_runtime_v3_real_seams import PreparationOnly
+    def inspect(execution):
+        assert execution._physical.bounds.max_resident_bytes == 256 << 20
+        assert execution._physical.bounds.max_spill_bytes == 64 << 20
+        assert execution._physical.checkpoint_storage_bytes is None
+        assert any(edge.mode == 'finite_sealed' for edge in execution._physical.exchanges)
+        raise PreparationOnly()
+    monkeypatch.setattr(DataflowExecution, 'start', inspect)
+    with pytest.raises(PreparationOnly):
+        with RunContext.start(tmp_path / 'run', limits={**ORIGINAL_LIMITS,
+                'max_control_bytes': 64 << 20, 'max_state_bytes': 32 << 20},
+                execution=ExecutionConfig(workers=4, partitions=1, worker_mode='thread')):
+            _ordered_ranges().take_all(max_rows=37, max_bytes=65536)
 
 
 @pytest.mark.parametrize('prefix_rows', [2, 17])
@@ -92,9 +124,11 @@ def test_finite_prefix_reaches_downstream_before_live_tail_can_produce(tmp_path,
         if row['id'] == 1:
             ready.write_text('seen')
         return row
-    with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2, 'timeout_s': 20}), _local_execution():
-        rows = data.from_items([{'id': i} for i in range(1, prefix_rows + 1)]).union(
-            data.from_iter(tail), ordered=True).map(observed).take(prefix_rows + 1)
+    with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2, 'timeout_s': 60}, execution=ExecutionConfig()):
+        dataset = data.from_items([{'id': i} for i in range(1, prefix_rows + 1)]).union(
+            data.from_iter(tail), ordered=True).map(observed)
+        with local_source_access(dataset, tmp_path / 'source-capacity'):
+            rows = dataset.take(prefix_rows + 1)
     assert rows == [{'id': i} for i in range(1, prefix_rows + 2)]
     assert 1 <= len(reads.read_text().splitlines()) < 500
     assert any(edge.mode == 'finite_sealed' for edge in prepared[0].exchanges)
@@ -117,7 +151,7 @@ def test_ordered_live_tail_cancellation_keeps_original_run_completion(tmp_path):
             ready.write_text('seen')
         return row
     with pytest.raises(RecoveryContractError, match='[Cc]ancel'):
-        with RunContext.start(tmp_path / 'run', limits={'timeout_s': 20}) as run, _local_execution():
+        with RunContext.start(tmp_path / 'run', limits={'timeout_s': 20}, execution=ExecutionConfig()) as run:
             def cancel():
                 until = time.monotonic() + 10
                 while not ready.exists() and time.monotonic() < until:
@@ -127,9 +161,10 @@ def test_ordered_live_tail_cancellation_keeps_original_run_completion(tmp_path):
             thread.start()
             try:
                 with pytest.raises(Exception, match='[Cc]ancel'):
-                    data.from_items([{'id': 1}, {'id': 2}]).union(
-                        data.from_iter(tail), ordered=True).map(observed).take_all(
-                            max_rows=1000000, max_bytes=1024**3)
+                    dataset = data.from_items([{'id': 1}, {'id': 2}]).union(
+                        data.from_iter(tail), ordered=True).map(observed)
+                    with local_source_access(dataset, tmp_path / 'source-capacity'):
+                        dataset.take_all(max_rows=1000000, max_bytes=1024**3)
             finally:
                 thread.join(12)
             assert ready.exists() and not thread.is_alive()
@@ -152,14 +187,14 @@ def test_multiport_original_capture_and_cold_resume_keep_order_and_exact_rows(tm
                     raise InterruptedAfterAcknowledgement()
         return finish(execution, image)
     with pytest.raises(InterruptedAfterAcknowledgement):
-        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, _local_execution(
-                workers=4, partitions=1, worker_mode=worker_mode):
+        with RunContext.start(tmp_path / 'run', limits=LIMITS, execution=ExecutionConfig(
+                workers=4, partitions=1, worker_mode=worker_mode)) as run:
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_finish_publication', interrupt)
                 _ordered_ranges().take_all(max_rows=37, max_bytes=65536)
     assert len(observed) == 2
-    with RunContext.resume(ref) as run, _local_execution(workers=4, partitions=1, worker_mode=worker_mode):
+    with RunContext.resume(ref, execution=ExecutionConfig(workers=4, partitions=1, worker_mode=worker_mode)) as run:
         before = run.journal.execution_commits('action-1')
         assert _ordered_ranges().take_all(max_rows=37, max_bytes=65536) == [
             {'id': i} for i in (*range(24), *range(13))]
@@ -216,8 +251,8 @@ def test_original_multiport_window_advances_during_slow_save_without_growing_fut
     monkeypatch.setattr(RunArtifactStore, 'put', slow_save)
     monkeypatch.setattr(DataflowExecution, '_handle_event', observe)
     try:
-        with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
-                workers=4, partitions=1, worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run', limits=LIMITS, execution=ExecutionConfig(
+                workers=4, partitions=1, worker_mode='thread')):
             assert _ordered_ranges().take_all(max_rows=37, max_bytes=65536) == [
                 {'id': i} for i in (*range(24), *range(13))]
         assert entered.is_set() and returned.is_set() and sum(after) >= 2
@@ -242,8 +277,8 @@ def test_shared_source_is_not_reexecuted_and_empty_inputs_do_not_block_order(tmp
         with open(seen, 'a') as output:
             output.write(str(row['id']) + '\n')
         return row
-    with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
-            workers=4, partitions=1, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run', limits=LIMITS, execution=ExecutionConfig(
+            workers=4, partitions=1, worker_mode='thread')):
         shared = data.range(5).map(note)
         empty = data.range(0)
         rows = empty.union(shared, empty, shared, ordered=True).take_all(max_rows=10, max_bytes=65536)
@@ -257,16 +292,16 @@ def test_shared_source_is_not_reexecuted_and_empty_inputs_do_not_block_order(tmp
 
 @pytest.mark.parametrize('ordered', [False, True])
 def test_single_input_union_and_early_close_use_actual_input_lifecycle(tmp_path, ordered):
-    with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
-            workers=4, partitions=1, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run', limits=LIMITS, execution=ExecutionConfig(
+            workers=4, partitions=1, worker_mode='thread')):
         assert data.range(9).union(ordered=ordered).take(3) == [{'id': i} for i in range(3)]
 
 
 def test_early_take_closes_unread_ordered_input_without_reordering_it(tmp_path, monkeypatch):
     from test_checkpoint_window_sdk import separated
     separated(monkeypatch, 'ephemeral')
-    with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
-            workers=4, partitions=1, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run', limits=LIMITS, execution=ExecutionConfig(
+            workers=4, partitions=1, worker_mode='thread')):
         assert data.range(100).union(data.range(75), ordered=True).take(3) == [{'id': i} for i in range(3)]
 
 
@@ -342,7 +377,9 @@ def test_repeated_cold_restore_does_not_grow_unread_future_port(tmp_path, monkey
         assert all(edge.mode == 'memory_incremental' for edge in execution._physical.exchanges)
         windows = checkpoint_work_windows(execution._graph, execution._physical.stages,
             exchanges=execution._physical.exchanges, splits=execution._physical.splits,
-            policy=execution._policy, bounds=execution._bounds)
+            sources=execution._physical.sources, chunk_policies=execution._physical.chunk_policies,
+            policy=execution._physical.policy, bounds=execution._physical.bounds)
+        assert windows is not None
         gap_rows = {}
         for contribution in image.contributions:
             if contribution.local_boundary_ref is None:
@@ -362,13 +399,14 @@ def test_repeated_cold_restore_does_not_grow_unread_future_port(tmp_path, monkey
                   for edge_id, ingress in window.ingress.items()}
         assert all(count <= limits[edge_id] for edge_id,count in gap_rows.items()), repr(seen)
         raise InterruptedAfterAcknowledgement()
-    # Six physical starts and their real closure inspections share this one
-    # birth deadline. Ordinary existing 20-second recovery cases stay unchanged.
+    # Six physical starts and their real closure inspections share one birth
+    # deadline. Resume cannot replenish either the run or checkpoint allowance.
     ref = original_deadline = None
     for generation in range(5):
         with pytest.raises(InterruptedAfterAcknowledgement):
-            context = RunContext.start(tmp_path / 'run', limits={**LIMITS, 'timeout_s': 60}) if ref is None else RunContext.resume(ref)
-            with context as run, _local_execution(workers=4, partitions=1, worker_mode='thread'):
+            configuration = ExecutionConfig(workers=4, partitions=1, worker_mode='thread')
+            context = RunContext.start(tmp_path / 'run', limits=LIMITS, execution=configuration) if ref is None else RunContext.resume(ref, execution=configuration)
+            with context as run:
                 ref = run.ref
                 if original_deadline is None:
                     original_deadline = run.deadline
@@ -382,7 +420,7 @@ def test_repeated_cold_restore_does_not_grow_unread_future_port(tmp_path, monkey
         assert context._lease is None and not context._draining
     assert len(seen) == 5
     try:
-        with RunContext.resume(ref) as run, _local_execution(workers=4, partitions=1, worker_mode='thread'):
+        with RunContext.resume(ref, execution=ExecutionConfig(workers=4, partitions=1, worker_mode='thread')) as run:
             assert run.deadline == original_deadline
             assert _ordered_ranges().take_all(max_rows=37, max_bytes=65536) == [
                 {'id': i} for i in (*range(24), *range(13))]

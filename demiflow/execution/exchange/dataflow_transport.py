@@ -257,6 +257,7 @@ class _Borrow:
     ready: bool = False
     closed: bool = False
     draining: bool = False
+    cleanup_resident_bytes: int = 0
     shared_backing: bool = False
     owner_ref: object = None
     layout: object = None
@@ -818,6 +819,13 @@ class PeerBuffers:
         with self._lock:
             if self._stopping.is_set():
                 _fail('CANCELLED', 'peer outbox is closing')
+            if any(entry.draining for entry in self._borrows.values()):
+                # Physical close runs outside this lock. Until it returns the
+                # original native account must retain its previous holdings;
+                # do not install another body then fail accounting halfway.
+                raise DataflowError('CAPACITY_PENDING',
+                    'Original native cleanup must finish before publication',
+                    context={'transport_publication_pending': True}, retryable=True)
             output = self._native_output(views, layout) if format == 'buffer_views' else None
             entry = _Stored(data, format, layout, views, charge, row_count, encoded_bytes,
                             offers, None if format == 'records' else _hash(layout, views))
@@ -1127,7 +1135,11 @@ class PeerBuffers:
             with self._lock:
                 if self._borrows.get(key) is not entry or entry.draining or entry.snapshot_pins:
                     continue
+                if not entry.closed and not entry.cleanup_resident_bytes:
+                    from .peer_residual import borrow_cleanup_residency
+                    entry.cleanup_resident_bytes = borrow_cleanup_residency(entry, bounds=self._bounds)
                 entry.draining = True
+                self._holding_changed()
             try:
                 # The original service and close paths may both drain. Only
                 # one owns this physical exit; no peer lock spans a callback
@@ -1138,6 +1150,7 @@ class PeerBuffers:
                     entry.views = ()
                     entry.cleanup()
                     entry.closed = True
+                    entry.cleanup_resident_bytes = 0
                     entry.exported_metadata = 0
                     entry.layout = None
                     with self._lock:

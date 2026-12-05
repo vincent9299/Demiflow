@@ -57,4 +57,4 @@ def return_room(owner, item):
     resident = (0 if pending is None else owned_control_memory(
         pending['completion'], maximum=item['peak']))
     loans = sum(loan.size for loan in owner._prepaid_returns.values() if loan.item is item)
-    return max(0, item['peak'] - resident - loans)
+    return max(0, item['hold'].size - resident - loans)

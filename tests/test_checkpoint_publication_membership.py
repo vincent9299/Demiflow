@@ -1,5 +1,5 @@
 """13 supplies sealed ordinal membership, including genuinely empty terminals."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 from types import SimpleNamespace as NS
 
 import pytest
@@ -10,13 +10,15 @@ from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id, c
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.pipeline.run_context import RunContext
 from test_chunk_contract import chunk, policy
-from test_checkpoint_automatic_capture import LIMITS
+from test_checkpoint_automatic_capture import LIMITS as ORIGINAL_LIMITS
+LIMITS = {**ORIGINAL_LIMITS, 'max_control_bytes': 64 << 20, 'max_state_bytes': 32 << 20}
 
 
 def projection(physical, works):
     owner = DataflowCheckpointCoordinator.__new__(DataflowCheckpointCoordinator)
+    physical.plan_revision = 0
     owner._last_image, owner._physical = None, physical
-    request = NS(work_specs={work.work_id: work for work in works})
+    request = NS(plan_revision=0, work_specs={work.work_id: work for work in works})
     contributions = tuple(NS(work_id=work.work_id, chunk=work.chunk) for work in reversed(works))
     return owner._publication_work(request, contributions)
 
@@ -44,27 +46,23 @@ def test_chunk_output_uses_sealed_domain_then_source_range_order():
     assert list(projection(NS(stages=stages, chunk_policies=policies), works)) == [work.work_id for work in works]
 
 
-def test_parked_whole_identity_requires_exact_prior_acked_contribution():
+def test_parked_whole_identity_requires_exact_prior_acked_contribution(tmp_path):
     from dataclasses import replace
-    from demiflow.execution.contracts.dataflow import CutContribution
-    from demiflow.execution.contracts.dataflow_codec import compute_participant_id
-    stage = NS(stage_id='stage', partitions=('partition',), occurrences=('a' * 64,))
-    work_id = compute_whole_work_id('action', 0, stage.stage_id, 'partition')
-    value = CutContribution('b' * 64, compute_participant_id(stage.stage_id, 'partition'),
-        'boot', (), {}, {}, (), (), {}, False, schema='demiflow.dataflow_cut_contribution.v4',
-        work_id=work_id, allocation_id='allocation', assignment_epoch=1)
-    owner = DataflowCheckpointCoordinator.__new__(DataflowCheckpointCoordinator)
-    owner._action = NS(action_id='action')
-    owner._physical = NS(stages=(stage,), plan_revision=0, chunk_policies={})
-    owner._last_image = NS(cut=NS(work_specs={}), contributions=(value,))
-    result = owner._publication_work(NS(work_specs={}), (value,))
-    assert (result[work_id].stage_id, result[work_id].partition_id) == ('stage', 'partition')
-    assert result[work_id].input_refs == ()  # Identity evidence grants no runnable input assignment.
-    with pytest.raises(DataflowError, match='no authenticated original work'):
-        owner._publication_work(NS(work_specs={}), (replace(value, boot_id='other-boot'),))
-    owner._physical = NS(stages=(stage,), plan_revision=1, chunk_policies={})
-    with pytest.raises(DataflowError, match='original sealed work'):
-        owner._publication_work(NS(work_specs={}), (value,))
+    from test_module_13_recovery_members import _exercise_members
+    def verify(owner, image, work, value):
+        request = image.cut
+        result = owner._publication_work(request, (value,))
+        assert result[work.work_id] == work
+        with pytest.raises(DataflowError, match='no authenticated original work'):
+            owner._publication_work(request, (replace(value, boot_id='other-boot'),))
+        physical = owner._physical
+        try:
+            owner._physical = replace(physical, plan_revision=physical.plan_revision + 1)
+            with pytest.raises(DataflowError):
+                owner._publication_work(request, (value,))
+        finally:
+            owner._physical = physical
+    _exercise_members(tmp_path, inspect_publication=verify)
 
 
 def test_real_empty_terminal_cannot_disappear_from_preparation_membership(tmp_path, monkeypatch):
@@ -72,9 +70,9 @@ def test_real_empty_terminal_cannot_disappear_from_preparation_membership(tmp_pa
     def omit(runner, *args, **kwargs):
         return {}
     monkeypatch.setattr(WorkerGraphRunner, '_terminal_manifests', omit)
-    with pytest.raises(DataflowError, match='sealed terminal'):
-        with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
-                workers=1, partitions=1, worker_mode='thread'):
+    with pytest.raises(DataflowError, match='original saved manifest'):
+        with RunContext.start(tmp_path / 'run', limits=LIMITS, execution=ExecutionConfig(
+                workers=1, partitions=1, worker_mode='thread')):
             data.range(0).take_all(max_rows=1, max_bytes=4096)
 
 
@@ -113,14 +111,15 @@ def test_checkpoint_only_prepared_state_recovers_without_inventing_output(tmp_pa
                 saved.append(fact)
                 raise InterruptedAfterAcknowledgement()
     with pytest.raises(InterruptedAfterAcknowledgement):
-        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, _local_execution(
-                workers=1, partitions=1, worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run', limits={**LIMITS, 'timeout_s': 120,
+                'checkpoint_timeout_s': 20}, execution=ExecutionConfig(
+                workers=1, partitions=1, worker_mode='thread')) as run:
             ref, journal = run.ref, run.journal
             with monkeypatch.context() as patch:
                 patch.setattr(commit, 'fault_point', interrupt)
                 pipeline().take_all(max_rows=16, max_bytes=65536)
     assert len(saved) == 1
-    with RunContext.resume(ref) as run, _local_execution(workers=1, partitions=1, worker_mode='thread'):
+    with RunContext.resume(ref, execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')) as run:
         assert pipeline().take_all(max_rows=16, max_bytes=65536) == [{'id': i} for i in range(16)]
         recovered = run.journal.execution_commit(saved[0]['commit_id'])
         assert recovered['status'] == 'acked'

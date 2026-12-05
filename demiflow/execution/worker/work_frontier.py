@@ -30,7 +30,12 @@ def receive_work_frontier(runner, command):
             if event is not None:
                 runner.e._mailbox.send(event)
             return
-        if len(requests) >= runner.bounds.max_pending_events or getattr(runner, '_inputs_sealed', False):
+        if getattr(runner, '_inputs_sealed', False):
+            # Natural completion already froze these original inputs. Its
+            # authenticated WorkCompletion wins at 03; this late request adds
+            # no stop authorization and must not fail the physical carrier.
+            return
+        if len(requests) >= runner.bounds.max_pending_events:
             raise DataflowError('CAPACITY_PENDING', 'Frontier request has no original pending control slot', retryable=True)
         from ..contracts.control_memory import owned_control_memory
         size = owned_control_memory(value, maximum=runner.bounds.max_control_bytes)

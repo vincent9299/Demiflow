@@ -632,7 +632,11 @@ def staging_reservation_bound(required, *, maximum, spill_budget):
         raise DataflowError('BUDGET_EXCEEDED', 'Staging bound exceeds the original storage share')
     if required == 0:
         return 0
-    return min(maximum, max(65536, required + staging_growth_step(spill_budget) - 1))
+    # Before growth the previous extent is strictly below required. The
+    # next step is at most that extent (or the 64KiB seed), capped by g.
+    # This keeps the exact geometric ceiling for small original tails.
+    excess = min(required - 1, staging_growth_step(spill_budget) - 1)
+    return min(maximum, max(65536, required + excess))
 
 
 def grow_staging(journal, operation, *, reserved, required, maximum, spill_budget=None):

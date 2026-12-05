@@ -40,7 +40,7 @@ def run(*, source, stage, target):
     schema = pa.schema([('case_id', pa.string())])
     rows = data.read_lance(source['uri'], version=source['version'], columns=['case_id'])
     rows.write(LanceWriteSpec(stage['uri'], schema=schema, mode=stage['mode'],
-        expected_version=stage['expected_version']), mode=stage['mode'], commit_scope='batch').write(
+        expected_version=stage['expected_version'], commit_scope='batch'), mode=stage['mode']).write(
         LanceWriteSpec(target['uri'], mode=target['mode'], schema=schema,
             expected_version=target['expected_version']), mode=target['mode']).run()
 '''
@@ -264,7 +264,7 @@ def select(row: Row) -> bool:
         raise ValueError('second microbatch rejected')
     return True
 ''')
-    body=BODY.replace('from demiflow import data','from demiflow import data\nfrom operators.saved import select').replace("commit_scope='batch'", "commit_scope='batch', when=select")
+    body=BODY.replace('from demiflow import data','from demiflow import data\nfrom operators.saved import select').replace("mode=stage['mode']).write(", "mode=stage['mode'], when=select).write(")
     prepared=prepare(root,body=body)
     result=execute(root,prepared)
     assert result['status']=='failed',result
@@ -287,7 +287,7 @@ def test_single_worker_native_adapter_recovery_preserves_microbatch_identity(tmp
     target=root/'output.lance'
     lance.write_dataset(pa.Table.from_pylist([{'id':'old','value':-1}],schema=SCHEMA),str(target))
     (root/'original-target.json').write_text(json.dumps({'mode':'overwrite','version':1}))
-    child=CHILD.replace('_local_execution(batch_rows=1):','_local_execution(workers=1,batch_rows=1):')
+    child=CHILD.replace('execution=ExecutionConfig(batch_rows=1)', 'execution=ExecutionConfig(workers=1,batch_rows=1)')
     worktree=Path(__file__).resolve().parents[1]
     env=dict(os.environ,PYTHONPATH=str(worktree)+':'+str(worktree/'tests'),PYTHONDONTWRITEBYTECODE='1',
         DEMIFLOW_RESOURCE_ROOT=str(tmp_path/'resources'), DEMIFLOW_RESOURCE_HOME=str(tmp_path/'resource-home'))

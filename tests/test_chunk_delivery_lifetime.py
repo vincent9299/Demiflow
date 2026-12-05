@@ -1,9 +1,13 @@
 """Chunk handoff keeps original bodies across independent logical work reuse."""
 from types import SimpleNamespace as NS
+from dataclasses import replace
+from test_whole_channel_completion import _channel, _physical
+from test_module_11_delivery_identity import Endpoint
+from test_runtime_v3_artifact_accounting import store_fixture
 
 import pytest
 
-from demiflow.execution.contracts.dataflow import TransferBlock
+from demiflow.execution.contracts.dataflow import TransferBlock, ArtifactRef
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.exchange.dataflow_transport import read_peer
@@ -13,16 +17,41 @@ from test_d11_transports import bounds, pair, record
 from test_d14_gap_capture import payload
 
 
-def test_two_original_chunks_keep_late_physical_release_and_bounded_tails(bounds):
+@pytest.fixture
+def original_store(tmp_path):
+    with store_fixture(tmp_path) as (_, store, _):
+        yield store
+
+
+def exchange(bounds, store, spec):
+    ordinary = replace(spec, chunk_domain_id=None)
+    physical = _physical(store, (), ordinary)
+    if spec.chunk_domain_id is not None:
+        from test_chunk_contract import policy
+        from test_runtime_v3_c import make
+        members = tuple(occ for stage in physical.stages for occ in stage.occurrences)
+        snapshot = make('SourceSnapshot', source_id=members[0])
+        split = make('SourceSplit', source_id=members[0])
+        original = policy(domain_id=spec.chunk_domain_id, occurrences=members,
+                          source_split_ids=(split.split_id,))
+        physical = replace(physical, schema="demiflow.physical_dataflow.v7", checkpoint_storage_bytes=65536, sources=(snapshot,), splits=(split,),
+                           exchanges=(spec,), chunk_policies={original.domain_id: original})
+    physical = replace(physical, bounds=bounds, policy=replace(physical.policy, store_id=store.store_id))
+    return DeliveryExchange(bounds=bounds, physical=physical, store=store)
+
+
+def test_two_original_chunks_keep_late_physical_release_and_bounded_tails(bounds, original_store):
     pp, cp = pair(bounds, shared=True)
     calls, deliveries, borrows = [], [], []
-    producer = NS(_transport_endpoint=pp.endpoint,
-        logical_worker_identity=(('producer', 'birth'), ('f' * 64, 9)), send_business=calls.append)
-    consumer = NS(logical_worker_identity=(('consumer', 'birth'), None), send_business=lambda c: pytest.fail('assign not sent'))
+    producer, consumer = Endpoint('p'), Endpoint('c')
+    producer._transport_endpoint, consumer._transport_endpoint = pp.endpoint, cp.endpoint
+    producer.logical_worker_identity = ((pp.endpoint.allocation_id, pp.endpoint.boot_id), ('f' * 64, 9))
+    consumer.logical_worker_identity = ((cp.endpoint.allocation_id, cp.endpoint.boot_id), None)
+    producer.send_business = calls.append
+    consumer.send_business = lambda c: pytest.fail('assign not sent')
     domain, edge = 'a' * 64, 'e' * 64
-    spec = NS(edge_id=edge, route_epoch=1, mode='memory_incremental', producer_partitions=('p',),
-              consumer_partitions=('c',), chunk_domain_id=domain)
-    ledger = DeliveryExchange(bounds=bounds)
+    spec = replace(_channel('chunk', 'p', 'c', mode='memory_incremental'), edge_id=edge, route_epoch=1, chunk_domain_id=domain, storage_bytes=0)
+    ledger = exchange(bounds, original_store, spec)
     class OriginalAckRoute:
         def send_ack(self, owner, ack):
             ledger.acknowledge(ack['delivery_id'], consumer, work_id=owner[0], assignment_epoch=owner[1],
@@ -35,7 +64,7 @@ def test_two_original_chunks_keep_late_physical_release_and_bounded_tails(bounds
             locator = pp.put(records, format='records', row_count=1, encoded_bytes=size,
                 carriers=('local_channel',), deadline_ms=500)
             block = TransferBlock('demiflow.transfer_block.v1', identity(['chunk', ordinal]), 1, size, None, locator)
-            value = payload(block)
+            value = payload(block, bounds=bounds)
             value['delivery_id'] = block.block_id
             old_work, next_work = (identity(['producer', ordinal]), ordinal + 1), (identity(['consumer', ordinal]), ordinal + 2)
             consumer.logical_worker_identity = (consumer.logical_worker_identity[0], None)
@@ -104,22 +133,25 @@ def test_two_original_chunks_keep_late_physical_release_and_bounded_tails(bounds
 
 
 @pytest.mark.parametrize('fault', ['dispatch', 'ordinary', 'other_domain', 'other_receiver', 'no_position'])
-def test_reserved_chunk_binding_cannot_change_ordinary_delivery_authority(fault):
-    from test_d11_deliveries import endpoint, payload as wire
+def test_reserved_chunk_binding_cannot_change_ordinary_delivery_authority(fault, original_store):
+    def wire():
+        original = TransferBlock("demiflow.transfer_block.v1", "c"*64, 1, 1,
+                                 ArtifactRef("d"*64, 1, "local", "d"*64, "application/octet-stream"), None)
+        return dict(payload(original, bounds=limits), last_route_sequence=0)
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     limits = resolve_runtime_policy({}, {}, provider='local')[1]
-    producer, receiver = endpoint('p'), endpoint('c')
+    producer, receiver = Endpoint('p'), Endpoint('c')
+    producer.calls, receiver.calls = producer.sent, receiver.sent
     receiver.logical_worker_identity = (receiver.logical_worker_identity[0], None)
     domain = 'a' * 64
-    spec = NS(edge_id='e'*64, route_epoch=1, mode='memory_incremental', producer_partitions=('p',),
-              consumer_partitions=('c',), chunk_domain_id=domain)
+    spec = replace(_channel('chunk', 'p', 'c', mode='memory_incremental'), edge_id='e'*64, route_epoch=1, chunk_domain_id=domain, storage_bytes=0)
     kwargs = dict(parking=False, bounds=limits, dispatch=False, producer_work=('a'*64, 1),
                   receiver_work=('b'*64, 2), chunk_position=(domain, 0, 0))
     if fault == 'dispatch': kwargs['dispatch'] = True
-    elif fault == 'ordinary': spec.chunk_domain_id = None
+    elif fault == 'ordinary': spec = replace(spec, chunk_domain_id=None)
     elif fault == 'other_domain': kwargs['chunk_position'] = ('f'*64, 0, 0)
     elif fault == 'other_receiver': receiver.logical_worker_identity = (receiver.logical_worker_identity[0], ('c'*64, 10))
     else: kwargs['chunk_position'] = None
-    ledger = DeliveryExchange(bounds=limits)
+    ledger = exchange(limits, original_store, spec)
     with pytest.raises(DataflowError): ledger.route(wire(), spec, producer, {'c': receiver}, **kwargs)
     assert not ledger._inflight and not producer.calls and not receiver.calls

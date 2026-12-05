@@ -623,7 +623,7 @@ def minimum_workspace_graph(graph, bounds, *, allow_measured_terminal=False, mea
 
 
 def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bounds, source_domains=None,
-                             source_snapshots=(), instance_overheads=None):
+                             source_snapshots=(), instance_overheads=None, capture_preferences=None):
     """Expand optional codec capacity inside each selected co-resident group.
 
     A worker in a phased group need not share its slack with unrelated phases.
@@ -631,6 +631,7 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
     """
     from fractions import Fraction
     instance_overheads = instance_overheads or {}
+    capture_preferences = capture_preferences or {}
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation, graph_workspace_bytes
     from demiflow.execution.contracts.relational_region import MEASURED_KINDS, owns_member_windows
     reservation = PublicationReservation(floor_graph, stages, bounds)
@@ -679,6 +680,7 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
             raise _error('RESOURCE_INFEASIBLE', 'No source-capable host can hold the original stage floor')
         eligible_hosts[stage.stage_id] = eligible
     shares = {}
+    capture_growth = {}
     publication_share = Fraction(1)
     priority_growth = {}
     for ids in residency.simultaneous_groups:
@@ -706,7 +708,17 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
                 priority_growth[occ] = int(primary_share * priority.get(occ, 0))
         assigned = sum(sum(priority_growth[occ] for occ in s.occurrences) * replicas(s) for s in group)
         remaining -= assigned
-        optional = sum(sum(extras[s.stage_id].values()) * replicas(s) for s in group) - assigned
+        capture = {}
+        for stage in group:
+            preferred = capture_preferences.get(stage.stage_id, 0)
+            limits = stage.profile.limits or {}
+            if 'memory_bytes' in limits:
+                preferred = min(preferred, max(0, limits['memory_bytes']
+                    - stage.resident_bytes - instance_overheads.get(stage.stage_id, 0)
+                    - sum(extras[stage.stage_id].values())))
+            capture[stage.stage_id] = preferred
+        optional = sum((sum(extras[s.stage_id].values()) + capture[s.stage_id])
+                       * replicas(s) for s in group) - assigned
         publishing = not reservation.scoped or bool(reservation.stages.intersection(ids))
         if publishing:
             optional += publication_extra
@@ -714,6 +726,7 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
         if publishing:
             publication_share = min(publication_share, share)
         for stage in group:
+            capture_growth[stage.stage_id] = int(share * capture[stage.stage_id])
             demand = sum(extras[stage.stage_id].values())
             if demand:
                 shares[stage.stage_id] = share
@@ -722,7 +735,7 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
     for stage in stages:
         share = shares.get(stage.stage_id, 1)
         overrides = {}
-        growth = 0
+        growth = capture_growth.get(stage.stage_id, 0)
         for occ, extra in extras[stage.stage_id].items():
             first = priority_growth.get(occ, 0)
             increment = first + int(share * (extra - first))

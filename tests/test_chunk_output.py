@@ -18,7 +18,7 @@ from demiflow.execution.worker.chunk_output import ChunkOutput
 from demiflow.execution.worker.transport import WorkerTransport
 from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
 from demiflow.planning.dataflow_chunks import _compile_chunk_candidate
-from test_checkpoint_work_window import prepared
+from test_module_04_runtime_fixtures import prepared
 from test_chunk_physical_candidate import source_facts, LIMITS
 from test_chunk_source_runtime import Owner
 from test_runtime_v3_record_materials import record
@@ -66,9 +66,15 @@ def setup_output(execution, peer):
         replace(start, offset={'next': 2}, next_sequence=2), 2, 2, False)
     work = PartitionWork('demiflow.partition_work.v1', compute_chunk_work_id(g.action_id, p.plan_revision,
         stage.stage_id, stage.partitions[0], cp.domain_id, 0, 0), stage.stage_id, stage.partitions[0], (), (), chunk)
-    runner, executor = Owner(), Owner()
+    runner, executor = WorkerGraphRunner.__new__(WorkerGraphRunner), Owner()
     runner.e, runner._peer, runner.bounds = executor, peer, p.bounds
+    from demiflow.execution.worker.frame_workspace import FrameWorkspace
+    executor._frame_workspace = FrameWorkspace(p.bounds.max_resident_bytes, lambda why: None)
     runner._work_binding = work, 1
+    from demiflow.execution.worker.source_chunks import SourceWindowUse
+    runner._source_window = SourceWindowUse(bounds=p.bounds, admit=lambda value: None)
+    runner._owned_records = {}
+    runner._record_aliases = {}
     runner.services = SimpleNamespace(work=work, assignment_epoch=1, check_stop=lambda: None)
     executor._physical, executor._graph, executor._output_specs = p, g, outgoing
     executor._instance_services = SimpleNamespace(bounds=p.bounds)
@@ -80,6 +86,9 @@ def setup_output(execution, peer):
     runner._outgoing = {node.occurrence_id: tuple(edge for edge in g.edges if edge.producer == node.occurrence_id)}
     runner._exchange = {spec.edge_id: spec for spec in p.exchanges}
     runner._output = WorkerGraphRunner._output.__get__(runner)
+    runner._output_steps = WorkerGraphRunner._output_steps.__get__(runner)
+    from demiflow.execution.worker.checkpoint_budget import chunk_completion_bound
+    executor._completion_format = chunk_completion_bound(g, p, stage=stage)
     executor._transport = WorkerTransport(executor, peer)
     # The actual shared frame path consumes these existing owner bytes. This
     # component also checks its strict original complete-vector ceilings.
@@ -158,7 +167,7 @@ def test_chunk_completion_requires_real_local_eof_and_never_marks_whole_inputs(t
         runner._queue = runner._cut_controls = runner._cut_credit = runner._active_finishes = ()
         runner._credits = runner._credit_payloads = ()
         runner._cut = runner._read_batch = None
-        runner._replaying_checkpoint = False
+        runner._checkpoint_replay = None
         runner._whole_drained = WorkerGraphRunner._whole_drained.__get__(runner)
         runner._thread = threading.current_thread()
         runner._condition = threading.RLock()

@@ -143,3 +143,27 @@ def test_unknown_original_sink_preparation_still_blocks_gc(tmp_path):
             sinks={'custom': dict(business=asdict(put(store, b'unknown native material')))}))
         with pytest.raises(UnprovenGC, match='registered output material grammar'):
             list(gc_root_documents(journal, max_document_bytes=65536, bounds=bounds))
+
+
+def test_bound_external_cache_cap_survives_run_gc_but_unowned_caps_still_block(tmp_path):
+    from test_runtime_v3_artifact_accounting import store_fixture, consumed
+    from test_runtime_v3_published_gc import put, collect
+    from types import SimpleNamespace
+    from demiflow.execution.journal.dataflow_authority import bind_private_storage
+    from demiflow.execution.journal.run_reader import has_unowned_staging_reservation
+    from demiflow.execution.contracts.recovery_contract import identity
+    with store_fixture(tmp_path, ceiling=16 * 1024**2) as (run, store, port):
+        path = tmp_path / 'external.sqlite'
+        authority = SimpleNamespace(_bounds=store._bounds, _journal=run.journal,
+            _fence=run.fence, _action=port._action)
+        bind_private_storage(authority, (SimpleNamespace(path=str(path)),))
+        cap = authority._private_storage_caps[str(path)]
+        before = put(store, b'original orphan')
+        assert not has_unowned_staging_reservation(run.journal)
+        result = collect(store, port)
+        assert result['blocked'] is None and result['removed'] == 1
+        assert not store.inspect(before) and consumed(run) == cap
+        # A similarly named charge with no exact declared path is not exempt.
+        run.journal.reserve_budgets(run.fence, 'private-sqlite-' + identity('unknown'),
+            {'artifact_staging_bytes': (1, store._bounds.max_spill_bytes)})
+        assert has_unowned_staging_reservation(run.journal)

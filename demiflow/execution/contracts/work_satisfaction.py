@@ -144,8 +144,15 @@ def validate_work_satisfaction_owner(value, *, assignment, work, assignment_epoc
     occurrences = stages[0].occurrences
     if value['schema']==SCHEMA_V3 and any(o['run_id']!=assignment.run_id for o in value['origins']):
         raise DataflowError('FENCED','Downstream origins belong to another run')
-    if value['schema'] in (SCHEMA_V2,SCHEMA_V3) and any(p['occurrence_id'] not in occurrences for p in (*value.get('satisfied_ports',()),*value['affected_inputs'])):
-        raise DataflowError('FENCED','Satisfaction targets another logical occurrence')
+    if value['schema'] in (SCHEMA_V2, SCHEMA_V3):
+        # action_take names the sealed action terminal even on an upstream
+        # work. Only affected_inputs authorize this physical owner to close;
+        # 03 and 13 separately verify the global terminal and logical ports.
+        local_ports = value['affected_inputs']
+        if value['kind'] != 'action_take':
+            local_ports = (*value.get('satisfied_ports', ()), *local_ports)
+        if any(p['occurrence_id'] not in occurrences for p in local_ports):
+            raise DataflowError('FENCED','Satisfaction targets another logical occurrence')
     for entry in ((*value['boundary_frontier']['inputs'],*value['boundary_frontier']['pending_inputs']) if value['schema'] in (SCHEMA_V2,SCHEMA_V3) else value['consumption_frontier']):
         stream,port=entry['stream'],entry['port']
         if port['occurrence_id'] not in occurrences:

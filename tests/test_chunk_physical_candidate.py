@@ -73,13 +73,16 @@ def test_host_v6_capabilities_are_separate_closed_facts(fields):
         host(sources=('one', 'one'))
 
 
-def test_physical_v7_closes_nested_policy_and_exchange_versions(tmp_path):
-    with prepared(tmp_path, data.range(8).map(identity_row), limits={'max_row_bytes': 128}) as execution:
+def test_physical_v7_closes_nested_policy_and_exchange_versions(tmp_path, monkeypatch):
+    from demiflow.planning import dataflow_chunks
+    monkeypatch.setattr(dataflow_chunks, 'prefer_chunk_candidate', lambda *args: False)
+    with prepared(tmp_path, data.range(8).map(identity_row), limits=LIMITS) as execution:
         original = execution._physical
         cp = candidate(execution)
         exchanges = tuple(replace(ex, chunk_domain_id=cp.domain_id, scope_id=None, storage_bytes=0)
                           for ex in original.exchanges)
         physical = replace(original, schema='demiflow.physical_dataflow.v7',
+                           control_layout=None, physical_compositions=None,
                            exchanges=exchanges, chunk_policies={cp.domain_id: cp})
         assert compute_physical_digest(physical) != compute_physical_digest(original)
         frame = json.loads(encode_wire(physical, type_name='PhysicalDataflow', bounds=original.bounds))
@@ -100,7 +103,7 @@ def test_physical_v7_closes_nested_policy_and_exchange_versions(tmp_path):
         frame['schema'] = 'demiflow.runtime_wire.v6'
         frame['payload']['schema'] = 'demiflow.physical_dataflow.v7'
         frame['payload']['chunk_policies'] = {}
-        with pytest.raises(DataflowError, match='physical policy'):
+        with pytest.raises(DataflowError, match='Chunk boundary differs from its original typed domain'):
             decode_wire_document(frame, type_name='PhysicalDataflow', bounds=original.bounds)
         with pytest.raises(DataflowError, match='domain budget'):
             replace(exchanges[0], storage_bytes=1)
@@ -185,7 +188,7 @@ def test_public_graph_candidate_reuses_real_owner_bounds_and_sealed_loader(tmp_p
             snapshots=chosen.sources, splits=chosen.splits, policy=chosen.policy,
             bounds=chosen.bounds, chunk_policy=chunk)
         assert proof and proof[2] == chosen.checkpoint_storage_bytes
-        assert chunk.max_input_bytes == proof[1].input_bytes > chunk.max_rows * chosen.bounds.max_row_bytes
+        assert chunk.max_input_bytes == proof[1].input_bytes == chunk.max_rows * chosen.bounds.max_row_bytes
         assert chunk.max_chunk_resident_bytes == sum(value for _, value in proof[1].stage_retained_bytes)
         policies, progress = plan_chunk_work(graph, original.stages, original.sources, original.splits,
             original.exchanges, original.residency, plan_revision=original.plan_revision,
@@ -196,6 +199,20 @@ def test_public_graph_candidate_reuses_real_owner_bounds_and_sealed_loader(tmp_p
         ref = execution._services.store.put(iter((raw,)), max_bytes=chosen.bounds.max_control_bytes,
                                              media_type=PHYSICAL_MEDIA)
         sealed = replace(execution._sealed, physical_ref=ref)
+        with pytest.raises(DataflowError, match='unavailable bridge'):
+            load_sealed_dataflow(sealed, action_id=graph.action_id,
+                store=execution._services.store, bounds=chosen.bounds)
+        # The passive candidate needs its own explicit unavailable bridge;
+        # the original action remains sealed to the original whole plan.
+        from demiflow.execution.seal.plan import BRIDGE_MEDIA
+        bridge_ref = execution._sealed.identity_bridge_ref
+        bridge = json.loads(b''.join(execution._services.store.read(bridge_ref, max_bytes=bridge_ref.size_bytes)))
+        assert bridge['schema'] == 'demiflow.identity_bridge_unavailable.v3'
+        bridge['plan_id'] = chosen.plan_id
+        bridge_raw = json.dumps(bridge).encode()
+        bridge_ref = execution._services.store.put(iter((bridge_raw,)),
+            max_bytes=len(bridge_raw), media_type=BRIDGE_MEDIA)
+        sealed = replace(sealed, identity_bridge_ref=bridge_ref)
         actual_graph, actual_physical, _ = load_sealed_dataflow(sealed, action_id=graph.action_id,
             store=execution._services.store, bounds=chosen.bounds)
         assert actual_graph == graph and actual_physical == chosen
@@ -210,7 +227,13 @@ def test_public_graph_candidate_reuses_real_owner_bounds_and_sealed_loader(tmp_p
         fixture_host = execution._services.hosts[0]
         lease = WorkerLease('reader-test', 'reader-boot', stage.stage_id, stage.partitions,
             fixture_host.provider, fixture_host.host_id, execution._sealed.code_pin_ref, 2**62)
-        assignment = replace(execution._assignment(lease, stage), sealed=sealed, plan_id=chosen.plan_id)
+        from test_runtime_v3_c import make
+        assignment = make('WorkerAssignment', lease=lease, sealed=sealed,
+            plan_id=chosen.plan_id, plan_revision=chosen.plan_revision,
+            action_id=graph.action_id, stages=(stage,), bounds=chosen.bounds,
+            run_id=execution._action.context.ref.run_id, attempt=execution._action.context.attempt,
+            fence=execution._action.context.fence,
+            native_call_schema=chosen.native_call_schema)
         # Loading a mismatched sealed policy must fail before any program is
         # installed. This direct loader fixture grants no host source access.
         runtime = RuntimeServices(execution._services.store, execution._services.journal_service,
@@ -218,11 +241,15 @@ def test_public_graph_candidate_reuses_real_owner_bounds_and_sealed_loader(tmp_p
             host_source_domains=(), host_store_domains=fixture_host.store_domains,
             request_bindings=assignment.request_bindings)
         with pytest.raises(DataflowError, match='Chunk .*original sealed'):
-            load_worker_programs(assignment, store=execution._services.store, bounds=chosen.bounds)
+            load_worker_programs(assignment, store=execution._services.store, bounds=chosen.bounds,
+                loading_bytes=chosen.bounds.max_resident_bytes, deadline=__import__('time').monotonic() + 5)
         worker = DataflowWorkerExecutor(services=runtime,
             mailbox=ControlMailbox(bounds=chosen.bounds, check_stop=lambda: None))
         try:
-            with pytest.raises(DataflowError, match='Chunk .*original sealed'):
+            # This loader-only fixture has no actual physical admission. The
+            # worker must reject it before any installation, independently of
+            # the sealed-domain mismatch checked by load_worker_programs above.
+            with pytest.raises(DataflowError, match='original actual physical binding'):
                 worker.load(assignment)
         finally:
             worker.close()

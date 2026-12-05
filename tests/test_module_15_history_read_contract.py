@@ -29,7 +29,7 @@ def test_stage_report_uses_explicit_bounds_retained_and_closes_readonly_store(tm
         def open_store(*a,**kw):
             current=original_open(*a,**kw)
             def close():closes.append(True);current.close()
-            return NS(read=current.read,close=close)
+            return NS(read=current.read,close=close,native_owner_lease=current.native_owner_lease)
         def read(*a,**kw):
             assert kw['bounds'] is not None and kw['retained']>0
             reads.append(kw)

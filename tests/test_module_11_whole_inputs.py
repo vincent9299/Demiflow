@@ -22,8 +22,8 @@ def work_for(partition='c'):
         'stage-' + partition, partition, (), ())
 
 
-@pytest.fixture
-def mixed_whole(tmp_path):
+@pytest.fixture(params=['completion', 'active_cut'])
+def mixed_whole(tmp_path, request):
     """Original finite/parked carriers whose sealed order opposes edge sorting."""
     with store_fixture(tmp_path) as (_, store, _):
         first = replace(_channel('first', 'q', 'c', mode='finite_sealed'), edge_id='f' * 64)
@@ -43,11 +43,16 @@ def mixed_whole(tmp_path):
         channels.reserve_credit(parked.channel_id, 'c', rows=1, size_bytes=payload['block']['encoded_bytes'],
             operation_id=payload['delivery_id'], state=state)
         producer = _completion(physical, {}, partition='p')
-        refs = channels.snapshot_channels(state, cut=None, store=store, work_id=producer.work_id,
-            frontier=_frontier(emitted=(parked.edge_id,), durable={payload['delivery_id']: payload}))
-        completion = _completion(physical, refs, partition='p')
-        bound = channels.bind_completion_channels(completion, cut=_cut(completion),
-            physical=physical, store=store, bounds=bounds)
+        frontier = _frontier(emitted=(parked.edge_id,), durable={payload['delivery_id']: payload})
+        if request.param == 'active_cut':
+            bound = channels.snapshot_channels(state, cut=_cut(producer), store=store,
+                work_id=producer.work_id, frontier=frontier)
+        else:
+            refs = channels.snapshot_channels(state, cut=None, store=store,
+                work_id=producer.work_id, frontier=frontier)
+            completion = _completion(physical, refs, partition='p')
+            bound = channels.bind_completion_channels(completion, cut=_cut(completion),
+                physical=physical, store=store, bounds=bounds)
         # Deliberately put the mapping in a different order from the physical plan.
         carriers = {last.channel_id: seals[last.channel_id], parked.channel_id: bound[parked.channel_id],
                     first.channel_id: seals[first.channel_id]}
@@ -167,3 +172,17 @@ def test_finite_input_empty_success_is_complete_but_missing_or_corrupt_manifest_
         other=channels.seal_scope(spec.scope_id,(forged,),store=store)
         with pytest.raises(DataflowError):
             channels.validate_whole_input_refs(replace(work,input_refs=(other,)),physical=physical,store=store,bounds=bounds)
+
+
+def test_whole_input_carrier_count_is_bounded_by_producer_images_before_read(mixed_whole, monkeypatch):
+    store, physical, work, carriers, _ = mixed_whole
+    parked = next(spec for spec in physical.exchanges if spec.mode == 'durable_incremental')
+    original = carriers[parked.channel_id]
+    assert len(parked.producer_partitions) == 1
+    # Different refs cannot evade the topology bound by avoiding duplicate
+    # reference checks. Refuse before opening either alleged channel image.
+    forged = {**carriers, parked.channel_id:(original, replace(original, key=original.key+'-other'))}
+    monkeypatch.setattr(store, 'read', lambda *a, **k: pytest.fail('Carrier count must precede IO'))
+    with pytest.raises(DataflowError, match='producer image membership'):
+        channels.project_whole_input_refs(work, physical=physical, channel_refs=forged,
+            store=store, bounds=store._bounds)

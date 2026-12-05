@@ -663,7 +663,7 @@ def chunk_terminal_supported(graph, *, occurrences=None):
     return end.kind == 'terminal' and end.kernel.kind in _CHUNK_CONSUMERS
 
 
-def publication_storage_bound(graph, stages, *, bounds):
+def publication_storage_bound(graph, stages, *, bounds, terminal_tail_bytes=None):
     """Bound new publication bytes from one immutable capture of every terminal.
 
     Original output bodies remain under their existing owners. Native targets
@@ -674,6 +674,10 @@ def publication_storage_bound(graph, stages, *, bounds):
     tail, forest index, partition manifest, schema and publication envelope.
     Receipts are committed one sink after another, so every sink keeps its
     receipt while only one atomic temporary exists at a time.
+
+    Optional stage-indexed tail bounds come from the worker owner's complete
+    encoded-row/window proof. Missing stages keep the ordinary append ceiling.
+    These are immutable format facts, not runtime samples or enlarged grants.
     """
     from demiflow.execution.storage.block_capture import (
         forest_seal_storage_bound, record_tail_storage_bound,
@@ -698,6 +702,10 @@ def publication_storage_bound(graph, stages, *, bounds):
             owned.append(owners[0])
     if not owned:
         return None
+    tails = {} if terminal_tail_bytes is None else terminal_tail_bytes
+    if (not isinstance(tails, Mapping) or set(tails) - {stage.stage_id for stage in stages}
+            or any(type(value) is not int or not 0 <= value < 2**63 for value in tails.values())):
+        raise DataflowError('INVALID_CONTRACT', 'Publication tails require bounded original stage facts')
     # These readers create no BlockPartition tag and these adapters preserve
     # that fact. Project only this forest-cardinality fact into 14's query;
     # runtime Bounds and business partition budgets are unchanged.
@@ -718,9 +726,11 @@ def publication_storage_bound(graph, stages, *, bounds):
     # index, one partition manifest and newly encountered schema bytes in
     # RecordSchemas' original bounded encoding. Per terminal: one publication
     # envelope and its receipt. Once for the cut: one atomic temporary.
-    writer = (record_tail_storage_bound(bounds=bounds) + forest_seal_storage_bound(bounds=forest_bounds)
+    ordinary_tail = record_tail_storage_bound(bounds=bounds)
+    writer_metadata = (forest_seal_storage_bound(bounds=forest_bounds)
               + bounds.max_control_bytes + min(65536, bounds.max_control_bytes, bounds.max_batch_bytes))
-    return (sum(len(stage.partitions) for stage in owned) * writer
+    return (sum(len(stage.partitions) * (writer_metadata + min(ordinary_tail,
+                tails.get(stage.stage_id, ordinary_tail))) for stage in owned)
             + len(owned) * (bounds.max_control_bytes + MAX_DOCUMENT_BYTES) + MAX_DOCUMENT_BYTES)
 
 

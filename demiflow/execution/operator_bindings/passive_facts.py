@@ -213,6 +213,11 @@ def _operation_facts(operation, *, describe_value):
     specialization = _specialization_domain(operation, describe_value=describe_value)
     if specialization is not None:
         domain = {"native": specialization}
+    # An absent optional request policy adds no semantic declaration. Keep
+    # the original identity bytes for existing ordinary operators; a named
+    # policy remains part of the sealed identity and is resolved explicitly.
+    if kind == 'map' and arguments.get('request_policy', False) is None:
+        arguments.pop('request_policy')
     return {**fact, "arguments": arguments, **domain}
 
 

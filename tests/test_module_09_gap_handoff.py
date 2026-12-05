@@ -147,6 +147,51 @@ def test_adoption_ack_requires_actual_saver_and_exact_closed_membership(set_firs
     h.gaps[0].close()
 
 
+def test_original_saver_can_wake_control_while_control_reads_adoption_notices():
+    f = fixture()
+    h = business(f)
+    command = adoption(f, h)
+    h.handoff.accept(command)
+    executor = DataflowWorkerExecutor(
+        services=NS(bounds=f.bounds, assignment=f.assignment, store=f.store),
+        mailbox=NS(send=lambda value: None))
+    entered, errors = threading.Event(), []
+    original = h.gaps[0].adopt_saved_fragment
+
+    def adopt(fragment, *, gap_binding):
+        entered.set()
+        # Borrowed-body release wakes this original control owner. Bound the
+        # regression itself so the old inverted lock order fails, not hangs.
+        assert executor._control_lock.acquire(timeout=2)
+        try:
+            executor._wake_transport()
+            return original(fragment, gap_binding=gap_binding)
+        finally:
+            executor._control_lock.release()
+
+    def save():
+        try:
+            h.handoff.apply()
+        except BaseException as exc:
+            errors.append(exc)
+
+    h.gaps[0].adopt_saved_fragment = adopt
+    saver = threading.Thread(target=save)
+    try:
+        with executor._work_condition:
+            saver.start()
+            assert entered.wait(2)
+            assert not h.handoff.take_notices()  # No ACK before adoption.
+        saver.join(3)
+        assert not saver.is_alive() and not errors
+        assert executor._transport_dirty.is_set()
+        assert h.handoff.take_notices() == (
+            gap_control.checkpoint_gap_adopted(command, bounds=f.bounds),)
+    finally:
+        saver.join(3)
+        h.gaps[0].close()
+
+
 def test_capture_control_capacity_failure_preserves_old_inbox():
     f = fixture()
     h = business(f)

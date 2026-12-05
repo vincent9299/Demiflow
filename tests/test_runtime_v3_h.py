@@ -42,12 +42,8 @@ def _ray_carrier_double(monkeypatch):
     monkeypatch.setattr(RAY_HOSTS, 'GetTimeoutError', ray.exceptions.GetTimeoutError, raising=False)
     yield
 
-# dataflow_hosts defines RayHostEndpoint only when the carrier imports, so bind
-# the declared double for this import alone and unbind before any other lane runs.
-_RAY = D.build_fake_ray()
-sys.modules['ray'] = _RAY
-sys.modules['ray.exceptions'] = _RAY.exceptions
-
+# Import the optional carrier normally. Test doubles are scoped to each leaf
+# test above; collection must never replace modules used by real Ray checks.
 from demiflow.execution.journal import dataflow_authority as AUTH
 from demiflow.execution.storage import staging as ARTIFACT_PORT
 from demiflow.execution.hosts import configuration as HOST_DOMAIN
@@ -63,8 +59,6 @@ from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.hosts import dataflow_worker_host as WH
 from demiflow.resources.manager import ResourceManager
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-
-del sys.modules['ray'], sys.modules['ray.exceptions']
 
 ArtifactRef = df.ArtifactRef
 _BOUNDS_DEFAULTS = dict(

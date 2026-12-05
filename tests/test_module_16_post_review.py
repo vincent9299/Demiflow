@@ -346,3 +346,29 @@ def test_q3_basis_allocation_uses_original_reduced_caller_window(monkeypatch):
         with pytest.raises(d.DataflowError,match='native basis metadata'):
             rc.admit_row_copies(record.inline,B,resident_bytes=1151)
     assert not seen
+
+
+@pytest.mark.parametrize('kind', ['action_take', 'local_limit'])
+def test_global_action_take_keeps_local_affected_input_ownership(kind):
+    prior = downstream()
+    raw = dict(schema=ws.SCHEMA_V2, action_id=prior['action_id'], plan_id=prior['plan_id'],
+        plan_revision=prior['plan_revision'], work_id=prior['work_id'], assignment_epoch=3,
+        kind=kind, occurrence_id='d'*64, limit=1, accepted_rows=1,
+        satisfied_ports=[dict(occurrence_id='d'*64, input_port='in')],
+        affected_inputs=d.thaw_json(prior['affected_inputs']),
+        boundary_frontier=d.thaw_json(prior['boundary_frontier']))
+    fact = ws.make_work_satisfaction(raw, bounds=B)
+    assignment = make('WorkerAssignment', run_id='run', action_id='action-1', plan_id='a'*64,
+        plan_revision=0, stages=(make('StageSpec', stage_id=work().stage_id,
+            occurrences=(source()['source_id'],)),), bounds=B)
+    if kind == 'local_limit':
+        with pytest.raises(d.DataflowError, match='another logical occurrence'):
+            ws.validate_work_satisfaction_owner(fact, assignment=assignment, work=work(),
+                                                assignment_epoch=3, bounds=B)
+    else:
+        assert ws.validate_work_satisfaction_owner(fact, assignment=assignment, work=work(),
+                                                    assignment_epoch=3, bounds=B) == fact
+        changed = replace(assignment, stages=(replace(assignment.stages[0], occurrences=('d'*64,)),))
+        with pytest.raises(d.DataflowError, match='another logical occurrence'):
+            ws.validate_work_satisfaction_owner(fact, assignment=changed, work=work(),
+                                                assignment_epoch=3, bounds=B)

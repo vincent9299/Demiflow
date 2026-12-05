@@ -203,8 +203,11 @@ def test_durable_source_first_write_uses_original_scope_and_complete_ready(tmp_p
             assert consumed(ex._action.context) == before_capture and reader.reader._next_sequence == 1
             from demiflow.execution.contracts.dataflow_codec import compute_chunk_allocation_scope_id
             chunks = []
-            while True:
+            while len(chunks) < cp.max_pending_chunks:
+                ex._action.context.check_stop()
                 status, chunk, _ = reader.next_chunk(max_records=100, deadline_ms=10)
+                if status == 'pending':
+                    continue  # A bounded poll may yield before the natural seal.
                 assert status == 'chunk'
                 chunks.append(chunk)
                 scope = compute_chunk_allocation_scope_id(assignment.run_id, assignment.action_id,
@@ -218,6 +221,7 @@ def test_durable_source_first_write_uses_original_scope_and_complete_ready(tmp_p
                 from test_chunk_control import accepted
                 if len(chunks) == 1:
                     runner = SimpleNamespace(_work_binding=(work, 1), bounds=ex._bounds, services=services,
+                        _source_readers={split.split_id: reader},
                         e=SimpleNamespace(_readers={split.split_id: reader}),
                         _frame_call=lambda fn, *a, **kw: fn(*a, **kw))
                 notice = accepted(work.work_id, ref, receipt=receipt.operation_id)
@@ -229,9 +233,12 @@ def test_durable_source_first_write_uses_original_scope_and_complete_ready(tmp_p
                 assert consumed(ex._action.context) == before and reader.consumed_through == -1
                 if chunk.last_in_split:
                     break
-            assert sum(chunk.row_count for chunk in chunks) == 8
+            assert sum(chunk.row_count for chunk in chunks) == cp.max_rows * cp.max_pending_chunks < 8
             assert chunks[0].row_count == cp.max_rows
-            assert reader.next_chunk(max_records=1, deadline_ms=10) == ('eoi', None, 0)
+            # Real custody acceptance is not a consumer/Checkpoint ACK. This
+            # provider-only fixture must stop at W, with unread input intact.
+            assert reader.consumed_through == -1
+            assert reader.next_chunk(max_records=1, deadline_ms=10) == ('pending', None, 1)
         finally:
             reader.close()
             store.close()

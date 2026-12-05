@@ -126,7 +126,12 @@ def load_execution_plan(directory, action_id, *, _max_carrier_bytes=None,
     budget = None
     if bounds is not None:
         _check_bounds(bounds)
-        read_bounds = Bounds(**{field.name: min(getattr(read_bounds, field.name), getattr(bounds, field.name))
+        # Serialized carrier limits remain independent from the caller's
+        # admitted heap for concurrent decoded values and validation copies.
+        # The default reader's 4 MiB file cap cannot replace an explicitly
+        # supplied remaining workspace (which may also be smaller).
+        read_bounds = Bounds(**{field.name: (bounds.max_resident_bytes if field.name == 'max_resident_bytes'
+                                else min(getattr(read_bounds, field.name), getattr(bounds, field.name)))
                                 for field in fields(Bounds)})
     # Validate even the default caller's explicit deadline before journal I/O.
     checked = SealReadBudget(read_bounds, deadline=deadline, max_carrier_bytes=_max_carrier_bytes)

@@ -199,7 +199,13 @@ def select(owner, image, *, bounds, deadline):
         raise DataflowError('FENCED', 'Recovery members require the exact last authenticated ACK')
     workspace = Workspace(owner, bounds, deadline, image)
     originals = origins(owner, image, image.contributions, workspace=workspace)
-    current_ref = save_image(image, store=owner._store, workspace=workspace, retained=originals)
+    # Only a current unfinished member needs a saved current-image carrier.
+    # Completed-only phase handoffs return no members; parked members already
+    # own their original carrier. Preserve all membership, bounds and deadline
+    # checks below without repeatedly encoding/writing an unused whole image.
+    current_ref = (save_image(image, store=owner._store, workspace=workspace, retained=originals)
+                   if any(c.completion_ref is None and c.cut_id == image.cut.cut_id
+                          for c in image.contributions) else None)
     result, seen = [], set()
     for contribution in image.contributions:
         if contribution.completion_ref is not None:

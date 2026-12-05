@@ -193,7 +193,15 @@ def test_datasink_and_file_declarations_use_the_same_checked_source(boundary):
     state = boundary
     from demiflow.data.plan import WriteOp
     state.result = _terminal()
-    for target, mode in ((Datasink(),'write'),(FileWriteTarget('json','/tmp/p1-port-unused'),'create')):
+    with pytest.raises(ValueError,match='unsupported Dataset.write mode'):
+        state.dataset.write(Datasink(),mode='write')
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with pytest.raises(DataflowError,match='immutable target identity'):
+        state.dataset.write(Datasink(),mode='append')
+    class DeclaredSink(Datasink):
+        def recovery_identity(self):return {'target':'p1-unopened'}
+        def write(self,blocks,context):raise AssertionError('Declaration must not execute the sink')
+    for target, mode in ((DeclaredSink(),'append'),(FileWriteTarget('json','/tmp/p1-port-unused'),'create')):
         declaration = state.dataset.write(target,mode=mode)
         assert declaration._source is state.original_source
         operation = declaration._plan.operations[-1]

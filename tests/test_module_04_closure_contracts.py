@@ -44,7 +44,10 @@ def graph_v5(value):
 def loading_owner(monkeypatch):
     from demiflow.execution.worker import checkpoint_budget
     calls = []
+    original_query = checkpoint_budget.physical_instance_overhead
     def query(graph, stages, *, bounds, constants_ref):
+        if not any(f.decoder_profile == 'test-bounded-v1' for f in graph.program_loads.values()):
+            return original_query(graph, stages, bounds=bounds, constants_ref=constants_ref)
         assert graph.schema == 'demiflow.dataflow_graph.v5'
         assert set(graph.program_loads) == {n.occurrence_id for n in graph.nodes} | {j.occurrence_id for j in graph.jobs}
         for node in (*graph.nodes, *graph.jobs):
@@ -120,7 +123,8 @@ def test_real09_combines_frozen06_and08_mapping_facts(monkeypatch):
         composition_for_stages(graph, stages, bounds=original.bounds, constants_ref=original.constants_ref)
 
 
-def test_one_mib_control_keeps_prepaid_completion_and_progress_room(monkeypatch):
+@pytest.mark.parametrize('control_bytes', [1 << 20, 2 << 20])
+def test_original_control_keeps_prepaid_completion_and_independent_reply_room(monkeypatch, control_bytes):
     from demiflow.execution.contracts import completion_bounds
     from demiflow.execution.action_driver import control_residency
     from demiflow.execution.worker import checkpoint_budget
@@ -129,10 +133,10 @@ def test_one_mib_control_keeps_prepaid_completion_and_progress_room(monkeypatch)
     from demiflow.data.sources import RangeSource
     from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
     from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits
-    from demiflow.planning.dataflow_compile import lower_action
+    from test_module_04_contract_fixtures import lower_staged_action as lower_action
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     policy, bounds = resolve_runtime_policy({'worker_mode': 'thread', 'fusion': False},
-        {'memory_bytes': 64 << 20, 'max_control_bytes': 1 << 20, 'max_state_bytes': 1 << 20,
+        {'memory_bytes': 64 << 20, 'max_control_bytes': control_bytes, 'max_state_bytes': 1 << 20,
          'max_row_bytes': 128, 'max_batch_bytes': 4096}, provider='local')
     source = RangeSource(6)
     action = CompileAction(kind='take', source=source, plan=LogicalPlan(), action_id='prefix-control',
@@ -153,11 +157,19 @@ def test_one_mib_control_keeps_prepaid_completion_and_progress_room(monkeypatch)
     monkeypatch.setattr(control_residency, 'driver_control_retained_bound', lambda *a, **k: retained + progress)
     monkeypatch.setattr(checkpoint_budget, 'physical_instance_overhead', lambda *a, **k:
         MappingProxyType(dict(control_bytes=4096, loading_bytes=4096)))
-    physical = compile_physical_dataflow(graph, (snapshot,), splits, policy=policy, bounds=bounds,
-        constants_ref=ArtifactRef('a'*64, 1, 'local', 'a', 'application/json'), hosts=hosts,
-        source_domains={graph.sources[0]: 'local'}, execution=ExecutionConfig(worker_mode='thread'))
+    def compile():
+        return compile_physical_dataflow(graph, (snapshot,), splits, policy=policy, bounds=bounds,
+            constants_ref=constants(graph), hosts=hosts,
+            source_domains={graph.sources[0]: 'local'}, execution=ExecutionConfig(worker_mode='thread'))
+    if control_bytes == 1 << 20:
+        # Two 256 KiB completion peaks plus independent 64 KiB replies,
+        # ingress, retained control and optional tail exceed this original C.
+        with pytest.raises(DataflowError, match='independent reply workspaces'):
+            compile()
+        return
+    physical = compile()
     layout = physical.control_layout
-    assert physical.bounds is bounds and layout['capacity_bytes'] == 1 << 20
+    assert physical.bounds is bounds and layout['capacity_bytes'] == control_bytes
     assert layout['control_retained_bytes'] == retained + progress
     assert physical.sources == (snapshot,) and physical.splits == splits
     account = prepare_control_budget(None, **{key: layout[key] for key in (
@@ -244,3 +256,5 @@ def test_independent_adequate_full_compile_uses_real09_and08_with06_contract_fac
     assert calls and physical.schema == 'demiflow.physical_dataflow.v9'
     assert physical.bounds is original.bounds and physical.splits == original.splits
     assert physical.control_layout and physical.physical_compositions
+
+from test_module_04_contract_fixtures import constants

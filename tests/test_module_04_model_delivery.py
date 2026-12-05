@@ -16,8 +16,10 @@ def placed(dataset):
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     from test_runtime_v3_s import FakeStore
     compiled = capture(dataset)
-    graph = compiled.graph
+    from test_module_04_contract_fixtures import staged_compilation, constants
     policy, bounds = resolve_runtime_policy({}, {}, provider='local')
+    compiled = staged_compilation(compiled, bounds=bounds)
+    graph = compiled.graph
     store = FakeStore()
     snapshots, splits = [], []
     for declaration in compiled.declarations:
@@ -32,7 +34,7 @@ def placed(dataset):
     host = HostDescriptor('node', 'local', 'test', (policy.store_id,),
         {'cpu': 64, 'memory_bytes': 1 << 46}, (), source_domains=('local',))
     physical = compile_physical_dataflow(graph, tuple(snapshots), tuple(splits), policy=policy,
-        hosts=(host,), bounds=bounds, constants_ref=ArtifactRef('a' * 64, 1, 'local', 'a', 'application/json'),
+        hosts=(host,), bounds=bounds, constants_ref=constants(graph),
         source_domains={source: 'local' for source in graph.sources}, execution=ExecutionConfig(worker_mode=(policy).worker_mode))
     return graph, physical
 

@@ -540,7 +540,7 @@ class CachedFixedBatch(CachedMap):
             admit_workspace(size, bounds, resident_bytes=resident, retained=self._input_holding.get())
 
     def _holding(self, value, maximum):
-        from demiflow.execution.contracts.record_codec import _typed_shape
+        from demiflow.execution.contracts.record_codec import payload_memory_shape
         import pyarrow as pa
         if type(value) is _FixedBatchChunks:
             return value.chunks.__sizeof__() + sum(self._holding(chunk, maximum) for chunk in value.chunks)
@@ -548,7 +548,7 @@ class CachedFixedBatch(CachedMap):
             return value.get_total_buffer_size() + value.schema.__sizeof__()
         if hasattr(value, 'iloc'):
             return int(value.memory_usage(index=True, deep=True).sum())
-        return _typed_shape({'value': value}, maximum)[1]
+        return payload_memory_shape({'value': value}, maximum)[1]
 
     def _pack(self, value, maximum):
         token = self._input_holding.set(self._input_holding.get() + self._holding(value, maximum))
@@ -588,10 +588,10 @@ class CachedFixedBatch(CachedMap):
             # Measure each closed row's conversion grammar before that copy.
             if pandas:
                 from demiflow.operators.arrow_batches import batch_to_rows
-                from demiflow.execution.contracts.record_codec import _typed_shape
+                from demiflow.execution.contracts.record_codec import payload_memory_shape
                 converted = 0
                 for row in batch_to_rows(value, 'pandas'):
-                    size, native, tree = _typed_shape(row, maximum)
+                    size, native, tree = payload_memory_shape(row, maximum)
                     converted += size + native + tree
                     self._admit(holding + converted)
             else:
@@ -617,8 +617,8 @@ class CachedFixedBatch(CachedMap):
             payload = {'kind': 'pandas' if pandas else 'arrow_batch' if isinstance(value, pa.RecordBatch) else 'arrow',
                        'body': base64.b64encode(stream.getvalue()).decode('ascii')}
         else:
-            from demiflow.execution.contracts.record_codec import _typed_shape
-            size, native, tree = _typed_shape({'value': value}, maximum)
+            from demiflow.execution.contracts.record_codec import payload_memory_shape
+            size, native, tree = payload_memory_shape({'value': value}, maximum)
             self._admit(native + tree + 4 * size)
             payload = {'kind': 'record', 'body': dumps_row({'value': value}, max_bytes=maximum).decode('utf-8')}
         from demiflow.execution.contracts.record_codec import json_copy_workspace

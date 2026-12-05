@@ -11,6 +11,8 @@ from demiflow.execution.contracts.dataflow_codec import artifact_reference_field
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity, document
 from demiflow.execution.seal import plan as seal
+from demiflow.execution.seal.loading import manifest_loading
+from demiflow.execution.seal import program_codec as codec
 from test_runtime_v3_artifact_accounting import store_fixture
 
 
@@ -29,7 +31,9 @@ def test_real_program_staging_projects_only_its_payload(tmp_path, monkeypatch):
 
 def test_source_identity_and_shared_payload_are_checked_without_guessing(tmp_path):
     with store_fixture(tmp_path) as (_, store, _):
-        payload = store.put(iter([b'payload']), max_bytes=7, media_type=seal.PAYLOAD_MEDIA)
+        raw, retained, peak = codec.encode({'sealed': True}, maximum=store._bounds.max_resident_bytes)
+        proof = dict(decoder_profile=codec.PROFILE, retained_bytes=retained, decode_peak_bytes=peak)
+        payload = store.put([raw], max_bytes=len(raw), media_type=seal.PAYLOAD_MEDIA)
         source = store.put(iter([b'x=1']), max_bytes=3, media_type='text/x-python')
         refs = {'business_module': artifact_reference_fields(source)}
         imports = {'business_module': {'sha256': source.digest, 'bytes': source.size_bytes, 'package': False}}
@@ -38,6 +42,7 @@ def test_source_identity_and_shared_payload_are_checked_without_guessing(tmp_pat
                      business_sources=refs, shared_actor={'owner': identity('original'),
                          'members': [identity('original'), identity('second')], 'state_owner': identity('second')},
                      shared_sources={'refs': refs, 'imports': imports})
+        value['loading'] = manifest_loading(value, proof)
         assert set(seal.sealed_material_refs(value, media_type=seal.PROGRAM_MEDIA,
                                             bounds=store._bounds)) == {payload, source}
         corrupt = deepcopy(value)
@@ -70,15 +75,18 @@ def test_business_reference_lookalike_never_becomes_material(tmp_path, media):
 def test_source_tamper_is_rejected_by_original_loader_before_unpickle(tmp_path, monkeypatch):
     import cloudpickle
     with store_fixture(tmp_path) as (_, store, _):
-        payload = store.put(iter([b'not a pickle']), max_bytes=12, media_type=seal.PAYLOAD_MEDIA)
+        raw, retained, peak = codec.encode({'sealed': True}, maximum=store._bounds.max_resident_bytes)
+        proof = dict(decoder_profile=codec.PROFILE, retained_bytes=retained, decode_peak_bytes=peak)
+        payload = store.put([raw], max_bytes=len(raw), media_type=seal.PAYLOAD_MEDIA)
         source = store.put(iter([b'x=1']), max_bytes=3, media_type='text/x-python')
         pin = {'imports': {'business_module': {'sha256': identity('other'), 'bytes': 3, 'package': False}}}
         manifest = dict(schema=seal.PROGRAM_SCHEMA, occurrence_id=identity('original'), kind='callable',
                         code_identity=pin, payload_ref=artifact_reference_fields(payload),
                         business_sources={'business_module': artifact_reference_fields(source)})
+        manifest['loading'] = manifest_loading(manifest, proof)
         raw = document(manifest)
         root = store.put(iter([raw]), max_bytes=len(raw), media_type=seal.PROGRAM_MEDIA)
-        monkeypatch.setattr(cloudpickle, 'load', lambda *a, **k: pytest.fail('tampered source reached unpickle'))
+        monkeypatch.setattr(codec, 'decode', lambda *a, **k: pytest.fail('tampered source reached reconstruction'))
         with pytest.raises(DataflowError, match='differs from the program pin'):
             seal.program_load_scratch_bytes(root, expected_pin=pin, store=store, bounds=store._bounds)
 
@@ -89,6 +97,7 @@ def test_live_attempt_retains_sources_but_cannot_claim_a_pickle(tmp_path):
         pin, occurrence = {}, identity('live')
         value = dict(schema=seal.PROGRAM_SCHEMA, occurrence_id=occurrence, kind='callable',
                      code_identity=pin, thread_attempt=marker(occurrence, pin))
+        value['loading'] = manifest_loading(value, {})
         assert seal.sealed_material_refs(value, media_type=seal.PROGRAM_MEDIA, bounds=store._bounds) == ()
         value['payload_ref'] = {}
         with pytest.raises(DataflowError, match='cannot also claim'):

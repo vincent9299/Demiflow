@@ -221,3 +221,65 @@ def test_real_frame_workspace_one_byte_short_rejects_before_publication(bounds):
             assert meter.native_bytes==before
         finally:
             a.close(cancelled=True);b.close()
+
+
+def test_new_borrow_keeps_closing_native_charge_until_actual_cleanup_exits(bounds):
+    import threading
+    a, b = pair(bounds, shared=True)
+    row = record({'array': np.arange(1024)})
+    first = a.put((row,), format='records', row_count=1, encoded_bytes=row.encoded_bytes,
+        carriers=('local_channel',), deadline_ms=500)
+    usage = []
+    b.bind_native_accounting(lambda owner, snapshot: usage.append(snapshot.non_native_retained_bytes),
+        bounds=bounds)
+    borrow = read_peer(first, bounds=bounds, receiver=b.endpoint, transport=b,
+        deadline_ms=500, on_released=lambda: None)
+    entry, = b._borrows.values()
+    original = entry.cleanup
+    entered, proceed = threading.Event(), threading.Event()
+    failures = []
+    first_close = [True]
+    def cleanup():
+        if first_close[0]:
+            first_close[0] = False
+            entered.set()
+            assert proceed.wait(3)
+            raise OSError('physical cleanup remains owned')
+        original()
+    entry.cleanup = cleanup
+    borrow.close(); gc.collect()
+    def drain():
+        try:
+            b.drain_releases()
+        except OSError as error:
+            failures.append(error)
+    thread = threading.Thread(target=drain)
+    thread.start()
+    assert entered.wait(1)
+    try:
+        charge = entry.cleanup_resident_bytes
+        assert charge > 0 and entry.draining
+        with pytest.raises(DataflowError, match='physical cleanup'):
+            b.native_holdings(bounds=bounds)
+        before = set(b._buffers)
+        with pytest.raises(DataflowError) as pending:
+            b.put((row,), format='records', row_count=1, encoded_bytes=row.encoded_bytes,
+                carriers=('local_channel',), deadline_ms=500)
+        assert pending.value.retryable and pending.value.context['transport_publication_pending']
+        assert set(b._buffers) == before
+        second = a.put((row,), format='records', row_count=1, encoded_bytes=row.encoded_bytes,
+            carriers=('local_channel',), deadline_ms=500)
+        extra = read_peer(second, bounds=bounds, receiver=b.endpoint, transport=b,
+            deadline_ms=500, on_released=lambda: None)
+        assert usage[-1] >= charge  # Admission retains the original closing bytes.
+    finally:
+        proceed.set(); thread.join(3)
+    assert not thread.is_alive() and len(failures) == 1
+    assert not entry.closed and entry.cleanup_resident_bytes == charge
+    with pytest.raises(DataflowError, match='physical cleanup'):
+        b.native_holdings(bounds=bounds)
+    extra.close(); gc.collect()
+    b.drain_releases()
+    assert entry.closed and entry.cleanup_resident_bytes == 0 and not b._borrows
+    a.release(first['key']); a.release(second['key'])
+    a.close(); b.close()

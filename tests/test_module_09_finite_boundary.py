@@ -38,6 +38,16 @@ def test_completed_boundary_keeps_original_borrowed_input_without_a_second_drain
         drain = FiniteInputDrain(runner)
         with pytest.raises(DataflowError, match='original business finish'):
             drain.checkpoint_inputs()  # Transport EOI/adoption alone is insufficient.
+        kernel._finish_cursor = dict(port='input', emitted=1)
+        kernel.finish_replayable = kernel.checkpoint_ready = True
+        partial = drain.checkpoint_inputs()
+        assert drain.checkpoint_positions(spec) == {entry['producer']: 0 for entry in entries}
+        for (_, _, coverage, gap), entry in zip(partial, entries):
+            assert coverage['ranges'] == [] and gap['coverage']['ranges'] == [[0, entry['total_rows']]]
+        kernel.finish_replayable = False
+        with pytest.raises(DataflowError, match='original business finish'):
+            drain.checkpoint_inputs()
+        kernel._finish_cursor = None
         runner._finished.add('kernel')
         runner._finished_ports.add(spec.edge_id)
         facts = drain.checkpoint_inputs()

@@ -24,4 +24,11 @@ def install_physical_binding(runtime, value, *, first):
         raise DataflowError('FENCED', 'Physical binding must precede original Verify assembly')
     # Keep the original grant reference, seal, work scope and bounds. This is
     # the authenticated host's actual observation, never a scheduler grant.
-    runtime._v3_config = {**runtime._v3_config, 'assignment': replace(assignment, physical_binding=value)}
+    from ..contracts.dataflow import thaw_json
+    changes = {'physical_binding': value}
+    if assignment.model_bindings is not None:
+        changes['model_bindings'] = thaw_json(assignment.model_bindings)
+    if assignment.chunk_policies is not None and assignment.schema not in (
+            'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
+        changes['chunk_policies'] = thaw_json(assignment.chunk_policies)
+    runtime._v3_config = {**runtime._v3_config, 'assignment': replace(assignment, **changes)}

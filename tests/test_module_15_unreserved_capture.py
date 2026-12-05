@@ -8,8 +8,15 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.storage.staging import DriverArtifactPort
-from test_checkpoint_work_window import prepared
+from test_checkpoint_work_window import prepared as prepare_window
 from test_checkpoint_plan_storage import root_for
+
+
+def prepared(tmp_path, dataset, *, limits=None, options=None):
+    # Keep the original 64 MiB spill ceiling for no-P cases. Current mandatory
+    # whole-work control envelopes need their complete control/state budget.
+    return prepare_window(tmp_path, dataset, limits={
+        'max_control_bytes': 64 << 20, 'max_state_bytes': 8 << 20, **(limits or {})}, options=options)
 
 
 def ordinary_root(ex, suffix='ordinary'):
@@ -92,7 +99,9 @@ def test_no_p_purpose_rejects_changed_plan_and_actual_budget_is_not_pregranted(t
 
 
 def test_planned_p_cannot_be_dropped_by_unreserved_capture(tmp_path):
-    with prepared(tmp_path, data.range(3), options={'max_active_workers': 1}) as ex:
+    with prepared(tmp_path, data.range(3), options={'max_active_workers': 1, 'fusion': True},
+                  limits={'max_control_bytes': 8 << 20, 'max_state_bytes': 1 << 20,
+                          'max_scratch_bytes': 128 << 20}) as ex:
         assert ex._physical.checkpoint_storage_bytes is not None
         journal, fence = ex._action.context.journal, ex._action.context.fence
         root = dict(root_for(ex, 'forged-no-P'), schema='demiflow.checkpoint_storage.v2', reserved_bytes=None)

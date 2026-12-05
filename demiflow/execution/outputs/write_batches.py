@@ -100,13 +100,14 @@ class GraphWriteBatches:
             raise DataflowError('INVALID_CONTRACT', 'Write selection differs from its original fixed members')
 
     def _bound_members(self, body, batch):
-        from demiflow.execution.contracts.dataflow_kinds import NATIVE_BATCH_SCHEMA
+        from demiflow.execution.contracts.dataflow_kinds import NATIVE_BATCH_SCHEMA, native_batch_key
 
-        key = identity([NATIVE_BATCH_SCHEMA, self.action.action_id, self.node.occurrence_id,
-                        body['partition'], body['ordinal']])
+        key = native_batch_key(action_id=self.action.action_id, node_id=self.node.occurrence_id,
+            work_id=body['work_id'], partition=body['partition'], ordinal=body['ordinal'])
         binding = self.run.journal.source_binding(key)
         if (type(binding) is not dict or binding.get('schema') != NATIVE_BATCH_SCHEMA
                 or binding.get('action') != self.action.action_id or binding.get('node') != self.node.occurrence_id
+                or binding.get('work_id') != body['work_id']
                 or binding.get('partition') != body['partition'] or binding.get('ordinal') != body['ordinal']
                 or type(binding.get('members')) is not list or len(binding['members']) != batch['rows']):
             raise DataflowError('FENCED', 'Write batch has no original fixed membership')
@@ -214,10 +215,7 @@ class GraphWriteBatches:
                                 parent_action_id=self.action.action_id)
 
     def request(self, command, body, ref):
-        from .sinks import publication_blocks
-        from demiflow.execution.checkpoint.commit import CommitCoordinator
         from demiflow.execution.journal.dataflow_stage_facts import stream_scope
-        from demiflow.execution.pipeline.run_context import payload_scope
         from demiflow.execution.seal.program_identity import describe
 
         operation = command.operation_id
@@ -242,6 +240,16 @@ class GraphWriteBatches:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Write batch does not match its original scope')
             declaration = existing
             batch = declaration['batch']
+        fact = self._publish_original(declaration, operation)
+        return NativeJournalReply(operation, {'status': 'acked', 'receipt': fact['receipts'][sink_id]}, None)
+
+    def _publish_original(self, declaration, operation):
+        """Use the original scope protocol with its authenticated stored batch."""
+        from .sinks import publication_blocks
+        from demiflow.execution.checkpoint.commit import CommitCoordinator
+        from demiflow.execution.pipeline.run_context import payload_scope
+        body, batch = declaration['request'], declaration['batch']
+        sink_id = self.node.occurrence_id
         scope, sink = self._adapter(declaration, operation)
         if self.material is None and self.service.retain_output is not None:
             self.service.retain_output(self.node.occurrence_id, self.target.uri)
@@ -313,7 +321,7 @@ class GraphWriteBatches:
             raise UnresolvedCommit('Original batch write has no ACKed scope')
         if batch['finish'] and self.material is None and self.service.confirm_output is not None:
             self.service.confirm_output(self.node.occurrence_id, fact['receipts'][sink_id])
-        return NativeJournalReply(operation, {'status': 'acked', 'receipt': fact['receipts'][sink_id]}, None)
+        return fact
 
     def _verify_finished_scope(self, scope, declaration, fact, *, work_id, partition, previous,
                                recover=False, replay_material=False):
@@ -368,13 +376,16 @@ class GraphWriteBatches:
                 self._verify_members(body, batch)
             else:
                 self._bound_members(body, batch)
-        # No prepared record means the original protocol never authorized a
-        # publication. Its exact stored declaration is retried by request(),
-        # only after the replayed fixed members and body match again.
         if fact is None or fact['prepared'] is None:
             if not recover:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Completed write lacks a prepared scope')
-            return scope, None, version, has_native
+            if fact is None or not replay_material:
+                return scope, None, version, has_native
+            # An existing intent owns this exact native request. Its original
+            # stored batch has just passed membership/material verification;
+            # settle it through the same coordinator before the run source
+            # gate. No source input, parent cut or Worker reply is invented.
+            fact = self._publish_original(declaration, scope)
         action, sink = self._adapter(declaration, scope)
         from .object_sink import object_rows_for_write_scope
         sink = object_rows_for_write_scope(self.action, action, sink,
@@ -411,7 +422,7 @@ class GraphWriteBatches:
         return scope, fact['commit_id'], version, has_native
 
     def preflight_recovery(self):
-        """Reconcile prepared F scopes without treating the E frontier as zero."""
+        """Settle original F intents from their exact material, preserving E progress."""
         from contextlib import closing
         from .write_operator import WRITE_SCHEMA
         from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
@@ -434,7 +445,7 @@ class GraphWriteBatches:
                         or type(body['ordinal']) is not int or body['ordinal'] != expected):
                     raise DataflowError('INCOMPATIBLE_HISTORY', 'Original write preflight lacks an ordered prefix')
                 fact = self.run.journal.latest_execution_commit(scope)
-                unresolved = fact is not None and fact['prepared'] is not None and fact['status'] != 'acked'
+                unresolved = fact is not None and fact['status'] != 'acked'
                 previous = self._verify_finished_scope(scope, declaration, fact, work_id=work,
                     partition=partition, previous=previous, recover=True, replay_material=unresolved)
                 pending = previous[1] is None

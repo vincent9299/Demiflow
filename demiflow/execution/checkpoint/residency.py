@@ -592,3 +592,50 @@ def finite_metadata(*, active_stages, completed_stages, phase_done, satisfied_sp
         'phase_complete': phase_done,
         'satisfied_source_splits': list(satisfied_splits),
         'finite_seals': {key: artifact_json(ref) for key, ref in finite_seals.items()}}
+
+
+def captured_residency_inputs(inputs, contributions, *, physical, store, prior):
+    """Project a candidate from actual saved members, excluding later live facts.
+
+    The caller has authenticated each contribution and its original cut owner.
+    Retained custody may carry the preceding ACK's exact producer proof. Live
+    EOI/consumption observations never advance the saved recovery boundary.
+    """
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    bounds = physical.bounds
+    entries = {}
+    previous = (prior or {}).get('deliveries', {})
+    for key, entry in inputs['deliveries'].items():
+        old = previous.get(key)
+        same = old is not None and old['payload'] == entry['payload']
+        entries[key] = dict(payload=entry['payload'],
+            producer_cut=old['producer_cut'] if same else None,
+            consumed=old['consumed'] if same else False,
+            consumer_cut=old['consumer_cut'] if same else None)
+    eoi, satisfied = set(), set()
+    owners = {compute_participant_id(stage.stage_id, partition): partition
+              for stage in physical.stages for partition in stage.partitions}
+    for contribution in contributions:
+        partition = owners[contribution.participant_id]
+        state = frontier(contribution, partition, store, bounds, physical=physical)
+        owned_control_memory((inputs, entries, eoi, satisfied, state),
+                             maximum=bounds.max_resident_bytes, unique=True)
+        eoi.update((edge, partition) for edge in state.get('emitted_eoi', ()))
+        satisfied.update((edge, partition) for edge in state.get('closed_inputs', ()))
+        produced, consumed = state.get('durable_deliveries', {}), state.get('consumed_deliveries', {})
+        for key, entry in entries.items():
+            payload = entry['payload']
+            if payload['producer_partition'] == partition and key in produced:
+                if produced[key] != payload:
+                    raise DataflowError('FENCED', 'Captured park changed its original producer material')
+                if entry['producer_cut'] is None:
+                    entry['producer_cut'] = contribution.cut_id
+            if payload['target_partition'] == partition and key in consumed:
+                spec = next(edge for edge in physical.exchanges if edge.edge_id == payload['edge_id'])
+                if consumed[key] != spec.channel_id:
+                    raise DataflowError('FENCED', 'Captured park changed its original consumer channel')
+                if not entry['consumed']:
+                    entry.update(consumed=True, consumer_cut=contribution.cut_id)
+    return dict(inputs, deliveries={key: entry for key, entry in entries.items()
+                                    if entry['producer_cut'] is not None},
+                edge_eoi=eoi, satisfied_inputs=satisfied)

@@ -68,18 +68,34 @@ def test_runtime_policy_is_not_the_original_execution_declaration():
         completion_control_layout(graph, physical, execution=physical.policy)
 
 
-def test_sequential_source_phase_and_concurrent_consumer_peaks():
-    graph, _, original, hosts, domains = whole()
-    trial = _limited_candidate(graph, original, workers=2, replica_limit=1, hosts=hosts, source_domains=domains)
+@pytest.mark.parametrize('memory_input', [False, True])
+def test_sequential_finite_phases_and_concurrent_memory_cohort_peaks(memory_input):
+    from test_module_04_finite_residency import selected
+    # A single declared source partition admits the two-worker memory cohort;
+    # the original four-partition finite scenario remains covered separately.
+    graph, _, original, hosts, domains = whole(partitions=1 if memory_input else 4)
+    candidate = selected(graph, original, hosts, domains) if memory_input else original
+    trial = _limited_candidate(graph, candidate, workers=2, replica_limit=1, hosts=hosts, source_domains=domains)
     by_stage = {}
     for stage, _, proof in _whole_completion_proofs(graph, trial):
         by_stage.setdefault(stage.stage_id, []).append(proof.peak_bytes)
     source = next(stage for stage in trial.stages if set(stage.occurrences) & set(graph.sources))
     consumers = [stage for stage in trial.stages if stage != source]
     assert len(consumers) == 2
-    consumer_peak = sum(max(by_stage[stage.stage_id]) for stage in consumers)
-    assert consumer_peak > max(max(by_stage[stage.stage_id]) for stage in consumers)
-    # Original finite EOI/phase retirement proves only source vs successors
-    # exclusive. Both memory-connected consumers still finish concurrently.
-    assert completion_peak_bytes(graph, trial) == max(max(by_stage[source.stage_id]), consumer_peak)
+    finish = next(stage for stage in consumers if not set(stage.occurrences) & set(graph.terminals))
+    terminal = next(stage for stage in consumers if set(stage.occurrences) & set(graph.terminals))
+    peak = {stage_id: max(values) for stage_id, values in by_stage.items()}
+    groups = {frozenset(group) for group in trial.residency.simultaneous_groups}
+    if memory_input:
+        assert groups == {frozenset((source.stage_id, finish.stage_id)), frozenset((terminal.stage_id,))}
+        concurrent = peak[source.stage_id] + peak[finish.stage_id]
+        assert concurrent > max(peak[source.stage_id], peak[finish.stage_id])
+        expected = max(concurrent, peak[terminal.stage_id])
+    else:
+        assert groups == {frozenset((stage.stage_id,)) for stage in trial.stages}
+        assert all(edge.mode == 'finite_sealed' for edge in trial.exchanges)
+        expected = max(peak.values())
+    # Exact finite tails prove sequential retirement; actual memory-connected
+    # owners still require the sum of their concurrent completion peaks.
+    assert completion_peak_bytes(graph, trial) == expected
     assert original.sources == trial.sources and original.splits == trial.splits

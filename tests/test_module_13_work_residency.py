@@ -35,6 +35,21 @@ def setup():
     return physical,store,current,image,inputs,p,q
 
 
+def test_completed_only_member_query_keeps_bounds_without_writing_an_unused_image(monkeypatch):
+    import time
+    physical,store,_,image,_,_,_=setup()
+    owner,_=bare(physical,store)  # Explicit authenticated-ACK component seam.
+    owner._last_image=image
+    def unexpected(*args,**kwargs):
+        raise AssertionError('No unfinished member needs a current image carrier')
+    monkeypatch.setattr('demiflow.execution.checkpoint.recovery_members.save_image',unexpected)
+    assert owner.recovery_members(image,bounds=physical.bounds,deadline=time.monotonic()+10)==()
+    with pytest.raises(DataflowError,match='DEADLINE_EXCEEDED'):
+        owner.recovery_members(image,bounds=physical.bounds,deadline=time.monotonic()-1)
+    with pytest.raises(DataflowError,match='BUDGET_EXCEEDED'):
+        owner.recovery_members(image,bounds=replace(physical.bounds,max_resident_bytes=1),deadline=time.monotonic()+10)
+
+
 def test_partial_partition_wave_uses_cut_work_epoch_and_actual_prior_ack():
     physical,store,cut,previous,inputs,p,q=setup()
     value=residency.durable_metadata(physical,cut=cut,confirmed_image=previous,bounds=physical.bounds,**inputs)
@@ -158,3 +173,19 @@ def test_work_metadata_keeps_exact_typed_chunk_frontiers():
     changed['chunk_frontiers']={}
     with pytest.raises(DataflowError,match='exact original cut maps'):
         residency.validate_work_residency(owner._physical,cut,changed,confirmed_image=None)
+
+
+def test_initial_zero_frontier_requires_exact_unvisited_residency():
+    from demiflow.execution.checkpoint.parked_inputs import unstarted_partitions
+    physical, store, cut, previous, inputs, p, q = setup()
+    owner, _ = bare(physical, store)
+    owner._last_image = previous
+    pending = _PendingCut(cut)
+    pending.residency = owner._durable_metadata(cut, inputs)
+    # p is ACKed and q is active; only the original untouched consumer is initial.
+    assert unstarted_partitions(owner, pending) == frozenset({'c'})
+    pending.residency['visited_partitions'].remove('p')
+    with pytest.raises(DataflowError):
+        unstarted_partitions(owner, pending)
+    pending.residency = None
+    assert unstarted_partitions(owner, pending) == frozenset()

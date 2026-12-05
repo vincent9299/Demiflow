@@ -542,8 +542,11 @@ def snapshot_channels(channels, *, cut, store, work_id=None, frontier=None, exac
         state.record_demand_evidence(demand_evidence)
     if cut is None:
         return _snapshot_completion(state, store=store, work_id=work_id, frontier=frontier, exact_coverage=exact_coverage)
-    if not isinstance(cut, CutRequest) or work_id is not None or frontier is not None or exact_coverage is not None:
-        _fail("INVALID_CONTRACT", "live channel snapshots require their original CutRequest")
+    if (not isinstance(cut, CutRequest) or exact_coverage is not None
+            or (work_id is None) != (frontier is None)
+            or work_id is not None and not _is_digest(work_id)):
+        _fail("INVALID_CONTRACT", "live channel snapshots require their original CutRequest and paired work/frontier")
+    by_channel = None if frontier is None else _frontier_projection(state, frontier)
     _ident(cut.cut_id, "cut_id")
     refs = {}
     remaining = min(state.bounds.max_control_bytes, state.bounds.max_state_bytes)
@@ -562,6 +565,10 @@ def snapshot_channels(channels, *, cut, store, work_id=None, frontier=None, exac
                 last_sequence=member.last_sequence, manifest_ref=_ref_document(member.manifest_ref))]
         doc["cut_id"] = cut.cut_id
         doc["plan_revision"] = cut.plan_revision
+        if by_channel is not None and spec.mode != 'memory_incremental':
+            fields = by_channel[channel_id]
+            _validate_frontier(fields, spec, doc, state.bounds)
+            doc.update(work_id=work_id, exact_coverage=None, **fields)
         if cut.final and spec.mode == "finite_sealed":
             completions = state.completions(channel_id)
             if (set(completions) == set(spec.producer_partitions)
@@ -1019,6 +1026,8 @@ def _project_whole_input_refs(work, *, physical, channel_refs, store, bounds):
             values = (values,)
         if type(values) is not tuple or any(type(ref) is not ArtifactRef for ref in values):
             _fail('INVALID_CONTRACT', 'Whole inputs require original reliable references')
+        if spec.mode == 'durable_incremental' and len(values) > len(spec.producer_partitions):
+            _fail('FENCED', 'Whole durable input exceeds its original producer image membership')
         if spec.mode == 'finite_sealed' and len(values) != 1:
             _fail('CAPACITY_PENDING', 'Whole work is waiting for one complete finite input seal')
         if len(refs) + len(values) > bounds.max_pending_events:
@@ -1052,6 +1061,7 @@ def validate_whole_input_refs(work, *, physical, store, bounds):
             or any(type(ref) is not ArtifactRef for ref in work.input_refs)):
         _fail('INVALID_CONTRACT', 'Whole inputs require bounded original reliable references')
     result, seen_refs, seen_deliveries, finite = [], set(), set(), set()
+    durable_counts = {}
     available, last_index = min(bounds.max_control_bytes, bounds.max_state_bytes), -1
     held = [metadata_bytes(work.input_refs)]
     def frame_call(fn, *args, retained=0, **kwargs):
@@ -1094,6 +1104,9 @@ def validate_whole_input_refs(work, *, physical, store, bounds):
             if len(matches) != 1 or matches[0][1].mode != 'durable_incremental':
                 _fail('FENCED', 'Partial input differs from its original durable channel')
             index, spec = matches[0]
+            durable_counts[spec.channel_id] = durable_counts.get(spec.channel_id, 0) + 1
+            if durable_counts[spec.channel_id] > len(spec.producer_partitions):
+                _fail('FENCED', 'Whole durable input exceeds its original producer image membership')
             _validate_completion_state(state, spec, bounds)
             if value['plan_revision'] != physical.plan_revision:
                 _fail('FENCED', 'Partial input belongs to another sealed revision')

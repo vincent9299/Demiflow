@@ -1,6 +1,6 @@
 {
   "native_baseline": "568d55c90b696ad6b76fc34bb080b9f5aa2a408a",
-  "approved_native_delta": "D15: retire queue/fetch/save_lance; ordinary map_fetch and map_search_web declarations; D09 map_lookup: passive Lance/KV adapters and common map execution controls; D09 map_search_vectors: passive connector and common map execution controls; D09: common MapStreamOptions and passive ModelSelection validation; cache normalization retained; CacheFactory only constructs in worker",
+  "approved_native_delta": "D15: retire queue/fetch/save_lance; ordinary map_fetch and map_search_web declarations; D09 map_lookup: passive Lance/KV adapters and common map execution controls; D09 map_search_vectors: passive connector and common map execution controls; D09: common MapStreamOptions and passive ModelSelection validation; cache normalization retained; CacheFactory only constructs in worker; M01/M02: ModelSelection forwards declared request_policy/cache through managed_transform; original executor scope checks",
   "native_uses": {
     "imports": [
       [
@@ -71,7 +71,17 @@
             "body"
           ]
         ],
-        "validate_model_call_options({'output': output, 'outputs': outputs, 'fn_args': fn_args, 'fn_constructor_args': fn_constructor_args, 'fn_constructor_kwargs': fn_constructor_kwargs, 'cache': cache, 'queue_depth': queue_depth, 'execution': execution, 'catch': catch, 'label': label, 'callable_scope': callable_scope, 'hard_timeout': hard_timeout, 'concurrency': concurrency, 'node_concurrency': node_concurrency, 'concurrency_group': concurrency_group}, scalar=True)"
+        "validate_model_call_options({'output': output, 'outputs': outputs, 'fn_args': fn_args, 'fn_constructor_args': fn_constructor_args, 'fn_constructor_kwargs': fn_constructor_kwargs, 'cache': cache, 'queue_depth': queue_depth, 'execution': execution, 'catch': catch, 'label': label, 'callable_scope': callable_scope, 'hard_timeout': hard_timeout, 'concurrency': concurrency, 'node_concurrency': node_concurrency, 'concurrency_group': concurrency_group, 'request_policy': request_policy}, scalar=True)"
+      ],
+      [
+        [
+          [
+            "if",
+            "isinstance(fn, ModelSelection)",
+            "body"
+          ]
+        ],
+        "return managed_transform(self, fn, scalar=True, inputs=inputs, parameters=fn_kwargs, native_options=backend_options, concurrency=1 if concurrency is None else concurrency, node_concurrency=node_concurrency, concurrency_group=concurrency_group, queue_depth=queue_depth, catch=() if catch is None else catch, label=label, hard_timeout=hard_timeout, request_policy=request_policy, cache=cache)"
       ],
       [
         [],
@@ -153,6 +163,14 @@
         [
           "_select_executor",
           "LocalDatasetExecutor(workers=workers, block_size=block_size)"
+        ],
+        [
+          "_select_executor",
+          "executor"
+        ],
+        [
+          "_select_executor",
+          "executor"
         ],
         [
           "_select_executor",

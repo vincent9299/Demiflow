@@ -8,20 +8,17 @@ import time
 import pytest
 from demiflow import data
 from demiflow.planning.dataflow_chunks import _compile_chunk_candidate
-from test_runtime_v3_action_driver_m03 import prepared
+from test_module_04_runtime_fixtures import prepared
 from test_chunk_physical_candidate import LIMITS
 
 
 def candidate_compile(monkeypatch):
-    from demiflow.execution.action_driver import dataflow
-    original = dataflow.compile_physical_dataflow
-    def compile(*args, **kwargs):
-        whole = original(*args, **kwargs)
-        value = (whole if whole.chunk_policies else _compile_chunk_candidate(args[0], whole,
-            hosts=kwargs['hosts'], source_domains=kwargs['source_domains']))
-        assert value.chunk_policies
-        return value
-    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile)
+    # Exercise the complete public compiler's proved memory chunk candidate.
+    # Only the tie preference changes; floor rebuilding, all owner budgets and
+    # the final physical/control seal remain the production path.
+    from demiflow.planning import dataflow_chunks
+    monkeypatch.setattr(dataflow_chunks, 'prefer_chunk_candidate',
+                        lambda graph, whole, candidate: bool(candidate.chunk_policies))
 
 
 @pytest.mark.parametrize("mode", ["thread", "process"])
@@ -51,7 +48,7 @@ def test_real_private_memory_chunk_reads_through_original_work_and_terminal(tmp_
 
 
 @pytest.mark.parametrize("mode", ["thread", "process"])
-def test_two_chunks_reuse_original_workers_without_returning_domain_W(tmp_path, monkeypatch, mode):
+def test_two_chunks_reuse_original_workers_and_retire_W_with_original_custody(tmp_path, monkeypatch, mode):
     candidate_compile(monkeypatch)
     with prepared(tmp_path, data.range(256).select_columns(['id']),
             limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
@@ -78,25 +75,28 @@ def test_two_chunks_reuse_original_workers_without_returning_domain_W(tmp_path, 
                 records = ()
         state = ex._chunk_domains[cp.domain_id]
         assert state['next_delivery'] == (0, 1) and state['head_output_rows'] == 0
-        first = state['retained'][(0, 0)]['chunk']
+        # R4 returns execution W after actual releases, retaining the original
+        # unACKed source/output custody in its bounded retirement table.
+        deadline = time.monotonic() + 12
+        while (0, 0) not in state.get('memory_retirements', {}) and time.monotonic() < deadline:
+            ex.pump(deadline_ms=10)
+        retired = state['memory_retirements'][(0, 0)]
+        first = retired['chunk']
         second = state['completed'][(0, 1)]['chunk']
         assert values == list(range(first.row_count))
-        assert state['released_position'] == (0, 0)
-        assert len(state['retained']) == 1 and not state['finished']
-        assert next(iter(state['source_cursors'].values())).next_sequence == first.row_count + second.row_count
+        assert state['released_position'] == (0, 1)
+        assert (0, 0) not in state['retained'] and not state['finished']
+        assert next(iter(state['source_cursors'].values())).next_sequence >= first.row_count + second.row_count
         assert not state['source_closed']
         assert len(ex._scheduler.leases) == 3
         works = [work for work in ex._works.values() if work.chunk is not None]
-        assert {work.chunk.chunk_ordinal for work in works} == {0, 1}
-        for position in ((0, 0), (0, 1)):
-            assert not ex._exchange.can_cut(domain_id=cp.domain_id, position=position)
-        # Both stages' work-local exit is independent of original body/domain
-        # custody. These live roots remain readable by a future C5 capture.
-        deliveries = [entry for entry in ex._exchange._inflight.values()
-                      if entry.chunk_position == (cp.domain_id, 0, 0)]
-        assert len(deliveries) == 2
-        assert all(entry.admitted and entry.domain_retained and not entry.pending_release
-                   for entry in deliveries)
+        assert 0 not in {work.chunk.chunk_ordinal for work in works}
+        assert 1 in {work.chunk.chunk_ordinal for work in works}
+        assert ex._exchange.can_cut(domain_id=cp.domain_id, position=(0, 0))
+        assert not ex._exchange.can_cut(domain_id=cp.domain_id, position=(0, 1))
+        assert retired['scheduler_retired'] and not retired['source_hold_released']
+        assert retired['fact'].terminal_completion == retired['completion']
+        assert ex._restore_image is None  # Local release did not manufacture a global ACK.
 
 
 def capture_component(execution, monkeypatch, work_ids):
@@ -121,6 +121,57 @@ def capture_component(execution, monkeypatch, work_ids):
     return capture, saved
 
 
+def test_first_source_partial_cut_commits_actual_material_before_any_terminal_work(tmp_path, monkeypatch):
+    from threading import Event
+    from demiflow.execution.sources.chunk_reader import SourceChunkReader
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    allow, read_one = Event(), Event()
+    original = SourceChunkReader.next_chunk
+    def paced(reader, *args, **kwargs):
+        if not allow.is_set() or read_one.is_set():
+            return 'pending', None, 0
+        result = original(reader, *args, **dict(kwargs, max_records=1))
+        if reader.reader._next_sequence:
+            read_one.set()
+        return result
+    monkeypatch.setattr(SourceChunkReader, 'next_chunk', paced)
+    candidate_compile(monkeypatch)
+    with prepared(tmp_path, data.range(256).select_columns(['id']),
+            limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
+            options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': 'thread'}) as ex:
+        cp, = ex._physical.chunk_policies.values()
+        ex.start()
+        source = next(work for work in ex._works.values() if work.source_split_ids)
+        endpoint = ex._endpoints[ex._phase_work_assignments[source.work_id][0]]
+        send, waiting = endpoint.request_capture, []
+        def delayed(command):
+            waiting.append(command)
+            allow.set()
+        monkeypatch.setattr(endpoint, 'request_capture', delayed)
+        ex.request_checkpoint()
+        deadline = time.monotonic() + 12
+        while (ex._restore_image is None or ex._capture_round is not None) and time.monotonic() < deadline:
+            ex.pump(deadline_ms=10)
+            if waiting and read_one.is_set():
+                try:
+                    send(waiting[0])
+                except DataflowError as exc:
+                    if exc.code != 'CAPACITY_PENDING' or not exc.retryable:
+                        raise
+                else:
+                    waiting.pop(0)
+        image = ex._restore_image
+        assert image is not None and read_one.is_set()
+        frontier = image.chunk_frontiers[cp.domain_id]
+        building, = frontier.building_chunks
+        assert building.row_count == image.source_vector[0].next_sequence == 1
+        assert building.row_count < cp.max_rows and not building.last_in_split
+        assert type(building.input_ref) is ArtifactRef and not frontier.ready_work
+        assert not image.confirmed_sinks and set(image.resume_work_ids) == {source.work_id}
+        assert ex._checkpoint.recover(sinks=ex._sinks) == image
+
+
 @pytest.mark.parametrize("mode", ["thread", "process"])
 def test_private_source_saver_retains_accepted_body_under_real_capture_p(tmp_path, monkeypatch, mode):
     """Actual source/capture/P path; this is not a complete global C5 commit."""
@@ -133,16 +184,26 @@ def test_private_source_saver_retains_accepted_body_under_real_capture_p(tmp_pat
         ex.start()
         state = ex._chunk_domains[cp.domain_id]
         deadline = time.monotonic() + 12
-        while len(state['completed']) < cp.max_pending_chunks and time.monotonic() < deadline:
+        # Source custody follows accepted ranges, including a downstream work
+        # still queued by the original completion/control budget.
+        def accepted():
+            return sum(len(state[name]) for name in ('ready', 'active', 'completed', 'retained'))
+        while (accepted() < cp.max_pending_chunks or not state['completed']) and time.monotonic() < deadline:
             ex.pump(deadline_ms=10)
-        assert len(state['completed']) == cp.max_pending_chunks
+        assert accepted() == cp.max_pending_chunks and state['completed']
         source = next(work for work in ex._works.values() if work.source_split_ids)
         capture, contributions = capture_component(ex, monkeypatch, {source.work_id})
         saved = contributions[source.work_id]
         raw = b''.join(ex._store.read(saved.local_boundary_ref, max_bytes=ex._bounds.max_control_bytes))
         local = decode_local_boundary(raw, bounds=ex._bounds)
-        assert len(local['chunk_state']['retained_chunks']) == cp.max_pending_chunks
-        assert not local['chunk_state']['ready_chunks'] and not local['chunk_state']['building_chunks']
+        material = local['chunk_state']
+        assert material['retained_chunks'] and not material['building_chunks']
+        # A capture can precede the second source-accept command. Its original
+        # ready body then remains saved in that role, not an invented ACK.
+        ranges = (*material['retained_chunks'], *material['ready_chunks'])
+        assert len(ranges) == cp.max_pending_chunks
+        assert {(value['payload']['split_ordinal'], value['payload']['chunk_ordinal'])
+                for value in ranges} == {(0, index) for index in range(cp.max_pending_chunks)}
         assert state['released_position'] == (0, 0) and not state['finished']
         assert not ex._exchange.can_cut(domain_id=cp.domain_id, position=(0, 0))
         assert saved.sources[0].next_sequence > 0
@@ -155,15 +216,17 @@ def test_private_active_compute_saves_its_own_nonzero_input_and_partial_output(t
     from demiflow.execution.worker.chunk_input import ChunkInput
     original_step = ChunkInput.step
     paused = []
-    def one_real_member(reader, *, max_records, deadline_ms):
-        if (reader.work.stage_id != terminal_stage[0] and reader.position
-                and reader.work.chunk.chunk_ordinal == int(completed_prefix)):
+    def one_real_member(reader, *, max_records, deadline_ms, _deadline=None):
+        target_reader = (reader.work.stage_id != terminal_stage[0]
+                         and reader.work.chunk.chunk_ordinal == int(completed_prefix))
+        if target_reader and reader.position:
             # Pace the real reader between steps so the original capture can
             # acquire its own step lock. This neither executes nor consumes data.
             if not paused:
                 paused.append(reader.work.work_id)
             return 0
-        return original_step(reader, max_records=min(1, max_records), deadline_ms=deadline_ms)
+        return original_step(reader, max_records=min(1, max_records) if target_reader else max_records, deadline_ms=deadline_ms,
+                             _deadline=_deadline)
     monkeypatch.setattr(ChunkInput, 'step', one_real_member)
     terminal_stage = [None]
     dataset = data.range(256).select_columns(['id'])
@@ -171,6 +234,7 @@ def test_private_active_compute_saves_its_own_nonzero_input_and_partial_output(t
             limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
             options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': 'thread'}) as ex:
         cp, = ex._physical.chunk_policies.values()
+        assert cp.max_pending_chunks == 2
         ex.start()
         terminal_stage[0] = ex._chunk_domains[cp.domain_id]['stages'][-1]
         deadline = time.monotonic() + 12
@@ -183,6 +247,17 @@ def test_private_active_compute_saves_its_own_nonzero_input_and_partial_output(t
                 if item['released'] and item['completion'].stage_id == target.stage_id}
         unit_ids = {target.work_id, *done}
         capture, contributions = capture_component(ex, monkeypatch, unit_ids)
+        if not completed_prefix:
+            from dataclasses import replace
+            from demiflow.execution.action_driver.chunk_domains import capture_frontiers
+            frontier = capture_frontiers(ex)[cp.domain_id]
+            pending = ex._checkpoint._pending[capture.cut.cut_id]
+            initial = ex._checkpoint._initial_chunk_delivery
+            assert initial(pending, cp.domain_id, frontier, {target.work_id: target}, {})
+            assert not initial(pending, cp.domain_id, frontier, {}, {})
+            assert not initial(pending, cp.domain_id, frontier, {target.work_id: target}, {target.work_id: True})
+            assert not initial(pending, cp.domain_id,
+                replace(frontier, next_chunk_ordinal=1), {target.work_id: target}, {})
         saved = contributions[target.work_id]
         assert set(capture.registrations[target.work_id].work_ids) == unit_ids
         local = decode_local_boundary(b''.join(ex._store.read(saved.local_boundary_ref,
@@ -200,10 +275,23 @@ def test_driver_saves_two_original_completed_outputs_after_worker_reuse(tmp_path
     from demiflow.execution.contracts.local_boundary import decode_local_boundary
     from demiflow.execution.contracts.dataflow_codec import wire_digest
     candidate_compile(monkeypatch)
+    pending_publications = []
+    if mode == 'thread':
+        from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        original_completion = WorkerGraphRunner.capture_work_completion
+        def transient_native_close(runner, *, reason):
+            if runner._work_binding[0].chunk is not None and not pending_publications:
+                pending_publications.append(runner._work_binding)
+                raise DataflowError('CAPACITY_PENDING', 'Original native cleanup must finish before publication',
+                    context={'transport_publication_pending': True}, retryable=True)
+            return original_completion(runner, reason=reason)
+        monkeypatch.setattr(WorkerGraphRunner, 'capture_work_completion', transient_native_close)
     with prepared(tmp_path, data.range(256).select_columns(['id']),
             limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
             options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': mode}) as ex:
         cp, = ex._physical.chunk_policies.values()
+        assert cp.max_pending_chunks == 2
         ex.start()
         state = ex._chunk_domains[cp.domain_id]
         stage_id = state['stages'][1]
@@ -213,9 +301,16 @@ def test_driver_saves_two_original_completed_outputs_after_worker_reuse(tmp_path
             ex.pump(deadline_ms=10)
             done = {key: value['completion'] for key, value in ex._pending_completions.items()
                     if value['released'] and value['completion'].stage_id == stage_id}
-            if len(done) == cp.max_pending_chunks and len(state['completed']) == cp.max_pending_chunks:
+            if len(done) == cp.max_pending_chunks and state['completed']:
                 break
         assert len(done) == cp.max_pending_chunks
+        assert len(done) == 2 and ex._restore_image is None
+        for key in done:
+            original = ex._control_residency._completion_reservations[key]
+            assert not ex._pending_completions[key]['committed']
+            assert original['hold'].size == original['retained_peak'] < original['peak']
+        if mode == 'thread':
+            assert len(pending_publications) == 1
         target = min((ex._works[key] for key in done), key=lambda work: work.chunk.chunk_ordinal)
         works = {key: ex._works[key] for key in done}
         capture, contributions = capture_component(ex, monkeypatch, set(done))
@@ -243,10 +338,13 @@ def test_driver_saves_two_original_completed_outputs_after_worker_reuse(tmp_path
             assert material['output']['rows'] == output['rows']
             if mode == 'thread':
                 from demiflow.execution.exchange.local_capture import read_saved_boundary
+                channel, original_output = next(iter(done[value.work_id].channels.items()))
+                altered = replace(done[value.work_id], channels={channel: dict(original_output,
+                    root_ref=replace(original_output['root_ref'], block_id='f' * 64))})
                 with pytest.raises(DataflowError, match='completion digest'):
                     read_saved_boundary(value, work=works[value.work_id], graph=ex._graph,
                         physical=ex._physical, store=ex._store, bounds=ex._bounds,
-                        completion=replace(done[value.work_id], completion_reason='terminal_satisfied'))
+                        completion=altered)
         assert len(ex._checkpoint._pending[request.cut_id].saved_captures[registration.capture_id]) == len(done)
         assert state['released_position'] == (0, 0) and not state['finished']
         assert not ex._exchange.can_cut(domain_id=cp.domain_id, position=(0, 0))

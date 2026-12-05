@@ -27,26 +27,33 @@ def stage_binding(journal, directory, parent, node, report_digest):
     ref = journal.source_binding(parent + '-identity-bridge')
     if ref is None:
         raise RecoveryContractError('Native stage has no sealed report identity bridge')
-    bridge = read_plan_artifact(directory, ref, max_bytes=1024 * 1024)
     from demiflow.execution.seal.plan import read_sealed_projection
     from demiflow.execution.seal.sealed_plans import sealed_read_bounds
     from demiflow.execution.contracts.dataflow_codec import decode_history_reference
     from demiflow.execution.storage.objects import readonly_run_store
     from demiflow.execution.storage.reading import read_json_artifact
     bounds = sealed_read_bounds()
+    import time
+    from contextlib import closing
+    deadline = getattr(journal, 'deadline', None)
+    if deadline is None:
+        deadline = time.monotonic() + bounds.timeout_ms / 1000
+    bridge = read_plan_artifact(directory, ref, max_bytes=1024 * 1024, deadline=deadline)
     physical_ref = decode_history_reference(seal['physical_ref'], 'physical_ref')
     store = readonly_run_store(directory, store_id=physical_ref.store_id, bounds=bounds)
     try:
-        projection = read_sealed_projection(directory, parent, store=store, bounds=bounds,
-            _reader=journal, _max_carrier_bytes=bounds.max_control_bytes,
-            _deadline=getattr(journal, '_deadline', None))
-        from demiflow.execution.contracts.control_memory import owned_control_memory
-        retained = owned_control_memory((seal, original, ref, bridge, projection),
-                                        maximum=bounds.max_resident_bytes, unique=True)
-        sealed_bridge = read_json_artifact(store, projection['sealed'].identity_bridge_ref,
-                                          max_bytes=1024 * 1024, bounds=bounds, retained=retained)
-        if bridge != sealed_bridge or journal.source_binding(parent + '-identity-bridge') != ref:
-            raise RecoveryContractError('Native stage report bridge differs from its original sealed carrier')
+        with closing(store.native_owner_lease(deadline=deadline)):
+            projection = read_sealed_projection(directory, parent, store=store, bounds=bounds,
+                _reader=journal, _max_carrier_bytes=bounds.max_control_bytes, _deadline=deadline)
+            from demiflow.execution.contracts.control_memory import owned_control_memory
+            retained = owned_control_memory((seal, original, ref, bridge, projection),
+                                            maximum=bounds.max_resident_bytes, unique=True)
+            sealed_bridge = read_json_artifact(store, projection['sealed'].identity_bridge_ref,
+                                              max_bytes=1024 * 1024, bounds=bounds, retained=retained)
+            if time.monotonic() >= deadline:
+                raise DataflowError('BUDGET_EXCEEDED', 'Historical read deadline exceeded')
+            if bridge != sealed_bridge or journal.source_binding(parent + '-identity-bridge') != ref:
+                raise RecoveryContractError('Native stage report bridge differs from its original sealed carrier')
     finally:
         store.close()
     if (bridge.get('schema') != 'demiflow.identity_bridge.v1'

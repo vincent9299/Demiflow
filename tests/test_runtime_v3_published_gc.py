@@ -163,22 +163,22 @@ def test_existing_namespace_cannot_be_retroactively_certified(tmp_path):
 def test_replaced_original_lease_during_gc_never_deletes_or_refunds(tmp_path,monkeypatch):
     from demiflow.execution.storage import gc as dataflow_gc
     from demiflow.execution.storage.lease import NAME
-    from demiflow.errors import ExecutionConflict
-    # The normal run finalizer must also reject this deliberately corrupted
-    # namespace; no force-cleanup or repaired replacement inode is supplied.
-    with pytest.raises(ExecutionConflict,match='reconciliation'):
-        with store_fixture(tmp_path) as (run,store,port):
-            ref=put(store,b'old-physical-owner')
-            replacement=[]
-            def replace_lock(point):
-                if point=='after_prepare':
-                    (store.root/NAME).unlink()
-                    replacement.append(ObjectLease(store.root,create=True))
-            monkeypatch.setattr(dataflow_gc,'_fault',replace_lock)
-            result=collect(store,port)
-            assert result['blocked'] and result['removed']==0
-            assert consumed(run)==ref.size_bytes and store._object_path(ref).read_bytes()==b'old-physical-owner'
-            for lease in replacement:lease.close()
+    with store_fixture(tmp_path) as (run,store,port):
+        ref=put(store,b'old-physical-owner')
+        replacement=[]
+        def replace_lock(point):
+            if point=='after_prepare':
+                (store.root/NAME).unlink()
+                replacement.append(ObjectLease(store.root,create=True))
+        monkeypatch.setattr(dataflow_gc,'_fault',replace_lock)
+        result=collect(store,port)
+        assert result['blocked'] and result['removed']==0
+        assert consumed(run)==ref.size_bytes and store._object_path(ref).read_bytes()==b'old-physical-owner'
+        for lease in replacement:lease.close()
+        recovery=recover_published_gc(run.journal,run.fence,bounds=port._bounds)
+        assert recovery['blocked'] and recovery['removed']==0
+        assert run.journal.pending_dataflow_gc()
+        assert consumed(run)==ref.size_bytes and store._object_path(ref).read_bytes()==b'old-physical-owner'
 
 
 def test_concurrent_pin_cannot_cross_exclusive_gc_snapshot(tmp_path,monkeypatch):
@@ -190,7 +190,11 @@ def test_concurrent_pin_cannot_cross_exclusive_gc_snapshot(tmp_path,monkeypatch)
         def at_prepare(point):
             if point!='after_prepare':return
             def pin():
-                try:store.retain(ref,owner='racing-reader')
+                from demiflow.execution.storage.lease import shared_access
+                from demiflow.execution.contracts.recovery_contract import identity
+                try:
+                    with shared_access(store.root,store._lease_identity,require_protocol=True):
+                        port.artifact(ArtifactCommand(identity(['racing-pin',ref.digest]),'pin',ref,'racing-reader',ref.size_bytes))
                 except Exception as exc:failures.append(exc)
             thread=threading.Thread(target=pin);thread.start();thread.join(5)
             assert not thread.is_alive()
@@ -283,21 +287,23 @@ def test_real_dataset_cleanup_keeps_acked_result_readable_and_reclaims_unrooted_
 def test_registered_protocol_loss_rejects_read_pin_put_and_new_writer(tmp_path,removed):
     from demiflow.execution.storage.lease import NAME,HEADER
     from demiflow.execution.contracts.dataflow_errors import DataflowError
-    with pytest.raises(DataflowError,match='missing|differs'):
-        with store_fixture(tmp_path) as (run,store,port):
-            ref=put(store,b'cannot-downgrade')
-            before=consumed(run)
-            if removed in ('lock','both'):(store.root/NAME).unlink()
-            if removed in ('header','both'):(store.root/HEADER).unlink()
-            for operation in (lambda:list(store.read(ref,max_bytes=1024)),
-                    lambda:store.retain(ref,owner='reader'),
-                    lambda:put(store,b'new'),
-                    lambda:RunArtifactStore(root=store.root,store_id=store.store_id,journal=port,bounds=port._bounds)):
-                with pytest.raises((DataflowError,FileNotFoundError)):
-                    operation()
-            assert consumed(run)==before
-            assert store._object_path(ref).read_bytes()==b'cannot-downgrade'
-            store.close()
+    with store_fixture(tmp_path) as (run,store,port):
+        ref=put(store,b'cannot-downgrade')
+        before=consumed(run)
+        if removed in ('lock','both'):(store.root/NAME).unlink()
+        if removed in ('header','both'):(store.root/HEADER).unlink()
+        for operation in (lambda:list(store.read(ref,max_bytes=1024)),
+                lambda:store.retain(ref,owner='reader'),
+                lambda:put(store,b'new'),
+                lambda:RunArtifactStore(root=store.root,store_id=store.store_id,journal=port,bounds=port._bounds)):
+            with pytest.raises((DataflowError,FileNotFoundError)):
+                operation()
+        assert consumed(run)==before
+        assert store._object_path(ref).read_bytes()==b'cannot-downgrade'
+        store.close()
+        result=collect_published_orphans(port._action,bounds=port._bounds)
+        assert result['blocked'] and result['removed']==0
+        assert consumed(run)==before and store._object_path(ref).read_bytes()==b'cannot-downgrade'
 
 
 def test_default_metadata_budget_traces_more_than_32_live_roots(tmp_path):
@@ -313,10 +319,21 @@ def test_default_metadata_budget_traces_more_than_32_live_roots(tmp_path):
 
 
 def test_original_store_owner_keeps_lease_without_default_request_writer(tmp_path):
-    from test_native_request_budget import _command, _declarations
+    from demiflow.execution.contracts.dataflow import NativeJournalCommand
+    from demiflow.execution.contracts.request_budget import RequestBudgetDeclaration,budget_operation_id
+    from demiflow.execution.contracts.recovery_contract import identity
+    occurrence=identity('occurrence')
+    def declarations(service):
+        declaration=RequestBudgetDeclaration(identity('sealed request capability'),
+            {'requests':service._action.context.limits['max_requests'],'requests-node':8})
+        service.bind_request_budget_declarations({occurrence:(declaration,)},scope_id='scope-1',plan_revision=0)
     from test_release_work_authority import _bound_worker
-    with _bound_worker(tmp_path/'run', configure=_declarations) as (root, authority, _, _, client, store):
-        assert client.native_request(_command(authority)).value is True
+    with _bound_worker(tmp_path/'run', configure=declarations) as (root, authority, _, _, client, store):
+        values=authority._request_budget_declarations[occurrence][0].components
+        action,key,reservation=authority._action.action_id,identity('original request'),'actual-call-1'
+        command=NativeJournalCommand(budget_operation_id(action,occurrence,key,'reserve',reservation),
+            'reserve',action,occurrence,key,None,None,(reservation,{name:(1,value) for name,value in values.items()}),{})
+        assert client.native_request(command).value is True
         orphan = put(root, b'after-model-unreferenced')
         assert collect_published_orphans(authority._action, bounds=authority._bounds)['blocked']
         assert authority._journal.budget_consumed('requests') == 1
@@ -359,8 +376,8 @@ def test_optional_gc_near_original_deadline_preserves_successful_run(tmp_path,mo
         else:
             run.started=time.monotonic()-run.limits['timeout_s']+3
         run.check_stop()
-    assert run._published_gc_result['removed']==0
-    assert 'original run time' in run._published_gc_result['blocked']
+    assert run._material_gc_result['removed']==0
+    assert 'remaining time' in run._material_gc_result['blocked']
     assert run.journal.execution_status()['status']=='succeeded'
 
 
@@ -374,7 +391,7 @@ def test_optional_gc_skip_does_not_bypass_original_timeout(tmp_path):
             _,bounds=resolve_runtime_policy({},run.limits,provider='local')
             defer_run_gc(run,bounds)
             run.deadline=time.time()-1
-    assert run._published_gc_result['removed']==0
+    assert run._material_gc_result['removed']==0
     assert run.journal.execution_status()['status']=='failed'
 
 
@@ -389,7 +406,8 @@ def test_action_close_near_timeout_retains_orphan_and_original_charge(tmp_path):
         assert store.inspect(ref) and consumed(run)==before
 
 
-def test_optional_gc_never_waits_for_a_live_publication_owner(tmp_path):
+@pytest.mark.parametrize('final',[False,True])
+def test_optional_gc_never_waits_for_a_live_publication_owner(tmp_path,final):
     import threading,time
     from demiflow.execution.journal.run_journal import RunJournal
     with store_fixture(tmp_path) as (run,store,port):
@@ -404,9 +422,106 @@ def test_optional_gc_never_waits_for_a_live_publication_owner(tmp_path):
         try:
             assert ready.wait(2)
             started=time.monotonic()
-            result=collect(store,port)
+            if final:
+                from demiflow.execution.storage.gc import finish_run_gc
+                store.close()
+                result=finish_run_gc(run.journal,run.fence,bounds=port._bounds,deadline=started+2)
+            else:
+                result=collect(store,port)
             assert time.monotonic()-started<1
             assert result['removed']==0 and 'Publication ownership' in result['blocked']
             assert store.inspect(ref) and consumed(run)==ref.size_bytes
         finally:
             stop.set();thread.join(5)
+
+
+def test_final_gc_waits_for_original_result_reader_before_collecting(tmp_path,monkeypatch):
+    import threading,time
+    from contextlib import contextmanager,closing
+    from demiflow.execution.storage import gc as dataflow_gc
+    from demiflow.execution.storage.objects import readonly_run_store
+    with store_fixture(tmp_path) as (run,store,port):
+        ref=put(store,b'actual-result-reader')
+        store.close()
+        ready,busy=threading.Event(),threading.Event()
+        failures=[]
+        def observe():
+            reader=readonly_run_store(run.directory,store_id=store.store_id,bounds=port._bounds)
+            try:
+                with closing(reader.native_owner_lease(deadline=time.monotonic()+2)):
+                    ready.set()
+                    assert busy.wait(2)
+            except BaseException as exc:
+                failures.append(exc)
+            finally:
+                reader.close()
+        original=dataflow_gc.exclusive_access
+        @contextmanager
+        def acquire(*args,**kwargs):
+            try:
+                with original(*args,**kwargs) as lease:
+                    yield lease
+            except BlockingIOError:
+                busy.set()
+                raise
+        thread=threading.Thread(target=observe);thread.start()
+        try:
+            assert ready.wait(2)
+            with monkeypatch.context() as patch:
+                patch.setattr(dataflow_gc,'exclusive_access',acquire)
+                deadline=time.monotonic()+2
+                result=dataflow_gc.finish_run_gc(run.journal,run.fence,bounds=port._bounds,deadline=deadline)
+            assert busy.is_set() and not failures
+            assert time.monotonic()<deadline
+            assert result=={'removed':1,'bytes':ref.size_bytes,'blocked':None}
+            assert consumed(run)==0 and not store.inspect(ref)
+        finally:
+            busy.set();thread.join(3)
+        assert not thread.is_alive() and not failures
+
+
+def test_final_gc_reader_wait_expires_without_deletion_or_refund(tmp_path):
+    import time
+    from contextlib import closing
+    from demiflow.execution.storage import gc as dataflow_gc
+    from demiflow.execution.storage.objects import readonly_run_store
+    with store_fixture(tmp_path) as (run,store,port):
+        ref=put(store,b'reader-must-remain-protected')
+        store.close()
+        reader=readonly_run_store(run.directory,store_id=store.store_id,bounds=port._bounds)
+        try:
+            with closing(reader.native_owner_lease(deadline=time.monotonic()+2)):
+                started=time.monotonic();deadline=started+.1
+                result=dataflow_gc.finish_run_gc(run.journal,run.fence,bounds=port._bounds,deadline=deadline)
+                assert deadline<=time.monotonic()<started+1
+                assert result['removed']==result['bytes']==0
+                assert 'time budget exhausted' in result['blocked'] and not result.get('deferred')
+                assert consumed(run)==ref.size_bytes and store.inspect(ref)
+                assert not run.journal.pending_dataflow_gc()
+        finally:
+            reader.close()
+        assert collect(store,port)['bytes']==ref.size_bytes
+
+
+def test_final_gc_does_not_retry_blocking_error_after_mutation_started(tmp_path,monkeypatch):
+    import time
+    from demiflow.execution.storage import gc as dataflow_gc
+    with store_fixture(tmp_path) as (run,store,port):
+        ref=put(store,b'original-intent-must-be-reconciled')
+        store.close();faults=[]
+        def fault(point):
+            if point=='after_prepare':
+                faults.append(point)
+                raise BlockingIOError('injected actual mutation failure')
+        with monkeypatch.context() as patch:
+            patch.setattr(dataflow_gc,'_fault',fault)
+            result=dataflow_gc.finish_run_gc(run.journal,run.fence,bounds=port._bounds,
+                                            deadline=time.monotonic()+2)
+        assert faults==['after_prepare']
+        assert result=={'removed':0,'bytes':0,'blocked':'injected actual mutation failure'}
+        assert consumed(run)==ref.size_bytes and store.inspect(ref)
+        assert run.journal.pending_dataflow_gc()
+        # A later explicit reconciliation uses the persisted original intent.
+        recovered=dataflow_gc.recover_published_gc(run.journal,run.fence,deadline=time.monotonic()+2)
+        assert recovered['blocked'] is None and recovered['bytes']==ref.size_bytes
+        assert consumed(run)==0 and not store.inspect(ref)

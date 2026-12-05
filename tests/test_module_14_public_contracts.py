@@ -147,7 +147,7 @@ def test_run_gc_uses_only_public_owner_and_preserves_deadline(monkeypatch):
     b=bounds();gc.defer_run_gc(run,b);assert calls==[b]
     journal=object();fence=object();deadline=time.monotonic()+1
     def collect(j,f,**kw):
-        assert j is journal and f is fence and kw==dict(bounds=b,deadline=deadline)
+        assert j is journal and f is fence and kw==dict(bounds=b,deadline=deadline,wait_for_readers=True)
         return {'removed':0,'bytes':0,'blocked':'actual owner pending'}
     monkeypatch.setattr(gc,'_collect',collect)
     assert gc.finish_run_gc(journal,fence,bounds=b,deadline=deadline)['blocked']=='actual owner pending'

@@ -82,7 +82,7 @@ def original_whole():
     from demiflow.data.sources import RangeSource
     from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
     from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits
-    from demiflow.planning.dataflow_compile import lower_action
+    from test_module_04_contract_fixtures import lower_staged_action as lower_action
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     policy, bounds = resolve_runtime_policy({'worker_mode': 'thread', 'fusion': False,
         'max_active_workers': 4, 'max_replicas': 1}, {'memory_bytes': 128*MiB,
@@ -98,7 +98,7 @@ def original_whole():
     hosts = (HostDescriptor('host', 'local', 'test', ('local',),
         {'cpu': 64, 'memory_bytes': bounds.max_resident_bytes}, ('process',), source_domains=('local',)),)
     args = dict(hosts=hosts, source_domains={graph.sources[0]: 'local'}, bounds=bounds, policy=policy,
-        constants_ref=ArtifactRef('a'*64, 1, 'local', 'a', 'application/json'),
+        constants_ref=constants(graph),
         execution=ExecutionConfig(worker_mode='thread'))
     return graph, (snapshot,), splits, args
 
@@ -252,3 +252,5 @@ def test_v5_total_control_boundary_includes_original_retained_cost(owners):
     with pytest.raises(DataflowError, match='Original control reservation'):
         validate_whole_completion_bounds(graph, candidate(low - 1), execution=ExecutionConfig(worker_mode='thread'))
     assert original.bounds.max_control_bytes == 16*MiB
+
+from test_module_04_contract_fixtures import constants

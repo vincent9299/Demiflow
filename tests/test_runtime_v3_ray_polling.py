@@ -26,7 +26,7 @@ def endpoint(monkeypatch):
     def wait(refs, timeout):
         waits.append(timeout)
         return [r for r in refs if r.ready], [r for r in refs if not r.ready]
-    def get(ref):
+    def get(ref, timeout=None):
         assert ref.ready, 'driver blocked in get instead of checking readiness'
         if ref.error:
             raise ref.error
@@ -36,7 +36,12 @@ def endpoint(monkeypatch):
     monkeypatch.setattr(hosts, 'GetTimeoutError', TimeoutError, raising=False)
     ep = hosts.RayHostEndpoint.__new__(hosts.RayHostEndpoint)
     ep._pending_pull, ep._pull_limit, ep._pull_started = None, 0, 0.0
-    ep._pending_work_send = None
+    ep._pending_work_send = ep._pending_control_bytes = ep._pending_k3_command = None
+    ep._control_residency = ep._frame_admission = None
+    ep._cleanup_completed = ep._receive_buffers_retired = ep._stopping = False
+    ep._stop_pending = ep._transport_deadline = None
+    ep._capture_confirmations = {}
+    ep._checkpoint_captures = {}
     ep._transport_endpoint = None
     ep._events, ep._allocation_id = deque(), 'owned'
     ep._services = NS(bounds=NS(max_pending_events=4), policy=NS(control_timeout_ms=1000),
@@ -46,6 +51,10 @@ def endpoint(monkeypatch):
     ep._connector = NS(_actor=lambda allocation: actor)
     ep._k3_envelope = lambda kind, payload: {'kind':kind, 'payload':payload}
     ep._accept_final_observations = lambda result: None
+    # This unit carrier uses scalar tokens; authenticated WorkerEvent and
+    # checkpoint identity are exercised by the original endpoint contract tests.
+    ep._check_event_identity = lambda event: None
+    ep._consume_host_confirmation = lambda event: False
     ep._early_event = ep._events.append
     return NS(endpoint=ep, ref=ref, actor=actor, calls=calls, waits=waits,
               error=ActorError, get=get, wait=wait)
@@ -201,7 +210,7 @@ def test_transport_failure_preserves_original_unknown_outcome_without_retry(endp
         monkeypatch.setattr(hosts.ray,'get',lambda ref,timeout:endpoint.get(ref))
         with pytest.raises(DataflowError,match='UNKNOWN_EFFECT.*unresolved physical outcome'):
             ep._transport_rpc({'kind':'retire_transport_peer'},deadline=time.monotonic()+1)
-        assert len(calls)==1 and owner._frames and not owner._raw
+        assert len(calls)==1 and not owner._frames and not owner._raw
         owner.close()
         assert not any(budget.usage().values())
 

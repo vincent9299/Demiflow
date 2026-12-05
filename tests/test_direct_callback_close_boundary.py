@@ -24,7 +24,13 @@ def direct_runner():
         _graph=SimpleNamespace(edges=[SimpleNamespace(edge_id='edge', consumer='consumer', input_port='main')]),
         _mailbox=SimpleNamespace(cancel_pending=lambda:None),
         _frame_workspace=SimpleNamespace(business_scope=nullcontext))
-    runner.bounds=SimpleNamespace(timeout_ms=2000)
+    from test_runtime_v3_x import make_bounds
+    runner.bounds=make_bounds(timeout_ms=2000)
+    runner.services=SimpleNamespace(check_stop=lambda:None)
+    runner._enter_node=lambda occurrence:None
+    runner._leave_node=lambda previous:None
+    runner._calls=None
+    runner._dirty_metrics=set()
     runner._condition=Condition();runner._step_lock=Lock();runner._wake_generation=0
     runner._work_binding=binding;runner._direct_context=copy_context()
     runner._checkpoint_window=runner._storage_pause_id=runner._sealed_cut=None
@@ -35,11 +41,13 @@ def direct_runner():
     runner._fixed_key_exclusion=runner._join_probe=None
     runner._finite_input=runner._terminal_blocks=Resource();runner._finite={}
     runner._frame_call=lambda *args:None
-    def receive(payload,*,prefetched):
+    def receive(payload,*,prefetched,reservations,owner):
         entered.set()
         assert release.wait(3)
         finished.set()
-    runner._receive_delivery=receive
+        return 1
+        yield  # The original resumable delivery entry is an iterator.
+    runner._receive_delivery_owned=receive
     worker=Thread(target=runner.try_receive_direct,args=({'edge_id':'edge','work_id':'work','assignment_epoch':1},object()))
     worker.start()
     assert entered.wait(1)

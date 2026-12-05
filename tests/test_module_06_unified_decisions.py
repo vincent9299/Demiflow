@@ -269,6 +269,26 @@ def test_confirmed_results_keeps_budget_and_deadline_failures_then_retries(env):
     assert value['facts']['action_id'] == ACTION
 
 
+def test_confirmed_reader_separates_declared_heap_from_carrier_file_limit(env, monkeypatch):
+    from demiflow.execution.seal.read_budget import SealReadBudget
+    prepared_plan(env, historical=True)
+    validate = SealReadBudget.validate
+    def nested_workspace(budget, callback, *args, **kwargs):
+        if callback.__name__ == '_verify_node_program_manifest':
+            # A bounded nested validator can need more heap than the encoded
+            # file cap. The caller owns this temporary memory, not the file.
+            budget.check(5 * 1024**2)
+        return validate(budget, callback, *args, **kwargs)
+    monkeypatch.setattr(SealReadBudget, 'validate', nested_workspace)
+    original = sealed_read_bounds()
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        load_execution_plan(env.run_dir, ACTION, purpose='confirmed_results', bounds=original)
+    value = load_execution_plan(env.run_dir, ACTION, purpose='confirmed_results',
+        bounds=replace(original, max_resident_bytes=8 * 1024**2))
+    assert value['facts']['action_id'] == ACTION
+    assert sealed_read_bounds() == original
+
+
 def test_confirmed_results_rejects_corrupt_tail_then_retries_original_seal(env):
     _, physical, sealed = prepared_plan(env, historical=True)
     raw = b''.join(env.store.read(sealed.physical_ref, max_bytes=sealed.physical_ref.size_bytes))

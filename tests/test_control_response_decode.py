@@ -96,7 +96,8 @@ def test_real_native_unknown_reply_holds_read_copies_until_original_ack(tmp_path
     from functools import partial
     from types import SimpleNamespace
     from test_release_work_authority import _bound_worker
-    from test_native_request_budget import _command
+    from demiflow.execution.contracts.dataflow import NativeJournalCommand
+    from demiflow.execution.contracts.request_budget import budget_operation_id
     from test_driver_operator_bindings import optional_command
     from test_runtime_v3_journal_wakeup import wait_dispatched
     from demiflow.execution.contracts.dataflow_codec import _thaw_json
@@ -105,7 +106,7 @@ def test_real_native_unknown_reply_holds_read_copies_until_original_ack(tmp_path
     budget = ControlBudget(capacity_bytes=32 << 20, completion_bytes=13 << 20, optional_bytes=65536)
     def configure(authority):
         authority.bind_control_budget(budget)
-        node = SimpleNamespace(occurrence_id='occurrence', program_ref=SimpleNamespace(digest='a'*64),
+        node = SimpleNamespace(occurrence_id=identity('occurrence'), program_ref=SimpleNamespace(digest='a'*64),
             kernel=SimpleNamespace(kind='prompt', configuration={
                 'options': {'response_records': {'reuse': True}}, 'max_requests': 2,
                 'request_budgets': [{'route': None, 'group_max_requests': None, 'max_requests': 2,
@@ -125,13 +126,23 @@ def test_real_native_unknown_reply_holds_read_copies_until_original_ack(tmp_path
             authority.acknowledge_inline_reply(event)
             return reply
         transport.request = delivered
-        assert client.native_request(_command(authority, key=optional_command(authority).request_key)).value is True
+        occurrence = identity('occurrence')
+        request_key = optional_command(authority).request_key
+        action_id, reservation = authority._action.action_id, 'actual-call-1'
+        ceilings = authority._request_budget_declarations[occurrence][0].components
+        reserve = NativeJournalCommand(
+            budget_operation_id(action_id, occurrence, request_key, 'reserve', reservation),
+            'reserve', action_id, occurrence, request_key, None, None,
+            (reservation, {name: (1, value) for name, value in ceilings.items()}), {})
+        assert client.native_request(reserve).value is True
         response = {'status_code': 200, 'body': {'text': 'saved original'}}
         command = optional_command(authority)
+        command = replace(command, node_id=occurrence, options=_thaw_json(command.options))
         saved = replace(command, options={**_thaw_json(command.options), 'value_document': json.dumps(response)})
         assert client.native_request(saved).value is True
         before = budget.usage()['control']  # Cold bindings remain owned through physical close.
         command = optional_command(authority, read=True)
+        command = replace(command, node_id=occurrence, options=_thaw_json(command.options))
         lookup = client._event('native_request', command.operation_id,
             {field.name: _thaw_json(getattr(command, field.name)) for field in fields(command)})
         assert authority.submit(lookup)

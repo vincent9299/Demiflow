@@ -29,10 +29,53 @@ PRIVATE_IMPORT_BUDGET = {
     # ('workbench', 'resources') counts the reader's pidfd stop (_pidfd/_signal_fd) again, as on main (budget 8).
     ('execution', 'lance'): 4, ('workbench', 'resources'): 6,
     ('execution', 'planning'): 5, ('execution', 'root'): 4, ('root', 'operator_llm'): 3,
-    ('data', 'root'): 3, ('execution', 'operator_llm'): 3, ('execution', 'resources'): 3,
+    ('data', 'root'): 3, ('execution', 'operator_llm'): 3, ('execution', 'resources'): 0,
     ('data', 'execution'): 2, ('execution', 'services'): 2,
     ('planning', 'execution'): 2, ('operator_llm', 'root'): 1,
     ('execution', 'collect'): 1, ('embeddings', 'operator_llm'): 1,
+}
+
+# Exact internal edges of the 17-module ownership map (2026-12-05).
+# Physical package boundaries differ from module ownership. This closed set
+# grants no cross-module private API and must not accumulate stale entries.
+MODULE_INTERNAL_PRIVATE_IMPORTS = {
+    ('demiflow.collect.document_publication', 'demiflow.objects', '_local_object_reader'): '10',
+    ('demiflow.execution.contracts.buffer_layout', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.contracts.checkpoint_control', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.contracts.checkpoint_gap_control', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.contracts.chunk_bounds', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.contracts.chunk_control', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.contracts.completion_bounds', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.contracts.control_memory', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.contracts.dataflow_codec', 'demiflow.resources.contracts', '_measure_document'): '16',
+    ('demiflow.execution.contracts.dataflow_codec', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.contracts.dataflow_codec', 'demiflow.resources.contracts', '_validate_requests'): '16',
+    ('demiflow.execution.contracts.driver_operators', 'demiflow.resources.contracts', '_measure_document'): '16',
+    ('demiflow.execution.contracts.driver_operators', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.contracts.driver_operators', 'demiflow.resources.contracts', '_resource_value'): '16',
+    ('demiflow.execution.contracts.execution_shares', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.contracts.lease_control', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.contracts.memory_retirement', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.contracts.physical_composition', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.contracts.program_loading', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.contracts.recovery_member_origin', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.contracts.restore_index', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.contracts.whole_finite_input', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.contracts.worker_process', 'demiflow.resources.contracts', '_plain_mapping'): '16',
+    ('demiflow.execution.hosts.configuration', 'demiflow.resources.capacity', '_check_deadline'): '08',
+    ('demiflow.execution.hosts.configuration', 'demiflow.resources.process_observation', '_read'): '08',
+    ('demiflow.execution.hosts.execution_recovery', 'demiflow.resources.capacity', '_check_deadline'): '08',
+    ('demiflow.execution.hosts.execution_recovery', 'demiflow.resources.local', '_provider_uid'): '08',
+    ('demiflow.execution.hosts.execution_recovery', 'demiflow.resources.process_unit', '_live'): '08',
+    ('demiflow.execution.hosts.guarded_process', 'demiflow.resources.process_unit', '_save'): '08',
+    ('demiflow.execution.hosts.guarded_process', 'demiflow.resources.process_unit', '_signal_birth'): '08',
+    ('demiflow.execution.hosts.managed_devices', 'demiflow.resources.device_pool', '_validate_inventory'): '08',
+    ('demiflow.execution.hosts.native_deployment', 'demiflow.resources.capacity', '_check_deadline'): '08',
+    ('demiflow.execution.hosts.ray_devices', 'demiflow.resources.device_pool', '_validate_inventory'): '08',
+    ('demiflow.execution.hosts.ray_unit', 'demiflow.resources.process_unit', '_save'): '08',
+    ('demiflow.execution.hosts.remote_resources', 'demiflow.resources.local', '_provider_uid'): '08',
+    ('demiflow.execution.hosts.remote_resources', 'demiflow.resources.process_unit', '_live'): '08',
+    ('demiflow.execution.outputs.lance_sink', 'demiflow.lance.model', '_json_hash'): '12',
 }
 
 # P1 moved the sole executor context into a pure SDK contract. These exact
@@ -71,6 +114,19 @@ PRE_V3_MODULES = {
 # orchestration are one module by intent, so this dependency is allowed; what
 # must not happen is the compiler learning about yet another runtime module.
 PLANNING_MAY_IMPORT = {
+    'demiflow.execution.contracts.buffer_layout',  # 16 closed byte-layout proof
+    'demiflow.execution.contracts.control_layout',  # 16 immutable control composition
+    'demiflow.execution.contracts.physical_composition',  # 16 sealed allocation composition
+    'demiflow.execution.hosts.configuration',  # 08 pure control-carrier requirements
+    'demiflow.execution.kernels.operator',  # 09 original finite-spool window proof
+    'demiflow.execution.operator_bindings.passive_facts',  # 06 passive identity projections
+    'demiflow.execution.outputs.sinks',  # 12 passive target capability declaration
+    'demiflow.execution.pipeline.execution_config',  # 01 immutable execution declaration
+    'demiflow.execution.scheduler.driver_control',  # 07 pure original control-layout arithmetic
+    'demiflow.execution.scheduler.residency',  # 07 pure finite phase/order computation
+    'demiflow.execution.sources.declarations',  # 11 passive original source semantics
+    'demiflow.execution.sources.native_output',  # 11 pure native-output capability
+    'demiflow.execution.worker.checkpoint_budget',  # 09 measured immutable worker-envelope query
     'demiflow.execution.contracts.dataflow',
     'demiflow.execution.contracts.dataflow_codec',
     'demiflow.execution.contracts.dataflow_errors',
@@ -180,8 +236,10 @@ def test_cross_package_private_imports_do_not_grow():
     for importer, imported, name in IMPORTS:
         source, target = _package(importer), _package(imported)
         if (source != target and name.startswith('_') and not name.startswith('__')
-                and (importer, imported, name) not in P1_ASSEMBLY_IMPORTS):
+                and (importer, imported, name) not in P1_ASSEMBLY_IMPORTS
+                and (importer, imported, name) not in MODULE_INTERNAL_PRIVATE_IMPORTS):
             found[(source, target)].add((importer, imported, name))
+    assert set(MODULE_INTERNAL_PRIVATE_IMPORTS) <= set(IMPORTS), 'Remove retired internal edges'
     over = {pair: items for pair, items in found.items()
             if len(items) > PRIVATE_IMPORT_BUDGET.get(pair, 0)}
     assert not over, 'Private names of another package imported beyond budget:' + ''.join(
@@ -237,7 +295,8 @@ def test_budgets_are_not_stale_by_more_than_they_help():
     for importer, imported, name in IMPORTS:
         source, target = _package(importer), _package(imported)
         if (source != target and name.startswith('_') and not name.startswith('__')
-                and (importer, imported, name) not in P1_ASSEMBLY_IMPORTS):
+                and (importer, imported, name) not in P1_ASSEMBLY_IMPORTS
+                and (importer, imported, name) not in MODULE_INTERNAL_PRIVATE_IMPORTS):
             found[(source, target)] += 1
     slack = {pair: (budget, found[pair]) for pair, budget in PRIVATE_IMPORT_BUDGET.items()
              if budget - found[pair] > 3}

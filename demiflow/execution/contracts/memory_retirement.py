@@ -12,6 +12,21 @@ _CUSTODY = {'work_id','domain_id','chunk','source','sink_id','total_rows','consu
             'read_rows','end_of_output','complete','manifest','held','prepared'}
 
 
+def retirement_window(*, bounds, policies):
+    """Byte-bounded custody inside the original control/state ceilings.
+
+    Retirement releases execution W without claiming an ACK. The next cut
+    must still hold and validate that exact custody. Bound both its count and
+    its complete resident bytes before transfer; a full window requests the
+    existing cut and leaves the next original work held. The byte allowance
+    reserves room for eight construction/validation copies, beside the cut's
+    ordinary format proof. It creates no account or grant.
+    """
+    count = bounds.max_pending_events if any(
+        cp.handoff_mode == 'memory_incremental' for cp in policies.values()) else 0
+    return count, min(bounds.max_control_bytes, bounds.max_state_bytes) // 32
+
+
 @dataclass(frozen=True)
 class MemoryRetirementFact:
     """03 retains the original source and 12 custody while only execution W exits.

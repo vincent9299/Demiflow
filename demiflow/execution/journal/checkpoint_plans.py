@@ -21,10 +21,12 @@ def migrate(db):
                'WHERE checkpoint_plan_key IS NOT NULL')
 
 
-def _sealed(journal, action_id, physical_digest):
+def _sealed(journal, action_id, physical_digest, *, admitted=False):
     from demiflow.execution.seal.sealed_plans import load_execution_plan
     limits = journal.recovery_identity()['limits']
-    sealed = load_execution_plan(journal.directory, action_id, _max_carrier_bytes=limits['max_control_bytes'])
+    sealed = load_execution_plan(journal.directory, action_id,
+        _max_carrier_bytes=limits['max_control_bytes'],
+        purpose='confirmed_results' if admitted else 'execute')
     physical = sealed.get('physical')
     if (physical is None or physical.schema not in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8', 'demiflow.physical_dataflow.v9')
             or physical.plan_id != physical_digest or physical.checkpoint_storage_bytes is None):
@@ -85,7 +87,7 @@ def reserve(journal, fence, action_id, *, physical_digest):
 
 def capacity(journal, action_id, *, physical_digest):
     """Read available original plan bytes, without counting retained objects."""
-    key, raw, facts, _ = _sealed(journal, action_id, physical_digest)
+    key, raw, facts, _ = _sealed(journal, action_id, physical_digest, admitted=True)
     with journal._connection() as db:
         _check(db, action_id, facts)
         row = db.execute('SELECT document FROM runtime_sources WHERE action_id=?', (key,)).fetchone()
@@ -96,7 +98,10 @@ def capacity(journal, action_id, *, physical_digest):
 
 def ensure(journal, fence, action_id, *, physical_digest):
     """Refill only from currently free bytes; failure leaves all charges intact."""
-    key, raw, facts, bounds = _sealed(journal, action_id, physical_digest)
+    # The original reservation is checked in the same refill transaction.
+    # Authenticate its sealed bytes; do not rerun placement/capture admission
+    # while the already admitted workers need their control replies.
+    key, raw, facts, bounds = _sealed(journal, action_id, physical_digest, admitted=True)
     required = json.loads(raw)['reserved_bytes']
     try:
         with journal.execution_guard(fence) as db:
@@ -132,7 +137,8 @@ def cut_plan(journal, value, *, bounds=None):
         return None
     from demiflow.execution.seal.sealed_plans import load_execution_plan
     sealed = load_execution_plan(journal.directory, value['action_id'],
-        _max_carrier_bytes=journal.recovery_identity()['limits']['max_control_bytes'])
+        _max_carrier_bytes=journal.recovery_identity()['limits']['max_control_bytes'],
+        purpose='confirmed_results')
     physical = sealed.get('physical')
     if physical is None:
         if value['reserved_bytes'] is None:

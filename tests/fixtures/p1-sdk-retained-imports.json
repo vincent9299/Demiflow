@@ -19,18 +19,48 @@
       "Dataset.map_async",
       "demiflow.execution.compiler_support.capabilities",
       "require_action"
+    ],
+    [
+      "Dataset.write",
+      "demiflow.execution.outputs.sinks",
+      "check_write_declaration"
     ]
   ],
   "demiflow/data/result_cache.py": [
+    [
+      "",
+      "demiflow.execution.compiler_support.operator_policy",
+      "callback_state_owner"
+    ],
+    [
+      "",
+      "demiflow.execution.compiler_support.operator_policy",
+      "callback_state_policy"
+    ],
     [
       "CacheCall._check_generation",
       "demiflow.execution.contracts.dataflow_errors",
       "DataflowError"
     ],
     [
+      "CacheCall._hook",
+      "demiflow.execution.compiler_support.operator_policy",
+      "operator_lifecycle_facts"
+    ],
+    [
       "CacheCall._requires_state_replay",
       "demiflow.execution.contracts.dataflow_errors",
       "DataflowError"
+    ],
+    [
+      "CacheCall.aclose",
+      "demiflow.execution.compiler_support.operator_policy",
+      "operator_lifecycle_facts"
+    ],
+    [
+      "CacheCall.astart",
+      "demiflow.execution.compiler_support.operator_policy",
+      "operator_lifecycle_facts"
     ],
     [
       "CacheCall.cached",
@@ -58,6 +88,71 @@
       "DataflowError"
     ],
     [
+      "CachedFixedBatch._admit",
+      "demiflow.execution.contracts.record_codec",
+      "admit_workspace"
+    ],
+    [
+      "CachedFixedBatch._call_fixed",
+      "demiflow.execution.contracts.record_codec",
+      "json_copy_workspace"
+    ],
+    [
+      "CachedFixedBatch._holding",
+      "demiflow.execution.contracts.record_codec",
+      "payload_memory_shape"
+    ],
+    [
+      "CachedFixedBatch._pack_value",
+      "demiflow.execution.contracts.record_codec",
+      "dumps_row"
+    ],
+    [
+      "CachedFixedBatch._pack_value",
+      "demiflow.execution.contracts.record_codec",
+      "json_copy_workspace"
+    ],
+    [
+      "CachedFixedBatch._pack_value",
+      "demiflow.execution.contracts.record_codec",
+      "payload_memory_shape"
+    ],
+    [
+      "CachedFixedBatch._unpack",
+      "demiflow.execution.contracts.record_codec",
+      "json_copy_workspace"
+    ],
+    [
+      "CachedFixedBatch._unpack_value",
+      "demiflow.execution.contracts.record_codec",
+      "frozen_payload_memory_bound"
+    ],
+    [
+      "CachedFixedBatch._unpack_value",
+      "demiflow.execution.contracts.record_codec",
+      "json_copy_workspace"
+    ],
+    [
+      "CachedFixedBatch._unpack_value",
+      "demiflow.execution.contracts.record_codec",
+      "loads_row"
+    ],
+    [
+      "CachedFixedBatch.cached",
+      "demiflow.execution.contracts.dataflow_errors",
+      "DataflowError"
+    ],
+    [
+      "CachedFixedBatch.prepare",
+      "demiflow.execution.contracts.dataflow_errors",
+      "DataflowError"
+    ],
+    [
+      "CachedFixedBatch.save",
+      "demiflow.execution.contracts.dataflow_errors",
+      "DataflowError"
+    ],
+    [
       "cache_state_restriction",
       "demiflow.execution.compiler_support.operator_policy",
       "_resident_slots"
@@ -66,16 +161,6 @@
       "cache_state_restriction",
       "demiflow.execution.contracts.recovery_contract",
       "RecoveryContractError"
-    ],
-    [
-      "",
-      "demiflow.execution.compiler_support.operator_policy",
-      "callback_state_owner"
-    ],
-    [
-      "",
-      "demiflow.execution.compiler_support.operator_policy",
-      "callback_state_policy"
     ]
   ]
 }

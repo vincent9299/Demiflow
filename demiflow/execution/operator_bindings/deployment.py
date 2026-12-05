@@ -98,3 +98,28 @@ def declaration_distributions(spec, *, depth=0) -> tuple[str, ...]:
     if owner is ParseWikitext or type(owner) is ParseWikitext:
         return ('mwparserfromhell',)
     return ()
+
+
+def prepare_program_declarations(kernel) -> None:
+    """Initialize fixed platform declarations for an authenticated KernelSpec.
+
+    Recipe bytes never choose an import. The sealed engine kind selects this
+    closed catalog before passive reconstruction; no user factory, constructor,
+    service or resource admission runs here. Optional search dependencies are
+    loaded only for that actual kernel, including during original replay.
+    """
+    from demiflow.execution.contracts.dataflow import KernelSpec
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    if type(kernel) is not KernelSpec:
+        raise DataflowError('INVALID_CONTRACT', 'Program declarations require a sealed KernelSpec')
+    if kernel.kind in {'MapOp', 'BoundMapOp', 'FlatMapOp', 'FilterOp', 'DeduplicateOp', 'MapBatchesOp'}:
+        from demiflow.collect import fetch_declaration, reading, documents
+        from demiflow import objects
+        from demiflow.operators import admission, lookup
+        from demiflow.operator_llm import parser, tokens
+    if kernel.kind == 'embedding':
+        from demiflow.embeddings import model
+    if kernel.kind == 'SearchWebOp':
+        from . import dataflow_search
+        from demiflow.collect import operators, session, web, search_routes, search_sessions, proxy_policy
+        from demiflow.collect.native_search import config

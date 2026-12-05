@@ -125,8 +125,10 @@ def test_queue_only_recovery_semantics_are_rejected_and_generic_semantics_surviv
 def test_transport_credit_and_ordinary_authority_are_not_business_queue_protocols():
     credit = d.CreditLease(SHA, 'channel', 'reader', 2, 512)
     assert round_trip(credit) == credit
-    for kind in ('reserve', 'read_configuration', 'native_request', 'progress'):
-        event = d.WorkerEvent(**event_fields(kind))
+    for kind in ('reserve', 'read_action', 'native_request', 'progress'):
+        fields = event_fields(kind)
+        fields.update(schema="demiflow.dataflow_event.v4", work_id=SHA, assignment_epoch=1, payload={"operation_id": SHA})
+        event = d.WorkerEvent(**fields)
         assert round_trip(event) == event
     scope = d.resource_budget_scope('action', 'node', SHA, SHA)
     command = d.NativeJournalCommand(

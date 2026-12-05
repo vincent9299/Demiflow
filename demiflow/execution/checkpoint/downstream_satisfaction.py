@@ -195,7 +195,14 @@ def image_material(coordinator, image, *, require_roots):
                 member = contributions.get(work_id)
                 return (None if member is None else coordinator._read_boundary_completion(member,
                     bounds=remaining(coordinator, image, contributions, roots, graph, value, fact, retained)))
-            validate(coordinator, value, fact, graph, cut=image.cut, completion_for=original)
+            current = contribution.cut_id == image.cut.cut_id
+            if not current and image.completed_work.get(contribution.work_id) != contribution.completion_ref:
+                _fail('inherited demand lost its exact completed-work root')
+            # A retained completion keeps the authorization of its own birth.
+            # A later attempt may run the same logical consumer at a new epoch;
+            # that does not rewrite this already confirmed immutable evidence.
+            validate(coordinator, value, fact, graph,
+                cut=image.cut if current else None, completion_for=original if current else None)
             roots.update(work_satisfaction_roots(fact,
                 bounds=remaining(coordinator, image, contributions, roots, graph, value, fact)))
         # Do not accumulate unrelated completed records in the control window.

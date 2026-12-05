@@ -148,14 +148,14 @@ def scenario(*,hops=1,branches=1,chunk=False):
     return ex,works,ends,frontiers,nodes,held
 
 
-def report(case,n):
+def report(case,n,*,epoch=3):
     from demiflow.execution.contracts.work_satisfaction import make_work_satisfaction_report
     ex,works,ends,frontiers,nodes,_=case;w=works[n];end=ends[n]
     payload=make_work_satisfaction_report(dict(schema='demiflow.work_satisfaction_report.v2',action_id='action',
-        plan_id=ex._physical.plan_id,plan_revision=1,work_id=w.work_id,assignment_epoch=3,kind='local_limit',
+        plan_id=ex._physical.plan_id,plan_revision=1,work_id=w.work_id,assignment_epoch=epoch,kind='local_limit',
         occurrence_id=nodes[n].occurrence_id,limit=1,accepted_rows=1,
         satisfied_ports=[dict(occurrence_id=nodes[n].occurrence_id,input_port='main')],boundary_frontier=frontiers[n]),bounds=ex._bounds)
-    event=NS(run_id='run',allocation_id=end.worker_identity[0],boot_id=end.worker_identity[1],work_id=w.work_id,assignment_epoch=3,payload=payload)
+    event=NS(run_id='run',allocation_id=end.worker_identity[0],boot_id=end.worker_identity[1],work_id=w.work_id,assignment_epoch=epoch,payload=payload)
     return driver.accept_limit(ex,event,end,w)
 
 
@@ -337,10 +337,9 @@ def test_v5_control_retained_proof_consumes_owner_grammar_and_counts_r4(monkeypa
     if unknown:assert ordinary is None and r4 is None
     else:
         assert 0 < ordinary < 2**63
-        # This legacy map fixture has no complete whole-window proof. Even
-        # a finite downstream format double cannot turn unknown members into
-        # permission; the real default Limit flow is covered below.
-        assert r4 is None
+        # Current exact natural-frontier grammar covers this Limit layout.
+        # The unknown owner case above must still refuse both projections.
+        assert ordinary <= r4 < 2**63
 
 
 def test_unstarted_local_limit_cannot_mint_a_demand_origin(codecs):
@@ -397,6 +396,13 @@ def test_actual_11_typed_demand_and_same_cut_cold_projection(codecs,tmp_path):
         downstream.restore_demands(ex)
         assert downstream.typed_evidence(ex,ex._exchange.output_demand_evidence(specs[0],'source'))==proof
         ex._demand_frontier_requests.clear();ex._work_satisfactions.clear()
+        # The resumed Limit needs current assignment authority, while the
+        # original proof which stopped its producer must remain byte-for-byte.
+        ex._started_works={works['limit0'].work_id}
+        ex._phase_work_assignments[works['limit0'].work_id]=(*ends['limit0'].worker_identity,4)
+        fresh=report(case,'limit0',epoch=4)
+        assert fresh['assignment_epoch']==4
+        assert downstream.typed_evidence(ex,ex._exchange.output_demand_evidence(specs[0],'source'))==proof
         ex._started_works={works['source'].work_id}
         driver.advance_terminal_frontiers(ex)
         assert downstream.typed_evidence(ex,reply(case,'source'))['origins']==proof['origins']

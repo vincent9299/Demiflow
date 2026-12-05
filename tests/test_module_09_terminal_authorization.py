@@ -270,3 +270,40 @@ def test_v2_limit_receipt_requires_original_actual_output_count():
     with pytest.raises(DataflowError,match='actual original accepted rows'):
         executor.receive(command)
     assert executor._frame_workspace.query()==before and not hasattr(runner,'_terminal_stop')
+
+
+
+def test_authorized_input_drain_waits_for_original_business_close():
+    from collections import deque
+    executor, runner, authorization, _ = scoped_original(local=True)
+    spec, = executor._input_specs
+    executor._node_specs = {n.occurrence_id: n for n in executor._graph.nodes}
+    runner._exchange = {spec.edge_id: spec}
+    runner.partition = runner._work_binding[0].partition_id
+    runner._closed_inputs.clear()
+    runner._drained_inputs = set()
+    runner._queue = deque()
+    runner._queue_metadata_bytes = 0
+    work, epoch = runner._work_binding
+    drain = dict(kind='input_drained', edge_id=spec.edge_id, producer_partition='upstream',
+                 work_id=work.work_id, assignment_epoch=epoch)
+    with pytest.raises(DataflowError, match='original input stop'):
+        runner.receive(drain)
+    assert not runner._queue and runner._queue_metadata_bytes == 0
+    executor.receive(authorization)  # Original identity, work, epoch and Limit count checked.
+    assert not runner._closed_inputs
+    runner.receive(drain)
+    assert list(runner._queue) == [drain] and runner._queue_metadata_bytes > 0
+    assert runner._next_input_command() is None
+    with pytest.raises(DataflowError, match='original closed input'):
+        runner._input_drained(spec.edge_id, 'upstream')
+    assert not runner._drained_inputs
+    # This is the business owner's existing close marker; reception cannot set it.
+    runner._closed_inputs.add(spec.edge_id)
+    assert runner._next_input_command() is drain
+    with runner._condition:
+        runner._remove_queued(drain)
+    runner._input_drained(spec.edge_id, 'upstream')
+    assert runner._drained_inputs == {(spec.edge_id, 'upstream')}
+    assert not runner._queue and runner._queue_metadata_bytes == 0
+    release_terminal_stop(runner)

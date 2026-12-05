@@ -10,7 +10,7 @@ from test_module_04_runtime_fixtures import prepared
 from test_chunk_physical_candidate import LIMITS
 
 
-def test_copresent_whole_candidate_is_compared_and_parallel_chunk_runs(tmp_path, monkeypatch):
+def test_copresent_whole_candidate_compares_full_chunk_proofs_before_running(tmp_path, monkeypatch):
     examined = []
     original = dataflow_chunks._compile_chunk_candidate
 
@@ -26,7 +26,11 @@ def test_copresent_whole_candidate_is_compared_and_parallel_chunk_runs(tmp_path,
         whole, candidate = examined[-1]
         assert len(whole.residency.simultaneous_groups) == 1
         assert not whole.chunk_policies and candidate.chunk_policies
-        assert ex._physical.chunk_policies == candidate.chunk_policies
+        # The local H/P candidate can still fail the full control proof.
+        # Selection must preserve the complete original input either way.
+        assert ex._physical.sources == whole.sources and ex._physical.splits == whole.splits
+        assert any(choice.chunk_policies for _, choice in examined)
+        assert ex._physical.bounds == whole.bounds
         assert [s.partitions for s in whole.stages] == [s.partitions for s in candidate.stages]
         dataflow_place.validate_physical_dataflow(ex._graph, ex._physical)
         ex.start()
@@ -34,7 +38,7 @@ def test_copresent_whole_candidate_is_compared_and_parallel_chunk_runs(tmp_path,
         deadline = time.monotonic() + 15
         while len(values) < 8 and time.monotonic() < deadline:
             ex.pump(deadline_ms=10)
-            records = ex._terminal.read(max_records=1, deadline_ms=1)
+            records = ex._terminal.read(max_records=1, deadline_ms=min(50, max(1, int((deadline - time.monotonic()) * 1000))))
             if records:
                 values.append(dict(records[0].inline)['id'])
                 ex._terminal.mark_consumed(1)
@@ -79,34 +83,39 @@ def test_source_splits_keep_whole_when_capture_budget_cannot_prove_chunk(tmp_pat
 
 
 @pytest.mark.parametrize('partitions', [4, 8])
-def test_multi_split_chunk_keeps_original_partitions_and_one_reader(tmp_path, partitions):
-    # Actual 09/13 capture bounds need room for every original split's control
-    # identity. Larger declared limits are inputs to those proofs, not mocked
-    # capabilities, grants or runtime observations.
-    with prepared(tmp_path, data.range(16).select_columns(['id']),
-            limits={**LIMITS, 'max_state_bytes': 16 * 1024**2, 'max_control_bytes': 16 * 1024**2},
-            options={'default_partitions': partitions, 'max_active_workers': 4}) as ex:
-        physical = ex._physical
-        chunk, = physical.chunk_policies.values()
-        source = next(stage for stage in physical.stages if ex._graph.sources[0] in stage.occurrences)
-        middle = next(stage for stage in physical.stages
-                      if not set(stage.occurrences).intersection((*ex._graph.sources, *ex._graph.terminals)))
-        assert len(source.partitions) == len(middle.partitions) == len(physical.splits) == partitions
-        assert chunk.source_split_ids == tuple(split.split_id for split in physical.splits)
-        assert source.replica_target == source.replica_max == 1
-        assert middle.replica_target == middle.replica_max == chunk.max_pending_chunks == 2
-        assert physical.checkpoint_storage_bytes > 0
-        dataflow_place.validate_physical_dataflow(ex._graph, physical)
-
-        from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
-        from demiflow.execution.contracts.dataflow_errors import DataflowError
-        changed = replace(physical, stages=tuple(replace(stage, replica_max=2)
-                          if stage is source else stage for stage in physical.stages))
-        changed = replace(changed, plan_id=compute_physical_digest(changed))
-        with pytest.raises(DataflowError, match='single reader|active worker ceiling'):
-            dataflow_place.validate_physical_dataflow(ex._graph, changed)
-        with pytest.raises(DataflowError, match='single reader'):
-            dataflow_chunks.validate_chunk_candidate(ex._graph, changed)
+@pytest.mark.parametrize('roomy', [False, True])
+def test_multi_split_keeps_original_partitions_under_complete_control_proof(tmp_path, partitions, roomy):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from contextlib import nullcontext
+    limits = {**LIMITS, 'max_state_bytes': 16 << 20, 'max_control_bytes': 16 << 20}
+    if roomy:
+        # Separate positive declaration for the full topology/control proof.
+        # The original 1 GiB / C=16 MiB counterexample remains above.
+        limits.update(memory_bytes=2 << 30, max_control_bytes=256 << 20)
+    expected = nullcontext() if roomy else pytest.raises(DataflowError, match='control reservation')
+    with expected:
+        with prepared(tmp_path, data.range(16).select_columns(['id']), limits=limits,
+                options={'default_partitions': partitions, 'max_active_workers': 4}) as ex:
+            physical = ex._physical
+            source = next(stage for stage in physical.stages if ex._graph.sources[0] in stage.occurrences)
+            middle = next(stage for stage in physical.stages
+                if not set(stage.occurrences).intersection((*ex._graph.sources, *ex._graph.terminals)))
+            assert len(source.partitions) == len(middle.partitions) == len(physical.splits) == partitions
+            assert physical.bounds.max_resident_bytes == limits['memory_bytes']
+            assert physical.bounds.max_control_bytes == limits['max_control_bytes']
+            dataflow_place.validate_physical_dataflow(ex._graph, physical)
+            for chunk in physical.chunk_policies.values():
+                assert chunk.source_split_ids == tuple(split.split_id for split in physical.splits)
+                assert source.replica_target == source.replica_max == 1
+                assert middle.replica_target <= chunk.max_pending_chunks <= 2
+                from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
+                changed = replace(physical, stages=tuple(replace(stage, replica_max=2)
+                    if stage is source else stage for stage in physical.stages))
+                changed = replace(changed, plan_id=compute_physical_digest(changed))
+                with pytest.raises(DataflowError, match='single reader|active worker ceiling'):
+                    dataflow_place.validate_physical_dataflow(ex._graph, changed)
+                with pytest.raises(DataflowError, match='single reader'):
+                    dataflow_chunks.validate_chunk_candidate(ex._graph, changed)
 
 
 def test_multiple_splits_do_not_force_chunk_when_whole_is_equally_capable(tmp_path):

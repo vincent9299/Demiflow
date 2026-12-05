@@ -152,8 +152,9 @@ def declared_output_growth(operation, *, row_bytes):
     from demiflow.kv import Lookup
     if type(actor) in (LanceLookup, Lookup):
         return TYPED_ROW_EXPANSION * actor.max_bytes + OUTPUT_FIELD_BYTES
-    from demiflow.collect.operators import SearchWeb
-    if type(actor) is SearchWeb:
+    from sys import modules
+    search = modules.get('demiflow.collect.operators')
+    if search is not None and type(actor) is search.SearchWeb:
         # The bound worker adapter validates the complete ordinary output row
         # with document(row, response_bytes(...)) before it leaves the kernel.
         from demiflow.collect.search_contract import response_bytes
@@ -207,8 +208,9 @@ def collect_fixed_residency(operation, *, concurrency):
     actor = target.__self__ if type(target) is types.MethodType else target
     if actor is None or type(actor) in (types.FunctionType, types.BuiltinFunctionType):
         return 0
-    from demiflow.collect.operators import SearchWeb
-    if type(actor) is SearchWeb:
+    from sys import modules
+    search = modules.get('demiflow.collect.operators')
+    if search is not None and type(actor) is search.SearchWeb:
         from demiflow.collect.search_contract import search_facts
         return search_facts(actor, concurrency=concurrency)['reserved_bytes']
     from demiflow.operators.lookup import LanceLookup

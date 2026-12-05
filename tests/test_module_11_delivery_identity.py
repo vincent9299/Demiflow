@@ -699,3 +699,43 @@ def test_control_facts_share_one_metadata_limit_and_never_install_a_partial_proo
             work_id=work, assignment_epoch=epoch)
     assert exchange.parked_snapshot() == before
     assert not exchange._finished_input_ports and payload['delivery_id'] in exchange._inflight
+
+
+def test_capture_projects_saved_facts_without_promoting_later_live_ack_or_eoi(original, monkeypatch):
+    from demiflow.execution.checkpoint import residency
+    exchange, spec, store, producer, consumer = original
+    payload = payload_for(store, spec)
+    route(original, payload, parking=True)
+    ack(original, payload['delivery_id'])
+    eoi = dict(scope='edge', edge_id=spec.edge_id, producer_partition='p', target_partition='c',
+        route_epoch=spec.route_epoch, last_route_sequence=0)
+    tuple(exchange.relay_edge_eoi(eoi, spec, {'c': consumer}, parking=True))
+    cut = identity('captured-before-live-ack')
+    producer_state = dict(durable_deliveries={payload['delivery_id']: payload})
+    consumer_state = dict(consumed_deliveries={})
+    for endpoint, partition, state in ((producer, 'p', producer_state), (consumer, 'c', consumer_state)):
+        work, epoch = endpoint.logical_worker_identity[1]
+        exchange.prove_frontier(cut, partition, state, work_id=work, assignment_epoch=epoch)
+    assert exchange._parked[payload['delivery_id']]['consumed']
+    assert (spec.edge_id, 'p') in exchange.edge_eoi
+    members = tuple(SimpleNamespace(participant_id=compute_participant_id('stage-'+part, part),
+                                   cut_id=cut) for part in ('p', 'c'))
+    states = {'p': producer_state, 'c': consumer_state}
+    monkeypatch.setattr(residency, 'frontier', lambda contribution, partition, *a, **kw: states[partition])
+    live = dict(deliveries=exchange.parked_snapshot(), edge_eoi=exchange.edge_eoi,
+                satisfied_inputs=exchange.satisfied_inputs)
+    captured = residency.captured_residency_inputs(live, members,
+        physical=exchange._physical, store=store, prior=None)
+    entry = captured['deliveries'][payload['delivery_id']]
+    assert entry['producer_cut'] == cut and not entry['consumed'] and entry['consumer_cut'] is None
+    assert not captured['edge_eoi']
+    assert exchange._parked[payload['delivery_id']]['consumed']  # Live state continues unchanged.
+    states['c']['consumed_deliveries'] = {payload['delivery_id']: spec.channel_id}
+    states['p']['emitted_eoi'] = [spec.edge_id]
+    next_cut = residency.captured_residency_inputs(live, members,
+        physical=exchange._physical, store=store, prior=None)
+    assert next_cut['deliveries'][payload['delivery_id']]['consumer_cut'] == cut
+    assert next_cut['edge_eoi'] == {(spec.edge_id, 'p')}
+    states['p']['durable_deliveries'][payload['delivery_id']] = dict(payload, route_epoch=999)
+    with pytest.raises(DataflowError, match='producer material'):
+        residency.captured_residency_inputs(live, members, physical=exchange._physical, store=store, prior=None)

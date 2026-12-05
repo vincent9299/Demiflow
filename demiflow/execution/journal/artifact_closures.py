@@ -39,33 +39,33 @@ def migrate(db):
 
 
 def complete(db, operation_id):
-    """Check the descriptor, not the number of physically copied historical leaves."""
-    if 'closure_schema' not in {r[1] for r in db.execute('PRAGMA table_info(runtime_artifact_closures)')}:
-        row = db.execute('SELECT member_count FROM runtime_artifact_closures WHERE operation_id=?', (operation_id,)).fetchone()
-        return row is not None and db.execute('SELECT count(*) FROM runtime_artifact_closure_members '
-            'WHERE operation_id=?', (operation_id,)).fetchone() == row
-    row = db.execute('SELECT closure_schema,closure_state,expanded_count,dependency_count,member_count '
-        'FROM runtime_artifact_closures WHERE operation_id=?', (operation_id,)).fetchone()
+    """Check one coherent descriptor and its original bounded membership."""
+    columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_artifact_closures)')}
+    if 'closure_schema' not in columns:
+        row = db.execute('SELECT member_count,(SELECT count(*) FROM runtime_artifact_closure_members '
+            'WHERE operation_id=c.operation_id) FROM runtime_artifact_closures c WHERE operation_id=?',
+            (operation_id,)).fetchone()
+        return row is not None and row[0] == row[1]
+    external = ("COALESCE(c.external_count,0), CASE WHEN c.external_dependencies IS NULL THEN 0 "
+        "WHEN json_valid(c.external_dependencies) AND json_type(c.external_dependencies)='array' "
+        "THEN json_array_length(c.external_dependencies) END" if 'external_count' in columns else '0,0')
+    # Read all counts in one SQLite snapshot. Repeated proofs of immutable
+    # roots must still check current custody, without a separate round trip
+    # for each field or a cache that could outlive the transaction.
+    row = db.execute('SELECT c.closure_schema,c.closure_state,c.expanded_count,c.dependency_count,c.member_count,'
+        '(SELECT count(*) FROM runtime_artifact_closure_members m WHERE m.operation_id=c.operation_id),'
+        + external + ',(SELECT count(*) FROM runtime_artifact_closure_dependencies d WHERE d.operation_id=c.operation_id),'
+        '(SELECT count(*) FROM runtime_artifact_closure_dependencies d LEFT JOIN runtime_artifact_closures child '
+        'ON child.operation_id=d.dependency_id WHERE d.operation_id=c.operation_id '
+        "AND CASE WHEN child.closure_schema=? AND child.closure_state='live' "
+        'AND child.closure_revision=d.dependency_revision THEN 0 ELSE 1 END=1) '
+        'FROM runtime_artifact_closures c WHERE c.operation_id=?', (SCHEMA, operation_id)).fetchone()
     if row is None:
         return False
-    count = db.execute('SELECT count(*) FROM runtime_artifact_closure_members WHERE operation_id=?',
-                       (operation_id,)).fetchone()[0]
     if row[0] is None:
-        return count == row[4]
-    if row[0] != SCHEMA or row[1] != 'live' or count != row[2]:
-        return False
-    if 'external_count' in {r[1] for r in db.execute('PRAGMA table_info(runtime_artifact_closures)')}:
-        external = db.execute('SELECT COALESCE(external_count,0), CASE WHEN external_dependencies IS NULL THEN 0 '
-            "WHEN json_valid(external_dependencies) AND json_type(external_dependencies)='array' "
-            'THEN json_array_length(external_dependencies) END FROM runtime_artifact_closures WHERE operation_id=?',
-            (operation_id,)).fetchone()
-        if external[0] != external[1]:
-            return False
-    dependencies = db.execute('SELECT count(*),COALESCE(sum(CASE WHEN c.closure_schema=? '
-        "AND c.closure_state='live' AND c.closure_revision=d.dependency_revision THEN 0 ELSE 1 END),0) "
-        'FROM runtime_artifact_closure_dependencies d LEFT JOIN runtime_artifact_closures c '
-        'ON c.operation_id=d.dependency_id WHERE d.operation_id=?', (SCHEMA, operation_id)).fetchone()
-    return dependencies == (row[3], 0)
+        return row[5] == row[4]
+    return (row[0] == SCHEMA and row[1] == 'live' and row[5] == row[2]
+            and row[6] == row[7] and row[8] == row[3] and row[9] == 0)
 
 
 def contains(db, operation_id, *, store_id, digest, key):
@@ -606,7 +606,8 @@ def drain(journal, *, fence=None, deadline=None, materialized_release=None):
     deadline = time.monotonic() + 5 if deadline is None else deadline
     if materialized_release is not None:
         deadline = min(deadline, materialized_release._deadline)
-    for _ in range(MAXIMUM * 3):
+    remaining = MAXIMUM * 3
+    while remaining:
         if time.monotonic() >= deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Closure retirement remains safely held')
         with journal.execution_guard(fence) if fence is not None else journal._transaction() as db:
@@ -615,19 +616,27 @@ def drain(journal, *, fence=None, deadline=None, materialized_release=None):
                 validate(journal, db, materialized_release)
                 clause = ' AND c.operation_id IN (SELECT key FROM json_each(?))'
                 args = (document(dict(materialized_release._scope), 4 * 1024**2).decode(),)
-            row = db.execute("SELECT c.operation_id FROM runtime_artifact_closures c WHERE c.status='released' "
-                "AND (c.closure_state='retiring' OR (c.closure_state='live' AND EXISTS "
-                '(SELECT 1 FROM runtime_artifact_closure_members m WHERE m.operation_id=c.operation_id '
-                'AND m.owner=c.owner)))' + clause + ' ORDER BY c.operation_id LIMIT 1', args).fetchone()
-            if row is None:
-                return
-            if materialized_release is not None:
-                validate(journal, db, materialized_release, operation=row[0])
-            owned = retirement_page(journal, db, row[0])
-            authority = None
-            if owned is not None and materialized_release is not None:
-                from demiflow.execution.seal.sealed_plans import sealed_read_bounds
-                authority = for_member(journal, db, materialized_release, row[0], owned, sealed_read_bounds())
+            batch_deadline = min(deadline, time.monotonic() + .01)
+            owned = authority = None
+            for _ in range(min(8, remaining)):
+                if time.monotonic() >= deadline:
+                    raise DataflowError('DEADLINE_EXCEEDED', 'Closure retirement remains safely held')
+                row = db.execute("SELECT c.operation_id FROM runtime_artifact_closures c WHERE c.status='released' "
+                    "AND (c.closure_state='retiring' OR (c.closure_state='live' AND EXISTS "
+                    '(SELECT 1 FROM runtime_artifact_closure_members m WHERE m.operation_id=c.operation_id '
+                    'AND m.owner=c.owner)))' + clause + ' ORDER BY c.operation_id LIMIT 1', args).fetchone()
+                if row is None:
+                    return
+                if materialized_release is not None:
+                    validate(journal, db, materialized_release, operation=row[0])
+                owned = retirement_page(journal, db, row[0])
+                remaining -= 1
+                if owned is not None and materialized_release is not None:
+                    from demiflow.execution.seal.sealed_plans import sealed_read_bounds
+                    authority = for_member(journal, db, materialized_release, row[0], owned, sealed_read_bounds())
+                if owned is not None or time.monotonic() >= batch_deadline:
+                    break
+
         if owned is not None:
             # No I/O while holding the SQL writer. The provider keeps its original
             # publication lease and forwards the same local capability/deadline.

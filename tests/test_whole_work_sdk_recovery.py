@@ -1,5 +1,5 @@
 """Real SDK recovery must reuse completed work without opening its kernels."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 import pytest
 
 from demiflow import data
@@ -13,7 +13,7 @@ class InterruptedAfterAcknowledgement(Exception):
 
 
 def test_partial_completed_work_is_inherited_without_dispatch_on_resume(tmp_path, monkeypatch):
-    from test_runtime_v3_public_budgets import _require_separate_stages
+    from test_checkpoint_finite_sdk import separated as _require_separate_stages
     from demiflow.execution.contracts.dataflow_codec import decode_wire
     from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
     _require_separate_stages(monkeypatch)
@@ -46,8 +46,8 @@ def test_partial_completed_work_is_inherited_without_dispatch_on_resume(tmp_path
         return False if runner._terminal_spec is not None else drained(runner)
 
     with pytest.raises(InterruptedAfterAcknowledgement):
-        with RunContext.start(tmp_path / 'run', limits={'checkpoint_interval_ms': 60000}) as run, \
-                _local_execution(partitions=2, workers=8, worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run', limits={'checkpoint_interval_ms': 60000},
+                execution=ExecutionConfig(partitions=2, workers=8, worker_mode='thread')) as run:
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_accept_work_completion', cut_after_completion)
@@ -60,9 +60,9 @@ def test_partial_completed_work_is_inherited_without_dispatch_on_resume(tmp_path
                    if item.work_id in acknowledged[0].resume_work_ids}
     assert resume_work
 
-    def dispatch_unfinished(execution, lease, stage, work):
+    def dispatch_unfinished(execution, lease, stage, work, **options):
         assert work.work_id not in acknowledged[0].completed_work
-        dispatch(execution, lease, stage, work)
+        dispatch(execution, lease, stage, work, **options)
         dispatched.add(work.work_id)
         if work.work_id in resume_work:
             ref = execution._work_restore_refs[work.work_id]
@@ -72,7 +72,7 @@ def test_partial_completed_work_is_inherited_without_dispatch_on_resume(tmp_path
             assert restored_snapshot == resume_work[work.work_id]
             restored.add(work.work_id)
 
-    with RunContext.resume(ref) as run, _local_execution(partitions=2, workers=8, worker_mode='thread'):
+    with RunContext.resume(ref, execution=ExecutionConfig(partitions=2, workers=8, worker_mode='thread')) as run:
         before = run.journal.execution_commits('action-1')
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_dispatch_work', dispatch_unfinished)
@@ -104,7 +104,7 @@ def test_all_finished_nonfinal_ack_resumes_by_publishing_without_workers(tmp_pat
         return data.range(8)
 
     with pytest.raises(InterruptedAfterAcknowledgement):
-        with RunContext.start(tmp_path / 'run') as run, _local_execution():
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig()) as run:
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'begin', leave_nonfinal)
@@ -115,7 +115,7 @@ def test_all_finished_nonfinal_ack_resumes_by_publishing_without_workers(tmp_pat
     def no_launch(*args, **kwargs):
         pytest.fail('A completed whole work must not construct or start a new Worker')
 
-    with RunContext.resume(ref) as run, _local_execution():
+    with RunContext.resume(ref, execution=ExecutionConfig()) as run:
         before = run.journal.execution_commits('action-1')
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_prepare_launch', no_launch)
@@ -133,52 +133,56 @@ def test_all_finished_nonfinal_ack_resumes_by_publishing_without_workers(tmp_pat
 
 
 def test_post_publication_pause_only_targets_live_work():
-    """Only the active tail work receives controls when an idle shell is retained."""
+    """Idle shells receive no controls; the live source uses its real 07 grant."""
     from types import SimpleNamespace
-    execution = DataflowExecution.__new__(DataflowExecution)
-    sent = []
-    execution._phase_work_assignments = {'finished': ('old', 'boot-old', 1),
-                                        'active': ('live', 'boot-live', 1)}
-    execution._pending_completions = {'finished': {'released': True}}
-    execution._endpoints = {
-        key: SimpleNamespace(_boot_id=f'boot-{key}', _work_binding=binding,
-            send_business=lambda command, key=key: sent.append((key, command)))
-        for key, binding in (('old', None), ('spare', None), ('live', ('active', 1)))}
-    execution._idle = set()
-    execution._done = {'old'}
-    execution._source_done = set()
-    execution._publication_resumed = False
-    execution._source_credit_rotation = 0
-    execution._action = SimpleNamespace(context=SimpleNamespace(attempt=1, fence='fence', limits={
-        'checkpoint_unconfirmed_rows': 8, 'checkpoint_unconfirmed_bytes': 1024,
-        'checkpoint_timeout_s': 10, 'cancel_grace_s': 1},
-        explicit_limits={'checkpoint_unconfirmed_bytes'}, unconfirmed_window='hard'))
-    execution._scheduler = SimpleNamespace(leases={'live': SimpleNamespace(boot_id='boot-live')})
-    execution._physical = SimpleNamespace(plan_revision=0, checkpoint_storage_bytes=None,
-        stages=(), bounds=SimpleNamespace(max_partitions=1))
+    from dataclasses import replace
+    from test_module_07_source_window import state
+    from test_runtime_v3_action_driver_m03 import EndpointDouble, _source_window_driver
+    authority = state(rows=8, size=1024, max_row_bytes=128)
+    execution, live, binding, commands = _source_window_driver(authority, 'action')
+    allocation, boot, work_id, epoch = binding[1:]
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    execution._control_residency = DriverControlResidency(execution,
+        ControlBudget(capacity_bytes=1024**2, completion_bytes=8192))
+    live.request_work_frontier = lambda **command: commands.append(dict(kind='request_work_frontier', **command))
+    execution._policy = SimpleNamespace(checkpoint_rows=8)
+    del execution._current_work_endpoints
+    execution._endpoints.update({key: EndpointDouble(_allocation_id=key, _boot_id='boot-' + key,
+        _work_binding=None, send_business=lambda command: pytest.fail('Idle shell received a control'))
+        for key in ('old', 'spare')})
+    execution._phase_work_assignments = {work_id: (allocation, boot, epoch)}
+    execution._pending_completions = {}
+    execution._idle, execution._done = set(), {'old'}
+    execution._action.context.limits = {'checkpoint_timeout_s': 10, 'cancel_grace_s': 1}
+    execution._scheduler = SimpleNamespace(leases={allocation: SimpleNamespace(allocation_id=allocation, boot_id=boot)}, cancel_ready=lambda: None)
+    execution._services.journal_service = SimpleNamespace(stop_model_admission=lambda reason: None)
     execution._graph = SimpleNamespace()
     execution._phase_capture_cohort = ()
-    execution._works = {'active': SimpleNamespace(source_split_ids=('split',))}
-    execution._stopping = execution._checkpoint_requested = False
-    execution._state = 'running'
-    execution._cut = execution._durable_residency = execution._checkpoint_deadline = None
+    execution._works = {work_id: SimpleNamespace(work_id=work_id, source_split_ids=('split',))}
+    execution._checkpoint_deadline = None
     execution._limit = execution._terminal_seen = 1
     execution._terminal_stop_sources = {}
-
-    execution._pause_active_workers()
-    assert not execution._idle
+    execution._terminal = execution._fit = execution._terminal_satisfaction = None
+    execution._whole_pending = {}
+    execution._exchange = SimpleNamespace(redeliver_parked=lambda endpoints: ())
+    execution._by_partition = {}
     assert not execution._phase_drained(execution._current_work_endpoints())
+    execution._done.add(allocation)
+    assert not execution._phase_drained(execution._current_work_endpoints())
+    execution._done.remove(allocation)
     execution._resume_workers()
-    assert execution._source_credit_shares == {'live': {'rows': 8, 'bytes': 1024}}
+    grant = execution._source_windows[binding]['grant']
+    assert (grant.rows, grant.bytes) == (8, 1024)
     execution.request_checkpoint()
-    assert not execution._checkpoint_deferred
+    assert execution._checkpoint_requested
     execution.satisfy_terminal()
-    assert execution._terminal_stop_sources == {'live': ('boot-live', 1, 'fence', 0, frozenset({'split'}))}
-    assert [(key, command['kind']) for key, command in sent] == [
-        ('live', 'pause'), ('live', 'resume'), ('live', 'pause'), ('live', 'pause'), ('live', 'satisfy')]
+    assert execution._terminal_stop_sources == {allocation:
+        (boot, 1, 'fence', 0, work_id, epoch, frozenset({'split'}))}
+    assert [command['kind'] for command in commands] == ['resume', 'pause', 'request_work_frontier']
 
 
-def test_tail_work_requires_startup_and_real_cut_membership_even_with_a_spare_shell():
+def test_tail_work_requires_startup_and_real_cut_membership_even_with_a_spare_shell(monkeypatch):
     import time
     from types import SimpleNamespace
     from demiflow.execution.contracts.dataflow_codec import compute_participant_id
@@ -186,9 +190,10 @@ def test_tail_work_requires_startup_and_real_cut_membership_even_with_a_spare_sh
 
     execution = DataflowExecution.__new__(DataflowExecution)
     work = SimpleNamespace(stage_id='stage', partition_id='tail')
-    idle = SimpleNamespace(_work_binding=None)
+    from test_runtime_v3_action_driver_m03 import EndpointDouble
+    idle = EndpointDouble(_allocation_id='idle', _work_binding=None)
     cuts = []
-    live = SimpleNamespace(_boot_id='live-boot', _work_binding=('tail-work', 5), request_cut=cuts.append)
+    live = EndpointDouble(_allocation_id='live', _boot_id='live-boot', _work_binding=('tail-work', 5))
     execution._endpoints = {'idle': idle, 'live': live}
     execution._phase_work_assignments = {'tail-work': ('live', 'live-boot', 4)}
     execution._started_works = {'tail-work'}
@@ -208,7 +213,7 @@ def test_tail_work_requires_startup_and_real_cut_membership_even_with_a_spare_sh
     execution._done, execution._idle, execution._contributions = set(), {'live'}, {}
     execution._check_checkpoint_deadline = execution._start_checkpoint_deadline = lambda: None
     execution._state, execution._checkpoint_requested, execution._stopping = 'running', True, False
-    execution._checkpoint_deferred = {'idle'}
+    execution._checkpoint_deferred = set()  # Idle shells are not capture participants.
     execution._phase_index, execution._phases, execution._completed_stages = 0, (('stage',),), set()
     execution._physical = SimpleNamespace(stages=(SimpleNamespace(partitions=('tail',)),),
         checkpoint_storage_bytes=None, bounds=SimpleNamespace(max_partitions=1))
@@ -217,21 +222,34 @@ def test_tail_work_requires_startup_and_real_cut_membership_even_with_a_spare_sh
     execution._exchange = SimpleNamespace(can_cut=lambda: True)
     execution._checkpoint = SimpleNamespace(sources_exhausted=lambda: False, inputs_complete=lambda: False,
         begin=lambda **membership: SimpleNamespace(**membership))
+    # This component observes the original capture boundary; real capture,
+    # durable material and ACKs are covered by the SDK tests in this file.
+    class CaptureBoundary:
+        def __init__(self, driver, works, owners, **kwargs):
+            cuts.append((works, owners, kwargs))
+            self.cut = SimpleNamespace(participants=(), final=kwargs['final'])
+        def advance(self):
+            pass
+    monkeypatch.setattr('demiflow.execution.action_driver.checkpoint_capture.CaptureRound', CaptureBoundary)
+    execution._whole_pending = {}
+    execution._ensure_checkpoint_capacity = lambda: True
+    execution._finite_phase_metadata = lambda *args, **kwargs: None
+    execution._publish_ready_capture = lambda: None
     live._work_binding = None  # A shell without this Work cannot stand for its cut evidence.
     execution._advance_cut()
     assert execution._cut is None and not cuts
     live._work_binding = ('tail-work', 4)
     execution._advance_cut()
-    assert cuts == [execution._cut]
-    assert execution._cut.participants == (compute_participant_id('stage', 'tail'),)
-    assert execution._cut.work_assignments == {'tail-work': ('live', 'live-boot', 4)}
+    assert len(cuts) == 1
+    assert cuts[0][0] == {'tail-work': work}
+    assert cuts[0][1] == {'tail-work': ('live', 'live-boot', 4)}
     assert not execution._cut.final and not execution._checkpoint_deferred
 
 
 def test_one_worker_recovers_after_acknowledged_producer_stop_without_restarting_it(tmp_path, monkeypatch):
     from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
     from demiflow.execution.storage.state_artifacts import StateArtifacts
-    from test_runtime_v3_public_budgets import _require_separate_stages
+    from test_checkpoint_finite_sdk import separated as _require_separate_stages
 
     _require_separate_stages(monkeypatch)
     retire, dispatch = DataflowExecution._retire_phase, DataflowExecution._dispatch_work
@@ -239,7 +257,7 @@ def test_one_worker_recovers_after_acknowledged_producer_stop_without_restarting
     activated = []
 
     def pipeline():
-        return data.range(1000).limit(2).map(lambda row: row).take_all(max_rows=16, max_bytes=65536)
+        return data.range(1000).limit(2).map(lambda row: row).take_all(max_rows=16, max_bytes=1024**2)
 
     def interrupt_after_stopped_wave(execution, image):
         for _, partition in execution._exchange._output_stops:
@@ -252,22 +270,22 @@ def test_one_worker_recovers_after_acknowledged_producer_stop_without_restarting
                 raise InterruptedAfterAcknowledgement()
         return retire(execution, image)
 
-    def dispatch_unfinished(execution, lease, stage, work):
+    def dispatch_unfinished(execution, lease, stage, work, **options):
         assert work.work_id != original['work']
         activated.append(work.work_id)
-        return dispatch(execution, lease, stage, work)
+        return dispatch(execution, lease, stage, work, **options)
 
     limits = {'timeout_s': 65, 'checkpoint_rows': 4, 'checkpoint_unconfirmed_rows': 4,
               'checkpoint_interval_ms': 60000}
     with pytest.raises(InterruptedAfterAcknowledgement):
-        with RunContext.start(tmp_path / 'run', limits=limits) as run, \
-                _local_execution(workers=1, worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run', limits=limits,
+                execution=ExecutionConfig(workers=1, worker_mode='thread')) as run:
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_retire_phase', interrupt_after_stopped_wave)
                 pipeline()
 
-    with RunContext.resume(ref) as run, _local_execution(workers=1, worker_mode='thread'):
+    with RunContext.resume(ref, execution=ExecutionConfig(workers=1, worker_mode='thread')) as run:
         before = run.journal.execution_commits('action-1')
         assert before[-1]['commit_id'] == original['commit_id']
         monkeypatch.setattr(DataflowExecution, '_dispatch_work', dispatch_unfinished)

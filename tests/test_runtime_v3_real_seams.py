@@ -126,6 +126,11 @@ def test_take_zero_never_reads_or_serializes_original_source(tmp_path):
     with prepared(tmp_path, data.from_iter(forbidden), arguments={"limit": 0}) as (ex, services):
         assert len(ex._physical.sources) == 1
         assert ex._physical.sources[0].immutable_identity["count"] == 0
+    with RunContext.start(tmp_path/'executed-zero',limits={'timeout_s':30}) as run:
+        assert data.from_iter(forbidden).take(0)==[]
+        commits=run.journal.execution_commits('action-1')
+        assert commits and all(value['status']=='acked' for value in commits)
+    assert run.journal.execution_status()['status']=='succeeded'
 
 
 def test_literal_input_identity_preserves_historical_projection():
@@ -177,7 +182,7 @@ def reader_assignment(ex, services, stage):
     resources.state.resource_owner = services.resources.state.resource_owner
     resources.state.runtime_revision = services.resources.state.runtime_revision
     scheduler = DataflowScheduler(ex._physical, action_id=ex._action.action_id,
-        resources=resources, sealed=ex._sealed, hosts=services.hosts,
+        resources=resources, sealed=ex._sealed, hosts=ex._services.hosts,
         source_domains=ex._source_access_domains, scope_id=ex._scheduler.scope_id)
     owners = getattr(ex, '_reader_component_schedulers', None)
     if owners is None:
@@ -395,8 +400,11 @@ def test_two_real_local_allocations_share_manager_and_close_confirmed(tmp_path):
             snapshot = services.resources.get(scope)
             assert len(snapshot["allocations"]) == 2
             assert all(a["phase"] == "RUNNING" for a in snapshot["allocations"])
+            endpoints=tuple(ex._endpoints.values())
+            assert all(not endpoint.execution_view().activated for endpoint in endpoints)
         finally:
             ex.close()
+        assert all(endpoint._model.assignment is None for endpoint in endpoints)
         snapshot = services.resources.get(scope)
         assert all(a["cleanup"] == "CONFIRMED" for a in snapshot["allocations"])
 
@@ -475,8 +483,11 @@ def test_real_native_cut_commit_and_recovery_with_typed_sink_record(tmp_path, mo
         before, = run.journal.execution_commits('action-1')
         assert before['status'] == 'prepared'
         rows = collect()
-        after, = run.journal.execution_commits('action-1')
-        assert after['status'] == 'acked' and after['commit_id'] == before['commit_id']
+        commits = run.journal.execution_commits('action-1')
+        original, = [value for value in commits if value['commit_id'] == before['commit_id']]
+        assert original['status'] == 'acked'
+        assert all(value['status'] == 'acked' for value in commits)
+        after = commits[-1]
         assert rows == [{'value': (b'a', [-0.0])}] and math.copysign(1, rows[0]['value'][1][0]) == -1
         carrier = StateArtifacts(run).read(after['prepared']['state']['dataflow-cut-v3'])
         image = carrier['image']['payload']
@@ -584,13 +595,16 @@ def test_real_sort_spill_preserves_typed_records_and_provenance(tmp_path):
     from demiflow.execution.kernels.ordering import build_sort_runs, merge_sort_runs
     from demiflow.execution.storage.streams import materialize_row as _materialize_row
     original = [{"x": 2, "typed": (-0.0, b"two")}, {"x": 1, "typed": [0.0, b"one"]}]
-    with prepared(tmp_path, data.from_items(original).sort("x")) as (ex, services), SourceOpenings() as source_owners:
+    with prepared(tmp_path, data.from_items(original).sort("x"), options={"max_active_workers": 1,"fusion":False}) as (ex, services), SourceOpenings() as source_owners:
         runtime = reader_services(ex, services)
         reader = _open_reader(ex._physical.sources[0], ex._physical.splits[0],
                                     cursor=None, services=runtime, owners=source_owners)
         try:
             records = [reader.next_record().record, reader.next_record().record]
             spec = next(n.kernel for n in ex._graph.nodes if n.kernel.kind == "SortOp")
+            from demiflow.execution.worker.kernel_spill import bind_kernel_spill
+            runtime = reader_services(ex, services, occurrence_id=spec.configuration['occurrence_id'])
+            runtime, _ = bind_kernel_spill(runtime, occurrence=spec.configuration['occurrence_id'])
             runs = build_sort_runs(iter(records), spec=spec, services=runtime)
             ordered = list(merge_sort_runs(runs, spec=spec, services=runtime))
             assert [r.record_id for r in ordered] == [records[1].record_id, records[0].record_id]
@@ -659,7 +673,8 @@ def test_real_join_kernel_uses_same_row_codec_on_write_and_read(tmp_path):
         try:
             for snap in ex._physical.sources:
                 split = next(s for s in ex._physical.splits if s.source_id == snap.source_id)
-                reader = _open_reader(snap, split, cursor=None, services=runtime, owners=source_owners)
+                source_runtime = reader_services(ex, services, occurrence_id=snap.source_id)
+                reader = _open_reader(snap, split, cursor=None, services=source_runtime, owners=source_owners)
                 readers.append(reader)
                 rows = []
                 while True:
@@ -741,7 +756,16 @@ def test_explicit_worker_grant_includes_exact_private_load_buffer(tmp_path):
     def measured(ex):
         node = next(n for n in ex._graph.nodes if n.kind == 'transform')
         stage = next(s for s in ex._physical.stages if node.occurrence_id in s.occurrences)
-        return node.kernel.configuration, stage.profile.requests['memory_bytes']
+        # The task's declared grant contains its private load. The physical
+        # stage and singleton additionally own codec/control/instance bytes.
+        singleton, = [value for value in ex._physical.physical_compositions.values()
+                      if value['stage_ids'] == (stage.stage_id,)]
+        assert singleton['required_profile']['requests']['memory_bytes'] == (
+            sum(group['resident_bytes'] for group in singleton['resident_groups'])
+            + singleton['fixed_bytes'] + singleton['work_window_bytes'][stage.stage_id])
+        declared=node.kernel.profile.requests['memory_bytes']
+        assert stage.profile.requests['memory_bytes']>=declared
+        return node.kernel.configuration,declared
 
     grant = 128 * 1024**2
     with prepared(tmp_path / 'initial', task(grant)) as (execution, _):

@@ -403,6 +403,28 @@ class GapCapture:
                     + self._retained_metadata > self._bounds.max_control_bytes):
                 _fail('CAPACITY_PENDING', 'saved fragments exceed original capture window')
             self._saved, self._same_cut = saved, same_cut
+        self.release_saved_bodies()
+
+    def release_saved_bodies(self):
+        """Drop physical borrowed copies only after exact reliable gap saving.
+
+        The original scoped store keeps durable artifacts until its receipt.
+        This releases no checkpoint scope, delivery ACK, work or source credit.
+        Unsaved and partially covered selections retain their original bodies.
+        """
+        with self._lock:
+            self._open()
+            if self._saving:
+                _fail('CAPACITY_PENDING', 'Cannot release a body while its original saver is active')
+            for key, entry in self._entries.items():
+                if entry.hold is None:
+                    continue
+                saved = self._saved.get(key)
+                if (not entry.materials and (saved is None or
+                        not contract.checkpoint_ranges_contain(saved[0]['rows'], self._needed(entry.descriptor)))):
+                    continue
+                entry.hold.close()
+                entry.hold = None
 
     def adopt_saved_gap(self, gap):
         """Carry remaining original ACK material into this fixed new capture.

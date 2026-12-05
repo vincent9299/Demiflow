@@ -78,7 +78,12 @@ def make_whole_input_registration(value, *, bounds):
 
 
 def validate_whole_input_registration(value, *, assignment, work, assignment_epoch, bounds):
-    """Bind original fixed refs in work order and the real physical birth."""
+    """Bind actual deliveries in fixed-ref order and the real physical birth.
+
+    A verified empty carrier has no delivery entry. 11 and 09 still read every
+    original work reference and verify the full actual member list; this DTO
+    neither invents an empty delivery nor replaces those material checks.
+    """
     from dataclasses import asdict
     value=freeze_whole_input_registration(value,bounds=bounds)
     expected={k:getattr(assignment,k) for k in ('run_id','action_id','plan_id','plan_revision')}
@@ -90,7 +95,8 @@ def validate_whole_input_registration(value, *, assignment, work, assignment_epo
     for entry in value['entries']:
         if not input_refs or input_refs[-1]!=entry['input_ref']:
             input_refs.append(entry['input_ref'])
-    if tuple(input_refs)!=tuple(asdict(r) for r in work.input_refs):
+    expected_refs = tuple(asdict(r) for r in work.input_refs)
+    if tuple(input_refs)!=tuple(ref for ref in expected_refs if ref in input_refs):
         raise DataflowError('FENCED','Whole registration changed the original fixed input order')
     specs={s.edge_id:s for s in assignment.inputs if work.partition_id in s.consumer_partitions}
     if any(e['edge_id'] not in specs or e['channel_id']!=specs[e['edge_id']].channel_id for e in value['entries']):
@@ -114,3 +120,19 @@ def encode_whole_input_registration(value, *, bounds):
 
 def decode_whole_input_registration(raw, *, bounds):
     return freeze_whole_input_registration(decoded(raw,bounds=bounds),bounds=bounds)
+
+
+def whole_input_reference_limit(*, finite_channels, durable_producers, max_pending_events):
+    """Maximum typed carriers for one whole work under an authenticated ACK.
+
+    A finite channel contributes one complete seal. A durable channel carries
+    at most one saved channel image for each original producer partition in
+    that ACK; each image can contain many deliveries. Replay retains the same
+    fixed carriers. Counts are sealed topology facts, not observed queues.
+    The original pending-event ceiling still applies to the complete tuple.
+    This pure limit grants no read, work, delivery or recovery authority.
+    """
+    if any(type(value) is not int or not 0 <= value < 2**63
+           for value in (finite_channels, durable_producers, max_pending_events)) or not max_pending_events:
+        raise DataflowError('INVALID_CONTRACT', 'Whole input reference counts must be finite original ceilings')
+    return min(max_pending_events, finite_channels + durable_producers)

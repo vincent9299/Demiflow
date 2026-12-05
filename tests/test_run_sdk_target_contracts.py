@@ -10,8 +10,7 @@ from demiflow.data.plan import LogicalPlan, normalize_bound_inputs, normalize_ou
 from demiflow.data.sources import MaterializedSource
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
-from demiflow.execution.pipeline.local_kernel import local_execution
-from demiflow.execution.pipeline.run_context import RunAction, RunContext, current_run
+from demiflow.execution.pipeline.run_context import ExecutionConfig, RunAction, RunContext, current_run
 
 
 def test_action_identity_cannot_be_mutated_through_either_alias():
@@ -42,9 +41,9 @@ def test_same_run_new_attempt_does_not_revive_old_lazy_dataset(tmp_path):
         assert second.position == 0  # rejected before admitting an action
 
 
-def test_direct_data_api_uses_original_bound_executor():
-    with local_execution(worker_mode='thread') as session:
-        assert DataAPI()._executor is session._executor
+def test_direct_data_api_uses_original_bound_executor(tmp_path):
+    with RunContext.start(tmp_path/'run',execution=ExecutionConfig(worker_mode='thread')) as run:
+        assert DataAPI()._executor is run.default_executor
 
 
 def test_all_derived_declarations_keep_original_owners():
@@ -88,7 +87,7 @@ def test_field_declarations_reject_ambiguous_names_and_known_collisions():
 
 
 def test_generic_exclusion_preserves_duplicate_left_rows_and_nulls(tmp_path):
-    with RunContext.start(tmp_path / 'run'), local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run',execution=ExecutionConfig(worker_mode='thread')):
         left = data.from_items([{'k': 1, 'v': 'a'}, {'k': 2, 'v': 'b'},
                                 {'k': 2, 'v': 'c'}, {'k': None, 'v': 'n'}]).map(lambda row: row)
         right = data.from_items([{'k': 1}, {'k': 1}, {'k': None}])
@@ -110,18 +109,25 @@ def test_materialized_context_checks_open_and_preserves_body_error():
     assert any('release failed' in note for note in original.__notes__)
 
 
-def test_run_gc_error_keeps_original_failure_and_finishes_other_cleanup(tmp_path, monkeypatch):
+def test_run_gc_error_keeps_original_failure_and_unconfirmed_owner(tmp_path, monkeypatch):
     from demiflow.execution.storage import gc
     closed = []
-    def fail_gc(run):
+    def fail_gc(journal,fence,*,bounds,deadline):
         raise RuntimeError('GC failed')
     monkeypatch.setattr(gc, 'finish_run_gc', fail_gc)
     with pytest.raises(ValueError, match='business failed') as error:
         with RunContext.start(tmp_path / 'run') as run:
             run._finish_worker_hosts = lambda: closed.append('hosts')
+            run.request_material_gc(run._run_control_bounds)
             raise ValueError('business failed')
     assert closed == ['hosts'] and run._lease is None and current_run() is None
-    assert run.journal.execution_status()['status'] == 'failed'
+    # A failed GC has not authorized terminal confirmation. The inactive
+    # controller releases its entry lock but retains the durable original owner.
+    from demiflow.execution.journal.run_reader import read_maintenance_owner
+    assert run.journal.execution_status()['status'] == 'running'
+    assert read_maintenance_owner(run.journal,run.fence)
+    assert run._material_gc_pending is run._run_control_bounds
+    assert run._material_gc_result['blocked']=='GC failed'
     assert any('GC failed' in note for note in error.value.__notes__)
 
 

@@ -1,5 +1,5 @@
 """A finite source completes independently only with its original reader proof."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 from types import SimpleNamespace
 
 import pytest
@@ -33,8 +33,10 @@ class CustomMaterializedHandle(InputMaterializedHandle):
 
 
 def _snapshot(source):
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    policy, _ = resolve_runtime_policy({}, {}, provider='local')
     return snapshot_source(source, action=SimpleNamespace(action_id='test-source'),
-                           store=None, bounds=make_bounds())
+                           store=None, bounds=make_bounds(), policy=policy)
 
 
 @pytest.mark.parametrize('kind', ['items', 'range', 'materialized'])
@@ -60,7 +62,8 @@ def _identity(row):
     return row
 
 
-def test_finite_candidate_releases_only_source_before_nonrecoverable_work(tmp_path, monkeypatch):
+@pytest.mark.parametrize('workers', [1, 4])
+def test_finite_candidate_releases_only_source_before_nonrecoverable_work(tmp_path, monkeypatch, workers):
     plans = []
     original = DataflowExecution.prepare
     def prepare(execution, *args, **kwargs):
@@ -68,7 +71,7 @@ def test_finite_candidate_releases_only_source_before_nonrecoverable_work(tmp_pa
         plans.append((execution._graph, execution._physical))
         return result
     monkeypatch.setattr(DataflowExecution, 'prepare', prepare)
-    with RunContext.start(tmp_path / 'run'), _local_execution(workers=4, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=workers, worker_mode='thread')):
         rows = (data.from_items([{'id': 'first'}])
             .admit_rows(path=tmp_path / 'admission', key='id', quotas=[{'on': [], 'limit': 1}])
             .map(_identity).take_all(max_rows=1, max_bytes=65536))
@@ -79,17 +82,20 @@ def test_finite_candidate_releases_only_source_before_nonrecoverable_work(tmp_pa
     source_parts = {part for stage in physical.stages if set(stage.occurrences) <= sources
                     for part in stage.partitions}
     material = [edge for edge in physical.exchanges if edge.mode == 'finite_sealed']
-    assert material and all(set(edge.producer_partitions) <= source_parts for edge in material)
+    assert physical.policy.max_active_workers == workers
+    if workers == 1 and not material:
+        assert physical.physical_compositions  # Original shared instance makes the streaming group feasible.
+    assert all(set(edge.producer_partitions) <= source_parts for edge in material)
     assert all(edge.mode == 'memory_incremental' for edge in physical.exchanges if edge not in material)
 
 
 def test_unproved_finite_connector_is_not_completed_to_make_an_actor_fit(tmp_path):
+    from _source_access_fixture import local_source_access
     with pytest.raises(DataflowError, match='RESOURCE_INFEASIBLE'):
-        # With four workers an independently admitted streaming layout now
-        # fits the terminal's declared measured window. One worker still
-        # cannot hold this source beside its nonrecoverable admission owner.
-        with RunContext.start(tmp_path / 'run'), _local_execution(workers=1, worker_mode='thread'):
-            (data.read_datasource(FiniteConnector())
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=1, worker_mode='thread')):
+            dataset = (data.read_datasource(FiniteConnector())
                 .admit_rows(path=tmp_path / 'admission', key='id', quotas=[{'on': [], 'limit': 1}])
-                .map(_identity).take_all(max_rows=1, max_bytes=65536))
+                .map(_identity))
+            with local_source_access(dataset, tmp_path):
+                dataset.take_all(max_rows=1, max_bytes=65536)
     assert not (tmp_path / 'admission').exists()

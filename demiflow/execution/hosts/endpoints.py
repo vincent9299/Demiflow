@@ -807,9 +807,18 @@ class _EndpointBase:
 
     def _activate_assignment(self, assignment, grant, manifest_ref, *, deadline):
         from demiflow.execution.contracts.worker import make_worker_control_assignment, bind_worker_payload
+        from demiflow.execution.contracts.dataflow import thaw_json
         if self._physical_binding is None:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Business loading requires the original admitted physical binding')
-        assignment = replace(assignment, physical_binding=self._physical_binding)
+        # The original DTO freezes nested Json. Rebinding physical admission
+        # must pass those same declarations through the closed Json constructor.
+        changes = {'physical_binding': self._physical_binding}
+        if assignment.model_bindings is not None:
+            changes['model_bindings'] = thaw_json(assignment.model_bindings)
+        if assignment.chunk_policies is not None and assignment.schema not in (
+                'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
+            changes['chunk_policies'] = thaw_json(assignment.chunk_policies)
+        assignment = replace(assignment, **changes)
         def bound(kind, payload):
             return bind_worker_payload(kind, payload, assignment=assignment)
         control = make_worker_control_assignment(assignment, grant=self._original_grant or grant, manifest_ref=manifest_ref,
@@ -1092,9 +1101,11 @@ class _EndpointBase:
         if self._consume_host_confirmation(event):
             return
         from demiflow.execution.contracts.dataflow_kinds import EXECUTION_SHARE_EVENTS
-        from demiflow.execution.contracts.checkpoint_kinds import CHECKPOINT_EVENTS
-        from demiflow.execution.contracts.checkpoint_storage_control import STORAGE_CHECKPOINT_EVENTS
-        if event.kind in EXECUTION_SHARE_EVENTS | CHECKPOINT_EVENTS | STORAGE_CHECKPOINT_EVENTS or event.kind in ("ready", "work_started", "work_finished", "work_released", "data", "ack", "idle", "terminal", "eoi", "cut", "failure", "closed", "progress", "checkpoint_wait", "checkpoint_pressure"):
+        from demiflow.execution.contracts.dataflow import JOURNAL_EVENT_KINDS
+        # Activation/capture can receive any ordinary driver observation,
+        # including frontier and local-Limit reports. Only the journal's
+        # declared command kinds may enter its RPC queue.
+        if event.kind in EXECUTION_SHARE_EVENTS or event.kind not in JOURNAL_EVENT_KINDS:
             if len(self._events) >= self._services.bounds.max_pending_events:
                 raise DataflowError("BUDGET_EXCEEDED", "activation event queue exceeds bound")
             self._events.append(event)
@@ -1587,6 +1598,17 @@ class LocalHostEndpoint(_EndpointBase):
             if self._allocation_id not in self._connector.driver_socks:
                 return False
             self._open_process_control(deadline=deadline)
+        if self._model is None:
+            # Allocation may have spawned its original process before K3
+            # activation begins. Authenticate its queued Register while
+            # stopping; this does not assign, restore or enable any work.
+            if self._assignment is None or self._grant is None:
+                raise DataflowError('FENCED', 'Stopping process has no original staged authority')
+            run = self._services.action.context
+            self._model = WorkerProtocolModel(
+                scope_id=self._scope_id, run_id=run.ref.run_id, allocation_id=self._allocation_id,
+                boot_id=self._boot_id, controller_epoch=run.attempt, grant=self._grant,
+                plan_revision=0, capabilities=["cpu-map", "stream"])
         return True
 
     def _begin_stop_until(self, kind, payload, *, deadline):
@@ -1632,7 +1654,15 @@ class LocalHostEndpoint(_EndpointBase):
     def _finish_stop_until(self, pending, *, deadline, progress=None):
         while pending['result'] is None and pending.get('failure') is None:
             _startup_remaining(deadline)
-            self.deliver_pending_journal_replies()
+            try:
+                self.deliver_pending_journal_replies()
+            except (BrokenPipeError, ConnectionResetError):
+                # A cancelled worker can send its stop receipt and exit before
+                # an already completed journal reply is delivered. Keep that
+                # reply with the original service until physical retirement,
+                # but still read/authenticate the stop receipt on this socket.
+                # EOF without that receipt remains UNKNOWN_EFFECT below.
+                pass
             if progress is not None:
                 progress(self, deadline)
             messages = self._read_control(max_messages=self._services.bounds.max_pending_events,

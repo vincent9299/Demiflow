@@ -780,6 +780,17 @@ def json_copy_workspace(value):
     resident, encoded, width = json_encoding_shape(value)
     return encoded + width * encoded + resident
 
+def payload_memory_shape(value, maximum):
+    """Bound the original encoded payload, native holding and typed-tree workspace.
+
+    This passive query shares the codec's exact closed grammar and structural
+    limits; it neither encodes a copy nor grants memory to its caller.
+    """
+    if type(maximum) is not int or maximum <= 0:
+        raise DataflowError('INVALID_CONTRACT', 'Payload shape requires a positive original byte bound')
+    return _typed_shape(value, maximum)
+
+
 def _typed_shape(value, maximum, *, depth=0, count=None, need="all"):
     """Measure only requested parts of the original tagged format, without encoding.
 

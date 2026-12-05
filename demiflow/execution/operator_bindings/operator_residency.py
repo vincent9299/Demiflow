@@ -66,12 +66,16 @@ def finite_input_residency(spec, *, input_bounds, bounds, memory_bytes, policy):
         if (fact['record_bytes'] < input_record or fact['record_bytes'] > bounds.max_batch_bytes
                 or fact['material_bytes'] < input_body + input_codec):
             return None
-        # Complete row membership is a conservative segment ceiling. Never
-        # import the worker's private segmentation policy or assume average
-        # row sizes. The provider owns both its descriptors and codec proof.
+        # The provider owns segmentation and its minimum-fill proof. Supply
+        # the actual original codec window, including Sort's narrower reader.
+        spool_codec = windows['codec_bytes']
+        if spec.kind == 'SortOp' and spec.configuration.get('wide_body_refs'):
+            from demiflow.operators.ordering import sort_windows
+            input_bytes, metadata_bytes, _ = sort_windows(bounds, windows['execution_bytes'])
+            spool_codec = min(spool_codec, input_bytes - metadata_bytes)
         spool = finite_spool_storage_proof(rows=fact['rows'], record_bytes=fact['record_bytes'],
             material_bytes=fact['material_bytes'], segment_rows=max(1, fact['rows']),
-            memory_bytes=windows['port_bytes'], bounds=bounds)
+            memory_bytes=windows['port_bytes'], bounds=bounds, codec_bytes=spool_codec)
         if spool is None or spool['resident_bytes'] > windows['port_bytes'] + windows['codec_bytes']:
             return None
         storage = spool['storage_bytes']

@@ -27,11 +27,11 @@ def _project(tmp_path, options):
         (root / name).mkdir()
     (root / 'operators' / 'answer.py').write_text(OPERATOR, encoding='utf-8')
     (root / 'flows' / 'answer.py').write_text(
-        '"""Answer flow."""\nfrom demiflow import data\nfrom operators import answer\n\n\n'
+        '"""Answer flow."""\nfrom demiflow import data\nfrom demiflow.lance import LanceWriteSpec\nfrom operators import answer\n\n\n'
         'def run(*, output_table):\n    """Answer rows."""\n'
         '    rows = data.from_items([{"id": i} for i in range(1, 5)])\n'
         f'    rows = rows.map(answer.Generated, fn_constructor_kwargs={{"config": {{}}}}, concurrency=1, {options})\n'
-        '    return rows.write_lance(output_table["uri"], mode=output_table["mode"], return_receipt=True)\n',
+        '    return rows.write(LanceWriteSpec(output_table["uri"], mode=output_table["mode"]), mode=output_table["mode"]).run()\n',
         encoding='utf-8')
     (root / 'configs' / 'answer.json').write_text(json.dumps({'output_table': {'kind': 'output', 'uri': 'data/a.lance'}}))
     return root

@@ -171,7 +171,7 @@ class DatasetExecutor:
 def _execution_configuration(executor, context=None):
     """Select one original context/port configuration, then canonical defaults."""
     config = getattr(context, 'execution', None)
-    if config is None:
+    if config is None and executor is not None:
         config = executor.execution_config
     if config is None:
         from demiflow.execution.pipeline.execution_config import ExecutionConfig

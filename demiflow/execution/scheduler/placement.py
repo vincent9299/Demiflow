@@ -1376,7 +1376,7 @@ class DataflowScheduler(CompositionPlacement):
         return self._physical_exit_confirmed
 
     # -- E014 drain -------------------------------------------------------
-    def _release_lease(self, allocation_id: str, *, deadline_ms: int, reason: str) -> bool:
+    def _release_lease(self, allocation_id: str, *, deadline_ms: int, reason: str, parked_image=None) -> bool:
         if type(deadline_ms) is not int or deadline_ms <= 0:
             raise DataflowError('INVALID_CONTRACT', 'Worker exit requires a positive remaining deadline')
         deadline = time.monotonic() + deadline_ms / 1000.0
@@ -1384,8 +1384,12 @@ class DataflowScheduler(CompositionPlacement):
         if lease is None or allocation_id not in self._lease_stage:
             raise DataflowError('FENCED', 'Worker exit is outside the original scheduler scope')
         if allocation_id in self._work_assignments:
-            raise DataflowError('CAPACITY_PENDING', 'Normal worker exit requires its original logical release',
-                                retryable=True, context={'allocation_id': allocation_id})
+            if parked_image is None:
+                raise DataflowError('CAPACITY_PENDING', 'Normal worker exit requires its original logical release',
+                                    retryable=True, context={'allocation_id': allocation_id})
+            self._validate_parked_worker(lease, parked_image)
+        elif parked_image is not None:
+            raise DataflowError('FENCED', 'Parked worker no longer owns its saved logical work')
         grant = json.loads(self.grants[allocation_id])
         if grant['scope_id'] != self.scope_id or grant['boot_id'] != lease.boot_id:
             raise DataflowError('FENCED', 'Worker exit differs from its original physical grant')
@@ -1496,15 +1500,42 @@ class DataflowScheduler(CompositionPlacement):
                     time.sleep(min(.01, max(0, deadline - time.monotonic())))
         self._draining_stages.discard(stage_id)
 
-    def retire_worker(self, lease: WorkerLease, *, deadline_ms: int) -> None:
-        """Retire one exact allocation after the driver drains its original work."""
+    def _validate_parked_worker(self, lease, image):
+        from ..contracts.dataflow import RecoveryImage
+        from ..contracts.recovery_contract import identity
+        assignment = self._work_assignments.get(lease.allocation_id)
+        if assignment is None or type(image) is not RecoveryImage:
+            raise DataflowError('FENCED', 'Parking requires the original occupied work and ACK image')
+        work, epoch, _ = assignment
+        run_id, _, _ = self._owner_binding()
+        contribution = next((value for value in image.contributions if value.work_id == work.work_id), None)
+        if (work.chunk is not None or image.cut.work_specs is None
+                or image.cut.plan_revision != self._physical.plan_revision
+                or image.commit_id != identity([run_id, self._action_id, image.cut.sequence])
+                or image.cut.work_specs.get(work.work_id) != work
+                or image.cut.work_assignments.get(work.work_id) != (lease.allocation_id, lease.boot_id, epoch)
+                or work.work_id not in image.resume_work_ids or work.work_id in image.completed_work
+                or contribution is None or contribution.completion_ref is not None
+                or contribution.local_boundary_ref is None or contribution.cut_id != image.cut.cut_id
+                or (contribution.allocation_id, contribution.boot_id, contribution.assignment_epoch)
+                   != (lease.allocation_id, lease.boot_id, epoch)):
+            raise DataflowError('FENCED', 'Parking changed the original ACKed unfinished work')
+
+    def retire_worker(self, lease: WorkerLease, *, deadline_ms: int, parked_image=None) -> None:
+        """Retire a drained allocation, optionally parking its exact unfinished work.
+
+        The sole driver supplies 13's latest confirmed image after saver release
+        and Drain. This proves resumability, not natural completion or physical
+        exit. Both physical and logical occupancy remain until 08 confirms exit.
+        """
         if type(deadline_ms) is not int or deadline_ms <= 0:
             raise DataflowError('INVALID_CONTRACT', 'Worker exit requires a positive remaining deadline')
         allocation = lease.allocation_id
         current = self.leases.get(allocation)
         if current is None or replace(current, expires_at_ms=lease.expires_at_ms) != lease:
             raise DataflowError('FENCED', 'Worker exit differs from the original physical lease')
-        if not self._release_lease(allocation, deadline_ms=deadline_ms, reason='stage_drain'):
+        if not self._release_lease(allocation, deadline_ms=deadline_ms,
+                                   reason='stage_drain', parked_image=parked_image):
             raise DataflowError('DEADLINE_EXCEEDED', 'Original worker exit is unconfirmed',
                                 context={'allocation_id': allocation})
         del self.leases[allocation]

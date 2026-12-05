@@ -64,7 +64,7 @@ def original_domains(counts=(8, 10, 12), *, opaque_tail=True):
         online_reclamation_domains=('local',)),)
     domains = {source: 'local' for source in graph.sources}
     whole = _compile_whole_physical(graph, snapshots, splits, policy=policy, hosts=hosts,
-        bounds=bounds, constants_ref=ArtifactRef('a' * 64, 1, 'local', 'a', 'application/json'),
+        bounds=bounds, constants_ref=constants(graph),
         source_domains=domains, _preserve_chunk_sources=True)
     candidate = _compile_chunk_candidate(graph, whole, hosts=hosts, source_domains=domains)
     assert len(candidate.chunk_policies) == len(counts) - int(opaque_tail)
@@ -107,10 +107,17 @@ def test_distinct_domain_windows_never_enlarge_the_other_domain(original):
     value = _prove_policies(graph, whole.stages, whole.sources, whole.splits,
         whole.exchanges, whole.residency, selected, policy=whole.policy, bounds=whole.bounds,
         hosts=hosts, source_domains=domains, whole_capture=whole.checkpoint_storage_bytes is not None)
+    # The larger window must not borrow from another domain or grow the
+    # original grants. Preserve that rejected request, then prove contraction.
+    assert value is None
+    selected[second.domain_id] = replace(second, max_pending_chunks=1)
+    value = _prove_policies(graph, whole.stages, whole.sources, whole.splits,
+        whole.exchanges, whole.residency, selected, policy=whole.policy, bounds=whole.bounds,
+        hosts=hosts, source_domains=domains, whole_capture=whole.checkpoint_storage_bytes is not None)
     assert value is not None
     policies, progress, stages, exchanges, residency = value
     assert policies[first.domain_id] == first
-    assert policies[second.domain_id].max_pending_chunks == 3
+    assert policies[second.domain_id].max_pending_chunks == 1
     from demiflow.planning.dataflow_distribution import bind_layouts
     stages, exchanges = bind_layouts(graph, stages, exchanges)
     physical = replace(before, stages=stages, exchanges=exchanges, residency=residency,
@@ -139,3 +146,5 @@ def test_global_cut_is_required_once_and_cannot_be_undersealed(original, field):
             checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes-1))
     with pytest.raises(DataflowError, match='workspace|storage'):
         validate_chunk_candidate(graph, changed)
+
+from test_module_04_contract_fixtures import constants

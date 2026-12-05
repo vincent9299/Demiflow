@@ -151,6 +151,11 @@ class DriverJournalService:
         with self._lock:
             return None if self._closed else self._reply_reader
 
+    def has_pending_replies(self):
+        """Passive wait hint for original admitted RPCs, including unsent replies."""
+        with self._lock:
+            return bool(self._inflight or self._completed)
+
     def _notify_reply_locked(self):
         if self._reply_writer is not None:
             try:

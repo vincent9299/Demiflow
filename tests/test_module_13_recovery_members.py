@@ -14,7 +14,7 @@ from test_module_13_native_fixture import _bound_worker
 from test_module_13_input_gap_contracts import bare
 
 
-def _exercise_members(tmp_path, *, authority=None, collect=True):
+def _exercise_members(tmp_path, *, authority=None, collect=True, inspect_publication=None):
     from demiflow.execution.contracts.restore_index import encode_restore_index, MEDIA
     from demiflow.execution.storage.gc import material_closure_members
     with _bound_worker(tmp_path) as (store, service, lease, work, worker, worker_store):
@@ -75,6 +75,8 @@ def _exercise_members(tmp_path, *, authority=None, collect=True):
         assert by_work[next_work.work_id]['phase'] == 'resume'
         if authority is not None:
             authority.verify(owner,second,members)
+        if inspect_publication is not None:
+            inspect_publication(owner, second, work, old_value)
         refs = {}
         for member in members:
             raw = encode_wire(member['contribution'], type_name='CutContribution', bounds=physical.bounds)

@@ -173,7 +173,12 @@ def _read_image(journal, action_id, commit_id, prepared):
             raise RecoveryContractError('Retired queue state has no current recovery generation')
     if set(carrier) != expected:
         raise RecoveryContractError('Recovery carrier differs from its closed schema')
-    sealed = load_execution_plan(journal.directory, action_id, _max_carrier_bytes=limits['max_control_bytes'])
+    # Material custody authenticates the original persisted bundle; it never
+    # admits work or grants resources. Keep seal/digest/member checks without
+    # rerunning current execution admission on every prepared/ACKed image.
+    # The driver separately loads with execute before dispatch or recovery.
+    sealed = load_execution_plan(journal.directory, action_id,
+        _max_carrier_bytes=limits['max_control_bytes'], purpose='confirmed_results')
     physical = sealed['physical']
     frame = carrier['image']
     image = decode_wire_document(frame, type_name='RecoveryImage', bounds=physical.bounds)

@@ -99,7 +99,7 @@ def test_blocked_original_exporter_cannot_escape_next_unknown_native_reply_with_
     write = Telemetry.write
     def blocked(store, value):
         entered.set()
-        assert release.wait(20)
+        assert release.wait()  # The test finally block releases the actual blocked writer.
         return write(store, value)
     monkeypatch.setattr(Telemetry, 'write', blocked)
     config = ExecutionConfig(worker_mode='thread', diagnostics=(('callback_timing', 1.),),
@@ -202,7 +202,27 @@ def test_actual_late_host_exit_keeps_execution_copies_until_deferred_physical_cl
 
 def test_real_completion_artifact_and_channel_frontiers_keep_original_event_hold(tmp_path, monkeypatch):
     from demiflow.execution.journal.control_decode import ControlDecode
+    from demiflow.execution.contracts import dataflow_codec
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency
     calls = []
+    from threading import local
+    prepaid = local()
+    check = DriverControlResidency.check_completion
+    wire = dataflow_codec.decode_wire
+    def check_completion(residency, work, **options):
+        result = check(residency, work, **options)
+        assert residency._completion_reservations[work.work_id]['hold'].size > 0
+        prepaid.expected = work.work_id
+        return result
+    def decode_completion(raw, **options):
+        result = wire(raw, **options)
+        if options['type_name'] == 'WorkCompletion' and getattr(prepaid, 'expected', None) is not None:
+            assert result.work_id == prepaid.expected
+            prepaid.expected = None
+            calls.append('WorkCompletion')
+        return result
+    monkeypatch.setattr(DriverControlResidency, 'check_completion', check_completion)
+    monkeypatch.setattr(dataflow_codec, 'decode_wire', decode_completion)
     decode, frame = ControlDecode.decode_wire, ControlDecode.frame_call
     def track(port, raw, **options):
         prior = port._hold.size
@@ -265,7 +285,7 @@ def test_dispatch_maps_are_admitted_before_original_work_side_effects(tmp_path, 
     assign = DataflowScheduler.assign_work
     def reserve(owner, value, **options):
         assert not owner.execution._works
-        admitted.append(value[0].work_id)
+        admitted.append(tuple(value.items()))
         raise DataflowError('BUDGET_EXCEEDED', 'No original work metadata room')
     def work(scheduler, lease, value, **options):
         dispatched.append(value.work_id)

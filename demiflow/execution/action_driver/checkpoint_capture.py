@@ -87,6 +87,10 @@ class CaptureRound:
             logical_units=tuple(dict.fromkeys((w.stage_id, w.partition_id) for w in works.values())),
             checkpoint_storage_bytes=execution._physical.checkpoint_storage_bytes,
             inherited_sources=tuple(value for _, _, value in inherited))
+        self.parked_frontiers = ({} if self.chunk else parked_output_frontiers(execution, self.cut.cut_id))
+        self.unstarted_frontiers = ({} if self.chunk else execution._checkpoint.unstarted_output_frontiers(self.cut.cut_id))
+        if control is not None:
+            control.reserve_retained(self.unstarted_frontiers, copies=4)
         for _, _, value in inherited:
             execution._contributions[value.participant_id] = value
         for work_id in self.work_order:
@@ -110,7 +114,7 @@ class CaptureRound:
                     for key, value in self.registrations.items()),
                 self.captured, self.saved, self.released, self.boundary_digests, self.input_boundaries,
                 self.completed, self.inline_completed, self.saver_requests, self.capture_commands,
-                self.completion_frontiers, self.sent, self.registered,
+                self.completion_frontiers, self.parked_frontiers, self.unstarted_frontiers, self.sent, self.registered,
                 self.anchor_by_work, self.groups, self.work_order, self.downstream, self.gaps.control_state())
 
     def _register(self, anchor):
@@ -295,7 +299,7 @@ class CaptureRound:
             # event's decode/handler workspace retire. The original advance()
             # turn forwards both arrival orders (including zero output) before
             # new business dispatch, without co-resident event/capture copies.
-            for producer_id in self.captured.keys() | self.completion_frontiers.keys():
+            for producer_id in self.captured.keys() | self.completion_frontiers.keys() | self.parked_frontiers.keys() | self.unstarted_frontiers.keys():
                 self._queue_forward(event.work_id, producer_id)
             for receiver_id in self.captured:
                 if receiver_id != event.work_id:
@@ -349,9 +353,12 @@ class CaptureRound:
         if not edges:
             self.gaps.waiting.discard((receiver_id, producer_id))
             return
-        producer = e._works.get(producer_id)
+        producer = (self.parked_frontiers[producer_id]['work'] if producer_id in self.parked_frontiers
+                    else e._works.get(producer_id))
         if producer is not None:
             partition = producer.partition_id
+        elif producer_id in self.unstarted_frontiers:
+            partition = self.unstarted_frontiers[producer_id]['partition_id']
         else:
             # A completed producer is deliberately absent from live work. Only
             # the original ACK's exact completion reference can supply its
@@ -377,7 +384,10 @@ class CaptureRound:
         allocation, _, epoch = self.cut.work_assignments[receiver_id]
         frontier = ({'completion_ref': artifact_reference_fields(self.completion_frontiers[producer_id])}
                     if producer_id in self.completion_frontiers
-                    else {'output_frontier': thaw_json(self.captured[producer_id])})
+                    else {'output_frontier': thaw_json(self.parked_frontiers[producer_id]['output_frontier']
+                        if producer_id in self.parked_frontiers else
+                        self.unstarted_frontiers[producer_id]['output_frontier']
+                        if producer_id in self.unstarted_frontiers else self.captured[producer_id])})
         boundary = self.input_boundaries.get(receiver_id)
         if boundary is not None:
             try:
@@ -389,12 +399,29 @@ class CaptureRound:
                 self.gaps.waiting.add((receiver_id, producer_id))
                 return
             frontier.update(schema='demiflow.checkpoint_frontier_control.v2', saver_sets=saver_sets)
-        e._endpoints[allocation].send_checkpoint_frontier(dict(kind='checkpoint_frontier',
-            cut_id=self.cut.cut_id, capture_id=self.registrations[receiver_id].capture_id,
-            work_id=receiver_id, assignment_epoch=epoch, **frontier))
+        try:
+            e._endpoints[allocation].send_checkpoint_frontier(dict(kind='checkpoint_frontier',
+                cut_id=self.cut.cut_id, capture_id=self.registrations[receiver_id].capture_id,
+                work_id=receiver_id, assignment_epoch=epoch, **frontier))
+        except DataflowError as error:
+            if error.code != 'CAPACITY_PENDING':
+                raise
+            # Installation/adoption is still owned by the original endpoint.
+            # Retry this same frontier after its authenticated receipt arrives.
+            self._queue_forward(receiver_id, producer_id)
+            return
         self.gaps.waiting.discard((receiver_id, producer_id))
 
     @property
     def all_released(self):
         return (self.registered == self.groups.keys() and self.released == self.registrations.keys()
                 and self.gaps.all_released and not self.gaps.waiting)
+
+
+def parked_output_frontiers(execution, cut_id):
+    if execution._restore_image is None:
+        return {}  # A first cut has no earlier ACKed producer to inherit.
+    values = execution._checkpoint.parked_output_frontiers(cut_id)
+    if execution._control_residency is not None:
+        execution._control_residency.reserve_retained(values, copies=4)
+    return values

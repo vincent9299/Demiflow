@@ -53,13 +53,20 @@ def prepare_whole_inputs(executor):
         facts = validate_whole_input_refs(work, physical=executor._physical, store=services.store,
             bounds=replace(services.bounds, max_resident_bytes=available))
         entries = () if registration is None else registration['entries']
+        matched = set()
         for spec, ref, complete, members in facts:
-            registered = tuple(entry for entry in entries if entry['edge_id'] == spec.edge_id)
-            if (not registered or any(ArtifactRef(**dict(entry['input_ref'])) != ref for entry in registered)
+            indices = tuple(index for index, entry in enumerate(entries)
+                if entry['edge_id'] == spec.edge_id and entry['channel_id'] == spec.channel_id
+                and ArtifactRef(**dict(entry['input_ref'])) == ref)
+            registered = tuple(entries[index] for index in indices)
+            if (matched.intersection(indices) or complete and not registered
                     or complete and len(registered) != 1
                     or not complete and tuple(entry['delivery_id'] for entry in registered) !=
                         tuple(payload['delivery_id'] for payload in members)):
                 raise DataflowError('FENCED', 'Whole input registration differs from its original material deliveries')
+            matched.update(indices)
+        if len(matched) != len(entries):
+            raise DataflowError('FENCED', 'Whole input registration includes an unverified material delivery')
         seals = {spec.edge_id: WholeFiniteSeal(ref, spec.scope_id, members)
                  for spec, ref, complete, members in facts if complete}
         validate_whole_finite_inputs(work, inputs=tuple(executor._input_specs),
@@ -136,6 +143,13 @@ def advance_whole_inputs(runner):
             outer, inner = outer + 1, 0
             continue
         payload = members[inner]
+        from ..exchange.whole_registration import whole_delivery_processed
+        if whole_delivery_processed(payload, runner._checkpoint_prefix, bounds=runner.bounds):
+            # The original validated material is fully in the restored input
+            # prefix. Do not queue it again or mint another receive receipt.
+            inner += 1
+            runner._whole_input_position = (outer, inner)
+            continue
         work, epoch = runner._work_binding
         command = dict(thaw_json(payload), kind='data', work_id=work.work_id, assignment_epoch=epoch)
         # Original receiver admission is authoritative, including backpressure.

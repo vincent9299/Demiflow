@@ -1487,11 +1487,15 @@ class _StorageObservation:
             if self._watch_fd < 0:
                 self._watch_fd = None
                 raise RunReadError('Storage namespace observation is unavailable')
-            parent = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            # Ancestors are only looked up (O_PATH): a sandbox may grant no directory read on / or other parents.
+            parts = path.parts[1:]
+            lookup = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            use = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            parent = os.open('/', lookup if parts else use)
             self._fds.append(parent)
-            for part in path.parts[1:]:
+            for index, part in enumerate(parts):
                 self._watch(parent, part)
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+                child = os.open(part, use if index == len(parts) - 1 else lookup, dir_fd=parent)
                 self._fds.append(child)
                 info = os.fstat(child)
                 self._chain.append((parent, part, (info.st_dev, info.st_ino)))
@@ -1865,8 +1869,43 @@ def gc_owner_publications(journal, *, maximum):
 
 
 
+def _private_storage_reservation_is_bound(db, key, amount, run):
+    """An exact external-cache cap cannot name a run artifact root.
+
+    Keep its charge and files intact. Only the original action's immutable
+    declaration can distinguish this cap from unknown artifact staging.
+    """
+    from pathlib import Path
+    from demiflow.execution.contracts.recovery_contract import identity
+    query = (" FROM runtime_sources s JOIN runtime_actions a "
+             "ON s.action_id=a.action_id || '-private-model-storage'")
+    count, size = db.execute('SELECT count(*),COALESCE(sum(length(CAST(s.document AS BLOB))),0)'
+                            + query).fetchone()
+    if count > run['limits']['max_artifacts'] or size > run['limits']['max_control_bytes']:
+        return False
+    found = False
+    for (raw,) in db.execute('SELECT s.document' + query):
+        fact = json.loads(raw)
+        if (type(fact) is not dict or set(fact) != {'schema', 'paths'}
+                or fact['schema'] != 'demiflow.private_model_storage.v1'
+                or type(fact['paths']) is not list
+                or len(fact['paths']) > run['limits']['max_artifacts']):
+            return False
+        for item in fact['paths']:
+            if (type(item) is not dict or set(item) != {'path', 'max_disk_bytes', 'classic_lease_files'}
+                    or type(item['path']) is not str or not Path(item['path']).is_absolute()
+                    or type(item['max_disk_bytes']) is not int
+                    or not 0 < item['max_disk_bytes'] <= run['limits']['max_scratch_bytes']):
+                return False
+            if key == 'private-sqlite-' + identity(item['path']):
+                if amount != item['max_disk_bytes']:
+                    return False
+                found = True
+    return found
+
+
 def has_unowned_staging_reservation(journal):
-    """Exclude only zero balances and authenticated pure plan reservations.
+    """Exclude zero balances, authenticated plan and external-cache caps.
 
     Open cuts, unknown writer purposes and historical unowned charges still
     prevent collection. A next-cut plan is free space, never an artifact root.
@@ -1895,6 +1934,9 @@ def has_unowned_staging_reservation(journal):
         if len(rows) > maximum:
             return True
         for key, amount, raw in rows:
+            if (key.startswith('private-sqlite-')
+                    and _private_storage_reservation_is_bound(db, key, amount, run)):
+                continue
             if raw is None or len(raw.encode()) > run['limits']['max_control_bytes']:
                 return True
             plan = json.loads(raw)

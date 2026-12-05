@@ -129,16 +129,23 @@ class GapHandoff:
     def apply(self):
         """Adopt reliable fragments only on the single original saving call."""
         with self._lock:
-            for key, command in self._commands.items():
+            # accept replaces this dictionary; borrow its fixed membership.
+            # Adoption may release a borrowed body and wake the worker under
+            # its control lock. Never hold the handoff lock across that call:
+            # the worker reads notices while holding the control lock.
+            commands = self._commands
+        for key, command in commands.items():
+            with self._lock:
                 if key in self._applied:
                     continue
-                fragment = command['gap']
-                gap = next(g for g in self.handle.gaps if g.stream == fragment['stream'])
-                binding = {name: fragment['stream'][name] for name in (
-                    'edge_id', 'producer_partition', 'target_partition', 'route_epoch')}
-                binding.update(downstream_boundary=fragment['downstream_boundary'],
-                               start_range=fragment['coverage'])
-                gap.adopt_saved_fragment(fragment, gap_binding=binding)
+            fragment = command['gap']
+            gap = next(g for g in self.handle.gaps if g.stream == fragment['stream'])
+            binding = {name: fragment['stream'][name] for name in (
+                'edge_id', 'producer_partition', 'target_partition', 'route_epoch')}
+            binding.update(downstream_boundary=fragment['downstream_boundary'],
+                           start_range=fragment['coverage'])
+            gap.adopt_saved_fragment(fragment, gap_binding=binding)
+            with self._lock:
                 self._applied.add(key)
                 self._notices.add(key)
 

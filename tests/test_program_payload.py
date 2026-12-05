@@ -21,6 +21,17 @@ def loading(store, proof):
                 deadline=time.monotonic() + store._bounds.timeout_ms / 1000, proof=proof)
 
 
+def test_arrow_module_uses_loaded_fixed_profile_without_native_class_reconstruction(tmp_path, monkeypatch):
+    import pyarrow as pa
+    raw, proof = encoded(pa)
+    with store_fixture(tmp_path) as (_, store, _):
+        ref = store.put([raw], max_bytes=len(raw), media_type='application/octet-stream')
+        assert load_private_payload(store, ref, **loading(store, proof)) is pa
+        monkeypatch.setattr(pa, '__version__', '24.0.0')
+        with pytest.raises(DataflowError, match='Arrow ABI'):
+            load_private_payload(store, ref, **loading(store, proof))
+
+
 def test_private_large_unicode_does_not_duplicate_program_buffer(tmp_path):
     import pickle
     import tracemalloc

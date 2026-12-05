@@ -115,7 +115,12 @@ class GapHandoff:
                 adoption = fragment['adoption']
                 members.append(dict(capture_id=key, binding_digest=adoption['binding_digest'],
                     gap_digest=adoption['gap_digest']))
-            if coverage['uncovered']['blocks']:
+            uncovered = coverage['uncovered']
+            for fragment in self.fragments.values():
+                if fragment['identity'] == identity and fragment['adopted'] is not None:
+                    uncovered = select_gap_coverage(uncovered, required=uncovered,
+                        processed=fragment['coverage'], pending=empty, bounds=e._bounds)
+            if uncovered['blocks']:
                 raise DataflowError('CAPACITY_PENDING', 'Original gap material has not arrived')
             value = dict(schema='demiflow.checkpoint_saver_set.v1', stream=thaw_json(stream),
                 boundary_digest=c.boundary_digests[receiver_id], members=sorted(members, key=lambda m:m['capture_id']), closed=True)

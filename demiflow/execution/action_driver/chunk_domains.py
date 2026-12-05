@@ -692,8 +692,10 @@ def _retire_confirmed_memory(ex, domain_id):
             return  # Actual work release, not terminal satisfaction, frees W.
         slot = slots.get(position)
         if slot is None:
+            from ..contracts.memory_retirement import retirement_window
+            count_limit, byte_limit = retirement_window(bounds=ex._bounds, policies=ex._physical.chunk_policies)
             count = sum(len(s.get('memory_retirements', {})) for s in ex._chunk_domains.values())
-            if count >= ex._bounds.max_pending_events:
+            if count >= count_limit:
                 ex.request_checkpoint()
                 return  # Original custody metadata remains bounded.
             custody = ex._terminal.output_custody(entry['completion'].work_id)
@@ -717,6 +719,17 @@ def _retire_confirmed_memory(ex, domain_id):
                 if ex._pending_completions[terminal.work_id]['completion'] != terminal:
                     raise DataflowError('FENCED', 'Retirement changed its actual terminal completion')
                 terminal_binding = dict(zip(('allocation_id', 'boot_id', 'assignment_epoch'), terminal_owner))
+                # Admit the complete next holder before copying a fact or
+                # retiring scheduler/source custody. Leave room for the same
+                # cut's validation and immutable metadata coexistence.
+                from ..contracts.control_memory import owned_control_memory
+                existing = tuple(s.get('memory_retirements', {}) for s in ex._chunk_domains.values())
+                proposed = (custody, entry['chunk'], original, members, terminal_work, terminal,
+                    terminal_binding, entry['source_ref'], entry['source_hold'],
+                    tuple(ex._pending_completions[key] for key in members))
+                if 8192 + owned_control_memory((existing, proposed), maximum=ex._bounds.max_resident_bytes) * 2 > byte_limit:
+                    ex.request_checkpoint()
+                    return
                 _hold(ex, (custody, entry['chunk'], original, members, terminal_work, terminal,
                            terminal_binding), copies=8)
                 from ..contracts.memory_retirement import MemoryRetirementFact, SCHEMA
@@ -732,6 +745,9 @@ def _retire_confirmed_memory(ex, domain_id):
                     source_ref=entry['source_ref'],
                     source_hold=entry['source_hold'], completions=tuple(ex._pending_completions[key] for key in members),
                     members=members, scheduler_retired=False, source_hold_released=False)
+                if owned_control_memory((existing, slot), maximum=ex._bounds.max_resident_bytes) > byte_limit:
+                    ex.request_checkpoint()
+                    return
                 _hold(ex, slot)
             except DataflowError as error:
                 if error.code not in ('BUDGET_EXCEEDED', 'CAPACITY_PENDING'):

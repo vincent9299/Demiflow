@@ -1,5 +1,5 @@
 """Real native recovery harness and explicitly separate actor component calls."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 import asyncio
 
 import pytest
@@ -39,7 +39,7 @@ def _collect_at_cut(dataset, directory, monkeypatch, *, confirmed):
         raise BeforeCommit('test interruption at the selected original cut boundary')
 
     with pytest.raises(BeforeCommit):
-        with RunContext.start(directory) as run, _local_execution():
+        with RunContext.start(directory, execution=ExecutionConfig()) as run:
             reference = run.ref
             with monkeypatch.context() as fault:
                 fault.setattr(TerminalSubscription, 'read_admitted', observed)
@@ -65,7 +65,7 @@ def collect_after_ack(dataset, directory, monkeypatch):
 
 
 def resume_collect(dataset, reference):
-    with RunContext.resume(reference), _local_execution():
+    with RunContext.resume(reference, execution=ExecutionConfig()):
         return dataset.take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 

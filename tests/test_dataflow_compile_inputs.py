@@ -4,7 +4,7 @@
 and binds the report context. ``lower_action`` resolves it once at entry when the
 caller passes none, and uses exactly what it is given when the caller passes one.
 """
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 import os
 
 import pytest
@@ -45,11 +45,11 @@ def _configuration(compiled, kind):
 
 
 def test_compile_defaults_come_from_the_sdk_projection():
-    assert action_execution_inputs(None) == action_execution_inputs(object())
-    assert action_execution_inputs(None) == action_execution_inputs(object())
+    from demiflow.execution.executors.base import DatasetExecutor
+    assert action_execution_inputs(None) == action_execution_inputs(DatasetExecutor())
     dataset = data.from_items([])
     for name, expected in (
-        ('local', CompileDefaults(batch_rows=512, partitions=3)),
+        ('local', CompileDefaults(batch_rows=512, partitions=3, block_size=256)),
         ('block_only', CompileDefaults(block_size=128)),
         ('local_without_rows', CompileDefaults(block_size=64)),
     ):
@@ -67,12 +67,14 @@ def test_fallbacks_are_the_ones_the_compiler_applied_before():
 
 def test_resolution_uses_the_frozen_inputs_and_the_report_context():
     dataset = data.from_items([{'x': 1}]).map_batches(batch)
-    assert compile_inputs(_request(dataset)) == CompileInputs()
+    assert compile_inputs(_request(dataset)).defaults == CompileDefaults(block_size=256)
     resolved = compile_inputs(_request(dataset, executor=corpus.EXECUTORS['local']()))
-    assert resolved.defaults == CompileDefaults(batch_rows=512, partitions=3) and resolved.report is None
+    assert resolved.defaults == CompileDefaults(batch_rows=512, partitions=3, block_size=256) and resolved.report is None
     token = checked._CURRENT.set(corpus.report_for(dataset._source, dataset._plan, 'inputs'))
     try:
-        assert isinstance(compile_inputs(_request(dataset)).report, ReportBindings)
+        assert compile_inputs(_request(dataset)).report is None
+        report = ReportBindings(checked.current())
+        assert compile_inputs(_request(dataset), report_bindings=report).report is report
     finally:
         checked._CURRENT.reset(token)
     assert compile_inputs(_request(dataset)).report is None
@@ -150,7 +152,7 @@ def test_explicit_inputs_are_used_instead_of_the_surroundings():
         ordinary_map = _configuration(compiled, 'MapOp')
         assert ordinary_map['streaming_map'] is True
         assert 'task_batch_rows' not in ordinary_map
-    assert _bytes(empty) == _bytes(lower_action(plain, bounds=BOUNDS))
+    assert _bytes(empty) == _bytes(lower_action(plain, bounds=BOUNDS, inputs=CompileInputs()))
     # The same value, resolved or given, compiles to the same bytes.
     assert _bytes(lower_action(plain, bounds=BOUNDS, inputs=compile_inputs(ambient))) == _bytes(resolved)
 
@@ -170,7 +172,7 @@ def test_report_bindings_come_from_the_given_inputs_only():
     token = checked._CURRENT.set(corpus.report_for(dataset._source, dataset._plan, 'inputs'))
     try:
         assert lower_action(request, bounds=BOUNDS, inputs=CompileInputs()).report_bindings == ()
-        assert len(lower_action(request, bounds=BOUNDS).report_bindings) == 4
+        assert lower_action(request, bounds=BOUNDS).report_bindings == ()
     finally:
         checked._CURRENT.reset(token)
     # The report never changes the graph.
@@ -239,12 +241,12 @@ def test_public_sdk_action_passes_driver_local_inputs_and_runs_in_requested_proc
         return execute(request, **options)
 
     monkeypatch.setattr(dataflow_api, 'execute_action', observe_request)
-    with RunContext.start(tmp_path / 'run'), _local_execution(
-        workers=1, partitions=1, batch_rows=3, worker_mode='process'
-    ) as session:
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(
+        workers=1, partitions=1, batch_rows=3, worker_mode='process')):
         dataset = data.from_items([{'x': 1}, {'x': 2}]).map(identity)
         assert dataset.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'x': 1}, {'x': 2}]
-        stats = session.stats
+        metadata = dataset._executor._last_metadata
+        stats = {**metadata.diagnostics, 'rows_output': metadata.rows_output}
     (request,) = requests
     assert not hasattr(request, 'executor')
     assert request.execution.worker_mode == 'process'

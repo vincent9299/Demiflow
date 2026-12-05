@@ -20,6 +20,11 @@ def _input(executor=None):
 
 def test_keyed_source_retains_exact_plan_inputs_without_sort_or_normalizing_rows():
     left, right = _input(object()), _input(object())
+    with pytest.raises(ValueError,match='same execution scope'):
+        compose_keyed_source(left, 'join', 'key', right=right, right_on=[], how='left', suffix='_r')
+    from types import SimpleNamespace
+    scope=('unbound','declaration')
+    left,right=_input(SimpleNamespace(declaration_scope=scope)),_input(SimpleNamespace(declaration_scope=scope))
     result = compose_keyed_source(left, 'join', 'key', right=right, right_on=[], how='left', suffix='_r')
     assert type(result) is KeyedSource
     assert result.left is left and result.right is right
@@ -38,19 +43,21 @@ def test_relational_declarations_use_their_actual_pickle_names_and_code_pins(kin
 
     assert kind.__module__ == 'demiflow.data.sources'
     from test_runtime_v3_artifact_accounting import store_fixture
+    from test_program_payload import encoded, loading
+    raw,proof=encoded(kind)
     def verified(raw):
         with store_fixture(tmp_path/kind.__name__/str(len(raw))) as (_, store, _):
             ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/octet-stream')
             return load_payload(store.read(ref, max_bytes=ref.size_bytes),
-                store=store, payload_ref=ref, bounds=store._bounds)
-    assert verified(pickle.dumps(kind)) is kind
+                store=store, payload_ref=ref, bounds=store._bounds, **loading(store,proof))
+    assert verified(raw) is kind
     assert describe(kind)['module'] == kind.__module__
     for method in (kind.__init__, kind.__repr__):
         assert describe(method)['module'] == method.__module__
         assert describe(method)['code'] == identity(code_record(method.__code__))
     # Deleted owners do not silently resolve to a new definition.
     old_reference = f'cdemiflow.execution.local_kernel\n{kind.__name__}\n.'.encode('ascii')
-    with pytest.raises(DataflowError, match='Program payload failed to load'):
+    with pytest.raises(DataflowError, match='closed passive recipe format'):
         verified(old_reference)
 
 
@@ -139,7 +146,9 @@ def test_sdk_assembly_keeps_each_host_and_same_union_declaration_scope():
 
 def test_exclude_keys_preserves_lance_source_and_projects_only_right_keys():
     from demiflow.lance.model import LanceScanSpec
-    host, other_host = object(), object()
+    from types import SimpleNamespace
+    scope=('unbound','declaration')
+    host,other_host=SimpleNamespace(declaration_scope=scope),SimpleNamespace(declaration_scope=scope)
     source = LanceSource(LanceScanSpec(uri='/tmp/p1-unread.lance', version=1))
     left = Dataset(source, LogicalPlan(), host)
     right = Dataset(_input().source, LogicalPlan(), other_host)

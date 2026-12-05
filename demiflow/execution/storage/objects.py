@@ -547,8 +547,24 @@ class RunArtifactStore:
             _release_files(self._file_state,count,limit)
 
     @store_operation
-    def native_owner_lease(self):
+    def native_owner_lease(self, *, deadline=None):
+        """Hold the original root within this store's FD and I/O lifetime.
+
+        A finite monotonic ``deadline`` allows a shared reader to wait at most
+        five seconds for maintenance, within the caller's remaining budget.
+        Omission retains fail-fast acquisition. Waiting never changes identity.
+        """
+        import math
+        import time
         from .lease import ObjectLease
+        wait_ms = 0
+        if deadline is not None:
+            if type(deadline) not in (int, float) or not math.isfinite(deadline):
+                raise DataflowError('INVALID_CONTRACT', 'Root lease needs a finite monotonic deadline')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Root lease deadline expired')
+            wait_ms = min(5000, self._bounds.timeout_ms, max(1, int(remaining * 1000)))
         limit = self._acquire_files(1)
         state = self._file_state
         self._io_gate.retain_native_lease()
@@ -556,11 +572,21 @@ class RunArtifactStore:
             _release_files(state, 1, limit)
             self._io_gate.release_native_lease()
         try:
-            return ObjectLease(self.root,expected=self._lease_identity,
-                               on_close=release)
+            lease = ObjectLease(self.root, expected=self._lease_identity,
+                                on_close=release, wait_ms=wait_ms)
+        except BlockingIOError as exc:
+            release()
+            if deadline is not None:
+                raise DataflowError('CAPACITY_PENDING',
+                    'Published object maintenance exceeded the reader wait budget', retryable=True) from exc
+            raise
         except BaseException:
             release()
             raise
+        if deadline is not None and time.monotonic() >= deadline:
+            lease.close()
+            raise DataflowError('DEADLINE_EXCEEDED', 'Root lease deadline expired')
+        return lease
 
     @property
     def root(self) -> Path:

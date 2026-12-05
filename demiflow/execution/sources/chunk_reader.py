@@ -536,6 +536,15 @@ class SourceChunkReader:
             projection.account = None
         self._native_account = account
         def inner_changed(owner, snapshot):
+            from .source_readers import SourceCapture
+            if type(owner) is SourceCapture:
+                if (owner.source_id != self.reader._snapshot.source_id
+                        or owner.cursor.split_id != self.reader._split.split_id):
+                    raise DataflowError('FENCED', 'Chunk capture changed its original source owner')
+                # A frozen capture outlives the mutable inner reader. Keep its
+                # independent owner in the original physical account; folding
+                # it into the wrapper would lose its charge at wrapper close.
+                return account(owner, snapshot)
             if owner is not self.reader:
                 raise DataflowError('FENCED', 'Chunk projection changed its original inner owner')
             self._inner_proposal = snapshot

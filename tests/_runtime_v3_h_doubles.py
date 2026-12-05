@@ -231,8 +231,6 @@ def install():
 
 def build_fake_ray():
     """Spec-bound fake of the external Ray carrier; caller scopes the binding."""
-    if 'ray' in sys.modules:
-        return sys.modules['ray']
     ray = types.ModuleType('ray')
     ray.__spec__ = importlib.machinery.ModuleSpec('ray', None)
 

@@ -26,7 +26,7 @@ def dispatch_registered(exchange, delivery_id, *, receiver, work, assignment_epo
         raise DataflowError('FENCED', 'Dispatch has no original delivery registration')
     if entry.receiver is not receiver or entry.receiver_identity != owner:
         raise DataflowError('FENCED', 'Registered dispatch changed its original receiver')
-    if entry.admitted or entry.released or entry.consumed_rows or entry.queue_state in ('direct', 'accepted'):
+    if entry.admitted or entry.released or entry.consumed_rows or entry.queue_state in ('direct', 'whole_direct', 'accepted'):
         return ()
     payload = entry.offer if entry.offer is not None else entry.payload
     if payload is None:

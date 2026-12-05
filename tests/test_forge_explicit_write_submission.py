@@ -31,8 +31,8 @@ import pyarrow as pa
 from demiflow.lance.model import LanceWriteSpec
 def run(*,destination,scope):
     target=LanceWriteSpec(destination['uri'],mode=destination['mode'],
-        expected_version=destination['expected_version'],schema=pa.schema([('id',pa.int64())]))
-    return data.range(3).write(target,mode=destination['mode'],commit_scope=scope).run()
+        expected_version=destination['expected_version'],commit_scope=scope,schema=pa.schema([('id',pa.int64())]))
+    return data.range(3).write(target,mode=destination['mode']).run()
 '''
 
 

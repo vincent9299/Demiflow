@@ -61,12 +61,13 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts, source_domains=N
             and n.kernel.configuration.get('concurrency', 1) == 1
             and not n.kernel.configuration.get('streaming_map')
             and not n.kernel.configuration.get('flush_interval')) for n in graph.nodes))
-    # A default four-worker linear pipeline must not park every pure map just
-    # because it has more than four logical stages. Reuse the already supported
-    # source + suffix ownership, preserving every original logical kernel.
+    # An unset worker ceiling also permits the existing source + suffix layout.
+    # An unlimited ceiling is not a requirement to retain a separate physical
+    # owner for every pure linear map. The original summed memory, per-host
+    # resource and checkpoint proofs below still admit the complete suffix.
     # Broader/shared DAGs retain their existing small-worker rules.
-    linear_suffix = (policy.provider == 'local' and policy.max_active_workers is not None
-        and policy.max_active_workers >= 2 and over_workers
+    linear_suffix = (policy.provider == 'local'
+        and (policy.max_active_workers is None or policy.max_active_workers >= 2 and over_workers)
         and len(graph.sources) == len(graph.terminals) == 1
         and all(len(incoming.get(n.occurrence_id, ())) <= 1
                 and len(outgoing.get(n.occurrence_id, ())) <= 1 for n in graph.nodes)

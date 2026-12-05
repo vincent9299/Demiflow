@@ -10,6 +10,15 @@ from demiflow.execution.contracts.record_codec import (
 from .segments import RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA
 
 
+def record_leaf_metadata_bound(*, origin, rows, payload_bytes, material_refs, bounds):
+    """Exact closed metadata ceiling for already fixed original dependencies."""
+    from demiflow.execution.contracts.record_codec import _record_metadata, _json_shape
+    record = Record(record_id='f' * 64, source_position={'scope': origin, 'ordinal': rows - 1},
+        inline={}, payload_ref=None, encoded_bytes=payload_bytes, sequence=rows - 1,
+        material_refs=material_refs)
+    return _json_shape(_record_metadata(record), bounds.max_control_bytes)[0]
+
+
 class ReservedRecordLeaf:
     """One fixed-count typed leaf; the original scratch owns all disk capacity.
 
@@ -19,7 +28,7 @@ class ReservedRecordLeaf:
     Values follow Record's original non-null inline contract: nested nulls are
     allowed; a bare None means absent inline payload in that existing format.
     """
-    def __init__(self, store, bounds, *, rows, payload_bytes, origin, retained=0):
+    def __init__(self, store, bounds, *, rows, payload_bytes, origin, retained=0, metadata_limit=None):
         identifier(origin)
         if (type(rows) is not int or not 0 < rows <= bounds.max_output_rows
                 or type(payload_bytes) is not int or not 0 < payload_bytes <= bounds.max_row_bytes
@@ -28,7 +37,11 @@ class ReservedRecordLeaf:
         self.store, self.bounds = store, bounds
         self.rows, self.payload_bytes, self.origin = rows, payload_bytes, origin
         self.retained = retained
-        self.maximum = frame_storage_bound(rows, rows * payload_bytes, bounds=bounds)
+        from demiflow.execution.contracts.record_codec import _json_shape
+        outer = _json_shape(dict(record_id='f' * 64, sequence=rows - 1), bounds.max_control_bytes)[0]
+        self._metadata_limit = bounds.max_control_bytes if metadata_limit is None else metadata_limit
+        self.maximum = frame_storage_bound(rows, rows * payload_bytes, bounds=bounds,
+            metadata_bytes=self._metadata_limit, outer_metadata_bytes=outer)
         if self.maximum > bounds.max_spill_bytes:
             raise DataflowError('BUDGET_EXCEEDED', 'Fixed record leaf exceeds original storage')
         self.count = 0
@@ -71,6 +84,8 @@ class ReservedRecordLeaf:
                         source_position={'scope': self.origin, 'ordinal': self.count},
                         inline=value, payload_ref=None, encoded_bytes=size, sequence=self.count,
                         material_refs=material_refs)
+        from demiflow.execution.contracts.record_codec import _record_metadata, _json_shape
+        _json_shape(_record_metadata(record), self._metadata_limit)
         _, parts = frame_parts(record, self.bounds, resident_bytes=self.bounds.max_resident_bytes,
                                retained=self.retained)
         try:

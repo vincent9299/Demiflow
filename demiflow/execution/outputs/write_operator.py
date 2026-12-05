@@ -389,6 +389,8 @@ class GraphWriteService:
                 original = stream_scope(self.run.journal, self.action.action_id, command.operation_id)
                 expected = dict(schema=_SCHEMA, node_id=node.occurrence_id, request=body,
                     target=config['target'], options=sealed_write_options(config))
+                if config['target_kind'] == 'datasink' and original is not None and 'target_kind' in original:
+                    expected['target_kind'] = 'datasink'
                 fact = self.run.journal.latest_execution_commit(command.operation_id)
                 if (original != expected or fact is None or fact['status'] == 'pending'
                         or fact['prepared'] is None):
@@ -477,8 +479,9 @@ class GraphWriteService:
         """Settle original F scopes before E can retire candidate materials.
 
         This proves no input frontier and never manufactures a parent cut.
-        Pending intents without preparation remain pending. Only the original
-        coordinator may reconcile an already prepared publication.
+        Batch intents can replay their authenticated stored members through
+        their original coordinator. Whole writes still require their original
+        preparation or replayed input before a first prepare.
         """
         if not self.action.replaying:
             return
@@ -603,6 +606,8 @@ class GraphWriteService:
         options = sealed_write_options(config)
         expected = dict(schema=_SCHEMA, node_id=node.occurrence_id, request=body,
                         target=config['target'], options=options)
+        if config['target_kind'] == 'datasink' and 'target_kind' in declaration:
+            expected['target_kind'] = 'datasink'
         from demiflow.execution.contracts.record_selection import MEDIA as SELECTION_MEDIA
         from demiflow.execution.contracts.record_codec import SEAL_MEDIA_TYPE
         manifest = ArtifactRef(**body['manifest'])
@@ -687,8 +692,16 @@ class GraphWriteService:
                             max_bytes=bounds.max_control_bytes, media_type=CODE_PIN_MEDIA)
             if node.program_ref is None:
                 raise DataflowError('INVALID_CONTRACT', 'Custom write has no original sealed target program')
+            # Decode inside this original serial publication workspace and
+            # the run's remaining absolute deadline, before constructing the
+            # target. Retained targets have already reduced bounds_for(node).
+            import time
+            deadline = min(time.monotonic() + bounds.timeout_ms / 1000,
+                self.run.started + self.run.limits['timeout_s'],
+                time.monotonic() + self.run.deadline - time.time())
             program = verify_dataflow_program(node.program_ref,
-                expected_pin=pin['programs'][node.occurrence_id], store=self.store, bounds=bounds)
+                expected_pin=pin['programs'][node.occurrence_id], store=self.store, bounds=bounds,
+                loading_bytes=bounds.max_resident_bytes, deadline=deadline)
             target = program.value
             if config.get('write_selection'):
                 from demiflow.data.plan import CallableSpec
@@ -724,6 +737,8 @@ class GraphWriteService:
         scope_id = command.operation_id
         declaration = dict(schema=_SCHEMA, node_id=node.occurrence_id,
                            request=body, target=config['target'], options=options)
+        if config['target_kind'] == 'datasink':
+            declaration['target_kind'] = 'datasink'
         self.run.journal.bind_commit_scope(self.run.fence, scope_id, self.action.action_id, declaration)
         scope = RunAction(self.run, scope_id, declaration)
         limits = dict(memory_bytes=bounds.max_resident_bytes,

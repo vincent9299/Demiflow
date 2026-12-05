@@ -8,6 +8,10 @@ specific to CPython 3.11's object layout. Other layouts require a new proof.
 from __future__ import annotations
 
 import builtins
+import contextvars
+import threading
+from collections import deque
+import dis
 import abc
 import enum
 import functools
@@ -31,9 +35,11 @@ from demiflow.data import datasink as _sink_declarations
 from demiflow.data import sources as _source_nodes
 from demiflow.data import training as _training_declarations
 from demiflow.execution.sources import literal_source as _literal_declarations
+from demiflow.execution.sources import materialized_input as _input_declarations
 from demiflow.execution.outputs import dataflow_handles as _materialized_declarations
 from demiflow.lance import model as _write_declarations
 from demiflow.operators.request_client import RequestClient as _RequestClient
+from demiflow.operators import admission as _admission_declarations
 
 PROFILE = 'demiflow.program.recipe.cpython311.64.arrow25.v2'
 LIVE_PROFILE = 'demiflow.program.live.cpython311.64.arrow25.v2'
@@ -56,7 +62,7 @@ _TYPE_CONSTANTS = {'NoneType': type(None), 'EllipsisType': type(Ellipsis),
 
 def _annotation(value):
     """Check operands before stdlib union equality/hash can call user hooks."""
-    if value is typing.Any or type(value) is type:
+    if value is typing.Any or type(value) in (type, typing._TypedDictMeta):
         return value
     if type(value) in (types.UnionType, types.GenericAlias):
         if type(value) is types.GenericAlias:
@@ -117,7 +123,7 @@ def _resolve(module, name):
     value = sys.modules.get(module)
     for part in name.split('.'):
         if value is None or not isinstance(value, (type, types.ModuleType)):
-            _fail('Program reference is not an already-loaded declaration')
+            _fail('Program reference is not an already-loaded declaration: ' + module + '.' + name)
         value = vars(value).get(part)
     if not isinstance(value, (type, types.FunctionType, types.BuiltinFunctionType)):
         _fail('Program reference does not name a declaration')
@@ -236,6 +242,38 @@ def recipe(value, *, maximum, allow_live=False):
         kind = type(value)
         if allow_live and kind.__module__ == '_thread' and kind.__name__ in ('lock', 'RLock'):
             record = ('live_resource', kind.__name__)
+        elif allow_live and kind is contextvars.ContextVar:
+            # A current-attempt binding keeps the original variable. Both its
+            # default and its current value can retain objects; traverse them
+            # with the same finite recipe budget, without reconstructing the
+            # native ContextVar or running a business callback.
+            try:
+                default = contextvars.Context().run(value.get)
+            except LookupError:
+                default = None
+            record = ('live_object', 'ContextVar', child((value.name, default, value.get(default))))
+        elif allow_live and kind in (threading.Event, threading.Barrier, threading.Condition):
+            state = dict(object.__getattribute__(value, '__dict__'))
+            fields = {threading.Event: {'_cond', '_flag'},
+                      threading.Barrier: {'_cond', '_action', '_timeout', '_parties', '_state', '_count'},
+                      threading.Condition: {'_lock', 'acquire', 'release', '_release_save',
+                                            '_acquire_restore', '_is_owned', '_waiters'}}
+            if set(state) - fields[kind]:
+                _fail('Live synchronization object has unproved additional state')
+            if kind is threading.Condition:
+                lock = state['_lock']
+                for name in ('acquire', 'release', '_release_save', '_acquire_restore', '_is_owned'):
+                    method = state.pop(name, None)
+                    if method is not None and (type(method) is not types.BuiltinMethodType
+                            or method.__self__ is not lock):
+                        _fail('Live condition has an unproved lock callback')
+                waiters = state['_waiters']
+                if type(waiters) is not deque or waiters:
+                    _fail('Live condition must be quiescent at program admission')
+                state['_waiters'] = ()
+            # This record is a retained-shape proof only. The cold decoder
+            # cannot recreate a live synchronization owner from it.
+            record = ('live_object', kind.__name__, child(state))
         elif kind in _ATOMS:
             if kind is str:
                 size += 4 * len(value)
@@ -270,7 +308,11 @@ def recipe(value, *, maximum, allow_live=False):
         elif kind is types.FunctionType:
             names = set()
             def globals_used(code):
-                names.update(code.co_names)
+                # Attribute and method names are not global dependencies.
+                # Capturing a coincidentally named global can pull unrelated
+                # driver-only declarations into an otherwise passive program.
+                names.update(instruction.argval for instruction in dis.get_instructions(code)
+                    if instruction.opname in {'LOAD_GLOBAL', 'STORE_GLOBAL', 'DELETE_GLOBAL', 'LOAD_NAME'})
                 for const in code.co_consts:
                     if type(const) is types.CodeType:
                         globals_used(const)
@@ -296,6 +338,14 @@ def recipe(value, *, maximum, allow_live=False):
                 record = ('cell', child(value.cell_contents))
             except ValueError:
                 record = ('cell', None)
+        elif kind is typing._TypedDictMeta:
+            allowed = {'__module__', '__annotations__', '__orig_bases__', '__dict__', '__weakref__',
+                       '__doc__', '__required_keys__', '__optional_keys__', '__total__'}
+            if set(vars(value)) - allowed or value.__bases__ != (dict,):
+                _fail('TypedDict declaration contains non-schema class behavior')
+            record = ('typed_dict', value.__name__, value.__module__, value.__qualname__,
+                child(value.__annotations__), child(value.__required_keys__),
+                child(value.__optional_keys__), value.__total__)
         elif kind in (type, abc.ABCMeta):
             if any('__del__' in vars(base) for base in value.__mro__):
                 _fail('Program finalizer is outside the passive reconstruction profile')
@@ -323,7 +373,11 @@ def recipe(value, *, maximum, allow_live=False):
         elif kind is types.ModuleType:
             # Business modules are passive namespaces. Reconstruct captured
             # definitions; never execute their top-level source on loading.
-            if value.__name__.split('.')[0] in sys.stdlib_module_names:
+            if (value.__name__.split('.')[0] in sys.stdlib_module_names
+                    or value.__name__ == 'pyarrow' and sys.modules.get('pyarrow') is value):
+                # Arrow is already part of this decoder's fixed ABI profile.
+                # Keep the loaded module reference; traversing its native
+                # classes would require unsupported reconstruction hooks.
                 record = ('module_reference', value.__name__)
             elif value.__name__.startswith('demiflow.'):
                 record = ('module_reference', value.__name__)
@@ -457,9 +511,9 @@ def _analyse_document(value, *, metadata, maximum):
         'function': 10, 'cell': 2, 'class': 6, 'staticmethod': 2, 'classmethod': 2,
         'property': 5, 'partial': 5, 'method': 3, 'module': 3,
         'module_reference': 2, 'path': 2, 'bytearray': 2, 'range': 4, 'object': 4,
-        'enum': 3, 'live_resource': 2, 'arrow_schema': 3, 'arrow_field': 5, 'arrow_type': 3,
+        'enum': 3, 'live_resource': 2, 'live_object': 3, 'arrow_schema': 3, 'arrow_field': 5, 'arrow_type': 3,
         'type_constant': 2, 'union': 2, 'generic_alias': 3, 'request_client': 2,
-        'arrow_csv_read_options': 8}
+        'arrow_csv_read_options': 8, 'typed_dict': 8}
     if len(nodes) > 100000:
         _fail('Program recipe exceeds its structural limit', 'CORRUPT_ARTIFACT')
     layouts, visiting = {}, set()
@@ -511,7 +565,7 @@ def _analyse_document(value, *, metadata, maximum):
         tag = record[0]
         # Heap types include their MRO, slots, method caches and dictionaries;
         # code/function/object headers use separate caps, not a payload ratio.
-        retained += {'class': 65536, 'code': 16384, 'function': 2048, 'live_resource': 16384, 'arrow_schema': 65536, 'arrow_field': 65536, 'arrow_type': 65536}.get(tag, 512)
+        retained += {'class': 65536, 'typed_dict': 65536, 'code': 16384, 'function': 2048, 'live_resource': 16384, 'arrow_schema': 65536, 'arrow_field': 65536, 'arrow_type': 65536}.get(tag, 512)
         if tag in ('list', 'tuple', 'set', 'frozenset', 'dict', 'mapping', 'code'):
             if type(record[1]) is not list:
                 _fail('Invalid program sequence instruction', 'CORRUPT_ARTIFACT')
@@ -668,7 +722,8 @@ def decode(raw, *, loading_bytes, deadline, retained_bytes, decode_peak_bytes, s
         elif tag == 'module_reference':
             name = args[0]
             if (type(name) is not str or name not in sys.modules or
-                    name.split('.')[0] not in sys.stdlib_module_names and not name.startswith('demiflow.')):
+                    name.split('.')[0] not in sys.stdlib_module_names
+                    and not name.startswith('demiflow.') and name != 'pyarrow'):
                 _fail('Program requires an unproved module import')
             result = sys.modules[name]
         elif tag == 'code':
@@ -695,6 +750,17 @@ def decode(raw, *, loading_bytes, deadline, retained_bytes, decode_peak_bytes, s
             result = types.FunctionType(code_value, namespace_value,
                 code_value.co_name,
                 get(defaults), get(closure))
+            values[index] = result
+            pending.append((index, tag, args))
+        elif tag == 'typed_dict':
+            name, module, qualname, annotations, required, optional, total = args
+            if any(type(v) is not str for v in (name, module, qualname)) or type(total) is not bool:
+                _fail('Invalid passive TypedDict declaration', 'CORRUPT_ARTIFACT')
+            # Only the fixed stdlib metaclass creates an empty schema shell.
+            # Its passive annotations are installed after all containers fill.
+            result = typing.TypedDict(name, {}, total=total)
+            type.__setattr__(result, '__module__', module)
+            type.__setattr__(result, '__qualname__', qualname)
             values[index] = result
             pending.append((index, tag, args))
         elif tag == 'class':
@@ -842,6 +908,16 @@ def decode(raw, *, loading_bytes, deadline, retained_bytes, decode_peak_bytes, s
             value.__module__, value.__qualname__ = args[5:7]
             value.__dict__.update(get(args[7]))
             value.__annotations__ = get(args[8])
+        elif tag == 'typed_dict':
+            annotations, required, optional = (get(i) for i in args[3:6])
+            if (type(annotations) is not dict or any(type(k) is not str for k in annotations)
+                    or type(required) is not frozenset or type(optional) is not frozenset
+                    or any(type(k) is not str for k in required | optional)
+                    or required & optional or required | optional != annotations.keys()):
+                _fail('Invalid passive TypedDict members', 'CORRUPT_ARTIFACT')
+            type.__setattr__(value, '__annotations__', annotations)
+            type.__setattr__(value, '__required_keys__', required)
+            type.__setattr__(value, '__optional_keys__', optional)
         elif tag == 'class':
             for key, item in get(args[4]).items():
                 if key != '__slots__':

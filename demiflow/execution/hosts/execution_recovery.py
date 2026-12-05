@@ -519,6 +519,12 @@ def _recover_scopes(journal, configuration, fence, reader, deadline, *, preserve
                                 ('run_id', configuration['run_id']), ('scope_id', scope['scope_id']),
                                 ('allocation_id', allocation))):
                             raise ResourceError('ARTIFACT_MISMATCH', 'Original child census owner changed')
+                        if owner['attempt'] == attempt:
+                            # Current-attempt cleanup has already verified the
+                            # exact physical exit above. A recovery certificate
+                            # is only for an authenticated earlier attempt.
+                            row = coverage = owner = None
+                            continue
                         evidence = row['document'].get('evidence_ref')
                         verification = dict(schema='demiflow.unit_exit_verification.v1',
                             run_id=owner['run_id'], prior_attempt=owner['attempt'], scope_id=scope['scope_id'],

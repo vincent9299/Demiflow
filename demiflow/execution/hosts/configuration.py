@@ -721,10 +721,10 @@ def instance_control_requirements(graph, stages, *, bounds):
     return project(graph, stages, bounds=bounds)
 
 
-def control_carrier_requirements(execution, *, bounds):
+def control_carrier_requirements(execution, *, bounds, hosts=()):
     """Expose the passive original transport specification to 04/03 callers."""
     from .control_carrier import control_carrier_requirements as project
-    return project(execution, bounds=bounds)
+    return project(execution, bounds=bounds, hosts=hosts)
 
 
 def driver_control_raw_window(policy):

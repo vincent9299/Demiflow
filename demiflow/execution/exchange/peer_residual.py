@@ -79,6 +79,11 @@ def non_native_retained_bytes(peer, *, entries=None):
     amount = peer._snapshot_metadata_bytes + peer._query_bytes
     if entries is None: entries = (*peer._buffers.values(), *peer._borrows.values())
     for entry in entries:
+        if getattr(entry, 'cleanup_resident_bytes', 0) and not entry.closed:
+            # Physical close owns these bytes outside the peer lock. Keep the
+            # last complete entry charge without pinning the closing mapping.
+            amount += entry.cleanup_resident_bytes
+            continue
         body = entry.body if hasattr(entry, 'body') else entry.core
         # Original entry/index, views, reader/borrow holders and descriptors.
         amount += 512 + 192 * len(entry.views)
@@ -95,6 +100,20 @@ def non_native_retained_bytes(peer, *, entries=None):
     amount += sum(metadata_structure_bound(value) + 128 for value in peer._probes.values())
     if not 0 <= amount < 2**63:
         raise DataflowError('BUDGET_EXCEEDED', 'Peer residual exceeds int63')
+    return amount
+
+
+def borrow_cleanup_residency(entry, *, bounds):
+    """Freeze a conservative scalar charge before physical cleanup starts."""
+    from ..contracts.buffer_layout import retained_buffer_bytes
+    from .dataflow_transport import _record_body_views
+    amount = (512 + 192 * len(entry.views) + 256 * entry.roots + entry.exported_metadata
+              + ordinary_body_bytes(entry.core, bounds=bounds))
+    if entry.layout is not None:
+        amount += metadata_structure_bound(entry.layout)
+    if not entry.shared_backing:
+        views = entry.views or (_record_body_views(entry.core) if type(entry.core) is tuple else ())
+        amount += retained_buffer_bytes(tuple(views))
     return amount
 
 
@@ -125,6 +144,8 @@ def full_residency(peer, *, extra=None, after_published_release=False):
     if extra is not None: entries += (extra,)
     views = []
     for entry in entries:
+        if getattr(entry, 'cleanup_resident_bytes', 0) and not entry.closed:
+            continue  # Its unchanged closing charge is already in residual.
         if getattr(entry, 'shared_backing', False): continue
         body = entry.body if hasattr(entry, 'body') else entry.core
         if type(body) is BufferBlock and buffer_block_resident_charge(body) == 0: continue

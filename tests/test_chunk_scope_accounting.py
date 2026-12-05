@@ -23,6 +23,12 @@ from test_host_domain_proofs import declaration
 
 @contextmanager
 def original_source(tmp_path, monkeypatch):
+    # Select an actual validated durable candidate for this journal component
+    # test; the ordinary optimizer may now keep whole on an equal-width tie.
+    from demiflow.planning import dataflow_chunks
+    monkeypatch.setattr(dataflow_chunks, 'prefer_chunk_candidate',
+        lambda graph, whole, candidate: bool(candidate.chunk_policies) and
+        all(cp.handoff_mode == 'durable_incremental' for cp in candidate.chunk_policies.values()))
     # The finite durable domain needs the provider declaration AND the real
     # bidirectional filesystem/lock probe performed by ordinary preparation.
     # Two admitted workers let the actual planner prove a chunk pipeline; a

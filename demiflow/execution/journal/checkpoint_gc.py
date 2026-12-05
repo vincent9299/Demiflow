@@ -106,7 +106,8 @@ def begin(journal, fence, action_id, *, pause_id, expected_revision, confirmed_c
         if work is not None:
             _digest(work)
     from demiflow.execution.seal.sealed_plans import load_execution_plan
-    sealed = load_execution_plan(journal.directory, action_id, _max_carrier_bytes=bounds.max_control_bytes)
+    sealed = load_execution_plan(journal.directory, action_id,
+        _max_carrier_bytes=bounds.max_control_bytes, purpose='confirmed_results')
     store_id = sealed['physical'].policy.store_id
     with journal.execution_guard(fence) as db:
         migrate(db)

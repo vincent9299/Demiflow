@@ -1,5 +1,5 @@
 """Logical release consumes original material and RPC evidence, preserving the host."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
@@ -61,8 +61,15 @@ def _bound_worker(tmp_path, *, partitions=('partition-1',), configure=None):
                             int(time.time() * 1000) + 100000)
         work = PartitionWork('demiflow.partition_work.v1', compute_whole_work_id(action, 0, stage, partition),
                              stage, partition, (), ())
-        service.register_worker(lease, ('occurrence',), work=work, assignment_epoch=3)
-        client = WorkerJournalClient(transport=_Loopback(root, service), lease=lease, bounds=root._bounds, action_id=action)
+        service.register_worker(lease, (identity('occurrence'),), work=work, assignment_epoch=3)
+        from demiflow.execution.contracts.dataflow import WorkerAssignment, SealedExecution
+        from test_runtime_v3_c import make
+        stage_spec = make('StageSpec', stage_id=stage, occurrences=(identity('occurrence'),), partitions=partitions)
+        assignment = WorkerAssignment('demiflow.dataflow_assignment.v3', run.ref.run_id, action,
+            run.attempt, run.fence, identity('fixture-plan'), 0, lease,
+            SealedExecution(grant, grant, (), grant, grant, (), grant), (stage_spec,), (), (), (), (), root._bounds)
+        client = WorkerJournalClient(transport=_Loopback(root, service), lease=lease, bounds=root._bounds,
+                                     action_id=action, assignment=assignment)
         client._grant_doc = {'run_id': run.ref.run_id, 'attempt': run.attempt, 'fence': run.fence,
                              'scope_id': 'scope-1', 'controller_epoch': run.attempt}
         view = client.bind_work(work, assignment_epoch=3)
@@ -76,7 +83,7 @@ def _bound_worker(tmp_path, *, partitions=('partition-1',), configure=None):
 
 
 def _close_business(service, lease, work, epoch):
-    service.register_worker(lease, ('occurrence',), work=work, assignment_epoch=epoch, business_enabled=False)
+    service.register_worker(lease, (identity('occurrence'),), work=work, assignment_epoch=epoch, business_enabled=False)
 
 
 def _release(service, lease, work, ref, epoch=3):
@@ -133,7 +140,8 @@ def test_pending_rpc_and_unread_reply_prevent_release_and_late_rpc_cannot_reopen
         _close_business(service, lease, work, 3)
         store.release_closure(ref, owner=owner)
         command = ArtifactCommand(identity(['queued-cleanup']), 'inspect', ref, 'original-pin', 0)
-        event = client._event('artifact', command.operation_id, asdict(command))
+        event = client._event('artifact', command.operation_id,
+            {name: value for name, value in asdict(command).items() if name != 'kernel_scope'})
         original = service.dispatch
         running = Event()
         complete = Event()
@@ -174,10 +182,10 @@ def test_pending_rpc_and_unread_reply_prevent_release_and_late_rpc_cannot_reopen
 
         next_work = replace(work, work_id=identity(['next authorized work']))
         with pytest.raises(DataflowError, match='advance'):
-            service.register_worker(lease, ('occurrence',), work=next_work, assignment_epoch=3)
+            service.register_worker(lease, (identity('occurrence'),), work=next_work, assignment_epoch=3)
         longer = replace(lease, expires_at_ms=lease.expires_at_ms + 5000)
         service.renew_worker(longer)
-        service.register_worker(lease, ('occurrence',), work=next_work, assignment_epoch=4)
+        service.register_worker(lease, (identity('occurrence'),), work=next_work, assignment_epoch=4)
         active = service._worker_binding(lease.allocation_id)
         assert active['work_id'] == next_work.work_id and active['assignment_epoch'] == 4
         assert active['partition_id'] == next_work.partition_id
@@ -229,8 +237,8 @@ def test_rebound_lease_resource_budget_and_batch_membership_use_only_the_authent
         policy.max_attempts, policy.redirects, policy.total_timeout_s)
 
     def configure(service):
-        service.bind_resource_budget_declarations({'occurrence': declaration}, scope_id='scope-1', plan_revision=0)
-        service._batch_nodes = {'occurrence': {'max_batch': 2, 'partitions': parts}}
+        service.bind_resource_budget_declarations({identity('occurrence'): declaration}, scope_id='scope-1', plan_revision=0)
+        service._batch_nodes = {identity('occurrence'): {'max_batch': 2, 'partitions': parts}}
 
     with _bound_worker(tmp_path, partitions=parts, configure=configure) as setup:
         root, service, lease, first, old_view, old_store = setup
@@ -240,20 +248,23 @@ def test_rebound_lease_resource_budget_and_batch_membership_use_only_the_authent
 
         def budget_command(partition, sequence, step, **fields):
             record = identity(['same-action-disjoint-partition-budget', partition])
-            scope = resource_budget_scope(action, 'occurrence', record, declaration.declaration_digest)
+            scope = resource_budget_scope(action, identity('occurrence'), record, declaration.declaration_digest)
             if step == 'open':
                 fields = {'record_id': record, 'declaration_digest': declaration.declaration_digest}
             return NativeJournalCommand(
-                resource_budget_operation_id(action, 'occurrence', scope, step, sequence),
-                'resource_budget', action, 'occurrence', scope, None, None, None,
+                resource_budget_operation_id(action, identity('occurrence'), scope, step, sequence),
+                'resource_budget', action, identity('occurrence'), scope, None, None, None,
                 dict(step=step, scope_id=scope, sequence=sequence, **fields))
 
         def membership(view, store, part):
+            work_id, epoch = view._work_binding
+            work = PartitionWork('demiflow.partition_work.v1', work_id, lease.stage_id,
+                parts[0] if view is old_view else parts[1], (), ())
             return NativeBatchMembership(SimpleNamespace(journal=view, store=store, bounds=root._bounds,
-                assignment=SimpleNamespace(action_id=action)), 'occurrence', part)
+                work=work, assignment_epoch=epoch, assignment=SimpleNamespace(action_id=action)), identity('occurrence'), part)
 
         assert membership(old_view, old_store, parts[0]).expected(0) is None
-        with pytest.raises(DataflowError, match='authenticated work partition'):
+        with pytest.raises(DataflowError, match='original work and epoch'):
             membership(old_view, old_store, parts[1]).expected(0)
         assert old_view.native_request(budget_command(parts[0], 1, 'open')).value['admitted']
         assert old_view.native_request(budget_command(parts[0], 2, 'start', expected_attempt=1)).value['attempt'] == 1
@@ -268,11 +279,11 @@ def test_rebound_lease_resource_budget_and_batch_membership_use_only_the_authent
         _release(service, lease, first, ref)
         second = replace(first, partition_id=parts[1],
                          work_id=compute_whole_work_id(action, 0, first.stage_id, parts[1]))
-        service.register_worker(lease, ('occurrence',), work=second, assignment_epoch=4)
+        service.register_worker(lease, (identity('occurrence'),), work=second, assignment_epoch=4)
         new_view = old_view._root.bind_work(second, assignment_epoch=4)
         with closing(root.with_journal(new_view)) as new_store:
             assert membership(new_view, new_store, parts[1]).expected(0) is None
-            with pytest.raises(DataflowError, match='authenticated work partition'):
+            with pytest.raises(DataflowError, match='original work and epoch'):
                 membership(new_view, new_store, parts[0]).expected(0)
             with pytest.raises(DataflowError, match='owned by another sender'):
                 new_view.native_request(budget_command(parts[0], 4, 'finish', attempt=1, used_bytes=0))
@@ -290,7 +301,8 @@ def test_submit_cannot_admit_old_rpc_concurrently_with_revoking_work(tmp_path, m
         _close_business(service, lease, work, 3)
         store.release_closure(ref, owner=owner)
         command = ArtifactCommand(identity(['late-racing-inspect']), 'inspect', ref, 'first-pin', 0)
-        event = client._event('artifact', command.operation_id, asdict(command))
+        event = client._event('artifact', command.operation_id,
+            {name: value for name, value in asdict(command).items() if name != 'kernel_scope'})
         releasing, allow_release, submit_at_lock, authorized = (Event() for _ in range(4))
         original_release = service._journal.release_work_binding
         original_auth = service._authorize_worker_rpc
@@ -337,10 +349,12 @@ def test_submit_cannot_admit_old_rpc_concurrently_with_revoking_work(tmp_path, m
 
 
 def test_actual_worker_releases_handoff_without_retiring_its_physical_instance(tmp_path, monkeypatch):
+    from test_checkpoint_finite_sdk import separated as _require_separate_stages
+    _require_separate_stages(monkeypatch)
     bound = {}
-    done = []
+    done, producer_owners = [], []
     register = DriverJournalService.register_worker
-    original_push = WorkerGraphRunner._push_node
+    original_push = WorkerGraphRunner._push_node_steps
 
     def capture(service, lease, occurrences, **options):
         result = register(service, lease, occurrences, **options)
@@ -348,9 +362,9 @@ def test_actual_worker_releases_handoff_without_retiring_its_physical_instance(t
             bound[lease.allocation_id] = (service, lease, occurrences, options['work'], options['assignment_epoch'])
         return result
 
-    def push(runner, occurrence, input_port, record):
+    def push(runner, occurrence, input_port, record, graph_owner):
         if done or runner.e._node_specs[occurrence].kind != 'transform':
-            return original_push(runner, occurrence, input_port, record)
+            return original_push(runner, occurrence, input_port, record, graph_owner)
         worker = runner.services.journal
         service, lease, occurrences, work, epoch = bound[worker._lease.allocation_id]
         store = runner.services.store
@@ -362,14 +376,19 @@ def test_actual_worker_releases_handoff_without_retiring_its_physical_instance(t
         _release(service, lease, work, ref, epoch)
         assert service._leases[lease.allocation_id] == lease
         assert service._worker_binding(lease.allocation_id)['work_id'] is None
+        producer_owners.append(owner)
         done.append(ref)
         raise DataflowError('CANCELLED', 'original worker release probe ended')
 
     monkeypatch.setenv('DEMIFLOW_RESOURCE_ROOT', str(tmp_path / 'capacity'))
     monkeypatch.setattr(DriverJournalService, 'register_worker', capture)
-    monkeypatch.setattr(WorkerGraphRunner, '_push_node', push)
+    monkeypatch.setattr(WorkerGraphRunner, '_push_node_steps', push)
     with (pytest.raises(DataflowError, match='original worker release probe ended'),
-          RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread', workers=1)):
-        data.range(1).map(lambda row: row).take_all(max_rows=1, max_bytes=65536)
+          RunContext.start(tmp_path / 'run', execution=ExecutionConfig(worker_mode='thread', workers=1)) as run):
+        data.range(1).map(lambda row: row).take_all(max_rows=1, max_bytes=1024**2)
     assert len(done) == 1
-    assert run.journal.artifact_owners(done[0], limit=10)[0] == ('driver-handoff',)
+    owners, cursor = run.journal.artifact_owners(done[0], limit=10)
+    assert cursor is None and 'driver-handoff' in owners and producer_owners[0] not in owners
+    with run.journal._connection() as db:
+        assert not db.execute('SELECT 1 FROM artifact_owner WHERE digest=? AND worker_origin IS NOT NULL',
+                              (done[0].digest,)).fetchone()

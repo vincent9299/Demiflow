@@ -1,6 +1,8 @@
 """Failures release the original program reader before its scratch owner."""
 from contextlib import contextmanager
 import hashlib
+import time
+from demiflow.execution.seal import program_codec as codec
 
 import cloudpickle
 import pytest
@@ -15,7 +17,8 @@ from demiflow.execution.seal.sealed_plans import sealed_read_bounds
 def test_copy_failure_closes_payload_reader_before_scratch(monkeypatch, readonly, cleanup_fails):
     import demiflow.resources.capacity as capacity
     events = []
-    raw = cloudpickle.dumps({'sealed': True})
+    raw, retained, peak = codec.encode({'sealed': True}, maximum=sealed_read_bounds().max_resident_bytes)
+    proof = dict(decoder_profile=codec.PROFILE, retained_bytes=retained, decode_peak_bytes=peak)
     copy_error = OSError('copy failed')
     ref = ArtifactRef(hashlib.sha256(raw).hexdigest(), len(raw), 'store', 'payload',
                       'application/octet-stream')
@@ -40,6 +43,8 @@ def test_copy_failure_closes_payload_reader_before_scratch(monkeypatch, readonly
                 self.write_at(0, chunk)
         def write_at(self, position, chunk):
             raise copy_error
+        def write(self, chunk):
+            raise copy_error
 
     @contextmanager
     def temporary(**kwargs):
@@ -59,9 +64,10 @@ def test_copy_failure_closes_payload_reader_before_scratch(monkeypatch, readonly
     store.readonly = readonly
     reader = Reader()  # Retain the reader: traceback/GC is not release evidence.
     monkeypatch.setattr(capacity, 'allocation_temporary_file', temporary)
-    monkeypatch.setattr(cloudpickle, 'load', lambda *a: pytest.fail('decoded incomplete payload'))
+    monkeypatch.setattr(codec, 'decode', lambda *a, **k: pytest.fail('decoded incomplete payload'))
     with pytest.raises(OSError) as error:
-        load_payload(reader, store=store, payload_ref=ref, bounds=sealed_read_bounds())
+        load_payload(reader, store=store, payload_ref=ref, bounds=sealed_read_bounds(),
+            loading_bytes=sealed_read_bounds().max_resident_bytes, deadline=time.monotonic()+30, proof=proof)
     assert error.value is copy_error
     assert events == ['reader-close', 'scratch-close']
     if cleanup_fails:
@@ -92,5 +98,7 @@ def test_admission_failure_closes_unconsumed_reader_without_fallback(monkeypatch
     store = PublicModeStore(readonly, events, fail=True)
     with pytest.raises(DataflowError, match='FENCED'):
         load_payload(Reader(), store=store, payload_ref=ArtifactRef('a' * 64, 1, 'store', 'payload',
-                     'application/octet-stream'), bounds=sealed_read_bounds())
+                     'application/octet-stream'), bounds=sealed_read_bounds(),
+            loading_bytes=sealed_read_bounds().max_resident_bytes, deadline=time.monotonic()+30,
+            proof=dict(decoder_profile=codec.PROFILE, retained_bytes=0, decode_peak_bytes=0))
     assert events.count('reader-close') == 1

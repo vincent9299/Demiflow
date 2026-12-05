@@ -174,7 +174,7 @@ def tables():
 PREDICATES = (
     ('admitted', KERNELS, 'if kind not in KERNEL_KINDS:',
      lambda t, kind: kind in t['runtime.kernel_kinds']),
-    ('needs_instance', OPERATOR, "if self._spec.kind in _INSTANCE_KINDS or self._spec.configuration.get('write_selection'):",
+    ('needs_instance', OPERATOR, "if self._adapter.requires_instance:",
      lambda t, kind: kind in t['runtime.instance_kinds']),
     ('row_call', OPERATOR, 'if kind in _RECORD_CALL_KINDS:',   # the kind table's record_call_kinds()
      lambda t, kind: kind in t['runtime.unary_kinds'] or (

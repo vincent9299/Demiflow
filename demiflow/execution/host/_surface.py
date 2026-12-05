@@ -25,6 +25,8 @@ SURFACE = {'constructor_keywords': {'ExecutionConfig': ['worker_mode', 'workers'
              'inspection': {'verify_graph_write_output': ['demiflow.execution.journal.graph_publications', 'verify_graph_write_output'],
                             'NATIVE_SEQUENCE_SUBMISSION_FORMAT': ['demiflow.execution.contracts.pipeline', 'NATIVE_SEQUENCE_SUBMISSION_FORMAT'],
                             'validate_action_permissions': ['demiflow.execution.contracts.pipeline', 'validate_action_permissions'],
+                            'passive_action_closure': ['demiflow.execution.contracts.pipeline', 'passive_action_closure'],
+                            'training_permission_facts': ['demiflow.data.training', 'training_permission_facts'],
                             'describe_write_permission': ['demiflow.execution.outputs.target_grants', 'describe_write_permission'],
                             'verify_graph_write_no_effect': ['demiflow.execution.journal.graph_publications', 'verify_graph_write_no_effect'],
                             'admit_graph_write_target': ['demiflow.execution.journal.graph_publications', 'admit_graph_write_target'],
@@ -106,6 +108,8 @@ SURFACE = {'constructor_keywords': {'ExecutionConfig': ['worker_mode', 'workers'
                          'demiflow.operator_llm.sqlite_journal': {'MAX_DISK_BYTES': ['demiflow/workbench/projects/workspace.py']},
                          'demiflow.operator_llm.template': {'inspect_template': ['demiflow/workbench/definition_contracts.py']},
                          'demiflow.resources.contracts': {'ResourceError': ['demiflow/workbench/runs/native_resources.py']},
+                         'demiflow.resources.capacity': {'ENVELOPE_ENV': ['demiflow/workbench/runs/worker.py'],
+                                                         'inherited_process_allocation': ['demiflow/workbench/runs/worker.py']},
                          'demiflow.resources.device_pool': {'validate_inventory': ['demiflow/workbench/runs/native_resources.py']},
                          'demiflow.resources.process_observation': {'UNIT_ENV': ['demiflow/workbench/conversations/execution.py',
                                                                                  'demiflow/workbench/runs/worker.py'],
@@ -388,7 +392,8 @@ SURFACE = {'constructor_keywords': {'ExecutionConfig': ['worker_mode', 'workers'
                                                   'uri': 'value',
                                                   'version': 'value'}},
  'reexport_origins': {'demiflow.workbench.runs.manager.RunJournal': 'demiflow.execution.host.control.RunJournal'},
- 'reflection_sites': {'demiflow/workbench/runs/native_submission.py:inspect_submission': 'Registered business entry imported in disposable read-only compiler worker; never an engine module loader.',
+ 'reflection_sites': {'demiflow/workbench/runs/plan.py:guarded_plan': 'The single plan-resolution step (forge check, turn-end checks and the Workbench plan preview) imports the registered business entry under the read-only guard in a disposable worker; never an engine module loader.',
+  'demiflow/workbench/runs/native_submission.py:inspect_submission': 'Registered business entry imported in disposable read-only compiler worker; never an engine module loader.',
                       'demiflow/workbench/analysis/trusted_entry.py:main': 'Fixed local worker '
                                                                            'dispatcher selects one '
                                                                            'of four existing '
@@ -404,11 +409,6 @@ SURFACE = {'constructor_keywords': {'ExecutionConfig': ['worker_mode', 'workers'
                                                                             'FunctionType '
                                                                             'code/signature; no '
                                                                             'declaration state.',
-                      'demiflow/workbench/graph/preview.py:preview': 'Existing authorized import '
-                                                                     'of pinned project entry in '
-                                                                     'isolated compiler worker; '
-                                                                     'not an engine dependency '
-                                                                     'loader.',
                       'demiflow/workbench/runs/worker.py:execute': 'Existing authorized import of '
                                                                    'pinned project entry after '
                                                                    'worker guards; not an engine '

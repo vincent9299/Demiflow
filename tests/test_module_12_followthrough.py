@@ -522,26 +522,35 @@ def test_no_effect_material_history_keeps_original_inspection_close_owner(tmp_pa
     from demiflow.execution.outputs.material_batches import MaterialBatchSink
     from demiflow.execution.outputs.write_operator import GraphWriteService, WRITE_SCHEMA
     from demiflow.execution.pipeline.run_context import RunAction
-    target = DocumentLibraryTarget(DocumentLibrary(tmp_path / 'index.sqlite', tmp_path / 'objects'), 'request')
-    with _output_store(tmp_path / 'run') as (run, store, port):
-        declaration = dict(schema=WRITE_SCHEMA, node_id='writer', sink_id='writer',
+    target = DocumentLibraryTarget(DocumentLibrary(tmp_path / 'index.sqlite', tmp_path / 'objects'), 'request',
+        max_bytes=4096, max_document_bytes=4096, max_receipt_bytes=4096, index_cache_mb=1)
+    from test_module_04_runtime_fixtures import prepared
+    # The 4 KiB closed receipt adds 4 KiB of typed Record framing. Keep the
+    # original memory/storage grants; describe that actual publication row.
+    with prepared(tmp_path / 'run', data.from_items([{}]).write(target, mode='append'),
+            limits={'max_row_bytes': 8192, 'max_batch_bytes': 8192}) as ex:
+        run, store, action = ex._action.context, ex._store, ex._action
+        node = next(node for node in ex._graph.nodes if node.kernel.kind == 'WriteOp')
+        writer = node.occurrence_id
+        publication_bounds = ex._graph_write.bounds_for(node)
+        declaration = dict(schema=WRITE_SCHEMA, node_id=writer, sink_id=writer,
             target=target.recovery_identity(), write_options=dict(mode='append', commit_scope='batch'),
             reference=None, request_key=identity('request'), no_effect=None,
             batch=dict(finish=False, rows=1, selected=None), previous_scope=None)
-        run.journal.bind_commit_scope(run.fence, 'original-material-scope', port._action.action_id, declaration)
+        run.journal.bind_commit_scope(run.fence, 'original-material-scope', action.action_id, declaration)
         scope = RunAction(run, 'original-material-scope', declaration)
-        adapter = _BatchSink(scope, declaration, store=store, bounds=store._bounds,
-                             parent_action_id=port._action.action_id)
+        adapter = _BatchSink(scope, declaration, store=store, bounds=publication_bounds,
+                             parent_action_id=action.action_id)
         try:
-            fact = CommitCoordinator(scope).commit(1, outputs={'writer': (adapter, iter([{}]))},
+            fact = CommitCoordinator(scope).commit(1, outputs={writer: (adapter, iter([{}]))},
                                                   position=SourcePosition('members', 1))
         finally:
             adapter.close()
-        native = fact['receipts']['writer']['data']['native']
+        native = fact['receipts'][writer]['data']['native']
         # A finish/empty-selection adapter checks the preceding ACK's material.
         current = MaterialBatchSink(scope, {**declaration, 'no_effect': dict(reason='finish'),
-            'batch': dict(finish=True, rows=0, selected=None)}, store=store, bounds=store._bounds,
-            parent_action_id=port._action.action_id)
+            'batch': dict(finish=True, rows=0, selected=None)}, store=store, bounds=publication_bounds,
+            parent_action_id=action.action_id)
         seen = []
         actual_inspect = DocumentPublicationSink.inspect_recorded
         actual_close = DocumentPublicationSink.close

@@ -93,8 +93,10 @@ def control_value_format_bound(*, encoded_bytes, nodes, copies=6):
 def work_completion_format_bound(limits, *, schema='demiflow.work_completion.v3'):
     """Return finite whole-format maxima, or None for an unknown member proof.
 
-    4096 bytes/128 nodes cover the closed outer frame, 8 identifiers of at
+    4096 bytes/32 value nodes cover the closed outer frame, 9 identifiers of at
     most 128 ASCII characters, 2 digests, 3 int63s, literals and field shells.
+    There are at most 26 payload fields plus the three-field wire envelope.
+    Member subtrees are charged separately, including their container shells.
     Singleton member bounds include their own keys/container punctuation.
     The shared control format proof counts key/value, container/DTO shells and
     text independently of raw ownership. Six resident copies cover
@@ -106,7 +108,7 @@ def work_completion_format_bound(limits, *, schema='demiflow.work_completion.v3'
     if limits is None:
         return None
     encoded = 4096 + sum(limit.count * limit.encoded_bytes for limit in limits.values())
-    nodes = 128 + sum(limit.count * limit.nodes for limit in limits.values())
+    nodes = 32 + sum(limit.count * limit.nodes for limit in limits.values())
     return control_value_format_bound(encoded_bytes=encoded, nodes=nodes)
 
 

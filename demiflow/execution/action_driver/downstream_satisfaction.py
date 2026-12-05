@@ -247,6 +247,17 @@ def publish_inputs(ex, work, value):
             spec = next((s for s in ex._physical.exchanges if s.edge_id==edge.edge_id),None)
             if spec is None:
                 continue
+            original = getattr(ex, '_restored_input_demands', {}).get((edge.edge_id, work.partition_id))
+            if original is not None:
+                if original != work:
+                    raise DataflowError('FENCED', 'Recovered demand changed its original consumer work')
+                # The ACKed closure already belongs to 11. A fresh local
+                # report authorizes this physical assignment's completion;
+                # it cannot replace the old proof used to stop its producer.
+                for target, command in ex._exchange.close_satisfied_outputs(spec, ex._by_partition):
+                    target.send_business(command)
+                    ex._idle.discard(target.worker_identity[0])
+                continue
             evidence = input_evidence(ex,work,port,values)
             if evidence is None:
                 continue  # A shared live branch still owns this physical input.
@@ -375,3 +386,9 @@ def restore_demands(ex):
     inputs={(row['stream']['edge_id'],row['stream']['target_partition']) for row in evidence['demand_edges']}
     for edge,consumer in sorted(inputs):
         ex._exchange.record_input_satisfied(edge,consumer,evidence=frozen(evidence))
+    # This is an index of the exact authenticated input facts just installed
+    # through 11, not a second source of stop permission or completed work.
+    restored = {(row['stream']['edge_id'], row['stream']['target_partition']): row['consumer_work']
+                for row in evidence['demand_edges']}
+    ex._control_residency.reserve_retained(restored)
+    ex._restored_input_demands = restored

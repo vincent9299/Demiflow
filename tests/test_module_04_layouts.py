@@ -1,6 +1,7 @@
 """Logical buckets survive concurrency reductions; fusion consumes static facts."""
 from dataclasses import replace
 from types import SimpleNamespace
+import pytest
 
 from demiflow.data.dataset import Dataset
 from demiflow.data.plan import LogicalPlan
@@ -122,19 +123,27 @@ def test_real_native_aggregate_preserves_result_and_original_source_carrier(tmp_
     assert 'original_scan_batches' in observed
 
 
-def test_real_keyed_join_and_reduce_cover_all_buckets_with_two_workers(tmp_path):
+@pytest.mark.parametrize('roomy', [False, True])
+def test_real_keyed_join_and_reduce_cover_all_buckets_with_two_workers(tmp_path, roomy):
     from demiflow import data
     from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
     from demiflow.execution.seal.sealed_plans import load_execution_plan
-    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(
-            workers=2, partitions=8, worker_mode='thread')) as run:
-        left = data.from_items([{'k': i % 5, 'v': i} for i in range(23)])
-        right = data.from_items([{'k': k, 'w': 2} for k in range(5)])
-        result = left.join(right, on='k').reduce_by_key(
-            'k', lambda state, row: {'k': row['k'], 'total': (state or {}).get('total', 0) + row['v'] * row['w']}
-        ).take_all(max_rows=5, max_bytes=1 << 20)
-        physical = load_execution_plan(run.directory, 'action-1')['physical']
-        graph = load_execution_plan(run.directory, 'action-1')['graph']
+    from contextlib import nullcontext
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    expected = nullcontext() if roomy else pytest.raises(DataflowError, match='control reservation')
+    with expected:
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(
+                workers=2, partitions=8, worker_mode='thread'),
+            limits=({'memory_bytes': 2 << 30, 'max_control_bytes': 256 << 20} if roomy else None)) as run:
+            left = data.from_items([{'k': i % 5, 'v': i} for i in range(23)])
+            right = data.from_items([{'k': k, 'w': 2} for k in range(5)])
+            result = left.join(right, on='k').reduce_by_key(
+                'k', lambda state, row: {'k': row['k'], 'total': (state or {}).get('total', 0) + row['v'] * row['w']}
+            ).take_all(max_rows=5, max_bytes=1 << 20)
+            physical = load_execution_plan(run.directory, 'action-1')['physical']
+            graph = load_execution_plan(run.directory, 'action-1')['graph']
+    if not roomy:
+        return
     assert sorted(result, key=lambda row: row['k']) == [
         {'k': k, 'total': sum(i * 2 for i in range(23) if i % 5 == k)} for k in range(5)]
     owners = {occ: stage for stage in physical.stages for occ in stage.occurrences}

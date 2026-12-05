@@ -195,8 +195,15 @@ class ChunkInput:
     def _step_row(self, owner):
         runner = self.drain.runner
         window = runner._checkpoint_window
-        reservation = owner.reservation = runner._reserve_checkpoint_entry((self.edge.consumer, self.edge.input_port)) if window is not None else None
-        if window is not None and reservation is None:
+        # Validating the immutable root, skipping an already consumed prefix
+        # and checking its actual EOF invoke no business callback. They must
+        # remain possible when the last real row filled this work's window.
+        # _next still verifies actual rows/bytes and rejects excess material.
+        needs_admission = (self._verified and self._scanned >= self.position
+                           and self._scanned < self.members[self.member]['rows'])
+        reservation = owner.reservation = (runner._reserve_checkpoint_entry(
+            (self.edge.consumer, self.edge.input_port)) if window is not None and needs_admission else None)
+        if window is not None and needs_admission and reservation is None:
             return 0
         record = self._next()
         if not self._verified:

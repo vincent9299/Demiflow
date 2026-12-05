@@ -1,6 +1,7 @@
 """Run-owned host identity and connection lifetime follow actual cleanup."""
 import threading
 import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -44,10 +45,11 @@ def test_run_retains_original_ray_job_until_real_drain_and_gc(tmp_path, monkeypa
 
     assert not ray.is_initialized()
     cluster_root = tempfile.TemporaryDirectory(prefix='df-m01-ray-', dir='/tmp')
-    cluster = Cluster(initialize_head=True, shutdown_at_exit=False, head_node_args={
-        'num_cpus': 1, 'include_dashboard': False, 'object_store_memory': 80 * 1024**2,
-        'temp_dir': cluster_root.name})
-    monkeypatch.setenv('RAY_ADDRESS', cluster.address)
+    # Ray's address registry follows RAY_TMPDIR independently of temp_dir.
+    # Keep both in this test's private directory, including partial startup.
+    monkeypatch.setenv('RAY_TMPDIR', cluster_root.name)
+    (Path(cluster_root.name) / 'ray').mkdir()
+    cluster = Cluster(initialize_head=False, shutdown_at_exit=False)
     original = PipelineWorkerDeployment('installed-ray', 'v8', 'ray_core', 'm01-original-job')
     config = ExecutionConfig(worker_host_ref=original.reference, workers=1)
 
@@ -69,6 +71,9 @@ def test_run_retains_original_ray_job_until_real_drain_and_gc(tmp_path, monkeypa
                              file_slots=file_slots, control_memory=control_memory, max_bytes=max_bytes)
     monkeypatch.setattr(execution_recovery, 'recover_execution_resources', observe_recovery)
     try:
+        cluster.add_node(num_cpus=1, include_dashboard=False,
+                         object_store_memory=80 * 1024**2, temp_dir=cluster_root.name)
+        monkeypatch.setenv('RAY_ADDRESS', cluster.address)
         with pipeline_worker_binding(original):
             # Both physical-owner and material-GC uncertainty retain the actual
             # job, even though the original entry lock must be released.

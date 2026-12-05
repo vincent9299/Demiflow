@@ -264,3 +264,69 @@ def test_new_revision_slot_replacement_admits_both_real_parents_before_commit():
     assert frame._native.owners['source-work1'][0]==2 and frame._native.body_bytes==copied.body_charge
     with pytest.raises(DataflowError,match='revision'):
         frame.update_native_holdings('source-work1',replace(first,revision=2))
+
+
+@pytest.mark.parametrize('error_type',[OSError,StopIteration])
+def test_handled_nested_codec_failure_releases_actual_parent_after_outer_exit(error_type):
+    import gc,weakref
+    import pyarrow as pa
+    from demiflow.execution.contracts.buffer_layout import native_buffer_holding_facts
+    from demiflow.execution.worker.frame_workspace import FrameWorkspace
+    from test_runtime_v3_s import make_bounds
+    bounds=make_bounds(max_resident_bytes=8*1024**2)
+    wake,references,released=[],[],[]
+    frame=FrameWorkspace(bounds.max_resident_bytes,wake.append)
+    def original_probe():
+        parent=pa.record_batch({'x':list(range(16))})
+        references.append(weakref.ref(parent))
+        weakref.finalize(parent,released.append,'actual parent exited')
+        facts=native_buffer_holding_facts(parent,bounds=bounds)
+        body=facts.body_charge+facts.layout_bytes
+        with frame.business_scope():
+            frame.claim('business',body+100,native_basis=(
+                MappingProxyType(dict(facts=facts,included_bytes=body)),))
+            raise error_type('handled probe; original outer operation continues')
+    with frame.business_scope():
+        try:
+            original_probe()
+        except error_type:
+            pass
+        gc.collect()
+        # The real parent remains pinned until this outer operation completes.
+        assert references[0]() is not None and not released
+        assert frame._used()>0 and not wake
+    gc.collect()
+    assert references[0]() is None and released==['actual parent exited']
+    assert frame._used()==0 and wake==['business']
+
+
+def test_pending_material_capture_does_not_poison_later_business_lifetime(monkeypatch):
+    import gc,time,weakref,threading
+    import pyarrow as pa
+    from demiflow.execution.worker.material_capture import MaterialCaptures
+    from demiflow.execution.worker import snapshot
+    from demiflow.execution.contracts.buffer_layout import native_buffer_holding_facts
+    from test_module_09_physical_native_holdings import setup
+    bounds,frame,_,_=setup()
+    original_used=frame._used()
+    runner=NS(_step_lock=threading.RLock())
+    executor=NS(_frame_workspace=frame,_control_lock=threading.RLock(),_runner=runner,_storage_pause=None)
+    owner=MaterialCaptures(executor)
+    state=NS(saved=False,deadline=time.monotonic()+5,handle=None,command=object())
+    owner.pending['original-selection']=state
+    def awaiting_original_iterator(*args,**kwargs):
+        raise DataflowError('CAPACITY_PENDING','Capture awaits original delivery row iterator')
+    monkeypatch.setattr(snapshot,'capture_snapshot',awaiting_original_iterator)
+    owner.install()
+    assert state.handle is None and owner.pending['original-selection'] is state
+    references=[]
+    def consume_original_body():
+        batch=pa.record_batch({'x':[1,2,3]})
+        references.append(weakref.ref(batch))
+        facts=native_buffer_holding_facts(batch,bounds=bounds)
+        size=facts.body_charge+facts.layout_bytes
+        with frame.business_scope():
+            frame.claim('business',size+10,native_basis=(MappingProxyType(dict(facts=facts,included_bytes=size)),))
+    consume_original_body()
+    gc.collect()
+    assert references[0]() is None and frame._used()==original_used

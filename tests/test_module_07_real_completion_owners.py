@@ -15,7 +15,6 @@ from demiflow.execution.compiler_support.capabilities import whole_completion_bo
 from demiflow.planning.dataflow_control import _limited_candidate
 from demiflow.planning.dataflow_place import completion_control_layout
 from test_module_04_finite_residency import whole
-from test_module_04_completion_admission import source_work
 
 
 def actual_completion_owners():
@@ -33,9 +32,12 @@ def actual_completion_owners():
     budget = prepare_control_budget(None, **args)
     assert budget.capacity_bytes == 32 << 20
     assert budget.capacities['control'] >= layout['control_retained_bytes']
-    stage, work = source_work(graph, physical)
-    proof = whole_completion_bound(graph, physical, stage=stage, work=work)
-    assert proof.peak_bytes == budget.capacities['completion']
+    from demiflow.planning.dataflow_place import _whole_completion_proofs
+    # The source is not necessarily the largest format after source-window
+    # bounds tighten. Exercise the actual maximum used by 04's original lane.
+    stage, work, proof = max(_whole_completion_proofs(graph, physical),
+        key=lambda item: item[2].peak_bytes)
+    assert 0 < proof.peak_bytes <= budget.capacities['completion']
     # Only initial empty driver containers are supplied; reservation, proof,
     # retained sizing, epoch checks and retirement are production methods.
     execution = NS(**{name: {} for name in _RETAINED_FIELDS})

@@ -121,7 +121,9 @@ def test_parked_payload_keeps_original_coordinates_defers_and_skips_only_proved_
     work = PartitionWork('demiflow.partition_work.v1', identity('work'), 'stage', 'c', (), ())
     facts = ((spec, None, False, (payload,)),)
     workspace = FrameWorkspace(4096, lambda _:None)
+    from test_runtime_v3_x import make_bounds
     runner = NS(e=NS(_whole_input_facts=facts, _whole_input_deliveries={key: payload}, _frame_workspace=workspace),
+        bounds=make_bounds(),
         _work_binding=(work,7), _whole_input_position=(0,0), _replaying_checkpoint=True,
         _checkpoint_prefix=dict(inputs=[], outputs=[], output_positions=[]),
         _checkpoint_input_blocks={(edge,'p'): {key:block}}, _exchange={edge:spec},

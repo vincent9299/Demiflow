@@ -1,5 +1,4 @@
 """Historical checkpoint guarantees on the original managed run protocol."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 from pathlib import Path
 
@@ -25,9 +24,9 @@ def save(rows, outputs, schema, **options):
     source = data.from_items(rows) if rows else data.from_arrow(pa.Table.from_pylist([], schema=schema))
     declaration = outputs['out']
     target = LanceWriteSpec(str(declaration['uri']), schema=schema,
-        mode=declaration.get('mode', 'create'), expected_version=declaration.get('expected_version'))
-    with _local_execution(worker_mode='thread', batch_rows=1):
-        return source.write(target, mode=target.mode, commit_scope='batch', **options).run()
+        mode=declaration.get('mode', 'create'), expected_version=declaration.get('expected_version'),
+        commit_scope='batch')
+    return source.write(target, mode=target.mode, **options).run()
 
 
 def output_reference(result):
@@ -50,7 +49,7 @@ def native_scopes(journal):
 
 def interrupt_after_success(directory, execute, *, entry_identity=None):
     with pytest.raises(OSError, match='stop after original action receipt'):
-        with RunContext.start(directory, entry_identity=entry_identity, execution=ExecutionConfig(batch_rows=1)) as run:
+        with RunContext.start(directory, entry_identity=entry_identity, execution=ExecutionConfig(workers=2, worker_mode='thread', batch_rows=1)) as run:
             reference = run.ref
             execute()
             raise OSError('stop after original action receipt')
@@ -76,7 +75,7 @@ def test_empty_checkpoint_read_and_fixed_completed_read(tmp_path):
 
 def test_checkpoint_empty_stream_really_commits_schema(tmp_path):
     schema, outputs = declared(tmp_path)
-    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(batch_rows=1)) as run:
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode='thread', batch_rows=1)) as run:
         ref = output_reference(save([], outputs, schema))
     assert ref['version'] == 1 and lance.dataset(**ref).count_rows() == 0
     assert lance.dataset(**ref).schema.equals(schema, check_metadata=True)
@@ -203,7 +202,7 @@ def test_recovery_after_table_commit_before_checkpoint_publish(tmp_path, monkeyp
     with monkeypatch.context() as patch:
         patch.setattr(commit, 'fault_point', fault)
         with pytest.raises((OSError, DataflowError), match='injected original native receipt'):
-            with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(batch_rows=1)) as run:
+            with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode='thread', batch_rows=1)) as run:
                 reference = run.ref
                 execute()
     assert len(calls) == commit_number
@@ -238,11 +237,9 @@ def test_confirmed_write_reads_original_version_without_republishing_or_workers(
     from demiflow.execution.action_driver.dataflow import DataflowExecution
 
     schema, outputs = declared(tmp_path)
-    target = LanceWriteSpec(outputs['out']['uri'], mode='create', schema=schema)
+    target = LanceWriteSpec(outputs['out']['uri'], mode='create', schema=schema, commit_scope=scope)
     def execute():
-        with _local_execution(workers=2, worker_mode='thread', batch_rows=1):
-            return data.from_items([{'id': 'a'}, {'id': 'b'}]).write(target,
-                mode='create', commit_scope=scope).run()
+        return data.from_items([{'id': 'a'}, {'id': 'b'}]).write(target, mode='create').run()
     reference = interrupt_after_success(tmp_path / 'run', execute)
     original = lance.dataset(target.uri).version
     # A later independent publication does not rewrite the historical reference.
@@ -295,8 +292,7 @@ def test_completed_whole_write_rejects_redirect_before_target_access(tmp_path, m
     schema, outputs = declared(tmp_path)
     target = LanceWriteSpec(outputs['out']['uri'], mode='create', schema=schema)
     def execute():
-        with _local_execution(workers=2, worker_mode='thread'):
-            return data.from_items([{'id': 'a'}]).write(target, mode='create').run()
+        return data.from_items([{'id': 'a'}]).write(target, mode='create').run()
     reference = interrupt_after_success(tmp_path / 'run', execute)
     journal = RunJournal(reference.directory)
     key, declaration = native_scopes(journal)[0]
@@ -328,11 +324,10 @@ def test_original_write_baseline_cannot_be_recreated_from_current_head(tmp_path,
     from demiflow.execution.outputs import lance_sink
 
     schema, outputs = declared(tmp_path)
-    target = LanceWriteSpec(outputs['out']['uri'], mode='overwrite', schema=schema, expected_version=1)
+    target = LanceWriteSpec(outputs['out']['uri'], mode='overwrite', schema=schema, expected_version=1, commit_scope=scope)
     lance.write_dataset(pa.Table.from_pylist([{'id': 'old'}], schema=schema), target.uri)
     def execute():
-        with _local_execution(workers=2, worker_mode='thread'):
-            return data.from_items([{'id': 'a'}]).write(target, mode='overwrite', commit_scope=scope).run()
+        return data.from_items([{'id': 'a'}]).write(target, mode='overwrite').run()
     reference = interrupt_after_success(tmp_path / 'run', execute)
     journal = RunJournal(reference.directory)
     key, declaration = native_scopes(journal)[0]

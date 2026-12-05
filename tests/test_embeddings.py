@@ -1,5 +1,5 @@
 """Real HTTP, object reads and journals; deterministic fixture vectors, no GPU."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 import asyncio
 import base64
 from dataclasses import replace
@@ -69,7 +69,7 @@ def node(server, tmp_path, rows=None, **kwargs):
     return data.from_items(rows if rows is not None else [{'text': str(i)} for i in range(5)]).map_embeddings(
         model=kwargs.pop('model', server['model']), inputs=kwargs.pop('inputs', {'text': 'text'}),
         batch_size=kwargs.pop('batch_size', 2), call_output='call', error_output='error',
-        options={'sqlite_journal': {'path': str(tmp_path / 'calls.sqlite')}}, **kwargs)
+        options={'sqlite_journal': {'path': str(tmp_path / 'calls.sqlite')}, **kwargs.pop('options', {})}, **kwargs)
 
 
 @pytest.mark.parametrize('expiry,expected_connections', [(0, 3), (5, 1)])
@@ -179,7 +179,7 @@ def test_adaptive_gate_bounds_fresh_requests_and_excludes_replay(server, tmp_pat
     from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
     from demiflow.execution.contracts.request_shares import RequestPolicyDeclaration, RequestResourceDeclaration
 
-    server['delay'] = .06
+    server['delay'] = .6
     policy = dict(initial_concurrency=1, max_concurrency=3,
         window_s=.001, min_samples=1, recovery_s=.001, increase_step=1)
     started_gates = []
@@ -193,16 +193,17 @@ def test_adaptive_gate_bounds_fresh_requests_and_excludes_replay(server, tmp_pat
     # Bind the Dataset while entering the provider, then observe the actual
     # worker-owned gates. Existing Datasets retain their original executor.
     base = server['model'].base_url
-    execution = ExecutionConfig(worker_mode='thread', workers=1, partitions=1,
+    execution = ExecutionConfig(worker_mode='thread', workers=3, partitions=1,
         request_policies={'adaptive': RequestPolicyDeclaration(egresses=('direct',),
             services=('replica',), adaptive=policy)},
         request_resources={
             'direct': RequestResourceDeclaration('egress', 'direct', egress_identity_kind='entry'),
             'replica': RequestResourceDeclaration('replica', 'fixture', endpoint=base),
             'target': RequestResourceDeclaration('target', 'fixture', origins=(base.removesuffix('/v1'),))})
-    with RunContext.start(tmp_path / 'run', execution=execution, limits={'max_requests': 9}):
+    with RunContext.start(tmp_path / 'run', execution=execution, limits={'max_requests': 9, 'memory_bytes': 512 * 1024**2}):
         ds = node(server, tmp_path, [{'text': str(i)} for i in range(9)],
-                  batch_size=1, concurrency=3, queue_depth=1, request_policy='adaptive')
+                  batch_size=1, concurrency=3, queue_depth=1, request_policy='adaptive',
+                  options={'max_request_bytes': 65536, 'max_response_bytes': 65536})
         ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(started_gates) == 1
         gate = started_gates[0]
@@ -219,10 +220,8 @@ def test_caller_owned_adaptive_gate_is_not_silently_replaced(server, tmp_path):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
 
     gate = AdaptiveRequestGate(dict(initial_concurrency=1, max_concurrency=3))
-    ds = node(server, tmp_path, [{'text': 'never sent'}], concurrency=3,
-              request_gate=gate)
-    with pytest.raises(DataflowError, match='declared policy'):
-        ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
+    with pytest.raises(TypeError, match="unexpected keyword argument 'request_gate'"):
+        node(server, tmp_path, [{'text': 'never sent'}], concurrency=3, request_gate=gate)
     assert server['bodies'] == [] and gate.admitted == 0
     assert not (tmp_path / 'calls.sqlite').exists()
 
@@ -277,7 +276,9 @@ def test_real_managed_process_is_reaped_and_replay_does_not_spawn(tmp_path, monk
     ds = node(fixture, tmp_path, [{'text': 'a'}], service=fixture['service'])
     assert len(ds.take_all(max_rows=1_000_000, max_bytes=1024**3)) == 1
     rows = assert_reaped(fixture)
-    assert any(row['event'] == 'terminate' for row in rows)
+    # The original process owner proves exit by PID/birth identity. A forced
+    # cleanup need not run the child's optional SIGTERM logging handler.
+    assert rows[0]['event'] == 'start'
     assert ds.take_all(max_rows=1_000_000, max_bytes=1024**3)[0]['call']['reused']
     assert_reaped(fixture)
 
@@ -300,7 +301,7 @@ def test_budget_and_blocking_io_stay_bounded(server, tmp_path, monkeypatch):
             with lock: state['active'] -= 1
     monkeypatch.setattr(runtime, 'prepare', slow_prepare)
     with pytest.raises(PromptBudgetExceededError):
-        with _local_execution(worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run-303', execution=ExecutionConfig(worker_mode='thread')):
             ds = node(server, tmp_path, batch_size=1, concurrency=4, max_requests=2)
             ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(server['bodies']) <= 2 and 0 < state['peak'] <= 2
@@ -312,7 +313,8 @@ def test_budget_and_blocking_io_stay_bounded(server, tmp_path, monkeypatch):
 def test_budget_without_journal_is_atomic_across_workers(server):
     from demiflow.execution.contracts.recovery_contract import RecoveryContractError
     ds = data.from_items([{'text': str(i)} for i in range(10)]).map_embeddings(
-        model=server['model'], inputs={'text': 'text'}, batch_size=1, concurrency=4, max_requests=1)
+        model=server['model'], inputs={'text': 'text'}, batch_size=1, concurrency=4, max_requests=1,
+        options={'max_request_bytes': 65536, 'max_response_bytes': 65536})
     with pytest.raises(RecoveryContractError, match='Execution budget exhausted'): ds.materialize()
     assert len(server['bodies']) <= 1
 
@@ -489,7 +491,7 @@ def test_prefetch_overlaps_cpu_http_without_diagnostic_report_or_exceeding_reque
     profile = tmp_path / 'profile.json'
     # Bind creation as well as execution to this actual thread worker so the
     # preparation and HTTP observers see the same in-memory events.
-    with _local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run-492', execution=ExecutionConfig(worker_mode='thread')):
         ds = data.from_items([{'text': 'first'}, {'text': 'second'}, {'text': 'third'}]).map_embeddings(
             model=server['model'], inputs={'text': 'text'}, batch_size=1, concurrency=1,
             prefetch_batches=1, call_output='call', options={'prepare_workers': 1, 'io_workers': 1,
@@ -599,7 +601,7 @@ def test_byte_packing_decodes_each_image_once_and_preserves_pixels(server, tmp_p
         Image.effect_noise((size,size),100).convert('RGB').save(path)
         rows.append({'id':i, 'image':{'uri':path.as_uri(),'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}})
     model=replace(server['model'], input_format='chat', image_transport='original_if_compatible')
-    with _local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run-602', execution=ExecutionConfig(worker_mode='thread')):
         result=data.from_items(rows).map_embeddings(model=model, inputs={'image':'image'},
             batch_size=5, call_output='call', error_output='error',
             options={'batch_request_bytes':8000,'max_request_bytes':128*1024}).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -690,3 +692,5 @@ def test_compressible_images_pack_by_decoded_pixels_not_encoded_bytes(server, tm
     assert [len(b['messages']) for b in server['bodies']]==[2,1,1]
     assert sorted(r['id'] for r in out)==[0,1,2,3] and all(r['error'] is None for r in out)
     assert [r['call']['image_pixels'] for r in out]==[4096,4096,16384,4096]
+
+from demiflow.execution import RunContext

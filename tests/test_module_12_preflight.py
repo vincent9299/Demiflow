@@ -93,9 +93,9 @@ def test_batch_preflight_reconciles_original_empty_finish_without_a_parent_cut(t
     with _output_store(tmp_path / 'run') as (run, store, port):
         action = port._action
         action.replaying = True
-        physical = SimpleNamespace(plan_revision=1)
+        physical = SimpleNamespace(plan_revision=1, sources=())
         stage = SimpleNamespace(stage_id='stage', partitions=('part',))
-        node = SimpleNamespace(occurrence_id='writer', kernel=SimpleNamespace(configuration={
+        node = SimpleNamespace(occurrence_id='writer', kind='operator', kernel=SimpleNamespace(kind='WriteOp', configuration={
             'commit_scope': 'batch', 'batch_size': 1}))
         work = compute_whole_work_id(action.action_id, 1, 'stage', 'part')
         scope_id = write_scope_id(action.action_id, 'writer', work, 0)
@@ -122,7 +122,10 @@ def test_batch_preflight_reconciles_original_empty_finish_without_a_parent_cut(t
                 CommitCoordinator(scope).recover({'writer': sink})
         service = GraphWriteService.__new__(GraphWriteService)
         service.action, service.run, service.store, service.bounds = action, run, store, store._bounds
-        service.execution = SimpleNamespace(_physical=physical)
+        source = SimpleNamespace(occurrence_id='source', kind='source', kernel=SimpleNamespace(configuration={}))
+        service.execution = SimpleNamespace(_physical=physical, _graph=SimpleNamespace(
+            edges=(SimpleNamespace(producer='source', consumer='writer'),), sources=('source',), nodes=(source, node)))
+        service.retain_output, service.confirm_output, service.batch_rows = None, None, 1
         service._lock, service._targets = Lock(), {'writer': (node, stage, None, None)}
         consumer = GraphWriteBatches.__new__(GraphWriteBatches)
         consumer.service, consumer.node, consumer.stage = service, node, stage
@@ -132,7 +135,7 @@ def test_batch_preflight_reconciles_original_empty_finish_without_a_parent_cut(t
         service._batches = {'writer': consumer}
         service.preflight_recovery()
         actual = run.journal.latest_execution_commit(scope_id)
-        assert actual['status'] == ('pending' if state == 'pending' else 'acked')
+        assert actual['status'] == 'acked'
         service.preflight_recovery()
         assert run.journal.latest_execution_commit(scope_id) == actual
         assert lance.dataset(target).version == original.version

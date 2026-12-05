@@ -9,7 +9,28 @@ from ..contracts.record_codec import admit_workspace, metadata_structure_bound
 from .dataflow_channels import validate_whole_input_refs
 
 
-def bind_whole_inputs(exchange, work, *, receiver, assignment_epoch, parked_channels):
+def whole_delivery_processed(payload, prefix, *, bounds):
+    """Test an original full block against an already authenticated input prefix.
+
+    This pure projection grants no history authority. 13 supplies the driver's
+    original ACK prefix; 09 uses the same prefix from its verified restore.
+    """
+    if prefix is None:
+        return False
+    from ..contracts.local_boundary import decode_checkpoint_prefix, checkpoint_stream_id, decode_checkpoint_block
+    from .boundary_prefix import covered_by_prefix, prefix_maps
+    checked = decode_checkpoint_prefix(prefix, bounds=bounds)
+    block = decode_checkpoint_block(dict(delivery_id=payload['delivery_id'],
+        block_id=payload['block']['block_id'], row_count=payload['block']['row_count'],
+        first_route_sequence=payload['first_route_sequence'], last_route_sequence=payload['last_route_sequence'],
+        rows=[[0, payload['block']['row_count']]]), bounds=bounds)
+    stream = dict(kind='edge', **{name: payload[name] for name in (
+        'edge_id', 'producer_partition', 'target_partition', 'route_epoch')})
+    entry = prefix_maps(checked)['inputs'].get(checkpoint_stream_id(stream))
+    return covered_by_prefix(block, entry)
+
+
+def bind_whole_inputs(exchange, work, *, receiver, assignment_epoch, parked_channels, processed_prefix=None):
     """Bind fixed whole refs to the pending original physical owner without sending."""
     from .deliveries import _Delivery, _binding_snapshot
     from ..contracts.whole_registration import (WholeInputRegistration, make_whole_input_registration,
@@ -32,7 +53,8 @@ def bind_whole_inputs(exchange, work, *, receiver, assignment_epoch, parked_chan
         raise DataflowError('FENCED', 'Whole pending input changed its original authorized physical binding')
     owner = snapshot.worker_identity, (work.work_id, assignment_epoch)
     facts = validate_whole_input_refs(work, physical=exchange._physical, store=exchange._store, bounds=exchange._bounds)
-    if exchange.whole_input_refs(work, parked_channels=parked_channels) != work.input_refs:
+    if exchange.whole_input_refs(work, parked_channels=parked_channels,
+                                 processed_prefix=processed_prefix) != work.input_refs:
         raise DataflowError('FENCED', 'Whole registration cannot replace fixed input references')
     admit_workspace(4096 + 8 * sum(ref.size_bytes for ref in work.input_refs), exchange._bounds,
                     retained=exchange._control_metadata())
@@ -42,6 +64,11 @@ def bind_whole_inputs(exchange, work, *, receiver, assignment_epoch, parked_chan
             (payload['delivery_id'], payload) for payload in members)
         for key, payload in deliveries:
             entries.append(dict(edge_id=spec.edge_id, channel_id=spec.channel_id, delivery_id=key, input_ref=asdict(ref)))
+            if not complete and whole_delivery_processed(payload, processed_prefix, bounds=exchange._bounds):
+                # Its immutable carrier remains in the original work and is
+                # validated again by 09. Already processed input needs no new
+                # delivery owner, receive ACK or producer custody transfer.
+                continue
             prior = exchange._inflight.get(key)
             summary = exchange._released_peers.get(key)
             if summary is not None and summary[1] == owner:
@@ -72,7 +99,7 @@ def bind_whole_inputs(exchange, work, *, receiver, assignment_epoch, parked_chan
                 if proof is None:
                     raise DataflowError('FENCED', 'Whole parked input lost its original custody proof')
                 proofs[key] = dict(proof, consumer_owner=owner)
-            staged[key] = replace(candidate, queue_state='direct')
+            staged[key] = replace(candidate, queue_state='whole_direct')
     content = dict(schema='demiflow.whole_input_registration.v1', run_id=assignment.run_id,
         action_id=assignment.action_id, plan_id=assignment.plan_id, plan_revision=assignment.plan_revision,
         allocation_id=owner[0][0], boot_id=owner[0][1], work_id=work.work_id,

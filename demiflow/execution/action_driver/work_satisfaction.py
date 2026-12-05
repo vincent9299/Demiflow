@@ -162,7 +162,9 @@ def _authorize(ex, event, endpoint, work, report, *, action_take=False):
         from .downstream_satisfaction import publish_inputs
         publish_inputs(ex, work, value)
         return value
-    for port in (*value['satisfied_ports'], *value['affected_inputs']):
+    # Only the exact physical inputs may be closed for this work. The global
+    # action terminal's logical satisfied_ports can belong to another stage.
+    for port in value['affected_inputs']:
         for edge in ex._graph.edges:
             if (edge.consumer, edge.input_port) != (port['occurrence_id'], port['input_port']):
                 continue
@@ -282,7 +284,10 @@ def _authorize_terminal_frontier(ex, item):
     if not declared:
         raise DataflowError('FENCED', 'Action take lost its original sealed terminal')
     occurrence = min(terminals.intersection(declared) or declared)
-    ports = sorted({(e.consumer, e.input_port) for e in ex._graph.edges if e.consumer in terminals})
+    # satisfied_ports describe the declared logical take, including on its
+    # upstream works. affected_inputs below describe this work's physical
+    # inputs. 13 validates these two identities independently.
+    ports = sorted({(e.consumer, e.input_port) for e in ex._graph.edges if e.consumer == occurrence})
     if not terminals:
         frontier = payload['boundary_frontier']
         actual = {(entry['port']['occurrence_id'], entry['port']['input_port'])

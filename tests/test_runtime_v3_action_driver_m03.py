@@ -56,6 +56,12 @@ class EndpointDouble(SimpleNamespace):
 
 @contextmanager
 def prepared(tmp_path, dataset, *, limits=None, options=None):
+    """Full lifecycle fixture under the public default control envelope.
+
+    The historical 1 MiB control case is independently asserted to refuse
+    before startup below. Its old lifecycle assertions all remain here; this
+    fixture is not evidence that a 1 MiB whole execution can be admitted.
+    """
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.executors.dataflow_api import make_action_request, declare_action_v3
     from demiflow.execution.action_driver.dataflow import DataflowExecution
@@ -66,7 +72,7 @@ def prepared(tmp_path, dataset, *, limits=None, options=None):
     with pytest.raises(PreparationOnly):
         with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2,
                 'max_scratch_bytes': 64 * 1024**2, 'max_state_bytes': 1024**2,
-                'max_control_bytes': 1024**2, 'max_row_bytes': 4096, 'max_batch_bytes': 4096,
+                'max_row_bytes': 4096, 'max_batch_bytes': 4096,
                 **(limits or {})}) as run:
             declaration = declare_action_v3(dataset._source, dataset._plan, kind='take_all',
                 arguments={'max_rows': 100, 'max_bytes': 1048576}, sink_declaration=None)
@@ -84,6 +90,31 @@ def prepared(tmp_path, dataset, *, limits=None, options=None):
                 finally:
                     execution.close()
                 raise PreparationOnly()
+
+
+
+@pytest.mark.parametrize('case', ['close-range', 'source-range', 'external'])
+def test_original_one_mib_control_refuses_before_lifecycle_start(tmp_path, monkeypatch, case):
+    from dataclasses import asdict
+    from demiflow.objects import LocalObjectStore
+    from demiflow.execution.storage import owned_content
+    from test_module_15_external_challenge import external_reader
+    dataset = data.range(1 if case == 'close-range' else 3)
+    if case == 'external':
+        root = tmp_path / 'external'
+        reference = LocalObjectStore(root, store_id='external').put(b'original provider content')
+        dataset = data.from_items([{'ref': asdict(reference)}]).map(external_reader(root))
+    def forbidden(*args, **kwargs):
+        pytest.fail('Infeasible original control must refuse before external binding or worker startup')
+    monkeypatch.setattr(driver.DataflowExecution, 'start', forbidden)
+    monkeypatch.setattr(owned_content, 'prepare_external_bindings', forbidden)
+    options = {'max_active_workers': 1}
+    if case != 'close-range':
+        options['worker_mode'] = 'thread'
+    with pytest.raises(DataflowError, match='Original control reservation') as refused:
+        with prepared(tmp_path, dataset, limits={'max_control_bytes': 1024**2}, options=options):
+            pytest.fail('Original 1 MiB envelope must not be represented as a successful preparation')
+    assert refused.value.code == 'RESOURCE_INFEASIBLE'
 
 
 def test_external_prepare_proves_original_domain_before_worker_start(tmp_path, monkeypatch):
@@ -1686,6 +1717,7 @@ def _source_window_driver(authority, action):
     execution._stopping = execution._cancelled = execution._publication_stopping = False
     execution._storage_pause_round = execution._publication_future = execution._capture_round = None
     execution._cut, execution._restore_image = None, None
+    execution._durable_residency = None
     execution._checkpoint_requested = execution._publication_resumed = False
     execution._state = 'running'
     return execution, endpoint, binding, sent
@@ -1975,7 +2007,7 @@ def test_whole_capture_registers_busy_actual_work_without_global_pause_or_planne
             request=SimpleNamespace(work_assignments=kwargs['assignments']))
     execution._checkpoint = SimpleNamespace(begin=begin, register_capture=register,
         sources_exhausted=lambda: False, inputs_complete=lambda: False,
-        satisfied_splits=lambda: (), residency=None)
+        satisfied_splits=lambda: (), residency=None, unstarted_output_frontiers=lambda cut_id: {})
     if mode == 'finite':
         execution._phases = (('stage',), ('later',))
     elif mode == 'durable':
@@ -2089,7 +2121,7 @@ def test_capture_registers_actual_completed_owner_only_at_local_admission():
         assert calls and calls[0]['completed'] == {work.work_id: ref}
         return SimpleNamespace(participant_id='participant', completion_ref=ref)
     execution._checkpoint = SimpleNamespace(begin=begin, register_capture=register,
-        contribute_completion=contribute)
+        contribute_completion=contribute, unstarted_output_frontiers=lambda cut_id: {})
     capture = CaptureRound(execution, {work.work_id: work}, {work.work_id: owner})
     assert calls == []
     assert not capture.all_released
@@ -2612,6 +2644,7 @@ def test_sdk_prepare_keeps_noquota_routing_and_rejects_undeclared_policy(tmp_pat
 @pytest.mark.parametrize('writer_still_running', [False, True])
 def test_cancel_reconciles_only_exited_driver_cut_and_stops_remaining_owners(writer_still_running):
     execution = driver_double()
+    execution._terminal = None
     execution._cancelled = execution._closed = False
     execution._state = 'running'
     execution._cut = object()
@@ -2661,6 +2694,8 @@ def test_natural_completion_waits_for_both_original_facts_before_driver_save(mon
     from demiflow.execution.action_driver import checkpoint_capture
     from demiflow.execution.contracts.dataflow import ArtifactRef
     capture = object.__new__(checkpoint_capture.CaptureRound)
+    capture.parked_frontiers = {}
+    capture.unstarted_frontiers = {}
     from demiflow.execution.action_driver.gap_handoff import GapHandoff
     capture.gaps = GapHandoff(capture)
     work_id, digest = 'a' * 64, 'b' * 64
@@ -2984,6 +3019,7 @@ def test_pump_resolves_consumed_progress_and_cut_before_any_work_dispatch(monkey
         return checkpoint_due
     ex._checkpoint = SimpleNamespace(should_checkpoint=due)
     ex.request_checkpoint = lambda: calls.append('request-cut')
+    ex._retire_confirmed_whole_completions = lambda: calls.append('retire-completions')
     ex._advance_cut = lambda: calls.append('advance-cut')
     ex._dispatch_pending_whole = lambda: calls.append('dispatch-whole')
     monkeypatch.setattr(chunk_domains, 'dispatch_pending', lambda value: calls.append('dispatch-chunk'))
@@ -2991,7 +3027,7 @@ def test_pump_resolves_consumed_progress_and_cut_before_any_work_dispatch(monkey
     assert calls == ['borrowers', 'renew', 'poll', 'existing-source-credit',
                      'consumed-progress', 'checkpoint-policy'] + (
                          ['request-cut'] if checkpoint_due else []) + [
-                     'advance-cut', 'dispatch-whole', 'dispatch-chunk']
+                     'retire-completions', 'advance-cut', 'dispatch-whole', 'dispatch-chunk']
 
 
 @pytest.mark.parametrize('terminal_remains_open', [False, True])
@@ -3294,6 +3330,8 @@ def test_business_frontier_seals_explicit_actual_saver_sets_before_send():
         _endpoints={cut.work_assignments[receiver][0]: SimpleNamespace(
             send_checkpoint_frontier=lambda value: calls.append(('send', decode_checkpoint_frontier_command(value, bounds=bounds))))})
     capture = object.__new__(CaptureRound)
+    capture.parked_frontiers = {}
+    capture.unstarted_frontiers = {}
     from demiflow.execution.action_driver.gap_handoff import GapHandoff
     capture.gaps = GapHandoff(capture)
     capture.execution, capture.cut, capture.chunk = e, cut, False
@@ -3511,6 +3549,7 @@ def _memory_retirement_case():
     domain = base.chunk.domain_id
     policy = replace(owner._physical.chunk_policies[domain], handoff_mode='memory_incremental', max_pending_chunks=1, max_chunk_spill_bytes=0)
     physical = replace(owner._physical, chunk_policies={domain:policy},
+        bounds=replace(owner._physical.bounds, max_control_bytes=64 * 1024**2, max_state_bytes=64 * 1024**2),
         exchanges=tuple(replace(e,mode='memory_incremental') for e in owner._physical.exchanges))
     source = PartitionWork('demiflow.partition_work.v1',
         compute_whole_work_id(owner._action.action_id, physical.plan_revision, 'stage-p', 'p'),
@@ -3649,6 +3688,8 @@ def test_restore_index_builds_all_verified_members_before_dispatch_and_retains_s
     with pytest.raises(DataflowError,match='FENCED'):
         validate_work(ex,endpoint,work,replace(state['refs'][work.work_id],digest='f'*64))
     ex._endpoints.clear();release_unused(ex)
+    assert ex._restore_indexes  # The next phase still uses this original ACK.
+    release_unused(ex, physical_closed=True)
     assert not ex._restore_indexes
 
 
@@ -4129,7 +4170,7 @@ def test_control_carrier_operation_ceiling_is_checked_before_original_account(mo
         **{k:v for k,v in control_budget_layout(**arguments).items() if k not in arguments})
     physical = SimpleNamespace(policy=declared_policy, bounds=object(),control_layout=sealed)
     calls = []
-    def projection(policy, *, bounds):
+    def projection(policy, *, bounds, hosts=()):
         assert bounds is physical.bounds
         if policy is actual_policy and fault == 'unknown':
             return None
@@ -4146,3 +4187,85 @@ def test_control_carrier_operation_ceiling_is_checked_before_original_account(mo
             bind_control_budget(run, physical=physical, actual_execution=actual_policy, reservation=reservation)
         assert caught.value.code == ('UNSUPPORTED_CAPABILITY' if fault == 'unknown' else 'INCOMPATIBLE_HISTORY')
         assert not calls
+
+
+def test_captured_durable_source_does_not_lease_next_window_before_phase_decision():
+    from test_module_07_source_window import state
+    from demiflow.execution.contracts.execution_shares import SourceWindowUsage
+    authority = state(rows=2, size=20, max_row_bytes=10)
+    ex, endpoint, binding, sent = _source_window_driver(authority, 'a')
+    try:
+        ex._source_window_credit(endpoint, source_count=1)
+        grant = ex._source_windows[binding]['grant']
+        usage = SourceWindowUsage(grant, 2, 12)
+        ex._seal_source_windows(((('run', 1, 'fence', *binding), usage),), commit_id='original-ack')
+        ex._durable_residency = SimpleNamespace()
+        ex._cut = SimpleNamespace(cut_id='original-captured-cut')
+        ex._capture_round = SimpleNamespace(captured={binding[-2]: object()})
+        ex._retry_source_windows()
+        assert not sent and not ex._source_windows[binding]['grants']
+        # Only the ordinary keep-current decision opens the next generation.
+        ex._cut = ex._capture_round = None
+        ex._retry_source_windows()
+        assert len(sent) == 1 and sent[0]['source_credit']['grant_id'] == '2'
+    finally:
+        ex._capture_round = None
+        ex._control_residency.close()
+
+
+def test_tiny_original_retirement_window_keeps_custody_and_requests_real_cut():
+    from dataclasses import replace
+    from demiflow.execution.action_driver.chunk_domains import _retire_confirmed_memory
+    ex, state, calls, append = _memory_retirement_case()
+    ex._bounds = replace(ex._bounds, max_control_bytes=65536, max_state_bytes=65536)
+    work, item = append(0)
+    _retire_confirmed_memory(ex, work.chunk.domain_id)
+    assert state['released_position'] == (0, 0) and not state['memory_retirements']
+    assert work.work_id in ex._works and ex._pending_completions[work.work_id] is item
+    assert not item['committed'] and not item['hold_released']
+    assert ('checkpoint', None) in calls and not any(kind == 'retired' for kind, _ in calls)
+
+
+def test_blocked_whole_dispatch_yields_same_demand_to_outer_control_turn():
+    stage = _whole_stage('whole', 1, 1)
+    execution = _whole_driver((stage,))
+    work = execution._initial_work(stage, 'whole0')
+    execution._whole_runnable_cohort = lambda: (work,)
+    execution._chunk_domains = {}
+    execution._cut = execution._publication_future = None
+    execution._checkpoint_requested = execution._cancelled = False
+    execution._policy = SimpleNamespace(control_timeout_ms=1000)
+    execution._services = SimpleNamespace(clock_ms=lambda: 1)
+    execution._check_stop = lambda: None
+    enqueued = []
+    execution._scheduler = SimpleNamespace(enqueue=enqueued.append,
+        choose=lambda **kwargs: SimpleNamespace(work=None, reason='resident_backpressure'))
+    execution._poll_control = lambda *args: pytest.fail('Dispatch must yield to completion/cut retirement')
+    original = dict(execution._whole_pending)
+    execution._dispatch_pending_whole()
+    assert len(enqueued) == 1 and enqueued[0].work is work
+    assert execution._whole_pending == original
+
+
+@pytest.mark.parametrize('failed', [False, True])
+def test_idle_driver_waits_on_original_local_publisher_without_admitting_its_result(failed):
+    from concurrent.futures import Future
+    import threading
+    execution = driver_double()
+    future = Future()
+    error = RuntimeError('original publication failure')
+    execution._publication_future = future
+    execution._completed_save = None
+    execution._services = SimpleNamespace(journal_service=SimpleNamespace(reply_waitable=lambda: None))
+    execution._endpoints = {'unrelated': SimpleNamespace(wait_control=lambda **kw: pytest.fail('wrong wakeup owner'))}
+    def finish():
+        if failed: future.set_exception(error)
+        else: future.set_result('original result')
+    thread = threading.Thread(target=finish)
+    thread.start()
+    try:
+        execution._wait_for_control(.5)
+        assert future.done() and execution._publication_future is future
+        assert future.exception() is (error if failed else None)
+    finally:
+        thread.join(1)

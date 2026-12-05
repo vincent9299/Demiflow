@@ -240,8 +240,10 @@ def test_original_saver_writes_v3_body_and_authenticates_the_same_fixed_progress
         physical = NS(plan_revision=0, policy=NS(store_id=store.store_id),
                       exchanges=(), sources=(), splits=(), stages=runner.e._physical.stages)
         handle = SnapshotHandle(command, work, services, time.monotonic()+5, digest, (), (), {}, (),
-            ChannelSetState((), bounds=runner.bounds), b'{}', None, None, None, False, (), (),
-            frozen.retained_bytes, prefix=prefix, physical=physical, graph=NS(nodes=()),
+            ChannelSetState((), bounds=runner.bounds),
+            b'{"closed_inputs": [], "emitted_eoi": [], "durable_deliveries": {}, "consumed_deliveries": {}, "transport_tails": {}}',
+            None, None, None, False, (), (),
+            frozen.retained_bytes, prefix=prefix, physical=physical, graph=NS(nodes=(), edges=()),
             chunk_input=frozen, chunk_progress=progress)
         try:
             drain_all(drain)

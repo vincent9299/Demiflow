@@ -32,7 +32,7 @@ def actual_memory_plan(tmp_path, monkeypatch):
     monkeypatch.setattr(dataflow_chunks, 'prefer_chunk_candidate', prefer_chunk)
     with prepared(tmp_path, data.range(8).select_columns(['id']), kind='take_all',
                   arguments={'max_rows': 100, 'max_bytes': 1048576}, limits={'checkpoint_rows': 2, 'max_scratch_bytes': 64 * 1024**2,
-                      'max_state_bytes': 1024**2, 'max_control_bytes': 1024**2,
+                      'max_state_bytes': 32 * 1024**2, 'max_control_bytes': 64 * 1024**2,
                       'max_row_bytes': 4096, 'max_batch_bytes': 4096, **LIMITS},
                   options={'fusion': False, 'max_active_workers': 3, 'default_partitions': 1}) as (ex, _):
         p = ex._physical
@@ -144,6 +144,7 @@ def test_scheduler_and_endpoint_keep_physical_owner_after_chunk_logical_release(
         endpoint = _EndpointBase.__new__(_EndpointBase)
         endpoint._work_binding, endpoint._work_dispatch = (work.work_id, epoch), (work, epoch, None)
         endpoint._last_released_work, endpoint._work_started = None, True
+        endpoint._work_inputs_hold = endpoint._work_whole_inputs = None
         endpoint._assignment = NS(action_id=ex._action.action_id, plan_revision=p.plan_revision,
             stages=(stage,), source_splits=(), chunk_policies=p.chunk_policies, bounds=ex._bounds)
         with pytest.raises(DataflowError):
@@ -181,7 +182,7 @@ def test_scheduler_uses_confirmed_head_not_minimum_ready_position(tmp_path, monk
             (head.chunk.start_cursor,), (tail,), {}, False, (), 0, (0, 0), {})
         with pytest.raises(DataflowError, match='frontier'):
             scheduler.choose(now_ms=0, chunk_frontiers={})
-        for _ in range(100):
+        for _ in range(1 + stage.resident_bytes // ex._physical.policy.fairness_quantum_bytes):
             choice = scheduler.choose(now_ms=0, chunk_frontiers={cp.domain_id: frontier})
             if choice.reason != 'deficit_wait':
                 break
@@ -189,7 +190,7 @@ def test_scheduler_uses_confirmed_head_not_minimum_ready_position(tmp_path, monk
         assert scheduler._ready_index[tail.work_id].work == tail
         scheduler.enqueue(ReadyWork(work=head, resident_bytes=stage.resident_bytes))
         frontier = replace(frontier, ready_work=(tail, head))
-        for _ in range(100):
+        for _ in range(1 + stage.resident_bytes // ex._physical.policy.fairness_quantum_bytes):
             choice = scheduler.choose(now_ms=0, chunk_frontiers={cp.domain_id: frontier})
             if choice.work is not None:
                 break

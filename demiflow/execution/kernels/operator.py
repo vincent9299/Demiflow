@@ -157,10 +157,13 @@ def kernel_capture_workspace_bound(spec, *, bounds, buffered_record_bytes, buffe
         record_bytes=buffered_record_bytes, record_memory_bytes=buffered_record_memory_bytes)
 
 
+_SPOOL_SEGMENT_ROWS = 32
+
+
 def _segment_rows(services: RuntimeServices) -> int:
     # A maximum-sized row is not a prediction of each row's actual size.
     # The port independently admits encoded bytes before growing the segment.
-    return 8192
+    return _SPOOL_SEGMENT_ROWS
 
 
 def kernel_working_bytes(spec: KernelSpec) -> int:
@@ -259,7 +262,7 @@ def finite_spool_input_bound(*, rows: int, record_bytes: int, material_bytes: in
 
 
 def finite_spool_storage_proof(*, rows, record_bytes, material_bytes, segment_rows,
-                               memory_bytes, bounds):
+                               memory_bytes, bounds, codec_bytes=None):
     """Prove the existing spool, including complete inputs larger than RAM.
 
     memory_bytes is the original retained port window (P), not a storage
@@ -267,8 +270,9 @@ def finite_spool_storage_proof(*, rows, record_bytes, material_bytes, segment_ro
     shared codec peak; the caller compares it with its original P/C windows.
     record_bytes/material_bytes have exactly finite_spool_input_bound's closed
     no-material Record grammar. Unknown grammar is None, never a sampled row.
-    Byte boundaries and memory pressure may seal every individual row, so
-    segment_count is rows, regardless of the average or segment_rows.
+    Without the codec window, byte/pressure boundaries may seal every row.
+    With that original window, hard row maxima prove a minimum fill between
+    seals while retaining room for every receipt; averages are never used.
 
     This query does not enable spill. Execution also needs the original
     kernel's jointly charged storage share, including algorithm scratch.
@@ -280,7 +284,8 @@ def finite_spool_storage_proof(*, rows, record_bytes, material_bytes, segment_ro
             or any(type(value) is not int or not 0 < value <= CONTROL_INT_MAX
                    for value in (record_bytes, material_bytes, segment_rows, memory_bytes))):
         return None
-    if record_bytes > bounds.max_batch_bytes or memory_bytes >= bounds.max_resident_bytes:
+    if (record_bytes > bounds.max_batch_bytes or memory_bytes >= bounds.max_resident_bytes
+            or codec_bytes is not None and (type(codec_bytes) is not int or codec_bytes <= 0)):
         return None
     complete = finite_spool_input_bound(rows=rows, record_bytes=record_bytes,
         material_bytes=material_bytes, segment_rows=segment_rows, bounds=bounds)
@@ -290,7 +295,24 @@ def finite_spool_storage_proof(*, rows, record_bytes, material_bytes, segment_ro
         's' * 128, '\U0010ffff' * 1024, IMAGE_MEDIA_TYPE))
     # Every published segment retains its original receipt. A failed put
     # retains the same memory segment and its full receipt reserve.
-    descriptors = 1536 + rows * (receipt + 64)
+    segment_rows = min(segment_rows, _SPOOL_SEGMENT_ROWS)
+    segment_count = rows
+    if codec_bytes is not None:
+        # The runtime rotates on row count, projected wire size, and retained
+        # pressure. Hard row maxima give a minimum fill at each trigger, not
+        # an average. Reserve half P for all receipts; then each pressure
+        # flush must have admitted this many rows since its previous flush.
+        segment_bytes = min(bounds.max_batch_bytes, max(1, codec_bytes // 8))
+        wire_rows = max(1, segment_bytes // (512 + 3 * record_bytes))
+        fill = min(segment_rows, wire_rows)
+        pressure_rows = (memory_bytes // 2 - 1536 - receipt) // (material_bytes + 80)
+        if pressure_rows < 1:
+            return None
+        segment_count = min(rows, (rows + fill - 1) // fill
+            + (rows + pressure_rows - 1) // pressure_rows + 1)
+        if 1536 + segment_count * (receipt + 64) > memory_bytes // 2:
+            return None
+    descriptors = 1536 + segment_count * (receipt + 64)
     if descriptors + material_bytes + 80 + receipt > memory_bytes:
         return None
     count = min(rows, segment_rows)
@@ -307,10 +329,12 @@ def finite_spool_storage_proof(*, rows, record_bytes, material_bytes, segment_ro
         json_metadata_memory_bound(segment) + count * (
             material_bytes + json_metadata_memory_bound(record_bytes) + 512))
     resident = memory_bytes + codec
+    if codec_bytes is not None and codec > codec_bytes:
+        return None
     if (max(resident, storage) > CONTROL_INT_MAX or resident > bounds.max_resident_bytes
             or storage > bounds.max_spill_bytes):
         return None
-    return MappingProxyType(dict(resident_bytes=resident, storage_bytes=storage, segment_count=rows))
+    return MappingProxyType(dict(resident_bytes=resident, storage_bytes=storage, segment_count=segment_count))
 
 
 class _FiniteWindowServices:
@@ -594,7 +618,7 @@ class _SpoolPort:
             raise _err('INVALID_CONTRACT', 'Finite spool requires explicit bounded memory and spill permission')
         self.name = name
         self._services = services
-        self._segment_rows = segment_rows
+        self._segment_rows = min(segment_rows, _SPOOL_SEGMENT_ROWS)
         self._memory_bytes, self._allow_spill = memory_bytes, allow_spill
         self._codec_bytes = services.bounds.max_resident_bytes - memory_bytes
         from demiflow.execution.contracts.record_codec import metadata_bytes

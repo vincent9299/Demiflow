@@ -56,8 +56,10 @@ def test_active_callback_waits_then_fixes_actual_boundary_and_replays_exact_even
     receive_work_frontier(r,cmd)
     assert events[-1] is original and len(reads)==1
     r._inputs_sealed=True
-    with pytest.raises(DataflowError,match='pending control slot'):
-        receive_work_frontier(r,dict(thaw_json(cmd),request_id='e'*64))
+    prior_requests = dict(r._frontier_requests)
+    receive_work_frontier(r,dict(thaw_json(cmd),request_id='e'*64))
+    assert r._frontier_requests == prior_requests  # Actual completion wins; no new authority.
+    assert events[-1] is original
     with pytest.raises(DataflowError,match='physical work'):
         receive_work_frontier(r,dict(thaw_json(cmd),assignment_epoch=99))
     release_frontiers(r)

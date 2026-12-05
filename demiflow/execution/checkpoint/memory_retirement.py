@@ -82,6 +82,11 @@ def register(coordinator, request, values):
     if held >= bounds.max_resident_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Memory retirement has no remaining control workspace')
     facts = freeze_memory_retirements(values, bounds=replace(bounds, max_resident_bytes=bounds.max_resident_bytes-held))
+    from demiflow.execution.contracts.memory_retirement import retirement_window
+    count_limit, byte_limit = retirement_window(bounds=bounds, policies=coordinator._physical.chunk_policies)
+    if coordinator._physical.control_layout is not None and (
+            len(facts) > count_limit or owned_control_memory(facts, maximum=bounds.max_resident_bytes) > byte_limit):
+        raise DataflowError('BUDGET_EXCEEDED', 'Memory retirement exceeds its admitted capture window')
     if owned_control_memory(facts, maximum=bounds.max_resident_bytes, unique=True) > min(
             bounds.max_control_bytes, bounds.max_state_bytes):
         raise DataflowError('BUDGET_EXCEEDED', 'Memory retirement exceeds its original control/output window')

@@ -201,6 +201,14 @@ def write_material_roots(*, declaration, prepared, receipt, bounds):
         # cannot promote dataflow-store roots; prepared and scope carry those.
 
     scope(declaration)
-    preparation(prepared)
-    output(receipt)
+    opaque_target = (declaration.get('schema') == 'demiflow.write.v1'
+                     and declaration.get('target_kind') == 'datasink'
+                     and declaration.get('request', {}).get('scope') == 'whole')
+    # The authenticated output-owner declaration identifies custom metadata.
+    # It is bounded above, but cannot name store roots even when its shape
+    # resembles a native preparation or receipt. The original input manifest
+    # remains a typed root. Unknown historical preparations stay unresolved.
+    if not opaque_target:
+        preparation(prepared)
+        output(receipt)
     return tuple(roots)

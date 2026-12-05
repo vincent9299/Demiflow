@@ -12,16 +12,21 @@ from demiflow.planning.dataflow_place import (
 from test_module_04_complete_input_bounds import inputs
 
 
-def whole(*, count=32, workers=None):
+def whole(*, count=32, workers=None, partitions=4):
     graph, occurrence, snapshots, splits, bounds, policy = inputs(count=count)
+    if partitions != 4:
+        from demiflow.execution.sources.snapshots import plan_source_splits
+        from demiflow.data.sources import RangeSource
+        splits = plan_source_splits(snapshots[0], RangeSource(count), target_partitions=partitions,
+            bounds=bounds, required_domain='local')
     if workers is not None:
         policy = replace(policy, max_active_workers=workers)
     host = HostDescriptor('host', 'local', 'test', (policy.store_id,),
         {'cpu': 64, 'memory_bytes': 1 << 46}, ('process',), source_domains=('local',))
     domains = {graph.sources[0]: 'local'}
     physical = _compile_whole_physical(graph, snapshots, splits, policy=policy,
-        hosts=(host,), bounds=bounds, constants_ref=ArtifactRef('a' * 64, 1, 'local', 'a', 'application/json'),
-        source_domains=domains)
+        hosts=(host,), bounds=bounds, constants_ref=constants(graph),
+        source_domains=domains, execution=ExecutionConfig())
     assert physical.checkpoint_storage_bytes is None
     return graph, occurrence, physical, (host,), domains
 
@@ -32,7 +37,7 @@ def selected(graph, original, hosts, domains, *, execution=None):
 
 
 def test_complete_input_uses_actual_grant_and_keeps_original_partitions():
-    graph, occurrence, original, hosts, domains = whole()
+    graph, occurrence, original, hosts, domains = whole(partitions=1)
     from demiflow.execution.pipeline.execution_config import ExecutionConfig
     physical = selected(graph, original, hosts, domains, execution=ExecutionConfig())
     incoming = {edge.edge_id for edge in graph.edges if edge.consumer == occurrence}
@@ -69,10 +74,10 @@ def test_complete_input_uses_actual_grant_and_keeps_original_partitions():
             validate_physical_dataflow(graph, candidate, progress_bound=False)
 
 
-@pytest.mark.parametrize('kwargs', [{'count': 1000}, {'workers': 1}])
+@pytest.mark.parametrize('kwargs', [{}, {'count': 1000}, {'workers': 1}])
 def test_unknown_capacity_or_unfit_cohort_preserves_complete_finite_candidate(kwargs):
     graph, _, original, hosts, domains = whole(**kwargs)
-    physical = selected(graph, original, hosts, domains)
+    physical = selected(graph, original, hosts, domains, execution=ExecutionConfig())
     assert physical == original
 
 
@@ -119,7 +124,7 @@ def test_real_sort_storage_proof_survives_fusion_and_reaches_selected_candidate(
     from demiflow.data.sources import RangeSource
     from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
     from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits
-    from demiflow.planning.dataflow_compile import lower_action
+    from test_module_04_contract_fixtures import lower_staged_action as lower_action
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     from demiflow.planning.dataflow_budget import complete_input_residency
     policy, bounds = resolve_runtime_policy({}, {}, provider='local')
@@ -136,7 +141,7 @@ def test_real_sort_storage_proof_survives_fusion_and_reaches_selected_candidate(
     hosts = (HostDescriptor('host', 'local', 'test', (policy.store_id,),
         {'cpu': 64, 'memory_bytes': 1 << 46}, ('process',), source_domains=('local',)),)
     args = dict(policy=policy, bounds=bounds, hosts=hosts,
-        constants_ref=ArtifactRef('a' * 64, 1, 'local', 'a', 'application/json'),
+        constants_ref=constants(graph),
         source_domains={graph.sources[0]: 'local'})
     baseline = _compile_whole_physical(graph, (snapshot,), splits, **args)
     from demiflow.execution.pipeline.execution_config import ExecutionConfig
@@ -149,7 +154,14 @@ def test_real_sort_storage_proof_survives_fusion_and_reaches_selected_candidate(
     assert dict(stage.kernel_spill_bytes) == {occurrence: proof['storage_bytes']}
     incoming = {edge.edge_id for edge in graph.edges if edge.consumer == occurrence}
     assert all(edge.mode == 'memory_incremental' for edge in physical.exchanges if edge.edge_id in incoming)
-    assert physical.residency.required_spill_bytes == proof['storage_bytes']
+    # The selected finite finish now owns an original sealed output,
+    # independently of the Sort kernel's unchanged private spill proof.
+    output_material = tuple(edge for edge in physical.exchanges if edge.mode == 'finite_sealed')
+    outgoing = {edge.edge_id for edge in graph.edges if edge.producer == occurrence}
+    assert output_material and all(edge.edge_id in outgoing for edge in output_material)
+    assert all('finite_finish_requires_bounded_material;' in edge.reason for edge in output_material)
+    assert physical.residency.required_spill_bytes == (
+        proof['storage_bytes'] + sum(edge.storage_bytes for edge in output_material))
     assert physical.residency.required_spill_bytes < baseline.residency.required_spill_bytes
     assert physical.bounds == bounds and physical.splits == splits
     from demiflow.planning.dataflow_control import seal_execution_proofs
@@ -180,6 +192,13 @@ def test_real_finite_memory_repartition_keeps_every_original_row(tmp_path, parti
     incoming = {edge.edge_id for edge in graph.edges if edge.consumer == occurrence}
     assert len(physical.splits) == partitions
     assert any(edge.edge_id in incoming for edge in physical.exchanges)
-    assert all(edge.mode == 'memory_incremental' and 'complete_input_residency;' in edge.reason
-               for edge in physical.exchanges if edge.edge_id in incoming)
+    expected = 'memory_incremental' if partitions == 1 else 'finite_sealed'
+    assert all(edge.mode == expected for edge in physical.exchanges if edge.edge_id in incoming)
+    if partitions == 1:
+        assert all('complete_input_residency;' in edge.reason
+            for edge in physical.exchanges if edge.edge_id in incoming)
     validate_physical_dataflow(graph, physical, progress_bound=False)
+
+from test_module_04_contract_fixtures import constants
+
+from demiflow.execution import ExecutionConfig

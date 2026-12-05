@@ -181,7 +181,9 @@ class _Kernel:
 
 class _Executor:
     def __init__(self, local, block_size=None):
-        self._local_kernel, self._block_size = local, block_size
+        from demiflow.execution import ExecutionConfig
+        self.execution_config = ExecutionConfig(batch_rows=local.batch_rows if local else None,
+            partitions=local.partitions if local else None, block_size=block_size or 256)
 
 
 EXECUTORS = {

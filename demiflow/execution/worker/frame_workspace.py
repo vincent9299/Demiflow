@@ -331,7 +331,12 @@ class FrameWorkspace:
         finally:
             with self._lock:
                 self._business_depth -= 1
-                self._business_failed |= failed
+                # Inner sizing/replay probes may fail and be handled by the
+                # original outer business operation. Its successful exit owns
+                # the temporary pins. Only an exception escaping that complete
+                # lifetime can leave traceback roots for physical close.
+                if not self._business_depth:
+                    self._business_failed |= failed
                 released = not self._business_failed and not self._business_depth and (self._business_peak > self._business or bool(self._codec_basis['business']))
                 if not self._business_failed and not self._business_depth:
                     self._business_peak = 0

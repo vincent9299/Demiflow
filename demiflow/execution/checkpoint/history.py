@@ -313,7 +313,7 @@ def _source_recovery_publication(context, action_id, scope, fact, state, bounds)
         exact = frozenset((ref.store_id, ref.digest, ref.key) for ref in roots)
         _source_recovery_put(state, state['published'], fact['commit_id'], exact, bounds, (fact, action))
     for row in state['private_rows'].values():
-        if row['commit_id'] == fact['commit_id']:
+        if (row['commit_id'] or row['reference_commit_id']) == fact['commit_id']:
             proof = confirmed_private_artifact_reference(row, declaration=declaration, commit=fact,
                 bounds=_source_recovery_workspace_bounds(state, bounds, fact, action, roots))
             if proof is not None:
@@ -539,7 +539,7 @@ def _source_recovery_disposed(context, kind, row, state, bounds, page):
         # neither that flag nor an arbitrary private path grants admission.
         if proof is None:
             published = state['private_refs'].get(row['path'])
-            if published is None or published[0] != row['commit_id']:
+            if published is None or published[0] != (row['commit_id'] or row['reference_commit_id']):
                 return False
             proof = published[1:]
             if proof[0] != row['bytes']:

@@ -122,8 +122,10 @@ def native_holdings(peer, *, bounds, query=True):
         for key, entry in peer._borrows.items():
             if entry.closed:
                 continue  # Only the ACK notification remains.
-            if entry.draining:
-                raise DataflowError('CAPACITY_PENDING', 'Native physical cleanup is still in progress')
+            if entry.cleanup_resident_bytes:
+                if query:
+                    raise DataflowError('CAPACITY_PENDING', 'Native physical cleanup is still in progress')
+                continue  # The original scalar closing charge remains in residual.
             if cached('borrowed:' + key, entry):
                 continue
             if entry.ready and query:

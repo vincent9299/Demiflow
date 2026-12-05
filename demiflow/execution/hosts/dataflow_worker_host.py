@@ -207,6 +207,10 @@ class HostedDataflowWorker:
     def poll(self, *, max_events: int, deadline_ms: int) -> tuple["WorkerEvent", ...]:
         return self.pull_events(max_events)
 
+    def wait_control(self, *, deadline_ms: int) -> bool:
+        """Wait for original mailbox readiness; leave receipt admission to pull."""
+        return self._mailbox.wait_ready(deadline_ms=deadline_ms)
+
     def pull_events(self, limit: int, *, admission=None, encoded=False):
         # K3 Register/Ready are lifecycle envelopes, never scheduling ReadyWork.
         if encoded:

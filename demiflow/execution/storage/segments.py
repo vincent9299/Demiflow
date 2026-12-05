@@ -107,6 +107,7 @@ def chunk_storage_bound(*, payload_bytes: int, record_count: int, bounds) -> int
     per_tail = staging_reservation_bound(payload_bytes, maximum=bounds.max_spill_bytes,
                                          spill_budget=bounds.max_spill_bytes)
     scratch = min(record_count * per_tail,
+                  2 * payload_bytes + record_count * 65536,
                   payload_bytes + record_count * (staging_growth_step(bounds.max_spill_bytes) - 1))
     total = retained + scratch
     if total >= 2**63 or total > bounds.max_spill_bytes:
@@ -822,7 +823,8 @@ class RecordBlocks:
         current = self.retained_bytes
         peak = (current if metadata is None else metadata) + self._pending_resident + extra
         if peak > self._workspace_limit:
-            raise DataflowError('BUDGET_EXCEEDED', 'terminal index, row and scratch exceed sealed workspace')
+            raise DataflowError('BUDGET_EXCEEDED', 'terminal index, row and scratch exceed sealed workspace',
+                context={'required_bytes': peak, 'workspace_bytes': self._workspace_limit})
         if self._resident_projection.account is not None:
             # Metadata growth is admitted by its complete proposed snapshot.
             # Only transient work belongs in the parallel codec peak; charging

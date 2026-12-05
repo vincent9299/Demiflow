@@ -152,22 +152,27 @@ class MaterialCaptures:
                 continue
             try:
                 with e._frame_workspace.business_scope():
-                    handle = capture_snapshot(runner, state.command, deadline=state.deadline)
                     try:
-                        e._frame_workspace.hold_capture(state.command.capture_id,
-                            handle.retained_bytes + handle.retained_control_bytes, from_business=True)
-                    except BaseException:
-                        handle.close_roots()
-                        handle.services.store.close()
-                        raise
+                        handle = capture_snapshot(runner, state.command, deadline=state.deadline)
+                        try:
+                            e._frame_workspace.hold_capture(state.command.capture_id,
+                                handle.retained_bytes + handle.retained_control_bytes, from_business=True)
+                        except BaseException:
+                            handle.close_roots()
+                            handle.services.store.close()
+                            raise
+                    except DataflowError as error:
+                        if error.code != 'CAPACITY_PENDING':
+                            raise
+                        # This original capture remains pending. Its handled
+                        # wait owns no failed traceback after the scope exits;
+                        # release temporary codec pins before business resumes.
+                        continue
                 with e._work_condition:
                     state.handle, state.waiting = handle, 'saver'
                     if e._checkpoint_saver is None:
                         e._checkpoint_saver = CheckpointSaver(e._wake_checkpoint)
                 e._emit_checkpoint_installed(handle)
-            except DataflowError as error:
-                if error.code != 'CAPACITY_PENDING':
-                    raise
             finally:
                 runner._step_lock.release()
 
@@ -182,6 +187,8 @@ class MaterialCaptures:
                 raise error
             state.waiting = 'memory' if error.context.get('checkpoint_memory_pending') else 'gap'
         else:
+            for gap in handle.gaps:
+                gap.release_saved_bodies()
             e._emit_checkpoint_gap_saved(handle, contribution)
             state.saved, state.waiting = True, False
 
