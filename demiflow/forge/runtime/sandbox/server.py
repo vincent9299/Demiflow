@@ -17,20 +17,21 @@ from demiflow.forge.wire import decode, wire
 class BridgeServer:
     """Bounded turn-scoped control IPC owned by Forge for sandboxed CLI subcommands.
 
-    The sandboxed `demiflow forge` CLI shim receives only a loopback relay endpoint and
-    a one-turn capability token. Every request is verified against token, turn_id, epoch,
-    active-turn check, and fixed Forge CLI RPC methods (`forge/layout`, `forge/input`,
-    `forge/projects`, `forge/review`). Domain operations owned by upper layers (checked flow
-    registration, review, project catalog) arrive as host callbacks. No MCP server or
-    Workbench-proprietary tool protocol is exposed.
+    The sandboxed `demiflow forge` CLI shim and the business-Python test runner receive only a
+    loopback relay endpoint and a one-turn capability token. Every request is verified against
+    token, turn_id, epoch, active-turn check, and fixed Forge RPC methods (`forge/layout`,
+    `forge/input`, `forge/projects`, `forge/review`, `forge/tests`). Domain operations owned by
+    upper layers (checked flow registration, review, project catalog, test-run records) arrive as
+    host callbacks. No MCP server or Workbench-proprietary tool protocol is exposed.
     """
 
     def __init__(self, input_access, *, delivery_review=None, project_root=None, protected_snapshot=None,
-                 catalog=None, allowed_read_roots=None, denied_paths=(), register_flow=None):
+                 catalog=None, allowed_read_roots=None, denied_paths=(), register_flow=None, test_run=None):
         self.lock = threading.Lock()
         self.input_access = input_access
         self.catalog = catalog
         self.register_flow = register_flow
+        self.test_run = test_run
         self.protected_snapshot = self._control_snapshot(project_root, protected_snapshot)
         self.delivery_review = delivery_review
         self.project_root = Path(project_root).absolute() if project_root is not None else None
@@ -60,7 +61,7 @@ class BridgeServer:
     def finish_turn(self) -> list[str]:
         with self.lock:
             self.input_access = self.catalog = self.delivery_review = self.project_root = self.protected_snapshot = None
-            self.register_flow = None
+            self.register_flow = self.test_run = None
             self.allowed_read_roots = None
             self.denied_paths = ()
             paths = sorted(self.authorized_layout_paths)
@@ -97,12 +98,13 @@ class BridgeServer:
         self.authorized_layout_paths.update(recorded)
 
     def set_turn(self, input_access, *, delivery_review=None, project_root=None, protected_snapshot=None,
-                 catalog=None, allowed_read_roots=None, denied_paths=(), register_flow=None):
+                 catalog=None, allowed_read_roots=None, denied_paths=(), register_flow=None, test_run=None):
         with self.lock:
             self.input_access = input_access
             self.protected_snapshot = self._control_snapshot(project_root, protected_snapshot)
             self.catalog = catalog
             self.register_flow = register_flow
+            self.test_run = test_run
             self.delivery_review = delivery_review
             self.project_root = Path(project_root).absolute() if project_root is not None else None
             self.allowed_read_roots = allowed_read_roots
@@ -162,6 +164,12 @@ class BridgeServer:
                 if type(params) is not dict:
                     reject('Invalid forge/projects parameters', 'invalid_request')
                 return self.catalog(params)
+            if method == 'forge/tests':
+                if self.test_run is None:
+                    reject('Test runs are not recorded on this turn', 'operation_rejected')
+                if type(params) is not dict:
+                    reject('Invalid forge/tests parameters', 'invalid_request')
+                return self.test_run(params)
         if method == 'forge/input':
             return active.invoke(params)
         reject('Unsupported development control operation')

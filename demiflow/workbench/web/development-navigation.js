@@ -189,7 +189,7 @@
     let viewMode = 'source'; // 'diff' | 'source'
     let viewerHandle = null;
     let loadEpoch = 0;
-    let latestChecks = {native_flow: null, project_layout: null, review: null, reviewDetails: []};
+    let latestChecks = {native_flow: null, project_layout: null, tests: null, review: null, reviewDetails: []};
     let activeCheckKey = null;
 
     // === LEFT SIDEBAR: Project tree (top) + Changed files (bottom, collapsible & resizable split) ===
@@ -462,7 +462,7 @@
       paneMode = mode === 'operator' ? 'operator' : 'file';
       const isOp = paneMode === 'operator';
       tabBar.hidden = isOp;
-      forgeStrip.hidden = isOp || (!latestChecks.native_flow && !latestChecks.project_layout && !latestChecks.review);
+      forgeStrip.hidden = isOp || (!latestChecks.native_flow && !latestChecks.project_layout && !latestChecks.tests && !latestChecks.review);
       forgeDetail.hidden = isOp || !activeCheckKey;
       toolbar.hidden = isOp || !activePath;
       viewport.hidden = isOp;
@@ -659,6 +659,12 @@
         const lines = (c.diagnostics || []).map(d => [d.rule, d.path + (d.line ? ':' + d.line : ''), d.detail].filter(Boolean).join(' · '));
         items.push({key: 'project_layout', short: '目录', label: '项目目录检查', text: checkLabel(c.status), tone: checkTone(c.status),
           lines: lines.length ? lines : ['业务目录与角色规范检查通过。']});
+      }
+      if (latestChecks.tests && latestChecks.tests.status !== 'not_applicable') {
+        const c = latestChecks.tests;
+        const lines = (c.diagnostics || []).map(d => [d.rule, d.path + (d.line ? ':' + d.line : ''), d.detail].filter(Boolean).join(' · '));
+        items.push({key: 'tests', short: '测试', label: '测试回执', text: checkLabel(c.status), tone: checkTone(c.status),
+          lines: [c.summary || '平台记录的完整测试运行结果。', ...lines]});
       }
       if (latestChecks.review) {
         const r = latestChecks.review;
@@ -1231,13 +1237,13 @@
 
     function recordChecks(checks) {
       if (disposed || !checks) return;
-      for(const field of ['native_flow','project_layout'])if(checks[field]){
+      for(const field of ['native_flow','project_layout','tests'])if(checks[field]){
         const value=checks[field],prior=latestChecks[field];
         latestChecks[field]=value.details_in_events?{...value,diagnostics:prior?.diagnostics||[]}:value;
       }
       if(checks.checkDetail){
         const {field,item,turn}=checks.checkDetail;
-        if(latestChecks.detailTurn!==turn){latestChecks.detailTurn=turn;for(const name of ['native_flow','project_layout'])latestChecks[name]=null;}
+        if(latestChecks.detailTurn!==turn){latestChecks.detailTurn=turn;for(const name of ['native_flow','project_layout','tests'])latestChecks[name]=null;}
         const target=latestChecks[field]||(latestChecks[field]={status:'incomplete',diagnostics:[]});
         if(target.diagnostics.length<4096)target.diagnostics.push(item);
       }
@@ -1255,7 +1261,7 @@
 
     function clearSessionChanges() {
       observedChanges.clear();
-      latestChecks = {native_flow: null, project_layout: null, review: null, reviewDetails: []};
+      latestChecks = {native_flow: null, project_layout: null, tests: null, review: null, reviewDetails: []};
       activeCheckKey = null;
       renderForgeStrip();
       renderChangedList();

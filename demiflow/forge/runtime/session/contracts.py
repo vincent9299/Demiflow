@@ -51,6 +51,9 @@ class SessionCallbacks:
     # The caller's protected-file snapshot. Control files the host publishes over the control channel during
     # the turn are recorded in it, so the caller's end-of-turn guard keeps them as the authorized version.
     control_snapshot: dict[str, Any] | None = None
+    # Receives the bounded record the sandbox's test runner reports for each finished test session (`forge/tests`);
+    # its answer goes back to the runner. The caller binds the record to the project state it observes on arrival.
+    on_test_run: Callable[[dict[str, Any]], dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)

@@ -5,10 +5,13 @@ it can do; they never assemble a sandbox, read client capabilities, or talk to a
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import re
 from typing import Any, Mapping, Sequence
 
+from ..platform_environment import read_bounded
 from ..runtime.context import authoritative_source_paths
 from ..runtime.session import (
     SessionOptions,
@@ -180,6 +183,72 @@ def read_scope(root, *, read_roots=(), denied_paths=()) -> tuple[str, ...] | Non
     return session_read_scope(root, read_roots=read_roots, denied_paths=denied_paths)
 
 
+# An absolute path written in prose, up to whitespace, quotes, brackets or CJK punctuation.
+_ABSOLUTE_PATH = re.compile(r'(?<![\w/.~-])/[^\s`\'"<>()\[\]{}，。；：、！？（）《》“”‘’]+')
+_PARAMETER_DIRS = ('configs', 'parameters')
+
+
+def _declared_external_tables(root: Path, limit: int = 64) -> list[Path]:
+    """External Lance tables the project's parameter files declare by absolute path."""
+    from ..project_bindings import declared_table_uris
+
+    found: list[Path] = []
+    seen = 0
+    for directory in _PARAMETER_DIRS:
+        base = root / directory
+        if not base.is_dir() or base.is_symlink():
+            continue
+        for path in sorted(base.rglob('*.json')):
+            seen += 1
+            if seen > limit:
+                return found
+            if path.is_symlink() or any(part.startswith('.') for part in path.relative_to(root).parts):
+                continue
+            try:
+                doc = json.loads(read_bounded(path, 65536).decode('utf-8'))
+                uris = [uri for _, uri, _ in declared_table_uris(doc)] if isinstance(doc, dict) else []
+            except (OSError, ValueError, ForgeError):
+                continue
+            found.extend(Path(uri) for uri in uris[:16] if isinstance(uri, str) and uri.startswith('/'))
+    return found
+
+
+def review_references(root, requirement: str, *, read_roots=(), denied_paths=(), limit: int = 16) -> tuple[Path, ...]:
+    """External reference material an independent review reads the way the author's session reads it.
+
+    Candidates are the absolute paths the requirement names and the external tables the project's parameter files
+    declare. Each must exist outside the project and be readable under the author's grant: within its explicit read
+    roots when it has them, otherwise anywhere ordinary OS permissions reach, except account, system, host-private
+    and denied paths. The review sandbox keeps its scoped reads; these join them as read-only grants.
+    """
+    from ..project_workspace import scoped_data_location
+
+    root_path = Path(root).absolute().resolve()
+    private = (*(Path(p) for p in denied_paths), *host_private_read_paths())
+    scope = session_read_scope(root_path, read_roots=read_roots, denied_paths=denied_paths)
+    granted = [Path(p) for p in scope] if scope is not None else None
+    raw = [match.group(0).rstrip('.,;:!?/') for match in _ABSOLUTE_PATH.finditer(requirement or '')][:256]
+    candidates = [Path(text) for text in raw if text] + _declared_external_tables(root_path)
+    chosen: list[Path] = []
+    for candidate in candidates:
+        try:
+            path = candidate.resolve()
+            if not path.exists() or path == root_path or path.is_relative_to(root_path):
+                continue
+            if scoped_data_location(root_path, path, private=private) is None:
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if granted is not None and not any(path.is_relative_to(g) for g in granted):
+            continue
+        if any(path.is_relative_to(kept) for kept in chosen):
+            continue
+        chosen = [kept for kept in chosen if not kept.is_relative_to(path)] + [path]
+        if len(chosen) >= limit:
+            break
+    return tuple(chosen)
+
+
 def turn_write_scope(project: Mapping[str, Any], *, mode: str) -> dict[str, Any]:
     """What a development turn on `project` may change under its grant, as the session enforces it.
 
@@ -215,6 +284,7 @@ __all__ = [
     'provider_capabilities',
     'read_scope',
     'registered_agents',
+    'review_references',
     'session_options',
     'session_private_paths',
     'turn_write_scope',
