@@ -141,6 +141,7 @@ def _merge_callbacks(
         check_cancel=override.check_cancel or base.check_cancel,
         register_flow=override.register_flow or base.register_flow,
         control_snapshot=override.control_snapshot if override.control_snapshot is not None else base.control_snapshot,
+        on_test_run=override.on_test_run or base.on_test_run,
     )
 
 
@@ -572,6 +573,7 @@ class _ManagedAgentSession(ManagedSession):
             denied_paths=self._effective_denied,
             register_flow=effective_callbacks.register_flow,
             protected_snapshot=effective_callbacks.control_snapshot,
+            test_run=effective_callbacks.on_test_run,
         )
         self._shims.set_control_binding(self._bridge.token, turn_id, epoch)
         if self._model_channel is not None:

@@ -515,7 +515,7 @@ SOFTWARE.
         try{
           const result=(typeof event.data?.result==='string'?JSON.parse(event.data.result):event.data?.result)||{};
           if(result.pipeline_checks||result.pipeline_review){
-            state.files?.recordChecks({native_flow:result.pipeline_checks?.native_flow,project_layout:result.pipeline_checks?.project_layout,review:result.pipeline_review});
+            state.files?.recordChecks({native_flow:result.pipeline_checks?.native_flow,project_layout:result.pipeline_checks?.project_layout,tests:result.pipeline_checks?.tests,review:result.pipeline_review});
           }
         }catch{}
         if(!replaying&&event.data&&turnFinished(event.data)){state.files?.refreshChanges();onTurnCompleted?.();}
@@ -524,8 +524,8 @@ SOFTWARE.
       }else if(event.type==='review.detail'){
         const val=event.data?.item;
         const loc=val?.path?val.path+(val.line?':'+val.line:''):'';
-        const txt=typeof val==='string'?val:[loc,val?.trigger,val?.impact,val?.suggestion,val?.reason,val?.detail].filter(Boolean).join(' · ');
-        const tag=({findings:val?.severity==='blocking'?'需修正':'建议',gaps:'待核实',checks:'已核对',diagnostics:'说明'})[event.data?.field]||'';
+        const txt=typeof val==='string'?val:[loc,val?.entry,val?.params,val?.trigger,val?.impact,val?.suggestion,val?.reason,val?.observe,val?.detail].filter(Boolean).join(' · ');
+        const tag=({findings:val?.severity==='blocking'?'需修正':'建议',gaps:'待核实',runtime_checks:'运行时待验证',checks:'已核对',diagnostics:'说明'})[event.data?.field]||'';
         if(txt&&event.data?.field!=='checks')state.files?.recordChecks({reviewDetail:(tag?tag+' · ':'')+txt});
       }else if(event.type==='review.completed'){
         state.files?.recordChecks({review:event.data?.status});

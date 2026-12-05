@@ -37,6 +37,7 @@ from .loop import (
     open_author_session,
     run_development,
 )
+from .sessions import review_references
 from .state import DevelopmentState, _private
 
 
@@ -402,6 +403,10 @@ def _run_cli_session(
             read_roots=raw_read_roots,
             denied_paths=forbidden_inputs,
             default_timeout=float(review_timeout),
+            references=lambda: review_references(
+                root, goal or (state.load() or {}).get('goal') or '',
+                read_roots=raw_read_roots, denied_paths=forbidden_inputs,
+            ),
         )
 
         return run_development(
